@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +40,39 @@ export function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+const HOLD_LOCK = `
+const mod = await import("kuzu");
+const kuzu = mod.default ?? mod;
+const db = new kuzu.Database(process.env.KUZU_HOLD);
+await new kuzu.Connection(db).init();
+console.log("ready");
+setInterval(() => {}, 1000);
+`;
+
+/**
+ * Hold a Kuzu database open in another process, so a second open of the path fails on the file lock.
+ *
+ * @param path (string): the database path.
+ * @return (Promise<() => Promise<void>>): ends the process and so frees the lock.
+ */
+export async function holdKuzuLock(path: string): Promise<() => Promise<void>> {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", HOLD_LOCK], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    env: { ...process.env, KUZU_HOLD: path },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", () => reject(new Error("the lock holder exited before it was ready")));
+    child.stdout.once("data", () => resolve());
+  });
+  return async () => {
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    child.kill();
+    await exited;
+  };
 }
 
 /**

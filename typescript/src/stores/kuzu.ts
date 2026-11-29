@@ -359,6 +359,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     );
     const kuzu = mod.default ?? mod;
     const o = this.options;
+    const opening = `could not open Kuzu database ${pyRepr(this.path)}`;
     const options: KuzuDatabaseOptions = {
       buffer_pool_size: o.buffer_pool_size ?? 0,
       compression: o.compression ?? true,
@@ -386,7 +387,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
           checkpointThreshold,
         );
       } catch (exc) {
-        throw kuzuError(exc, `could not open Kuzu database ${pyRepr(this.path)}`);
+        throw kuzuError(exc, opening);
       }
       DATABASES.set(this.cacheKey, db);
       DATABASE_OPTIONS.set(this.cacheKey, options);
@@ -405,10 +406,12 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     this.connect = () => new kuzu.Connection(db);
     try {
       const conn = this.connect();
-      await conn.init();
+      await conn.init().catch((exc) => {
+        throw kuzuError(exc, opening);
+      });
       return conn;
     } catch (exc) {
-      await KuzuStore.releaseStore(this.cacheKey);
+      await KuzuStore.releaseStore(this.cacheKey).catch(() => undefined);
       throw exc;
     }
   });

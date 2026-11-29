@@ -1287,6 +1287,45 @@ async def kuzu_read_only():
     return {"ids": ids, "context": context, "empty_database_code": code, "write_after_failed_open": wrote}
 
 
+HOLD_LOCK = (
+    "import os, time, kuzu; db = kuzu.Database(os.environ['KUZU_HOLD']); conn = kuzu.Connection(db); "
+    "print('ready', flush=True); time.sleep(600)"
+)
+
+
+async def kuzu_open_errors():
+    """Open a Kuzu database another process holds, then a path with no database read-only, and report each error.
+
+    @return (dict): the code and message of each failed open, with the temporary directory masked.
+    """
+    import subprocess
+    import tempfile
+
+    root = tempfile.mkdtemp(prefix="sg-conf-open-")
+
+    async def opened(path, **options):
+        try:
+            await SelfGraph(store=KuzuStore(path, **options)).initialize()
+        except SelfGraphError as exc:
+            return {"code": exc.code, "message": str(exc).replace(root, "<root>")}
+        return "opened"
+
+    lock = os.path.join(root, "lock.kuzu")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLD_LOCK],
+        env={**os.environ, "KUZU_HOLD": lock},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        holder.stdout.readline()
+        locked = await opened(lock)
+    finally:
+        holder.kill()
+        holder.wait()
+    return {"locked": locked, "read_only_empty": await opened(os.path.join(root, "none.kuzu"), read_only=True)}
+
+
 USES_SPEC = {
     "entities": [{"name": "Person"}, {"name": "Tool"}],
     "relations": [{"type": "USES", "from": {"types": ["Person"], "max_count": 2}}],
@@ -3647,6 +3686,9 @@ async def main():
         return
     if cmd == "kuzu_params":
         json.dump(await kuzu_param_errors(), sys.stdout, sort_keys=True, ensure_ascii=False)
+        return
+    if cmd == "kuzu_open_errors":
+        json.dump(await kuzu_open_errors(), sys.stdout, sort_keys=True, ensure_ascii=False)
         return
     if cmd == "kuzu_read_only":
         json.dump(await kuzu_read_only(), sys.stdout, sort_keys=True, ensure_ascii=False)

@@ -53,7 +53,7 @@ import { parseDoc } from "../../src/stores/docRows.js";
 import { kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseTime } from "../../src/validate.js";
-import { STORE_SPECS } from "../helpers.js";
+import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
 import { diffWindows } from "./diff.js";
 
 const LENIENT_EVENT_TIMES = [
@@ -1691,6 +1691,37 @@ async function mergeKeyOrder(graph: SelfGraph): Promise<unknown[]> {
   const records = (await g.entities.merges("person:ann-lee")).items;
   const rewrites = records.flatMap((record) => toJsonable(record.rewrites) as Array<Record<string, unknown>>);
   return rewrites.map((rw) => [Object.keys(rw), (rw.evidence as Array<Record<string, unknown>>).map(Object.keys)]);
+}
+
+/**
+ * Open a Kuzu database another process holds, then a path with no database read-only, and report each error.
+ *
+ * @return (Promise<object>): the code and message of each failed open, with the temporary directory masked.
+ */
+export async function kuzuOpenErrors(): Promise<object> {
+  const root = mkdtempSync(join(tmpdir(), "sg-conf-open-"));
+  const opened = async (path: string, options: { read_only?: boolean } = {}): Promise<object | string> => {
+    try {
+      await new SelfGraph(new KuzuStore(path, options)).initialize();
+    } catch (exc) {
+      if (!(exc instanceof SelfGraphError)) throw exc;
+      return { code: exc.code, message: exc.message.replaceAll(root, "<root>") };
+    }
+    return "opened";
+  };
+  try {
+    const lock = join(root, "lock.kuzu");
+    const release = await holdKuzuLock(lock);
+    let locked: object | string;
+    try {
+      locked = await opened(lock);
+    } finally {
+      await release();
+    }
+    return { locked, read_only_empty: await opened(join(root, "none.kuzu"), { read_only: true }) };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 /**
