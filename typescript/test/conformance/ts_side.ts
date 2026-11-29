@@ -6,7 +6,15 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
-import { HINTS, internalError, maskUri, redactUri, redactUris, surfaceHint } from "../../src/errors.js";
+import {
+  connectionReason,
+  HINTS,
+  internalError,
+  maskUri,
+  redactUri,
+  redactUris,
+  surfaceHint,
+} from "../../src/errors.js";
 import { assembleExtraction, lenientTime, type RawPreference } from "../../src/extraction/extractor.js";
 import type { Evidence, GraphStore, Page, Relation } from "../../src/index.js";
 import {
@@ -750,6 +758,7 @@ export function schemaWarnings(): {
   dropped_extracted_entities: { extraction: unknown; warnings: unknown };
   dropped_extracted_items: { extraction: unknown; warnings: unknown };
   credential_masking: { mask: string; redact: string; redact_many: string; internal: string };
+  refused_connection_reasons: string[];
 } {
   const consistencyErrors: Array<{ code: string; field: string | null; message: string }> = [];
   const neo4jDescriptionErrors: Array<{ code: string; field: string | null; message: string }> = [];
@@ -998,7 +1007,21 @@ export function schemaWarnings(): {
       return parsed === null ? null : jsonIso(parsed);
     }),
     credential_masking: credentialMasking(),
+    refused_connection_reasons: refusedConnectionReasons(),
   };
+}
+
+/**
+ * Describe a refused connection as Node reports it on every platform, twice over to pair with Python's two platform shapes.
+ *
+ * @return (string[]): the reason for each case, bare and as a cause.
+ */
+function refusedConnectionReasons(): string[] {
+  return [0, 1].flatMap(() => {
+    const refused = Object.assign(new Error("the connection was refused"), { code: "ECONNREFUSED" });
+    const wrapped = new Error("could not open a socket", { cause: refused });
+    return [connectionReason(refused), connectionReason(wrapped)];
+  });
 }
 
 /**

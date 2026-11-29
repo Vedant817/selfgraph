@@ -30,6 +30,7 @@ from selfgraph.errors import (
     ErrorCode,
     SelfGraphError,
     connection_reason,
+    error_reason,
     escape_controls,
     internal_error,
 )
@@ -292,6 +293,16 @@ def test_a_failed_connection_reads_in_plain_words():
     lookup.__cause__ = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
     refused = ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
     assert [connection_reason(lookup), connection_reason(refused)] == ["host not found", "connection refused"]
+
+
+def test_a_refused_connection_reads_in_plain_words_when_windows_reports_another_errno():
+    refused = ConnectionRefusedError(errno.EINVAL, "The remote computer refused the network connection")
+    wrapped = RuntimeError("Couldn't connect to 127.0.0.1:1 (reason [WinError 1225])")
+    wrapped.__cause__ = refused
+    dangling = RuntimeError("Cannot connect to API: ")
+    dangling.__cause__ = refused
+    assert [connection_reason(refused), connection_reason(wrapped)] == ["connection refused", "connection refused"]
+    assert error_reason(dangling) == "Cannot connect to API: connection refused"
 
 
 def test_an_error_carries_its_code_hint_retryability_and_both_docs_links():

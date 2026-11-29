@@ -616,18 +616,18 @@ def redact_uris(text: str, *uris: str | None) -> str:
 
 
 def _connect_failure(exc: BaseException | None, seen: set[int]) -> str:
-    """The plain-words connection failure ("connection refused") of the first known errno in a cause chain.
+    """The plain-words connection failure ("connection refused") of the first known errno or refusal in a cause chain.
 
     @param exc (BaseException | None): the error.
     @param seen (set[int]): ids of errors already visited.
-    @return (str): the phrase, or "" when no known errno is present.
+    @return (str): the phrase, or "" when no known errno or ConnectionRefusedError is present.
     """
     if exc is None or id(exc) in seen:
         return ""
     seen.add(id(exc))
     codes = _LOOKUP_CODES if isinstance(exc, socket.gaierror) else _CONNECT_CODES
-    phrase = codes.get(getattr(exc, "errno", None))
-    return phrase or _connect_failure(exc.__cause__ or exc.__context__, seen)
+    code = errno.ECONNREFUSED if isinstance(exc, ConnectionRefusedError) else getattr(exc, "errno", None)
+    return codes.get(code) or _connect_failure(exc.__cause__ or exc.__context__, seen)
 
 
 def connection_reason(exc: BaseException) -> str:
