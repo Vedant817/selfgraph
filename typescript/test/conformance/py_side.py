@@ -1210,6 +1210,7 @@ MCP_ARGUMENT_CASES = [
     ["maintenance_prune", {"min_relevance": True}],
     ["create_preference", {"subject_entity": "t:a", "key": "k", "value_entity": "t:b", "strength": "0.5"}],
     ["create_decision", {"title": "t", "steps": None}],
+    ["neighbors", {"entity_id": "t:a", "depth": "2"}],
     ["retrieve", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],

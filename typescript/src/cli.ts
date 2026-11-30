@@ -34,7 +34,7 @@ import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges
 import { dumps } from "./output.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
-import { RETRIEVE_DEFAULTS, STRATEGIES } from "./retrieval.js";
+import { DIRECTIONS, MAX_DEPTH, NEIGHBORS_DEFAULTS, RETRIEVE_DEFAULTS, STRATEGIES } from "./retrieval.js";
 import {
   bindParams,
   checkedCypher,
@@ -96,6 +96,11 @@ const contradictionOption = () =>
   )
     .choices(CONTRADICTION_MODES)
     .argParser(choiceArg("--contradiction", CONTRADICTION_MODES));
+const directionOption = () =>
+  new Option("--direction <d>", "out follows relations the way they point, in against it, both either way")
+    .choices(DIRECTIONS)
+    .argParser(choiceArg("--direction", DIRECTIONS))
+    .default("both" as const);
 
 type GlobalOptions = {
   store?: string;
@@ -1054,6 +1059,27 @@ export function buildParser(): Command<[], GlobalOptions> {
         });
         return o.contextOnly ? new Text(result.context) : result;
       }),
+    );
+  program
+    .command("neighbors <id>")
+    .description("list the entities within --depth hops of an entity, nearest first")
+    .option("--depth <n>", `hops to walk, 1 to ${MAX_DEPTH}`, intArg("--depth"), NEIGHBORS_DEFAULTS.depth)
+    .addOption(directionOption())
+    .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .option("--limit <n>", "most entities to return", intArg("--limit"), NEIGHBORS_DEFAULTS.limit)
+    .action((id, o, cmd) =>
+      emit(cmd, (g) =>
+        g.neighbors(id, {
+          depth: o.depth,
+          direction: o.direction,
+          types: listOrNull(o.type),
+          limit: o.limit,
+          as_of: o.asOf,
+          known_at: o.knownAt,
+        }),
+      ),
     );
 
   const insert = program.command("insert").description("insert text or facts");

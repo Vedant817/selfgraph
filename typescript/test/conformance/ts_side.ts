@@ -1585,6 +1585,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["maintenance_prune", { min_relevance: true }],
   ["create_preference", { subject_entity: "t:a", key: "k", value_entity: "t:b", strength: "0.5" }],
   ["create_decision", { title: "t", steps: null }],
+  ["neighbors", { entity_id: "t:a", depth: "2" }],
   ["retrieve", { query: "x", k: 0 }],
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],

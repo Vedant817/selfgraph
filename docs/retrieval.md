@@ -251,6 +251,9 @@ Its rules:
 **Cost.** `neighbors` reads the adjacency of one level per batched query, and
 stops once it has reached more than `limit` entities.
 
+From the CLI, run `selfgraph neighbors ID` (see [CLI](cli.md#neighbors)). The
+MCP tool is `neighbors`.
+
 ## Raw Cypher
 
 For queries the typed API does not cover, run Cypher directly:
