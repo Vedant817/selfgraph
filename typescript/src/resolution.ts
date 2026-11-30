@@ -17,6 +17,7 @@ import {
   DecisionTraceInput,
   type Entity,
   EntityInput,
+  type EntityMatch,
   type Evidence,
   type InsertWarning,
   insertWarning,
@@ -396,6 +397,61 @@ function question(candidate: ParsedEntityInput, ent: Entity): string {
     `Mention B: ${describe(ent.type, ent.name, ent.aliases)}\n` +
     "Do A and B name the same entity?"
   );
+}
+
+/**
+ * Score one entity as a match for a looked up name, by the default resolver's alias and similarity signals.
+ *
+ * @param name (string): the cleaned name looked up.
+ * @param form (string): its folded form.
+ * @param ent (Entity): the stored entity.
+ * @param fuzzy (boolean): also score similar names, as a fuzzy merge would.
+ * @return (EntityMatch | null): the match, or null when nothing does.
+ */
+function lookupMatch(name: string, form: string, ent: Entity, fuzzy: boolean): EntityMatch | null {
+  if (folded(ent.name) === form) return { entity: ent, score: 1, matched: "name" };
+  if (formsOf(ent.name, ent.aliases).has(form)) return { entity: ent, score: 1, matched: "alias" };
+  if (fuzzy && !distinctNames(name, ent.name)) {
+    const score = nameSimilarity(name, ent.name);
+    if (score >= DEFAULT_THRESHOLD) return { entity: ent, score, matched: "similarity" };
+  }
+  return null;
+}
+
+/**
+ * Rank the entities a name could mean, by the rules entity resolution merges with. An exact lookup reads the store's match key table when it has one; a fuzzy one, or a store without it, reads every entity in id order.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param name (string): the cleaned name to look up.
+ * @param args ({ type, fuzzy, limit, canonical }): the type to keep or null for every type, whether to also return names whose similarity reaches the default resolver threshold, the most matches to return, and the schema type mapping.
+ * @return (EntityMatch[]): the matches, highest score first, then by id.
+ */
+export async function findEntities(
+  runner: Runner,
+  ns: string,
+  name: string,
+  args: { type: string | null; fuzzy: boolean; limit: number; canonical?: (type: string) => string },
+): Promise<EntityMatch[]> {
+  const form = fold(name);
+  const key = (etype: string): string => ops.entityTypeKey(etype, args.canonical);
+  const wanted = args.type === null ? null : key(args.type);
+  async function* candidates(): AsyncGenerator<Props[]> {
+    if (runner.entitiesMatching && !args.fuzzy) {
+      yield await runner.entitiesMatching(ns, [`form:${form}`]);
+      return;
+    }
+    yield* ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+  }
+  const found: EntityMatch[] = [];
+  for await (const rows of candidates()) {
+    for (const ent of rows.map(decodeEntity)) {
+      const hit = wanted !== null && key(ent.type) !== wanted ? null : lookupMatch(name, form, ent, args.fuzzy);
+      if (hit !== null) found.push(hit);
+    }
+  }
+  found.sort((a, b) => b.score - a.score || comparePy(a.entity.id, b.entity.id));
+  return found.slice(0, args.limit);
 }
 
 export class LLMResolver implements EntityResolver {

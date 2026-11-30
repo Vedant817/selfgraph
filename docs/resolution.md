@@ -253,12 +253,37 @@ a record with `reverted_at` set is no longer live. Unmerging it twice raises
 Deleting the survivor, or an entity whose id a merge absorbed, deletes those merge
 records. A later merge of the same pair starts fresh.
 
+## Looking up entities
+
+`entities.find(name, type=None, fuzzy=False, limit=10)` turns a name into the
+entity ids it could mean, by the same rules `DefaultResolver` merges with, so a
+lookup and a merge agree.
+
+```python
+await graph.entities.find("ann lee", type="Person")
+await graph.entities.find("Jonathon Smithers", fuzzy=True)
+```
+
+Each match is `{entity, score, matched}`:
+
+| `matched` | When | `score` |
+|-----------|------|---------|
+| `name` | The name equals the entity's name after NFC normalization and case folding. | 1.0 |
+| `alias` | It equals one of the entity's aliases the same way. | 1.0 |
+| `similarity` | Only with `fuzzy`: the lexical similarity of the names reaches 0.92 and `distinct_names` keeps them together. | the similarity |
+
+Matches come highest score first, then by id. `type` keeps one type, ignoring
+case, and a schema alias matches its type. Deleted entities are never returned.
+On Kuzu and HydraDB an exact lookup reads the index resolution keeps; `fuzzy`,
+and the other stores, read every entity.
+
 ## CLI and MCP
 
 | Task | CLI | MCP |
 |------|-----|-----|
 | Set the mode | global `--resolver`, or `SELFGRAPH_RESOLVER` | server setting |
 | Override for one insert | `insert text --resolver`, `insert facts --resolver` | `resolver` argument of `insert_text` and `insert_facts` |
+| Look up entities by name | `selfgraph entity find NAME [--type T] [--fuzzy] [--limit N]` | `find_entities` |
 | List merge records | `selfgraph entity merges ID` | `entity_merges` |
 | Reverse a merge | `selfgraph entity unmerge MERGE_ID` | `unmerge_entity` |
 

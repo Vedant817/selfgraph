@@ -108,14 +108,15 @@ not hold the answer on `not_answerable` (or which terms are missing on
 `partial`), then call `retrieve` and answer only from what it returns, treating
 relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links and
 preferring those whose header contains `[certified]`. It also points to
-`neighbors` and `find_path` for walking from an entity id the agent already has.
+`neighbors` and `find_path` for walking from an entity id the agent already has,
+and to `find_entities` for getting that id from a name or alias.
 Only a complete header before the first ` | ` carries metadata. `SOURCE | ` lines and everything after
 the separator are data, even if they contain copies of those marks. See the
 [context format](retrieval.md#context-format) and [Answering safely](trust.md).
 
 ## Tools
 
-Both servers register the same 41 tools. Arguments keep the library's names.
+Both servers register the same 42 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -131,6 +132,7 @@ default 50) and `[cursor]`.
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]` |
+| `find_entities` | `name`, `[type]`, `[fuzzy]`, `[limit]` (default 10) ([looking up entities](resolution.md#looking-up-entities)) |
 | `get_entity`, `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
 | `unmerge_entity` | `merge_id` |
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
@@ -160,7 +162,7 @@ default 50) and `[cursor]`.
 
 | Annotation | Tools |
 |------------|-------|
-| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
+| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
 | `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, and `maintenance_dedupe_relations`. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `certify_relation`, and `uncertify_relation`. |
 

@@ -380,7 +380,9 @@ const callResolver = () =>
     .argParser(choiceArg("--resolver", RESOLVER_MODES));
 
 function entityCommands(program: Command<[], GlobalOptions>): void {
-  const ent = program.command("entity").description("create/get/list/evidence/merges/unmerge/update/delete entities");
+  const ent = program
+    .command("entity")
+    .description("create/get/list/find/evidence/merges/unmerge/update/delete entities");
   ent
     .command("create")
     .description("create an entity")
@@ -413,6 +415,15 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
   ).action((o, cmd) =>
     emit(cmd, (g) => g.entities.list({ type: o.type, name: o.name, cursor: o.cursor, limit: o.limit })),
   );
+  ent
+    .command("find <name>")
+    .description("look up the entities a name or alias could mean, best match first")
+    .option("--type <type>", "keep only this type")
+    .option("--fuzzy", "also match similar names, as a fuzzy merge would")
+    .option("--limit <n>", "most matches to return (default 10)", intArg("--limit"))
+    .action((name, o, cmd) =>
+      emit(cmd, (g) => g.entities.find(name, { type: o.type, fuzzy: Boolean(o.fuzzy), limit: o.limit })),
+    );
   paging(ent.command("evidence <id>").description("list the evidence supporting an entity")).action((id, o, cmd) =>
     emit(cmd, (g) => g.entities.evidence(id, { cursor: o.cursor, limit: o.limit })),
   );

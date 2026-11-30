@@ -38,6 +38,7 @@ from .models import (
     DecisionTraceInput,
     Entity,
     EntityInput,
+    EntityMatch,
     Evidence,
     EvidenceInput,
     Extraction,
@@ -359,6 +360,73 @@ class DefaultResolver:
         if best is None:
             return _no_match()
         return ResolutionDecision(target_id=best[1], confidence=best[0], reason=best[2])
+
+
+def _lookup_score(name: str, form: str, ent: Entity, fuzzy: bool) -> tuple[float, str] | None:
+    """Score one entity as a match for a looked up name, by the default resolver's alias and similarity signals.
+
+    @param name (str): the cleaned name looked up.
+    @param form (str): its folded form.
+    @param ent (Entity): the stored entity.
+    @param fuzzy (bool): also score similar names, as a fuzzy merge would.
+    @return (tuple[float, str] | None): the score and what matched, or None when nothing does.
+    """
+    if _fold(ent.name.strip()) == form:
+        return 1.0, "name"
+    if form in _forms(ent):
+        return 1.0, "alias"
+    if fuzzy and not distinct_names(name, ent.name):
+        similarity = name_similarity(name, ent.name)
+        if similarity >= _DEFAULT_THRESHOLD:
+            return similarity, "similarity"
+    return None
+
+
+async def find_entities(
+    runner: Any,
+    ns: str,
+    name: str,
+    *,
+    type: str | None,
+    fuzzy: bool,
+    limit: int,
+    canonical: Callable[[str], str] | None = None,
+) -> list[EntityMatch]:
+    """Rank the entities a name could mean, by the rules entity resolution merges with.
+
+    An exact lookup reads the store's match key table when it has one; a fuzzy one, or a store without it, reads
+    every entity in id order.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param name (str): the cleaned name to look up.
+    @param type (str | None): keep only entities of this type, or None for every type.
+    @param fuzzy (bool): also return names whose similarity reaches the default resolver threshold.
+    @param limit (int): the most matches to return.
+    @param canonical (Callable[[str], str] | None): maps a type to its schema type name, or None for no schema.
+    @return (list[EntityMatch]): the matches, highest score first, then by id.
+    """
+    form = _fold(name)
+    key = partial(_ops.entity_type_key, canonical=canonical)
+    wanted = None if type is None else key(type)
+
+    async def candidates() -> AsyncIterator[list[dict[str, Any]]]:
+        lookup = getattr(runner, "entities_matching", None)
+        if lookup is not None and not fuzzy:
+            yield await lookup(ns, [f"form:{form}"])
+            return
+        fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
+        async for rows in _ops._keyset(lambda after, limit, fetch=fetch: fetch(limit=limit, id_gt=after)):
+            yield rows
+
+    found: list[EntityMatch] = []
+    async for rows in candidates():
+        for ent in map(decode_entity, rows):
+            hit = None if wanted is not None and key(ent.type) != wanted else _lookup_score(name, form, ent, fuzzy)
+            if hit is not None:
+                found.append(EntityMatch(entity=ent, score=hit[0], matched=hit[1]))
+    found.sort(key=lambda m: (-m.score, m.entity.id))
+    return found[:limit]
 
 
 class LLMResolver:

@@ -577,6 +577,12 @@ export interface RetrievalResult {
   hubs: string[];
 }
 
+export interface EntityMatch {
+  entity: Entity;
+  score: number;
+  matched: "name" | "alias" | "similarity";
+}
+
 export interface Neighbor {
   entity: Entity;
   distance: number;

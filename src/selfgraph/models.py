@@ -953,6 +953,12 @@ class RetrievalResult(BaseModel):
     hubs: list[str] = Field(default_factory=list)
 
 
+class EntityMatch(BaseModel):
+    entity: Entity
+    score: float
+    matched: Literal["name", "alias", "similarity"]
+
+
 class Neighbor(BaseModel):
     entity: Entity
     distance: int

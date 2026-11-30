@@ -16,7 +16,15 @@ import {
   surfaceHint,
 } from "../../src/errors.js";
 import { assembleExtraction, lenientTime, type RawPreference } from "../../src/extraction/extractor.js";
-import type { Evidence, GraphStore, NeighborsResult, Page, PathResult, Relation } from "../../src/index.js";
+import type {
+  EntityMatch,
+  Evidence,
+  GraphStore,
+  NeighborsResult,
+  Page,
+  PathResult,
+  Relation,
+} from "../../src/index.js";
 import {
   FalkorDBStore,
   fromNeo4jOntology,
@@ -2637,6 +2645,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
+  out.entity_lookup = await entityLookup(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
@@ -3083,6 +3092,42 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.neighbors("thing:a", { types: [] })),
       await errorOf(() => g.neighbors("thing:a", { limit: 0 })),
       await errorOf(() => g.neighbors("nocolon")),
+    ],
+  });
+}
+
+async function entityLookup(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_find` });
+  const entities: Array<[string, string, string[]]> = [
+    ["Ann Lee", "Person", ["Ann", "Annie"]],
+    ["Ann", "Person", []],
+    ["Ann", "Company", []],
+    ["\u00c9cole", "Place", ["Stra\u00dfe"]],
+    ["Jonathan Smithers", "Person", []],
+    ["Project 12", "Project", []],
+    ["Gone", "Thing", ["Ann"]],
+  ];
+  for (const [name, type, aliases] of entities) await g.entities.create(name, type, { aliases });
+  await g.entities.delete("thing:gone");
+  const found = (matches: EntityMatch[]) => matches.map((m) => [m.entity.id, m.score, m.matched]);
+  return toJsonable({
+    lookups: [
+      found(await g.entities.find("ann")),
+      found(await g.entities.find("  ANN ", { type: "person" })),
+      found(await g.entities.find("ann", { limit: 1 })),
+      found(await g.entities.find("annie")),
+      found(await g.entities.find("STRASSE")),
+      found(await g.entities.find("\u00e9cole")),
+      found(await g.entities.find("Jonathon Smithers")),
+      found(await g.entities.find("Jonathon Smithers", { fuzzy: true })),
+      found(await g.entities.find("Project 13", { fuzzy: true })),
+      found(await g.entities.find("ann", { fuzzy: true, type: "Company" })),
+    ],
+    full: await g.entities.find("Ann Lee"),
+    errors: [
+      await errorOf(() => g.entities.find(" ")),
+      await errorOf(() => g.entities.find("ann", { limit: 0 })),
+      await errorOf(() => g.entities.find("ann", { fuzzy: "yes" as unknown as boolean })),
     ],
   });
 }
