@@ -62,6 +62,7 @@ from .models import (
     SourceVersion,
     Subgraph,
     TermCoverage,
+    TimelineEvent,
     UnmergeResult,
 )
 from .protocols import Embedder, Extractor, GraphStore, LLMClient
@@ -163,6 +164,7 @@ __all__ = [
     "LintIssue",
     "SourceDiff",
     "SourceVersion",
+    "TimelineEvent",
     "EntityResolver",
     "ResolutionDecision",
     "DefaultResolver",

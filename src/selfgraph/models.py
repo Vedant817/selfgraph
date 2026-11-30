@@ -540,6 +540,30 @@ class SourceVersion(BaseModel):
     created_at: datetime
 
 
+TimelineChange = Literal[
+    "entity_created",
+    "relation_added",
+    "relation_revised",
+    "relation_retired",
+    "relation_certified",
+    "relation_uncertified",
+    "preference_added",
+    "preference_revised",
+    "decision_created",
+    "decision_updated",
+    "entity_merged",
+    "entity_unmerged",
+    "source_version_added",
+]
+TIMELINE_CHANGES: tuple[str, ...] = get_args(TimelineChange)
+
+
+class TimelineEvent(BaseModel):
+    at: datetime
+    change: TimelineChange
+    record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion
+
+
 class GraphDiff(BaseModel):
     since: datetime
     until: datetime
@@ -557,6 +581,15 @@ class GraphDiff(BaseModel):
     entities_unmerged: list[MergeRecord] = Field(default_factory=list)
     source_versions_added: list[SourceVersion] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=lambda: ["Deletes and entity edits are not visible."])
+
+    def timeline(self) -> list[TimelineEvent]:
+        """The same changes as one list of events, oldest first, each at the known time that put it in the window.
+
+        @return (list[TimelineEvent]): one event per list entry, ordered by time, change kind, id, and revision.
+        """
+        from ._diff import timeline
+
+        return timeline(self)
 
 
 class InsertResult(BaseModel):

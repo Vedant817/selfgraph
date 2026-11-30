@@ -14,6 +14,7 @@ export {
   SelfGraph,
   type SelfGraphOptions,
 } from "./client.js";
+export { diffTimeline } from "./diff.js";
 export {
   ConflictError,
   type ErrorCode,
@@ -92,6 +93,9 @@ export {
   Status,
   type Subgraph,
   type TermCoverage,
+  TIMELINE_CHANGES,
+  type TimelineChange,
+  type TimelineEvent,
   type UnmergeResult,
 } from "./models.js";
 export { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";

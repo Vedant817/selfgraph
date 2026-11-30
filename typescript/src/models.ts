@@ -262,6 +262,29 @@ export interface SourceVersion {
   created_at: Date;
 }
 
+export const TIMELINE_CHANGES = [
+  "entity_created",
+  "relation_added",
+  "relation_revised",
+  "relation_retired",
+  "relation_certified",
+  "relation_uncertified",
+  "preference_added",
+  "preference_revised",
+  "decision_created",
+  "decision_updated",
+  "entity_merged",
+  "entity_unmerged",
+  "source_version_added",
+] as const;
+export type TimelineChange = (typeof TIMELINE_CHANGES)[number];
+
+export interface TimelineEvent {
+  at: Date;
+  change: TimelineChange;
+  record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion;
+}
+
 export interface GraphDiff {
   since: Date;
   until: Date;

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
+import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
   HINTS,
@@ -3424,6 +3425,12 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
   return toJsonable({
     explicit_alias_refs: await explicitAliasRefs(graph),
     diff: await graph.diff("1900-01-01", "2100-01-01"),
+    diff_timeline: [
+      await graph.diff("1900-01-01", "2100-01-01"),
+      await graph.diff("1900-01-01", "2100-01-01", { entity: "person:jane-doe" }),
+    ].map((d) =>
+      diffTimeline(d).map((e) => [e.change, e.record.id, "revision" in e.record ? e.record.revision : null]),
+    ),
     diff_entity: [
       await graph.diff("1900-01-01", "2100-01-01", { entity: "Person:Jane Doe" }),
       await graph.diff("1900-01-01", "2100-01-01", { entity: "database:hydradb" }),

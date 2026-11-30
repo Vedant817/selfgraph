@@ -153,7 +153,7 @@ default 50) and `[cursor]`.
 | `retrieve` | `query`, `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]` |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
-| `graph_diff` | `since`, `[until]`, `[entity]` ([changes between known times](#changes-between-known-times)) |
+| `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]` ([changes between known times](#changes-between-known-times)) |
 | `run_cypher` | `query`, `[params]` |
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
@@ -308,4 +308,7 @@ decisions; merges and unmerges; and added source versions. `until` defaults to
 now. It scans stored records, not a full audit log. Deletes and entity edits are
 not visible; `limitations` includes that note. `entity` keeps only the changes
 that involve that entity id ([one entity](retrieval.md#one-entity)).
+`timeline: true` returns `since`, `until`, `events` and `limitations` instead
+of the lists, each event `{at, change, record}`, oldest first
+([timeline](retrieval.md#timeline)).
 See [diff semantics and limits](retrieval.md#changes-between-known-times).

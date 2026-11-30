@@ -3496,6 +3496,13 @@ async def dump(graph, ns):
         {
             "explicit_alias_refs": await explicit_alias_refs(graph),
             "diff": await graph.diff("1900-01-01", "2100-01-01"),
+            "diff_timeline": [
+                [[e.change, e.record.id, getattr(e.record, "revision", None)] for e in d.timeline()]
+                for d in [
+                    await graph.diff("1900-01-01", "2100-01-01"),
+                    await graph.diff("1900-01-01", "2100-01-01", entity="person:jane-doe"),
+                ]
+            ],
             "diff_entity": [
                 await graph.diff("1900-01-01", "2100-01-01", entity=eid)
                 for eid in ("Person:Jane Doe", "database:hydradb", "thing:nobody")

@@ -16,7 +16,7 @@ from ._serde import (
     decode_source_version,
     from_iso,
 )
-from .models import DecisionTrace, GraphDiff, Relation
+from .models import TIMELINE_CHANGES, Certification, DecisionTrace, GraphDiff, Relation, TimelineEvent
 from .resolution import decode_merges
 
 
@@ -29,6 +29,15 @@ def _nodes(runner: Any, ns: str, label: str) -> AsyncIterator[list[dict[str, Any
     @return (AsyncIterator[list[dict[str, Any]]]): each non-empty page of node properties.
     """
     return _ops._keyset(lambda after, limit: runner.match_nodes(ns, label, order_by="id", id_gt=after, limit=limit))
+
+
+def _own(relation: Relation) -> list[Certification]:
+    """The certifications made on or after this relation version was written, not copied from an earlier version.
+
+    @param relation (Relation): the relation version.
+    @return (list[Certification]): its own certifications.
+    """
+    return [c for c in relation.certifications if aware(relation.created_at) <= aware(c.at)]
 
 
 async def _relations(runner: Any, ns: str, within: Callable[[datetime | None], bool], result: GraphDiff) -> None:
@@ -57,7 +66,7 @@ async def _relations(runner: Any, ns: str, within: Callable[[datetime | None], b
                 previous = retired.get(key)
                 if previous is None or previous.revision < relation.revision:
                     retired[key] = relation
-            own = [c for c in relation.certifications if aware(relation.created_at) <= aware(c.at)]
+            own = _own(relation)
             if any(within(c.at) for c in own):
                 result.relations_certified.append(relation)
             if any(within(c.until) for c in own):
@@ -149,3 +158,40 @@ def _decision_entities(trace: DecisionTrace) -> set[str | None]:
     """
     steps = {eid for step in trace.steps for eid in (step.from_entity, step.to_entity)}
     return {trace.actor_entity, trace.outcome_entity, *trace.alternative_entities, *steps}
+
+
+def timeline(diff: GraphDiff) -> list[TimelineEvent]:
+    """The changes of a diff as one list of events, at the known time that put each in the window.
+
+    @param diff (GraphDiff): the diff, whole or scoped to one entity.
+    @return (list[TimelineEvent]): one event per list entry, ordered by time, then by TIMELINE_CHANGES, id, and
+        revision.
+    """
+
+    def first(stamps: Any) -> datetime | None:
+        return min((aware(s) for s in stamps if s is not None and diff.since < aware(s) <= diff.until), default=None)
+
+    def timed(records: list[Any], at: Callable[[Any], datetime | None]) -> list[tuple[datetime | None, Any]]:
+        return [(at(record), record) for record in records]
+
+    when = {
+        "entity_created": timed(diff.entities_created, lambda e: e.created_at),
+        "relation_added": timed(diff.relations_added, lambda r: r.created_at),
+        "relation_revised": timed(diff.relations_revised, lambda r: r.created_at),
+        "relation_retired": timed(diff.relations_retired, lambda r: r.invalidated_known_at),
+        "relation_certified": timed(diff.relations_certified, lambda r: first(c.at for c in _own(r))),
+        "relation_uncertified": timed(diff.relations_uncertified, lambda r: first(c.until for c in _own(r))),
+        "preference_added": timed(diff.preferences_added, lambda p: p.created_at),
+        "preference_revised": timed(diff.preferences_revised, lambda p: p.created_at),
+        "decision_created": timed(diff.decisions_created, lambda d: d.created_at),
+        "decision_updated": timed(diff.decisions_updated, lambda d: d.updated_at),
+        "entity_merged": timed(diff.entities_merged, lambda m: m.created_at),
+        "entity_unmerged": timed(diff.entities_unmerged, lambda m: m.reverted_at),
+        "source_version_added": timed(diff.source_versions_added, lambda v: v.created_at),
+    }
+    rank = {change: i for i, change in enumerate(TIMELINE_CHANGES)}
+    events = [
+        TimelineEvent(at=at, change=change, record=record) for change in TIMELINE_CHANGES for at, record in when[change]
+    ]
+    events.sort(key=lambda e: (aware(e.at), rank[e.change], e.record.id, getattr(e.record, "revision", 0)))
+    return events

@@ -149,6 +149,21 @@ describe("built CLI against Kuzu", () => {
     expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
     expect(anvil.relations_added!.map((r) => r.id)).toEqual([rel.id]);
     expect(anvil.decisions_created).toEqual([]);
+    const events = cli([...args, "--entity", "t:anvil", "--timeline", "--json"]).out as Array<{ change: string }>;
+    expect(events.map((e) => e.change)).toEqual([
+      "entity_created",
+      "relation_added",
+      "relation_certified",
+      "preference_added",
+    ]);
+    const lines = (cli([...args, "--entity", "t:anvil", "--timeline"]).out as string).trimEnd().split("\n");
+    expect(lines[1]).toBe("Note: Deletes and entity edits are not visible.");
+    expect(lines.slice(2).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
+      "entity_created t:anvil",
+      `relation_added ${rel.id} revision 1`,
+      `relation_certified ${rel.id} revision 1`,
+      `preference_added ${pref.id} revision 1`,
+    ]);
     const bad = cli([...args, "--entity", "anvil"]);
     expect(bad.code).toBe(2);
     expect(bad.err).toContain("entity id must be 'type:name'");
