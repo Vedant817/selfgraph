@@ -24,7 +24,7 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
-from .models import Stance, Status
+from .models import Stance, Status, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
@@ -244,12 +244,27 @@ async def _retrieve(graph, args):
     return _Text(result.context) if args.context_only else result
 
 
+def _timeline_line(event: TimelineEvent) -> str:
+    """One timeline event as a CLI line: its known time, change kind, record id, and revision when it has one.
+
+    @param event (TimelineEvent): the event.
+    @return (str): the line.
+    """
+    revision = getattr(event.record, "revision", None)
+    tail = "" if revision is None else f" revision {revision}"
+    return f"{event.at.isoformat()} {event.change} {event.record.id}{tail}"
+
+
 async def _diff(graph, args):
     result = await graph.diff(args.since, args.until, entity=args.entity)
+    events = result.timeline() if args.timeline else None
     if args.json:
-        return result
+        return result if events is None else events
     lines = [f"Changes ({result.since.isoformat()}, {result.until.isoformat()}]"]
     lines += [f"Note: {limitation}" for limitation in result.limitations]
+    if events is not None:
+        lines += [_timeline_line(e) for e in events]
+        return _Text("\n".join(lines))
     lines += [f"+ entity {e.id}" for e in result.entities_created]
     for mark, relations in (("+", result.relations_added), ("~", result.relations_revised)):
         lines += [
@@ -631,6 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
     diff.add_argument("--since", required=True, type=_time("since"), help="exclusive known-time lower bound (ISO 8601)")
     diff.add_argument("--until", type=_time("until"), help="inclusive known-time upper bound (ISO 8601; default now)")
     diff.add_argument("--entity", help="list only the changes that involve this entity id")
+    diff.add_argument("--timeline", action="store_true", help="list the changes as one time-ordered list of events")
     diff.add_argument("--json", action="store_true", help="print structured changes instead of a summary")
     diff.set_defaults(func=_diff)
 

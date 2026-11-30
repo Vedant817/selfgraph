@@ -116,6 +116,12 @@ it("graph_diff returns stored changes and validates the window", async () => {
   });
   expect(anvil.entities_created.map((e) => e.id)).toEqual(["tool:anvil"]);
   expect(await invalid("graph_diff", { since: "1900-01-01", entity: "anvil" })).toContain("entity id must be");
+  const timeline = await mcpOk<{ events: Array<{ change: string; record: { id: string } }>; limitations: string[] }>(
+    "graph_diff",
+    { since: "1900-01-01", entity: "tool:anvil", timeline: true },
+  );
+  expect(timeline.events.map((e) => [e.change, e.record.id])).toEqual([["entity_created", "tool:anvil"]]);
+  expect(Object.keys(timeline).sort()).toEqual(["events", "limitations", "since", "until"]);
 });
 
 describe("MCP run_cypher guard", () => {

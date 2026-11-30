@@ -305,6 +305,7 @@ Watch the property argument: `entities.update` and `preferences.update` take
 selfgraph diff --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z
 selfgraph diff --since 2026-01-01T00:00:00Z --json
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth
+selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth --timeline
 ```
 
 The default output lists one line per change: `+` for created entities, added
@@ -314,6 +315,9 @@ relations and preferences and updated decisions; `-` for retired relations (with
 A last line counts each list. `--json` returns the typed result as JSON.
 The known-time window is `(since, until]`; `until` defaults to now.
 `--entity ID` keeps only the changes that involve that entity
-([one entity](retrieval.md#one-entity)).
+([one entity](retrieval.md#one-entity)). `--timeline` prints one line per change
+in time order, `AT CHANGE ID` with ` revision N` for relations and preferences,
+in place of the grouped lines and counts; with `--json` it prints the events
+([timeline](retrieval.md#timeline)).
 Deletes and entity edits are not visible. JSON includes this note in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).

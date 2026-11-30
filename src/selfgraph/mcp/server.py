@@ -948,17 +948,27 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
     return to_jsonable(await g.maintenance.dedupe_relations(dry_run=dry_run))
 
 
-async def graph_diff(since: str, until: str | None = None, entity: str | None = None) -> dict[str, Any]:
+async def graph_diff(
+    since: str, until: str | None = None, entity: str | None = None, timeline: StrictBool = False
+) -> dict[str, Any]:
     """List the history stored in the known-time window (since, until]; deletes and entity edits are not visible.
-    entity keeps only the changes that involve that entity id, for what changed about it.
+    entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since,
+    until, events (each {at, change, record}, oldest first) and limitations instead of the lists.
 
     @param since (str): exclusive lower bound as an ISO 8601 known time.
     @param until (str | None): inclusive upper bound, or now.
     @param entity (str | None): keep only the changes that involve this entity id.
-    @return (dict[str, Any]): the change lists per kind, and limitations.
+    @param timeline (bool): return the changes as one time-ordered list of events.
+    @return (dict[str, Any]): the change lists per kind, or the events, and limitations.
     """
     g = await _graph_handle()
-    return to_jsonable(await g.diff(since, until, entity=entity))
+    result = await g.diff(since, until, entity=entity)
+    if not timeline:
+        return to_jsonable(result)
+    events = result.timeline()
+    return to_jsonable(
+        {"since": result.since, "until": result.until, "events": events, "limitations": result.limitations}
+    )
 
 
 TOOLS = [

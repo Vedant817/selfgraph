@@ -353,6 +353,28 @@ empty lists rather than an error.
 `source_versions_added` is empty, since a source version names no entity. The
 order and `limitations` are the same as for the whole diff.
 
+### Timeline
+
+`diff.timeline()` returns the same changes as one list of `TimelineEvent`,
+oldest first, so they read as a story. It works on any diff, with or without
+`entity`, and has one event per list entry, nothing added or dropped.
+
+```python
+d = await graph.diff("2026-11-01", entity="person:ann")
+for event in d.timeline():
+    print(event.at, event.change, event.record.id)
+```
+
+| Field | Holds |
+|-------|-------|
+| `at` | the known time that put the change in the window: the field in the table above, and for certifications the first `at` or `until` inside the window |
+| `change` | `entity_created`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, or `source_version_added` |
+| `record` | the record from the matching list, unchanged |
+
+Events are ordered by `at`, then by `change` in the order above, then id, then
+revision. It is built from the diff in memory, with no new reads. TypeScript
+uses `diffTimeline(diff)`.
+
 Each new relation or preference revision is listed. Reassertions count as
 revisions. One record can appear in several lists: a relation created, revised,
 and retired in the same window appears in all three, and a merge made and undone

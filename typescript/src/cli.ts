@@ -12,6 +12,7 @@ import {
 } from "@commander-js/extra-typings";
 
 import { SelfGraph } from "./client.js";
+import { diffTimeline } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
 import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "./install.js";
@@ -28,6 +29,7 @@ import {
   type JsonObject,
   Stance,
   Status,
+  type TimelineEvent,
 } from "./models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges } from "./ops.js";
@@ -135,6 +137,17 @@ const collect = (value: string, prev: string[]): string[] => [...prev, value];
 
 class Text {
   constructor(readonly text: string) {}
+}
+
+/**
+ * One timeline event as a CLI line: its known time, change kind, record id, and revision when it has one.
+ *
+ * @param event (TimelineEvent): the event.
+ * @return (string): the line.
+ */
+function timelineLine(event: TimelineEvent): string {
+  const tail = "revision" in event.record ? ` revision ${event.record.revision}` : "";
+  return `${toIso(event.at)} ${event.change} ${event.record.id}${tail}`;
 }
 
 /**
@@ -992,13 +1005,16 @@ export function buildParser(): Command<[], GlobalOptions> {
     .requiredOption("--since <iso>", "exclusive known-time lower bound (ISO 8601)", timeArg("since"))
     .option("--until <iso>", "inclusive known-time upper bound (ISO 8601; default now)", timeArg("until"))
     .option("--entity <id>", "list only the changes that involve this entity id")
+    .option("--timeline", "list the changes as one time-ordered list of events")
     .option("--json", "print structured changes instead of a summary")
     .action((o, cmd) =>
       emit(cmd, async (g) => {
         const result = await g.diff(o.since, o.until, { entity: o.entity });
-        if (o.json) return result;
+        const events = o.timeline ? diffTimeline(result) : null;
+        if (o.json) return events ?? result;
         const lines = [`Changes (${toIso(result.since)}, ${toIso(result.until)}]`];
         lines.push(...result.limitations.map((limitation) => `Note: ${limitation}`));
+        if (events !== null) return new Text([...lines, ...events.map(timelineLine)].join("\n"));
         for (const e of result.entities_created) lines.push(`+ entity ${e.id}`);
         for (const [mark, relations] of [
           ["+", result.relations_added],

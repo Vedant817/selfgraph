@@ -574,3 +574,73 @@ def test_diff_for_one_entity_on_the_cli_and_mcp(capsys):
         assert run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil")) == expected
         with pytest.raises(ValidationError, match="entity id must be 'type:name'"):
             run(server.graph_diff(start.isoformat(), entity="anvil"))
+
+
+def test_timeline_lists_every_change_once_in_time_order():
+    g = employment_graph("diff-timeline", contradiction="supersede")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Mergia Robert", "aliases": ["Mergia Bob"]}]}))
+    start = instant()
+    run(g.insert.facts({"entities": [{"type": "Tool", "name": "Anvil"}]}, source_id="doc"))
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    certified = run(g.relations.certify(acme.id, by="alice"))
+    run(g.relations.uncertify(acme.id))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex"))
+    pref = run(g.preferences.create("person:ann", "tool", "tool:anvil"))
+    decision = run(g.decisions.create("Pick a tool", actor_entity="person:ann"))
+    run(g.decisions.update(decision.id, summary="the anvil"))
+    [record] = run(g.insert.facts({"entities": [{"type": "Person", "name": "Mergia Bob"}]}, resolver="default")).merges
+    run(g.entities.unmerge(record.id))
+    end = instant()
+    d = run(g.diff(start, end))
+    events = d.timeline()
+    lists = d.model_dump(exclude={"since", "until", "limitations"})
+    assert len(events) == sum(len(items) for items in lists.values())
+    assert [e.at for e in events] == sorted(e.at for e in events)
+    assert all(start < e.at <= end for e in events)
+    changes = [(e.change, e.record.id) for e in events]
+    assert changes.index(("relation_added", acme.id)) < changes.index(("relation_certified", acme.id))
+    assert changes.index(("relation_uncertified", acme.id)) < changes.index(("relation_added", globex.id))
+    first_insert = [e.change for e in events if e.at == events[0].at]
+    assert first_insert == ["entity_created", "source_version_added"]
+    by_change = {(e.change, e.record.id): e.at for e in events}
+    assert by_change[("relation_certified", acme.id)] == certified.certifications[0].at
+    assert by_change[("relation_retired", acme.id)] == next(
+        r.invalidated_known_at for r in d.relations_retired if r.id == acme.id
+    )
+    assert by_change[("preference_added", pref.id)] == pref.created_at
+    assert by_change[("decision_updated", decision.id)] > by_change[("decision_created", decision.id)]
+    assert by_change[("entity_unmerged", record.id)] > by_change[("entity_merged", record.id)]
+    ann = run(g.diff(start, end, entity="person:ann")).timeline()
+    assert {e.change for e in ann} >= {"relation_added", "relation_retired", "preference_added", "decision_created"}
+    assert all(e.change != "source_version_added" for e in ann)
+    assert run(g.diff(end)).timeline() == []
+
+
+def test_timeline_on_the_cli_and_mcp(capsys):
+    from helpers import cli, mcp_session
+
+    from selfgraph.cli import build_parser, dispatch
+    from selfgraph.mcp import server
+    from selfgraph.runtime import to_jsonable
+
+    with mcp_session():
+        g = run(server._graph_handle())
+        start = instant()
+        create_entities(g, "Person:Ann", "Tool:Anvil")
+        rel = run(g.relations.create("person:ann", "USES", "tool:anvil"))
+        end = instant()
+        d = run(g.diff(start, end, entity="tool:anvil"))
+        flags = ["diff", "--since", start.isoformat(), "--until", end.isoformat(), "--entity", "tool:anvil"]
+        assert cli(g, [*flags, "--timeline", "--json"], capsys) == to_jsonable(d.timeline())
+        run(dispatch(g, build_parser().parse_args([*flags, "--timeline"])))
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[1] == "Note: Deletes and entity edits are not visible."
+        assert lines[2:] == [
+            f"{d.entities_created[0].created_at.isoformat()} entity_created tool:anvil",
+            f"{rel.created_at.isoformat()} relation_added {rel.id} revision 1",
+        ]
+        shown = run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil", timeline=True))
+        assert shown == to_jsonable(
+            {"since": d.since, "until": d.until, "events": d.timeline(), "limitations": d.limitations}
+        )
+        assert run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil")) == to_jsonable(d)

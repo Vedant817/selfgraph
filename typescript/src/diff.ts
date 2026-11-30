@@ -1,7 +1,15 @@
 import { comparePy } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
 import { L_ENTITY, L_MERGE, L_PROFILE, L_SOURCE_VERSION, L_TRACE } from "./labels.js";
-import type { DecisionTrace, GraphDiff, Relation } from "./models.js";
+import {
+  type Certification,
+  type DecisionTrace,
+  type GraphDiff,
+  type Relation,
+  TIMELINE_CHANGES,
+  type TimelineChange,
+  type TimelineEvent,
+} from "./models.js";
 import { decodeTraces, edgesAt, keyset, preferenceOf, relationOf } from "./ops.js";
 import type { GraphPrimitives, Props } from "./protocols.js";
 import { decodeMerges } from "./resolution.js";
@@ -9,6 +17,15 @@ import { decodeEntity, decodeSourceVersion } from "./serde.js";
 
 const order = (a: { id: string; revision: number }, b: { id: string; revision: number }): number =>
   comparePy(a.id, b.id) || a.revision - b.revision;
+
+/**
+ * The certifications made on or after this relation version was written, not copied from an earlier version.
+ *
+ * @param relation (Relation): the relation version.
+ * @return (Certification[]): its own certifications.
+ */
+const ownCertifications = (relation: Relation): Certification[] =>
+  relation.certifications.filter((c) => epochMicros(relation.created_at) <= epochMicros(c.at));
 
 /**
  * Page through every node of one label in id order.
@@ -55,7 +72,7 @@ async function relations(
         const previous = retired.get(key);
         if (!previous || previous.revision < relation.revision) retired.set(key, relation);
       }
-      const own = relation.certifications.filter((c) => epochMicros(relation.created_at) <= epochMicros(c.at));
+      const own = ownCertifications(relation);
       if (own.some((c) => within(c.at))) result.relations_certified.push(relation);
       if (own.some((c) => within(c.until))) result.relations_uncertified.push(relation);
     }
@@ -175,4 +192,42 @@ export function aboutEntity(result: GraphDiff, entityId: string): GraphDiff {
   result.entities_unmerged = result.entities_unmerged.filter(merge);
   result.source_versions_added = [];
   return result;
+}
+
+/**
+ * The changes of a diff as one list of events, at the known time that put each in the window.
+ *
+ * @param diff (GraphDiff): the diff, whole or scoped to one entity.
+ * @return (TimelineEvent[]): one event per list entry, ordered by time, then by TIMELINE_CHANGES, id, and revision.
+ */
+export function diffTimeline(diff: GraphDiff): TimelineEvent[] {
+  const within = (stamp: Date | null): boolean =>
+    stamp !== null && epochMicros(diff.since) < epochMicros(stamp) && epochMicros(stamp) <= epochMicros(diff.until);
+  const first = (stamps: Array<Date | null>): Date | null =>
+    stamps.filter(within).reduce<Date | null>((a, b) => (a === null || epochMicros(b!) < epochMicros(a) ? b : a), null);
+  const timed = <T extends TimelineEvent["record"]>(records: T[], at: (record: T) => Date | null) =>
+    records.map((record) => ({ at: at(record)!, record }));
+  const when: Record<TimelineChange, Array<Omit<TimelineEvent, "change">>> = {
+    entity_created: timed(diff.entities_created, (e) => e.created_at),
+    relation_added: timed(diff.relations_added, (r) => r.created_at),
+    relation_revised: timed(diff.relations_revised, (r) => r.created_at),
+    relation_retired: timed(diff.relations_retired, (r) => r.invalidated_known_at),
+    relation_certified: timed(diff.relations_certified, (r) => first(ownCertifications(r).map((c) => c.at))),
+    relation_uncertified: timed(diff.relations_uncertified, (r) => first(ownCertifications(r).map((c) => c.until))),
+    preference_added: timed(diff.preferences_added, (p) => p.created_at),
+    preference_revised: timed(diff.preferences_revised, (p) => p.created_at),
+    decision_created: timed(diff.decisions_created, (d) => d.created_at),
+    decision_updated: timed(diff.decisions_updated, (d) => d.updated_at),
+    entity_merged: timed(diff.entities_merged, (m) => m.created_at),
+    entity_unmerged: timed(diff.entities_unmerged, (m) => m.reverted_at),
+    source_version_added: timed(diff.source_versions_added, (v) => v.created_at),
+  };
+  const revision = (e: TimelineEvent): number => ("revision" in e.record ? e.record.revision : 0);
+  return TIMELINE_CHANGES.flatMap((change) => when[change].map((e) => ({ ...e, change }))).sort(
+    (a, b) =>
+      epochMicros(a.at) - epochMicros(b.at) ||
+      TIMELINE_CHANGES.indexOf(a.change) - TIMELINE_CHANGES.indexOf(b.change) ||
+      comparePy(a.record.id, b.record.id) ||
+      revision(a) - revision(b),
+  );
 }

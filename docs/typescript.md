@@ -68,6 +68,7 @@ unchanged.
 | `Schema.from_tables(tables, name="sales")` | `fromTables(tables, { name: "sales" })` |
 | `SelfGraph(store, level="light", max_tier="balanced", embedder=e)`, `graph.tiers` | `new SelfGraph(store, { level: "light", max_tier: "balanced", embedder: e })`, `graph.tiers` |
 | `schema.to_ossie()` | `toOssie(schema)` |
+| `(await graph.diff(since)).timeline()` | `diffTimeline(await graph.diff(since))` |
 | `graph.check_answerable(q, terms=[...])`, `graph.readiness()`, `graph.export_obsidian()` | `graph.checkAnswerable(q, { terms: [...] })`, `graph.readiness()`, `graph.exportObsidian()` |
 | `graph.relations.certify(id, by="hr")` | `graph.relations.certify(id, { by: "hr" })` |
 

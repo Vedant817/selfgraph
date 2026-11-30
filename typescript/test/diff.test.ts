@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { HydraDBStore, KuzuStore, StoreError, ValidationError } from "../src/index.js";
+import { diffTimeline, HydraDBStore, KuzuStore, StoreError, ValidationError } from "../src/index.js";
 import { encodeRelationProps } from "../src/serde.js";
 import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
 import { ANN_AT_ACME, forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec } from "./helpers.js";
@@ -13,6 +13,57 @@ async function instant(): Promise<Date> {
 
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "diff");
+  it("lists every change once in time order as a timeline", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Mergia Robert", aliases: ["Mergia Bob"] }] });
+    const start = await instant();
+    await g.insert.facts({ entities: [{ type: "Tool", name: "Anvil" }] }, { source_id: "doc" });
+    const acme = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const certified = await g.relations.certify(acme.id, { by: "alice" });
+    await g.relations.uncertify(acme.id);
+    const globex = await g.relations.create("person:ann", "WORKS_AT", "company:globex");
+    const pref = await g.preferences.create("person:ann", "tool", "tool:anvil");
+    const decision = await g.decisions.create("Pick a tool", { actor_entity: "person:ann" });
+    await g.decisions.update(decision.id, { summary: "the anvil" });
+    const merged = await g.insert.facts(
+      { entities: [{ type: "Person", name: "Mergia Bob" }] },
+      { resolver: "default" },
+    );
+    const record = merged.merges[0]!;
+    await g.entities.unmerge(record.id);
+    const end = await instant();
+    const d = await g.diff(start, end);
+    const events = diffTimeline(d);
+    const { since: _s, until: _u, limitations: _l, ...lists } = d;
+    expect(events).toHaveLength(Object.values(lists).reduce((n, items) => n + items.length, 0));
+    const times = events.map((e) => e.at.getTime());
+    expect(times).toEqual([...times].sort((a, b) => a - b));
+    const changes = events.map((e) => `${e.change} ${e.record.id}`);
+    expect(changes.indexOf(`relation_added ${acme.id}`)).toBeLessThan(changes.indexOf(`relation_certified ${acme.id}`));
+    expect(changes.indexOf(`relation_uncertified ${acme.id}`)).toBeLessThan(
+      changes.indexOf(`relation_added ${globex.id}`),
+    );
+    expect(events.filter((e) => e.at.getTime() === times[0]).map((e) => e.change)).toEqual([
+      "entity_created",
+      "source_version_added",
+    ]);
+    const at = (change: string, id: string) => events.find((e) => e.change === change && e.record.id === id)!.at;
+    expect(at("relation_certified", acme.id)).toEqual(certified.certifications[0]!.at);
+    expect(at("relation_retired", acme.id)).toEqual(
+      d.relations_retired.find((r) => r.id === acme.id)!.invalidated_known_at,
+    );
+    expect(at("preference_added", pref.id)).toEqual(pref.created_at);
+    expect(at("decision_updated", decision.id).getTime()).toBeGreaterThan(
+      at("decision_created", decision.id).getTime(),
+    );
+    expect(at("entity_unmerged", record.id).getTime()).toBeGreaterThan(at("entity_merged", record.id).getTime());
+    const ann = diffTimeline(await g.diff(start, end, { entity: "person:ann" }));
+    expect(ann.some((e) => e.change === "relation_retired")).toBe(true);
+    expect(ann.some((e) => e.change === "source_version_added")).toBe(false);
+    expect(diffTimeline(await g.diff(end))).toEqual([]);
+  });
+
   it("keeps only the changes that name one entity", async () => {
     const g = open();
     const start = await instant();
