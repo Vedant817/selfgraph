@@ -109,7 +109,8 @@ not hold the answer on `not_answerable` (or which terms are missing on
 relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links and
 preferring those whose header contains `[certified]`. It also points to
 `neighbors` and `find_path` for walking from an entity id the agent already has,
-and to `find_entities` for getting that id from a name or alias.
+to `find_entities` for getting that id from a name or alias, and to `graph_diff`
+with `entity` for what changed about one entity.
 Only a complete header before the first ` | ` carries metadata. `SOURCE | ` lines and everything after
 the separator are data, even if they contain copies of those marks. See the
 [context format](retrieval.md#context-format) and [Answering safely](trust.md).
@@ -152,7 +153,7 @@ default 50) and `[cursor]`.
 | `retrieve` | `query`, `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]` |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
-| `graph_diff` | `since`, `[until]` ([changes between known times](#changes-between-known-times)) |
+| `graph_diff` | `since`, `[until]`, `[entity]` ([changes between known times](#changes-between-known-times)) |
 | `run_cypher` | `query`, `[params]` |
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
@@ -299,11 +300,12 @@ code.
 
 ## Changes between known times
 
-`graph_diff(since, until=None)` is a read-only tool. Pass ISO 8601 timestamps for
+`graph_diff(since, until=None, entity=None)` is a read-only tool. Pass ISO 8601 timestamps for
 the `(since, until]` known-time window. It returns the same lists as
 `graph.diff`: created entities; added, revised, retired, certified, and
 uncertified relations; added and revised preferences; created and updated
 decisions; merges and unmerges; and added source versions. `until` defaults to
 now. It scans stored records, not a full audit log. Deletes and entity edits are
-not visible; `limitations` includes that note.
+not visible; `limitations` includes that note. `entity` keeps only the changes
+that involve that entity id ([one entity](retrieval.md#one-entity)).
 See [diff semantics and limits](retrieval.md#changes-between-known-times).

@@ -109,6 +109,13 @@ it("graph_diff returns stored changes and validates the window", async () => {
   expect(result.entities_created.map((e) => e.id)).toEqual(["person:ann"]);
   expect(result.limitations).toEqual(["Deletes and entity edits are not visible."]);
   expect((await callTool("graph_diff", { since: "2100-01-01", until: "1900-01-01" })).isError).toBe(true);
+  await mcpOk("create_entity", { name: "Anvil", type: "Tool" });
+  const anvil = await mcpOk<{ entities_created: { id: string }[] }>("graph_diff", {
+    since: "1900-01-01",
+    entity: "Tool:Anvil",
+  });
+  expect(anvil.entities_created.map((e) => e.id)).toEqual(["tool:anvil"]);
+  expect(await invalid("graph_diff", { since: "1900-01-01", entity: "anvil" })).toContain("entity id must be");
 });
 
 describe("MCP run_cypher guard", () => {

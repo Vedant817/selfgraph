@@ -10,7 +10,7 @@ from typing import Any
 
 from . import _ops, tiers
 from ._cypher_guard import check_cypher_limits
-from ._diff import graph_diff
+from ._diff import about_entity, graph_diff
 from ._export import obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_TRACE, aware, now
@@ -533,11 +533,14 @@ class SelfGraph:
         await self._ensure_ready()
         return await _find_path(self, from_id, to_id, max_depth=max_depth, direction=direction, types=follow, as_of=at)
 
-    async def diff(self, since: datetime | str, until: datetime | str | None = None) -> GraphDiff:
+    async def diff(
+        self, since: datetime | str, until: datetime | str | None = None, *, entity: str | None = None
+    ) -> GraphDiff:
         """List the history stored in the known-time window (since, until], defaulting until to now.
 
         @param since (datetime | str): exclusive lower bound, naive times read as UTC.
         @param until (datetime | str | None): inclusive upper bound, or now.
+        @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
         @return (GraphDiff): the change lists per kind: entities, relations, certifications, and history.
         """
         start = _ops.parse_time(since, "since")
@@ -548,7 +551,9 @@ class SelfGraph:
         end = now() if end is None else aware(end)
         if end < start:
             raise ValidationError("until must be at or after since")
-        return await graph_diff(await self._reader(), self.namespace, start, end)
+        eid = None if entity is None else canonical_entity_id(entity)
+        result = await graph_diff(await self._reader(), self.namespace, start, end)
+        return result if eid is None else about_entity(result, eid)
 
     async def readiness(self) -> Readiness:
         """Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts

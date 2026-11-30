@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { HydraDBStore, KuzuStore, StoreError, ValidationError } from "../src/index.js";
 import { encodeRelationProps } from "../src/serde.js";
 import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
-import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+import { ANN_AT_ACME, forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec } from "./helpers.js";
 
 async function instant(): Promise<Date> {
   await new Promise((r) => setTimeout(r, 10));
@@ -13,6 +13,74 @@ async function instant(): Promise<Date> {
 
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "diff");
+  it("keeps only the changes that name one entity", async () => {
+    const g = open();
+    const start = await instant();
+    for (const [name, type] of [
+      ["Ann", "Person"],
+      ["Bob", "Person"],
+      ["Anvil", "Tool"],
+      ["Hammer", "Tool"],
+    ]) {
+      await g.entities.create(name!, type!);
+    }
+    const uses = await g.relations.create("person:ann", "USES", "tool:anvil");
+    await g.relations.create("person:bob", "USES", "tool:hammer");
+    await g.relations.certify(uses.id, { by: "alice" });
+    const about = await g.preferences.create("person:bob", "tool", "tool:hammer", { about_entity: "person:ann" });
+    const anvil = await g.preferences.create("person:bob", "tool", "tool:anvil");
+    const stepped = await g.decisions.create("Ann's tool", { steps: [uses.id] });
+    const weighed = await g.decisions.create("Bob's pick", {
+      actor_entity: "person:bob",
+      alternative_entities: ["person:ann"],
+    });
+    await g.decisions.create("Bob alone", { actor_entity: "person:bob" });
+    await g.insert.facts({ entities: [{ type: "Tool", name: "Saw" }] }, { source_id: "doc" });
+    const end = await instant();
+    const full = await g.diff(start, end);
+    const ann = await g.diff(start, end, { entity: "Person:Ann" });
+    expect(ann.entities_created.map((e) => e.id)).toEqual(["person:ann"]);
+    expect(ann.relations_added.map((r) => r.id)).toEqual([uses.id]);
+    expect(ann.relations_certified.map((r) => r.id)).toEqual([uses.id]);
+    expect(ann.preferences_added.map((p) => p.id)).toEqual([about.id]);
+    expect(ann.decisions_created.map((t) => t.id)).toEqual(
+      full.decisions_created.map((t) => t.id).filter((id) => [stepped.id, weighed.id].includes(id)),
+    );
+    expect(full.source_versions_added).not.toEqual([]);
+    expect(ann.source_versions_added).toEqual([]);
+    expect(ann.limitations).toEqual(full.limitations);
+    expect((await g.diff(start, end, { entity: "tool:anvil" })).preferences_added.map((p) => p.id)).toEqual([anvil.id]);
+    const nobody = await g.diff(start, end, { entity: "thing:nobody" });
+    expect([nobody.entities_created, nobody.relations_added, nobody.decisions_created]).toEqual([[], [], []]);
+    await expect(g.diff(start, end, { entity: "nobody" })).rejects.toThrow("entity id must be 'type:name'");
+    await expect(g.diff(start, end, { who: "x" } as never)).rejects.toThrow(ValidationError);
+  });
+
+  it("lists one entity's retirements and merges", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Mergia Robert", aliases: ["Mergia Bob"] }] });
+    const start = await instant();
+    const acme = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const globex = await g.relations.create("person:ann", "WORKS_AT", "company:globex");
+    const merged = await g.insert.facts(
+      { entities: [{ type: "Person", name: "Mergia Bob" }] },
+      { resolver: "default" },
+    );
+    const record = merged.merges[0]!;
+    await g.entities.unmerge(record.id);
+    const end = await instant();
+    const left = await g.diff(start, end, { entity: "company:acme" });
+    expect(left.relations_added.map((r) => r.id)).toEqual([acme.id]);
+    expect(left.relations_retired.map((r) => r.id)).toEqual([acme.id]);
+    const joined = await g.diff(start, end, { entity: "company:globex" });
+    expect([joined.relations_added.map((r) => r.id), joined.relations_retired]).toEqual([[globex.id], []]);
+    const bob = await g.diff(start, end, { entity: "person:mergia-bob" });
+    expect(bob.entities_merged.map((m) => m.id)).toEqual([record.id]);
+    expect(bob.entities_unmerged.map((m) => m.id)).toEqual([record.id]);
+    expect((await g.diff(start, end, { entity: "person:ann" })).entities_merged).toEqual([]);
+  });
+
   it("lists preference, decision, merge, unmerge, and source history", async () => {
     const g = open();
     await g.entities.create("Ann", "Person");

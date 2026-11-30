@@ -16,7 +16,7 @@ from ._serde import (
     decode_source_version,
     from_iso,
 )
-from .models import GraphDiff, Relation
+from .models import DecisionTrace, GraphDiff, Relation
 from .resolution import decode_merges
 
 
@@ -113,3 +113,39 @@ async def graph_diff(runner: Any, ns: str, since: datetime, until: datetime) -> 
         versions.sort(key=lambda v: (v.id, v.revision))
     result.entities_created.sort(key=lambda e: e.id)
     return result
+
+
+def about_entity(result: GraphDiff, entity_id: str) -> GraphDiff:
+    """Keep only the changes in a diff that involve one entity, dropping source versions, which name no entity.
+
+    @param result (GraphDiff): the diff of the whole namespace, filtered in place.
+    @param entity_id (str): the canonical entity id.
+    @return (GraphDiff): the same diff, holding only the entity's own creation and the relations, preferences,
+        decisions, and merges that name it.
+    """
+    result.entities_created = [e for e in result.entities_created if e.id == entity_id]
+    for name in ("added", "retired", "revised", "certified", "uncertified"):
+        key = f"relations_{name}"
+        setattr(result, key, [r for r in getattr(result, key) if entity_id in (r.from_entity, r.to_entity)])
+    for name in ("added", "revised"):
+        key = f"preferences_{name}"
+        named = [p for p in getattr(result, key) if entity_id in (p.subject_entity, p.value_entity, p.about_entity)]
+        setattr(result, key, named)
+    for name in ("created", "updated"):
+        key = f"decisions_{name}"
+        setattr(result, key, [d for d in getattr(result, key) if entity_id in _decision_entities(d)])
+    for name in ("merged", "unmerged"):
+        key = f"entities_{name}"
+        setattr(result, key, [m for m in getattr(result, key) if entity_id in (m.survivor_id, m.absorbed_id)])
+    result.source_versions_added = []
+    return result
+
+
+def _decision_entities(trace: DecisionTrace) -> set[str | None]:
+    """The entities a decision trace names: its actor, outcome, alternatives, and the endpoints of its steps.
+
+    @param trace (DecisionTrace): the decision trace.
+    @return (set[str | None]): the entity ids, with None for an unset actor or outcome.
+    """
+    steps = {eid for step in trace.steps for eid in (step.from_entity, step.to_entity)}
+    return {trace.actor_entity, trace.outcome_entity, *trace.alternative_entities, *steps}

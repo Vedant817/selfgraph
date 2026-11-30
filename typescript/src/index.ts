@@ -7,7 +7,13 @@ export {
   setTokenizer,
   type Tokenizer,
 } from "./chunking.js";
-export { buildGraph, type CheckAnswerableOptions, SelfGraph, type SelfGraphOptions } from "./client.js";
+export {
+  buildGraph,
+  type CheckAnswerableOptions,
+  type DiffOptions,
+  SelfGraph,
+  type SelfGraphOptions,
+} from "./client.js";
 export {
   ConflictError,
   type ErrorCode,

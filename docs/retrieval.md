@@ -335,6 +335,24 @@ now; naive times mean UTC.
 A `SourceVersion` holds the stored `id`, `source_id`, `media_type`, `metadata`,
 `event_time`, and `created_at` of one version of a source.
 
+### One entity
+
+`entity="service:auth"` keeps only the changes that involve that entity, for
+what changed about it. The id is canonicalized like `neighbors`, so
+`Service:Auth` works. An id with no history, or one that was deleted, gives
+empty lists rather than an error.
+
+| List | Kept when the entity is |
+|------|-------------------------|
+| `entities_created` | the entity |
+| `relations_*` | `from_entity` or `to_entity` |
+| `preferences_*` | `subject_entity`, `value_entity`, or `about_entity` |
+| `decisions_*` | `actor_entity`, `outcome_entity`, an alternative, or an endpoint of a step |
+| `entities_merged`, `entities_unmerged` | `survivor_id` or `absorbed_id` |
+
+`source_versions_added` is empty, since a source version names no entity. The
+order and `limitations` are the same as for the whole diff.
+
 Each new relation or preference revision is listed. Reassertions count as
 revisions. One record can appear in several lists: a relation created, revised,
 and retired in the same window appears in all three, and a merge made and undone
@@ -353,4 +371,4 @@ and overwritten retirement history cannot be recovered.
 A delete-triggered restoration is visible as a new relation revision, but the
 deleted record and the deletion event are not.
 Returned records reflect their stored values, not their historical values.
-TypeScript uses `await graph.diff(since, until)`. Both SDKs return the same fields.
+TypeScript uses `await graph.diff(since, until, { entity })`. Both SDKs return the same fields.

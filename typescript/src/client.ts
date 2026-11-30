@@ -1,8 +1,9 @@
 import { contradictionTier, GraphAccess, seedTier } from "./access.js";
-import { graphDiff } from "./diff.js";
+import { aboutEntity, graphDiff } from "./diff.js";
 import { needsLlm, StoreError, ValidationError } from "./errors.js";
 import { obsidianVault } from "./export.js";
 import { checkPrompts } from "./extraction/prompts.js";
+import { canonicalEntityId } from "./ids.js";
 import { Insert } from "./insert.js";
 import { checkCypherLimits } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
@@ -75,6 +76,11 @@ export interface CheckAnswerableOptions {
 }
 
 const LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the missing terms ask about";
+export interface DiffOptions {
+  entity?: string | null;
+}
+
+const DIFF_KEYS = keysOf<DiffOptions>({ entity: true });
 const ANSWERABLE_KEYS = keysOf<CheckAnswerableOptions>({ terms: true, as_of: true, known_at: true, depth: true });
 
 export interface SelfGraphOptions {
@@ -273,14 +279,18 @@ export class SelfGraph {
    *
    * @param since (DateTimeInput): exclusive lower bound, with no offset read as UTC.
    * @param until (DateTimeInput | null): inclusive upper bound, or now.
+   * @param options (DiffOptions): entity, to keep only the changes that involve this entity id.
    * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added and revised; decisions created and updated; merges and unmerges; source versions added.
    */
-  async diff(since: DateTimeInput, until?: DateTimeInput | null): Promise<GraphDiff> {
+  async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
+    checkOptions("diff", options, DIFF_KEYS);
     const start = parseTime(since, "since");
     const end = parseTime(until, "until") ?? new Date();
     if (start === null) throw new ValidationError("since is required");
     if (epochMicros(end) < epochMicros(start)) throw new ValidationError("until must be at or after since");
-    return this.graph.read((runner, ns) => graphDiff(runner, ns, start, end));
+    const eid = options.entity == null ? null : canonicalEntityId(options.entity);
+    const result = await this.graph.read((runner, ns) => graphDiff(runner, ns, start, end));
+    return eid === null ? result : aboutEntity(result, eid);
   }
 
   /**
