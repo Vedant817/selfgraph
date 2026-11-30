@@ -29,6 +29,10 @@ def reached(result):
     return [(n.entity.id, n.distance) for n in result.neighbors]
 
 
+def steps(result):
+    return [(s.relation.id, s.direction, s.entity.id) for s in result.steps]
+
+
 def test_neighbors_by_depth_and_direction():
     g = graph()
     one = run(g.neighbors("thing:a"))
@@ -63,6 +67,37 @@ def test_limit_keeps_the_nearest_and_reports_truncation():
     assert whole.truncated is False
 
 
+def test_shortest_path_breaks_ties_on_the_lowest_ids():
+    g = graph()
+    path = run(g.find_path("thing:f", "thing:e"))
+    assert path.found is True
+    assert (path.start.id, path.end.id) == ("thing:f", "thing:e")
+    assert steps(path) == [
+        ("relation:fa", "out", "thing:a"),
+        ("relation:ab", "out", "thing:b"),
+        ("relation:bd", "out", "thing:d"),
+        ("relation:de", "out", "thing:e"),
+    ]
+    back = run(g.find_path("thing:e", "thing:f"))
+    assert [s.direction for s in back.steps] == ["in"] * 4
+    assert [s.entity.id for s in back.steps] == ["thing:d", "thing:b", "thing:a", "thing:f"]
+    same = run(g.find_path("thing:a", "thing:a"))
+    assert (same.found, same.steps) == (True, [])
+
+
+def test_no_path_within_the_bounds():
+    g = graph()
+    run(g.entities.create("Island", "Thing"))
+    for result in (
+        run(g.find_path("thing:a", "thing:island")),
+        run(g.find_path("thing:e", "thing:a", direction="out")),
+        run(g.find_path("thing:f", "thing:e", max_depth=3)),
+        run(g.find_path("thing:f", "thing:e", types=["OWNS"])),
+    ):
+        assert (result.found, result.steps) == (False, [])
+    assert run(g.find_path("thing:e", "thing:f", direction="in")).found is True
+
+
 def test_as_of_walks_the_relations_valid_then():
     g = employment_graph("nav", contradiction="supersede")
     run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
@@ -73,14 +108,22 @@ def test_as_of_walks_the_relations_valid_then():
     assert reached(run(g.neighbors("person:ann", as_of=after))) == [("company:globex", 1)]
     assert reached(run(g.neighbors("person:ann"))) == [("company:globex", 1)]
     assert reached(run(g.neighbors("person:ann", known_at=before))) == [("company:acme", 1)]
+    assert run(g.find_path("person:ann", "company:acme", as_of=before)).found is True
+    assert run(g.find_path("person:ann", "company:acme", as_of=after)).found is False
+    assert run(g.find_path("person:ann", "company:acme")).found is False
 
 
 def test_missing_and_deleted_entities():
     g = graph()
     with pytest.raises(NotFoundError, match="Entity 'thing:zed' does not exist"):
         run(g.neighbors("thing:zed"))
+    with pytest.raises(NotFoundError, match="Entity 'thing:zed' does not exist"):
+        run(g.find_path("thing:zed", "thing:a"))
+    with pytest.raises(NotFoundError, match="Entity 'thing:zed' does not exist"):
+        run(g.find_path("thing:a", "thing:zed"))
     run(g.entities.delete("thing:d"))
     assert reached(run(g.neighbors("thing:b", depth=4, direction="out"))) == []
+    assert run(g.find_path("thing:a", "thing:e")).found is False
     with pytest.raises(NotFoundError):
         run(g.neighbors("thing:d"))
 
@@ -95,6 +138,8 @@ def test_arguments_are_validated():
         (g.neighbors("thing:a", types=[]), "types must name at least one relation type"),
         (g.neighbors("thing:a", limit=0), "limit must be >= 1, got 0"),
         (g.neighbors("a"), "entity id must be 'type:name'"),
+        (g.find_path("thing:a", "thing:b", max_depth=5), "max_depth must be between 1 and 4, got 5"),
+        (g.find_path("thing:a", "thing:b", as_of="soon"), "invalid as_of"),
     ):
         with pytest.raises(ValidationError, match=message):
             run(call)
@@ -104,9 +149,10 @@ def test_sync_client_navigates():
     with SyncSelfGraph(make_store(), namespace=unique_ns("nav-sync")) as g:
         g.insert.facts(facts())
         assert [n.entity.id for n in g.neighbors("thing:d", direction="in").neighbors] == ["thing:b", "thing:c"]
+        assert g.find_path("thing:a", "thing:d").steps[0].entity.id == "thing:b"
 
 
-def test_cli_neighbors(capsys, tmp_path):
+def test_cli_neighbors_and_path(capsys, tmp_path):
     g = graph()
     near = cli(g, ["neighbors", "thing:a", "--depth", "2", "--direction", "out", "--type", "links"], capsys)
     assert [(n["entity"]["id"], n["distance"]) for n in near["neighbors"]] == [
@@ -116,18 +162,29 @@ def test_cli_neighbors(capsys, tmp_path):
     ]
     assert near["truncated"] is False
     assert cli(g, ["neighbors", "thing:a", "--depth", "4", "--limit", "1"], capsys)["truncated"] is True
+    path = cli(g, ["path", "thing:a", "thing:e", "--max-depth", "3", "--direction", "both"], capsys)
+    assert [(s["relation"]["id"], s["direction"]) for s in path["steps"]] == [
+        ("relation:ab", "out"),
+        ("relation:bd", "out"),
+        ("relation:de", "out"),
+    ]
+    short = cli(g, ["path", "thing:a", "thing:e", "--max-depth", "2"], capsys)
+    assert (short["end"]["id"], short["found"], short["steps"]) == ("thing:e", False, [])
     assert kuzu_main(tmp_path, "neighbors", "thing:zed") == 1
     assert "error[not_found]: Entity 'thing:zed' does not exist" in capsys.readouterr().err
-    assert kuzu_main(tmp_path, "neighbors", "thing:a", "--depth", "9") == 2
-    assert "depth must be between 1 and 4, got 9" in capsys.readouterr().err
+    assert kuzu_main(tmp_path, "path", "thing:a", "thing:b", "--max-depth", "9") == 2
+    assert "max_depth must be between 1 and 4, got 9" in capsys.readouterr().err
 
 
-def test_mcp_neighbors():
+def test_mcp_neighbors_and_find_path():
     with mcp_session("nav-mcp") as srv:
         run(srv.insert_facts(facts()))
         near = run(srv.neighbors("thing:a", depth=2, direction="in"))
         assert [n["entity"]["id"] for n in near["neighbors"]] == ["thing:f"]
+        path = run(srv.find_path("thing:f", "thing:d", types=["LINKS"], max_depth=3))
+        assert [s["entity"]["id"] for s in path["steps"]] == ["thing:a", "thing:b", "thing:d"]
+        assert run(srv.find_path("thing:d", "thing:f", direction="out"))["found"] is False
         with pytest.raises(NotFoundError):
             run(srv.neighbors("thing:zed"))
         with pytest.raises(ValidationError, match="invalid known_at"):
-            run(srv.neighbors("thing:a", known_at="later"))
+            run(srv.find_path("thing:a", "thing:b", known_at="later"))

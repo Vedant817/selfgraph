@@ -25,6 +25,7 @@ import type {
   Entity,
   JsonObject,
   NeighborsResult,
+  PathResult,
   Preference,
   Relation,
   RetrievalResult,
@@ -1328,6 +1329,8 @@ export const MAX_DEPTH = 4;
 
 export const NEIGHBORS_DEFAULTS = { depth: 1, direction: "both", limit: 100 } as const;
 
+export const PATH_DEFAULTS = { max_depth: MAX_DEPTH, direction: "both" } as const;
+
 export interface NeighborsOptions {
   depth?: number;
   direction?: Direction | null;
@@ -1346,8 +1349,26 @@ const NEIGHBORS_KEYS = keysOf<NeighborsOptions>({
   known_at: true,
 });
 
+export interface FindPathOptions {
+  max_depth?: number;
+  direction?: Direction | null;
+  types?: readonly string[] | null;
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
+}
+
+const PATH_KEYS = keysOf<FindPathOptions>({
+  max_depth: true,
+  direction: true,
+  types: true,
+  as_of: true,
+  known_at: true,
+});
+
+type Step = [Relation, "out" | "in", string];
+
 /**
- * Validate the hop bound of neighbors.
+ * Validate the hop bound of neighbors or findPath.
  *
  * @param name (string): the argument name, for the message.
  * @param value (unknown): the hop bound.
@@ -1501,6 +1522,160 @@ export async function listNeighbors(
       neighbors: rest.map((entity) => ({ entity, distance: dist.get(entity.id)! })),
       relations: within(walked.values(), dist).sort((a, b) => comparePy(a.id, b.id)),
       truncated,
+    };
+  });
+}
+
+/**
+ * Pick the shortest path two meeting searches found, taking the lowest entity id, then relation id, at each step.
+ *
+ * @param source (string): the start entity id.
+ * @param reached ([Map<string, number>, Map<string, number>]): each entity's distance from the start and from the end.
+ * @param hops ([number, number]): how many levels the search from each end walked.
+ * @param relations (Map<string, Relation>): every relation the searches followed, by id.
+ * @param direction (Direction): the way the path travels: "out", "in", or "both".
+ * @return (Step[]): each step's relation, "out" or "in", and the entity it reaches.
+ */
+function trace(
+  source: string,
+  reached: [Map<string, number>, Map<string, number>],
+  hops: [number, number],
+  relations: Map<string, Relation>,
+  direction: Direction,
+): Step[] {
+  const [forward, backward] = reached;
+  const middle = hops[0];
+  const length = hops[0] + hops[1];
+  const travel = new Map<string, Array<[string, Relation, "out" | "in"]>>();
+  const add = (from: string, to: string, rel: Relation, way: "out" | "in") => {
+    const list = travel.get(from) ?? [];
+    list.push([to, rel, way]);
+    travel.set(from, list);
+  };
+  for (const rel of relations.values()) {
+    if (direction !== "in") add(rel.from_entity, rel.to_entity, rel, "out");
+    if (direction !== "out") add(rel.to_entity, rel.from_entity, rel, "in");
+  }
+  const atLevel = (d: number) => [...forward].filter(([, x]) => x === d).map(([n]) => n);
+  const onPath = new Map([[middle, new Set(atLevel(middle).filter((n) => backward.get(n) === hops[1]))]]);
+  for (let i = middle - 1; i >= 0; i--) {
+    const after = onPath.get(i + 1) ?? new Set<string>();
+    onPath.set(i, new Set(atLevel(i).filter((n) => (travel.get(n) ?? []).some(([o]) => after.has(o)))));
+  }
+  const fits = (node: string, position: number): boolean =>
+    position <= middle ? (onPath.get(position)?.has(node) ?? false) : backward.get(node) === length - position;
+  const path: Step[] = [];
+  let node = source;
+  for (let position = 1; position <= length; position++) {
+    let best: [string, Relation, "out" | "in"] | undefined;
+    for (const choice of travel.get(node) ?? []) {
+      if (!fits(choice[0], position)) continue;
+      const order = best === undefined ? -1 : comparePy(choice[0], best[0]) || comparePy(choice[1].id, best[1].id);
+      if (order < 0) best = choice;
+    }
+    const [next, rel, way] = best!;
+    path.push([rel, way, next]);
+    node = next;
+  }
+  return path;
+}
+
+/**
+ * Find a shortest path by searching from both ends a whole level at a time, growing the smaller frontier.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param source (string): the start entity id.
+ * @param target (string): the end entity id.
+ * @param maxDepth (number): the most hops.
+ * @param direction (Direction): the way the path travels: "out", "in", or "both".
+ * @param types (Set<string> | null): the relation types to follow, or null for every type.
+ * @param asOf (AsOf | null): read the relations valid at this time instead of the current ones.
+ * @return (Step[] | null): the steps, or null when no path is that short.
+ */
+async function shortest(
+  store: GraphPrimitives,
+  ns: string,
+  source: string,
+  target: string,
+  maxDepth: number,
+  direction: Direction,
+  types: Set<string> | null,
+  asOf: ops.AsOf | null,
+): Promise<Step[] | null> {
+  if (source === target) return [];
+  const reached: [Map<string, number>, Map<string, number>] = [new Map([[source, 0]]), new Map([[target, 0]])];
+  const frontier: [string[], string[]] = [[source], [target]];
+  const back: Direction = direction === "out" ? "in" : direction === "in" ? "out" : direction;
+  const hops: [number, number] = [0, 0];
+  const relations = new Map<string, Relation>();
+  while (hops[0] + hops[1] < maxDepth && frontier[0].length && frontier[1].length) {
+    const side = frontier[0].length <= frontier[1].length ? 0 : 1;
+    const seen = reached[side];
+    const other = reached[side === 0 ? 1 : 0];
+    hops[side] += 1;
+    const adjacency = await neighbors(store, ns, frontier[side], asOf);
+    const following: string[] = [];
+    for (const node of frontier[side]) {
+      for (const [rel, next] of steps(adjacency.get(node) ?? [], node, side === 0 ? direction : back, types)) {
+        relations.set(rel.id, rel);
+        if (!seen.has(next)) {
+          seen.set(next, hops[side]);
+          following.push(next);
+        }
+      }
+    }
+    frontier[side] = following;
+    if (following.some((n) => other.has(n))) return trace(source, reached, hops, relations, direction);
+  }
+  return null;
+}
+
+/**
+ * Find one shortest path between two entities over current relations, or the versions valid at as_of. Among paths of the same length, the one with the lowest entity id, then relation id, at each step wins.
+ *
+ * @param graph (GraphAccess): the graph to read.
+ * @param fromId (string): the entity the path starts at.
+ * @param toId (string): the entity it ends at.
+ * @param options (FindPathOptions): max_depth (1 to 4, default 4), direction ("both", the default, walks relations either way, "out" only the way they point, "in" only against), types (the relation types to follow), as_of, and known_at.
+ * @return (PathResult): the ends, whether a path was found, and its steps; throws NotFoundError when an end does not exist.
+ */
+export async function findPath(
+  graph: GraphAccess,
+  fromId: string,
+  toId: string,
+  options: FindPathOptions = {},
+): Promise<PathResult> {
+  checkOptions("find_path", options, PATH_KEYS);
+  const source = canonicalEntityId(fromId);
+  const target = canonicalEntityId(toId);
+  const maxDepth = options.max_depth ?? PATH_DEFAULTS.max_depth;
+  requireHops("max_depth", maxDepth);
+  const direction = options.direction ?? PATH_DEFAULTS.direction;
+  const types = followed(direction, options.types ?? null, graph.schema);
+  const asOf = ops.parseAsOf(options.as_of, options.known_at);
+  return graph.read(async (store, ns) => {
+    const start = await endpoint(store, ns, source);
+    const end = await endpoint(store, ns, target);
+    const path = await shortest(store, ns, start.id, end.id, maxDepth, direction, types, asOf);
+    const known = new Map([
+      [start.id, start],
+      [end.id, end],
+    ]);
+    await load(
+      store,
+      ns,
+      known,
+      (path ?? []).map(([, , eid]) => eid),
+    );
+    let entities = [...known.values()];
+    if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+    const found = new Map(entities.map((e) => [e.id, e]));
+    return {
+      start: found.get(start.id)!,
+      end: found.get(end.id)!,
+      found: path !== null,
+      steps: (path ?? []).map(([relation, way, eid]) => ({ relation, direction: way, entity: found.get(eid)! })),
     };
   });
 }

@@ -34,7 +34,14 @@ import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges
 import { dumps } from "./output.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
-import { DIRECTIONS, MAX_DEPTH, NEIGHBORS_DEFAULTS, RETRIEVE_DEFAULTS, STRATEGIES } from "./retrieval.js";
+import {
+  DIRECTIONS,
+  MAX_DEPTH,
+  NEIGHBORS_DEFAULTS,
+  PATH_DEFAULTS,
+  RETRIEVE_DEFAULTS,
+  STRATEGIES,
+} from "./retrieval.js";
 import {
   bindParams,
   checkedCypher,
@@ -1076,6 +1083,25 @@ export function buildParser(): Command<[], GlobalOptions> {
           direction: o.direction,
           types: listOrNull(o.type),
           limit: o.limit,
+          as_of: o.asOf,
+          known_at: o.knownAt,
+        }),
+      ),
+    );
+  program
+    .command("path <FROM> <TO>")
+    .description("find one shortest path between two entities")
+    .option("--max-depth <n>", `most hops, 1 to ${MAX_DEPTH}`, intArg("--max-depth"), PATH_DEFAULTS.max_depth)
+    .addOption(directionOption())
+    .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
+    .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .action((fromId, toId, o, cmd) =>
+      emit(cmd, (g) =>
+        g.findPath(fromId, toId, {
+          max_depth: o.maxDepth,
+          direction: o.direction,
+          types: listOrNull(o.type),
           as_of: o.asOf,
           known_at: o.knownAt,
         }),

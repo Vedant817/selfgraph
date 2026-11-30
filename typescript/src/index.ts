@@ -68,6 +68,8 @@ export {
   type ParsedLLMConfig,
   type ParsedPreferenceInput,
   type ParsedRelationInput,
+  type PathResult,
+  type PathStep,
   type Preference,
   PreferenceInput,
   PromptTemplate,
@@ -127,7 +129,7 @@ export type {
   RelationListOptions,
   RelationUpdateOptions,
 } from "./resources/index.js";
-export type { Direction, NeighborsOptions, RetrieveOptions, Strategy } from "./retrieval.js";
+export type { Direction, FindPathOptions, NeighborsOptions, RetrieveOptions, Strategy } from "./retrieval.js";
 export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";
 export {
   type ContradictionMode,

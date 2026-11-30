@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { type NeighborsResult, NotFoundError, type SelfGraph, ValidationError } from "../src/index.js";
+import { type NeighborsResult, NotFoundError, type PathResult, type SelfGraph, ValidationError } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const LINKS = ["ab", "ac", "bd", "cd", "de", "fa"];
@@ -19,6 +19,7 @@ const NAV_FACTS = {
 };
 
 const reached = (result: NeighborsResult) => result.neighbors.map((n) => [n.entity.id, n.distance]);
+const steps = (result: PathResult) => result.steps.map((s) => [s.relation.id, s.direction, s.entity.id]);
 
 async function instant(): Promise<Date> {
   await new Promise((r) => setTimeout(r, 10));
@@ -84,6 +85,37 @@ function suite(spec: StoreSpec): void {
     expect(whole.truncated).toBe(false);
   });
 
+  it("finds the shortest path with ties broken on the lowest ids", async () => {
+    const g = await graph();
+    const path = await g.findPath("thing:f", "thing:e");
+    expect([path.found, path.start.id, path.end.id]).toEqual([true, "thing:f", "thing:e"]);
+    expect(steps(path)).toEqual([
+      ["relation:fa", "out", "thing:a"],
+      ["relation:ab", "out", "thing:b"],
+      ["relation:bd", "out", "thing:d"],
+      ["relation:de", "out", "thing:e"],
+    ]);
+    const back = await g.findPath("thing:e", "thing:f");
+    expect(back.steps.map((s) => s.direction)).toEqual(["in", "in", "in", "in"]);
+    expect(back.steps.map((s) => s.entity.id)).toEqual(["thing:d", "thing:b", "thing:a", "thing:f"]);
+    const same = await g.findPath("thing:a", "thing:a");
+    expect([same.found, same.steps]).toEqual([true, []]);
+  });
+
+  it("reports no path within the bounds", async () => {
+    const g = await graph();
+    await g.entities.create("Island", "Thing");
+    for (const result of [
+      await g.findPath("thing:a", "thing:island"),
+      await g.findPath("thing:e", "thing:a", { direction: "out" }),
+      await g.findPath("thing:f", "thing:e", { max_depth: 3 }),
+      await g.findPath("thing:f", "thing:e", { types: ["OWNS"] }),
+    ]) {
+      expect([result.found, result.steps]).toEqual([false, []]);
+    }
+    expect((await g.findPath("thing:e", "thing:f", { direction: "in" })).found).toBe(true);
+  });
+
   it("walks the relations valid at as_of", async () => {
     const g = open({
       schema: {
@@ -107,13 +139,19 @@ function suite(spec: StoreSpec): void {
     expect(reached(await g.neighbors("person:ann", { as_of: after }))).toEqual([["company:globex", 1]]);
     expect(reached(await g.neighbors("person:ann"))).toEqual([["company:globex", 1]]);
     expect(reached(await g.neighbors("person:ann", { known_at: before }))).toEqual([["company:acme", 1]]);
+    expect((await g.findPath("person:ann", "company:acme", { as_of: before })).found).toBe(true);
+    expect((await g.findPath("person:ann", "company:acme", { as_of: after })).found).toBe(false);
+    expect((await g.findPath("person:ann", "company:acme")).found).toBe(false);
   });
 
   it("rejects missing entities and never walks through a deleted one", async () => {
     const g = await graph();
     await expect(g.neighbors("thing:zed")).rejects.toThrow(new NotFoundError("Entity", "thing:zed"));
+    await expect(g.findPath("thing:zed", "thing:a")).rejects.toThrow("Entity 'thing:zed' does not exist");
+    await expect(g.findPath("thing:a", "thing:zed")).rejects.toThrow(NotFoundError);
     await g.entities.delete("thing:d");
     expect(reached(await g.neighbors("thing:b", { depth: 4, direction: "out" }))).toEqual([]);
+    expect((await g.findPath("thing:a", "thing:e")).found).toBe(false);
     await expect(g.neighbors("thing:d")).rejects.toThrow(NotFoundError);
   });
 
@@ -128,6 +166,8 @@ function suite(spec: StoreSpec): void {
       [() => g.neighbors("thing:a", { limit: 0 }), "limit must be >= 1, got 0"],
       [() => g.neighbors("thing:a", { hops: 2 } as never), "unknown option 'hops' for neighbors"],
       [() => g.neighbors("a"), "entity id must be 'type:name'"],
+      [() => g.findPath("thing:a", "thing:b", { max_depth: 5 }), "max_depth must be between 1 and 4, got 5"],
+      [() => g.findPath("thing:a", "thing:b", { as_of: "soon" }), "invalid as_of"],
     ] as const) {
       await expect(call()).rejects.toThrow(ValidationError);
       await expect(call()).rejects.toThrow(message);
@@ -135,4 +175,4 @@ function suite(spec: StoreSpec): void {
   });
 }
 
-await forEachStore("neighbors", suite);
+await forEachStore("neighbors and find_path", suite);

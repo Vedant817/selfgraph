@@ -1211,6 +1211,7 @@ MCP_ARGUMENT_CASES = [
     ["create_preference", {"subject_entity": "t:a", "key": "k", "value_entity": "t:b", "strength": "0.5"}],
     ["create_decision", {"title": "t", "steps": None}],
     ["neighbors", {"entity_id": "t:a", "depth": "2"}],
+    ["find_path", {"from_id": "t:a", "to_id": "t:b", "max_depth": True}],
     ["retrieve", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],
@@ -3046,10 +3047,10 @@ async def plural_seeds(graph):
 
 
 async def navigation(graph):
-    """Walk neighbors with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
+    """Walk neighbors and shortest paths with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
 
     @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
-    @return (dict): each walk's entities and relations, one full result, and the errors.
+    @return (dict): each walk's entities, relations, and steps, two full results, and the errors.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_nav")
     links = [
@@ -3084,7 +3085,11 @@ async def navigation(graph):
             "truncated": result.truncated,
         }
 
+    def path(result):
+        return [result.found, [[s.relation.id, s.direction, s.entity.id] for s in result.steps]]
+
     full_near = await g.neighbors("Thing:A", depth=2, direction="out", types=["owns", "links"])
+    full_path = await g.find_path("thing:e", "thing:a")
     return to_jsonable(
         {
             "neighbors": [
@@ -3096,10 +3101,22 @@ async def navigation(graph):
                 near(await g.neighbors("thing:a", depth=2, types=["owns"])),
                 near(await g.neighbors("thing:e", depth=4, as_of="2025-01-01")),
             ],
-            "full": full_near,
+            "paths": [
+                path(await g.find_path("thing:a", "thing:e")),
+                path(await g.find_path("thing:e", "thing:a", direction="out")),
+                path(await g.find_path("thing:e", "thing:a", direction="in")),
+                path(await g.find_path("thing:a", "thing:g")),
+                path(await g.find_path("thing:a", "thing:g", as_of="2025-01-01")),
+                path(await g.find_path("thing:a", "thing:e", max_depth=2)),
+                path(await g.find_path("thing:f", "thing:b", types=["OWNS"])),
+                path(await g.find_path("thing:a", "thing:a")),
+            ],
+            "full": {"neighbors": full_near, "path": full_path},
             "errors": [
                 await error_of(g.neighbors("thing:x")),
+                await error_of(g.find_path("thing:a", "thing:x")),
                 await error_of(g.neighbors("thing:a", depth=5)),
+                await error_of(g.find_path("thing:a", "thing:b", max_depth=0)),
                 await error_of(g.neighbors("thing:a", direction="up")),
                 await error_of(g.neighbors("thing:a", types=[])),
                 await error_of(g.neighbors("thing:a", limit=0)),

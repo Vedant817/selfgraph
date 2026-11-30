@@ -60,7 +60,7 @@ unchanged.
 | `graph.entities.create(name, type, id=..., properties=...)` | `graph.entities.create(name, type, { id, properties })` |
 | `graph.relations.versions(id, newest_first=False)` | `graph.relations.versions(id, { newest_first: false })` |
 | `graph.retrieve(q, max_nodes=100)` | `graph.retrieve(q, { max_nodes: 100 })` |
-| `graph.neighbors(id, depth=2)` | `graph.neighbors(id, { depth: 2 })` |
+| `graph.neighbors(id, depth=2)`, `graph.find_path(a, b, direction="out")` | `graph.neighbors(id, { depth: 2 })`, `graph.findPath(a, b, { direction: "out" })` |
 | `async for e in graph.entities.iterate()` | `for await (const e of graph.entities.iterate())` |
 | `async with SelfGraph(...) as graph` | `await using graph = new SelfGraph(...)` |
 | `entity_id(type, name)` | `entityId(type, name)` (also `relationId`, `preferenceId`, `decisionId`, `profileId`, `normalizeRelType`; other helpers under `ids`) |
@@ -135,7 +135,7 @@ Python:
 
 `npx @hydradb/selfgraph` (installed: `selfgraph`) takes the same flags, commands,
 and `SELFGRAPH_*` variables as the Python [CLI](cli.md), and prints the same
-JSON. `npx @hydradb/selfgraph mcp` serves the same 40 [MCP](mcp.md) tools.
+JSON. `npx @hydradb/selfgraph mcp` serves the same 41 [MCP](mcp.md) tools.
 
 ## Known issues
 

@@ -36,6 +36,8 @@ from .models import (
     Entity,
     Neighbor,
     NeighborsResult,
+    PathResult,
+    PathStep,
     Preference,
     Relation,
     RetrievalResult,
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
     from .client import SelfGraph
     from .schema import Schema
 
-__all__ = ["answerability", "check_answerable", "neighbors", "retrieve"]
+__all__ = ["answerability", "check_answerable", "find_path", "neighbors", "retrieve"]
 
 _STOPWORDS = frozenset(
     {
@@ -1224,7 +1226,7 @@ async def retrieve(
 
 
 def require_hops(name: str, value: object) -> None:
-    """Validate the hop bound of neighbors.
+    """Validate the hop bound of neighbors or find_path.
 
     @param name (str): the argument name, for the message.
     @param value (object): the hop bound.
@@ -1362,6 +1364,135 @@ async def neighbors(
         neighbors=[Neighbor(entity=e, distance=dist[e.id]) for e in entities[1:]],
         relations=sorted(_within(walked.values(), dist), key=lambda r: r.id),
         truncated=truncated,
+    )
+
+
+def _trace(
+    source: str,
+    reached: tuple[dict[str, int], dict[str, int]],
+    hops: list[int],
+    relations: dict[str, Relation],
+    direction: str,
+) -> list[tuple[Relation, str, str]]:
+    """Pick the shortest path two meeting searches found, taking the lowest entity id, then relation id, at each step.
+
+    @param source (str): the start entity id.
+    @param reached (tuple[dict[str, int], dict[str, int]]): each entity's distance from the start and from the end.
+    @param hops (list[int]): how many levels the search from each end walked.
+    @param relations (dict[str, Relation]): every relation the searches followed, by id.
+    @param direction (str): the way the path travels: "out", "in", or "both".
+    @return (list[tuple[Relation, str, str]]): each step's relation, "out" or "in", and the entity it reaches.
+    """
+    forward, backward = reached
+    middle, length = hops[0], hops[0] + hops[1]
+    travel: dict[str, list[tuple[str, str, Relation, str]]] = {}
+    for rel in relations.values():
+        if direction != "in":
+            travel.setdefault(rel.from_entity, []).append((rel.to_entity, rel.id, rel, "out"))
+        if direction != "out":
+            travel.setdefault(rel.to_entity, []).append((rel.from_entity, rel.id, rel, "in"))
+    on_path = [{n for n, d in forward.items() if d == middle and backward.get(n) == hops[1]}]
+    for i in range(middle - 1, -1, -1):
+        after = on_path[0]
+        on_path.insert(0, {n for n, d in forward.items() if d == i and any(o in after for o, *_ in travel.get(n, ()))})
+
+    def fits(node: str, position: int) -> bool:
+        return node in on_path[position] if position <= middle else backward.get(node) == length - position
+
+    steps = []
+    node = source
+    for position in range(1, length + 1):
+        node, _, rel, way = min((c for c in travel[node] if fits(c[0], position)), key=lambda c: (c[0], c[1]))
+        steps.append((rel, way, node))
+    return steps
+
+
+async def _shortest(
+    graph: SelfGraph,
+    ns: str,
+    source: str,
+    target: str,
+    max_depth: int,
+    direction: str,
+    types: frozenset[str] | None,
+    as_of: AsOf | None,
+) -> list[tuple[Relation, str, str]] | None:
+    """Find a shortest path by searching from both ends a whole level at a time, growing the smaller frontier.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param source (str): the start entity id.
+    @param target (str): the end entity id.
+    @param max_depth (int): the most hops.
+    @param direction (str): the way the path travels: "out", "in", or "both".
+    @param types (frozenset[str] | None): the relation types to follow, or None for every type.
+    @param as_of (AsOf | None): read the relations valid at this time instead of the current ones.
+    @return (list[tuple[Relation, str, str]] | None): the steps, or None when no path is that short.
+    """
+    if source == target:
+        return []
+    reached = ({source: 0}, {target: 0})
+    frontier = [[source], [target]]
+    ways = (direction, {"out": "in", "in": "out"}.get(direction, direction))
+    hops = [0, 0]
+    relations: dict[str, Relation] = {}
+    while hops[0] + hops[1] < max_depth and frontier[0] and frontier[1]:
+        side = 0 if len(frontier[0]) <= len(frontier[1]) else 1
+        seen, other = reached[side], reached[1 - side]
+        hops[side] += 1
+        adjacency = await _neighbors(graph, ns, frontier[side], as_of)
+        following = []
+        for node in frontier[side]:
+            for rel, nxt, _ in _steps(adjacency[node], node, ways[side], types):
+                relations[rel.id] = rel
+                if nxt not in seen:
+                    seen[nxt] = hops[side]
+                    following.append(nxt)
+        frontier[side] = following
+        if any(n in other for n in following):
+            return _trace(source, reached, hops, relations, direction)
+    return None
+
+
+async def find_path(
+    graph: SelfGraph,
+    from_id: str,
+    to_id: str,
+    *,
+    max_depth: int,
+    direction: str,
+    types: frozenset[str] | None,
+    as_of: AsOf | None = None,
+) -> PathResult:
+    """Find one shortest path between two entities over current relations, or the versions valid at as_of.
+
+    Among paths of the same length, the one with the lowest entity id, then relation id, at each step wins.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param from_id (str): the canonical id of the entity the path starts at.
+    @param to_id (str): the canonical id of the entity it ends at.
+    @param max_depth (int): the most hops.
+    @param direction (str): "out" walks relations the way they point, "in" against it, "both" either way.
+    @param types (frozenset[str] | None): the relation types to follow, or None for every type.
+    @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @return (PathResult): the ends, whether a path was found, and its steps; raises NotFoundError when an end does
+        not exist.
+    """
+    ns = graph.namespace
+    start = await _endpoint(graph, ns, from_id)
+    end = await _endpoint(graph, ns, to_id)
+    steps = await _shortest(graph, ns, start.id, end.id, max_depth, direction, types, as_of)
+    known = {start.id: start, end.id: end}
+    await _load(graph, ns, known, [eid for _, _, eid in steps or ()])
+    entities = list(known.values())
+    if as_of is not None and as_of.known is not None:
+        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    found = {e.id: e for e in entities}
+    return PathResult(
+        start=found[start.id],
+        end=found[end.id],
+        found=steps is not None,
+        steps=[PathStep(relation=rel, direction=way, entity=found[eid]) for rel, way, eid in steps or ()],
     )
 
 

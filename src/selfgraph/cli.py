@@ -663,6 +663,25 @@ def build_parser() -> argparse.ArgumentParser:
             known_at=a.known_at,
         )
     )
+    pt = sub.add_parser("path", help="find one shortest path between two entities")
+    pt.add_argument("from_id", metavar="FROM")
+    pt.add_argument("to_id", metavar="TO")
+    pt.add_argument(
+        "--max-depth", type=int, default=MAX_DEPTH, help=f"most hops, 1 to {MAX_DEPTH} (default {MAX_DEPTH})"
+    )
+    _add_walk(pt)
+    pt.set_defaults(
+        func=lambda g, a: g.find_path(
+            a.from_id,
+            a.to_id,
+            max_depth=a.max_depth,
+            direction=a.direction,
+            types=a.type,
+            as_of=a.as_of,
+            known_at=a.known_at,
+        )
+    )
+
     mt = sub.add_parser("maintenance", help="decay (score relevance), prune, or deduplicate relations")
     mta = mt.add_subparsers(dest="action", required=True)
     md = mta.add_parser(
