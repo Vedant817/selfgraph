@@ -14,6 +14,7 @@ import {
   cutDecisionUpdates,
   dump,
   exitCodes,
+  kuzuOpenErrors,
   kuzuParamErrors,
   kuzuReadOnly,
   kuzuSchemeErrors,
@@ -49,6 +50,7 @@ function py(
     | "kuzu_values"
     | "kuzu_scheme_errors"
     | "kuzu_params"
+    | "kuzu_open_errors"
     | "kuzu_read_only"
     | "token_chunks",
   store: string,
@@ -200,6 +202,26 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     "refuses a server URI with the same code, field and store name in both languages",
     () => {
       expect(kuzuSchemeErrors()).toEqual(py("kuzu_scheme_errors", "-", "-"));
+    },
+  );
+
+  it.skipIf(!live.get("kuzu"))(
+    "raises the same code and message when a Kuzu database cannot be opened in both languages",
+    async () => {
+      const result = await kuzuOpenErrors();
+      expect(result).toEqual(py("kuzu_open_errors", "-", "-"));
+      expect(result).toEqual({
+        locked: {
+          code: "store_locked",
+          message:
+            "could not open Kuzu database '<root>/lock.kuzu': another process (an MCP server or script) has this Kuzu database open; Kuzu allows one process at a time",
+        },
+        read_only_empty: {
+          code: "query_failed",
+          message:
+            "could not open Kuzu database '<root>/none.kuzu': Cannot create an empty database under READ ONLY mode.",
+        },
+      });
     },
   );
 

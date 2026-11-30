@@ -1,8 +1,10 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
@@ -17,6 +19,7 @@ import {
   Extraction,
   FalkorDBStore,
   HydraDBStore,
+  KuzuStore,
   Neo4jStore,
   NotFoundError,
   SelfGraph,
@@ -30,7 +33,7 @@ import { parseOrThrow } from "../src/models.js";
 import { checkSettings, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
 import { kuzuError } from "../src/stores/kuzu.js";
-import { errorLinks, freshGraphs, KUZU_SPEC } from "./helpers.js";
+import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC } from "./helpers.js";
 import { callProviderMessage } from "./llmServer.js";
 
 const DOCS = readFileSync(new URL("../../docs/errors.md", import.meta.url), "utf8");
@@ -43,6 +46,9 @@ const PEOPLE = {
   ],
 };
 const WORKS_AT = { from_entity: "person:ada", type: "WORKS_AT" };
+
+const lockDir = mkdtempSync(join(tmpdir(), "selfgraph-ts-lock-"));
+afterAll(() => rmSync(lockDir, { recursive: true, force: true }));
 
 /**
  * The code of the SelfGraphError a call throws.
@@ -191,7 +197,15 @@ describe("error codes", () => {
       graph_closed: () => closedGraph.entities.list(),
       store_closed: () => new SelfGraph(closedStore).entities.list(),
       store_unreachable: () => new SelfGraph(new Neo4jStore(CLOSED_PORT, { auth: ["neo4j", "pw"] })).entities.list(),
-      store_locked: () => raise(kuzuError(new Error("IO exception: Could not set lock on file : g"), "x")),
+      store_locked: async () => {
+        const path = join(lockDir, "g.kuzu");
+        const release = await holdKuzuLock(path);
+        try {
+          await new SelfGraph(new KuzuStore(path)).entities.list();
+        } finally {
+          await release();
+        }
+      },
       store_auth_failed: () => mapError(noToken, "Neo.ClientError.Security.Unauthorized", ""),
       database_not_found: () => mapError(hydradb, "", "database does not exist"),
       wrong_engine: () => mapError(hydradb, "", "unsupported protocol version"),
