@@ -78,6 +78,7 @@ settings from the environment are ignored silently.
 | `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault, overwriting notes of the same name ([Export to Obsidian](retrieval.md#export-to-obsidian)). |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
+| `neighbors` | Lists the entities near an entity. See [`neighbors`](#neighbors). |
 | `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. |
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. |
 | `entity` | `create`, `get`, `list`, `evidence`, `merges`, `unmerge`, `update`, `delete`. |
@@ -128,6 +129,26 @@ Unquoted words join into one query, so `retrieve who works at Acme` works. See
 | `--known-at` | | Read only what the graph held at this time. See [As the graph knew it](retrieval.md#as-the-graph-knew-it). |
 | `--skip-hubs` | | Do not walk through [hubs](trust.md#hubs). |
 | `--context-only` | | Print just the context text instead of the JSON result. |
+
+### `neighbors`
+
+`selfgraph neighbors ID` prints the entities within `--depth` hops of an entity,
+as JSON. See [Navigating the graph](retrieval.md#navigating-the-graph).
+
+```bash
+selfgraph neighbors service:auth --direction in --depth 2
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--depth` | 1 | Hops to walk, 1 to 4. |
+| `--limit` | 100 | Most entities to print. `truncated` is true when more were reachable. |
+| `--direction` | `both` | `out`, `in`, or `both`. |
+| `--type` | | Follow only relations of this type (repeatable). |
+| `--as-of` | | Walk the graph at this time. |
+| `--known-at` | | Walk only what the graph held at this time. |
+
+An entity that does not exist exits 1 with `error[not_found]: Entity 'ID' does not exist`.
 
 ### `query`
 

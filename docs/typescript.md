@@ -135,7 +135,7 @@ Python:
 
 `npx @hydradb/selfgraph` (installed: `selfgraph`) takes the same flags, commands,
 and `SELFGRAPH_*` variables as the Python [CLI](cli.md), and prints the same
-JSON. `npx @hydradb/selfgraph mcp` serves the same 39 [MCP](mcp.md) tools.
+JSON. `npx @hydradb/selfgraph mcp` serves the same 40 [MCP](mcp.md) tools.
 
 ## Known issues
 

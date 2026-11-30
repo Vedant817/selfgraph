@@ -30,9 +30,9 @@ const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES = `certify_relation check_answerable check_readiness create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
-  get_decision get_entity get_preference get_relation get_schema graph_diff insert_facts insert_text list_decisions
-  list_entities list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_prune
-  preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
+  get_decision get_entity get_preference get_relation get_schema graph_diff insert_facts insert_text
+  list_decisions list_entities list_preferences list_relations maintenance_decay maintenance_dedupe_relations
+  maintenance_prune neighbors preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -409,7 +409,29 @@ describe("MCP tools over Kuzu", () => {
     }
   });
 
-  it("lists 39 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("walks neighbors with the library's arguments", async () => {
+    await configure({ namespace: "mcp_nav" });
+    const relations = ["ab", "bd", "fa"].map((pair) => ({
+      id: `relation:${pair}`,
+      from_entity: `thing:${pair[0]}`,
+      type: "LINKS",
+      to_entity: `thing:${pair[1]}`,
+    }));
+    const entities = [..."abdf"].map((name) => ({ type: "Thing", name }));
+    await mcpOk("insert_facts", { facts: { entities, relations } });
+    const near = await mcpOk<{ neighbors: Array<{ entity: { id: string } }> }>("neighbors", {
+      entity_id: "thing:a",
+      depth: 2,
+      direction: "in",
+    });
+    expect(near.neighbors.map((n) => n.entity.id)).toEqual(["thing:f"]);
+    expect((await mcpError("neighbors", { entity_id: "thing:zed" })).error_type).toBe("NotFoundError");
+    expect((await mcpError("neighbors", { entity_id: "thing:a", known_at: "later" })).error).toContain(
+      "invalid known_at",
+    );
+  });
+
+  it("lists 40 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -433,6 +455,7 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.graph_diff).toMatchObject({ readOnlyHint: true });
       expect(hints.retrieve).toMatchObject({ readOnlyHint: true });
       expect(hints.check_answerable).toMatchObject({ readOnlyHint: true });
+      expect(hints.neighbors).toMatchObject({ readOnlyHint: true });
       expect(hints.create_entity).toMatchObject({ destructiveHint: false, idempotentHint: false });
       expect(hints.insert_facts).toMatchObject({ idempotentHint: true });
       for (const [tool, args, message, field, links] of [

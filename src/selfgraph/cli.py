@@ -27,7 +27,7 @@ from .errors import (
 from .models import Stance, Status
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
-from .retrieval import STRATEGIES
+from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
 from .runtime import (
     DECISION_CLEARABLE,
     PREFERENCE_CLEARABLE,
@@ -437,6 +437,23 @@ def _id_command(sub: Any, resource: str, action: str, *, paged: bool = False, **
     p.set_defaults(func=run)
 
 
+def _add_walk(p: argparse.ArgumentParser) -> None:
+    """Add the flags a graph walk takes: --direction, --type, --as-of, and --known-at.
+
+    @param p (argparse.ArgumentParser): the parser to add them to.
+    @return (None): nothing.
+    """
+    p.add_argument(
+        "--direction",
+        choices=DIRECTIONS,
+        default="both",
+        help="out follows relations the way they point, in against it, both either way (default both)",
+    )
+    p.add_argument("--type", action="append", help="follow only relations of this type (repeatable)")
+    p.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
+    p.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
+
+
 def _add_contradiction(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--contradiction",
@@ -630,6 +647,22 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--context-only", action="store_true", help="print only the context text, not the JSON result")
     rt.set_defaults(func=_retrieve)
 
+    nb = sub.add_parser("neighbors", help="list the entities within --depth hops of an entity, nearest first")
+    nb.add_argument("id")
+    nb.add_argument("--depth", type=int, default=1, help=f"hops to walk, 1 to {MAX_DEPTH} (default 1)")
+    _add_walk(nb)
+    nb.add_argument("--limit", type=int, default=100, help="most entities to return (default 100)")
+    nb.set_defaults(
+        func=lambda g, a: g.neighbors(
+            a.id,
+            depth=a.depth,
+            direction=a.direction,
+            types=a.type,
+            limit=a.limit,
+            as_of=a.as_of,
+            known_at=a.known_at,
+        )
+    )
     mt = sub.add_parser("maintenance", help="decay (score relevance), prune, or deduplicate relations")
     mta = mt.add_subparsers(dest="action", required=True)
     md = mta.add_parser(

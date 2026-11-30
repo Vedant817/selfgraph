@@ -1,5 +1,5 @@
 import pytest
-from helpers import employment_graph, fresh_graph, instant, make_store, run, unique_ns
+from helpers import cli, employment_graph, fresh_graph, instant, kuzu_main, make_store, mcp_session, run, unique_ns
 
 from selfgraph import NotFoundError, SyncSelfGraph, ValidationError
 
@@ -104,3 +104,30 @@ def test_sync_client_navigates():
     with SyncSelfGraph(make_store(), namespace=unique_ns("nav-sync")) as g:
         g.insert.facts(facts())
         assert [n.entity.id for n in g.neighbors("thing:d", direction="in").neighbors] == ["thing:b", "thing:c"]
+
+
+def test_cli_neighbors(capsys, tmp_path):
+    g = graph()
+    near = cli(g, ["neighbors", "thing:a", "--depth", "2", "--direction", "out", "--type", "links"], capsys)
+    assert [(n["entity"]["id"], n["distance"]) for n in near["neighbors"]] == [
+        ("thing:b", 1),
+        ("thing:c", 1),
+        ("thing:d", 2),
+    ]
+    assert near["truncated"] is False
+    assert cli(g, ["neighbors", "thing:a", "--depth", "4", "--limit", "1"], capsys)["truncated"] is True
+    assert kuzu_main(tmp_path, "neighbors", "thing:zed") == 1
+    assert "error[not_found]: Entity 'thing:zed' does not exist" in capsys.readouterr().err
+    assert kuzu_main(tmp_path, "neighbors", "thing:a", "--depth", "9") == 2
+    assert "depth must be between 1 and 4, got 9" in capsys.readouterr().err
+
+
+def test_mcp_neighbors():
+    with mcp_session("nav-mcp") as srv:
+        run(srv.insert_facts(facts()))
+        near = run(srv.neighbors("thing:a", depth=2, direction="in"))
+        assert [n["entity"]["id"] for n in near["neighbors"]] == ["thing:f"]
+        with pytest.raises(NotFoundError):
+            run(srv.neighbors("thing:zed"))
+        with pytest.raises(ValidationError, match="invalid known_at"):
+            run(srv.neighbors("thing:a", known_at="later"))
