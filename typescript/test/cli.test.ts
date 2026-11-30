@@ -145,6 +145,13 @@ describe("built CLI against Kuzu", () => {
       decisions_created: [{ id: decision.id }],
       limitations: ["Deletes and entity edits are not visible."],
     });
+    const anvil = cli([...args, "--entity", "T:Anvil", "--json"]).out as Record<string, Array<{ id: string }>>;
+    expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
+    expect(anvil.relations_added!.map((r) => r.id)).toEqual([rel.id]);
+    expect(anvil.decisions_created).toEqual([]);
+    const bad = cli([...args, "--entity", "anvil"]);
+    expect(bad.code).toBe(2);
+    expect(bad.err).toContain("entity id must be 'type:name'");
   });
 
   it("reports an export filesystem error with a code, a field, and no traceback", () => {

@@ -1,7 +1,7 @@
 import { comparePy } from "./internal/py.js";
 import { epochMicros, fromIso } from "./internal/time.js";
 import { L_ENTITY, L_MERGE, L_PROFILE, L_SOURCE_VERSION, L_TRACE } from "./labels.js";
-import type { GraphDiff, Relation } from "./models.js";
+import type { DecisionTrace, GraphDiff, Relation } from "./models.js";
 import { decodeTraces, edgesAt, keyset, preferenceOf, relationOf } from "./ops.js";
 import type { GraphPrimitives, Props } from "./protocols.js";
 import { decodeMerges } from "./resolution.js";
@@ -135,5 +135,44 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     versions.sort(order);
   }
   result.entities_created.sort((a, b) => comparePy(a.id, b.id));
+  return result;
+}
+
+/**
+ * The entities a decision trace names: its actor, outcome, alternatives, and the endpoints of its steps.
+ *
+ * @param trace (DecisionTrace): the decision trace.
+ * @return (Set<string | null>): the entity ids, with null for an unset actor or outcome.
+ */
+function decisionEntities(trace: DecisionTrace): Set<string | null> {
+  const steps = trace.steps.flatMap((step) => [step.from_entity, step.to_entity]);
+  return new Set([trace.actor_entity, trace.outcome_entity, ...trace.alternative_entities, ...steps]);
+}
+
+/**
+ * Keep only the changes in a diff that involve one entity, dropping source versions, which name no entity.
+ *
+ * @param result (GraphDiff): the diff of the whole namespace, filtered in place.
+ * @param entityId (string): the canonical entity id.
+ * @return (GraphDiff): the same diff, holding only the entity's own creation and the relations, preferences, decisions, and merges that name it.
+ */
+export function aboutEntity(result: GraphDiff, entityId: string): GraphDiff {
+  const relation = (r: Relation) => r.from_entity === entityId || r.to_entity === entityId;
+  const preference = (p: GraphDiff["preferences_added"][number]) =>
+    [p.subject_entity, p.value_entity, p.about_entity].includes(entityId);
+  const merge = (m: GraphDiff["entities_merged"][number]) => m.survivor_id === entityId || m.absorbed_id === entityId;
+  result.entities_created = result.entities_created.filter((e) => e.id === entityId);
+  result.relations_added = result.relations_added.filter(relation);
+  result.relations_retired = result.relations_retired.filter(relation);
+  result.relations_revised = result.relations_revised.filter(relation);
+  result.relations_certified = result.relations_certified.filter(relation);
+  result.relations_uncertified = result.relations_uncertified.filter(relation);
+  result.preferences_added = result.preferences_added.filter(preference);
+  result.preferences_revised = result.preferences_revised.filter(preference);
+  result.decisions_created = result.decisions_created.filter((d) => decisionEntities(d).has(entityId));
+  result.decisions_updated = result.decisions_updated.filter((d) => decisionEntities(d).has(entityId));
+  result.entities_merged = result.entities_merged.filter(merge);
+  result.entities_unmerged = result.entities_unmerged.filter(merge);
+  result.source_versions_added = [];
   return result;
 }

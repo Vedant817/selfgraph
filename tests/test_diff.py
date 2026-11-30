@@ -497,3 +497,80 @@ def test_diff_certify_update_uncertify_ends_the_certification_at_the_update():
     assert [(r.id, r.revision) for r in d.relations_certified] == [(rel.id, 1)]
     assert [(r.id, r.revision) for r in d.relations_uncertified] == [(rel.id, 1)]
     assert d.relations_uncertified[0].certifications[0].until == revised.created_at
+
+
+def test_diff_for_one_entity_keeps_only_the_changes_that_name_it():
+    g = fresh_graph("diff-entity")
+    start = instant()
+    create_entities(g, "Person:Ann", "Person:Bob", "Tool:Anvil", "Tool:Hammer")
+    uses = run(g.relations.create("person:ann", "USES", "tool:anvil"))
+    run(g.relations.create("person:bob", "USES", "tool:hammer"))
+    run(g.relations.certify(uses.id, by="alice"))
+    about = run(g.preferences.create("person:bob", "tool", "tool:hammer", about_entity="person:ann"))
+    anvil = run(g.preferences.create("person:bob", "tool", "tool:anvil"))
+    stepped = run(g.decisions.create("Ann's tool", steps=[uses.id]))
+    weighed = run(g.decisions.create("Bob's pick", actor_entity="person:bob", alternative_entities=["person:ann"]))
+    run(g.decisions.create("Bob alone", actor_entity="person:bob"))
+    run(g.insert.facts({"entities": [{"type": "Tool", "name": "Saw"}]}, source_id="doc"))
+    end = instant()
+    full = run(g.diff(start, end))
+    ann = run(g.diff(start, end, entity="Person:Ann"))
+    assert [e.id for e in ann.entities_created] == ["person:ann"]
+    assert [r.id for r in ann.relations_added] == [r.id for r in ann.relations_certified] == [uses.id]
+    assert [p.id for p in ann.preferences_added] == [about.id]
+    assert [t.id for t in ann.decisions_created] == [
+        t.id for t in full.decisions_created if t.id in {stepped.id, weighed.id}
+    ]
+    assert full.source_versions_added and ann.source_versions_added == []
+    assert ann.limitations == full.limitations
+    assert [p.id for p in run(g.diff(start, end, entity="tool:anvil")).preferences_added] == [anvil.id]
+    nobody = run(g.diff(start, end, entity="thing:nobody"))
+    assert nobody.model_dump(exclude={"since", "until", "limitations"}) == {
+        name: [] for name in full.model_dump(exclude={"since", "until", "limitations"})
+    }
+    with pytest.raises(ValidationError, match="entity id must be 'type:name'"):
+        run(g.diff(start, end, entity="nobody"))
+
+
+def test_diff_for_one_entity_lists_its_retirements_and_merges():
+    g = employment_graph("diff-entity", contradiction="supersede")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Mergia Robert", "aliases": ["Mergia Bob"]}]}))
+    start = instant()
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex"))
+    merged = run(g.insert.facts({"entities": [{"type": "Person", "name": "Mergia Bob"}]}, resolver="default"))
+    [record] = merged.merges
+    run(g.entities.unmerge(record.id))
+    end = instant()
+    left = run(g.diff(start, end, entity="company:acme"))
+    assert [r.id for r in left.relations_added] == [r.id for r in left.relations_retired] == [acme.id]
+    joined = run(g.diff(start, end, entity="company:globex"))
+    assert ([r.id for r in joined.relations_added], joined.relations_retired) == ([globex.id], [])
+    bob = run(g.diff(start, end, entity="person:mergia-bob"))
+    assert [m.id for m in bob.entities_merged] == [m.id for m in bob.entities_unmerged] == [record.id]
+    assert run(g.diff(start, end, entity="person:ann")).entities_merged == []
+
+
+def test_diff_for_one_entity_on_the_cli_and_mcp(capsys):
+    from helpers import cli, mcp_session
+
+    from selfgraph.cli import build_parser, dispatch
+    from selfgraph.mcp import server
+    from selfgraph.runtime import to_jsonable
+
+    with mcp_session():
+        g = run(server._graph_handle())
+        start = instant()
+        create_entities(g, "Person:Ann", "Tool:Anvil", "Tool:Hammer")
+        rel = run(g.relations.create("person:ann", "USES", "tool:anvil"))
+        end = instant()
+        expected = to_jsonable(run(g.diff(start, end, entity="tool:anvil")))
+        flags = ["diff", "--since", start.isoformat(), "--until", end.isoformat(), "--entity", "Tool:Anvil"]
+        assert cli(g, [*flags, "--json"], capsys) == expected
+        run(dispatch(g, build_parser().parse_args(flags)))
+        summary = capsys.readouterr().out
+        assert "+ entity tool:anvil" in summary and f"+ relation {rel.id}" in summary
+        assert "tool:hammer" not in summary and "+ entity person:ann" not in summary
+        assert run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil")) == expected
+        with pytest.raises(ValidationError, match="entity id must be 'type:name'"):
+            run(server.graph_diff(start.isoformat(), entity="anvil"))

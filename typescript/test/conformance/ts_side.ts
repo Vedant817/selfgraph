@@ -3411,6 +3411,11 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
   return toJsonable({
     explicit_alias_refs: await explicitAliasRefs(graph),
     diff: await graph.diff("1900-01-01", "2100-01-01"),
+    diff_entity: [
+      await graph.diff("1900-01-01", "2100-01-01", { entity: "Person:Jane Doe" }),
+      await graph.diff("1900-01-01", "2100-01-01", { entity: "database:hydradb" }),
+      await graph.diff("1900-01-01", "2100-01-01", { entity: "thing:nobody" }),
+    ],
     diff_windows: await diffWindows(graph),
     canonical_fact_ids: await canonicalFactIds(graph),
     symbol_entity_ids: await symbolEntityIds(graph),

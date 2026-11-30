@@ -245,7 +245,7 @@ async def _retrieve(graph, args):
 
 
 async def _diff(graph, args):
-    result = await graph.diff(args.since, args.until)
+    result = await graph.diff(args.since, args.until, entity=args.entity)
     if args.json:
         return result
     lines = [f"Changes ({result.since.isoformat()}, {result.until.isoformat()}]"]
@@ -630,6 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
     diff = sub.add_parser("diff", help="list stored changes by known time, in (since, until]")
     diff.add_argument("--since", required=True, type=_time("since"), help="exclusive known-time lower bound (ISO 8601)")
     diff.add_argument("--until", type=_time("until"), help="inclusive known-time upper bound (ISO 8601; default now)")
+    diff.add_argument("--entity", help="list only the changes that involve this entity id")
     diff.add_argument("--json", action="store_true", help="print structured changes instead of a summary")
     diff.set_defaults(func=_diff)
 

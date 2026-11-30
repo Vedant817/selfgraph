@@ -983,10 +983,11 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("list stored changes by known time, in (since, until]")
     .requiredOption("--since <iso>", "exclusive known-time lower bound (ISO 8601)", timeArg("since"))
     .option("--until <iso>", "inclusive known-time upper bound (ISO 8601; default now)", timeArg("until"))
+    .option("--entity <id>", "list only the changes that involve this entity id")
     .option("--json", "print structured changes instead of a summary")
     .action((o, cmd) =>
       emit(cmd, async (g) => {
-        const result = await g.diff(o.since, o.until);
+        const result = await g.diff(o.since, o.until, { entity: o.entity });
         if (o.json) return result;
         const lines = [`Changes (${toIso(result.since)}, ${toIso(result.until)}]`];
         lines.push(...result.limitations.map((limitation) => `Note: ${limitation}`));
