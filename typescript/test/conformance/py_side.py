@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import hashlib
 import json
 import logging
@@ -29,7 +30,15 @@ from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
-from selfgraph.errors import SelfGraphError, internal_error, mask_uri, redact_uri, redact_uris, surface_hint
+from selfgraph.errors import (
+    SelfGraphError,
+    connection_reason,
+    internal_error,
+    mask_uri,
+    redact_uri,
+    redact_uris,
+    surface_hint,
+)
 from selfgraph.extraction.chunking import chunk_text, count_tokens
 from selfgraph.extraction.extractor import (
     LLMExtractor,
@@ -892,7 +901,22 @@ def schema_warnings():
         "dropped_extracted_entities": dropped_extracted_entities(),
         "dropped_extracted_items": dropped_extracted_items(),
         "credential_masking": credential_masking(),
+        "refused_connection_reasons": refused_connection_reasons(),
     }
+
+
+def refused_connection_reasons():
+    """Describe a refused connection as each platform reports it, alone and wrapped by a driver error.
+
+    @return (list[str]): the reason for the POSIX errno and for the Windows one, each bare and as a cause.
+    """
+    reasons = []
+    for code in (errno.ECONNREFUSED, errno.EINVAL):
+        refused = ConnectionRefusedError(code, "the connection was refused")
+        wrapped = RuntimeError("could not open a socket")
+        wrapped.__cause__ = refused
+        reasons += [connection_reason(refused), connection_reason(wrapped)]
+    return reasons
 
 
 def credential_masking():
