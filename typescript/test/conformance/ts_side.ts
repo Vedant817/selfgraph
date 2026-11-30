@@ -3108,6 +3108,10 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
     ["Gone", "Thing", ["Ann"]],
   ];
   for (const [name, type, aliases] of entities) await g.entities.create(name, type, { aliases });
+  for (const eid of ["person:ann-lee", "company:ann", "thing:gone"]) {
+    await g.entities.update(eid, { external_ids: { crm: "42" } });
+  }
+  await g.entities.update("person:ann", { external_ids: { crm: "420", github: "ann" } });
   await g.entities.delete("thing:gone");
   const found = (matches: EntityMatch[]) => matches.map((m) => [m.entity.id, m.score, m.matched]);
   return toJsonable({
@@ -3122,12 +3126,21 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
       found(await g.entities.find("Jonathon Smithers", { fuzzy: true })),
       found(await g.entities.find("Project 13", { fuzzy: true })),
       found(await g.entities.find("ann", { fuzzy: true, type: "Company" })),
+      found(await g.entities.find(null, { external_id: { crm: "42" } })),
+      found(await g.entities.find(null, { external_id: { crm: "42" }, type: "person", limit: 1 })),
+      found(await g.entities.find(null, { external_id: { CRM: "42" } })),
+      found(await g.entities.find(null, { external_id: { github: "ann" } })),
     ],
     full: await g.entities.find("Ann Lee"),
     errors: [
       await errorOf(() => g.entities.find(" ")),
       await errorOf(() => g.entities.find("ann", { limit: 0 })),
       await errorOf(() => g.entities.find("ann", { fuzzy: "yes" as unknown as boolean })),
+      await errorOf(() => g.entities.find()),
+      await errorOf(() => g.entities.find("ann", { external_id: { crm: "42" } })),
+      await errorOf(() => g.entities.find(null, { external_id: { a: "1", b: "2" } })),
+      await errorOf(() => g.entities.find(null, { external_id: { crm: "42" }, fuzzy: true })),
+      await errorOf(() => g.entities.find(null, { external_id: { crm: "" } })),
     ],
   });
 }

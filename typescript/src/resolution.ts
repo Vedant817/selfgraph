@@ -419,26 +419,41 @@ function lookupMatch(name: string, form: string, ent: Entity, fuzzy: boolean): E
 }
 
 /**
- * Rank the entities a name could mean, by the rules entity resolution merges with. An exact lookup reads the store's match key table when it has one; a fuzzy one, or a store without it, reads every entity in id order.
+ * Rank the entities a name or an external id could mean, by the rules entity resolution merges with. An exact lookup reads the store's match key table when it has one; a fuzzy one, or a store without it, reads every entity in id order.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param name (string): the cleaned name to look up.
- * @param args ({ type, fuzzy, limit, canonical }): the type to keep or null for every type, whether to also return names whose similarity reaches the default resolver threshold, the most matches to return, and the schema type mapping.
+ * @param name (string | null): the cleaned name to look up, or null to look up args.external_id.
+ * @param args ({ type, fuzzy, limit, canonical, external_id }): the type to keep or null for every type, whether to also return names whose similarity reaches the default resolver threshold, the most matches to return, the schema type mapping, and the system and id to match exactly when name is null.
  * @return (EntityMatch[]): the matches, highest score first, then by id.
  */
 export async function findEntities(
   runner: Runner,
   ns: string,
-  name: string,
-  args: { type: string | null; fuzzy: boolean; limit: number; canonical?: (type: string) => string },
+  name: string | null,
+  args: {
+    type: string | null;
+    fuzzy: boolean;
+    limit: number;
+    canonical?: (type: string) => string;
+    external_id?: [string, string] | null;
+  },
 ): Promise<EntityMatch[]> {
-  const form = fold(name);
+  const external = args.external_id ?? null;
+  const form = name === null ? "" : fold(name);
+  const index = external === null ? `form:${form}` : `xid:${dumps(external)}`;
+  const score = (ent: Entity): EntityMatch | null => {
+    if (external === null) return lookupMatch(name!, form, ent, args.fuzzy);
+    const [system, value] = external;
+    return Object.hasOwn(ent.external_ids, system) && ent.external_ids[system] === value
+      ? { entity: ent, score: 1, matched: "external_id" }
+      : null;
+  };
   const key = (etype: string): string => ops.entityTypeKey(etype, args.canonical);
   const wanted = args.type === null ? null : key(args.type);
   async function* candidates(): AsyncGenerator<Props[]> {
     if (runner.entitiesMatching && !args.fuzzy) {
-      yield await runner.entitiesMatching(ns, [`form:${form}`]);
+      yield await runner.entitiesMatching(ns, [index]);
       return;
     }
     yield* ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
@@ -446,7 +461,7 @@ export async function findEntities(
   const found: EntityMatch[] = [];
   for await (const rows of candidates()) {
     for (const ent of rows.map(decodeEntity)) {
-      const hit = wanted !== null && key(ent.type) !== wanted ? null : lookupMatch(name, form, ent, args.fuzzy);
+      const hit = wanted !== null && key(ent.type) !== wanted ? null : score(ent);
       if (hit !== null) found.push(hit);
     }
   }

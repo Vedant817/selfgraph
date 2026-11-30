@@ -3144,6 +3144,9 @@ async def entity_lookup(graph):
         ("Gone", "Thing", ["Ann"]),
     ]:
         await g.entities.create(name, etype, aliases=aliases)
+    for eid in ("person:ann-lee", "company:ann", "thing:gone"):
+        await g.entities.update(eid, external_ids={"crm": "42"})
+    await g.entities.update("person:ann", external_ids={"crm": "420", "github": "ann"})
     await g.entities.delete("thing:gone")
 
     def found(matches):
@@ -3162,12 +3165,21 @@ async def entity_lookup(graph):
                 found(await g.entities.find("Jonathon Smithers", fuzzy=True)),
                 found(await g.entities.find("Project 13", fuzzy=True)),
                 found(await g.entities.find("ann", fuzzy=True, type="Company")),
+                found(await g.entities.find(external_id={"crm": "42"})),
+                found(await g.entities.find(external_id={"crm": "42"}, type="person", limit=1)),
+                found(await g.entities.find(external_id={"CRM": "42"})),
+                found(await g.entities.find(None, external_id={"github": "ann"})),
             ],
             "full": await g.entities.find("Ann Lee"),
             "errors": [
                 await error_of(g.entities.find(" ")),
                 await error_of(g.entities.find("ann", limit=0)),
                 await error_of(g.entities.find("ann", fuzzy="yes")),
+                await error_of(g.entities.find()),
+                await error_of(g.entities.find("ann", external_id={"crm": "42"})),
+                await error_of(g.entities.find(external_id={"a": "1", "b": "2"})),
+                await error_of(g.entities.find(external_id={"crm": "42"}, fuzzy=True)),
+                await error_of(g.entities.find(external_id={"crm": ""})),
             ],
         }
     )

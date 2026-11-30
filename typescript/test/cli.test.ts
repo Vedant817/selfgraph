@@ -533,6 +533,8 @@ describe("built CLI against Kuzu", () => {
     ]);
     expect(hits(["ann", "--type", "person", "--limit", "1"])).toEqual([["person:ann-lee", "alias"]]);
     expect(hits(["Anne Lee", "--fuzzy"])).toEqual([["person:ann-lee", "similarity"]]);
+    cli([...kuzu, ...ns, "entity", "update", "company:ann", "--external-id", "crm=42"]);
+    expect(hits(["--external-id", "crm=42"])).toEqual([["company:ann", "external_id"]]);
     const bad = cli([...kuzu, ...ns, "entity", "find", "ann", "--limit", "0"]);
     expect(bad.code).toBe(2);
     expect(bad.err).toContain("limit must be >= 1, got 0");

@@ -330,9 +330,17 @@ export const TOOLS: Tool[] = [
     description:
       "Look up the entities a name could mean, by the rules entity resolution merges with: a name or alias match " +
       "ignoring case scores 1, and with fuzzy a similar name scores its similarity. Returns {entity, score, matched} " +
-      "items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path.",
-    input: { name: str, type: optStr, fuzzy: z.boolean().default(false), limit: z.number().int().min(1).default(10) },
-    run: (g, a) => g.entities.find(a.name, { type: a.type, fuzzy: a.fuzzy, limit: a.limit }),
+      "items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path. Pass external_id " +
+      "({system: id}, one pair) instead of name to match an external id exactly.",
+    input: {
+      name: optStr,
+      external_id: z.record(z.string(), z.string()).nullish(),
+      type: optStr,
+      fuzzy: z.boolean().default(false),
+      limit: z.number().int().min(1).default(10),
+    },
+    run: (g, a) =>
+      g.entities.find(a.name ?? null, { external_id: a.external_id, type: a.type, fuzzy: a.fuzzy, limit: a.limit }),
   }),
   tool({
     name: "entity_evidence",

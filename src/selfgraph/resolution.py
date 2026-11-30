@@ -385,35 +385,49 @@ def _lookup_score(name: str, form: str, ent: Entity, fuzzy: bool) -> tuple[float
 async def find_entities(
     runner: Any,
     ns: str,
-    name: str,
+    name: str | None,
     *,
     type: str | None,
     fuzzy: bool,
     limit: int,
     canonical: Callable[[str], str] | None = None,
+    external_id: tuple[str, str] | None = None,
 ) -> list[EntityMatch]:
-    """Rank the entities a name could mean, by the rules entity resolution merges with.
+    """Rank the entities a name or an external id could mean, by the rules entity resolution merges with.
 
     An exact lookup reads the store's match key table when it has one; a fuzzy one, or a store without it, reads
     every entity in id order.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param name (str): the cleaned name to look up.
+    @param name (str | None): the cleaned name to look up, or None to look up external_id.
     @param type (str | None): keep only entities of this type, or None for every type.
     @param fuzzy (bool): also return names whose similarity reaches the default resolver threshold.
     @param limit (int): the most matches to return.
     @param canonical (Callable[[str], str] | None): maps a type to its schema type name, or None for no schema.
+    @param external_id (tuple[str, str] | None): the system and id to match exactly, when name is None.
     @return (list[EntityMatch]): the matches, highest score first, then by id.
     """
-    form = _fold(name)
+    if external_id is not None:
+        system, value = external_id
+        index = f"xid:{_dumps([system, value])}"
+
+        def score(ent: Entity) -> tuple[float, str] | None:
+            return (1.0, "external_id") if ent.external_ids.get(system) == value else None
+    else:
+        form = _fold(name)
+        index = f"form:{form}"
+
+        def score(ent: Entity) -> tuple[float, str] | None:
+            return _lookup_score(name, form, ent, fuzzy)
+
     key = partial(_ops.entity_type_key, canonical=canonical)
     wanted = None if type is None else key(type)
 
     async def candidates() -> AsyncIterator[list[dict[str, Any]]]:
         lookup = getattr(runner, "entities_matching", None)
         if lookup is not None and not fuzzy:
-            yield await lookup(ns, [f"form:{form}"])
+            yield await lookup(ns, [index])
             return
         fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
         async for rows in _ops._keyset(lambda after, limit, fetch=fetch: fetch(limit=limit, id_gt=after)):
@@ -422,7 +436,7 @@ async def find_entities(
     found: list[EntityMatch] = []
     async for rows in candidates():
         for ent in map(decode_entity, rows):
-            hit = None if wanted is not None and key(ent.type) != wanted else _lookup_score(name, form, ent, fuzzy)
+            hit = None if wanted is not None and key(ent.type) != wanted else score(ent)
             if hit is not None:
                 found.append(EntityMatch(entity=ent, score=hit[0], matched=hit[1]))
     found.sort(key=lambda m: (-m.score, m.entity.id))

@@ -416,13 +416,21 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
     emit(cmd, (g) => g.entities.list({ type: o.type, name: o.name, cursor: o.cursor, limit: o.limit })),
   );
   ent
-    .command("find <name>")
-    .description("look up the entities a name or alias could mean, best match first")
+    .command("find [name]")
+    .description("look up the entities a name, an alias, or an external id could mean")
+    .option("--external-id <SYSTEM=ID>", "match this external id instead", collect, [])
     .option("--type <type>", "keep only this type")
     .option("--fuzzy", "also match similar names, as a fuzzy merge would")
     .option("--limit <n>", "most matches to return (default 10)", intArg("--limit"))
     .action((name, o, cmd) =>
-      emit(cmd, (g) => g.entities.find(name, { type: o.type, fuzzy: Boolean(o.fuzzy), limit: o.limit })),
+      emit(cmd, (g) =>
+        g.entities.find(name ?? null, {
+          external_id: o.externalId.length ? kv(o.externalId, "--external-id", true) : null,
+          type: o.type,
+          fuzzy: Boolean(o.fuzzy),
+          limit: o.limit,
+        }),
+      ),
     );
   paging(ent.command("evidence <id>").description("list the evidence supporting an entity")).action((id, o, cmd) =>
     emit(cmd, (g) => g.entities.evidence(id, { cursor: o.cursor, limit: o.limit })),
