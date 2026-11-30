@@ -22,7 +22,8 @@ Before answering, an agent can ask whether the graph holds the answer at all wit
 [`check_answerable`](trust.md#check_answerable).
 
 From the CLI, run `selfgraph retrieve QUERY` (`--context-only` prints just the
-context). The MCP tool is `retrieve`.
+context). The MCP tool is `retrieve`. To walk from an entity you already know
+instead of a query, see [Navigating the graph](#navigating-the-graph).
 
 ## Context format
 
@@ -210,6 +211,45 @@ grows linearly with the number of those sources.
 - A query of only stopwords finds no seeds.
 - Any query word of three or more letters that is a substring of a name seeds it:
   `Dan works` seeds `Carol Danvers`.
+
+## Navigating the graph
+
+`retrieve` starts from a text query. When you already hold an entity id,
+`neighbors` walks the graph from it directly, with no seeding and no context
+text.
+
+```python
+near = await graph.neighbors("company:acme", depth=2)                # what Acme is linked to
+impact = await graph.neighbors("service:auth", direction="in")      # what points at the auth service
+```
+
+**`neighbors(entity_id, *, depth=1, direction="both", types=None, limit=100, as_of=None, known_at=None)`**
+lists the entities within `depth` hops (1 to 4).
+
+| Field | Holds |
+|-------|-------|
+| `start` | The entity the walk started from. |
+| `neighbors` | Each entity reached, as `{entity, distance}`, ordered by distance, then id. |
+| `relations` | The relations walked between the start and the entities listed, in id order. |
+| `truncated` | True when more entities were reachable than `limit`. The list then holds the nearest `limit` of them. |
+
+Its rules:
+
+- `direction` is `out` (follow relations from the entity to what it points at),
+  `in` (from what points at it, for impact questions), or `both`, the default,
+  because extracted relations point whichever way the text put them.
+- `types` limits the relation types followed. With a schema, an alias matches its
+  type.
+- Only current relations are walked. With `as_of` or `known_at`, the walk reads
+  each relation as the version valid then, as `retrieve` does (see
+  [As of a point in time](#as-of-a-point-in-time)).
+- A deleted entity is never reached, so the walk never passes through one.
+- A start entity that does not exist raises `NotFoundError`. A `depth` outside
+  1 to 4, an unknown `direction`, an empty `types` list, or a `limit` below 1
+  raises `ValidationError`.
+
+**Cost.** `neighbors` reads the adjacency of one level per batched query, and
+stops once it has reached more than `limit` entities.
 
 ## Raw Cypher
 

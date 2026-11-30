@@ -577,6 +577,18 @@ export interface RetrievalResult {
   hubs: string[];
 }
 
+export interface Neighbor {
+  entity: Entity;
+  distance: number;
+}
+
+export interface NeighborsResult {
+  start: Entity;
+  neighbors: Neighbor[];
+  relations: Relation[];
+  truncated: boolean;
+}
+
 export interface TermCoverage {
   term: string;
   status: "entity" | "type" | "definition" | "relation" | "property" | "schema_only" | "missing";

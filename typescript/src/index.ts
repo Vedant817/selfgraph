@@ -57,6 +57,8 @@ export {
   LLMConfig,
   type MergeRecord,
   type MergeRewrite,
+  type Neighbor,
+  type NeighborsResult,
   type Page,
   type ParsedDecisionTraceInput,
   type ParsedDocument,
@@ -125,7 +127,7 @@ export type {
   RelationListOptions,
   RelationUpdateOptions,
 } from "./resources/index.js";
-export type { RetrieveOptions, Strategy } from "./retrieval.js";
+export type { Direction, NeighborsOptions, RetrieveOptions, Strategy } from "./retrieval.js";
 export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";
 export {
   type ContradictionMode,

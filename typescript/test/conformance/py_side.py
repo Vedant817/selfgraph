@@ -2224,6 +2224,7 @@ async def write(graph):
     )
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
+    out["navigation"] = await navigation(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
@@ -3041,6 +3042,70 @@ async def plural_seeds(graph):
             "verdict": (await g.check_answerable(query)).verdict,
         }
     return out
+
+
+async def navigation(graph):
+    """Walk neighbors with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each walk's entities and relations, one full result, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_nav")
+    links = [
+        ("ab", "LINKS", "2020"),
+        ("ac", "LINKS", "2020"),
+        ("bd", "LINKS", "2020"),
+        ("cd", "LINKS", "2020"),
+        ("de", "LINKS", "2020"),
+        ("fa", "LINKS", "2020"),
+        ("ex", "LINKS", "2020"),
+        ("xg", "LINKS", "2020"),
+        ("ab", "OWNS", "2020"),
+        ("cg", "LINKS", "2030"),
+    ]
+    relations = [
+        {
+            "id": f"relation:{pair}{rtype.lower()}",
+            "from_entity": f"thing:{pair[0]}",
+            "type": rtype,
+            "to_entity": f"thing:{pair[1]}",
+            "event_time": f"{year}-01-01",
+        }
+        for pair, rtype, year in links
+    ]
+    await g.insert.facts({"entities": [{"type": "Thing", "name": n} for n in "abcdefgx"], "relations": relations})
+    await g.entities.delete("thing:x")
+
+    def near(result):
+        return {
+            "neighbors": [[n.entity.id, n.distance] for n in result.neighbors],
+            "relations": [r.id for r in result.relations],
+            "truncated": result.truncated,
+        }
+
+    full_near = await g.neighbors("Thing:A", depth=2, direction="out", types=["owns", "links"])
+    return to_jsonable(
+        {
+            "neighbors": [
+                near(await g.neighbors("thing:a")),
+                near(await g.neighbors("thing:a", depth=2, direction="out")),
+                near(await g.neighbors("thing:d", depth=2, direction="in")),
+                near(await g.neighbors("thing:a", depth=4, limit=3)),
+                near(await g.neighbors("thing:a", depth=4, limit=4)),
+                near(await g.neighbors("thing:a", depth=2, types=["owns"])),
+                near(await g.neighbors("thing:e", depth=4, as_of="2025-01-01")),
+            ],
+            "full": full_near,
+            "errors": [
+                await error_of(g.neighbors("thing:x")),
+                await error_of(g.neighbors("thing:a", depth=5)),
+                await error_of(g.neighbors("thing:a", direction="up")),
+                await error_of(g.neighbors("thing:a", types=[])),
+                await error_of(g.neighbors("thing:a", limit=0)),
+                await error_of(g.neighbors("nocolon")),
+            ],
+        }
+    )
 
 
 async def vault_names(graph):

@@ -16,7 +16,7 @@ import {
   surfaceHint,
 } from "../../src/errors.js";
 import { assembleExtraction, lenientTime, type RawPreference } from "../../src/extraction/extractor.js";
-import type { Evidence, GraphStore, Page, Relation } from "../../src/index.js";
+import type { Evidence, GraphStore, NeighborsResult, Page, Relation } from "../../src/index.js";
 import {
   FalkorDBStore,
   fromNeo4jOntology,
@@ -2634,6 +2634,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   );
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
+  out.navigation = await navigation(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
@@ -3008,6 +3009,63 @@ async function pluralSeeds(
     };
   }
   return out;
+}
+
+/**
+ * Walk neighbors with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each walk's entities and relations, one full result, and the errors.
+ */
+async function navigation(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_nav` });
+  const links = [
+    ["ab", "LINKS", "2020"],
+    ["ac", "LINKS", "2020"],
+    ["bd", "LINKS", "2020"],
+    ["cd", "LINKS", "2020"],
+    ["de", "LINKS", "2020"],
+    ["fa", "LINKS", "2020"],
+    ["ex", "LINKS", "2020"],
+    ["xg", "LINKS", "2020"],
+    ["ab", "OWNS", "2020"],
+    ["cg", "LINKS", "2030"],
+  ] as const;
+  const relations = links.map(([pair, rtype, year]) => ({
+    id: `relation:${pair}${rtype.toLowerCase()}`,
+    from_entity: `thing:${pair[0]}`,
+    type: rtype,
+    to_entity: `thing:${pair[1]}`,
+    event_time: `${year}-01-01`,
+  }));
+  await g.insert.facts({ entities: [..."abcdefgx"].map((name) => ({ type: "Thing", name })), relations });
+  await g.entities.delete("thing:x");
+  const near = (result: NeighborsResult) => ({
+    neighbors: result.neighbors.map((n) => [n.entity.id, n.distance]),
+    relations: result.relations.map((r) => r.id),
+    truncated: result.truncated,
+  });
+  const fullNear = await g.neighbors("Thing:A", { depth: 2, direction: "out", types: ["owns", "links"] });
+  return toJsonable({
+    neighbors: [
+      near(await g.neighbors("thing:a")),
+      near(await g.neighbors("thing:a", { depth: 2, direction: "out" })),
+      near(await g.neighbors("thing:d", { depth: 2, direction: "in" })),
+      near(await g.neighbors("thing:a", { depth: 4, limit: 3 })),
+      near(await g.neighbors("thing:a", { depth: 4, limit: 4 })),
+      near(await g.neighbors("thing:a", { depth: 2, types: ["owns"] })),
+      near(await g.neighbors("thing:e", { depth: 4, as_of: "2025-01-01" })),
+    ],
+    full: fullNear,
+    errors: [
+      await errorOf(() => g.neighbors("thing:x")),
+      await errorOf(() => g.neighbors("thing:a", { depth: 5 })),
+      await errorOf(() => g.neighbors("thing:a", { direction: "up" as "out" })),
+      await errorOf(() => g.neighbors("thing:a", { types: [] })),
+      await errorOf(() => g.neighbors("thing:a", { limit: 0 })),
+      await errorOf(() => g.neighbors("nocolon")),
+    ],
+  });
 }
 
 async function vaultNames(graph: SelfGraph): Promise<string[]> {

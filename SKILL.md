@@ -199,6 +199,15 @@ result.subgraph  # entities, relations, preferences, decisions collected
 
 `strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a datetime or ISO 8601 text; no offset means UTC) reads the graph as it was at that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its cost grows linearly with the graph. See `docs/retrieval.md`.
 
+## Navigating from a known entity
+
+```python
+near = await graph.neighbors("company:acme", depth=2)  # within 2 hops, nearest first
+impact = await graph.neighbors("service:auth", direction="in", types=["DEPENDS_ON"])  # what depends on it
+```
+
+Use this instead of `retrieve` when you already hold an entity id (from `entities.list`, a `retrieve` seed, or a previous result) and need its surroundings, not context for a question. `neighbors` takes `depth` (1 to 4), `direction` (`"out"`: what it points at, `"in"`: what points at it, `"both"`), `types`, and `limit`; the result has `start`, `neighbors` (`{entity, distance}`, ordered by distance then id), the `relations` walked, and `truncated`. It walks current relations, takes `as_of` and `known_at` like `retrieve`, skips deleted entities, and raises `NotFoundError` for a missing start.
+
 ## Maintenance (explicit, never automatic)
 
 ```python

@@ -1,7 +1,7 @@
 import { type GraphAccess, seedTier } from "./access.js";
 import { loadTokenizer } from "./chunking.js";
-import { ValidationError } from "./errors.js";
-import { normalizeText, profileId, wordRuns } from "./ids.js";
+import { NotFoundError, ValidationError } from "./errors.js";
+import { canonicalEntityId, normalizeRelType, normalizeText, profileId, wordRuns } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
@@ -24,6 +24,7 @@ import type {
   DecisionTrace,
   Entity,
   JsonObject,
+  NeighborsResult,
   Preference,
   Relation,
   RetrievalResult,
@@ -32,11 +33,11 @@ import type {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { GraphPrimitives, Props } from "./protocols.js";
-import type { ParsedSchema } from "./schema.js";
+import { canonicalRelationType, type ParsedSchema } from "./schema.js";
 import { decodeEntity } from "./serde.js";
 import { definitionIndex, expandTokens, groundedTerms, schemaForms, stem } from "./terms.js";
 import type { SeedTier } from "./tiers.js";
-import { checkOptions, keysOf, requireBool, requireInt, typeName } from "./validate.js";
+import { checkOptions, keysOf, requireBool, requireInt, requireList, typeName } from "./validate.js";
 
 const STOPWORDS = new Set(
   (
@@ -1317,6 +1318,191 @@ async function run(
     tiers: { seeds: seeded, traversal: strategy },
     hubs: [...hubs].sort(comparePy),
   };
+}
+
+export const DIRECTIONS = ["out", "in", "both"] as const;
+
+export type Direction = (typeof DIRECTIONS)[number];
+
+export const MAX_DEPTH = 4;
+
+export const NEIGHBORS_DEFAULTS = { depth: 1, direction: "both", limit: 100 } as const;
+
+export interface NeighborsOptions {
+  depth?: number;
+  direction?: Direction | null;
+  types?: readonly string[] | null;
+  limit?: number;
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
+}
+
+const NEIGHBORS_KEYS = keysOf<NeighborsOptions>({
+  depth: true,
+  direction: true,
+  types: true,
+  limit: true,
+  as_of: true,
+  known_at: true,
+});
+
+/**
+ * Validate the hop bound of neighbors.
+ *
+ * @param name (string): the argument name, for the message.
+ * @param value (unknown): the hop bound.
+ */
+function requireHops(name: string, value: unknown): asserts value is number {
+  requireInt(name, value);
+  if (value < 1 || value > MAX_DEPTH) {
+    throw new ValidationError(`${name} must be between 1 and ${MAX_DEPTH}, got ${value}`, { field: name });
+  }
+}
+
+/**
+ * Validate a walk's direction and turn the relation types it follows into stored type names.
+ *
+ * @param direction (unknown): "out", "in", or "both".
+ * @param types (readonly string[] | null): the relation types to follow, or null for every type.
+ * @param schema (ParsedSchema | null): the active schema; a relation type alias follows its type.
+ * @return (Set<string> | null): the normalized relation types, or null for every type.
+ */
+function followed(
+  direction: unknown,
+  types: readonly string[] | null,
+  schema: ParsedSchema | null,
+): Set<string> | null {
+  if (!(DIRECTIONS as readonly unknown[]).includes(direction)) {
+    throw new ValidationError(`direction must be one of ${DIRECTIONS.join(", ")}, got ${pyRepr(direction)}`, {
+      field: "direction",
+    });
+  }
+  if (types === null) return null;
+  requireList("types", types);
+  if (!types.length) throw new ValidationError("types must name at least one relation type", { field: "types" });
+  return new Set(types.map((t) => normalizeRelType(canonicalRelationType(t, schema))));
+}
+
+/**
+ * Yield the relations a walk may follow from one entity, with the entity each leads to and the way it is walked.
+ *
+ * @param relations (Relation[]): the entity's adjacent relations.
+ * @param node (string): the entity id.
+ * @param direction (Direction): "out" follows relations from the entity, "in" relations to it, "both" either.
+ * @param types (Set<string> | null): the relation types to follow, or null for every type.
+ * @return (Generator<[Relation, string, "out" | "in"]>): each relation, the other entity id, and "out" or "in".
+ */
+function* steps(
+  relations: Relation[],
+  node: string,
+  direction: Direction,
+  types: Set<string> | null,
+): Generator<[Relation, string, "out" | "in"]> {
+  for (const rel of relations) {
+    if (types !== null && !types.has(rel.type)) continue;
+    if (rel.from_entity === node && direction !== "in") yield [rel, rel.to_entity, "out"];
+    else if (rel.to_entity === node && direction !== "out") yield [rel, rel.from_entity, "in"];
+  }
+}
+
+/**
+ * Read the entity a walk starts or ends at.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param eid (string): the canonical entity id.
+ * @return (Entity): the entity; throws NotFoundError when it does not exist.
+ */
+async function endpoint(store: GraphPrimitives, ns: string, eid: string): Promise<Entity> {
+  const entity = await ops.getEntity(store, ns, eid);
+  if (entity === null) throw new NotFoundError("Entity", eid);
+  return entity;
+}
+
+/**
+ * Load entities in order until count of them are found, skipping any that were deleted.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param known (Map<string, Entity>): the entities loaded so far, by id, updated in place.
+ * @param eids (string[]): the candidate entity ids, in the order to keep them.
+ * @param count (number): the most entities to keep.
+ * @return (string[]): up to count stored entity ids, in that order.
+ */
+async function firstStored(
+  store: GraphPrimitives,
+  ns: string,
+  known: Map<string, Entity>,
+  eids: string[],
+  count: number,
+): Promise<string[]> {
+  const stored: string[] = [];
+  let position = 0;
+  while (stored.length < count && position < eids.length) {
+    const batch = eids.slice(position, position + count - stored.length);
+    position += batch.length;
+    await load(store, ns, known, batch);
+    stored.push(...batch.filter((eid) => known.has(eid)));
+  }
+  return stored;
+}
+
+/**
+ * List the entities within depth hops of one entity, with one batched adjacency read per hop. The walk follows current relations, or with as_of the versions valid then, as retrieve does. Entities are ordered by distance, then id; the first limit of them are kept, and the walk stops once more were reached.
+ *
+ * @param graph (GraphAccess): the graph to read.
+ * @param entityId (string): the entity to start from.
+ * @param options (NeighborsOptions): depth (1 to 4, default 1), direction ("out", "in", or "both", the default), types (the relation types to follow; with a schema, an alias matches its type), limit (default 100), as_of, and known_at.
+ * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked among them, and whether limit cut the list; throws NotFoundError when the start does not exist.
+ */
+export async function listNeighbors(
+  graph: GraphAccess,
+  entityId: string,
+  options: NeighborsOptions = {},
+): Promise<NeighborsResult> {
+  checkOptions("neighbors", options, NEIGHBORS_KEYS);
+  const eid = canonicalEntityId(entityId);
+  const depth = options.depth ?? NEIGHBORS_DEFAULTS.depth;
+  requireHops("depth", depth);
+  const direction = options.direction ?? NEIGHBORS_DEFAULTS.direction;
+  const types = followed(direction, options.types ?? null, graph.schema);
+  const limit = options.limit ?? NEIGHBORS_DEFAULTS.limit;
+  requireInt("limit", limit);
+  if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
+  const asOf = ops.parseAsOf(options.as_of, options.known_at);
+  return graph.read(async (store, ns) => {
+    const start = await endpoint(store, ns, eid);
+    const known = new Map([[start.id, start]]);
+    const dist = new Map([[start.id, 0]]);
+    const walked = new Map<string, Relation>();
+    let level = [start.id];
+    let truncated = false;
+    for (let hop = 1; hop <= depth && level.length; hop++) {
+      const adjacency = await neighbors(store, ns, level, asOf);
+      const reached = new Set<string>();
+      for (const node of level) {
+        for (const [rel, other] of steps(adjacency.get(node) ?? [], node, direction, types)) {
+          walked.set(rel.id, rel);
+          if (!dist.has(other)) reached.add(other);
+        }
+      }
+      const room = limit - dist.size + 1;
+      const kept = await firstStored(store, ns, known, [...reached].sort(comparePy), room + 1);
+      truncated = kept.length > room;
+      level = kept.slice(0, room);
+      for (const id of level) dist.set(id, hop);
+      if (truncated) break;
+    }
+    let entities = [...dist.keys()].map((id) => known.get(id)!);
+    if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+    const [first, ...rest] = entities;
+    return {
+      start: first!,
+      neighbors: rest.map((entity) => ({ entity, distance: dist.get(entity.id)! })),
+      relations: within(walked.values(), dist).sort((a, b) => comparePy(a.id, b.id)),
+      truncated,
+    };
+  });
 }
 
 /**

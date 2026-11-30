@@ -27,13 +27,15 @@ from ._serde import (
     preference_edge_type,
 )
 from ._unicode import WORD_CLASS, casefold
-from .errors import ValidationError
+from .errors import NotFoundError, ValidationError
 from .extraction.chunking import count_tokens
-from .ids import _word_runs, normalize_text, profile_id
+from .ids import _word_runs, normalize_rel_type, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
     DecisionTrace,
     Entity,
+    Neighbor,
+    NeighborsResult,
     Preference,
     Relation,
     RetrievalResult,
@@ -41,6 +43,7 @@ from .models import (
     Subgraph,
     TermCoverage,
 )
+from .schema import canonical_relation_type
 from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, stem
 
 _log = logging.getLogger("selfgraph")
@@ -49,7 +52,7 @@ if TYPE_CHECKING:
     from .client import SelfGraph
     from .schema import Schema
 
-__all__ = ["answerability", "check_answerable", "retrieve"]
+__all__ = ["answerability", "check_answerable", "neighbors", "retrieve"]
 
 _STOPWORDS = frozenset(
     {
@@ -155,6 +158,8 @@ _EMBED_CACHE = 50_000
 _RRF_K = 60
 HUB_DEGREE = 50
 _MAX_MATCHES = 10
+DIRECTIONS = ("out", "in", "both")
+MAX_DEPTH = 4
 
 
 def _fold(text: str) -> str:
@@ -1215,6 +1220,148 @@ async def retrieve(
         context=context,
         tiers={"seeds": seed_tier, "traversal": strategy},
         hubs=sorted(hubs),
+    )
+
+
+def require_hops(name: str, value: object) -> None:
+    """Validate the hop bound of neighbors.
+
+    @param name (str): the argument name, for the message.
+    @param value (object): the hop bound.
+    @return (None): nothing; raises ValidationError unless it is an integer from 1 to MAX_DEPTH.
+    """
+    _ops._require_int(name, value)
+    if not 1 <= value <= MAX_DEPTH:  # type: ignore[operator]
+        raise ValidationError(f"{name} must be between 1 and {MAX_DEPTH}, got {value}", field=name)
+
+
+def followed(direction: object, types: list[str] | None, schema: Schema | None) -> frozenset[str] | None:
+    """Validate a walk's direction and turn the relation types it follows into stored type names.
+
+    @param direction (object): "out", "in", or "both".
+    @param types (list[str] | None): the relation types to follow, or None for every type.
+    @param schema (Schema | None): the active schema; a relation type alias follows its type.
+    @return (frozenset[str] | None): the normalized relation types, or None for every type.
+    """
+    if direction not in DIRECTIONS:
+        raise ValidationError(f"direction must be one of {', '.join(DIRECTIONS)}, got {direction!r}", field="direction")
+    if types is None:
+        return None
+    _ops._require_list("types", types)
+    if not types:
+        raise ValidationError("types must name at least one relation type", field="types")
+    return frozenset(normalize_rel_type(canonical_relation_type(t, schema)) for t in types)
+
+
+def _steps(relations: list[Relation], node: str, direction: str, types: frozenset[str] | None):
+    """Yield the relations a walk may follow from one entity, with the entity each leads to and the way it is walked.
+
+    @param relations (list[Relation]): the entity's adjacent relations.
+    @param node (str): the entity id.
+    @param direction (str): "out" follows relations from the entity, "in" relations to it, "both" either.
+    @param types (frozenset[str] | None): the relation types to follow, or None for every type.
+    @return (Iterator[tuple[Relation, str, str]]): each relation, the other entity id, and "out" or "in".
+    """
+    for rel in relations:
+        if types is not None and rel.type not in types:
+            continue
+        if rel.from_entity == node and direction != "in":
+            yield rel, rel.to_entity, "out"
+        elif rel.to_entity == node and direction != "out":
+            yield rel, rel.from_entity, "in"
+
+
+async def _endpoint(graph: SelfGraph, ns: str, eid: str) -> Entity:
+    """Read the entity a walk starts or ends at.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param eid (str): the canonical entity id.
+    @return (Entity): the entity; raises NotFoundError when it does not exist.
+    """
+    entity = await _ops.get_entity(graph.store, ns, eid)
+    if entity is None:
+        raise NotFoundError("Entity", eid)
+    return entity
+
+
+async def _first_stored(graph: SelfGraph, ns: str, known: dict[str, Entity], ids: list[str], count: int) -> list[str]:
+    """Load entities in order until count of them are found, skipping any that were deleted.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param known (dict[str, Entity]): the entities loaded so far, by id, updated in place.
+    @param ids (list[str]): the candidate entity ids, in the order to keep them.
+    @param count (int): the most entities to keep.
+    @return (list[str]): up to count stored entity ids, in that order.
+    """
+    stored: list[str] = []
+    position = 0
+    while len(stored) < count and position < len(ids):
+        batch = ids[position : position + count - len(stored)]
+        position += len(batch)
+        await _load(graph, ns, known, batch)
+        stored += [eid for eid in batch if eid in known]
+    return stored
+
+
+async def neighbors(
+    graph: SelfGraph,
+    entity_id: str,
+    *,
+    depth: int,
+    direction: str,
+    types: frozenset[str] | None,
+    limit: int,
+    as_of: AsOf | None = None,
+) -> NeighborsResult:
+    """List the entities within depth hops of one entity, with one batched adjacency read per hop.
+
+    The walk follows current relations, or with as_of the versions valid then, as retrieve does. Entities are
+    ordered by distance, then id; the first limit of them are kept, and the walk stops once more were reached.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param entity_id (str): the canonical id of the entity to start from.
+    @param depth (int): the most hops from it.
+    @param direction (str): "out", "in", or "both".
+    @param types (frozenset[str] | None): the relation types to follow, or None for every type.
+    @param limit (int): the most entities to return, not counting the start.
+    @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @return (NeighborsResult): the start, each entity reached with its distance, the relations walked among them,
+        and whether limit cut the list; raises NotFoundError when the start does not exist.
+    """
+    ns = graph.namespace
+    start = await _endpoint(graph, ns, entity_id)
+    known = {start.id: start}
+    dist = {start.id: 0}
+    walked: dict[str, Relation] = {}
+    level = [start.id]
+    truncated = False
+    for hop in range(1, depth + 1):
+        if not level:
+            break
+        adjacency = await _neighbors(graph, ns, level, as_of)
+        reached: set[str] = set()
+        for node in level:
+            for rel, other, _ in _steps(adjacency[node], node, direction, types):
+                walked[rel.id] = rel
+                if other not in dist:
+                    reached.add(other)
+        room = limit - len(dist) + 1
+        kept = await _first_stored(graph, ns, known, sorted(reached), room + 1)
+        truncated = len(kept) > room
+        level = kept[:room]
+        dist.update((eid, hop) for eid in level)
+        if truncated:
+            break
+    entities = [known[eid] for eid in dist]
+    if as_of is not None and as_of.known is not None:
+        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    return NeighborsResult(
+        start=entities[0],
+        neighbors=[Neighbor(entity=e, distance=dist[e.id]) for e in entities[1:]],
+        relations=sorted(_within(walked.values(), dist), key=lambda r: r.id),
+        truncated=truncated,
     )
 
 

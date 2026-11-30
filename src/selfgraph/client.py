@@ -18,7 +18,7 @@ from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
-from .ids import _require_namespace, decision_id, entity_id, type_name
+from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
 from .insert import Insert
 from .llm.base import resolve_llm
 from .models import (
@@ -34,6 +34,7 @@ from .models import (
     InsertWarning,
     JsonValue,
     LLMConfig,
+    NeighborsResult,
     Readiness,
     RetrievalResult,
     SourceDiff,
@@ -54,6 +55,8 @@ from .resolution import (
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations
 from .retrieval import check_answerable as _check_answerable
+from .retrieval import followed, require_hops
+from .retrieval import neighbors as _neighbors
 from .retrieval import retrieve as _retrieve
 from .schema import (
     ContradictionMode,
@@ -461,6 +464,41 @@ class SelfGraph:
         if report.missing and self._seeds == "embeddings":
             report.note = _LEXICAL_NOTE
         return report
+
+    async def neighbors(
+        self,
+        entity_id: str,
+        *,
+        depth: int = 1,
+        direction: str = "both",
+        types: list[str] | None = None,
+        limit: int = 100,
+        as_of: datetime | str | None = None,
+        known_at: datetime | str | None = None,
+    ) -> NeighborsResult:
+        """List the entities within depth hops of one entity, nearest first, with the relations walked to them.
+
+        @param entity_id (str): the entity to start from.
+        @param depth (int): the most hops, from 1 to 4.
+        @param direction (str): "out" for what it points at, "in" for what points at it, or "both".
+        @param types (list[str] | None): follow only relations of these types; with a schema, an alias matches its
+            type. None follows every type.
+        @param limit (int): the most entities to return, nearest first, then by id.
+        @param as_of (datetime | str | None): walk the relations valid at this time (naive means UTC), as retrieve
+            does, or None for the current ones.
+        @param known_at (datetime | str | None): walk only what the graph held at this time; alone, it also sets as_of.
+        @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and
+            whether limit cut the list; raises NotFoundError when the entity does not exist.
+        """
+        entity_id = canonical_entity_id(entity_id)
+        require_hops("depth", depth)
+        follow = followed(direction, types, self.schema)
+        _ops._require_int("limit", limit)
+        if limit < 1:
+            raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        at = _ops.parse_as_of(as_of, known_at)
+        await self._ensure_ready()
+        return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
 
     async def diff(self, since: datetime | str, until: datetime | str | None = None) -> GraphDiff:
         """List the history stored in the known-time window (since, until], defaulting until to now.
