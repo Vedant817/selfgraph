@@ -151,6 +151,9 @@ class SyncSelfGraph:
     def neighbors(self, *args: Any, **kwargs: Any):
         return self._run(self._async.neighbors(*args, **kwargs))
 
+    def find_path(self, *args: Any, **kwargs: Any):
+        return self._run(self._async.find_path(*args, **kwargs))
+
     def diff(self, *args: Any, **kwargs: Any):
         return self._run(self._async.diff(*args, **kwargs))
 

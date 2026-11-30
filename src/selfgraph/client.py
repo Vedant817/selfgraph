@@ -35,6 +35,7 @@ from .models import (
     JsonValue,
     LLMConfig,
     NeighborsResult,
+    PathResult,
     Readiness,
     RetrievalResult,
     SourceDiff,
@@ -55,6 +56,7 @@ from .resolution import (
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations
 from .retrieval import check_answerable as _check_answerable
+from .retrieval import find_path as _find_path
 from .retrieval import followed, require_hops
 from .retrieval import neighbors as _neighbors
 from .retrieval import retrieve as _retrieve
@@ -499,6 +501,37 @@ class SelfGraph:
         at = _ops.parse_as_of(as_of, known_at)
         await self._ensure_ready()
         return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
+
+    async def find_path(
+        self,
+        from_id: str,
+        to_id: str,
+        *,
+        max_depth: int = 4,
+        direction: str = "both",
+        types: list[str] | None = None,
+        as_of: datetime | str | None = None,
+        known_at: datetime | str | None = None,
+    ) -> PathResult:
+        """Find one shortest path between two entities; among equal paths, the lowest ids at each step win.
+
+        @param from_id (str): the entity the path starts at.
+        @param to_id (str): the entity it ends at.
+        @param max_depth (int): the most hops, from 1 to 4.
+        @param direction (str): "both" walks relations either way, "out" only the way they point, "in" only against.
+        @param types (list[str] | None): follow only relations of these types; with a schema, an alias matches its
+            type. None follows every type.
+        @param as_of (datetime | str | None): walk the relations valid at this time (naive means UTC), or None for now.
+        @param known_at (datetime | str | None): walk only what the graph held at this time; alone, it also sets as_of.
+        @return (PathResult): the ends, found, and the steps, each a relation, the way it was walked, and the entity it
+            reaches; found is false with no steps when no path fits. Raises NotFoundError when an end does not exist.
+        """
+        from_id, to_id = canonical_entity_id(from_id), canonical_entity_id(to_id)
+        require_hops("max_depth", max_depth)
+        follow = followed(direction, types, self.schema)
+        at = _ops.parse_as_of(as_of, known_at)
+        await self._ensure_ready()
+        return await _find_path(self, from_id, to_id, max_depth=max_depth, direction=direction, types=follow, as_of=at)
 
     async def diff(self, since: datetime | str, until: datetime | str | None = None) -> GraphDiff:
         """List the history stored in the known-time window (since, until], defaulting until to now.

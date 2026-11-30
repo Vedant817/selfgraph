@@ -214,13 +214,13 @@ grows linearly with the number of those sources.
 
 ## Navigating the graph
 
-`retrieve` starts from a text query. When you already hold an entity id,
-`neighbors` walks the graph from it directly, with no seeding and no context
-text.
+`retrieve` starts from a text query. When you already hold an entity id, two
+reads walk the graph from it directly, with no seeding and no context text.
 
 ```python
 near = await graph.neighbors("company:acme", depth=2)                # what Acme is linked to
 impact = await graph.neighbors("service:auth", direction="in")      # what points at the auth service
+path = await graph.find_path("person:ann", "company:globex")         # how Ann and Globex connect
 ```
 
 **`neighbors(entity_id, *, depth=1, direction="both", types=None, limit=100, as_of=None, known_at=None)`**
@@ -233,26 +233,44 @@ lists the entities within `depth` hops (1 to 4).
 | `relations` | The relations walked between the start and the entities listed, in id order. |
 | `truncated` | True when more entities were reachable than `limit`. The list then holds the nearest `limit` of them. |
 
-Its rules:
+**`find_path(from_id, to_id, *, max_depth=4, direction="both", types=None, as_of=None, known_at=None)`**
+returns one shortest path of at most `max_depth` hops (1 to 4).
+
+| Field | Holds |
+|-------|-------|
+| `start`, `end` | The two entities. |
+| `found` | Whether a path was found within `max_depth`. |
+| `steps` | Each hop in order, as `{relation, direction, entity}`. `direction` is `out` when the hop follows the relation from its `from_entity`, `in` when it goes against it. `entity` is the entity the hop reaches. Empty when nothing was found, or when the two ids are the same entity. |
+
+Both reads share these rules:
 
 - `direction` is `out` (follow relations from the entity to what it points at),
   `in` (from what points at it, for impact questions), or `both`, the default,
-  because extracted relations point whichever way the text put them.
+  because extracted relations point whichever way the text put them: Ann and Bob
+  who both work at Acme connect only by walking one relation against its
+  direction. Pass `out` for a chain that must follow the relations, such as
+  dependencies.
 - `types` limits the relation types followed. With a schema, an alias matches its
   type.
 - Only current relations are walked. With `as_of` or `known_at`, the walk reads
   each relation as the version valid then, as `retrieve` does (see
   [As of a point in time](#as-of-a-point-in-time)).
-- A deleted entity is never reached, so the walk never passes through one.
-- A start entity that does not exist raises `NotFoundError`. A `depth` outside
-  1 to 4, an unknown `direction`, an empty `types` list, or a `limit` below 1
-  raises `ValidationError`.
+- A deleted entity is never reached, so a walk never passes through one.
+- A start or end entity that does not exist raises `NotFoundError`. A `depth`
+  or `max_depth` outside 1 to 4, an unknown `direction`, an empty `types` list,
+  or a `limit` below 1 raises `ValidationError`.
+- Among shortest paths of the same length, `find_path` takes the lowest entity
+  id at each step, then the lowest relation id, so both SDKs return the same
+  path.
 
 **Cost.** `neighbors` reads the adjacency of one level per batched query, and
-stops once it has reached more than `limit` entities.
+stops once it has reached more than `limit` entities. `find_path` searches from
+both ends at once, a whole level per query, and grows the smaller side, so a
+path of four hops reads at most four levels.
 
-From the CLI, run `selfgraph neighbors ID` (see [CLI](cli.md#neighbors)). The
-MCP tool is `neighbors`.
+From the CLI, run `selfgraph neighbors ID` and `selfgraph path FROM TO` (see
+[CLI](cli.md#neighbors-and-path)). The MCP tools are `neighbors` and
+`find_path`.
 
 ## Raw Cypher
 

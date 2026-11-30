@@ -16,7 +16,7 @@ import {
   surfaceHint,
 } from "../../src/errors.js";
 import { assembleExtraction, lenientTime, type RawPreference } from "../../src/extraction/extractor.js";
-import type { Evidence, GraphStore, NeighborsResult, Page, Relation } from "../../src/index.js";
+import type { Evidence, GraphStore, NeighborsResult, Page, PathResult, Relation } from "../../src/index.js";
 import {
   FalkorDBStore,
   fromNeo4jOntology,
@@ -1586,6 +1586,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["create_preference", { subject_entity: "t:a", key: "k", value_entity: "t:b", strength: "0.5" }],
   ["create_decision", { title: "t", steps: null }],
   ["neighbors", { entity_id: "t:a", depth: "2" }],
+  ["find_path", { from_id: "t:a", to_id: "t:b", max_depth: true }],
   ["retrieve", { query: "x", k: 0 }],
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
@@ -3013,10 +3014,10 @@ async function pluralSeeds(
 }
 
 /**
- * Walk neighbors with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
+ * Walk neighbors and shortest paths with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
- * @return (Promise<unknown>): each walk's entities and relations, one full result, and the errors.
+ * @return (Promise<unknown>): each walk's entities, relations, and steps, two full results, and the errors.
  */
 async function navigation(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_nav` });
@@ -3046,7 +3047,12 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
     relations: result.relations.map((r) => r.id),
     truncated: result.truncated,
   });
+  const path = (result: PathResult) => [
+    result.found,
+    result.steps.map((s) => [s.relation.id, s.direction, s.entity.id]),
+  ];
   const fullNear = await g.neighbors("Thing:A", { depth: 2, direction: "out", types: ["owns", "links"] });
+  const fullPath = await g.findPath("thing:e", "thing:a");
   return toJsonable({
     neighbors: [
       near(await g.neighbors("thing:a")),
@@ -3057,10 +3063,22 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       near(await g.neighbors("thing:a", { depth: 2, types: ["owns"] })),
       near(await g.neighbors("thing:e", { depth: 4, as_of: "2025-01-01" })),
     ],
-    full: fullNear,
+    paths: [
+      path(await g.findPath("thing:a", "thing:e")),
+      path(await g.findPath("thing:e", "thing:a", { direction: "out" })),
+      path(await g.findPath("thing:e", "thing:a", { direction: "in" })),
+      path(await g.findPath("thing:a", "thing:g")),
+      path(await g.findPath("thing:a", "thing:g", { as_of: "2025-01-01" })),
+      path(await g.findPath("thing:a", "thing:e", { max_depth: 2 })),
+      path(await g.findPath("thing:f", "thing:b", { types: ["OWNS"] })),
+      path(await g.findPath("thing:a", "thing:a")),
+    ],
+    full: { neighbors: fullNear, path: fullPath },
     errors: [
       await errorOf(() => g.neighbors("thing:x")),
+      await errorOf(() => g.findPath("thing:a", "thing:x")),
       await errorOf(() => g.neighbors("thing:a", { depth: 5 })),
+      await errorOf(() => g.findPath("thing:a", "thing:b", { max_depth: 0 })),
       await errorOf(() => g.neighbors("thing:a", { direction: "up" as "out" })),
       await errorOf(() => g.neighbors("thing:a", { types: [] })),
       await errorOf(() => g.neighbors("thing:a", { limit: 0 })),

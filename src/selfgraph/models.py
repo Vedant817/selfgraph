@@ -66,6 +66,8 @@ __all__ = [
     "RetrievalResult",
     "Neighbor",
     "NeighborsResult",
+    "PathStep",
+    "PathResult",
     "Stance",
     "Status",
     "MergeRewrite",
@@ -961,6 +963,19 @@ class NeighborsResult(BaseModel):
     neighbors: list[Neighbor] = Field(default_factory=list)
     relations: list[Relation] = Field(default_factory=list)
     truncated: bool = False
+
+
+class PathStep(BaseModel):
+    relation: Relation
+    direction: Literal["out", "in"]
+    entity: Entity
+
+
+class PathResult(BaseModel):
+    start: Entity
+    end: Entity
+    found: bool
+    steps: list[PathStep] = Field(default_factory=list)
 
 
 class TermCoverage(BaseModel):

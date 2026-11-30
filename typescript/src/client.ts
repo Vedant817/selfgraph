@@ -20,6 +20,7 @@ import {
   type JsonValue,
   type LintIssue,
   type NeighborsResult,
+  type PathResult,
   type Readiness,
   type RetrievalResult,
 } from "./models.js";
@@ -27,7 +28,15 @@ import * as ops from "./ops.js";
 import type { Embedder, Extractor, GraphStore } from "./protocols.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
 import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
-import { checkAnswerable, listNeighbors, type NeighborsOptions, type RetrieveOptions, retrieve } from "./retrieval.js";
+import {
+  checkAnswerable,
+  type FindPathOptions,
+  findPath,
+  listNeighbors,
+  type NeighborsOptions,
+  type RetrieveOptions,
+  retrieve,
+} from "./retrieval.js";
 import {
   buildLlm,
   buildStore,
@@ -327,6 +336,18 @@ export class SelfGraph {
    */
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
     return listNeighbors(this.graph, entityId, options);
+  }
+
+  /**
+   * Find one shortest path between two entities; among equal paths, the lowest ids at each step win.
+   *
+   * @param fromId (string): the entity the path starts at.
+   * @param toId (string): the entity it ends at.
+   * @param options (FindPathOptions): max_depth (1 to 4, default 4), direction ("both", the default, walks relations either way, "out" only the way they point, "in" only against), types (follow only relations of these types), as_of, and known_at.
+   * @return (PathResult): the ends, found, and the steps, each a relation, the way it was walked, and the entity it reaches; found is false with no steps when no path fits. Throws NotFoundError when an end does not exist.
+   */
+  async findPath(fromId: string, toId: string, options: FindPathOptions = {}): Promise<PathResult> {
+    return findPath(this.graph, fromId, toId, options);
   }
 
   /**

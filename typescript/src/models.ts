@@ -589,6 +589,19 @@ export interface NeighborsResult {
   truncated: boolean;
 }
 
+export interface PathStep {
+  relation: Relation;
+  direction: "out" | "in";
+  entity: Entity;
+}
+
+export interface PathResult {
+  start: Entity;
+  end: Entity;
+  found: boolean;
+  steps: PathStep[];
+}
+
 export interface TermCoverage {
   term: string;
   status: "entity" | "type" | "definition" | "relation" | "property" | "schema_only" | "missing";

@@ -255,7 +255,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 40
+    assert len(names) == len(TOOL_NAMES) == 41
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -267,6 +267,7 @@ def test_server_metadata_tools_and_annotations(server):
         "run_cypher",
         "retrieve",
         "neighbors",
+        "find_path",
     ):
         assert tools[name]["readOnlyHint"] is True
     for name in ("delete_entity", "maintenance_prune", "maintenance_dedupe_relations"):
