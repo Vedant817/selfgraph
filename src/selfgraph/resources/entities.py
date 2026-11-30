@@ -5,7 +5,18 @@ from functools import partial
 from typing import Any
 
 from .. import _ops, resolution
-from ..models import DeleteResult, Entity, Evidence, JsonValue, MergeRecord, Page, UnmergeResult, check_options
+from ..errors import ValidationError
+from ..models import (
+    DeleteResult,
+    Entity,
+    EntityMatch,
+    Evidence,
+    JsonValue,
+    MergeRecord,
+    Page,
+    UnmergeResult,
+    check_options,
+)
 from ..schema import canonical_entity_ref, canonical_entity_type
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
@@ -76,6 +87,36 @@ class Entities(Resource):
         canonical = partial(canonical_entity_type, schema=self._c.schema)
         return await self._page(
             _ops.list_entities, type=type, name=name, cursor=cursor, limit=limit, by_id="entity", canonical=canonical
+        )
+
+    async def find(
+        self, name: str, *, type: str | None = None, fuzzy: bool = False, limit: int = 10, **options: Any
+    ) -> list[EntityMatch]:
+        """Look up the entities a name could mean, by the same name and alias rules entity resolution merges with.
+
+        @param name (str): the name or alias, matched ignoring letter case.
+        @param type (str | None): keep only this type, ignoring letter case; with a schema, an alias matches its type.
+        @param fuzzy (bool): also return names whose similarity reaches the default resolver threshold.
+        @param limit (int): the most matches to return.
+        @return (list[EntityMatch]): each entity with its score and whether its name, an alias, or a similar name
+            matched; highest score first, then by id.
+        """
+        check_options("entities.find", options, ["type", "fuzzy", "limit"])
+        _ops._require_text("name", name)
+        _ops._require_optional_text("type filter", type)
+        _ops._require_bool("fuzzy", fuzzy)
+        _ops._require_int("limit", limit)
+        if limit < 1:
+            raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        canonical = partial(canonical_entity_type, schema=self._c.schema)
+        return await resolution.find_entities(
+            await self._c._reader(),
+            self._c.namespace,
+            _ops._clean_text(name),
+            type=type,
+            fuzzy=fuzzy,
+            limit=int(limit),
+            canonical=canonical,
         )
 
     async def evidence(

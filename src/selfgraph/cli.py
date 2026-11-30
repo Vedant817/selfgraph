@@ -764,7 +764,7 @@ def build_parser() -> argparse.ArgumentParser:
     io.set_defaults(func=insert_facts)
 
     ent = sub.add_parser(
-        "entity", help="create/get/list/evidence/merges/unmerge/update/delete entities"
+        "entity", help="create/get/list/find/evidence/merges/unmerge/update/delete entities"
     ).add_subparsers(dest="action", required=True)
     ec = ent.add_parser("create", help="create an entity")
     ec.add_argument("--name", required=True)
@@ -789,6 +789,12 @@ def build_parser() -> argparse.ArgumentParser:
     el.add_argument("--name", help="exact, case-sensitive match on the current name")
     _add_list_paging(el)
     el.set_defaults(func=lambda g, a: g.entities.list(type=a.type, name=a.name, cursor=a.cursor, limit=a.limit))
+    ef = ent.add_parser("find", help="look up the entities a name or alias could mean, best match first")
+    ef.add_argument("name")
+    ef.add_argument("--type", help="keep only this type")
+    ef.add_argument("--fuzzy", action="store_true", help="also match similar names, as a fuzzy merge would")
+    ef.add_argument("--limit", type=int, default=10, help="most matches to return (default 10)")
+    ef.set_defaults(func=lambda g, a: g.entities.find(a.name, type=a.type, fuzzy=a.fuzzy, limit=a.limit))
     _id_command(ent, "entities", "evidence", paged=True, help="list the evidence supporting an entity")
     _id_command(ent, "entities", "merges", paged=True, help="list the entities merged into an entity")
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")

@@ -81,7 +81,7 @@ settings from the environment are ignored silently.
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
 | `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. |
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. |
-| `entity` | `create`, `get`, `list`, `evidence`, `merges`, `unmerge`, `update`, `delete`. |
+| `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
@@ -273,6 +273,7 @@ methods (`runCypher`) and options in a trailing object
 | `external_ids={"crm": "42"}` | `--external-id crm=42` | `external_ids` |
 | `properties={...}` | `--prop KEY=VALUE` | `properties` |
 | `entities.update(id, properties=, remove_properties=, aliases=, remove_aliases=)` | `entity update ID --prop`, `--remove-prop`, `--alias`, `--remove-alias` | `update_entity` same names |
+| `entities.find(name, type=, fuzzy=, limit=)` | `entity find NAME --type T --fuzzy --limit N` | `find_entities` same names |
 | `entities.evidence`, `merges`, `unmerge(merge_id)` | `entity evidence`, `merges`, `unmerge` | `entity_evidence`, `entity_merges`, `unmerge_entity` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |

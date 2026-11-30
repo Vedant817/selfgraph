@@ -512,6 +512,25 @@ describe("built CLI against Kuzu", () => {
     expect(out.entity.id).toBe("person:bob");
   });
 
+  it("finds entities by name or alias with entity find", () => {
+    const ns = ["--namespace", "cli_find"];
+    cli([...kuzu, ...ns, "entity", "create", "--name", "Ann Lee", "--type", "Person", "--alias", "Ann"]);
+    cli([...kuzu, ...ns, "entity", "create", "--name", "Ann", "--type", "Company"]);
+    const hits = (args: string[]) =>
+      (cli([...kuzu, ...ns, "entity", "find", ...args]).out as Array<{ entity: { id: string }; matched: string }>).map(
+        (m) => [m.entity.id, m.matched],
+      );
+    expect(hits(["ANN"])).toEqual([
+      ["company:ann", "name"],
+      ["person:ann-lee", "alias"],
+    ]);
+    expect(hits(["ann", "--type", "person", "--limit", "1"])).toEqual([["person:ann-lee", "alias"]]);
+    expect(hits(["Anne Lee", "--fuzzy"])).toEqual([["person:ann-lee", "similarity"]]);
+    const bad = cli([...kuzu, ...ns, "entity", "find", "ann", "--limit", "0"]);
+    expect(bad.code).toBe(2);
+    expect(bad.err).toContain("limit must be >= 1, got 0");
+  });
+
   it("plans maintenance unless --apply, and decays relevance", () => {
     const ns = ["--namespace", "cli_maintenance"];
     const run = (...args: string[]) => cli([...kuzu, ...ns, "maintenance", ...args]);

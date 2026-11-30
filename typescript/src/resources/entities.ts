@@ -1,8 +1,18 @@
-import type { DeleteResult, Entity, Evidence, JsonObject, MergeRecord, Page, UnmergeResult } from "../models.js";
+import { ValidationError } from "../errors.js";
+import type {
+  DeleteResult,
+  Entity,
+  EntityMatch,
+  Evidence,
+  JsonObject,
+  MergeRecord,
+  Page,
+  UnmergeResult,
+} from "../models.js";
 import * as ops from "../ops.js";
-import { listMerges, unmerge } from "../resolution.js";
+import { findEntities, listMerges, unmerge } from "../resolution.js";
 import { canonicalEntityRef, canonicalEntityType } from "../schema.js";
-import { checkOptions, keysOf } from "../validate.js";
+import { checkOptions, keysOf, requireBool, requireInt, requireOptionalText, requireStr } from "../validate.js";
 import { PAGE_KEYS, type PageOptions, paginate, Resource } from "./common.js";
 
 export interface EntityCreateOptions {
@@ -19,10 +29,17 @@ export interface EntityListOptions {
   limit?: number;
 }
 
+export interface EntityFindOptions {
+  type?: string | null;
+  fuzzy?: boolean;
+  limit?: number;
+}
+
 export type EntityUpdateFields = ops.UpdateEntityFields;
 
 const CREATE_KEYS = keysOf<EntityCreateOptions>({ id: true, aliases: true, external_ids: true, properties: true });
 const LIST_KEYS = keysOf<EntityListOptions>({ type: true, name: true, cursor: true, limit: true });
+const FIND_KEYS = keysOf<EntityFindOptions>({ type: true, fuzzy: true, limit: true });
 
 export class Entities extends Resource {
   /**
@@ -62,6 +79,33 @@ export class Entities extends Resource {
         type: options.type,
         name: options.name,
         ...window,
+        canonical: (type) => canonicalEntityType(type, schema),
+      }),
+    );
+  }
+
+  /**
+   * Look up the entities a name could mean, by the same name and alias rules entity resolution merges with.
+   *
+   * @param name (string): the name or alias, matched ignoring letter case.
+   * @param options (EntityFindOptions): the type to keep, which ignores letter case and, with a schema, matches an alias's type; fuzzy, to also return names whose similarity reaches the default resolver threshold; the most matches to return, default 10.
+   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, or a similar name matched; highest score first, then by id.
+   */
+  async find(name: string, options: EntityFindOptions = {}): Promise<EntityMatch[]> {
+    checkOptions("entities.find", options, FIND_KEYS);
+    requireStr("name", name);
+    requireOptionalText("type filter", options.type);
+    const fuzzy = options.fuzzy ?? false;
+    requireBool("fuzzy", fuzzy);
+    const limit: unknown = options.limit ?? 10;
+    requireInt("limit", limit);
+    if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
+    const schema = this.graph.schema;
+    return this.graph.read((store, ns) =>
+      findEntities(store, ns, ops.cleanText(name), {
+        type: options.type ?? null,
+        fuzzy,
+        limit,
         canonical: (type) => canonicalEntityType(type, schema),
       }),
     );

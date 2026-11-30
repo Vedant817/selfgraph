@@ -4,7 +4,13 @@ export {
   Decisions,
   type DecisionUpdateFields,
 } from "./decisions.js";
-export { Entities, type EntityCreateOptions, type EntityListOptions, type EntityUpdateFields } from "./entities.js";
+export {
+  Entities,
+  type EntityCreateOptions,
+  type EntityFindOptions,
+  type EntityListOptions,
+  type EntityUpdateFields,
+} from "./entities.js";
 export { type DecayOptions, type DedupeRelationsOptions, Maintenance, type PruneOptions } from "./maintenance.js";
 export {
   type PreferenceCreateOptions,

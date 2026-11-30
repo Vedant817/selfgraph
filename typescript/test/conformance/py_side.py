@@ -2227,6 +2227,7 @@ async def write(graph):
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
+    out["entity_lookup"] = await entity_lookup(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
@@ -3121,6 +3122,52 @@ async def navigation(graph):
                 await error_of(g.neighbors("thing:a", types=[])),
                 await error_of(g.neighbors("thing:a", limit=0)),
                 await error_of(g.neighbors("nocolon")),
+            ],
+        }
+    )
+
+
+async def entity_lookup(graph):
+    """Look up entities by name, alias, folded case, type, and similarity, with a limit, a deleted entity, and errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each lookup's ids, scores, and match kinds, one full result, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_find")
+    for name, etype, aliases in [
+        ("Ann Lee", "Person", ["Ann", "Annie"]),
+        ("Ann", "Person", []),
+        ("Ann", "Company", []),
+        ("\u00c9cole", "Place", ["Stra\u00dfe"]),
+        ("Jonathan Smithers", "Person", []),
+        ("Project 12", "Project", []),
+        ("Gone", "Thing", ["Ann"]),
+    ]:
+        await g.entities.create(name, etype, aliases=aliases)
+    await g.entities.delete("thing:gone")
+
+    def found(matches):
+        return [[m.entity.id, m.score, m.matched] for m in matches]
+
+    return to_jsonable(
+        {
+            "lookups": [
+                found(await g.entities.find("ann")),
+                found(await g.entities.find("  ANN ", type="person")),
+                found(await g.entities.find("ann", limit=1)),
+                found(await g.entities.find("annie")),
+                found(await g.entities.find("STRASSE")),
+                found(await g.entities.find("\u00e9cole")),
+                found(await g.entities.find("Jonathon Smithers")),
+                found(await g.entities.find("Jonathon Smithers", fuzzy=True)),
+                found(await g.entities.find("Project 13", fuzzy=True)),
+                found(await g.entities.find("ann", fuzzy=True, type="Company")),
+            ],
+            "full": await g.entities.find("Ann Lee"),
+            "errors": [
+                await error_of(g.entities.find(" ")),
+                await error_of(g.entities.find("ann", limit=0)),
+                await error_of(g.entities.find("ann", fuzzy="yes")),
             ],
         }
     )

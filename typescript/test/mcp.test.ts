@@ -30,7 +30,7 @@ const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES = `certify_relation check_answerable check_readiness create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
-  find_path get_decision get_entity get_preference get_relation get_schema graph_diff insert_facts insert_text
+  find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff insert_facts insert_text
   list_decisions list_entities list_preferences list_relations maintenance_decay maintenance_dedupe_relations
   maintenance_prune neighbors preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation`.split(/\s+/);
@@ -441,7 +441,20 @@ describe("MCP tools over Kuzu", () => {
     );
   });
 
-  it("lists 41 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("finds entities by name or alias with the library's arguments", async () => {
+    await configure({ namespace: "mcp_find" });
+    await mcpOk("create_entity", { name: "Ann Lee", type: "Person", aliases: ["Ann"] });
+    await mcpOk("create_entity", { name: "Ann", type: "Company" });
+    const hits = await mcpOk<Array<{ entity: { id: string }; matched: string }>>("find_entities", {
+      name: "ANN",
+      type: "person",
+    });
+    expect(hits.map((m) => [m.entity.id, m.matched])).toEqual([["person:ann-lee", "alias"]]);
+    expect(await mcpOk("find_entities", { name: "Anne Lee", fuzzy: true, limit: 1 })).toHaveLength(1);
+    expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
+  });
+
+  it("lists 42 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");

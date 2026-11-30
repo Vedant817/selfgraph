@@ -136,11 +136,12 @@ e = await graph.entities.create(
 )
 await graph.entities.get("company:acme")  # None when missing
 await graph.entities.list(type="Company", name=None, limit=50, cursor=None)  # Page: items, next_cursor
+await graph.entities.find("acme inc", type="Company", fuzzy=False, limit=10)  # [{entity, score, matched}]
 await graph.entities.update("company:acme", properties={"stage": "series-a"})
 await graph.entities.delete("company:acme")
 ```
 
-`create` takes `name` then `type` and raises `ConflictError` for an existing id. `update` merges properties, aliases, and external ids (`remove_properties`, `remove_aliases` drop entries); it cannot change the type, which is part of the id. `delete` cascades to the entity's relations, preferences, evidence, and the decision traces that reference it; a decision that only lists it as an alternative drops that alternative.
+`create` takes `name` then `type` and raises `ConflictError` for an existing id. `update` merges properties, aliases, and external ids (`remove_properties`, `remove_aliases` drop entries); it cannot change the type, which is part of the id. `find` returns the entities a name or alias could mean, ignoring case, by the rules resolution merges with; `fuzzy` adds names at 0.92 similarity or above. Use it to get an id from a name. CLI: `selfgraph entity find NAME`; MCP: `find_entities`. `delete` cascades to the entity's relations, preferences, evidence, and the decision traces that reference it; a decision that only lists it as an alternative drops that alternative.
 
 ## Relations (versioned)
 
@@ -207,7 +208,7 @@ impact = await graph.neighbors("service:auth", direction="in", types=["DEPENDS_O
 path = await graph.find_path("person:ann", "company:globex")  # one shortest path, or found=False
 ```
 
-Use these instead of `retrieve` when you already hold an entity id (from `entities.list`, a `retrieve` seed, or a previous result) and need its surroundings or a connection, not context for a question. `neighbors` takes `depth` (1 to 4), `direction` (`"out"`: what it points at, `"in"`: what points at it, `"both"`), `types`, and `limit`; the result has `start`, `neighbors` (`{entity, distance}`, ordered by distance then id), the `relations` walked, and `truncated`. `find_path` takes `max_depth` (1 to 4), `direction` (default `"both"`, since extracted relations point either way), and `types`; its `steps` are `{relation, direction, entity}`, and ties go to the lowest ids. Both walk current relations, take `as_of` and `known_at` like `retrieve`, skip deleted entities, and raise `NotFoundError` for a missing start or end. CLI: `selfgraph neighbors ID`, `selfgraph path FROM TO`; MCP: `neighbors`, `find_path`.
+Use these instead of `retrieve` when you already hold an entity id (from `entities.find`, a `retrieve` seed, or a previous result) and need its surroundings or a connection, not context for a question. `neighbors` takes `depth` (1 to 4), `direction` (`"out"`: what it points at, `"in"`: what points at it, `"both"`), `types`, and `limit`; the result has `start`, `neighbors` (`{entity, distance}`, ordered by distance then id), the `relations` walked, and `truncated`. `find_path` takes `max_depth` (1 to 4), `direction` (default `"both"`, since extracted relations point either way), and `types`; its `steps` are `{relation, direction, entity}`, and ties go to the lowest ids. Both walk current relations, take `as_of` and `known_at` like `retrieve`, skip deleted entities, and raise `NotFoundError` for a missing start or end. CLI: `selfgraph neighbors ID`, `selfgraph path FROM TO`; MCP: `neighbors`, `find_path`.
 
 ## Maintenance (explicit, never automatic)
 
@@ -244,7 +245,7 @@ selfgraph retrieve "who led the acquisition" --context-only
 selfgraph mcp
 ```
 
-`selfgraph mcp` serves 41 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text; no offset means UTC. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
+`selfgraph mcp` serves 42 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text; no offset means UTC. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
 
 ## Errors
 
