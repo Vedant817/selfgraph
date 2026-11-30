@@ -64,6 +64,8 @@ __all__ = [
     "RetrievalSeed",
     "Subgraph",
     "RetrievalResult",
+    "Neighbor",
+    "NeighborsResult",
     "Stance",
     "Status",
     "MergeRewrite",
@@ -947,6 +949,18 @@ class RetrievalResult(BaseModel):
     context: str = ""
     tiers: dict[str, str] = Field(default_factory=dict)
     hubs: list[str] = Field(default_factory=list)
+
+
+class Neighbor(BaseModel):
+    entity: Entity
+    distance: int
+
+
+class NeighborsResult(BaseModel):
+    start: Entity
+    neighbors: list[Neighbor] = Field(default_factory=list)
+    relations: list[Relation] = Field(default_factory=list)
+    truncated: bool = False
 
 
 class TermCoverage(BaseModel):

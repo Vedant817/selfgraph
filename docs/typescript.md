@@ -60,6 +60,7 @@ unchanged.
 | `graph.entities.create(name, type, id=..., properties=...)` | `graph.entities.create(name, type, { id, properties })` |
 | `graph.relations.versions(id, newest_first=False)` | `graph.relations.versions(id, { newest_first: false })` |
 | `graph.retrieve(q, max_nodes=100)` | `graph.retrieve(q, { max_nodes: 100 })` |
+| `graph.neighbors(id, depth=2)` | `graph.neighbors(id, { depth: 2 })` |
 | `async for e in graph.entities.iterate()` | `for await (const e of graph.entities.iterate())` |
 | `async with SelfGraph(...) as graph` | `await using graph = new SelfGraph(...)` |
 | `entity_id(type, name)` | `entityId(type, name)` (also `relationId`, `preferenceId`, `decisionId`, `profileId`, `normalizeRelType`; other helpers under `ids`) |

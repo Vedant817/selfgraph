@@ -19,6 +19,7 @@ import {
   type GraphDiff,
   type JsonValue,
   type LintIssue,
+  type NeighborsResult,
   type Readiness,
   type RetrievalResult,
 } from "./models.js";
@@ -26,7 +27,7 @@ import * as ops from "./ops.js";
 import type { Embedder, Extractor, GraphStore } from "./protocols.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
 import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
-import { checkAnswerable, type RetrieveOptions, retrieve } from "./retrieval.js";
+import { checkAnswerable, listNeighbors, type NeighborsOptions, type RetrieveOptions, retrieve } from "./retrieval.js";
 import {
   buildLlm,
   buildStore,
@@ -315,6 +316,17 @@ export class SelfGraph {
     );
     if (report.missing.length && this.graph.tiers.seeds === "embeddings") report.note = LEXICAL_NOTE;
     return report;
+  }
+
+  /**
+   * List the entities within depth hops of one entity, nearest first, with the relations walked to them.
+   *
+   * @param entityId (string): the entity to start from.
+   * @param options (NeighborsOptions): depth (1 to 4, default 1), direction ("out" for what it points at, "in" for what points at it, or "both", the default), types (follow only relations of these types; with a schema, an alias matches its type), limit (the most entities to return, nearest first, then by id; default 100), as_of (walk the relations valid then, as retrieve does), and known_at (walk only what the graph held at that time; alone, it also sets as_of).
+   * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
+   */
+  async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
+    return listNeighbors(this.graph, entityId, options);
   }
 
   /**
