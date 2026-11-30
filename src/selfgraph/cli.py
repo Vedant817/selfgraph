@@ -790,12 +790,21 @@ def build_parser() -> argparse.ArgumentParser:
     el.add_argument("--name", help="exact, case-sensitive match on the current name")
     _add_list_paging(el)
     el.set_defaults(func=lambda g, a: g.entities.list(type=a.type, name=a.name, cursor=a.cursor, limit=a.limit))
-    ef = ent.add_parser("find", help="look up the entities a name or alias could mean, best match first")
-    ef.add_argument("name")
+    ef = ent.add_parser("find", help="look up the entities a name, an alias, or an external id could mean")
+    ef.add_argument("name", nargs="?")
+    ef.add_argument("--external-id", action="append", metavar="SYSTEM=ID", help="match this external id instead")
     ef.add_argument("--type", help="keep only this type")
     ef.add_argument("--fuzzy", action="store_true", help="also match similar names, as a fuzzy merge would")
     ef.add_argument("--limit", type=int, default=10, help="most matches to return (default 10)")
-    ef.set_defaults(func=lambda g, a: g.entities.find(a.name, type=a.type, fuzzy=a.fuzzy, limit=a.limit))
+    ef.set_defaults(
+        func=lambda g, a: g.entities.find(
+            a.name,
+            external_id=_kv(a.external_id, "--external-id", text=True),
+            type=a.type,
+            fuzzy=a.fuzzy,
+            limit=a.limit,
+        )
+    )
     _id_command(ent, "entities", "evidence", paged=True, help="list the evidence supporting an entity")
     _id_command(ent, "entities", "merges", paged=True, help="list the entities merged into an entity")
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")

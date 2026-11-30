@@ -458,6 +458,9 @@ describe("MCP tools over Kuzu", () => {
     });
     expect(hits.map((m) => [m.entity.id, m.matched])).toEqual([["person:ann-lee", "alias"]]);
     expect(await mcpOk("find_entities", { name: "Anne Lee", fuzzy: true, limit: 1 })).toHaveLength(1);
+    await mcpOk("update_entity", { id: "company:ann", external_ids: { crm: "42" } });
+    const byId = await mcpOk<Array<{ entity: { id: string } }>>("find_entities", { external_id: { crm: "42" } });
+    expect(byId.map((m) => m.entity.id)).toEqual(["company:ann"]);
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 

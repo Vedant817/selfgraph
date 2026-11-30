@@ -12,7 +12,15 @@ import type {
 import * as ops from "../ops.js";
 import { findEntities, listMerges, unmerge } from "../resolution.js";
 import { canonicalEntityRef, canonicalEntityType } from "../schema.js";
-import { checkOptions, keysOf, requireBool, requireInt, requireOptionalText, requireStr } from "../validate.js";
+import {
+  checkOptions,
+  keysOf,
+  requireBool,
+  requireInt,
+  requireOptionalText,
+  requireStr,
+  requireStrMapping,
+} from "../validate.js";
 import { PAGE_KEYS, type PageOptions, paginate, Resource } from "./common.js";
 
 export interface EntityCreateOptions {
@@ -30,6 +38,7 @@ export interface EntityListOptions {
 }
 
 export interface EntityFindOptions {
+  external_id?: Record<string, string> | null;
   type?: string | null;
   fuzzy?: boolean;
   limit?: number;
@@ -39,7 +48,7 @@ export type EntityUpdateFields = ops.UpdateEntityFields;
 
 const CREATE_KEYS = keysOf<EntityCreateOptions>({ id: true, aliases: true, external_ids: true, properties: true });
 const LIST_KEYS = keysOf<EntityListOptions>({ type: true, name: true, cursor: true, limit: true });
-const FIND_KEYS = keysOf<EntityFindOptions>({ type: true, fuzzy: true, limit: true });
+const FIND_KEYS = keysOf<EntityFindOptions>({ external_id: true, type: true, fuzzy: true, limit: true });
 
 export class Entities extends Resource {
   /**
@@ -85,28 +94,48 @@ export class Entities extends Resource {
   }
 
   /**
-   * Look up the entities a name could mean, by the same name and alias rules entity resolution merges with.
+   * Look up the entities a name or an external id could mean, by the rules entity resolution merges with.
    *
-   * @param name (string): the name or alias, matched ignoring letter case.
-   * @param options (EntityFindOptions): the type to keep, which ignores letter case and, with a schema, matches an alias's type; fuzzy, to also return names whose similarity reaches the default resolver threshold; the most matches to return, default 10.
-   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, or a similar name matched; highest score first, then by id.
+   * @param name (string | null): the name or alias, matched ignoring letter case; null to look up options.external_id.
+   * @param options (EntityFindOptions): external_id, one {system: id} pair matched exactly in place of a name; the type to keep, which ignores letter case and, with a schema, matches an alias's type; fuzzy, to also return names whose similarity reaches the default resolver threshold; the most matches to return, default 10.
+   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, a similar name, or the external id matched; highest score first, then by id.
    */
-  async find(name: string, options: EntityFindOptions = {}): Promise<EntityMatch[]> {
+  async find(name: string | null = null, options: EntityFindOptions = {}): Promise<EntityMatch[]> {
     checkOptions("entities.find", options, FIND_KEYS);
-    requireStr("name", name);
-    requireOptionalText("type filter", options.type);
+    const externalId = options.external_id ?? null;
+    if (name === null && externalId === null)
+      throw new ValidationError("pass a name or external_id", { field: "name" });
+    if (name !== null && externalId !== null) {
+      throw new ValidationError("pass a name or external_id, not both", { field: "external_id" });
+    }
     const fuzzy = options.fuzzy ?? false;
+    let pair: [string, string] | null = null;
+    if (externalId === null) {
+      requireStr("name", name);
+    } else {
+      requireStrMapping("external_id", externalId);
+      const pairs = Object.entries(externalId);
+      if (pairs.length !== 1) {
+        throw new ValidationError(`external_id must hold one {system: id} pair, got ${pairs.length}`, {
+          field: "external_id",
+        });
+      }
+      if (fuzzy) throw new ValidationError("fuzzy works only with a name", { field: "fuzzy" });
+      pair = pairs[0]!;
+    }
+    requireOptionalText("type filter", options.type);
     requireBool("fuzzy", fuzzy);
     const limit: unknown = options.limit ?? 10;
     requireInt("limit", limit);
     if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
     const schema = this.graph.schema;
     return this.graph.read((store, ns) =>
-      findEntities(store, ns, ops.cleanText(name), {
+      findEntities(store, ns, name === null ? null : ops.cleanText(name), {
         type: options.type ?? null,
         fuzzy,
         limit,
         canonical: (type) => canonicalEntityType(type, schema),
+        external_id: pair,
       }),
     );
   }

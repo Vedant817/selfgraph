@@ -433,13 +433,18 @@ async def list_entities(
 
 
 async def find_entities(
-    name: str, type: str | None = None, fuzzy: StrictBool = False, limit: PositiveInteger = 10
+    name: str | None = None,
+    external_id: dict[str, str] | None = None,
+    type: str | None = None,
+    fuzzy: StrictBool = False,
+    limit: PositiveInteger = 10,
 ) -> list[dict[str, Any]]:
     """Look up the entities a name could mean, by the rules entity resolution merges with: a name or alias match
     ignoring case scores 1, and with fuzzy a similar name scores its similarity. Returns {entity, score, matched}
-    items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path."""
+    items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path. Pass external_id
+    ({system: id}, one pair) instead of name to match an external id exactly."""
     g = await _graph_handle()
-    return to_jsonable(await g.entities.find(name, type=type, fuzzy=fuzzy, limit=limit))
+    return to_jsonable(await g.entities.find(name, external_id=external_id, type=type, fuzzy=fuzzy, limit=limit))
 
 
 async def entity_evidence(id: str, limit: Integer = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:

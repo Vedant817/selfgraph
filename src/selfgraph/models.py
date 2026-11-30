@@ -956,7 +956,7 @@ class RetrievalResult(BaseModel):
 class EntityMatch(BaseModel):
     entity: Entity
     score: float
-    matched: Literal["name", "alias", "similarity"]
+    matched: Literal["name", "alias", "similarity", "external_id"]
 
 
 class Neighbor(BaseModel):

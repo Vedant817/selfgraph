@@ -85,6 +85,32 @@ def test_a_store_without_a_key_table_scans_for_the_same_matches():
     assert found(scanned) == found(run(g.entities.find("ann")))
 
 
+def test_external_id_matches_exactly_by_system_and_id():
+    g = graph()
+    run(g.entities.update("person:ann-lee", external_ids={"crm": "42", "github": "ann"}))
+    run(g.entities.update("company:ann", external_ids={"crm": "42"}))
+    run(g.entities.update("person:ann", external_ids={"crm": "420"}))
+    assert found(run(g.entities.find(external_id={"crm": "42"}))) == [
+        ("company:ann", 1.0, "external_id"),
+        ("person:ann-lee", 1.0, "external_id"),
+    ]
+    assert [m.entity.id for m in run(g.entities.find(external_id={"crm": "42"}, type="Person"))] == ["person:ann-lee"]
+    assert [m.entity.id for m in run(g.entities.find(external_id={"crm": "42"}, limit=1))] == ["company:ann"]
+    assert run(g.entities.find(external_id={"CRM": "42"})) == []
+    assert run(g.entities.find(external_id={"crm": "4"})) == []
+    assert run(g.entities.find(external_id={"github": "Ann"})) == []
+    run(g.entities.update("company:ann", external_ids={"crm": "99"}))
+    assert [m.entity.id for m in run(g.entities.find(external_id={"crm": "42"}))] == ["person:ann-lee"]
+    run(g.entities.delete("person:ann-lee"))
+    assert run(g.entities.find(external_id={"crm": "42"})) == []
+    scanned = run(
+        find_entities(
+            NoKeyTable(g.store), g.namespace, None, type=None, fuzzy=False, limit=10, external_id=("crm", "99")
+        )
+    )
+    assert found(scanned) == found(run(g.entities.find(external_id={"crm": "99"})))
+
+
 def test_arguments_are_validated():
     g = graph()
     for call, message in (
@@ -94,6 +120,12 @@ def test_arguments_are_validated():
         (g.entities.find("ann", fuzzy="yes"), "fuzzy must be a boolean, got str"),
         (g.entities.find("ann", type=5), "type filter must be a string or None"),
         (g.entities.find("ann", depth=1), "unknown option .depth. for entities.find"),
+        (g.entities.find(), "pass a name or external_id"),
+        (g.entities.find("ann", external_id={"crm": "42"}), "pass a name or external_id, not both"),
+        (g.entities.find(external_id={}), "external_id must hold one {system: id} pair, got 0"),
+        (g.entities.find(external_id={"a": "1", "b": "2"}), "external_id must hold one {system: id} pair, got 2"),
+        (g.entities.find(external_id={"crm": " "}), "external_id values cannot be empty or whitespace"),
+        (g.entities.find(external_id={"crm": "42"}, fuzzy=True), "fuzzy works only with a name"),
     ):
         with pytest.raises(ValidationError, match=message):
             run(call)
@@ -110,6 +142,9 @@ def test_cli_entity_find(capsys, tmp_path):
     hits = cli(g, ["entity", "find", "ANN", "--type", "person"], capsys)
     assert [(m["entity"]["id"], m["matched"]) for m in hits] == [("person:ann", "name"), ("person:ann-lee", "alias")]
     assert cli(g, ["entity", "find", "ann", "--limit", "1"], capsys)[0]["entity"]["id"] == "company:ann"
+    run(g.entities.update("person:ann", external_ids={"crm": "42"}))
+    by_id = cli(g, ["entity", "find", "--external-id", "crm=42"], capsys)
+    assert [(m["entity"]["id"], m["matched"]) for m in by_id] == [("person:ann", "external_id")]
     fuzzy = cli(g, ["entity", "find", "Jonathon Smithers", "--fuzzy"], capsys)
     assert [m["matched"] for m in fuzzy] == ["similarity"]
     assert kuzu_main(tmp_path, "entity", "find", "ann", "--limit", "0") == 2
@@ -123,5 +158,7 @@ def test_mcp_find_entities():
         hits = run(srv.find_entities("ANN", type="person"))
         assert [(m["entity"]["id"], m["matched"]) for m in hits] == [("person:ann-lee", "alias")]
         assert len(run(srv.find_entities("Anne Lee", fuzzy=True, limit=1))) == 1
+        run(srv.update_entity("company:ann", external_ids={"crm": "42"}))
+        assert [m["entity"]["id"] for m in run(srv.find_entities(external_id={"crm": "42"}))] == ["company:ann"]
         with pytest.raises(ValidationError, match="name cannot be empty"):
             run(srv.find_entities(" "))

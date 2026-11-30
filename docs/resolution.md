@@ -274,7 +274,13 @@ Each match is `{entity, score, matched}`:
 
 Matches come highest score first, then by id. `type` keeps one type, ignoring
 case, and a schema alias matches its type. Deleted entities are never returned.
-On Kuzu and HydraDB an exact lookup reads the index resolution keeps; `fuzzy`,
+
+`external_id={"crm": "42"}` looks up an external id instead of a name. It takes
+one `{system: id}` pair, matched exactly as resolution compares external ids,
+and each match has `matched` `external_id` and `score` 1.0. Pass a name or
+`external_id`, not both; `fuzzy` works only with a name. TypeScript passes
+`null` for the name: `entities.find(null, { external_id: { crm: "42" } })`.
+On Kuzu and HydraDB a name or external id lookup reads the index resolution keeps; `fuzzy`,
 and the other stores, read every entity.
 
 ## CLI and MCP
@@ -284,6 +290,7 @@ and the other stores, read every entity.
 | Set the mode | global `--resolver`, or `SELFGRAPH_RESOLVER` | server setting |
 | Override for one insert | `insert text --resolver`, `insert facts --resolver` | `resolver` argument of `insert_text` and `insert_facts` |
 | Look up entities by name | `selfgraph entity find NAME [--type T] [--fuzzy] [--limit N]` | `find_entities` |
+| Look up entities by external id | `selfgraph entity find --external-id SYSTEM=ID` | `find_entities` `external_id` |
 | List merge records | `selfgraph entity merges ID` | `entity_merges` |
 | Reverse a merge | `selfgraph entity unmerge MERGE_ID` | `unmerge_entity` |
 

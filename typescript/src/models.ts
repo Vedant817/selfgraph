@@ -580,7 +580,7 @@ export interface RetrievalResult {
 export interface EntityMatch {
   entity: Entity;
   score: number;
-  matched: "name" | "alias" | "similarity";
+  matched: "name" | "alias" | "similarity" | "external_id";
 }
 
 export interface Neighbor {

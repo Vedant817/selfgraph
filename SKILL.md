@@ -141,7 +141,7 @@ await graph.entities.update("company:acme", properties={"stage": "series-a"})
 await graph.entities.delete("company:acme")
 ```
 
-`create` takes `name` then `type` and raises `ConflictError` for an existing id. `update` merges properties, aliases, and external ids (`remove_properties`, `remove_aliases` drop entries); it cannot change the type, which is part of the id. `find` returns the entities a name or alias could mean, ignoring case, by the rules resolution merges with; `fuzzy` adds names at 0.92 similarity or above. Use it to get an id from a name. CLI: `selfgraph entity find NAME`; MCP: `find_entities`. `delete` cascades to the entity's relations, preferences, evidence, and the decision traces that reference it; a decision that only lists it as an alternative drops that alternative.
+`create` takes `name` then `type` and raises `ConflictError` for an existing id. `update` merges properties, aliases, and external ids (`remove_properties`, `remove_aliases` drop entries); it cannot change the type, which is part of the id. `find` returns the entities a name or alias could mean, ignoring case, by the rules resolution merges with; `fuzzy` adds names at 0.92 similarity or above; `find(external_id={"crm": "42"})` matches one external id exactly instead. Use it to get an id from a name or another system's id. CLI: `selfgraph entity find NAME`; MCP: `find_entities`. `delete` cascades to the entity's relations, preferences, evidence, and the decision traces that reference it; a decision that only lists it as an alternative drops that alternative.
 
 ## Relations (versioned)
 

@@ -90,19 +90,42 @@ class Entities(Resource):
         )
 
     async def find(
-        self, name: str, *, type: str | None = None, fuzzy: bool = False, limit: int = 10, **options: Any
+        self,
+        name: str | None = None,
+        *,
+        external_id: dict[str, str] | None = None,
+        type: str | None = None,
+        fuzzy: bool = False,
+        limit: int = 10,
+        **options: Any,
     ) -> list[EntityMatch]:
-        """Look up the entities a name could mean, by the same name and alias rules entity resolution merges with.
+        """Look up the entities a name or an external id could mean, by the rules entity resolution merges with.
 
-        @param name (str): the name or alias, matched ignoring letter case.
+        @param name (str | None): the name or alias, matched ignoring letter case; give this or external_id.
+        @param external_id (dict[str, str] | None): one {system: id} pair, matched exactly.
         @param type (str | None): keep only this type, ignoring letter case; with a schema, an alias matches its type.
         @param fuzzy (bool): also return names whose similarity reaches the default resolver threshold.
         @param limit (int): the most matches to return.
-        @return (list[EntityMatch]): each entity with its score and whether its name, an alias, or a similar name
-            matched; highest score first, then by id.
+        @return (list[EntityMatch]): each entity with its score and whether its name, an alias, a similar name, or the
+            external id matched; highest score first, then by id.
         """
-        check_options("entities.find", options, ["type", "fuzzy", "limit"])
-        _ops._require_text("name", name)
+        check_options("entities.find", options, ["external_id", "type", "fuzzy", "limit"])
+        if name is None and external_id is None:
+            raise ValidationError("pass a name or external_id", field="name")
+        if name is not None and external_id is not None:
+            raise ValidationError("pass a name or external_id, not both", field="external_id")
+        pair = None
+        if external_id is None:
+            _ops._require_text("name", name)
+        else:
+            _ops._require_str_mapping("external_id", external_id)
+            if len(external_id) != 1:
+                raise ValidationError(
+                    f"external_id must hold one {{system: id}} pair, got {len(external_id)}", field="external_id"
+                )
+            if fuzzy:
+                raise ValidationError("fuzzy works only with a name", field="fuzzy")
+            [pair] = external_id.items()
         _ops._require_optional_text("type filter", type)
         _ops._require_bool("fuzzy", fuzzy)
         _ops._require_int("limit", limit)
@@ -112,11 +135,12 @@ class Entities(Resource):
         return await resolution.find_entities(
             await self._c._reader(),
             self._c.namespace,
-            _ops._clean_text(name),
+            None if name is None else _ops._clean_text(name),
             type=type,
             fuzzy=fuzzy,
             limit=int(limit),
             canonical=canonical,
+            external_id=pair,
         )
 
     async def evidence(
