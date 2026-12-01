@@ -35,6 +35,7 @@ import type {
   RetrievalResult,
 } from "../../src/index.js";
 import {
+  checkCitations,
   FalkorDBStore,
   fromNeo4jOntology,
   fromTables,
@@ -3113,6 +3114,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.navigation = await navigation(graph);
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
+  out.citations = await citations(graph);
   out.entity_lookup = await entityLookup(graph);
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
@@ -3415,7 +3417,8 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   out.again = again.warnings.map((w) => w.code);
   out.stored = await g.store.getNode(g.namespace, "Entity", "tool:vim--9");
   out.listed = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
-  out.lint = (await g.readiness()).lint;
+  const ready = await g.readiness();
+  [out.lint, out.counts] = [ready.lint, ready.counts];
   out.context = (await g.retrieve("acme editor")).context;
   out.answerable = await g.checkAnswerable("jane doe at acme");
   out.relation_create = await g.relations.create("person:jane-doe", "KNOWS", "person:max", { placeholders: true });
@@ -3560,6 +3563,41 @@ async function pluralSeeds(
     };
   }
   return out;
+}
+
+/**
+ * Number a retrieve's context from 1 and from 4, then check answers with markers, Unicode, and bad input.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): both numbered contexts and evidence, each report, and the errors.
+ */
+async function citations(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_cite` });
+  await g.insert.facts({
+    entities: [
+      { type: "Person", name: "Zoë" },
+      { type: "City", name: "Århus" },
+    ],
+  });
+  await g.insert.facts({ relations: [{ from_entity: "person:zoë", type: "LIVES_IN", to_entity: "city:århus" }] });
+  await g.insert.text("Zoë moved to Århus in 2021.\nShe teaches 3 classes.", { source_id: "bio" });
+  const first = await g.retrieve("Zoë Århus", { numbered: true });
+  const later = await g.retrieve("Zoë", { numbered: 4, budget_tokens: 40 });
+  const answers = [
+    "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
+    "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
+    "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+  ];
+  return toJsonable({
+    numbered: [first, later].map((r) => [r.context, r.evidence]),
+    reports: answers.map((a) => checkCitations(a, first)),
+    errors: [
+      await errorOf(() => g.retrieve("Zoë", { numbered: 0 })),
+      await errorOf(() => g.retrieve("Zoë", { numbered: "1" as never })),
+      await errorOf(() => g.checkCitations("x", [{ n: 1 }])),
+      await errorOf(() => g.checkCitations(null as never, [])),
+    ],
+  });
 }
 
 /**

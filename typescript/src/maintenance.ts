@@ -12,6 +12,7 @@ import type {
   JsonObject,
   LintIssue,
   Preference,
+  ReadinessCounts,
   Relation,
 } from "./models.js";
 import * as ops from "./ops.js";
@@ -470,18 +471,30 @@ export function lint(
 }
 
 /**
+ * Count items by type, keys sorted.
+ *
+ * @param items (Array<{ type: string }>): the entities or relations.
+ * @return (Record<string, number>): each type with its count, in type order.
+ */
+function byType(items: Array<{ type: string }>): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const { type } of items) counts.set(type, (counts.get(type) ?? 0) + 1);
+  return Object.fromEntries([...counts].sort(([a], [b]) => comparePy(a, b)));
+}
+
+/**
  * Count what a namespace holds and lint it, reading every item a page at a time.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param schema (ParsedSchema | null): the schema to check types against, or null.
- * @return ([Record<string, number>, LintIssue[]]): the counts of entities, current relations, current preferences, decisions, and sources, and the lint issues.
+ * @return ([ReadinessCounts, LintIssue[]]): the counts of entities, current relations, current preferences, decisions, and sources, entities and current relations by type, and the lint issues.
  */
 export async function inspect(
   runner: GraphPrimitives,
   ns: string,
   schema: ParsedSchema | null,
-): Promise<[Record<string, number>, LintIssue[]]> {
+): Promise<[ReadinessCounts, LintIssue[]]> {
   const entities = await scanEntities(runner, ns);
   const relations = await scanRelations(runner, ns);
   const preferences = await ops.scan((skip, limit) => ops.listPreferences(runner, ns, { skip, limit }));
@@ -494,6 +507,8 @@ export async function inspect(
     preferences: preferences.length,
     decisions: decisions.length,
     sources: sources.length,
+    entity_types: byType(entities),
+    relation_types: byType(relations),
   };
   const supported = new Set(evidence.map((row) => row.target_id as string));
   const merged = (await scanLiveMerges(runner, ns)).flatMap((m) => [m.survivor_id as string, m.absorbed_id as string]);

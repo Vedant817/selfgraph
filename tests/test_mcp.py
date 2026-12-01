@@ -306,7 +306,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 48
+    assert len(names) == len(TOOL_NAMES) == 49
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -317,6 +317,7 @@ def test_server_metadata_tools_and_annotations(server):
         "entity_evidence",
         "run_cypher",
         "retrieve",
+        "check_citations",
         "find_entities",
         "neighbors",
         "find_path",

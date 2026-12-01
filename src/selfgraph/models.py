@@ -66,6 +66,9 @@ __all__ = [
     "RetrievalSeed",
     "Subgraph",
     "RetrievalResult",
+    "ContextEvidence",
+    "CitationReport",
+    "UnsupportedSentence",
     "Neighbor",
     "NeighborsResult",
     "PathStep",
@@ -1087,6 +1090,13 @@ class Subgraph(BaseModel):
     decisions: list[DecisionTrace] = Field(default_factory=list)
 
 
+class ContextEvidence(BaseModel):
+    n: int
+    kind: Literal["passage", "relation", "preference", "decision", "entity"]
+    id: str
+    text: str
+
+
 class RetrievalResult(BaseModel):
     query: str
     strategy: str
@@ -1095,6 +1105,32 @@ class RetrievalResult(BaseModel):
     context: str = ""
     tiers: dict[str, str] = Field(default_factory=dict)
     hubs: list[str] = Field(default_factory=list)
+    evidence: list[ContextEvidence] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unnumbered(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize the result, leaving out evidence when the context was not numbered.
+
+        @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
+        @return (dict[str, Any]): the serialized result.
+        """
+        data = handler(self)
+        if self.evidence is None:
+            data.pop("evidence", None)
+        return data
+
+
+class UnsupportedSentence(BaseModel):
+    sentence: str
+    cited: list[int]
+    missing: list[str]
+
+
+class CitationReport(BaseModel):
+    ok: bool
+    unknown: list[int] = Field(default_factory=list)
+    uncited: list[str] = Field(default_factory=list)
+    unsupported: list[UnsupportedSentence] = Field(default_factory=list)
 
 
 class EntityMatch(BaseModel):
@@ -1160,7 +1196,7 @@ class Readiness(BaseModel):
     reachable: bool
     error: str | None = None
     has_schema: bool
-    counts: dict[str, int] = Field(default_factory=dict)
+    counts: dict[str, int | dict[str, int]] = Field(default_factory=dict)
     lint: list[LintIssue] = Field(default_factory=list)
 
 
