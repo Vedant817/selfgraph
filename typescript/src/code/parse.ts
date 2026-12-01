@@ -327,6 +327,18 @@ function ownerType(language: string, node: Node, text: Text): string | null {
  * @return ([string, Node | null] | null): the kind and the name node, or null when the node declares nothing.
  */
 function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null {
+  const elixir = t.elixir;
+  if (elixir !== undefined) {
+    if (node.type !== elixir.call) return null;
+    const target = node.childForFieldName("target");
+    const args = firstOf(node, ["arguments"]);
+    const headNode = args !== null ? (namedChildren(args)[0] ?? null) : null;
+    const word = target !== null ? target.text : "";
+    if (headNode === null) return null;
+    if (elixir.modules.includes(word)) return ["namespace", headNode];
+    if (elixir.functions.includes(word)) return ["function", headNode.childForFieldName("target") ?? headNode];
+    return null;
+  }
   const spec: DeclarationSpec | undefined = own(t.declarations, node.type);
   if (spec === undefined) return null;
   if (typeof spec === "string") return [spec, identifier(node)];
@@ -349,6 +361,22 @@ function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null 
   else if (spec.name_types !== undefined) name = firstOf(node, spec.name_types);
   else name = identifier(node);
   return [kind, name];
+}
+
+/**
+ * Report whether a node is the head of an Elixir def, which names the function rather than calling it.
+ *
+ * @param t (LanguageSpec): the language tables.
+ * @param node (Node): a call node.
+ * @return (boolean): true for the first argument of a def, defp, or defmacro call.
+ */
+function elixirHead(t: LanguageSpec, node: Node): boolean {
+  const elixir = t.elixir;
+  if (elixir === undefined || node.parent === null || node.parent.type !== "arguments") return false;
+  const call = node.parent.parent;
+  const target = call !== null ? call.childForFieldName("target") : null;
+  if (target === null || !elixir.functions.includes(target.text)) return false;
+  return namedChildren(node.parent)[0]!.id === node.id;
 }
 
 /**
@@ -573,7 +601,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
     for (const [node, kinds] of ordered) {
       while (stack.length && stack[stack.length - 1]![1] <= node.startIndex) stack.pop();
       const parent = stack.length ? stack[stack.length - 1]![0] : null;
-      const declared = kinds.has("decl") ? declaration(t, node) : null;
+      const declared = kinds.has("decl") || kinds.has("call") ? declaration(t, node) : null;
       if (declared !== null && declared[1] !== null) {
         let kind = declared[0];
         const name = clean(text.node(declared[1]), LIMITS.callee);
@@ -598,7 +626,8 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
           continue;
         }
       }
-      if (kinds.has("call")) {
+      if (declared !== null && t.elixir !== undefined) continue;
+      if (kinds.has("call") && !elixirHead(t, node)) {
         const called = clean(callee(own(t.calls, node.type) ?? null, node, text), LIMITS.callee);
         if (!called) continue;
         const forced = require !== undefined ? own(require.callees, called) : undefined;
@@ -619,10 +648,11 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         });
       }
       if (kinds.has("import")) {
-        for (const named of importNodes(own(t.imports, node.type)!, node)) {
-          const raw = text.node(named);
-          module(raw, relative?.test(pyStrip(raw)) === true, node);
-        }
+        const rule = own(t.imports, node.type)!;
+        const raws = rule.rest
+          ? [text.text.slice(children(node)[0]!.endIndex, node.endIndex).replace(/;+$/, "")]
+          : importNodes(rule, node).map((named) => text.node(named));
+        for (const raw of raws) module(raw, relative?.test(pyStrip(raw)) === true, node);
       }
     }
     return model;

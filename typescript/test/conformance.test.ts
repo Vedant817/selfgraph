@@ -289,7 +289,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       languages: unknown[];
     };
     expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
-    expect([fromTs.entities.length, fromTs.languages.length]).toEqual([127, 11]);
+    expect([fromTs.entities.length, fromTs.languages.length]).toEqual([178, 18]);
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {

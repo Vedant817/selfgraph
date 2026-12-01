@@ -33,6 +33,13 @@ const BY_LANGUAGE: Record<string, string[]> = {
   cpp: ["class:cpp/sample.cpp:shapes.circle", "method:cpp/sample.cpp:circle.scale"],
   c_sharp: ["namespace:csharp/sample.cs:fixture", "method:csharp/sample.cs:fixture.sample.greet"],
   kotlin: ["interface:kotlin/sample.kt:greeter", "method:kotlin/sample.kt:string.shout"],
+  ruby: ["namespace:ruby/sample.rb:fixture", "method:ruby/sample.rb:fixture.sample.build"],
+  php: ["namespace:php/sample.php:fixture", "method:php/sample.php:sample.format"],
+  bash: ["function:shell/run.sh:greet", "function:shell/run.sh:main"],
+  lua: ["function:lua/sample.lua:m.greet", "function:lua/sample.lua:helper"],
+  scala: ["class:scala/sample.scala:sample", "interface:scala/sample.scala:sample.named"],
+  elixir: ["namespace:elixir/sample.ex:fixture.sample", "function:elixir/sample.ex:fixture.sample.private_greet"],
+  solidity: ["class:solidity/sample.sol:sample", "method:solidity/sample.sol:sample.total"],
 };
 const READY = ["python", "typescript", "tsx", "javascript", ...Object.keys(BY_LANGUAGE)].every(available);
 
@@ -64,6 +71,27 @@ async function relations(g: SelfGraph, filters: { type?: string; to_entity?: str
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "code");
   const dir = tempDir(`sg-code-${spec.name}-`);
+
+  it("reads Elixir defs, PHP members, and Ruby, Scala, and Shell imports", async () => {
+    const g = open();
+    await g.code.index(FIXTURE);
+    const calls = new Set((await relations(g, { type: "CALL_SITE" })).map((r) => r.to_entity));
+    const members = ["callsite:php/sample.php:$this.format", "callsite:php/sample.php:bar.name"];
+    expect(members.filter((id) => !calls.has(id))).toEqual([]);
+    expect(calls.has("callsite:elixir/sample.ex:defmodule") || calls.has("callsite:elixir/sample.ex:alias")).toBe(
+      false,
+    );
+    const [greet] = await relations(g, { to_entity: "callsite:elixir/sample.ex:greet", type: "CALL_SITE" });
+    expect(greet!.properties.lines).toEqual([7]);
+    const modules = new Set((await relations(g, { type: "USES_MODULE" })).map((r) => r.to_entity));
+    const used = [
+      "module:ruby:ruby/helpers",
+      "module:scala:scala.collection.mutable",
+      "module:bash:shell/env.sh",
+      "module:elixir:fixture.helpers",
+    ];
+    expect(used.filter((id) => !modules.has(id))).toEqual([]);
+  });
 
   it("yields the declarations of Java, Go, Rust, C, C++, C#, and Kotlin", async () => {
     const g = open();
