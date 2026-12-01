@@ -9,6 +9,7 @@ import { Insert } from "./insert.js";
 import { checkCypherLimits } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
 import { epochMicros } from "./internal/time.js";
+import { neighborsAttributes, pathAttributes, retrieveAttributes, traced } from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
 import { inspect, scanEntities, scanRelations } from "./maintenance.js";
@@ -319,7 +320,12 @@ export class SelfGraph {
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
   async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
-    return retrieve(this.graph, query, options);
+    return traced(
+      "selfgraph.retrieve",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => retrieve(this.graph, query, options),
+      retrieveAttributes,
+    );
   }
 
   /**
@@ -363,7 +369,8 @@ export class SelfGraph {
    * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
-    return listNeighbors(this.graph, entityId, options);
+    const run = () => listNeighbors(this.graph, entityId, options);
+    return traced("selfgraph.neighbors", { "selfgraph.namespace": this.graph.namespace }, run, neighborsAttributes);
   }
 
   /**
@@ -375,7 +382,12 @@ export class SelfGraph {
    * @return (PathResult): the ends, found, and the steps, each a relation, the way it was walked, and the entity it reaches; found is false with no steps when no path fits. Throws NotFoundError when an end does not exist.
    */
   async findPath(fromId: string, toId: string, options: FindPathOptions = {}): Promise<PathResult> {
-    return findPath(this.graph, fromId, toId, options);
+    return traced(
+      "selfgraph.find_path",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => findPath(this.graph, fromId, toId, options),
+      pathAttributes,
+    );
   }
 
   /**

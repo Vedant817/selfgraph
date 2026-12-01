@@ -14,6 +14,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, traced_method
 from .code import Code
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
@@ -356,6 +357,7 @@ class SelfGraph:
         await self._ensure_ready()
         return await self.store.run_cypher(query, params)
 
+    @traced_method("selfgraph.retrieve", retrieve_attributes)
     async def retrieve(
         self,
         query: str | None = None,
@@ -495,6 +497,7 @@ class SelfGraph:
             report.note = _LEXICAL_NOTE
         return report
 
+    @traced_method("selfgraph.neighbors", neighbors_attributes)
     async def neighbors(
         self,
         entity_id: str,
@@ -530,6 +533,7 @@ class SelfGraph:
         await self._ensure_ready()
         return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
 
+    @traced_method("selfgraph.find_path", path_attributes)
     async def find_path(
         self,
         from_id: str,

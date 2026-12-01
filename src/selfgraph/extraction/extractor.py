@@ -20,6 +20,7 @@ from .._ops import (
     parse_time,
 )
 from .._serde import EDGE_TYPES, preference_stance_of
+from .._tracing import traced
 from .._unicode import LETTER_CLASS, lower
 from ..errors import ExtractionError, ValidationError
 from ..llm.base import summarize_error
@@ -278,7 +279,11 @@ class LLMExtractor(_WarningSink):
                     _log.info("extracting chunk %d/%d", chunk.index + 1, len(chunks))
                 try:
                     system, user = self._messages(kind, chunk.text)
-                    result = await self._llm.generate(system=system, user=user, output=schema)
+                    result = await traced(
+                        "selfgraph.llm",
+                        {"selfgraph.llm.task": "extraction"},
+                        self._llm.generate(system=system, user=user, output=schema),
+                    )
                     return getattr(_checked_output(result, schema, kind), kind)
                 except ExtractionError:
                     raise

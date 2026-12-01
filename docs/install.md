@@ -29,6 +29,7 @@ To add the MCP server to an agent such as Claude Code or Cursor, run
 | `kuzu` | The embedded Kuzu backend. | `--store kuzu`, and the default store. |
 | `mcp` | The MCP server. | `selfgraph mcp`. |
 | `code` | Source code parsing with tree-sitter grammars at pinned versions. | `graph.code.index` ([Code](code.md)). |
+| `otel` | The OpenTelemetry API. | Spans for inserts, retrieval, and LLM calls ([Tracing](tracing.md)). |
 | `all` | Everything above. | All of the above. |
 
 ```bash

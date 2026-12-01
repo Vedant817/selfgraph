@@ -25,6 +25,7 @@ optional feature is a peer package:
 | `ai` (6 or newer) plus a provider such as `@ai-sdk/anthropic` | LLM text extraction. |
 | `js-tiktoken` | Token-aware chunking and budgets. |
 | `@modelcontextprotocol/sdk` | The MCP server. |
+| `@opentelemetry/api` | OpenTelemetry spans ([Tracing](tracing.md)). |
 | `web-tree-sitter` plus the grammar packages of your languages | [Code](code.md#typescript-install) indexing, at the versions in `package.json`. |
 
 LLM extraction needs `ai` plus the package for your `provider`:

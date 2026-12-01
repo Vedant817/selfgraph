@@ -10,6 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from . import _ops
 from ._payload import context_payload
 from ._serde import L_ENTITY, decode_entity
+from ._tracing import traced
 from .errors import ExtractionError
 from .models import InsertWarning, Relation
 from .protocols import LLMClient
@@ -95,7 +96,11 @@ async def judge_contradictions(
             "Which older facts, by number, are no longer true now that the new fact holds?"
         )
         try:
-            verdict = await llm.generate(system=_SYSTEM, user=user, output=_Verdict)
+            verdict = await traced(
+                "selfgraph.llm",
+                {"selfgraph.llm.task": "contradiction"},
+                llm.generate(system=_SYSTEM, user=user, output=_Verdict),
+            )
             verdict = _Verdict.model_validate(verdict)
         except PydanticValidationError as exc:
             raise ExtractionError(

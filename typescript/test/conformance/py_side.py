@@ -31,6 +31,13 @@ from selfgraph import (
 )
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
+from selfgraph._tracing import (
+    insert_attributes,
+    neighbors_attributes,
+    path_attributes,
+    retrieve_attributes,
+    sync_attributes,
+)
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
 from selfgraph.code._facts import assign_ids, file_facts
@@ -2612,6 +2619,14 @@ async def write(graph):
     sync_again = await synced.insert.sync(folder)
     sync_edit = await synced.insert.sync({"a.md": "Alice works at Acme.", "c.md": None}, remove_missing=True)
     out["sync"] = to_jsonable({"first": sync_first, "again": sync_again, "edit": sync_edit})
+    synced1 = sync_first.sources[0].result
+    out["span_attributes"] = [
+        sync_attributes(sync_edit),
+        insert_attributes(synced1),
+        retrieve_attributes(await synced.retrieve("Alice")),
+        neighbors_attributes(await synced.neighbors(synced1.entities[0].id)),
+        path_attributes(await synced.find_path(synced1.entities[0].id, synced1.entities[-1].id)),
+    ]
     await graph.insert.facts(
         {"entities": [{"type": "Database", "name": "HydraDB"}, {"type": "Company", "name": "Acme, Inc."}]},
         source_id="follow-up",
