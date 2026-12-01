@@ -1,5 +1,18 @@
 {
   "version": 1,
+  "runtime": {"pypi": "tree-sitter", "npm": "web-tree-sitter", "pypi_version": "0.25.2", "npm_version": "0.25.10"},
+  "types": {
+    "function": "Function",
+    "method": "Method",
+    "class": "Class",
+    "interface": "Interface",
+    "struct": "Struct",
+    "enum": "Enum",
+    "type": "Type",
+    "namespace": "Namespace"
+  },
+  "method_owners": ["class", "interface", "struct", "enum"],
+  "excerpts": {"declaration": 2400, "call": 1200, "import": 1200, "signature": 500, "callee": 200},
   "languages": [
     {
       "id": "typescript",
@@ -24,7 +37,8 @@
       "id": "python",
       "name": "Python",
       "extensions": [".py", ".pyi"],
-      "grammar": {"pypi": "tree-sitter-python", "module": "tree_sitter_python", "function": "language", "npm": "tree-sitter-python", "wasm": "tree-sitter-python.wasm", "version": "0.25.0"}
+      "grammar": {"pypi": "tree-sitter-python", "module": "tree_sitter_python", "function": "language", "npm": "tree-sitter-python", "wasm": "tree-sitter-python.wasm", "version": "0.25.0"},
+      "declarations": {"function_definition": "function", "class_definition": "class"}
     },
     {
       "id": "java",

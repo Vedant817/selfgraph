@@ -93,7 +93,9 @@
     "ai": ">=6",
     "falkordb": ">=6",
     "js-tiktoken": "^1.0.0",
-    "kuzu": ">=0.11"
+    "kuzu": ">=0.11",
+    "tree-sitter-python": "0.25.0",
+    "web-tree-sitter": "0.25.10"
   },
   "peerDependenciesMeta": {
     "@ai-sdk/anthropic": {
@@ -125,6 +127,12 @@
     },
     "kuzu": {
       "optional": true
+    },
+    "tree-sitter-python": {
+      "optional": true
+    },
+    "web-tree-sitter": {
+      "optional": true
     }
   },
   "devDependencies": {
@@ -141,8 +149,10 @@
     "falkordb": "^7.0.0",
     "js-tiktoken": "^1.0.21",
     "kuzu": "^0.11.3",
+    "tree-sitter-python": "0.25.0",
     "tsup": "^9.0.0",
     "typescript": "~5.9.3",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.0",
+    "web-tree-sitter": "0.25.10"
   }
 }

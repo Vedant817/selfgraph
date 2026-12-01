@@ -42,7 +42,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install ".[dev,tokenizer,kuzu]"
+      - run: pip install ".[dev,tokenizer,kuzu,code]"
       - run: pytest --cov=selfgraph --cov-report=term
         env:
           SELFGRAPH_TEST_STORES: kuzu
@@ -83,7 +83,7 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: typescript/package-lock.json
-      - run: pip install ".[dev,tokenizer,falkordb]"
+      - run: pip install ".[dev,tokenizer,falkordb,code]"
       - run: |
           for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/7688) 2>/dev/null && break; sleep 2; done
       - run: pytest
@@ -136,7 +136,7 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: typescript/package-lock.json
-      - run: pip install ".[tokenizer,kuzu]"
+      - run: pip install ".[tokenizer,kuzu,code]"
       - run: npm ci
         working-directory: typescript
       - run: npm test

@@ -9,6 +9,7 @@ import { exitCodeFor, kv } from "../../src/cli.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
 import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
+import { available, parseFile } from "../../src/code/parse.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -1176,6 +1177,29 @@ export async function codeWalk(): Promise<Record<string, unknown>> {
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+}
+
+const CODE_PARSE_SOURCES = [
+  "@dec\nclass A(Base):\n    def f(self):\n        def g():\n            pass\n    class B:\n        async def h(self): ...\n",
+  "s = '\u{1f600}'\ndef caf\u00e9(x='\u{1f600}'):\t\x0c\r\n    return '\u738b'\r\nclass \u{1d453}: '\u{1f600}\u{1f600}'\n",
+  `def long(a='${"\u{1f600}".repeat(600)}'):\n    return '${"\u00e9".repeat(2500)}'\n`,
+  "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
+];
+
+/**
+ * Parse inline Python sources and report each file's line count and declarations, and which grammars load.
+ *
+ * @return (Promise<Record<string, unknown>>): the availability of three languages and each source's lines and declarations.
+ */
+export async function codeParse(): Promise<Record<string, unknown>> {
+  const files = [];
+  for (const text of CODE_PARSE_SOURCES) {
+    files.push(await parseFile({ root: 0, path: "m.py", source_id: "m.py", language: "python", text }));
+  }
+  return {
+    available: ["python", "swift", "dart"].map(available),
+    files: files.map((f) => ({ lines: f.lines, declarations: f.declarations })),
+  };
 }
 
 const PINNED_UNICODE_TEXTS = [
