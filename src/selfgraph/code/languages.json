@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "languages": [
+    {
+      "id": "typescript",
+      "name": "TypeScript",
+      "extensions": [".ts", ".mts", ".cts"],
+      "grammar": {"pypi": "tree-sitter-typescript", "module": "tree_sitter_typescript", "function": "language_typescript", "npm": "tree-sitter-typescript", "wasm": "tree-sitter-typescript.wasm", "version": "0.23.2"}
+    },
+    {
+      "id": "tsx",
+      "name": "TSX",
+      "extensions": [".tsx"],
+      "grammar": {"pypi": "tree-sitter-typescript", "module": "tree_sitter_typescript", "function": "language_tsx", "npm": "tree-sitter-typescript", "wasm": "tree-sitter-tsx.wasm", "version": "0.23.2"},
+      "tables": "typescript"
+    },
+    {
+      "id": "javascript",
+      "name": "JavaScript",
+      "extensions": [".js", ".jsx", ".mjs", ".cjs"],
+      "grammar": {"pypi": "tree-sitter-javascript", "module": "tree_sitter_javascript", "function": "language", "npm": "tree-sitter-javascript", "wasm": "tree-sitter-javascript.wasm", "version": "0.25.0"}
+    },
+    {
+      "id": "python",
+      "name": "Python",
+      "extensions": [".py", ".pyi"],
+      "grammar": {"pypi": "tree-sitter-python", "module": "tree_sitter_python", "function": "language", "npm": "tree-sitter-python", "wasm": "tree-sitter-python.wasm", "version": "0.25.0"}
+    },
+    {
+      "id": "java",
+      "name": "Java",
+      "extensions": [".java"],
+      "grammar": {"pypi": "tree-sitter-java", "module": "tree_sitter_java", "function": "language", "npm": "tree-sitter-java", "wasm": "tree-sitter-java.wasm", "version": "0.23.5"}
+    },
+    {
+      "id": "go",
+      "name": "Go",
+      "extensions": [".go"],
+      "grammar": {"pypi": "tree-sitter-go", "module": "tree_sitter_go", "function": "language", "npm": "tree-sitter-go", "wasm": "tree-sitter-go.wasm", "version": "0.25.0"}
+    },
+    {
+      "id": "rust",
+      "name": "Rust",
+      "extensions": [".rs"],
+      "grammar": {"pypi": "tree-sitter-rust", "module": "tree_sitter_rust", "function": "language", "npm": "tree-sitter-rust", "wasm": "tree-sitter-rust.wasm", "version": "0.24.0"}
+    },
+    {
+      "id": "c",
+      "name": "C",
+      "extensions": [".c", ".h"],
+      "grammar": {"pypi": "tree-sitter-c", "module": "tree_sitter_c", "function": "language", "npm": "tree-sitter-c", "wasm": "tree-sitter-c.wasm", "version": "0.24.1"}
+    },
+    {
+      "id": "cpp",
+      "name": "C++",
+      "extensions": [".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".cu", ".cuh"],
+      "grammar": {"pypi": "tree-sitter-cpp", "module": "tree_sitter_cpp", "function": "language", "npm": "tree-sitter-cpp", "wasm": "tree-sitter-cpp.wasm", "version": "0.23.4"}
+    },
+    {
+      "id": "c_sharp",
+      "name": "C#",
+      "extensions": [".cs"],
+      "grammar": {"pypi": "tree-sitter-c-sharp", "module": "tree_sitter_c_sharp", "function": "language", "npm": "tree-sitter-c-sharp", "wasm": "tree-sitter-c_sharp.wasm", "version": "0.24.0"}
+    },
+    {
+      "id": "ruby",
+      "name": "Ruby",
+      "extensions": [".rb", ".rake"],
+      "grammar": {"pypi": "tree-sitter-ruby", "module": "tree_sitter_ruby", "function": "language", "npm": "tree-sitter-ruby", "wasm": "tree-sitter-ruby.wasm", "version": "0.23.1"}
+    },
+    {
+      "id": "php",
+      "name": "PHP",
+      "extensions": [".php", ".phtml"],
+      "grammar": {"pypi": "tree-sitter-php", "module": "tree_sitter_php", "function": "language_php", "npm": "tree-sitter-php", "wasm": "tree-sitter-php.wasm", "version": "0.24.1"}
+    },
+    {
+      "id": "kotlin",
+      "name": "Kotlin",
+      "extensions": [".kt", ".kts"],
+      "grammar": {"pypi": "tree-sitter-kotlin", "module": "tree_sitter_kotlin", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-kotlin", "wasm": "tree-sitter-kotlin.wasm", "version": "1.1.0"}
+    },
+    {
+      "id": "bash",
+      "name": "Shell",
+      "extensions": [".sh", ".bash"],
+      "grammar": {"pypi": "tree-sitter-bash", "module": "tree_sitter_bash", "function": "language", "npm": "tree-sitter-bash", "wasm": "tree-sitter-bash.wasm", "version": "0.25.1"}
+    },
+    {
+      "id": "lua",
+      "name": "Lua",
+      "extensions": [".lua"],
+      "grammar": {"pypi": "tree-sitter-lua", "module": "tree_sitter_lua", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-lua", "wasm": "tree-sitter-lua.wasm", "version": "0.4.1"}
+    },
+    {
+      "id": "scala",
+      "name": "Scala",
+      "extensions": [".scala", ".sc"],
+      "grammar": {"pypi": "tree-sitter-scala", "module": "tree_sitter_scala", "function": "language", "npm": "tree-sitter-scala", "wasm": "tree-sitter-scala.wasm", "version": "0.24.0"}
+    },
+    {
+      "id": "elixir",
+      "name": "Elixir",
+      "extensions": [".ex", ".exs"],
+      "grammar": {"pypi": "tree-sitter-elixir", "module": "tree_sitter_elixir", "function": "language", "npm": "tree-sitter-elixir", "wasm": "tree-sitter-elixir.wasm", "version": "0.3.5"}
+    },
+    {
+      "id": "solidity",
+      "name": "Solidity",
+      "extensions": [".sol"],
+      "grammar": {"pypi": "tree-sitter-solidity", "module": "tree_sitter_solidity", "function": "language", "npm": "tree-sitter-solidity", "wasm": "tree-sitter-solidity.wasm", "version": "1.2.13"}
+    },
+    {"id": "swift", "name": "Swift", "extensions": [".swift"], "grammar": null},
+    {"id": "dart", "name": "Dart", "extensions": [".dart"], "grammar": null},
+    {"id": "r", "name": "R", "extensions": [".r"], "grammar": null},
+    {"id": "sql", "name": "SQL", "extensions": [".sql"], "grammar": null}
+  ]
+}

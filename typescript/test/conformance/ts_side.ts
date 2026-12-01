@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
+import { ignored, parseRules } from "../../src/code/ignore.js";
+import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -1047,6 +1049,55 @@ function credentialMasking(): { mask: string; redact: string; redact_many: strin
     redact: redactUri(`driver error reaching ${uri}`, uri),
     redact_many: redactUris(`call to ${uri} and ${base} failed`, uri, base),
     internal: internalError(new Error(`boom at ${uri} and ${base}`), uri, base).message,
+  };
+}
+
+const CODE_IGNORE_CASES: Array<[Array<[string, string]>, string[]]> = [
+  [[["*.log\n!keep.log\n/build\nout/", ""]], ["a.log", "d/keep.log", "build/", "s/build/", "out", "s/out/"]],
+  [
+    [["docs/**/*.md\n**/tmp\nvendor/**\na/**/b", ""]],
+    ["docs/x/y.md", "o/docs/y.md", "p/tmp/", "vendor/", "vendor/x", "a/b"],
+  ],
+  [[["f[0-9]\n[!a]b\n[]x]\n[a-]\n[ab\n[z-a]\n[a&&b]", ""]], ["f3", "fx", "cb", "ab", "]", "-", "[ab", "&", "z"]],
+  [[["\\#h\n\\!b\na\\*b\nt\\ \n# c\n?.py\r\n", ""]], ["#h", "!b", "a*b", "axb", "t ", "a.py", "\u{1f600}.py", "ab.py"]],
+  [
+    [
+      ["*.tmp", ""],
+      ["!keep.tmp\n/top.txt", "pkg"],
+    ],
+    ["pkg/keep.tmp", "keep.tmp", "pkg/top.txt", "pkg/s/top.txt", "pkgx/keep.tmp"],
+  ],
+];
+const CODE_LANGUAGE_NAMES = [
+  "a.PY",
+  "t.d.ts",
+  "V.TSX",
+  "k.cu",
+  "m.Rb",
+  "x.swift",
+  "a.tar.gz",
+  ".py",
+  "Makefile",
+  "s.css",
+];
+
+/**
+ * Decide each ignore case's paths, a trailing slash marking a directory, and look up each file name's language.
+ *
+ * @return ({ ignored: boolean[][]; languages: Array<string | null>; tables: Record<string, string> }): the ignore verdicts per case, the language id per file name, and the tables entry per language.
+ */
+export function codeIgnore(): {
+  ignored: boolean[][];
+  languages: Array<string | null>;
+  tables: Record<string, string>;
+} {
+  return {
+    ignored: CODE_IGNORE_CASES.map(([files, paths]) => {
+      const rules = files.flatMap(([text, base]) => parseRules(text, base));
+      return paths.map((path) => ignored(rules, path.replace(/\/+$/, ""), path.endsWith("/")));
+    }),
+    languages: CODE_LANGUAGE_NAMES.map((name) => languageFor(name)?.id ?? null),
+    tables: Object.fromEntries([...LANGUAGES.keys()].map((lang) => [lang, tables(lang).id])),
   };
 }
 

@@ -30,6 +30,8 @@ from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
+from selfgraph.code._ignore import ignored, parse_rules
+from selfgraph.code._languages import LANGUAGES, language_for, tables
 from selfgraph.errors import (
     SelfGraphError,
     connection_reason,
@@ -936,6 +938,42 @@ def credential_masking():
         "redact": redact_uri(f"driver error reaching {uri}", uri),
         "redact_many": redact_uris(f"call to {uri} and {base} failed", uri, base),
         "internal": str(internal_error(Error(f"boom at {uri} and {base}"), uri, base)),
+    }
+
+
+CODE_IGNORE_CASES = [
+    [[["*.log\n!keep.log\n/build\nout/", ""]], ["a.log", "d/keep.log", "build/", "s/build/", "out", "s/out/"]],
+    [
+        [["docs/**/*.md\n**/tmp\nvendor/**\na/**/b", ""]],
+        ["docs/x/y.md", "o/docs/y.md", "p/tmp/", "vendor/", "vendor/x", "a/b"],
+    ],
+    [[["f[0-9]\n[!a]b\n[]x]\n[a-]\n[ab\n[z-a]\n[a&&b]", ""]], ["f3", "fx", "cb", "ab", "]", "-", "[ab", "&", "z"]],
+    [
+        [["\\#h\n\\!b\na\\*b\nt\\ \n# c\n?.py\r\n", ""]],
+        ["#h", "!b", "a*b", "axb", "t ", "a.py", "\U0001f600.py", "ab.py"],
+    ],
+    [
+        [["*.tmp", ""], ["!keep.tmp\n/top.txt", "pkg"]],
+        ["pkg/keep.tmp", "keep.tmp", "pkg/top.txt", "pkg/s/top.txt", "pkgx/keep.tmp"],
+    ],
+]
+CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
+
+
+def code_ignore():
+    """Decide each ignore case's paths, a trailing slash marking a directory, and look up each file name's language.
+
+    @return (dict): the ignore verdicts per case, the language id per file name, and the tables entry per language.
+    """
+    verdicts = []
+    for files, paths in CODE_IGNORE_CASES:
+        rules = [rule for text, base in files for rule in parse_rules(text, base)]
+        verdicts.append([ignored(rules, path.rstrip("/"), path.endswith("/")) for path in paths])
+    found = [language_for(name) for name in CODE_LANGUAGE_NAMES]
+    return {
+        "ignored": verdicts,
+        "languages": [lang["id"] if lang else None for lang in found],
+        "tables": {lang: tables(lang)["id"] for lang in LANGUAGES},
     }
 
 
@@ -3898,6 +3936,9 @@ async def main():
         return
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
+        return
+    if cmd == "code_ignore":
+        json.dump(code_ignore(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
