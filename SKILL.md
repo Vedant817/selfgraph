@@ -82,6 +82,8 @@ await graph.insert.facts(
 )
 ```
 
+`await graph.export_facts()` (CLI `selfgraph export facts [FILE]`) returns the namespace's current entities, relations (with evidence and `certifications`), preferences, and decisions in this shape, each list ordered by id. Inserting it into an empty namespace, with `placeholders=True` when it names placeholders, and exporting again gives the same JSON.
+
 No passages are created, so retrieval over these facts is relationships-only. Unknown keys in facts, schema, `instructions`, or `prompts` raise `ValidationError` naming the closest valid key (`unknown key 'entites' in facts; did you mean 'entities'?`).
 
 Every entity a relation, preference, or decision names must be in the facts or the graph, or the batch fails with `relation endpoint not found`. When another source will describe it later, pass `placeholders=True` (CLI `--placeholders`, MCP `placeholders`): each missing reference is stored as an entity with `placeholder: true`, typed and named from its id (`person:jane-doe` is `person` / `jane doe`), and reported as a `placeholder_created` warning. Inserting an entity with that id later fills it in and keeps its relations. `entities.list(placeholder=True)` and the `unresolved_placeholder` readiness lint show what is still unresolved.

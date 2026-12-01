@@ -541,6 +541,10 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
           });
         }
         for (const ops of [pyOps, tsOps]) {
+          const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
+          expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
+        }
+        for (const ops of [pyOps, tsOps]) {
           const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
             .retrieval_plural_seeds;
           expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(

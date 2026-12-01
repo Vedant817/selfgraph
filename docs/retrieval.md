@@ -358,6 +358,32 @@ the notes into a folder you can open as a vault.
 - A decision note, in `decisions/`, links its actor, outcome, alternatives, and
   steps in order.
 
+## Export as facts
+
+```python
+facts = await graph.export_facts()  # TypeScript: await graph.exportFacts()
+await other_graph.insert.facts(facts, placeholders=True)
+```
+
+`export_facts` returns the namespace's current state in the shape
+[`insert.facts`](inserting.md#from-facts) reads, and writes nothing.
+`selfgraph export facts FILE` writes it to `FILE`, or to stdout without one.
+
+- It lists entities with their aliases, external ids, and properties; current
+  relations with their properties, event time, evidence, and
+  [certifications](trust.md#certification); current preferences; and decisions
+  with their steps. Ids are kept.
+- Each list is ordered by id, and a field appears only when it is set, so both
+  SDKs write the same file.
+- Retired versions, sources and chunks, merge records, and entity evidence are
+  left out. Relation evidence is listed without its source version, the way an
+  insert without a source records it, once per record that insert would keep.
+- Placeholders are left out of the entities, so insert with `placeholders=True`
+  to restore them. A decision step whose relation is retired is left out.
+
+Inserting an export into an empty namespace, with the same settings, and
+exporting again gives the same JSON.
+
 ## Changes between known times
 
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of
@@ -423,6 +449,29 @@ for event in d.timeline():
 Events are ordered by `at`, then by `change` in the order above, then id, then
 revision. It is built from the diff in memory, with no new reads. TypeScript
 uses `diffTimeline(diff)`.
+
+### Pages
+
+`limit` reads the diff in pages. A page holds up to `limit` changes (1 to 1000)
+in timeline order, so no change is split across pages or repeated. The result
+keeps the same lists, holding only that page's changes, and `timeline()` lists
+that page's events. `next_cursor` is set while more changes follow; pass it as
+`cursor`, with the same `since` and `entity`, for the next page. It is `None`
+on the last page.
+
+```python
+page = await graph.diff("2026-11-01", limit=100)
+while page.next_cursor is not None:
+    page = await graph.diff("2026-11-01", cursor=page.next_cursor, limit=100)
+```
+
+The cursor is opaque and tied to the window and `entity`. It carries the first
+page's `until`, so later pages need not repeat it; an `until` that is passed must
+match. A cursor from another window or entity, or one that was altered, fails
+with `invalid_cursor`. Without `limit` the diff is one result and `next_cursor`
+is `None`. Each page reads the window again; when `until` is later than now, a
+change stored between pages lands on a later page. TypeScript uses
+`await graph.diff(since, until, { cursor, limit })`.
 
 Each new relation or preference revision is listed. Reassertions count as
 revisions. One record can appear in several lists: a relation created, revised,

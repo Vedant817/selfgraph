@@ -39,6 +39,7 @@ export { buildLlmClient, type LLMArg } from "./llm/index.js";
 export {
   type AnswerabilityReport,
   type Certification,
+  CertificationInput,
   type CypherResult,
   type CypherRow,
   DateTimeInput,

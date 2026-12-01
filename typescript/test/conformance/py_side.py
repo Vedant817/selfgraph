@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import errno
 import hashlib
 import json
@@ -57,6 +58,7 @@ from selfgraph.extraction.extractor import (
 )
 from selfgraph.mcp import server as mcp_server
 from selfgraph.models import PreferenceInput, RelationInput, validation_error
+from selfgraph.resources._common import encode_cursor
 from selfgraph.retrieval import _tokens
 from selfgraph.runtime import (
     GraphSettings,
@@ -1139,6 +1141,51 @@ SUPERSEDE_SCHEMA = {
             "from": {"types": ["Person"], "max_count": 1},
             "to": {"types": ["Company"], "max_count": 1},
         }
+    ],
+}
+
+EXPORT_FACTS = {
+    "entities": [
+        {"type": "Person", "name": "Ann", "aliases": ["Annie"], "external_ids": {"hr": "7"}, "properties": {"age": 40}},
+        *({"type": t, "name": n} for t, n in (("Company", "Acme"), ("Company", "Globex"), ("Person", "Bo"))),
+    ],
+    "relations": [
+        {
+            "from_entity": "person:ann",
+            "type": "WORKS_AT",
+            "to_entity": "company:acme",
+            "properties": {"role": "cto"},
+            "event_time": "2020-01-01T00:00:00Z",
+            "evidence": [{"source_id": "cv", "quote": "Ann ran Acme", "start_offset": 0, "end_offset": 12}],
+            "certifications": [
+                {"by": "ann", "at": "2024-01-01T00:00:00Z", "until": "2024-02-01T00:00:00.5Z"},
+                {"by": "bo", "at": "2024-02-01T00:00:00.5Z"},
+            ],
+        },
+        {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:zed", "properties": {"since": 2001}},
+        {"from_entity": "person:bo", "type": "WORKS_AT", "to_entity": "company:globex", "event_time": "2019-01-01"},
+    ],
+    "preferences": [
+        {"subject_entity": "person:ann", "key": "tool", "value_entity": "company:globex", "about_entity": "person:zed"}
+    ],
+    "decisions": [
+        {
+            "title": "Hire",
+            "actor_entity": "person:ann",
+            "steps": [
+                ids.relation_id("person:ann", "WORKS_AT", "company:acme"),
+                ids.relation_id("person:bo", "WORKS_AT", "company:globex"),
+            ],
+            "status": "active",
+            "event_time": "2021-06-01T00:00:00Z",
+        }
+    ],
+}
+EXPORT_LATER = {
+    "entities": [{"type": "Person", "name": "Cy"}, {"type": "Person", "name": "Dee"}],
+    "relations": [
+        {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:globex", "event_time": "2021-01-01"},
+        {"from_entity": "person:dee", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"},
     ],
 }
 
@@ -2402,6 +2449,7 @@ async def write(graph):
     )
     out["retrieval_property_order"] = (await property_order.retrieve("Ada")).context
     out["vault_names"] = await vault_names(graph)
+    out["export_facts"] = await export_round_trip(graph)
     try:
         await graph.insert.facts(
             {
@@ -3580,6 +3628,24 @@ async def restated_source(graph):
     )
 
 
+async def export_round_trip(graph):
+    """Export facts with certifications, evidence, a placeholder, and a retired relation, insert them, and export again.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): both exports.
+    """
+    ns = graph.namespace
+    g = SelfGraph(store=graph.store, namespace=f"{ns}_export", schema=SUPERSEDE_SCHEMA, contradiction="supersede")
+    back = SelfGraph(
+        store=graph.store, namespace=f"{ns}_export_back", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await g.insert.facts(EXPORT_FACTS, source_id="hr", placeholders=True)
+    await g.insert.facts(EXPORT_LATER)
+    first = await g.export_facts()
+    await back.insert.facts(first, placeholders=True)
+    return {"first": first, "second": await back.export_facts()}
+
+
 async def vault_names(graph):
     """Export a vault whose names outrun a file name, so each is cut on a character boundary and numbered.
 
@@ -3619,6 +3685,35 @@ async def all_evidence(list_fn, oid):
         if page.next_cursor is None:
             return out
         cursor = page.next_cursor
+
+
+async def diff_pages(graph):
+    """Page the fixture's diff three changes at a time, whole and for one entity, and reject foreign cursors.
+
+    @param graph (SelfGraph): the shared graph.
+    @return (dict): each page's changes and next cursor, and the errors for foreign and malformed cursors.
+    """
+    out = {}
+    for entity in (None, "person:jane-doe"):
+        pages, cursor = [], None
+        while not pages or cursor is not None:
+            d = await graph.diff("1900-01-01", None if cursor else "2100-01-01", entity=entity, cursor=cursor, limit=3)
+            events = [[e.change, e.record.id, getattr(e.record, "revision", None)] for e in d.timeline()]
+            cursor = d.next_cursor
+            position = None if cursor is None else json.loads(base64.urlsafe_b64decode(cursor))
+            pages.append([events, position and [*position[:3], *position[4:]]])
+        out[entity or "all"] = pages
+    window = ["1900-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00", None, "2000-01-01T00:00:00+00:00"]
+    first = encode_cursor(json.dumps([*window, "entity_created", "x:y", 0], separators=(",", ":")))
+    out["errors"] = [
+        await error_of(graph.diff("1900-01-01", entity="person:jane-doe", cursor=first)),
+        await error_of(graph.diff("1900-01-01", "2099-01-01", cursor=first)),
+        await error_of(graph.diff("1900-01-01", cursor=first[:-4])),
+        await error_of(graph.diff("1900-01-01", cursor=first, limit=0)),
+    ]
+    resumed = await graph.diff("1900-01-01", cursor=first, limit=3)
+    out["resumed"] = [[e.change, e.record.id] for e in resumed.timeline()]
+    return out
 
 
 async def diff_windows(graph):
@@ -3908,6 +4003,7 @@ async def dump(graph, ns):
                 for eid in ("Person:Jane Doe", "database:hydradb", "thing:nobody")
             ],
             "diff_windows": await diff_windows(graph),
+            "diff_pages": await diff_pages(graph),
             "canonical_fact_ids": await canonical_fact_ids(graph),
             "symbol_entity_ids": await symbol_entity_ids(graph),
             "answerable": answerable,
@@ -3940,6 +4036,7 @@ async def dump(graph, ns):
             },
             "raw_steps": sorted(await store.match_nodes(ns, "DecisionStep"), key=lambda row: row["id"]),
             "raw_entities": raw_entities,
+            "export_facts": await graph.export_facts(),
             "filters": filters,
             "evidence": evidence,
             "raw_evidence": sorted(raw_evidence, key=lambda r: r["id"]),

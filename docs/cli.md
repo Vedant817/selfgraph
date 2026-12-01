@@ -77,6 +77,7 @@ settings from the environment are ignored silently.
 | `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its entity and current relation counts. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
 | `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
 | `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault, overwriting notes of the same name ([Export to Obsidian](retrieval.md#export-to-obsidian)). |
+| `export facts [FILE]` | Writes the namespace's current state as facts that `insert facts` reads back, to `FILE` or to stdout ([Export as facts](retrieval.md#export-as-facts)). With `FILE`, it prints the file and the count of each list. |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
@@ -366,6 +367,8 @@ selfgraph diff --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z
 selfgraph diff --since 2026-01-01T00:00:00Z --json
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth --timeline
+selfgraph diff --since 2026-01-01T00:00:00Z --limit 100
+selfgraph diff --since 2026-01-01T00:00:00Z --limit 100 --cursor CURSOR
 ```
 
 The default output lists one line per change: `+` for created entities, added
@@ -379,5 +382,10 @@ The known-time window is `(since, until]`; `until` defaults to now.
 in time order, `AT CHANGE ID` with ` revision N` for relations and preferences,
 in place of the grouped lines and counts; with `--json` it prints the events
 ([timeline](retrieval.md#timeline)).
+`--limit N` prints one page of up to N changes in timeline order and, while more
+follow, a last line `Next cursor: CURSOR`; pass it as `--cursor` with the same
+`--since` and `--entity` for the next page ([pages](retrieval.md#pages)). With
+`--json` the result carries `next_cursor`; `--timeline --json` with `--limit` or
+`--cursor` prints `since`, `until`, `events`, `limitations`, and `next_cursor`.
 Deletes and entity edits are not visible. JSON includes this note in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).

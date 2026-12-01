@@ -1,5 +1,47 @@
-import type { SelfGraph } from "../../src/index.js";
+import { diffTimeline, type SelfGraph } from "../../src/index.js";
 import { epochMicros } from "../../src/internal/time.js";
+import { encodeCursor } from "../../src/resources/common.js";
+
+/**
+ * Page the fixture's diff three changes at a time, whole and for one entity, and reject foreign cursors.
+ *
+ * @param graph (SelfGraph): the shared graph.
+ * @param errorOf ((call: () => Promise<unknown>) => Promise<object | string>): the wire fields of a failing call.
+ * @return (unknown): each page's changes and next cursor, and the errors for foreign and malformed cursors.
+ */
+export async function diffPages(
+  graph: SelfGraph,
+  errorOf: (call: () => Promise<unknown>) => Promise<object | string>,
+): Promise<unknown> {
+  const out: Record<string, unknown> = {};
+  for (const entity of [null, "person:jane-doe"]) {
+    const pages: unknown[] = [];
+    let cursor: string | null = null;
+    while (!pages.length || cursor !== null) {
+      const d = await graph.diff("1900-01-01", cursor ? null : "2100-01-01", { entity, cursor, limit: 3 });
+      const events = diffTimeline(d).map((e) => [
+        e.change,
+        e.record.id,
+        "revision" in e.record ? e.record.revision : null,
+      ]);
+      cursor = d.next_cursor;
+      const position = cursor === null ? null : JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+      pages.push([events, position && [...position.slice(0, 3), ...position.slice(4)]]);
+    }
+    out[entity ?? "all"] = pages;
+  }
+  const window = ["1900-01-01T00:00:00+00:00", "2100-01-01T00:00:00+00:00", null, "2000-01-01T00:00:00+00:00"];
+  const first = encodeCursor(JSON.stringify([...window, "entity_created", "x:y", 0]));
+  out.errors = [
+    await errorOf(() => graph.diff("1900-01-01", null, { entity: "person:jane-doe", cursor: first })),
+    await errorOf(() => graph.diff("1900-01-01", "2099-01-01", { cursor: first })),
+    await errorOf(() => graph.diff("1900-01-01", null, { cursor: first.slice(0, -4) })),
+    await errorOf(() => graph.diff("1900-01-01", null, { cursor: first, limit: 0 })),
+  ];
+  const resumed = await graph.diff("1900-01-01", null, { cursor: first, limit: 3 });
+  out.resumed = diffTimeline(resumed).map((e) => [e.change, e.record.id]);
+  return out;
+}
 
 /**
  * Compare five boundary windows over the fixture's stored changes.

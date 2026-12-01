@@ -79,7 +79,7 @@ import { kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
-import { diffWindows } from "./diff.js";
+import { diffPages, diffWindows } from "./diff.js";
 
 const LENIENT_EVENT_TIMES = [
   "9999-12-31T23:59:59-14:00",
@@ -1224,6 +1224,58 @@ export function pinnedUnicode(): {
     tokens: PINNED_UNICODE_TEXTS.map((text) => [...tokens(text)].sort(comparePy)),
   };
 }
+
+const EXPORT_FACTS: Extraction = {
+  entities: [
+    { type: "Person", name: "Ann", aliases: ["Annie"], external_ids: { hr: "7" }, properties: { age: 40 } },
+    ...[
+      ["Company", "Acme"],
+      ["Company", "Globex"],
+      ["Person", "Bo"],
+    ].map(([type, name]) => ({ type: type!, name: name! })),
+  ],
+  relations: [
+    {
+      from_entity: "person:ann",
+      type: "WORKS_AT",
+      to_entity: "company:acme",
+      properties: { role: "cto" },
+      event_time: "2020-01-01T00:00:00Z",
+      evidence: [{ source_id: "cv", quote: "Ann ran Acme", start_offset: 0, end_offset: 12 }],
+      certifications: [
+        { by: "ann", at: "2024-01-01T00:00:00Z", until: "2024-02-01T00:00:00.5Z" },
+        { by: "bo", at: "2024-02-01T00:00:00.5Z" },
+      ],
+    },
+    { from_entity: "person:ann", type: "KNOWS", to_entity: "person:zed", properties: { since: 2001 } },
+    { from_entity: "person:bo", type: "WORKS_AT", to_entity: "company:globex", event_time: "2019-01-01" },
+  ],
+  preferences: [
+    { subject_entity: "person:ann", key: "tool", value_entity: "company:globex", about_entity: "person:zed" },
+  ],
+  decisions: [
+    {
+      title: "Hire",
+      actor_entity: "person:ann",
+      steps: [
+        ids.relationId("person:ann", "WORKS_AT", "company:acme"),
+        ids.relationId("person:bo", "WORKS_AT", "company:globex"),
+      ],
+      status: "active",
+      event_time: "2021-06-01T00:00:00Z",
+    },
+  ],
+};
+const EXPORT_LATER: Extraction = {
+  entities: [
+    { type: "Person", name: "Cy" },
+    { type: "Person", name: "Dee" },
+  ],
+  relations: [
+    { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:globex", event_time: "2021-01-01" },
+    { from_entity: "person:dee", type: "WORKS_AT", to_entity: "company:acme", event_time: "2022-01-01" },
+  ],
+};
 
 const ZOE = ids.entityId("Person", "Zoë Ångström");
 
@@ -2844,6 +2896,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   });
   out.retrieval_property_order = (await propertyOrder.retrieve("Ada")).context;
   out.vault_names = await vaultNames(graph);
+  out.export_facts = await exportRoundTrip(graph);
   try {
     await graph.insert.facts(
       {
@@ -3576,6 +3629,23 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
   });
 }
 
+/**
+ * Export facts with certifications, evidence, a placeholder, and a retired relation, insert them, and export again.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+ * @return (Promise<{ first: Extraction; second: Extraction }>): both exports.
+ */
+async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; second: Extraction }> {
+  const options = { schema: SUPERSEDE_SCHEMA, contradiction: "supersede" as const };
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export`, ...options });
+  const back = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export_back`, ...options });
+  await g.insert.facts(EXPORT_FACTS, { source_id: "hr", placeholders: true });
+  await g.insert.facts(EXPORT_LATER);
+  const first = await g.exportFacts();
+  await back.insert.facts(first, { placeholders: true });
+  return { first, second: await back.exportFacts() };
+}
+
 async function vaultNames(graph: SelfGraph): Promise<string[]> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_vault` });
   const names = [
@@ -3872,6 +3942,7 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
       await graph.diff("1900-01-01", "2100-01-01", { entity: "thing:nobody" }),
     ],
     diff_windows: await diffWindows(graph),
+    diff_pages: await diffPages(graph, errorOf),
     canonical_fact_ids: await canonicalFactIds(graph),
     symbol_entity_ids: await symbolEntityIds(graph),
     answerable,
@@ -3910,6 +3981,7 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
     },
     raw_steps: (await store.matchNodes(ns, "DecisionStep")).sort((a, b) => comparePy(a.id as string, b.id as string)),
     raw_entities: rawEntities,
+    export_facts: await graph.exportFacts(),
     evidence,
     raw_evidence: rawEvidence,
     source_versions: sourceVersions,

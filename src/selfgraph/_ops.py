@@ -3120,7 +3120,8 @@ async def upsert_relations(
     invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
     endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
     the relations it conflicts with is written already invalidated. New versions are written before any retirement,
-    so a failed write never leaves an endpoint without its current relation. A new revision of a certified relation
+    so a failed write never leaves an endpoint without its current relation. A new relation starts with the
+    certifications its input lists, while a stored one keeps its own. A new revision of a certified relation
     is not certified, and a certified_dropped warning says so; the superseded version keeps the certification, ended
     at the write.
 
@@ -3190,6 +3191,7 @@ async def upsert_relations(
                 is_current=True,
                 source_count=counts.pop(rid, 0),
             )
+            props.update(_inserted_certifications(rel))
             edge = {"props": props, "from_id": rel.from_entity, "to_id": rel.to_entity, "type": rtype}
         else:
             _require_same_ends(
@@ -3828,6 +3830,24 @@ def _certifications(rel: Relation, at: datetime, by: str | None = None) -> dict:
     return {
         "certified_at": None if by is None else to_iso(at),
         "certified_by": by,
+        "certifications_json": _dumps(history),
+    }
+
+
+def _inserted_certifications(rel: RelationInput) -> dict:
+    """Encode the certifications an inserted relation starts with; the last one is in force when it has no until.
+
+    @param rel (RelationInput): the inserted relation.
+    @return (dict): the version's certified_at, certified_by, and certifications_json, or none without certifications.
+    """
+    if not rel.certifications:
+        return {}
+    last = rel.certifications[-1]
+    held = last.until is None
+    history = [{"by": c.by, "at": to_iso(c.at), "until": to_iso(c.until)} for c in rel.certifications]
+    return {
+        "certified_at": to_iso(last.at) if held else None,
+        "certified_by": last.by if held else None,
         "certifications_json": _dumps(history),
     }
 
