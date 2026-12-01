@@ -25,6 +25,7 @@ import type {
   Page,
   PathResult,
   Relation,
+  RetrievalResult,
 } from "../../src/index.js";
 import {
   FalkorDBStore,
@@ -2652,6 +2653,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
+  out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.entity_lookup = await entityLookup(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
@@ -3069,6 +3071,51 @@ async function pluralSeeds(
     };
   }
   return out;
+}
+
+/**
+ * Retrieve from given entity ids, in another case and repeated, at a depth, by PageRank, as_of, and the errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each result's query, seeds, tiers, and context, and the errors.
+ */
+async function retrievalEntityIds(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_by_ids` });
+  const links = [
+    ["auth", "DEPENDS_ON", "db", "2020"],
+    ["db", "RUNS_ON", "h1", "2030"],
+    ["core", "OWNS", "auth", "2020"],
+  ] as const;
+  const relations = links.map(([a, rtype, b, year]) => ({
+    from_entity: `thing:${a}`,
+    type: rtype,
+    to_entity: `thing:${b}`,
+    event_time: `${year}-01-01`,
+  }));
+  await g.insert.facts({ entities: ["Auth", "DB", "H1", "Core"].map((name) => ({ type: "Thing", name })) });
+  await g.insert.facts({ relations });
+  const owns = (await g.relations.list({ type: "OWNS" })).items[0]!;
+  await g.relations.certify(owns.id, { by: "sre" });
+  await g.insert.text("Auth keeps sessions short.", { source_id: "note" });
+  const shown = (result: RetrievalResult) => ({
+    query: result.query,
+    seeds: result.seeds,
+    tiers: result.tiers,
+    context: result.context,
+  });
+  return toJsonable({
+    results: [
+      shown(await g.retrieve(null, { entity_ids: ["Thing:Auth", "thing:auth"], depth: 1 })),
+      shown(await g.retrieve(null, { entity_ids: ["thing:h1", "thing:core"], k: 1, strategy: "ppr" })),
+      shown(await g.retrieve(null, { entity_ids: ["thing:db"], as_of: "2025-01-01" })),
+    ],
+    errors: [
+      await errorOf(() => g.retrieve()),
+      await errorOf(() => g.retrieve("auth", { entity_ids: ["thing:auth"] })),
+      await errorOf(() => g.retrieve(null, { entity_ids: [] })),
+      await errorOf(() => g.retrieve(null, { entity_ids: ["thing:zed"] })),
+    ],
+  });
 }
 
 /**

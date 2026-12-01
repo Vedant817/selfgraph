@@ -233,7 +233,8 @@ async def _schema(graph, args):
 
 async def _retrieve(graph, args):
     result = await graph.retrieve(
-        " ".join(args.query),
+        " ".join(args.query) if args.query else None,
+        entity_ids=args.entity,
         strategy=args.strategy,
         depth=args.depth,
         k=args.k,
@@ -806,7 +807,8 @@ def build_parser() -> argparse.ArgumentParser:
     diff.set_defaults(func=_diff)
 
     rt = sub.add_parser("retrieve", help="retrieve graph context for a query; unquoted words join into one query")
-    rt.add_argument("query", nargs="+")
+    rt.add_argument("query", nargs="*")
+    rt.add_argument("--entity", action="append", help="start from this entity id instead of a query (repeatable)")
     rt.add_argument("--strategy", choices=STRATEGIES, default=None, help="traversal order, or ppr for PageRank ranking")
     rt.add_argument("--seeds", choices=LADDERS["seeds"], default=None, help="seeding tier (default: the level's)")
     rt.add_argument("--depth", type=int, default=3, help="traversal hops (default 3)")
