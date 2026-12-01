@@ -65,6 +65,7 @@ export {
   LLMConfig,
   type MergeRecord,
   type MergeRewrite,
+  type NamespaceInfo,
   type Neighbor,
   type NeighborsResult,
   type Page,

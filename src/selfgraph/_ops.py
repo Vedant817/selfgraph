@@ -66,6 +66,7 @@ from .models import (
     EvidenceInput,
     Extraction,
     InsertWarning,
+    NamespaceInfo,
     Preference,
     PreferenceInput,
     Relation,
@@ -4938,3 +4939,19 @@ async def delete_trace(runner: Any, ns: str, tid: str) -> dict[str, int]:
     if not await _delete_trace_quietly(runner, ns, tid):
         raise NotFoundError("DecisionTrace", tid, namespace=ns)
     return {**_NO_DELETES, "deleted_decisions": 1}
+
+
+async def list_namespaces(runner: Any) -> list[NamespaceInfo]:
+    """List the namespaces that hold entities, sources, or decisions, with their entity and current relation counts.
+
+    @param runner (Any): graph runner.
+    @return (list[NamespaceInfo]): one entry per namespace, in name order.
+    """
+    entities = await runner.count_nodes_by_ns(L_ENTITY)
+    relations = await runner.count_edges_by_ns(L_ENTITY, L_ENTITY, current_only=True)
+    held = {*entities, *relations}
+    for label in (L_SOURCE, L_TRACE):
+        held.update(await runner.count_nodes_by_ns(label))
+    return [
+        NamespaceInfo(namespace=ns, entities=entities.get(ns, 0), relations=relations.get(ns, 0)) for ns in sorted(held)
+    ]

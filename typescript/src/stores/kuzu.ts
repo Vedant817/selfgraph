@@ -18,6 +18,7 @@ import { L_ENTITY } from "../labels.js";
 import { type CypherResult, type CypherRow, checkResultDepth, type JsonValue } from "../models.js";
 import { batches } from "../ops.js";
 import {
+  type CountEdgesOptions,
   DEFAULT_MATCH_LIMIT,
   type EdgeRow,
   type EdgeWrite,
@@ -33,6 +34,7 @@ import { decodeEntity } from "../serde.js";
 import { checkOptions, keysOf } from "../validate.js";
 import {
   AutoCommitStore,
+  countsByNs,
   quoteLabel,
   requireIdentifier,
   requireKeys,
@@ -824,6 +826,24 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       params,
     );
     return docs(res.rows);
+  }
+
+  async countNodesByNs(label: string): Promise<Map<string, number>> {
+    const res = await this._run("MATCH (n:N) WHERE n.label = $label RETURN n.ns AS ns, count(*) AS n", { label });
+    return countsByNs(res.rows);
+  }
+
+  async countEdgesByNs(
+    fromLabel: string,
+    toLabel: string,
+    options: CountEdgesOptions = {},
+  ): Promise<Map<string, number>> {
+    const current = options.current_only ? " AND r.is_current = true" : "";
+    const res = await this._run(
+      `MATCH (a:N)-[r:R]->(b:N) WHERE a.label = $fl AND b.label = $tl${current} RETURN r.ns AS ns, count(*) AS n`,
+      { fl: fromLabel, tl: toLabel },
+    );
+    return countsByNs(res.rows);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {

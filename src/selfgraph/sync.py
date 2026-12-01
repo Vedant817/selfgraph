@@ -160,6 +160,9 @@ class SyncSelfGraph:
     def readiness(self):
         return self._run(self._async.readiness())
 
+    def namespaces(self):
+        return self._run(self._async.namespaces())
+
     def export_obsidian(self):
         return self._run(self._async.export_obsidian())
 

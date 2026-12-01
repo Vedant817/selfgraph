@@ -4,6 +4,7 @@ import { comparePy, pyRepr, pyStrip } from "../internal/py.js";
 import type { CypherResult, CypherRow, JsonValue } from "../models.js";
 import { batches } from "../ops.js";
 import {
+  type CountEdgesOptions,
   DEFAULT_MATCH_LIMIT,
   type EdgeRow,
   type EdgeWrite,
@@ -119,6 +120,16 @@ export function writeBatches<K>(rows: Iterable<readonly [K, Props]>): Array<[K, 
 export function toCount(rows: CypherResult["rows"]): number {
   const row = rows[0];
   return row ? Math.trunc(Number(row.n)) : 0;
+}
+
+/**
+ * The n column of each row as a number, keyed by its ns column.
+ *
+ * @param rows (CypherResult["rows"]): the rows of a count query grouped by namespace.
+ * @return (Map<string, number>): the count per namespace.
+ */
+export function countsByNs(rows: CypherResult["rows"]): Map<string, number> {
+  return new Map(rows.filter((row) => row.ns != null).map((row) => [row.ns as string, Math.trunc(Number(row.n))]));
 }
 
 /**
@@ -387,6 +398,11 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     return res.rows.map((r) => (this.nodePageMaps ? graphProperties(r.n as Props) : (r.n as Props)));
   }
 
+  async countNodesByNs(label: string): Promise<Map<string, number>> {
+    const res = await this._run(`MATCH (n:${label}) WHERE n.ns IS NOT NULL RETURN n.ns AS ns, count(n) AS n`);
+    return countsByNs(res.rows);
+  }
+
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
     await this._run(`MATCH (n:${label} {id:$id, ns:$ns}) DETACH DELETE n`, { id, ns });
   }
@@ -542,6 +558,18 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
       "ORDER BY r.id, r.revision, from_e, to_e, t SKIP $skip LIMIT $limit";
     const res = await this._run(query, params);
     return res.rows.map(edgeRow);
+  }
+
+  async countEdgesByNs(
+    fromLabel: string,
+    toLabel: string,
+    options: CountEdgesOptions = {},
+  ): Promise<Map<string, number>> {
+    const current = options.current_only ? " AND r.is_current = true" : "";
+    const res = await this._run(
+      `MATCH (:${fromLabel})-[r]->(:${toLabel}) WHERE r.ns IS NOT NULL${current} RETURN r.ns AS ns, count(r) AS n`,
+    );
+    return countsByNs(res.rows);
   }
 
   async childNodes(

@@ -18,7 +18,7 @@ import {
   runStdio,
   TOOLS,
 } from "../src/mcp.js";
-import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, tempKuzu } from "./helpers.js";
+import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, tempKuzu, uniqueNs } from "./helpers.js";
 
 const BYPASSES = [
   "WITH 1 AS x insert (m:X) RETURN 1",
@@ -31,9 +31,9 @@ const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 const TOOL_NAMES = `certify_relation check_answerable check_readiness create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff insert_facts insert_text
-  list_decisions list_entities list_preferences list_relations maintenance_decay maintenance_dedupe_relations
+  list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations
   maintenance_prune neighbors preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
-  update_decision update_entity update_preference update_relation`.split(/\s+/);
+  update_decision update_entity update_preference update_relation use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
 afterAll(close);
@@ -83,6 +83,53 @@ async function mcpError(name: string, args: Record<string, unknown>): Promise<{ 
   expect(isError, `${name}: ${JSON.stringify(result)}`).toBe(true);
   return result as { error: string; error_type: string };
 }
+
+it("list_namespaces and use_namespace switch every tool to another graph on the same store", async () => {
+  const first = uniqueNs("mcp_ns_first");
+  const second = uniqueNs("mcp_ns_second");
+  await configure({ namespace: first });
+  await mcpOk("insert_facts", { facts: A_KNOWS_B });
+  expect(await mcpOk("use_namespace", { namespace: second })).toEqual({
+    namespace: second,
+    previous: first,
+    entities: 0,
+    relations: 0,
+    empty: true,
+  });
+  expect(await mcpOk("list_entities", {})).toMatchObject({ items: [] });
+  expect(await mcpOk("get_relation", { id: "relation:ab" })).toBeNull();
+  await mcpOk("create_entity", { name: "Solo", type: "Person" });
+  expect(await mcpOk("check_readiness", {})).toMatchObject({ namespace: second });
+  const listed = await mcpOk<{ active: string; namespaces: { namespace: string }[] }>("list_namespaces", {});
+  expect(listed.active).toBe(second);
+  expect(listed.namespaces.filter((n) => [first, second].includes(n.namespace))).toEqual([
+    { namespace: first, entities: 2, relations: 1 },
+    { namespace: second, entities: 1, relations: 0 },
+  ]);
+  await close();
+  expect(await mcpOk<{ items: { id: string }[] }>("list_entities", {})).toMatchObject({
+    items: [{ id: "person:solo" }],
+  });
+  expect(await mcpOk("use_namespace", { namespace: first })).toEqual({
+    namespace: first,
+    previous: second,
+    entities: 2,
+    relations: 1,
+    empty: false,
+  });
+  const back = await mcpOk<{ items: { id: string }[] }>("list_entities", {});
+  expect(back.items.map((e) => e.id).sort()).toEqual(["t:a", "t:b"]);
+  for (const [bad, message] of [
+    [" x", "namespace cannot start or end with whitespace"],
+    ["", "namespace cannot be empty"],
+  ]) {
+    expect((await mcpError("use_namespace", { namespace: bad })).error).toBe(message);
+  }
+  expect((await mcpError("use_namespace", { namespace: 5 })).error).toBe(
+    "invalid arguments: namespace: expected string",
+  );
+  expect((await mcpOk<{ active: string }>("list_namespaces", {})).active).toBe(first);
+});
 
 it("insert_facts takes placeholders and list_entities filters on them", async () => {
   await configure({ namespace: "mcp_placeholders" });
@@ -485,7 +532,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 42 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 44 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -513,6 +560,8 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.find_path).toMatchObject({ readOnlyHint: true });
       expect(hints.create_entity).toMatchObject({ destructiveHint: false, idempotentHint: false });
       expect(hints.insert_facts).toMatchObject({ idempotentHint: true });
+      expect(hints.list_namespaces).toMatchObject({ readOnlyHint: true });
+      expect(hints.use_namespace).toMatchObject({ destructiveHint: false, idempotentHint: true });
       for (const [tool, args, message, field, links] of [
         [
           "get_schema",

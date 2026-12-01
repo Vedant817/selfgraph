@@ -540,6 +540,15 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
           expect((ops as { large_document: unknown }).large_document).toEqual({ entity: 40_000, relation: 40_000 });
         }
         for (const ops of [pyOps, tsOps]) {
+          expect((ops as { namespaces: unknown }).namespaces).toEqual({
+            active: "<ns>:listed:a",
+            namespaces: [
+              { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
+              { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
+            ],
+          });
+        }
+        for (const ops of [pyOps, tsOps]) {
           const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
             .retrieval_plural_seeds;
           expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(

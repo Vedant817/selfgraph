@@ -34,6 +34,7 @@ from .models import (
     InsertWarning,
     JsonValue,
     LLMConfig,
+    NamespaceInfo,
     NeighborsResult,
     PathResult,
     Readiness,
@@ -575,6 +576,16 @@ class SelfGraph:
         except StoreError as exc:
             return Readiness(ready=False, reachable=False, error=str(exc), **fields)
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
+
+    async def namespaces(self) -> list[NamespaceInfo]:
+        """List every namespace in the store that holds entities, sources, or decisions, not only this graph's.
+
+        Each one carries its entity and current relation counts, read with a few count queries rather than a read of
+        every item. A namespace with nothing stored is not listed.
+
+        @return (list[NamespaceInfo]): the namespaces in name order.
+        """
+        return await _ops.list_namespaces(await self._reader())
 
     async def export_obsidian(self) -> dict[str, str]:
         """Render the namespace as an Obsidian vault: a note per entity with its links, and a note per decision.

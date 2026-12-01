@@ -64,6 +64,7 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
+    namespace_listing,
     parse_json,
     to_jsonable,
 )
@@ -2595,7 +2596,36 @@ async def write(graph):
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["placeholders"] = await placeholders(graph)
+    out["namespaces"] = await namespace_list(graph)
     return out
+
+
+async def namespace_list(graph):
+    """List two sibling namespaces written through the same store, as the CLI and MCP print them, with the run's
+    namespace masked.
+
+    @param graph (SelfGraph): the conformance graph with a shared store.
+    @return (dict): the active namespace and the siblings with their counts.
+    """
+    prefix = f"{graph.namespace}:listed"
+    first = SelfGraph(store=graph.store, namespace=f"{prefix}:a")
+    await first.insert.facts(
+        {
+            "entities": [{"name": "A", "type": "T"}, {"name": "B", "type": "T"}],
+            "relations": [{"id": "relation:ab", "from_entity": "t:a", "type": "KNOWS", "to_entity": "t:b"}],
+        }
+    )
+    await first.relations.update("relation:ab", set_properties={"w": 1})
+    await SelfGraph(store=graph.store, namespace=f"{prefix}:b").decisions.create("Only a decision")
+    listing = await namespace_listing(first)
+    return {
+        "active": listing["active"].replace(graph.namespace, "<ns>"),
+        "namespaces": [
+            {**n, "namespace": n["namespace"].replace(graph.namespace, "<ns>")}
+            for n in listing["namespaces"]
+            if n["namespace"].startswith(prefix)
+        ],
+    }
 
 
 PLACEHOLDER_FACTS = {

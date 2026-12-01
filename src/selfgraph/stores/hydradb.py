@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -755,6 +756,27 @@ class HydraDBStore(AutoCommitStore):
             reads=params.get("iids", [_label_key(label)]),
         )
         return docs(res.rows)
+
+    async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
+        """Count the nodes of a label in each namespace, reading one row per node and tallying them.
+
+        @param label (str): node label.
+        @return (dict[str, int]): the count per namespace, for namespaces holding any.
+        """
+        res = await self._run(f"MATCH (n:{label}) RETURN n.ns AS ns", reads=[_label_key(label)])
+        return dict(Counter(r["ns"] for r in res.rows if r["ns"] is not None))
+
+    async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
+        """Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+
+        @param from_label (str): source node label.
+        @param to_label (str): destination node label.
+        @param current_only (bool): count only current versions.
+        @return (dict[str, int]): the count per namespace, for namespaces holding any.
+        """
+        where = " WHERE r.is_current = true" if current_only else ""
+        res = await self._run(f"MATCH (a:{from_label})-[r:{_EDGE}]->(b:{to_label}){where} RETURN r.ns AS ns")
+        return dict(Counter(r["ns"] for r in res.rows if r["ns"] is not None))
 
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self._run(f"MATCH (n:{label} {{id: $iid}}) DETACH DELETE n", {"iid": _sk(ns, id)})

@@ -424,6 +424,15 @@ def count_of(rows: list[dict]) -> int:
     return int(rows[0]["n"]) if rows else 0
 
 
+def counts_by_ns(rows: list[dict]) -> dict[str, int]:
+    """The n column of each row as an int, keyed by its ns column.
+
+    @param rows (list[dict]): the rows of a count query grouped by namespace.
+    @return (dict[str, int]): the count per namespace.
+    """
+    return {row["ns"]: int(row["n"]) for row in rows if row["ns"] is not None}
+
+
 async def records_to_result(result) -> CypherResult:
     """Drain an async Bolt result into a CypherResult, with write counters when present.
 
@@ -618,6 +627,29 @@ class CypherPrimitives(CypherRunner):
         if project:
             return [graph_properties(r["n"].items(), lambda value: value) for r in res.rows]
         return [r["n"] for r in res.rows]
+
+    async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
+        """Count the nodes of a label in each namespace.
+
+        @param label (str): node label.
+        @return (dict[str, int]): the count per namespace, for namespaces holding any.
+        """
+        res = await self._run(f"MATCH (n:{label}) WHERE n.ns IS NOT NULL RETURN n.ns AS ns, count(n) AS n")
+        return counts_by_ns(res.rows)
+
+    async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
+        """Count the edges between two node labels in each namespace.
+
+        @param from_label (str): source node label.
+        @param to_label (str): destination node label.
+        @param current_only (bool): count only current versions.
+        @return (dict[str, int]): the count per namespace, for namespaces holding any.
+        """
+        current = " AND r.is_current = true" if current_only else ""
+        res = await self._run(
+            f"MATCH (:{from_label})-[r]->(:{to_label}) WHERE r.ns IS NOT NULL{current} RETURN r.ns AS ns, count(r) AS n"
+        )
+        return counts_by_ns(res.rows)
 
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         """Detach-delete a node and its edges.

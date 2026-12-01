@@ -56,6 +56,7 @@ import {
   DEFAULT_SETTINGS,
   type GraphSettings,
   ignoredSettings,
+  namespaceListing,
   parseJson,
   readJson,
   readText,
@@ -1155,6 +1156,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .command("readiness")
     .description("check the store is reachable and the namespace holds data, with counts and lint")
     .action((_o, cmd) => emit(cmd, (g) => g.readiness()));
+  program
+    .command("namespaces")
+    .description("list the store's namespaces that hold data, with counts, and the active one")
+    .action((_o, cmd) => emit(cmd, (g) => namespaceListing(g)));
   program
     .command("check-answerable <question...>")
     .description("judge whether the graph holds what a question asks about; words join into one")

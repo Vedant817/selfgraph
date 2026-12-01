@@ -66,6 +66,7 @@ import {
   falkorCredentials,
   llmConcurrency,
   llmTimeout,
+  namespaceListing,
   parseJson,
 } from "../../src/runtime.js";
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
@@ -3046,7 +3047,35 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.placeholders = await placeholders(graph);
+  out.namespaces = await namespaceList(graph);
   return out;
+}
+
+/**
+ * List two sibling namespaces written through the same store, as the CLI and MCP print them, with the run's namespace masked.
+ *
+ * @param graph (SelfGraph): the conformance graph with a shared store.
+ * @return (Promise<Record<string, unknown>>): the active namespace and the siblings with their counts.
+ */
+async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const prefix = `${graph.namespace}:listed`;
+  const first = new SelfGraph(graph.store, { namespace: `${prefix}:a` });
+  await first.insert.facts({
+    entities: [
+      { name: "A", type: "T" },
+      { name: "B", type: "T" },
+    ],
+    relations: [{ id: "relation:ab", from_entity: "t:a", type: "KNOWS", to_entity: "t:b" }],
+  });
+  await first.relations.update("relation:ab", { set_properties: { w: 1 } });
+  await new SelfGraph(graph.store, { namespace: `${prefix}:b` }).decisions.create("Only a decision");
+  const listing = await namespaceListing(first);
+  return {
+    active: listing.active.replace(graph.namespace, "<ns>"),
+    namespaces: listing.namespaces
+      .filter((n) => n.namespace.startsWith(prefix))
+      .map((n) => ({ ...n, namespace: n.namespace.replace(graph.namespace, "<ns>") })),
+  };
 }
 
 const PLACEHOLDER_FACTS: Extraction = {
