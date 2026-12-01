@@ -11,7 +11,13 @@ export {
   type EntityListOptions,
   type EntityUpdateFields,
 } from "./entities.js";
-export { type DecayOptions, type DedupeRelationsOptions, Maintenance, type PruneOptions } from "./maintenance.js";
+export {
+  type DecayOptions,
+  type DedupeRelationsOptions,
+  type DuplicateEntitiesOptions,
+  Maintenance,
+  type PruneOptions,
+} from "./maintenance.js";
 export {
   type PreferenceCreateOptions,
   type PreferenceListOptions,

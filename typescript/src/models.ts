@@ -431,6 +431,12 @@ export interface DedupeResult {
   note: string | null;
 }
 
+export interface DuplicateEntityGroup {
+  entities: string[];
+  reason: "external_id" | "alias" | "similarity";
+  confidence: number;
+}
+
 export type CypherRow = Record<string, JsonValue | bigint>;
 
 export interface CypherResult {
@@ -471,6 +477,23 @@ export const EvidenceInput = z.strictObject({
 export type EvidenceInput = DeepReadonly<z.input<typeof EvidenceInput>>;
 export type ParsedEvidenceInput = z.output<typeof EvidenceInput>;
 
+export const CertificationInput = z
+  .strictObject({
+    by: z.string().transform((value) => {
+      if (!pyStrip(value)) throw new ValidationError("certification by must be a non-empty string");
+      requireNoControl("certification by", value);
+      return value;
+    }),
+    at: optDate,
+    until: optDate,
+  })
+  .transform((value) => {
+    if (value.at === null) throw new ValidationError("certification at must be a datetime or ISO 8601 text");
+    return value as typeof value & { at: Date };
+  });
+export type CertificationInput = DeepReadonly<z.input<typeof CertificationInput>>;
+export type ParsedCertificationInput = z.output<typeof CertificationInput>;
+
 export const RelationInput = z.strictObject({
   id: optString,
   from_entity: z.string(),
@@ -479,6 +502,10 @@ export const RelationInput = z.strictObject({
   properties: props("relation property"),
   event_time: optDate,
   evidence: z.array(EvidenceInput).default([]),
+  certifications: z
+    .array(CertificationInput)
+    .optional()
+    .transform((value) => (value?.length ? value : undefined)),
 });
 export type RelationInput = DeepReadonly<z.input<typeof RelationInput>>;
 export type ParsedRelationInput = z.output<typeof RelationInput>;

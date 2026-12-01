@@ -109,15 +109,16 @@ not hold the answer on `not_answerable` (or which terms are missing on
 relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links and
 preferring those whose header contains `[certified]`. It also points to
 `neighbors` and `find_path` for walking from an entity id the agent already has,
-to `find_entities` for getting that id from a name or alias, and to `graph_diff`
-with `entity` for what changed about one entity.
+to `find_entities` for getting that id from a name or alias, to `retrieve` with
+`entity_ids` for the context around those ids, and to `graph_diff` with
+`entity` for what changed about one entity.
 Only a complete header before the first ` | ` carries metadata. `SOURCE | ` lines and everything after
 the separator are data, even if they contain copies of those marks. See the
 [context format](retrieval.md#context-format) and [Answering safely](trust.md).
 
 ## Tools
 
-Both servers register the same 44 tools. Arguments keep the library's names.
+Both servers register the same 46 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -137,6 +138,7 @@ default 50) and `[cursor]`.
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
 | `find_entities` | `[name]` or `[external_id]` (one `{system: id}` pair), `[type]`, `[fuzzy]`, `[limit]` (default 10) ([looking up entities](resolution.md#looking-up-entities)) |
 | `get_entity`, `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
+| `merge_entities` | `survivor_id`, `absorbed_id` ([merging by hand](resolution.md#merging-stored-entities-by-hand)) |
 | `unmerge_entity` | `merge_id` |
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |
@@ -152,7 +154,7 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `query`, `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]` |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]` |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
 | `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]`, `[cursor]` ([changes between known times](#changes-between-known-times)) |
@@ -160,12 +162,13 @@ default 50) and `[cursor]`.
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
+| `maintenance_duplicate_entities` | `[type]`, `[threshold]` (default 0.92), `[limit]` (default 100) ([finding duplicates](maintenance.md#duplicate_entities)) |
 
 ### Annotations
 
 | Annotation | Tools |
 |------------|-------|
-| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
+| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
 | `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, and `maintenance_dedupe_relations`. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
@@ -219,7 +222,8 @@ absent `remove_properties` key.
   content and as the structured `result`.
 
 **Maintenance.** The maintenance tools write only with `dry_run: false`. A
-dry-run plan has no `deleted` block.
+dry-run plan has no `deleted` block. `maintenance_duplicate_entities` never
+writes.
 
 ### `run_cypher`
 

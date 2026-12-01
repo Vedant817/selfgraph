@@ -38,6 +38,7 @@ export { buildLlmClient, type LLMArg } from "./llm/index.js";
 export {
   type AnswerabilityReport,
   type Certification,
+  CertificationInput,
   type CypherResult,
   type CypherRow,
   DateTimeInput,
@@ -48,6 +49,7 @@ export {
   type DedupeGroup,
   type DedupeResult,
   type DeleteResult,
+  type DuplicateEntityGroup,
   type Entity,
   EntityInput,
   type EntityMatch,
@@ -133,6 +135,7 @@ export type {
   DecisionListOptions,
   DecisionUpdateFields,
   DedupeRelationsOptions,
+  DuplicateEntitiesOptions,
   EntityCreateOptions,
   EntityFindOptions,
   EntityListOptions,

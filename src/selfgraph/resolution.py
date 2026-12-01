@@ -19,8 +19,11 @@ from ._serde import (
     L_EVIDENCE,
     L_MERGE,
     L_MERGE_ENTRY,
+    L_PROFILE,
     L_SOURCE_VERSION,
     L_TRACE,
+    PREFERENCE_EDGE_TYPES,
+    R_CONSIDERED,
     _dumps,
     _loads,
     decode_entity,
@@ -36,12 +39,14 @@ from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import resolve_llm
 from .models import (
     DecisionTraceInput,
+    DuplicateEntityGroup,
     Entity,
     EntityInput,
     EntityMatch,
     Evidence,
     EvidenceInput,
     Extraction,
+    InsertResult,
     InsertWarning,
     LLMConfig,
     MergeRecord,
@@ -78,6 +83,7 @@ _ALIAS_CONFIDENCE = 0.95
 _PREFIX_LIMIT = 4
 _PREFIX_SCALE = 0.1
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
+_DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
 _LLM_SYSTEM = (
     "You decide whether two mentions name the same real-world entity. Answer same=true only when you are "
@@ -443,6 +449,88 @@ async def find_entities(
     return found[:limit]
 
 
+def _strength(hit: tuple[float, str]) -> tuple[float, int]:
+    """Rank a pair's score for picking a group's strongest pair: higher confidence, then external id, alias, similarity.
+
+    @param hit (tuple[float, str]): the confidence and reason.
+    @return (tuple[float, int]): the sort key, larger is stronger.
+    """
+    return hit[0], -_DUPLICATE_REASONS.index(hit[1])
+
+
+def _root(parent: dict[str, str], eid: str) -> str:
+    """Follow a union-find parent map to the root of an entity's group.
+
+    @param parent (dict[str, str]): each joined id's parent.
+    @param eid (str): the entity id.
+    @return (str): the root id.
+    """
+    while parent.get(eid, eid) != eid:
+        eid = parent[eid]
+    return eid
+
+
+async def duplicate_entities(
+    runner: Any, ns: str, resolver: DefaultResolver, *, type: str | None, limit: int, schema: Schema | None
+) -> list[DuplicateEntityGroup]:
+    """Group the stored entities a fuzzy default resolver would merge, reading every entity in id order.
+
+    Two entities pair when their types are compatible and the resolver scores one against the other; a group is a
+    connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
+    @param type (str | None): only entities whose type may merge with this cleaned type, or None for every type.
+    @param limit (int): the most groups to return.
+    @param schema (Schema | None): the active schema, for type compatibility.
+    @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id.
+    """
+    wanted = None if type is None else compatible_types(type, schema)
+    buckets: dict[str, list[Entity]] = {}
+    fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
+    async for rows in _ops._keyset(lambda after, size: fetch(limit=size, id_gt=after)):
+        for ent in map(decode_entity, rows):
+            tkey = _ops.entity_type_key(ent.type)
+            if ent.placeholder or (wanted is not None and tkey not in wanted):
+                continue
+            for key in (f"type:{tkey}", *match_keys(ent.name, ent.aliases, ent.external_ids)):
+                buckets.setdefault(key, []).append(ent)
+    compatible: dict[str, set[str]] = {}
+    seen: set[tuple[str, str]] = set()
+    parent: dict[str, str] = {}
+    links: list[tuple[str, str, tuple[float, str]]] = []
+    for key, bucket in buckets.items():
+        typed = key.startswith("type:")
+        for i, a in enumerate(bucket):
+            if not typed and a.type not in compatible:
+                compatible[a.type] = compatible_types(a.type, schema)
+            for b in bucket[i + 1 :]:
+                if not typed:
+                    bkey = _ops.entity_type_key(b.type)
+                    if bkey == _ops.entity_type_key(a.type) or bkey not in compatible[a.type] or (a.id, b.id) in seen:
+                        continue
+                    seen.add((a.id, b.id))
+                hit = resolver.score(a, b)
+                if hit is not None:
+                    links.append((a.id, b.id, hit))
+                    ra, rb = _root(parent, a.id), _root(parent, b.id)
+                    parent[max(ra, rb)] = min(ra, rb)
+    members: dict[str, set[str]] = {}
+    best: dict[str, tuple[float, str]] = {}
+    for a_id, b_id, hit in links:
+        root = _root(parent, a_id)
+        members.setdefault(root, set()).update((a_id, b_id))
+        if root not in best or _strength(hit) > _strength(best[root]):
+            best[root] = hit
+    groups = [
+        DuplicateEntityGroup(entities=sorted(ids), confidence=best[root][0], reason=best[root][1])
+        for root, ids in members.items()
+    ]
+    groups.sort(key=lambda g: (-g.confidence, g.entities[0]))
+    return groups[:limit]
+
+
 class LLMResolver:
     within_batch = True
 
@@ -702,6 +790,9 @@ def _absorb_into(
         view.external_ids = {**view.external_ids, **ent.external_ids}
         view.properties = _ops._merge_props(view.properties, ent.properties)
     return aliases, external, props
+
+
+_UNRECORDED = {"evidence", "certifications"}
 
 
 def _dump(model: BaseModel, **kwargs: Any) -> dict[str, Any]:
@@ -965,7 +1056,7 @@ async def _rewrite_refs(
         refs = {rel.from_entity, rel.to_entity}
         rel_refs[old_id] = refs
         existed = new_id in kept_rids or await _ops.relation_exists(runner, ns, new_id)
-        original, rewritten = _dump(rel, exclude={"evidence"}), _dump(new, exclude={"evidence"})
+        original, rewritten = _dump(rel, exclude=_UNRECORDED), _dump(new, exclude=_UNRECORDED)
         loop = new.from_entity == new.to_entity and rel.from_entity != rel.to_entity
         rewrite = MergeRewrite(
             kind="relation", id=new_id, original=original, rewritten=rewritten, existed=existed, dropped=loop
@@ -1267,6 +1358,166 @@ def merge_warnings(records: list[MergeRecord]) -> list[InsertWarning]:
         )
         for rec in records
     ]
+
+
+def _own_id(oid: str, derived: str) -> str | None:
+    return None if oid == derived else oid
+
+
+async def merge_entities(
+    runner: Any, ns: str, survivor_id: str, absorbed_id: str, schema: Schema | None
+) -> InsertResult:
+    """Merge one stored entity into another as a resolver merge would, with reason manual, so unmerge reverses it.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param survivor_id (str): the entity that keeps its id, name, type, and values.
+    @param absorbed_id (str): the entity folded into it.
+    @param schema (Schema | None): the active schema, for type compatibility.
+    @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
+    """
+    pair = [_ids.canonical_entity_id(survivor_id), _ids.canonical_entity_id(absorbed_id)]
+    survivor_id, absorbed_id = pair
+    if survivor_id == absorbed_id:
+        raise ValidationError(f"cannot merge entity {absorbed_id!r} into itself", field="absorbed_id")
+    await _ops._lock_nodes(runner, ns, L_ENTITY, sorted(pair))
+    found = await _ops._nodes_by_id(runner, ns, L_ENTITY, pair)
+    for eid in pair:
+        if eid not in found:
+            raise await _ops.missing_entity(runner, ns, eid)
+    survivor, absorbed = decode_entity(found[survivor_id]), decode_entity(found[absorbed_id])
+    if survivor.placeholder:
+        raise ValidationError(
+            f"entity {survivor_id!r} is a placeholder; merge it into a stored entity instead", field="survivor_id"
+        )
+    if _ops.entity_type_key(survivor.type) not in compatible_types(absorbed.type, schema):
+        raise ValidationError(
+            f"cannot merge {absorbed.type} {absorbed_id!r} into {survivor.type} {survivor_id!r}: "
+            "the types are not compatible",
+            field="absorbed_id",
+        )
+    edges = [
+        e
+        for side in ("from_in", "to_in")
+        for e in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, side, [absorbed_id])
+        if _ops._is_relation_type(e["type"])
+    ]
+    current = sorted({r.id: r for r in map(_ops._relation_of, edges) if r.is_current}.values(), key=lambda r: r.id)
+    for rel in current:
+        if rel.certified_at is not None:
+            raise ValidationError(
+                f"relation {rel.id} is certified, and merging {absorbed_id!r} into {survivor_id!r} would change it",
+                code="relation_certified",
+            )
+    profile = _ids.profile_id(absorbed_id)
+    pref_edges = [
+        *await _ops._edges_into(runner, ns, L_PROFILE, None, "from_in", [profile], current_only=True),
+        *await _ops._edges_into(runner, ns, L_PROFILE, L_ENTITY, "to_in", [absorbed_id], current_only=True),
+        *await _ops._preferences_about(runner, ns, {absorbed_id}),
+    ]
+    prefs = {e["props"]["id"]: _ops._preference_of(e) for e in pref_edges if e["type"] in PREFERENCE_EDGE_TYPES}
+    tids = set(await _ops._traces_touching_entities(runner, ns, [absorbed_id]))
+    considered = await _ops._edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", [absorbed_id], type=R_CONSIDERED)
+    tids |= {e["from_id"] for e in considered}
+    traces = await _ops.get_traces(runner, ns, sorted(tids))
+    moving = {r.id for r in current}
+    facts = Extraction(
+        relations=[
+            RelationInput(
+                id=_own_id(r.id, _ids.relation_id(r.from_entity, r.type, r.to_entity)),
+                **r.model_dump(include={"from_entity", "type", "to_entity", "properties", "event_time"}),
+            )
+            for r in current
+        ],
+        preferences=[
+            PreferenceInput(
+                id=_own_id(p.id, _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)),
+                **p.model_dump(include=set(PreferenceInput.model_fields) - {"id"}),
+            )
+            for _, p in sorted(prefs.items())
+        ],
+        decisions=[
+            DecisionTraceInput(
+                id=_own_id(d.id, _ids.decision_id(d.actor_entity, d.title)),
+                steps=[
+                    s.relation_id
+                    for s in d.steps
+                    if s.relation_id in moving or absorbed_id not in (s.from_entity, s.to_entity)
+                ],
+                **d.model_dump(include=set(DecisionTraceInput.model_fields) - {"id", "steps"}),
+            )
+            for d in traces
+        ],
+    )
+    evidence = {r.id: [decode_evidence(row) for row in await _evidence_rows(runner, ns, r.id)] for r in current}
+    own = [decode_evidence(row) for row in await _evidence_rows(runner, ns, absorbed_id)]
+    for rid in _ops._dedup_list(e["props"]["id"] for e in edges):
+        await runner.delete_edges(ns, rid)
+        await _ops._delete_evidence(runner, ns, rid)
+    for pid in sorted(prefs):
+        await runner.delete_edges(ns, pid)
+    for tid in sorted(tids):
+        await _ops._delete_trace_quietly(runner, ns, tid)
+    await runner.delete_nodes(ns, L_PROFILE, [profile])
+    await _ops._delete_evidence(runner, ns, absorbed_id)
+    await runner.delete_nodes(ns, L_ENTITY, [absorbed_id])
+
+    at = now()
+    candidate = EntityInput(**absorbed.model_dump(include={"type", "name", "aliases", "external_ids", "properties"}))
+    merge = _Merge(
+        absorbed_id, survivor_id, candidate, ResolutionDecision(target_id=survivor_id, confidence=1.0, reason="manual")
+    )
+    merge.note(_absorb_into(survivor, candidate, absorbed.name))
+    resolution, held = Resolution(facts, [merge]), []
+    mapping = {absorbed_id: survivor_id}
+    rewritten = await _rewrite_refs(
+        runner, ns, facts, mapping, {absorbed_id: merge}, resolution.warnings, resolution.via, held
+    )
+    for rw, _ in held:
+        rw.evidence = evidence.pop(_rid_of(RelationInput.model_validate(rw.original)))
+    [entity] = await _ops.upsert_entities(
+        runner,
+        ns,
+        [_redirect(candidate, survivor)],
+        evidence=own,
+        created_at=at,
+        via={survivor_id: [_ids.entity_merge_id(survivor_id, absorbed_id)]},
+    )
+    items = [(rel, evidence[rid]) for rid, rel in zip(evidence, rewritten.relations, strict=True)]
+    relations = await _ops.upsert_relations(
+        runner,
+        ns,
+        items,
+        default_event_time=None,
+        created_at=at,
+        via=[[resolution.statements(rel)] * len(ev) for rel, ev in items],
+    )
+    preferences = await _ops.upsert_preferences(
+        runner, ns, list(rewritten.preferences), default_event_time=None, created_at=at
+    )
+    decisions = [
+        await _ops.upsert_trace(
+            runner,
+            ns,
+            tid=d.id or _ids.decision_id(d.actor_entity, d.title),
+            step_rel_ids=list(d.steps),
+            status=d.status or "completed",
+            created_at=at,
+            **d.model_dump(include={"title", "actor_entity", "summary", "rationale", "outcome_entity", "event_time"}),
+            alternative_entities=list(d.alternative_entities),
+        )
+        for d in rewritten.decisions
+    ]
+    records = await save_merges(runner, ns, resolution, source_id=None, source_version=None, evidence=[], created_at=at)
+    return InsertResult(
+        created_at=at,
+        entities=[entity],
+        relations=_ops.unique_by_id(relations),
+        preferences=_ops.unique_by_id(preferences),
+        decisions=decisions,
+        warnings=[*merge_warnings(records), *resolution.warnings],
+        merges=records,
+    )
 
 
 async def list_merges(runner: Any, ns: str, entity_id: str, *, skip: int, limit: int) -> list[MergeRecord]:
@@ -1776,7 +2027,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         restored[rw.id] = rel.id
         orig_restored[_rid_of(original)] = rel.id
         relations.append(rel)
-        moved.append((rw, _moved_to(rw, rel.id, _dump(back, exclude={"evidence"}), existed)))
+        moved.append((rw, _moved_to(rw, rel.id, _dump(back, exclude=_UNRECORDED), existed)))
         await _ops._repoint_steps(runner, ns, touching, deleted)
 
     def slots(rel: Relation) -> set[Any]:

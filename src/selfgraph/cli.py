@@ -235,7 +235,8 @@ async def _schema(graph, args):
 
 async def _retrieve(graph, args):
     result = await graph.retrieve(
-        " ".join(args.query),
+        " ".join(args.query) if args.query else None,
+        entity_ids=args.entity,
         strategy=args.strategy,
         depth=args.depth,
         k=args.k,
@@ -396,6 +397,34 @@ async def _schema_export(graph, args):
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
 
 
+_WRITE_ERRORS = {
+    errno.EEXIST: "file exists",
+    errno.ENOTDIR: "not a directory",
+    errno.EISDIR: "is a directory",
+    errno.EACCES: "permission denied",
+    errno.EPERM: "permission denied",
+    errno.ENOENT: "no such directory",
+}
+
+
+async def _export_facts(graph, args):
+    """Export the namespace as insert facts JSON, printed or written to the file argument.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with file or None.
+    @return (Any): the facts without a file, else the file and the count of each list.
+    """
+    facts = await graph.export_facts()
+    if args.file is None:
+        return facts
+    try:
+        Path(args.file).write_text(f"{dumps(facts)}\n", encoding="utf-8")
+    except OSError as exc:
+        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
+        raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
+    return {"file": args.file, **{key: len(items) for key, items in facts.items()}}
+
+
 async def _export_obsidian(graph, args):
     folder = Path(args.directory)
     notes = await graph.export_obsidian()
@@ -408,13 +437,7 @@ async def _export_obsidian(graph, args):
         code = exc.errno
         if code == errno.EEXIST and exc.filename is not None and Path(exc.filename) != folder:
             code = errno.ENOTDIR
-        kind = {
-            errno.EEXIST: "file exists",
-            errno.ENOTDIR: "not a directory",
-            errno.EACCES: "permission denied",
-            errno.EPERM: "permission denied",
-            errno.ENOENT: "no such directory",
-        }.get(code)
+        kind = _WRITE_ERRORS.get(code)
         raise ValidationError(
             f"cannot write the vault to {str(folder)!r}: {kind or exc.strerror or exc}", field="directory"
         ) from exc
@@ -792,6 +815,9 @@ def build_parser() -> argparse.ArgumentParser:
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
     eo.set_defaults(func=_export_obsidian)
+    ef = ex.add_parser("facts", help="write the namespace's current state as insert facts JSON to FILE, or stdout")
+    ef.add_argument("file", nargs="?")
+    ef.set_defaults(func=_export_facts)
 
     query_help = "run one raw Cypher statement; it can write and is not scoped to the namespace"
     q = sub.add_parser(
@@ -816,7 +842,8 @@ def build_parser() -> argparse.ArgumentParser:
     diff.set_defaults(func=_diff)
 
     rt = sub.add_parser("retrieve", help="retrieve graph context for a query; unquoted words join into one query")
-    rt.add_argument("query", nargs="+")
+    rt.add_argument("query", nargs="*")
+    rt.add_argument("--entity", action="append", help="start from this entity id instead of a query (repeatable)")
     rt.add_argument("--strategy", choices=STRATEGIES, default=None, help="traversal order, or ppr for PageRank ranking")
     rt.add_argument("--seeds", choices=LADDERS["seeds"], default=None, help="seeding tier (default: the level's)")
     rt.add_argument("--depth", type=int, default=3, help="traversal hops (default 3)")
@@ -888,6 +915,13 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
+    mu = mta.add_parser("duplicate-entities", help="list groups of entities the default resolver would merge")
+    mu.add_argument("--type", help="only entities of this type and the types it may merge with")
+    mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
+    mu.add_argument("--limit", type=int, default=100, help="most groups to return (default 100)")
+    mu.set_defaults(
+        func=lambda g, a: g.maintenance.duplicate_entities(type=a.type, threshold=a.threshold, limit=a.limit)
+    )
 
     ins = sub.add_parser("insert", help="insert text or facts").add_subparsers(dest="what", required=True)
     it = ins.add_parser("text", help="extract facts from text (LLM if configured, else NER or regex)")
@@ -978,7 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:
     sy.set_defaults(func=_sync)
 
     ent = sub.add_parser(
-        "entity", help="create/get/list/find/evidence/merges/unmerge/update/delete entities"
+        "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
     ).add_subparsers(dest="action", required=True)
     ec = ent.add_parser("create", help="create an entity")
     ec.add_argument("--name", required=True)
@@ -1025,6 +1059,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _id_command(ent, "entities", "evidence", paged=True, help="list the evidence supporting an entity")
     _id_command(ent, "entities", "merges", paged=True, help="list the entities merged into an entity")
+    em = ent.add_parser("merge", help="merge ABSORBED into SURVIVOR as entity resolution would")
+    em.add_argument("survivor")
+    em.add_argument("absorbed")
+    em.set_defaults(func=lambda g, a: g.entities.merge(a.survivor, a.absorbed))
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")
     eu = ent.add_parser("update", help="change an entity's name, type, aliases, external ids, or properties")
     eu.add_argument("id")

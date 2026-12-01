@@ -21,6 +21,7 @@ import {
 } from "../../src/errors.js";
 import { assembleExtraction, lenientTime, type RawPreference } from "../../src/extraction/extractor.js";
 import type {
+  DuplicateEntitiesOptions,
   EntityMatch,
   Evidence,
   GraphStore,
@@ -28,6 +29,7 @@ import type {
   Page,
   PathResult,
   Relation,
+  RetrievalResult,
 } from "../../src/index.js";
 import {
   FalkorDBStore,
@@ -1220,6 +1222,58 @@ export function pinnedUnicode(): {
     tokens: PINNED_UNICODE_TEXTS.map((text) => [...tokens(text)].sort(comparePy)),
   };
 }
+
+const EXPORT_FACTS: Extraction = {
+  entities: [
+    { type: "Person", name: "Ann", aliases: ["Annie"], external_ids: { hr: "7" }, properties: { age: 40 } },
+    ...[
+      ["Company", "Acme"],
+      ["Company", "Globex"],
+      ["Person", "Bo"],
+    ].map(([type, name]) => ({ type: type!, name: name! })),
+  ],
+  relations: [
+    {
+      from_entity: "person:ann",
+      type: "WORKS_AT",
+      to_entity: "company:acme",
+      properties: { role: "cto" },
+      event_time: "2020-01-01T00:00:00Z",
+      evidence: [{ source_id: "cv", quote: "Ann ran Acme", start_offset: 0, end_offset: 12 }],
+      certifications: [
+        { by: "ann", at: "2024-01-01T00:00:00Z", until: "2024-02-01T00:00:00.5Z" },
+        { by: "bo", at: "2024-02-01T00:00:00.5Z" },
+      ],
+    },
+    { from_entity: "person:ann", type: "KNOWS", to_entity: "person:zed", properties: { since: 2001 } },
+    { from_entity: "person:bo", type: "WORKS_AT", to_entity: "company:globex", event_time: "2019-01-01" },
+  ],
+  preferences: [
+    { subject_entity: "person:ann", key: "tool", value_entity: "company:globex", about_entity: "person:zed" },
+  ],
+  decisions: [
+    {
+      title: "Hire",
+      actor_entity: "person:ann",
+      steps: [
+        ids.relationId("person:ann", "WORKS_AT", "company:acme"),
+        ids.relationId("person:bo", "WORKS_AT", "company:globex"),
+      ],
+      status: "active",
+      event_time: "2021-06-01T00:00:00Z",
+    },
+  ],
+};
+const EXPORT_LATER: Extraction = {
+  entities: [
+    { type: "Person", name: "Cy" },
+    { type: "Person", name: "Dee" },
+  ],
+  relations: [
+    { from_entity: "person:cy", type: "WORKS_AT", to_entity: "company:globex", event_time: "2021-01-01" },
+    { from_entity: "person:dee", type: "WORKS_AT", to_entity: "company:acme", event_time: "2022-01-01" },
+  ],
+};
 
 const ZOE = ids.entityId("Person", "Zoë Ångström");
 
@@ -2696,6 +2750,40 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     [restoredNames.survivor!.name, restoredNames.survivor!.aliases],
     [restoredNames.entity.id, restoredNames.entity.name, restoredNames.entity.aliases],
   ];
+  const byHand = new SelfGraph(graph.store, { namespace: `${graph.namespace}_by_hand`, resolver: "exact" });
+  const handAcme = {
+    type: "Company",
+    name: "Acme Widgets",
+    aliases: ["AW"],
+    external_ids: { t: "A" },
+    properties: { n: 5 },
+  };
+  const handOwns = { from_entity: "company:acme-widgets", type: "OWNS", to_entity: "company:acme" };
+  const handWorks = { from_entity: "person:ada", type: "WORKS_AT", to_entity: "company:acme-widgets" };
+  const handPeople = [{ type: "Company", name: "Acme" }, handAcme, { type: "Person", name: "Ada" }];
+  await byHand.insert.facts({ entities: handPeople, relations: [handOwns, handWorks] }, { source_id: "s1" });
+  const hand = await byHand.entities.merge("company:acme", "company:acme-widgets");
+  const handRec = hand.merges[0]!;
+  const handUndone = await byHand.entities.unmerge(handRec.id);
+  out.merge_by_hand = {
+    record: [
+      handRec.reason,
+      handRec.confidence,
+      handRec.added_aliases,
+      handRec.added_external_ids,
+      handRec.added_properties,
+    ],
+    rewrites: handRec.rewrites.map((r) => [r.kind, r.id, r.existed, r.dropped]),
+    survivor: [hand.entities[0]!.aliases, hand.entities[0]!.external_ids, hand.entities[0]!.properties],
+    moved: hand.relations.map((r) => r.id),
+    warnings: hand.warnings.map((w) => [w.code, w.message]),
+    restored: [handUndone.entity.id, handUndone.entity.aliases, handUndone.relations.map((r) => r.id).sort()],
+    errors: [
+      await errorOf(() => byHand.entities.merge("company:acme", "company:acme")),
+      await errorOf(() => byHand.entities.merge("company:acme", "person:ada")),
+      await errorOf(() => byHand.entities.merge("company:acme", "company:acme-widget")),
+    ],
+  };
   const replacedSrc = new SelfGraph(graph.store, {
     namespace: `${graph.namespace}_replace_src`,
     extraction: "regex",
@@ -2782,7 +2870,9 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
+  out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.entity_lookup = await entityLookup(graph);
+  out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
@@ -2803,6 +2893,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   });
   out.retrieval_property_order = (await propertyOrder.retrieve("Ada")).context;
   out.vault_names = await vaultNames(graph);
+  out.export_facts = await exportRoundTrip(graph);
   try {
     await graph.insert.facts(
       {
@@ -3230,6 +3321,51 @@ async function pluralSeeds(
 }
 
 /**
+ * Retrieve from given entity ids, in another case and repeated, at a depth, by PageRank, as_of, and the errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each result's query, seeds, tiers, and context, and the errors.
+ */
+async function retrievalEntityIds(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_by_ids` });
+  const links = [
+    ["auth", "DEPENDS_ON", "db", "2020"],
+    ["db", "RUNS_ON", "h1", "2030"],
+    ["core", "OWNS", "auth", "2020"],
+  ] as const;
+  const relations = links.map(([a, rtype, b, year]) => ({
+    from_entity: `thing:${a}`,
+    type: rtype,
+    to_entity: `thing:${b}`,
+    event_time: `${year}-01-01`,
+  }));
+  await g.insert.facts({ entities: ["Auth", "DB", "H1", "Core"].map((name) => ({ type: "Thing", name })) });
+  await g.insert.facts({ relations });
+  const owns = (await g.relations.list({ type: "OWNS" })).items[0]!;
+  await g.relations.certify(owns.id, { by: "sre" });
+  await g.insert.text("Auth keeps sessions short.", { source_id: "note" });
+  const shown = (result: RetrievalResult) => ({
+    query: result.query,
+    seeds: result.seeds,
+    tiers: result.tiers,
+    context: result.context,
+  });
+  return toJsonable({
+    results: [
+      shown(await g.retrieve(null, { entity_ids: ["Thing:Auth", "thing:auth"], depth: 1 })),
+      shown(await g.retrieve(null, { entity_ids: ["thing:h1", "thing:core"], k: 1, strategy: "ppr" })),
+      shown(await g.retrieve(null, { entity_ids: ["thing:db"], as_of: "2025-01-01" })),
+    ],
+    errors: [
+      await errorOf(() => g.retrieve()),
+      await errorOf(() => g.retrieve("auth", { entity_ids: ["thing:auth"] })),
+      await errorOf(() => g.retrieve(null, { entity_ids: [] })),
+      await errorOf(() => g.retrieve(null, { entity_ids: ["thing:zed"] })),
+    ],
+  });
+}
+
+/**
  * Walk neighbors and shortest paths with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -3361,6 +3497,56 @@ async function restatedSource(graph: SelfGraph): Promise<unknown> {
   });
 }
 
+async function duplicateGroups(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_dupes`, resolver: "exact" });
+  const entities = [
+    { type: "Person", name: "Ada Lovelace", external_ids: { crm: "1" } },
+    { type: "Person", name: "Augusta King", external_ids: { crm: "1" } },
+    { type: "Person", name: "Jonathan Smithers" },
+    { type: "Person", name: "Jonathon Smithers" },
+    { type: "Company", name: "Initech", external_ids: { crm: "7" } },
+    { type: "Company", name: "Initech Systems", aliases: ["INITECH"] },
+    { type: "Company", name: "Initrode", external_ids: { crm: "7" } },
+    { type: "Product", name: "Initech" },
+    { type: "Place", name: "\u00c9cole", aliases: ["NYC"] },
+    { type: "Place", name: "Ecole Normale", aliases: ["nyc"] },
+    { type: "Project", name: "Project 12" },
+    { type: "Project", name: "Project 13" },
+  ];
+  const visit = { from_entity: "person:ada-lovelace", type: "VISITED", to_entity: "place:nyc" };
+  await g.insert.facts({ entities, relations: [visit] }, { placeholders: true });
+  const schema = {
+    entities: [
+      { name: "Org", aliases: ["Firm"] },
+      { name: "Company", parent: "Org" },
+    ],
+  };
+  const typed = new SelfGraph(graph.store, { namespace: `${graph.namespace}_dupes_schema`, schema, resolver: "exact" });
+  await typed.insert.facts({
+    entities: [
+      { type: "Org", name: "Acme", aliases: ["AC"] },
+      { type: "Company", name: "Acme Widgets", aliases: ["ac"] },
+    ],
+  });
+  const finder = (options: DuplicateEntitiesOptions = {}) => g.maintenance.duplicateEntities(options);
+  return toJsonable({
+    groups: [
+      await finder(),
+      await finder({ limit: 2 }),
+      await finder({ type: "person", threshold: 1 }),
+      await finder({ threshold: 0.5, type: "Project" }),
+      await finder({ threshold: 0.97 }),
+      await typed.maintenance.duplicateEntities({ type: "firm" }),
+    ],
+    errors: [
+      await errorOf(() => finder({ threshold: 0 })),
+      await errorOf(() => finder({ threshold: 1.5 })),
+      await errorOf(() => finder({ limit: 0 })),
+      await errorOf(() => finder({ bogus: 1 } as DuplicateEntitiesOptions)),
+    ],
+  });
+}
+
 async function entityLookup(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_find` });
   const entities: Array<[string, string, string[]]> = [
@@ -3408,6 +3594,23 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.entities.find(null, { external_id: { crm: "" } })),
     ],
   });
+}
+
+/**
+ * Export facts with certifications, evidence, a placeholder, and a retired relation, insert them, and export again.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+ * @return (Promise<{ first: Extraction; second: Extraction }>): both exports.
+ */
+async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; second: Extraction }> {
+  const options = { schema: SUPERSEDE_SCHEMA, contradiction: "supersede" as const };
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export`, ...options });
+  const back = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export_back`, ...options });
+  await g.insert.facts(EXPORT_FACTS, { source_id: "hr", placeholders: true });
+  await g.insert.facts(EXPORT_LATER);
+  const first = await g.exportFacts();
+  await back.insert.facts(first, { placeholders: true });
+  return { first, second: await back.exportFacts() };
 }
 
 async function vaultNames(graph: SelfGraph): Promise<string[]> {
@@ -3745,6 +3948,7 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
     },
     raw_steps: (await store.matchNodes(ns, "DecisionStep")).sort((a, b) => comparePy(a.id as string, b.id as string)),
     raw_entities: rawEntities,
+    export_facts: await graph.exportFacts(),
     evidence,
     raw_evidence: rawEvidence,
     source_versions: sourceVersions,

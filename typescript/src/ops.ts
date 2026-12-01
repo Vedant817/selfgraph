@@ -1577,7 +1577,7 @@ export async function tracesTouchingRelations(
  * @return (Map<string, Set<string>>): each referencing trace id and the ids of its steps that matched, none when only
  *   the trace node does.
  */
-async function tracesTouchingEntities(
+export async function tracesTouchingEntities(
   runner: Runner,
   ns: string,
   eids: readonly string[],
@@ -1740,7 +1740,7 @@ function allEdges(
  * @param eids (ReadonlySet<string>): the entity ids.
  * @return (EdgeRow[]): the current preference edge rows.
  */
-async function preferencesAbout(runner: Runner, ns: string, eids: ReadonlySet<string>): Promise<EdgeRow[]> {
+export async function preferencesAbout(runner: Runner, ns: string, eids: ReadonlySet<string>): Promise<EdgeRow[]> {
   const equals = eids.size === 1 ? { about_entity: [...eids][0]! } : null;
   const rows = await allEdges(runner, ns, { from_label: L_PROFILE, current_only: true, equals });
   return equals ? rows : rows.filter((e) => eids.has(e.props.about_entity as string));
@@ -1892,7 +1892,7 @@ export async function deleteRelations(
   return counts;
 }
 
-const isRelationType = (rtype: string): boolean => !EDGE_TYPES.has(rtype);
+export const isRelationType = (rtype: string): boolean => !EDGE_TYPES.has(rtype);
 
 type RelationEnds = Pick<Relation, "from_entity" | "type" | "to_entity">;
 
@@ -3225,7 +3225,8 @@ function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date |
  * invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
  * endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
  * the relations it conflicts with is written already invalidated. New versions are written before any retirement,
- * so a failed write never leaves an endpoint without its current relation. A new revision of a certified relation is
+ * so a failed write never leaves an endpoint without its current relation. A new relation starts with the
+ * certifications its input lists, while a stored one keeps its own. A new revision of a certified relation is
  * not certified, and a certified_dropped warning says so; the superseded version keeps the certification, ended at the
  * write.
  *
@@ -3307,6 +3308,7 @@ export async function upsertRelations(
         is_current: true,
         source_count: takeCount(counts, rid, 0),
       });
+      Object.assign(props, insertedCertifications(rel));
       edge = { props, from_id: rel.from_entity, to_id: rel.to_entity, type: rtype };
     } else {
       requireSameEnds(rid, [edge.from_id, edge.type, edge.to_id], [rel.from_entity, rtype, rel.to_entity]);
@@ -4018,6 +4020,25 @@ function certifications(rel: Relation, at: Date, by: string | null = null): Prop
   const history = rel.certifications.map((c) => ({ by: c.by, at: toIso(c.at), until: toIso(c.until ?? at) }));
   if (by !== null) history.push({ by, at: toIso(at), until: null });
   return { certified_at: by === null ? null : toIso(at), certified_by: by, certifications_json: dumps(history) };
+}
+
+/**
+ * Encode the certifications an inserted relation starts with; the last one is in force when it has no until.
+ *
+ * @param rel (ParsedRelationInput): the inserted relation.
+ * @return (Props): the version's certified_at, certified_by, and certifications_json, or none without certifications.
+ */
+function insertedCertifications(rel: ParsedRelationInput): Props {
+  const given = rel.certifications ?? [];
+  const last = given.at(-1);
+  if (last === undefined) return {};
+  const held = last.until === null;
+  const history = given.map((c) => ({ by: c.by, at: toIso(c.at), until: toIso(c.until) }));
+  return {
+    certified_at: held ? toIso(last.at) : null,
+    certified_by: held ? last.by : null,
+    certifications_json: dumps(history),
+  };
 }
 
 /**

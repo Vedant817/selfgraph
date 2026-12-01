@@ -1,13 +1,14 @@
 import { contradictionTier, GraphAccess, seedTier } from "./access.js";
 import { aboutEntity, decodeDiffCursor, graphDiff, pageDiff } from "./diff.js";
 import { needsLlm, StoreError, ValidationError } from "./errors.js";
-import { obsidianVault } from "./export.js";
+import { factsDocument, obsidianVault } from "./export.js";
 import { checkPrompts } from "./extraction/prompts.js";
 import { canonicalEntityId } from "./ids.js";
 import { Insert } from "./insert.js";
 import { checkCypherLimits } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
 import { epochMicros } from "./internal/time.js";
+import { L_EVIDENCE } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
 import { inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
@@ -15,6 +16,8 @@ import {
   asInput,
   type CypherResult,
   type DateTimeInput,
+  type Evidence,
+  type Extraction,
   ExtractionInstructions,
   ExtractionPrompts,
   type GraphDiff,
@@ -58,6 +61,7 @@ import {
   type Schema,
   type SchemaMode,
 } from "./schema.js";
+import { decodeEvidence } from "./serde.js";
 import { clamp, type ExtractionTier, type Level, PRESETS, requireLevel, requireTier, type SeedTier } from "./tiers.js";
 import {
   checkOptions,
@@ -302,13 +306,13 @@ export class SelfGraph {
   }
 
   /**
-   * Retrieve graph context for a query via keyword seeds and bounded traversal.
+   * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    *
-   * @param query (string): the natural-language query to seed from.
-   * @param options (RetrieveOptions): strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), and skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds).
+   * @param query (string | null): the natural-language query to seed from; null to start from options.entity_ids.
+   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), and skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds).
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
-  async retrieve(query: string, options: RetrieveOptions = {}): Promise<RetrievalResult> {
+  async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
     return retrieve(this.graph, query, options);
   }
 
@@ -414,6 +418,31 @@ export class SelfGraph {
    */
   async namespaces(): Promise<NamespaceInfo[]> {
     return this.graph.read((store) => ops.listNamespaces(store));
+  }
+
+  /**
+   * Export the namespace's current state as facts that insert.facts reads back, each list ordered by id.
+   *
+   * Entities come with aliases, external ids, and properties; current relations with properties, evidence, and certifications; then current preferences, and decisions with their steps. Ids are kept, and retired versions and source history are left out, so inserting the export into an empty namespace and exporting again gives the same JSON.
+   *
+   * @return (Extraction): the facts, as JSON-ready data.
+   */
+  async exportFacts(): Promise<Extraction> {
+    return this.graph.read(async (store, ns) => {
+      const evidence = new Map<string, Evidence[]>();
+      for (const row of await ops.scan(ops.nodeListing(store, ns, L_EVIDENCE, {}))) {
+        const records = evidence.get(row.target_id as string) ?? [];
+        records.push(decodeEvidence(row));
+        evidence.set(row.target_id as string, records);
+      }
+      return factsDocument(
+        await scanEntities(store, ns),
+        await scanRelations(store, ns),
+        evidence,
+        await ops.scan((skip, limit) => ops.listPreferences(store, ns, { skip, limit })),
+        await ops.scan((skip, limit) => ops.listTraces(store, ns, { skip, limit })),
+      );
+    });
   }
 
   /**

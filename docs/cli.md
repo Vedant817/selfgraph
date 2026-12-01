@@ -77,6 +77,7 @@ settings from the environment are ignored silently.
 | `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its entity and current relation counts. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
 | `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
 | `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault, overwriting notes of the same name ([Export to Obsidian](retrieval.md#export-to-obsidian)). |
+| `export facts [FILE]` | Writes the namespace's current state as facts that `insert facts` reads back, to `FILE` or to stdout ([Export as facts](retrieval.md#export-as-facts)). With `FILE`, it prints the file and the count of each list. |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
@@ -87,7 +88,7 @@ settings from the environment are ignored silently.
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
-| `maintenance` | `decay`, `prune`, `dedupe-relations`. Each prints the plan or scores, and writes only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. See [Maintenance](maintenance.md). |
+| `maintenance` | `decay`, `prune`, `dedupe-relations`, `duplicate-entities`. The first three print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
 
 An unknown command fails with exit code 2.
 
@@ -116,11 +117,14 @@ rule are in [MCP quick setup](mcp.md#quick-setup).
 
 ### `retrieve`
 
-Unquoted words join into one query, so `retrieve who works at Acme` works. See
-[Retrieval](retrieval.md).
+Unquoted words join into one query, so `retrieve who works at Acme` works.
+`--entity ID` starts from that entity instead of a query; repeat it for more
+than one, and pass no query with it. See [Retrieval](retrieval.md) and
+[From entity ids](retrieval.md#from-entity-ids).
 
 | Flag | Default | Meaning |
 |------|---------|---------|
+| `--entity` | | An entity id to start from instead of a query (repeatable). |
 | `--strategy` | by level | `bfs`, `dfs`, or `ppr`. |
 | `--seeds` | by level | `bm25` or `synonyms`. See [seeding tiers](retrieval.md#seeding-tiers). |
 | `--depth` | 3 | Hops from each seed. |
@@ -316,6 +320,7 @@ methods (`runCypher`) and options in a trailing object
 | `entities.find(name, type=, fuzzy=, limit=)` | `entity find NAME --type T --fuzzy --limit N` | `find_entities` same names |
 | `entities.find(external_id={"crm": "42"})` | `entity find --external-id crm=42` | `find_entities` `external_id` |
 | `entities.evidence`, `merges`, `unmerge(merge_id)` | `entity evidence`, `merges`, `unmerge` | `entity_evidence`, `entity_merges`, `unmerge_entity` |
+| `entities.merge(survivor_id, absorbed_id)` | `entity merge SURVIVOR ABSORBED` | `merge_entities` `survivor_id`, `absorbed_id` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
@@ -337,6 +342,7 @@ methods (`runCypher`) and options in a trailing object
 | `event_time=` | `--event-time` | `event_time` |
 | `run_cypher(query, params)` | `query CYPHER --param KEY=VALUE` | `run_cypher` `query`, `params` (read-only) |
 | `maintenance.decay`, `prune`, `dedupe_relations(dry_run=True)` | `maintenance decay`, `prune`, `dedupe-relations`, `--apply` to write | `maintenance_*` with `dry_run: false` to write |
+| `maintenance.duplicate_entities(type=, threshold=, limit=)` | `maintenance duplicate-entities --type T --threshold X --limit N` | `maintenance_duplicate_entities` same names |
 
 Watch the property argument: `entities.update` and `preferences.update` take
 `properties=` (CLI `--prop`), while `relations.update` takes `set_properties=`

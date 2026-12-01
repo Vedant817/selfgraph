@@ -82,6 +82,8 @@ await graph.insert.facts(
 )
 ```
 
+`await graph.export_facts()` (CLI `selfgraph export facts [FILE]`) returns the namespace's current entities, relations (with evidence and `certifications`), preferences, and decisions in this shape, each list ordered by id. Inserting it into an empty namespace, with `placeholders=True` when it names placeholders, and exporting again gives the same JSON.
+
 No passages are created, so retrieval over these facts is relationships-only. Unknown keys in facts, schema, `instructions`, or `prompts` raise `ValidationError` naming the closest valid key (`unknown key 'entites' in facts; did you mean 'entities'?`).
 
 Every entity a relation, preference, or decision names must be in the facts or the graph, or the batch fails with `relation endpoint not found`. When another source will describe it later, pass `placeholders=True` (CLI `--placeholders`, MCP `placeholders`): each missing reference is stored as an entity with `placeholder: true`, typed and named from its id (`person:jane-doe` is `person` / `jane doe`), and reported as a `placeholder_created` warning. Inserting an entity with that id later fills it in and keeps its relations. `entities.list(placeholder=True)` and the `unresolved_placeholder` readiness lint show what is still unresolved.
@@ -128,6 +130,7 @@ res = await graph.insert.facts(facts, resolver="default")
 res.merges  # one MergeRecord per merge; warning code "entity_merged"
 await graph.entities.merges("company:acme")  # Page[MergeRecord]
 await graph.entities.unmerge(res.merges[0].id)  # recreate the absorbed entity, move its refs back
+await graph.entities.merge("company:acme", "company:acme-widgets")  # merge two stored entities, reason "manual"
 ```
 
 See `docs/resolution.md`.
@@ -202,6 +205,8 @@ result.seeds  # entities matched from the query, with scores
 result.subgraph  # entities, relations, preferences, decisions collected
 ```
 
+Holding entity ids already (from `entities.find`)? Pass `graph.retrieve(entity_ids=["service:auth"], depth=2)` instead of a query (TypeScript: `graph.retrieve(null, { entity_ids: [...] })`): the ids are the seeds at score 1, canonicalized like `neighbors`, all kept whatever `k` is, and a missing one raises `NotFoundError`. Pass a query or `entity_ids`, not both. CLI: `selfgraph retrieve --entity ID` (repeatable); MCP: `retrieve` with `entity_ids`.
+
 `strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a datetime or ISO 8601 text; no offset means UTC) reads the graph as it was at that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its cost grows linearly with the graph. See `docs/retrieval.md`.
 
 ## Navigating from a known entity
@@ -221,9 +226,10 @@ await graph.maintenance.decay(half_life_days=30, dry_run=False)
 plan = await graph.maintenance.prune(min_relevance=0.05)
 await graph.maintenance.prune(older_than=cutoff, types=["Session"], dry_run=False)
 await graph.maintenance.dedupe_relations(dry_run=False)
+groups = await graph.maintenance.duplicate_entities(type="Company")  # [{entities, reason, confidence}]
 ```
 
-`decay` stores a `relevance` score in `[0, 1)` on entities and current relations without a new version; retrieval uses it only to break seed ties. `prune` needs `min_relevance` or `older_than` and deletes through the normal cascades. `dedupe_relations` merges parallel relations with the same endpoints and type into the lowest id, moving decision steps to the survivor; it never deletes a decision. All three are dry runs unless `dry_run=False` (CLI `--apply`). See `docs/maintenance.md`.
+`decay` stores a `relevance` score in `[0, 1)` on entities and current relations without a new version; retrieval uses it only to break seed ties. `prune` needs `min_relevance` or `older_than` and deletes through the normal cascades. `dedupe_relations` merges parallel relations with the same endpoints and type into the lowest id, moving decision steps to the survivor; it never deletes a decision. All three are dry runs unless `dry_run=False` (CLI `--apply`). `duplicate_entities(type=None, threshold=0.92, limit=100)` is read only: it groups stored entities the fuzzy default resolver would merge (shared external id, name or alias match, or a similar name `distinct_names` keeps together, so `Project 12` and `Project 13` never pair), highest confidence first; pass two ids of a group to `entities.merge`. CLI `selfgraph maintenance duplicate-entities`, MCP `maintenance_duplicate_entities`. See `docs/maintenance.md`.
 
 ## Backends
 
@@ -249,7 +255,7 @@ selfgraph retrieve "who led the acquisition" --context-only
 selfgraph mcp
 ```
 
-`selfgraph mcp` serves 44 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text; no offset means UTC. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. `list_namespaces` lists the graphs in the store with their counts, and `use_namespace` switches every tool to another one on the same connection, without a restart. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
+`selfgraph mcp` serves 46 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text; no offset means UTC. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. `list_namespaces` lists the graphs in the store with their counts, and `use_namespace` switches every tool to another one on the same connection, without a restart. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
 
 ## Errors
 

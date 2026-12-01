@@ -1,10 +1,11 @@
 import { ValidationError } from "./errors.js";
-import { normalizeRelType } from "./ids.js";
+import { evidenceId, normalizeRelType } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { dumps } from "./internal/json.js";
 import { log } from "./internal/log.js";
-import { comparePy, pyFloatRepr, pyStrip, utf8 } from "./internal/py.js";
-import type { DecisionTrace, Entity, JsonObject, Preference, Relation } from "./models.js";
+import { comparePy, isPlainObject, pyFloatRepr, pyStrip, utf8 } from "./internal/py.js";
+import { jsonIso } from "./internal/time.js";
+import type { DecisionTrace, Entity, Evidence, Extraction, JsonObject, Preference, Relation } from "./models.js";
 import { asSchema, type ParsedSchema, type Schema } from "./schema.js";
 
 type Obj = Record<string, unknown>;
@@ -268,4 +269,108 @@ export function obsidianVault(
     vault[`decisions/${decisionStems.get(d.id)}.md`] = `${lines.join("\n")}\n`;
   }
   return vault;
+}
+
+/**
+ * Keep the fields that hold a value, so an export lists only what is set.
+ *
+ * @param fields (Obj): each field with its value.
+ * @return (Obj): the fields that are not null, empty lists, or empty objects.
+ */
+function setFields(fields: Obj): Obj {
+  const empty = (v: unknown) =>
+    v === null || (Array.isArray(v) && v.length === 0) || (isPlainObject(v) && Object.keys(v).length === 0);
+  return Object.fromEntries(Object.entries(fields).filter(([, v]) => !empty(v)));
+}
+
+/**
+ * Render a graph's current state as facts that insert.facts reads back, each list ordered by id.
+ *
+ * Placeholders are left out, so their references need insert.facts with placeholders. Evidence is listed as an insert writes it without a source, ordered and deduplicated by the id it then gets. A decision step whose relation is no longer current is left out, since an insert could not resolve it.
+ *
+ * @param entities (readonly Entity[]): the entities.
+ * @param relations (readonly Relation[]): the current relations.
+ * @param evidence (ReadonlyMap<string, readonly Evidence[]>): each target id's evidence records, in stored order.
+ * @param preferences (readonly Preference[]): the current preferences.
+ * @param decisions (readonly DecisionTrace[]): the decisions.
+ * @return (Extraction): the facts, as JSON-ready data.
+ */
+export function factsDocument(
+  entities: readonly Entity[],
+  relations: readonly Relation[],
+  evidence: ReadonlyMap<string, readonly Evidence[]>,
+  preferences: readonly Preference[],
+  decisions: readonly DecisionTrace[],
+): Extraction {
+  const byId = <T extends { id: string }>(items: readonly T[]) => [...items].sort((a, b) => comparePy(a.id, b.id));
+  const iso = (d: Date | null | undefined) => (d == null ? null : jsonIso(d));
+  const current = new Set(relations.map((r) => r.id));
+  const cited = (rid: string) => {
+    const unique = new Map<string, Evidence>();
+    for (const ev of evidence.get(rid) ?? []) {
+      const key = evidenceId(rid, { ...ev, source_version: `${ev.source_id}:manual` });
+      if (!unique.has(key)) unique.set(key, ev);
+    }
+    return [...unique.entries()]
+      .sort(([a], [b]) => comparePy(a, b))
+      .map(([, ev]) =>
+        setFields({
+          source_id: ev.source_id,
+          chunk_id: ev.chunk_id,
+          quote: ev.quote,
+          start_offset: ev.start_offset,
+          end_offset: ev.end_offset,
+          confidence: ev.confidence,
+        }),
+      );
+  };
+  return {
+    entities: byId(entities.filter((e) => !e.placeholder)).map((e) => ({
+      id: e.id,
+      type: e.type,
+      name: e.name,
+      ...setFields({ aliases: e.aliases, external_ids: e.external_ids, properties: e.properties }),
+    })),
+    relations: byId(relations).map((r) => ({
+      id: r.id,
+      from_entity: r.from_entity,
+      type: r.type,
+      to_entity: r.to_entity,
+      ...setFields({
+        properties: r.properties,
+        event_time: iso(r.event_time),
+        evidence: cited(r.id),
+        certifications: r.certifications.map((c) => setFields({ by: c.by, at: iso(c.at), until: iso(c.until) })),
+      }),
+    })),
+    preferences: byId(preferences).map((p) => ({
+      id: p.id,
+      subject_entity: p.subject_entity,
+      stance: p.stance,
+      key: p.key,
+      value_entity: p.value_entity,
+      ...setFields({
+        about_entity: p.about_entity,
+        strength: p.strength,
+        properties: p.properties,
+        event_time: iso(p.event_time),
+      }),
+    })),
+    decisions: byId(decisions).map((d) => ({
+      id: d.id,
+      title: d.title,
+      ...setFields({
+        steps: [...d.steps]
+          .sort((a, b) => a.order - b.order)
+          .flatMap((s) => (current.has(s.relation_id) ? [s.relation_id] : [])),
+        actor_entity: d.actor_entity,
+        summary: d.summary,
+        rationale: d.rationale,
+        outcome_entity: d.outcome_entity,
+        alternative_entities: d.alternative_entities,
+      }),
+      status: d.status,
+      ...setFields({ event_time: iso(d.event_time) }),
+    })),
+  } as Extraction;
 }

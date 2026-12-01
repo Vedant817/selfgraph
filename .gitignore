@@ -16,3 +16,4 @@ venv/
 .DS_Store
 eval/
 node_modules
+benchmarks/agent/results/

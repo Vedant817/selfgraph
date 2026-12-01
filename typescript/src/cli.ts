@@ -354,6 +354,24 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
 }
 
 /**
+ * Word a failed file write the same way the Python CLI does.
+ *
+ * @param exc (unknown): the error the write threw.
+ * @return (string): the reason, such as "permission denied".
+ */
+function writeError(exc: unknown): string {
+  const kinds: Record<string, string> = {
+    EEXIST: "file exists",
+    ENOTDIR: "not a directory",
+    EISDIR: "is a directory",
+    EACCES: "permission denied",
+    EPERM: "permission denied",
+    ENOENT: "no such directory",
+  };
+  return kinds[(exc as NodeJS.ErrnoException).code ?? ""] ?? (exc as Error).message;
+}
+
+/**
  * Open the graph from the command's settings, run one call, print its JSON, and close the graph.
  *
  * @param cmd (Command): the command being run.
@@ -597,7 +615,7 @@ const callResolver = () =>
 function entityCommands(program: Command<[], GlobalOptions>): void {
   const ent = program
     .command("entity")
-    .description("create/get/list/find/evidence/merges/unmerge/update/delete entities");
+    .description("create/get/list/find/evidence/merges/merge/unmerge/update/delete entities");
   ent
     .command("create")
     .description("create an entity")
@@ -662,6 +680,10 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
   paging(ent.command("merges <id>").description("list the entities merged into an entity")).action((id, o, cmd) =>
     emit(cmd, (g) => g.entities.merges(id, { cursor: o.cursor, limit: o.limit })),
   );
+  ent
+    .command("merge <survivor> <absorbed>")
+    .description("merge ABSORBED into SURVIVOR as entity resolution would")
+    .action((survivor, absorbed, _o, cmd) => emit(cmd, (g) => g.entities.merge(survivor, absorbed)));
   ent
     .command("unmerge <id>")
     .description("reverse a merge by merge id")
@@ -986,6 +1008,14 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .description("merge duplicate parallel relations; prints the plan unless --apply")
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
+  mt.command("duplicate-entities")
+    .description("list groups of entities the default resolver would merge")
+    .option("--type <type>", "only entities of this type and the types it may merge with")
+    .option("--threshold <n>", "name similarity a pair needs (default 0.92)", floatArg("--threshold"))
+    .option("--limit <n>", "most groups to return (default 100)", intArg("--limit"))
+    .action((o, cmd) =>
+      emit(cmd, (g) => g.maintenance.duplicateEntities({ type: o.type, threshold: o.threshold, limit: o.limit })),
+    );
 }
 
 /**
@@ -1177,9 +1207,8 @@ export function buildParser(): Command<[], GlobalOptions> {
         }),
       ),
     );
-  program
-    .command("export")
-    .description("export the graph")
+  const exporter = program.command("export").description("export the graph");
+  exporter
     .command("obsidian <directory>")
     .description("write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     .action((directory, _o, cmd) =>
@@ -1192,19 +1221,26 @@ export function buildParser(): Command<[], GlobalOptions> {
             writeFileSync(target, text, "utf8");
           }
         } catch (exc) {
-          const kind =
-            {
-              EEXIST: "file exists",
-              ENOTDIR: "not a directory",
-              EACCES: "permission denied",
-              EPERM: "permission denied",
-              ENOENT: "no such directory",
-            }[(exc as NodeJS.ErrnoException).code ?? ""] ?? (exc as Error).message;
-          throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${kind}`, {
+          throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${writeError(exc)}`, {
             field: "directory",
           });
         }
         return { directory: normalize(directory).replace(/(.)\/+$/, "$1"), notes: Object.keys(notes).length };
+      }),
+    );
+  exporter
+    .command("facts [file]")
+    .description("write the namespace's current state as insert facts JSON to FILE, or stdout")
+    .action((file: string | undefined, _o, cmd) =>
+      emit(cmd, async (g) => {
+        const facts = await g.exportFacts();
+        if (file === undefined) return facts;
+        try {
+          writeFileSync(file, `${dumps(facts)}\n`, "utf8");
+        } catch (exc) {
+          throw new ValidationError(`cannot write the facts to ${pyRepr(file)}: ${writeError(exc)}`, { field: "file" });
+        }
+        return { file, ...Object.fromEntries(Object.entries(facts).map(([key, items]) => [key, items.length])) };
       }),
     );
   maintenanceCommands(program);
@@ -1288,8 +1324,9 @@ export function buildParser(): Command<[], GlobalOptions> {
       }),
     );
   program
-    .command("retrieve <query...>")
+    .command("retrieve [query...]")
     .description("retrieve graph context for a query; unquoted words join into one query")
+    .option("--entity <id>", "start from this entity id instead of a query (repeatable)", collect, [])
     .addOption(
       new Option("--strategy <s>", "traversal order, or ppr for PageRank ranking")
         .choices(STRATEGIES)
@@ -1310,7 +1347,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--context-only", "print only the context text, not the JSON result")
     .action((words, o, cmd) =>
       emit(cmd, async (g) => {
-        const result = await g.retrieve(words.join(" "), {
+        const result = await g.retrieve(words.length ? words.join(" ") : null, {
+          entity_ids: listOrNull(o.entity),
           strategy: o.strategy,
           depth: o.depth,
           k: o.k,

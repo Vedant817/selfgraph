@@ -1142,6 +1142,51 @@ SUPERSEDE_SCHEMA = {
     ],
 }
 
+EXPORT_FACTS = {
+    "entities": [
+        {"type": "Person", "name": "Ann", "aliases": ["Annie"], "external_ids": {"hr": "7"}, "properties": {"age": 40}},
+        *({"type": t, "name": n} for t, n in (("Company", "Acme"), ("Company", "Globex"), ("Person", "Bo"))),
+    ],
+    "relations": [
+        {
+            "from_entity": "person:ann",
+            "type": "WORKS_AT",
+            "to_entity": "company:acme",
+            "properties": {"role": "cto"},
+            "event_time": "2020-01-01T00:00:00Z",
+            "evidence": [{"source_id": "cv", "quote": "Ann ran Acme", "start_offset": 0, "end_offset": 12}],
+            "certifications": [
+                {"by": "ann", "at": "2024-01-01T00:00:00Z", "until": "2024-02-01T00:00:00.5Z"},
+                {"by": "bo", "at": "2024-02-01T00:00:00.5Z"},
+            ],
+        },
+        {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:zed", "properties": {"since": 2001}},
+        {"from_entity": "person:bo", "type": "WORKS_AT", "to_entity": "company:globex", "event_time": "2019-01-01"},
+    ],
+    "preferences": [
+        {"subject_entity": "person:ann", "key": "tool", "value_entity": "company:globex", "about_entity": "person:zed"}
+    ],
+    "decisions": [
+        {
+            "title": "Hire",
+            "actor_entity": "person:ann",
+            "steps": [
+                ids.relation_id("person:ann", "WORKS_AT", "company:acme"),
+                ids.relation_id("person:bo", "WORKS_AT", "company:globex"),
+            ],
+            "status": "active",
+            "event_time": "2021-06-01T00:00:00Z",
+        }
+    ],
+}
+EXPORT_LATER = {
+    "entities": [{"type": "Person", "name": "Cy"}, {"type": "Person", "name": "Dee"}],
+    "relations": [
+        {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:globex", "event_time": "2021-01-01"},
+        {"from_entity": "person:dee", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"},
+    ],
+}
+
 ZOE = ids.entity_id("Person", "Zoë Ångström")
 
 FACTS = {
@@ -2277,6 +2322,40 @@ async def write(graph):
         [restored_names.survivor.name, restored_names.survivor.aliases],
         [restored_names.entity.id, restored_names.entity.name, restored_names.entity.aliases],
     ]
+    by_hand = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_hand", resolver="exact")
+    hand_acme = {
+        "type": "Company",
+        "name": "Acme Widgets",
+        "aliases": ["AW"],
+        "external_ids": {"t": "A"},
+        "properties": {"n": 5},
+    }
+    hand_owns = {"from_entity": "company:acme-widgets", "type": "OWNS", "to_entity": "company:acme"}
+    hand_works = {"from_entity": "person:ada", "type": "WORKS_AT", "to_entity": "company:acme-widgets"}
+    hand_people = [{"type": "Company", "name": "Acme"}, hand_acme, {"type": "Person", "name": "Ada"}]
+    await by_hand.insert.facts({"entities": hand_people, "relations": [hand_owns, hand_works]}, source_id="s1")
+    hand = await by_hand.entities.merge("company:acme", "company:acme-widgets")
+    [hand_rec] = hand.merges
+    hand_undone = await by_hand.entities.unmerge(hand_rec.id)
+    out["merge_by_hand"] = {
+        "record": [
+            hand_rec.reason,
+            hand_rec.confidence,
+            hand_rec.added_aliases,
+            hand_rec.added_external_ids,
+            hand_rec.added_properties,
+        ],
+        "rewrites": [[r.kind, r.id, r.existed, r.dropped] for r in hand_rec.rewrites],
+        "survivor": [hand.entities[0].aliases, hand.entities[0].external_ids, hand.entities[0].properties],
+        "moved": [r.id for r in hand.relations],
+        "warnings": [[w.code, w.message] for w in hand.warnings],
+        "restored": [hand_undone.entity.id, hand_undone.entity.aliases, sorted(r.id for r in hand_undone.relations)],
+        "errors": [
+            await error_of(by_hand.entities.merge("company:acme", "company:acme")),
+            await error_of(by_hand.entities.merge("company:acme", "person:ada")),
+            await error_of(by_hand.entities.merge("company:acme", "company:acme-widget")),
+        ],
+    }
     replaced_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_replace_src", extraction="regex")
     rv1 = await replaced_src.insert.text("Alice works at Acme. Alice knows Bob.", source_id="hr")
     await replaced_src.relations.certify(rv1.relations[1].id, by="hr")
@@ -2345,7 +2424,9 @@ async def write(graph):
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
+    out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["entity_lookup"] = await entity_lookup(graph)
+    out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
@@ -2365,6 +2446,7 @@ async def write(graph):
     )
     out["retrieval_property_order"] = (await property_order.retrieve("Ada")).context
     out["vault_names"] = await vault_names(graph)
+    out["export_facts"] = await export_round_trip(graph)
     try:
         await graph.insert.facts(
             {
@@ -3316,6 +3398,98 @@ async def navigation(graph):
     )
 
 
+async def duplicate_groups(graph):
+    """Find duplicate entities by external id, alias, and similarity, with type, schema, threshold, and limit.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): each finder call's groups and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_dupes", resolver="exact")
+    entities = [
+        {"type": "Person", "name": "Ada Lovelace", "external_ids": {"crm": "1"}},
+        {"type": "Person", "name": "Augusta King", "external_ids": {"crm": "1"}},
+        {"type": "Person", "name": "Jonathan Smithers"},
+        {"type": "Person", "name": "Jonathon Smithers"},
+        {"type": "Company", "name": "Initech", "external_ids": {"crm": "7"}},
+        {"type": "Company", "name": "Initech Systems", "aliases": ["INITECH"]},
+        {"type": "Company", "name": "Initrode", "external_ids": {"crm": "7"}},
+        {"type": "Product", "name": "Initech"},
+        {"type": "Place", "name": "\u00c9cole", "aliases": ["NYC"]},
+        {"type": "Place", "name": "Ecole Normale", "aliases": ["nyc"]},
+        {"type": "Project", "name": "Project 12"},
+        {"type": "Project", "name": "Project 13"},
+    ]
+    visit = {"from_entity": "person:ada-lovelace", "type": "VISITED", "to_entity": "place:nyc"}
+    await g.insert.facts({"entities": entities, "relations": [visit]}, placeholders=True)
+    schema = {"entities": [{"name": "Org", "aliases": ["Firm"]}, {"name": "Company", "parent": "Org"}]}
+    typed = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_dupes_schema", schema=schema, resolver="exact")
+    await typed.insert.facts(
+        {
+            "entities": [
+                {"type": "Org", "name": "Acme", "aliases": ["AC"]},
+                {"type": "Company", "name": "Acme Widgets", "aliases": ["ac"]},
+            ]
+        }
+    )
+    finder = g.maintenance.duplicate_entities
+    return to_jsonable(
+        {
+            "groups": [
+                await finder(),
+                await finder(limit=2),
+                await finder(type="person", threshold=1),
+                await finder(threshold=0.5, type="Project"),
+                await finder(threshold=0.97),
+                await typed.maintenance.duplicate_entities(type="firm"),
+            ],
+            "errors": [
+                await error_of(finder(threshold=0.0)),
+                await error_of(finder(threshold=1.5)),
+                await error_of(finder(limit=0)),
+                await error_of(finder(bogus=1)),
+            ],
+        }
+    )
+
+
+async def retrieval_entity_ids(graph):
+    """Retrieve from given entity ids, in another case and repeated, at a depth, by PageRank, as_of, and the errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each result's query, seeds, tiers, and context, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_ids")
+    links = [("auth", "DEPENDS_ON", "db", "2020"), ("db", "RUNS_ON", "h1", "2030"), ("core", "OWNS", "auth", "2020")]
+    relations = [
+        {"from_entity": f"thing:{a}", "type": rtype, "to_entity": f"thing:{b}", "event_time": f"{year}-01-01"}
+        for a, rtype, b, year in links
+    ]
+    await g.insert.facts({"entities": [{"type": "Thing", "name": n} for n in ("Auth", "DB", "H1", "Core")]})
+    await g.insert.facts({"relations": relations})
+    owns = (await g.relations.list(type="OWNS")).items[0]
+    await g.relations.certify(owns.id, by="sre")
+    await g.insert.text("Auth keeps sessions short.", source_id="note")
+
+    def shown(result):
+        return {"query": result.query, "seeds": result.seeds, "tiers": result.tiers, "context": result.context}
+
+    return to_jsonable(
+        {
+            "results": [
+                shown(await g.retrieve(entity_ids=["Thing:Auth", "thing:auth"], depth=1)),
+                shown(await g.retrieve(entity_ids=["thing:h1", "thing:core"], k=1, strategy="ppr")),
+                shown(await g.retrieve(entity_ids=["thing:db"], as_of="2025-01-01")),
+            ],
+            "errors": [
+                await error_of(g.retrieve()),
+                await error_of(g.retrieve("auth", entity_ids=["thing:auth"])),
+                await error_of(g.retrieve(entity_ids=[])),
+                await error_of(g.retrieve(entity_ids=["thing:zed"])),
+            ],
+        }
+    )
+
+
 async def entity_lookup(graph):
     """Look up entities by name, alias, folded case, type, and similarity, with a limit, a deleted entity, and errors.
 
@@ -3419,6 +3593,24 @@ async def restated_source(graph):
             "as_of": (await g.retrieve("ann fay", as_of="2024-06-01T00:00:00Z")).context,
         }
     )
+
+
+async def export_round_trip(graph):
+    """Export facts with certifications, evidence, a placeholder, and a retired relation, insert them, and export again.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): both exports.
+    """
+    ns = graph.namespace
+    g = SelfGraph(store=graph.store, namespace=f"{ns}_export", schema=SUPERSEDE_SCHEMA, contradiction="supersede")
+    back = SelfGraph(
+        store=graph.store, namespace=f"{ns}_export_back", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await g.insert.facts(EXPORT_FACTS, source_id="hr", placeholders=True)
+    await g.insert.facts(EXPORT_LATER)
+    first = await g.export_facts()
+    await back.insert.facts(first, placeholders=True)
+    return {"first": first, "second": await back.export_facts()}
 
 
 async def vault_names(graph):
@@ -3811,6 +4003,7 @@ async def dump(graph, ns):
             },
             "raw_steps": sorted(await store.match_nodes(ns, "DecisionStep"), key=lambda row: row["id"]),
             "raw_entities": raw_entities,
+            "export_facts": await graph.export_facts(),
             "filters": filters,
             "evidence": evidence,
             "raw_evidence": sorted(raw_evidence, key=lambda r: r["id"]),

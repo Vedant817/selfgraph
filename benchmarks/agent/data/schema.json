@@ -1,0 +1,25 @@
+{
+  "entities": [
+    {"name": "Person", "synonyms": ["people", "engineer", "manager"]},
+    {"name": "Team", "synonyms": ["group", "department"]},
+    {"name": "System", "synonyms": ["service", "component", "systems", "services"]},
+    {"name": "Project", "synonyms": ["initiative", "projects"]},
+    {"name": "Customer", "synonyms": ["client", "account", "customers", "clients"]},
+    {"name": "Incident", "synonyms": ["outage", "postmortem", "incidents"]}
+  ],
+  "relations": [
+    {"type": "MEMBER_OF", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Team"]}},
+    {"type": "LEADS", "from": {"types": ["Person"]}, "to": {"types": ["Team", "Project"], "max_count": 1}},
+    {"type": "REPORTS_TO", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Person"]}},
+    {"type": "OWNS", "from": {"types": ["Team"]}, "to": {"types": ["System", "Project"], "max_count": 1}},
+    {"type": "DEPENDS_ON", "from": {"types": ["System"]}, "to": {"types": ["System"]}},
+    {"type": "CHANGES", "from": {"types": ["Project"]}, "to": {"types": ["System"]}},
+    {"type": "WORKS_ON", "from": {"types": ["Person"]}, "to": {"types": ["Project"]}},
+    {"type": "USES", "from": {"types": ["Customer"]}, "to": {"types": ["System"]}},
+    {"type": "PILOTS", "from": {"types": ["Customer"]}, "to": {"types": ["Project"]}},
+    {"type": "MANAGES_ACCOUNT", "from": {"types": ["Person"]}, "to": {"types": ["Customer"], "max_count": 1}},
+    {"type": "CAUSED_BY", "from": {"types": ["Incident"]}, "to": {"types": ["System"]}},
+    {"type": "AFFECTED", "from": {"types": ["Incident"]}, "to": {"types": ["System", "Customer"]}},
+    {"type": "RESPONDED_TO", "from": {"types": ["Person"]}, "to": {"types": ["Incident"]}}
+  ]
+}

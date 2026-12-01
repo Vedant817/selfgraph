@@ -166,6 +166,9 @@ class SyncSelfGraph:
     def export_obsidian(self):
         return self._run(self._async.export_obsidian())
 
+    def export_facts(self):
+        return self._run(self._async.export_facts())
+
     def __enter__(self) -> SyncSelfGraph:
         """Initialize the store and return the graph for use in a with block, closing it when that fails.
 

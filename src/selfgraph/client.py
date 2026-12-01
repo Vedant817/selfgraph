@@ -11,9 +11,9 @@ from typing import Any
 from . import _ops, tiers
 from ._cypher_guard import check_cypher_limits
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
-from ._export import obsidian_vault
+from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
-from ._serde import L_TRACE, aware, now
+from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
 from .extraction.extractor import LLMExtractor
@@ -356,8 +356,9 @@ class SelfGraph:
 
     async def retrieve(
         self,
-        query: str,
+        query: str | None = None,
         *,
+        entity_ids: list[str] | None = None,
         strategy: str | None = None,
         depth: int = 3,
         k: int = 20,
@@ -369,9 +370,11 @@ class SelfGraph:
         skip_hubs: bool = False,
         **options: Any,
     ) -> RetrievalResult:
-        """Retrieve graph context for a query via keyword seeds and bounded traversal.
+        """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
 
-        @param query (str): the natural-language query to seed from.
+        @param query (str | None): the natural-language query to seed from; give this or entity_ids.
+        @param entity_ids (list[str] | None): the entities to start from instead, each a seed at score 1.0 kept in
+            seeds whatever k is; ids are canonicalized as neighbors does, and a missing one raises NotFoundError.
         @param strategy (str | None): "bfs" or "dfs" traversal order, "ppr" for personalized PageRank ranking, or
             None for the level's default.
         @param depth (int): the maximum number of hops from a seed.
@@ -390,11 +393,31 @@ class SelfGraph:
         check_options(
             "retrieve",
             options,
-            ["strategy", "depth", "k", "max_nodes", "budget_tokens", "as_of", "known_at", "seeds", "skip_hubs"],
+            [
+                "entity_ids",
+                "strategy",
+                "depth",
+                "k",
+                "max_nodes",
+                "budget_tokens",
+                "as_of",
+                "known_at",
+                "seeds",
+                "skip_hubs",
+            ],
         )
-        if not isinstance(query, str):
+        if query is None and entity_ids is None:
+            raise ValidationError("pass a query or entity_ids", field="query")
+        if query is not None and entity_ids is not None:
+            raise ValidationError("pass a query or entity_ids, not both", field="entity_ids")
+        if entity_ids is not None:
+            _ops._require_list("entity_ids", entity_ids)
+            if not entity_ids:
+                raise ValidationError("entity_ids must name at least one entity", field="entity_ids")
+            entity_ids = list(dict.fromkeys(canonical_entity_id(eid) for eid in entity_ids))
+        elif not isinstance(query, str):
             raise ValidationError(f"query must be a string, got {type_name(query)}")
-        if not query.strip():
+        elif not query.strip():
             raise ValidationError("query cannot be empty")
         if strategy is None:
             strategy = self._strategy
@@ -413,6 +436,7 @@ class SelfGraph:
         return await _retrieve(
             self,
             query,
+            entity_ids=entity_ids,
             strategy=strategy,
             depth=depth,
             k=k,
@@ -620,6 +644,29 @@ class SelfGraph:
         )
         decisions = await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None))
         return obsidian_vault(entities, relations, preferences, decisions)
+
+    async def export_facts(self) -> dict[str, Any]:
+        """Export the namespace's current state as facts that insert.facts reads back, each list ordered by id.
+
+        Entities come with aliases, external ids, and properties; current relations with properties, evidence, and
+        certifications; then current preferences, and decisions with their steps. Ids are kept, and retired versions
+        and source history are left out, so inserting the export into an empty namespace and exporting again gives
+        the same JSON.
+
+        @return (dict[str, Any]): the facts, as JSON-ready data.
+        """
+        reader = await self._reader()
+        ns = self.namespace
+        evidence: dict[str, list] = {}
+        for row in await _ops._paged(partial(reader.match_nodes, ns, L_EVIDENCE, order_by="id")):
+            evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
+        return facts_document(
+            await scan_entities(reader, ns),
+            await scan_relations(reader, ns),
+            evidence,
+            await _ops._paged(partial(_ops.list_preferences, reader, ns, subject_entity=None, key=None, stance=None)),
+            await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None)),
+        )
 
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()

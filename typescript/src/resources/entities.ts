@@ -4,13 +4,14 @@ import type {
   Entity,
   EntityMatch,
   Evidence,
+  InsertResult,
   JsonObject,
   MergeRecord,
   Page,
   UnmergeResult,
 } from "../models.js";
 import * as ops from "../ops.js";
-import { findEntities, listMerges, unmerge } from "../resolution.js";
+import { findEntities, listMerges, mergeEntities, unmerge } from "../resolution.js";
 import { canonicalEntityRef, canonicalEntityType } from "../schema.js";
 import {
   checkOptions,
@@ -168,6 +169,17 @@ export class Entities extends Resource {
   async merges(id: string, options: PageOptions = {}): Promise<Page<MergeRecord>> {
     checkOptions("entities.merges", options, PAGE_KEYS);
     return this.page(options, (store, ns, window) => listMerges(store, ns, id, window.skip, window.limit));
+  }
+
+  /**
+   * Merge a stored entity into another as entity resolution would, with reason manual, so unmerge reverses it.
+   *
+   * @param survivorId (string): the entity that keeps its id, name, type, and values.
+   * @param absorbedId (string): the entity whose names, references, and evidence move to the survivor.
+   * @return (InsertResult): the survivor, the moved relations, preferences, and decisions, the merge record, and the entity_merged and merge_self_loop warnings.
+   */
+  async merge(survivorId: string, absorbedId: string): Promise<InsertResult> {
+    return this.graph.write((tx, ns) => mergeEntities(tx, ns, survivorId, absorbedId, this.graph.schema));
   }
 
   /**
