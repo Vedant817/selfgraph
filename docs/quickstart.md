@@ -47,6 +47,8 @@ asyncio.run(main())
 - Without `async with`, the store initializes on first use. Call
   `await graph.close()` yourself.
 - `namespace=` (default `default`) keeps several graphs in one store.
+  `await graph.namespaces()` lists the ones that hold data, with entity and
+  relation counts.
 
 `SyncSelfGraph` has the same API without `await`:
 

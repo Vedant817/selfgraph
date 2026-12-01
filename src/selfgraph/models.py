@@ -79,6 +79,7 @@ __all__ = [
     "AnswerabilityReport",
     "LintIssue",
     "Readiness",
+    "NamespaceInfo",
     "validation_error",
 ]
 
@@ -1052,3 +1053,9 @@ class Readiness(BaseModel):
     has_schema: bool
     counts: dict[str, int] = Field(default_factory=dict)
     lint: list[LintIssue] = Field(default_factory=list)
+
+
+class NamespaceInfo(BaseModel):
+    namespace: str
+    entities: int
+    relations: int

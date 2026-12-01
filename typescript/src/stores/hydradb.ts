@@ -9,6 +9,7 @@ import { L_ENTITY, L_EVIDENCE, L_MERGE } from "../labels.js";
 import type { CypherResult } from "../models.js";
 import { batches } from "../ops.js";
 import {
+  type CountEdgesOptions,
   DEFAULT_MATCH_LIMIT,
   type EdgeRow,
   type EdgeWrite,
@@ -372,6 +373,18 @@ const sidKey = (ns: string, sid: string): bigint => surrogateKey(ns, `\x00sid\x0
  * @return (bigint): the key.
  */
 const labelKey = (label: string): bigint => surrogateKey("", `\x00label\x00${label}`);
+
+/**
+ * Count the rows of each ns value.
+ *
+ * @param rows (CypherResult["rows"]): rows with an ns column.
+ * @return (Map<string, number>): the number of rows per namespace.
+ */
+function tally(rows: CypherResult["rows"]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const { ns } of rows) if (ns != null) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+  return counts;
+}
 
 const compareKeys = (a: unknown, b: unknown): number => {
   const [x, y] = [BigInt(a as bigint), BigInt(b as bigint)];
@@ -952,6 +965,35 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       (params.iids as bigint[] | undefined) ?? [labelKey(label)],
     );
     return docs(res.rows);
+  }
+
+  /**
+   * Count the nodes of a label in each namespace, reading one row per node and tallying them.
+   *
+   * @param label (string): the node label.
+   * @return (Map<string, number>): the count per namespace, for namespaces holding any.
+   */
+  async countNodesByNs(label: string): Promise<Map<string, number>> {
+    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns`, null, [labelKey(label)]);
+    return tally(res.rows);
+  }
+
+  /**
+   * Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+   *
+   * @param fromLabel (string): the source node label.
+   * @param toLabel (string): the destination node label.
+   * @param options (CountEdgesOptions): current_only counts only current versions.
+   * @return (Map<string, number>): the count per namespace, for namespaces holding any.
+   */
+  async countEdgesByNs(
+    fromLabel: string,
+    toLabel: string,
+    options: CountEdgesOptions = {},
+  ): Promise<Map<string, number>> {
+    const where = options.current_only ? " WHERE r.is_current = true" : "";
+    const res = await this._run(`MATCH (a:${fromLabel})-[r:${EDGE}]->(b:${toLabel})${where} RETURN r.ns AS ns`);
+    return tally(res.rows);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {

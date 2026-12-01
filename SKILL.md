@@ -12,7 +12,7 @@ Properties to rely on:
 - Every method is async, so `await` SDK calls (`SyncSelfGraph` is the same API without `await`).
 - Ids are deterministic and every insert is an idempotent upsert, so re-inserting a fact does not duplicate it or bump a version.
 - Relations and preferences are versioned: changing them creates a new revision and keeps the history. Decisions are updated in place.
-- Every graph has a `namespace` (default `"default"`); reads and writes never cross namespaces, so keep one per tenant.
+- Every graph has a `namespace` (default `"default"`); reads and writes never cross namespaces, so keep one per tenant. `graph.namespaces()` lists the store's namespaces with entity and relation counts.
 - Retrieval is lexical (BM25 and substring) plus graph traversal by default; passing a caller-supplied `embedder=` adds an optional embeddings seed tier. Out of scope by design: a vector store, a bundled embedding model, and GraphRAG.
 
 ## Install
@@ -247,7 +247,7 @@ selfgraph retrieve "who led the acquisition" --context-only
 selfgraph mcp
 ```
 
-`selfgraph mcp` serves 42 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text; no offset means UTC. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
+`selfgraph mcp` serves 44 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text; no offset means UTC. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. `list_namespaces` lists the graphs in the store with their counts, and `use_namespace` switches every tool to another one on the same connection, without a restart. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
 
 ## Errors
 

@@ -34,6 +34,14 @@ from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError
 from selfgraph.runtime import parse_time, read_json
 
 
+def test_namespaces_prints_the_store_namespaces_and_the_active_one(capsys):
+    g = fresh_graph("cli-ns")
+    run(g.insert.facts(AB_FACTS))
+    out = cli(g, ["namespaces"], capsys)
+    assert out["active"] == g.namespace
+    assert {"namespace": g.namespace, "entities": 2, "relations": 1} in out["namespaces"]
+
+
 def test_insert_facts_then_read(capsys, tmp_path):
     g = new_graph()
     path = json_file(

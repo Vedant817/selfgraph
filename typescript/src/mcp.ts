@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { SelfGraph } from "./client.js";
+import { buildGraph, SelfGraph } from "./client.js";
 import { diffTimeline } from "./diff.js";
 import { internalError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
@@ -29,13 +29,14 @@ import {
   checkSettings,
   currentRelation,
   type GraphSettings,
+  namespaceListing,
   settingsFromEnv,
   surfaced,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
 import type { SeedTier } from "./tiers.js";
-import { checkOptions, parseTime, rejectProtoKeys } from "./validate.js";
+import { checkOptions, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
 const WB_END = `(?![${PY_WORD_CLASS}])`;
@@ -216,6 +217,37 @@ export const TOOLS: Tool[] = [
     run: async (g, a) => {
       if (g.schema === null || a.format === "selfgraph") return g.schema;
       return a.format === "neo4j" ? toNeo4jOntology(g.schema) : toOssie(g.schema);
+    },
+  }),
+  tool({
+    name: "list_namespaces",
+    description:
+      "List the namespaces in the store that hold data, each a separate graph, with its entity and current relation " +
+      "counts. active is the namespace the other tools read and write; use_namespace switches it.",
+    input: {},
+    run: (g) => namespaceListing(g),
+  }),
+  tool({
+    name: "use_namespace",
+    description:
+      "Switch the namespace every other tool reads and writes for the rest of the session, on the same store " +
+      "connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns " +
+      "the namespace, the previous one, and its entity and current relation counts.",
+    input: { namespace: str },
+    run: async (g, a) => {
+      requireNamespace(a.namespace);
+      const next = { ...(settings ?? settingsFromEnv()), namespace: a.namespace };
+      const switched = buildGraph(next, g.store);
+      settings = next;
+      graph.set(switched);
+      const held = (await switched.namespaces()).find((n) => n.namespace === a.namespace);
+      return {
+        namespace: a.namespace,
+        previous: g.namespace,
+        entities: held?.entities ?? 0,
+        relations: held?.relations ?? 0,
+        empty: held === undefined,
+      };
     },
   }),
   tool({
@@ -971,6 +1003,7 @@ const IDEMPOTENT = [
   "maintenance_dedupe_relations",
   "certify_relation",
   "uncertify_relation",
+  "use_namespace",
 ];
 
 /**

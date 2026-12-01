@@ -667,6 +667,12 @@ export interface Readiness {
   lint: LintIssue[];
 }
 
+export interface NamespaceInfo {
+  namespace: string;
+  entities: number;
+  relations: number;
+}
+
 /**
  * Strip optional, nullable, default, and transform wrappers off a zod schema.
  *

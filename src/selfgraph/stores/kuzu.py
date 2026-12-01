@@ -21,7 +21,7 @@ from ..errors import SelfGraphError, StoreError, ValidationError, escape_control
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue, check_options
 from ..resolution import match_keys
-from ._cypher import AutoCommitStore, count_of, require_keys, where_after, write_batches
+from ._cypher import AutoCommitStore, count_of, counts_by_ns, require_keys, where_after, write_batches
 from ._docrows import docs, edge_row, first_doc, merged_current_edge, parse_doc
 from ._kuzu_values import UNREADABLE_DECIMAL, normalize
 
@@ -822,6 +822,30 @@ class KuzuStore(AutoCommitStore):
             params,
         )
         return docs(res.rows)
+
+    async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
+        """Count the nodes of a label in each namespace.
+
+        @param label (str): node label.
+        @return (dict[str, int]): the count per namespace, for namespaces holding any.
+        """
+        res = await self._run("MATCH (n:N) WHERE n.label = $label RETURN n.ns AS ns, count(*) AS n", {"label": label})
+        return counts_by_ns(res.rows)
+
+    async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
+        """Count the edges between two node labels in each namespace.
+
+        @param from_label (str): source node label.
+        @param to_label (str): destination node label.
+        @param current_only (bool): count only current versions.
+        @return (dict[str, int]): the count per namespace, for namespaces holding any.
+        """
+        current = " AND r.is_current = true" if current_only else ""
+        res = await self._run(
+            f"MATCH (a:N)-[r:R]->(b:N) WHERE a.label = $fl AND b.label = $tl{current} RETURN r.ns AS ns, count(*) AS n",
+            {"fl": from_label, "tl": to_label},
+        )
+        return counts_by_ns(res.rows)
 
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self.delete_nodes(ns, label, [id])

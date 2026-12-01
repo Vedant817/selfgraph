@@ -34,6 +34,7 @@ import {
   type JsonValue,
   LLM_DEFAULTS,
   type LLMConfig,
+  type NamespaceInfo,
   type PruneResult,
   type Relation,
 } from "./models.js";
@@ -109,6 +110,16 @@ const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkor
 const PARAM_REF = new RegExp(`\\$([${PY_WORD_CLASS}]+)`, "gu");
 
 export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS);
+
+/**
+ * The namespaces of the graph's store with their counts, and the one the graph reads and writes.
+ *
+ * @param graph (SelfGraph): the graph.
+ * @return ({ active: string; namespaces: NamespaceInfo[] }): active, the graph's namespace, and namespaces, the store's non-empty ones.
+ */
+export async function namespaceListing(graph: SelfGraph): Promise<{ active: string; namespaces: NamespaceInfo[] }> {
+  return { active: graph.namespace, namespaces: await graph.namespaces() };
+}
 
 /**
  * Fetch the current version of a relation, failing with who retired it when a contradiction did.

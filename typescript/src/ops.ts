@@ -42,6 +42,7 @@ import {
   type InsertWarning,
   insertWarning,
   type JsonObject,
+  type NamespaceInfo,
   type ParsedEntityInput,
   type ParsedEvidenceInput,
   type ParsedExtraction,
@@ -5090,4 +5091,20 @@ export async function deleteTrace(runner: Runner, ns: string, tid: string): Prom
     throw new NotFoundError("DecisionTrace", tid, undefined, { namespace: ns });
   }
   return { ...NO_DELETES, deleted_decisions: 1 };
+}
+
+/**
+ * List the namespaces that hold entities, sources, or decisions, with their entity and current relation counts.
+ *
+ * @param runner (Runner): the graph runner.
+ * @return (NamespaceInfo[]): one entry per namespace, in name order.
+ */
+export async function listNamespaces(runner: Runner): Promise<NamespaceInfo[]> {
+  const entities = await runner.countNodesByNs(L_ENTITY);
+  const relations = await runner.countEdgesByNs(L_ENTITY, L_ENTITY, { current_only: true });
+  const held = new Set([...entities.keys(), ...relations.keys()]);
+  for (const label of [L_SOURCE, L_TRACE]) for (const ns of (await runner.countNodesByNs(label)).keys()) held.add(ns);
+  return [...held]
+    .sort(comparePy)
+    .map((ns) => ({ namespace: ns, entities: entities.get(ns) ?? 0, relations: relations.get(ns) ?? 0 }));
 }

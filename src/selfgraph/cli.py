@@ -41,6 +41,7 @@ from .runtime import (
     current_relation,
     dumps,
     ignored_settings,
+    namespace_listing,
     parse_json,
     parse_time,
     present,
@@ -610,6 +611,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "readiness", help="check the store is reachable and the namespace holds data, with counts and lint"
     ).set_defaults(func=lambda g, a: g.readiness())
+    sub.add_parser(
+        "namespaces", help="list the store's namespaces that hold data, with counts, and the active one"
+    ).set_defaults(func=lambda g, a: namespace_listing(g))
     ca = sub.add_parser(
         "check-answerable", help="judge whether the graph holds what a question asks about; words join into one"
     )

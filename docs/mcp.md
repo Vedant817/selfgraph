@@ -117,7 +117,7 @@ the separator are data, even if they contain copies of those marks. See the
 
 ## Tools
 
-Both servers register the same 42 tools. Arguments keep the library's names.
+Both servers register the same 44 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -128,6 +128,8 @@ default 50) and `[cursor]`.
 | `check_readiness` | none ([readiness](trust.md#readiness)) |
 | `check_answerable` | `question`, `[terms]`, `[as_of]`, `[known_at]`, `[depth]` ([check_answerable](trust.md#check_answerable)) |
 | `get_schema` | `[format]` (`selfgraph`, `neo4j`, or `ossie`) |
+| `list_namespaces` | none ([several graphs](#several-graphs)) |
+| `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
 | `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]` |
 | `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
@@ -165,7 +167,7 @@ default 50) and `[cursor]`.
 |------------|-------|
 | `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
 | `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, and `maintenance_dedupe_relations`. |
-| `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `certify_relation`, and `uncertify_relation`. |
+| `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
 ### Argument rules
 
@@ -237,6 +239,28 @@ the query references must be in `params`, else it fails with
 in [Raw Cypher](backends.md#raw-cypher). A query that returns no rows, or that
 the backend rejects, comes with [notes](trust.md#cypher-notes) in `warnings` or
 in the error.
+
+## Several graphs
+
+A namespace is a separate graph in one store. The server starts in the namespace
+from `--namespace` or `SELFGRAPH_NAMESPACE`, and an agent can see and switch
+graphs without a restart.
+
+- `list_namespaces` returns `active`, the namespace the tools read and write, and
+  `namespaces`: each namespace in the store that holds entities, sources, or
+  decisions, in name order, with its `entities` and current `relations` counts.
+  An empty namespace is not listed.
+- `use_namespace` switches every other tool to `namespace` for the rest of the
+  session, including after `close()` reopens the graph. `configure()` resets it.
+  It returns `namespace`, `previous`, `entities`, `relations`, and `empty`.
+- A namespace with nothing stored is allowed, which is how a new graph starts.
+  The result then has `empty: true`.
+- The name is checked as `--namespace` is: not empty, no control characters, and
+  no leading or trailing whitespace.
+- The switch reuses the open store connection, so it works on an embedded Kuzu
+  file, which only one process can open at a time.
+- The other tools take no `namespace` argument. Switch first, then call them.
+  `run_cypher` still sees every namespace.
 
 ## Embedding
 
