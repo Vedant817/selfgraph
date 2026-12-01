@@ -33,6 +33,13 @@ from selfgraph import (
 )
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
+from selfgraph._tracing import (
+    insert_attributes,
+    neighbors_attributes,
+    path_attributes,
+    retrieve_attributes,
+    sync_attributes,
+)
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
 from selfgraph.code._facts import assign_ids, file_facts
@@ -51,7 +58,7 @@ from selfgraph.errors import (
     redact_uris,
     surface_hint,
 )
-from selfgraph.extraction.chunking import chunk_text, count_tokens
+from selfgraph.extraction.chunking import chunk_markdown, chunk_text, count_tokens
 from selfgraph.extraction.extractor import (
     LLMExtractor,
     _DecOut,
@@ -1885,6 +1892,35 @@ async def error_of(call):
     return "accepted"
 
 
+HTTP_OPTIONS = [
+    ("0.0.0.0", 8765),
+    ("::", "8765"),
+    ("127.0.0.2", " +8080 "),
+    ("[::1]", 1),
+    ("LocalHost", 65535),
+    ("localhost", "0"),
+    ("localhost", "65536"),
+    ("localhost", "80x"),
+    ("localhost", 1.5),
+    (" ", 8765),
+]
+HTTP_REQUESTS = [
+    ({"host": "127.0.0.1:8765"}, True, None),
+    ({"host": "[::1]:8765"}, True, None),
+    ({"host": "localhost"}, True, None),
+    ({"host": "127.9.9.9:1", "origin": "http://localhost:3000"}, True, None),
+    ({"host": "evil.example:8765"}, True, None),
+    ({"host": "127.0.0.1.evil.example"}, True, None),
+    ({}, True, None),
+    ({"host": "localhost:1", "origin": "null"}, True, None),
+    ({"host": "localhost:1", "origin": "http://[::1]:1"}, True, None),
+    ({"host": "localhost:1", "origin": "https://evil.example"}, True, None),
+    ({"host": "evil.example", "authorization": "Bearer t"}, False, "t"),
+    ({"host": "evil.example", "authorization": "bearer t"}, False, "t"),
+    ({"host": "localhost:1"}, True, "t"),
+]
+
+
 async def choice_errors(graph):
     """Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
 
@@ -1898,6 +1934,10 @@ async def choice_errors(graph):
     return {
         "cypher_query_length": await error_of(graph.run_cypher("RETURN 1 // " + "é" * 32_768)),
         "cypher_keyword_boundary": {"blocked": mcp_server._is_blocked_query("RETURN 42SET")},
+        "mcp_http_options": [
+            await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
+        ],
+        "mcp_http_refusals": [mcp_server._http_refusal(*case) for case in HTTP_REQUESTS],
         "proto_value_type": await error_of(
             graph.insert.facts({"entities": [{"type": "Person", "name": "Proto", "external_ids": {"__proto__": 1}}]})
         ),
@@ -2702,6 +2742,14 @@ async def write(graph):
     sync_again = await synced.insert.sync(folder)
     sync_edit = await synced.insert.sync({"a.md": "Alice works at Acme.", "c.md": None}, remove_missing=True)
     out["sync"] = to_jsonable({"first": sync_first, "again": sync_again, "edit": sync_edit})
+    synced1 = sync_first.sources[0].result
+    out["span_attributes"] = [
+        sync_attributes(sync_edit),
+        insert_attributes(synced1),
+        retrieve_attributes(await synced.retrieve("Alice")),
+        neighbors_attributes(await synced.neighbors(synced1.entities[0].id)),
+        path_attributes(await synced.find_path(synced1.entities[0].id, synced1.entities[-1].id)),
+    ]
     await graph.insert.facts(
         {"entities": [{"type": "Database", "name": "HydraDB"}, {"type": "Company", "name": "Acme, Inc."}]},
         source_id="follow-up",
@@ -2717,6 +2765,7 @@ async def write(graph):
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
+    out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
     await property_order.insert.facts(
@@ -2945,6 +2994,7 @@ async def write(graph):
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["placeholders"] = await placeholders(graph)
+    out["markdown_chunking"] = await markdown_chunking(graph)
     out["namespaces"] = await namespace_list(graph)
     return out
 
@@ -2983,6 +3033,36 @@ PLACEHOLDER_FACTS = {
     "preferences": [{"subject_entity": "person:jane-doe", "key": "editor", "value_entity": "tool:vim--9"}],
     "decisions": [{"title": "Pick", "actor_entity": "person:jane-doe", "alternative_entities": ["tool:emacs"]}],
 }
+
+
+MARKDOWN_DOC = (
+    "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n"
+    "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \U0001f680 text\n# Other\nlast"
+)
+
+
+async def markdown_chunking(graph):
+    """Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the chunks, the stored chunk nodes, the plain and numbered context, and the error for an unknown
+        chunking.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_markdown")
+    sv = (await g.insert.text(MARKDOWN_DOC, source_id="guide", chunking="markdown")).source_version
+    chunks = chunk_markdown(MARKDOWN_DOC, max_tokens=8, overlap_tokens=2)
+    numbered = await g.retrieve("Ann widget install", numbered=True)
+    return to_jsonable(
+        {
+            "chunks": [[c.index, c.text, c.start_offset, c.end_offset, c.section] for c in chunks],
+            "stored": await g.store.child_nodes(
+                g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"
+            ),
+            "context": (await g.retrieve("Ann widget install")).context,
+            "numbered": [numbered.context, numbered.evidence],
+            "unknown": await error_of(g.insert.sync({"guide": MARKDOWN_DOC}, chunking="words")),
+        }
+    )
 
 
 async def placeholders(graph):
@@ -3568,6 +3648,48 @@ async def passage_ranking(graph):
         "tied": (await g.retrieve("Ann")).context,
         "ranked": {word: (await g.retrieve(f"Ann {word}")).context for word in ("word3", "word4", "word9")},
     }
+
+
+async def rerank_tiers(graph):
+    """Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each tier's reported tiers and contexts, and the errors.
+    """
+    people = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "City", "name": "Paris"}]}
+    links = [("WORKS_AT", "company:acme"), ("LIVES_IN", "city:paris"), ("LIKES", "fruit:mango")]
+
+    class Extractor:
+        async def extract(self, document):
+            return Extraction.model_validate(people)
+
+    class Embedder:
+        async def embed(self, texts):
+            return [[t.lower().count("paris"), 1.0] for t in texts]
+
+    class Reranker:
+        async def score(self, query, texts):
+            return [len(t) for t in texts]
+
+    ns = f"{graph.namespace}_rerank"
+    g = SelfGraph(store=graph.store, namespace=ns, extractor=Extractor(), embedder=Embedder())
+    await g.insert.text("Ann works at Acme.", source_id="work")
+    await g.insert.text("Ann lives in Paris.", source_id="home")
+    await g.insert.facts({"entities": [{"type": "Company", "name": "Acme"}, {"type": "Fruit", "name": "Mango"}]})
+    await g.insert.facts({"relations": [{"from_entity": "person:ann", "type": t, "to_entity": e} for t, e in links]})
+    out = {}
+    for tier in ("off", "lexical", "embeddings"):
+        full, tight = [await g.retrieve("Ann Paris", rerank=tier, budget_tokens=b) for b in (3000, 40)]
+        out[tier] = {"tiers": full.tiers, "context": full.context, "tight": tight.context}
+    custom = SelfGraph(store=graph.store, namespace=ns, reranker=Reranker())
+    out["custom"] = (await custom.retrieve("Ann Paris")).context
+    cited = await g.retrieve("Ann Paris", rerank="lexical", numbered=3)
+    out["numbered"] = {"context": cited.context, "evidence": cited.evidence}
+    out["errors"] = [
+        await error_of(custom.retrieve("Ann", rerank="embeddings")),
+        await error_of(custom.retrieve("Ann", rerank="best")),
+    ]
+    return to_jsonable(out)
 
 
 async def plural_seeds(graph):

@@ -55,7 +55,8 @@ the agent afterwards.
 
 ## Client config
 
-The server runs over stdio. The client launches it from its config:
+The server runs over stdio by default, or [over HTTP](#over-http). The client
+launches it from its config:
 
 ```json
 {
@@ -99,6 +100,39 @@ server logs only warnings and errors from the MCP SDK on stderr.
 (`format: "neo4j"` for a Neo4j graph schema), so an agent can read the expected
 types before it writes. `--instructions` and `--prompts` steer `insert_text`
 extraction.
+
+## Over HTTP
+
+`selfgraph mcp --transport http` serves the same tools over the streamable HTTP
+transport each MCP SDK ships, at `http://HOST:PORT/mcp`, for clients that connect
+to a URL instead of launching a command.
+
+```bash
+export SELFGRAPH_MCP_TOKEN=a-long-random-secret
+selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--transport` | `stdio` (default) or `http`. |
+| `--host` | Address to bind, default `127.0.0.1`. |
+| `--port` | Port, default `8765`, from 1 to 65535. |
+| `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`. |
+
+- **Token.** With a token, every request needs `Authorization: Bearer <token>`,
+  compared in constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to
+  `--token`, which other users can see in `ps` ([secrets](cli.md#secrets)).
+- **Non-loopback hosts need a token.** A host other than `localhost`, an address
+  in `127.0.0.0/8`, or `::1`, such as `0.0.0.0`, fails at startup with
+  `invalid_setting` unless a token is set. Serve it behind TLS, since the token
+  travels in a header.
+- **DNS rebinding.** On a loopback host, a request whose `Host` header, or
+  `Origin` header when present, does not name a loopback address is refused with
+  `403`, so a web page cannot reach the server through a name that resolves to it.
+- **Sessions.** Each MCP session over HTTP sends each error code's hint once, as a
+  stdio session does, and keeps its own [citation](#citations) numbering and
+  evidence. All sessions share one graph, so `use_namespace` in one switches the
+  namespace for every client; it clears only its own session's evidence.
 
 ## Instructions
 
@@ -151,10 +185,10 @@ default 50) and `[cursor]`.
 | `suggest_schema` | `[extend]`, `[min_count]` (default 1), `[format]` (`selfgraph` or `neo4j`) ([suggesting a schema](schema.md#suggesting-a-schema-from-the-graph)) |
 | `list_namespaces` | none ([several graphs](#several-graphs)) |
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
-| `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]` |
+| `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)) |
 | `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
 | `index_code` | `[paths]` (directories inside the working directory, default the directory itself), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
-| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]` ([syncing a folder](#syncing-a-folder)) |
+| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
@@ -176,7 +210,7 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]` |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
@@ -195,7 +229,8 @@ default 50) and `[cursor]`.
 server session the numbers continue: a second numbered `retrieve` starts after the
 last number the first returned, so every number names one record.
 `check_citations` checks an answer against all the evidence numbered
-`retrieve` calls returned in the session. `use_namespace` clears that evidence.
+`retrieve` calls returned in the session. Each client session, over stdio or
+[HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
 
 ### Annotations
 
@@ -321,7 +356,7 @@ server's working directory, so start the server in the project directory.
 `sync_folder` runs the same sync as [`selfgraph sync DIR`](cli.md#sync), once,
 on a directory inside the server's working directory. Its arguments are the
 command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
-`resolver`, and `contradiction`.
+`resolver`, `contradiction`, and `chunking`.
 
 - `directory` is checked like an `index_code` path: one that leads outside the
   working directory, or a server started in the home directory or the
@@ -346,6 +381,7 @@ process can exit, and the next call reopens it.
 | `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None)`: configures and serves over stdio | `await runStdio(settings?)` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN` | `await runHttp(settings?, { host?, port?, token? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 
@@ -371,9 +407,10 @@ that failed, and its text is the same object as JSON:
 An error about one argument or key also carries `field`, such as
 `"field": "limit"`. The `hint`, `docs`, and `agent_guide` fields come with the
 first error of each code in a session, and are left out after that, so a
-repeated failure costs fewer tokens. Each server built with `build_server()`
-(`buildServer()` in TypeScript) is its own session, so two servers in one
-process do not share it; `configure` changes the backend and keeps the session.
+repeated failure costs fewer tokens. Each client session, over stdio or
+[HTTP](#over-http), has its own, and so does each server built with
+`build_server()` (`buildServer()` in TypeScript), so two servers in one process
+do not share it; `configure` changes the backend and keeps the session.
 
 A result with warnings, such as an insert, carries `warning_hints`, the hint
 of each [warning code](errors.md#warning-codes) the session has not seen yet.

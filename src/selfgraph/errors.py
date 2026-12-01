@@ -81,8 +81,8 @@ HINTS: dict[ErrorCode, str] = {
         "the LLM unless the user asks."
     ),
     "embedder_required": (
-        "The `embeddings` seeds tier needs an embedder. Pass one with the SDK's `embedder` option. Do not "
-        "switch to another seeds tier unless the user asks."
+        "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. "
+        "Do not switch to another tier unless the user asks."
     ),
     "schema_required": (
         "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the "
@@ -426,6 +426,7 @@ class InternalError(SelfGraphError):
 CLOSED_MESSAGE = "this SelfGraph is closed; create a new SelfGraph to keep using the store"
 LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
+RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
 STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
@@ -464,6 +465,7 @@ def setting_hint(key: str) -> str:
 
 _SURFACE_HINTS = (
     (LLM_HINT, "pass --llm-provider and --llm-model (or SELFGRAPH_LLM_*)"),
+    (RERANK_EMBEDDER_HINT, "which only the SDK can take; use --rerank lexical here"),
     (EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"),
     (TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"),
     (STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),

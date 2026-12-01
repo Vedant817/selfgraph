@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { loadTokenizer } from "../../src/chunking.js";
+import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
@@ -56,8 +56,15 @@ import { casefold } from "../../src/internal/casefold.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
+import {
+  insertAttributes,
+  neighborsAttributes,
+  pathAttributes,
+  retrieveAttributes,
+  syncAttributes,
+} from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
-import { callTool, isBlockedQuery, servedTools } from "../../src/mcp.js";
+import { callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -2277,6 +2284,34 @@ async function errorOf(call: () => Promise<unknown>): Promise<object | string> {
   return "accepted";
 }
 
+const HTTP_OPTIONS: [string, number | string][] = [
+  ["0.0.0.0", 8765],
+  ["::", "8765"],
+  ["127.0.0.2", " +8080 "],
+  ["[::1]", 1],
+  ["LocalHost", 65535],
+  ["localhost", "0"],
+  ["localhost", "65536"],
+  ["localhost", "80x"],
+  ["localhost", 1.5],
+  [" ", 8765],
+];
+const HTTP_REQUESTS: [Record<string, string>, boolean, string | null][] = [
+  [{ host: "127.0.0.1:8765" }, true, null],
+  [{ host: "[::1]:8765" }, true, null],
+  [{ host: "localhost" }, true, null],
+  [{ host: "127.9.9.9:1", origin: "http://localhost:3000" }, true, null],
+  [{ host: "evil.example:8765" }, true, null],
+  [{ host: "127.0.0.1.evil.example" }, true, null],
+  [{}, true, null],
+  [{ host: "localhost:1", origin: "null" }, true, null],
+  [{ host: "localhost:1", origin: "http://[::1]:1" }, true, null],
+  [{ host: "localhost:1", origin: "https://evil.example" }, true, null],
+  [{ host: "evil.example", authorization: "Bearer t" }, false, "t"],
+  [{ host: "evil.example", authorization: "bearer t" }, false, "t"],
+  [{ host: "localhost:1" }, true, "t"],
+];
+
 /**
  * Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
  *
@@ -2292,6 +2327,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
   return {
     cypher_query_length: await errorOf(() => graph.runCypher(`RETURN 1 // ${"é".repeat(32_768)}`)),
     cypher_keyword_boundary: { blocked: isBlockedQuery("RETURN 42SET") },
+    mcp_http_options: await Promise.all(
+      HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
+    ),
+    mcp_http_refusals: HTTP_REQUESTS.map(([headers, loopback, token]) => httpRefusal(headers, loopback, token)),
     proto_value_type: await errorOf(() =>
       graph.insert.facts({
         entities: [{ type: "Person", name: "Proto", external_ids: JSON.parse('{"__proto__":1}') }],
@@ -3151,6 +3190,14 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const syncAgain = await synced.insert.sync(folder);
   const syncEdit = await synced.insert.sync({ "a.md": "Alice works at Acme.", "c.md": null }, { remove_missing: true });
   out.sync = toJsonable({ first: syncFirst, again: syncAgain, edit: syncEdit });
+  const synced1 = syncFirst.sources[0]!.result!;
+  out.span_attributes = [
+    syncAttributes(syncEdit),
+    insertAttributes(synced1),
+    retrieveAttributes(await synced.retrieve("Alice")),
+    neighborsAttributes(await synced.neighbors(synced1.entities[0]!.id)),
+    pathAttributes(await synced.findPath(synced1.entities[0]!.id, synced1.entities.at(-1)!.id)),
+  ];
   await graph.insert.facts(
     {
       entities: [
@@ -3171,6 +3218,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
+  out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
@@ -3411,6 +3459,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.placeholders = await placeholders(graph);
+  out.markdown_chunking = await markdownChunking(graph);
   out.namespaces = await namespaceList(graph);
   return out;
 }
@@ -3440,6 +3489,32 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
       .filter((n) => n.namespace.startsWith(prefix))
       .map((n) => ({ ...n, namespace: n.namespace.replace(graph.namespace, "<ns>") })),
   };
+}
+
+const MARKDOWN_DOC =
+  "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n" +
+  "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \u{1f680} text\n# Other\nlast";
+
+/**
+ * Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the chunks, the stored chunk nodes, the plain and numbered context, and the error for an unknown chunking.
+ */
+async function markdownChunking(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_markdown` });
+  const sv = (await g.insert.text(MARKDOWN_DOC, { source_id: "guide", chunking: "markdown" })).source_version!;
+  await loadTokenizer();
+  const chunks = chunkMarkdown(MARKDOWN_DOC, { max_tokens: 8, overlap_tokens: 2 });
+  const stored = await g.store.childNodes(g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk");
+  const numbered = await g.retrieve("Ann widget install", { numbered: true });
+  return toJsonable({
+    chunks: chunks.map((c) => [c.index, c.text, c.start_offset, c.end_offset, c.section]),
+    stored: stored.sort((a, b) => Number(a.index) - Number(b.index)),
+    context: (await g.retrieve("Ann widget install")).context,
+    numbered: [numbered.context, numbered.evidence],
+    unknown: await errorOf(() => g.insert.sync({ guide: MARKDOWN_DOC }, { chunking: "words" as Chunking })),
+  });
 }
 
 const PLACEHOLDER_FACTS: Extraction = {
@@ -3576,6 +3651,58 @@ async function passageRanking(graph: SelfGraph): Promise<{ tied: string; ranked:
   const ranked: Record<string, string> = {};
   for (const word of ["word3", "word4", "word9"]) ranked[word] = (await g.retrieve(`Ann ${word}`)).context;
   return { tied: (await g.retrieve("Ann")).context, ranked };
+}
+
+/**
+ * Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each tier's reported tiers and contexts, and the errors.
+ */
+async function rerankTiers(graph: SelfGraph): Promise<unknown> {
+  const people = {
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "City", name: "Paris" },
+    ],
+  };
+  const links = [
+    ["WORKS_AT", "company:acme"],
+    ["LIVES_IN", "city:paris"],
+    ["LIKES", "fruit:mango"],
+  ];
+  const namespace = `${graph.namespace}_rerank`;
+  const g = new SelfGraph(graph.store, {
+    namespace,
+    extractor: { extract: async () => people },
+    embedder: { embed: async (texts) => texts.map((t) => [t.toLowerCase().split("paris").length - 1, 1]) },
+  });
+  const companies = [
+    { type: "Company", name: "Acme" },
+    { type: "Fruit", name: "Mango" },
+  ];
+  await g.insert.text("Ann works at Acme.", { source_id: "work" });
+  await g.insert.text("Ann lives in Paris.", { source_id: "home" });
+  await g.insert.facts({ entities: companies });
+  await g.insert.facts({ relations: links.map(([t, e]) => ({ from_entity: "person:ann", type: t!, to_entity: e! })) });
+  const out: Record<string, unknown> = {};
+  for (const tier of ["off", "lexical", "embeddings"] as const) {
+    const full = await g.retrieve("Ann Paris", { rerank: tier, budget_tokens: 3000 });
+    const tight = await g.retrieve("Ann Paris", { rerank: tier, budget_tokens: 40 });
+    out[tier] = { tiers: full.tiers, context: full.context, tight: tight.context };
+  }
+  const custom = new SelfGraph(graph.store, {
+    namespace,
+    reranker: { score: async (_query, texts) => texts.map((t) => t.length) },
+  });
+  out.custom = (await custom.retrieve("Ann Paris")).context;
+  const cited = await g.retrieve("Ann Paris", { rerank: "lexical", numbered: 3 });
+  out.numbered = { context: cited.context, evidence: cited.evidence };
+  out.errors = [
+    await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
+    await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
+  ];
+  return out;
 }
 
 /**

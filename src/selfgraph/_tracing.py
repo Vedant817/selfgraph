@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import functools
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, TypeVar
+
+from .errors import SelfGraphError
+from .models import CodeIndexResult, InsertResult, NeighborsResult, PathResult, RetrievalResult, SyncResult
+
+__all__ = [
+    "code_index_attributes",
+    "insert_attributes",
+    "neighbors_attributes",
+    "path_attributes",
+    "retrieve_attributes",
+    "sync_attributes",
+    "traced",
+    "traced_method",
+]
+
+T = TypeVar("T")
+Attributes = Mapping[str, str | bool | int]
+
+
+@functools.cache
+def _api() -> Any:
+    """Import the OpenTelemetry trace API once, or report that it is not installed.
+
+    @return (Any): the opentelemetry.trace module, or None without the otel extra.
+    """
+    try:
+        from opentelemetry import trace
+    except ImportError:
+        return None
+    return trace
+
+
+async def traced(
+    name: str, attributes: Attributes, call: Awaitable[T], describe: Callable[[T], Attributes] | None = None
+) -> T:
+    """Await a call inside a span of the selfgraph tracer, or plainly when OpenTelemetry is not installed.
+
+    @param name (str): the span name.
+    @param attributes (Attributes): the attributes known before the call.
+    @param call (Awaitable[T]): the call to await.
+    @param describe (Callable[[T], Attributes] | None): the attributes of its result, counts and tiers only.
+    @return (T): the call's result; an error sets the span status and its code and is raised unchanged.
+    """
+    trace = _api()
+    if trace is None:
+        return await call
+    with trace.get_tracer("selfgraph").start_as_current_span(
+        name, attributes=dict(attributes), record_exception=False, set_status_on_exception=False
+    ) as span:
+        try:
+            result = await call
+        except Exception as exc:
+            code = exc.code if isinstance(exc, SelfGraphError) else "internal_error"
+            span.set_attributes({"selfgraph.error.code": code, "error.type": code})
+            span.set_status(trace.Status(trace.StatusCode.ERROR, code))
+            raise
+        if describe is not None:
+            span.set_attributes(dict(describe(result)))
+        return result
+
+
+def traced_method(name: str, describe: Callable[[Any], Attributes]) -> Callable[[T], T]:
+    """Wrap an async graph method in a span that carries the graph's namespace and the counts of its result.
+
+    @param name (str): the span name.
+    @param describe (Callable[[Any], Attributes]): the attributes of the method's result.
+    @return (Callable[[T], T]): the decorator.
+    """
+
+    def wrap(fn: Any) -> Any:
+        @functools.wraps(fn)
+        async def run(self: Any, *args: Any, **kwargs: Any) -> Any:
+            namespace = getattr(self, "_c", self).namespace
+            return await traced(name, {"selfgraph.namespace": namespace}, fn(self, *args, **kwargs), describe)
+
+        return run
+
+    return wrap
+
+
+def _tiers(tiers: Mapping[str, str]) -> dict[str, str]:
+    """Name each tier that ran as a selfgraph.tier attribute.
+
+    @param tiers (Mapping[str, str]): the result's tiers.
+    @return (dict[str, str]): the attributes.
+    """
+    return {f"selfgraph.tier.{key}": value for key, value in tiers.items()}
+
+
+def _status_counts(prefix: str, statuses: list[str]) -> dict[str, int]:
+    """Count each status in a list of statuses under a prefix.
+
+    @param prefix (str): the attribute prefix.
+    @param statuses (list[str]): the statuses.
+    @return (dict[str, int]): one count per status.
+    """
+    return {f"{prefix}.{s}": statuses.count(s) for s in ("added", "updated", "unchanged", "removed")}
+
+
+def insert_attributes(result: InsertResult) -> Attributes:
+    """Count what an insert wrote, with the tiers that ran.
+
+    @param result (InsertResult): the insert result.
+    @return (Attributes): the attributes.
+    """
+    return {
+        "selfgraph.entities": len(result.entities),
+        "selfgraph.relations": len(result.relations),
+        "selfgraph.preferences": len(result.preferences),
+        "selfgraph.decisions": len(result.decisions),
+        "selfgraph.merges": len(result.merges),
+        "selfgraph.warnings": len(result.warnings),
+        **_tiers(result.tiers),
+    }
+
+
+def sync_attributes(result: SyncResult) -> Attributes:
+    """Count the synced sources by status, with the warnings.
+
+    @param result (SyncResult): the sync result.
+    @return (Attributes): the attributes.
+    """
+    statuses = [source.status for source in result.sources]
+    return {
+        "selfgraph.sources": len(statuses),
+        **_status_counts("selfgraph.sources", statuses),
+        "selfgraph.warnings": len(result.warnings),
+    }
+
+
+def retrieve_attributes(result: RetrievalResult) -> Attributes:
+    """Count what a retrieval collected, with the tiers that ran.
+
+    @param result (RetrievalResult): the retrieval result.
+    @return (Attributes): the attributes.
+    """
+    return {
+        "selfgraph.seeds": len(result.seeds),
+        "selfgraph.entities": len(result.subgraph.entities),
+        "selfgraph.relations": len(result.subgraph.relations),
+        "selfgraph.hubs": len(result.hubs),
+        **_tiers(result.tiers),
+    }
+
+
+def neighbors_attributes(result: NeighborsResult) -> Attributes:
+    """Count the entities and relations a neighbors call reached.
+
+    @param result (NeighborsResult): the neighbors result.
+    @return (Attributes): the attributes.
+    """
+    return {
+        "selfgraph.entities": len(result.neighbors),
+        "selfgraph.relations": len(result.relations),
+        "selfgraph.truncated": result.truncated,
+    }
+
+
+def path_attributes(result: PathResult) -> Attributes:
+    """Report whether a path was found and its length.
+
+    @param result (PathResult): the path result.
+    @return (Attributes): the attributes.
+    """
+    return {"selfgraph.found": result.found, "selfgraph.steps": len(result.steps)}
+
+
+def code_index_attributes(result: CodeIndexResult) -> Attributes:
+    """Count the files a code index wrote by status, with the skipped files and the warnings.
+
+    @param result (CodeIndexResult): the code index result.
+    @return (Attributes): the attributes.
+    """
+    statuses = [f.status for f in result.files]
+    return {
+        "selfgraph.files": len(statuses),
+        **_status_counts("selfgraph.files", statuses),
+        "selfgraph.skipped": len(result.skipped),
+        "selfgraph.warnings": len(result.warnings),
+    }

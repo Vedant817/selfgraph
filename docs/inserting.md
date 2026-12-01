@@ -33,6 +33,7 @@ result = await graph.insert.text(
 | `event_time` | The default time for the extracted facts. |
 | `metadata` | Fields attached to the source. |
 | `replace_source` | The text is the new content of `source_id`. See [Replacing a source](#replacing-a-source). |
+| `chunking` | `"tokens"` (default) or `"markdown"`. See [Chunking](#chunking). |
 
 Empty or whitespace-only text raises `ValidationError` before any LLM call.
 
@@ -404,6 +405,7 @@ Text is split into chunks of up to 512 tokens with a 64-token overlap. Without
 | Function | Python | TypeScript |
 |----------|--------|------------|
 | Split text | `chunk_text(text, max_tokens=, overlap_tokens=)` from `selfgraph.extraction` | `chunkText` |
+| Split markdown | `chunk_markdown(text, max_tokens=, overlap_tokens=)` from `selfgraph.extraction` | `chunkMarkdown` |
 | Count tokens | `count_tokens(text)` from `selfgraph.extraction.chunking` | `countTokens` |
 
 `max_tokens` must be at least 1, and `overlap_tokens` from 0 to `max_tokens - 1`,
@@ -419,6 +421,33 @@ for example with no network, SelfGraph logs one warning on the `selfgraph` logge
 and estimates for the rest of the process. Set `TIKTOKEN_CACHE_DIR` to a directory
 holding the cached encoding to run offline. The TypeScript SDK reads the encoding
 bundled with `js-tiktoken`, so it needs no network.
+
+### Markdown
+
+`insert.text(text, chunking="markdown")` and `insert.sync(sources, chunking="markdown")`
+(`{ chunking: "markdown" }` in TypeScript, `--chunking markdown` on `insert text`
+and `sync`, `chunking` on the MCP `insert_text` and `sync_folder` tools) chunk the text with
+`chunk_markdown`:
+
+- **Sections.** The text splits on ATX headings, `#` to `######`, outside fenced
+  code blocks. A section runs from its heading line to the next heading.
+- **Sizes.** Each section is chunked as `chunk_text` chunks text, so no chunk
+  spans two sections. A section with nothing under its heading gets no chunk.
+- **`section`.** Each chunk carries its heading path joined with ` > `, such as
+  `Guide > Install`, and `""` before the first heading. The Chunk node stores it.
+- **Retrieval.** A passage with a section starts with one
+  `SOURCE | [section: Guide > Install]` line, and the section's words count
+  toward the passage's rank. With `numbered`, the line carries the passage's
+  number and starts its evidence `text`.
+- **LLM.** Extraction sends the same chunks, so each relation's `chunk_id`
+  names a stored chunk.
+
+The default `"tokens"` writes the same chunks, ids, and offsets as before, with no
+`section`. Any other value raises `ValidationError` on `chunking`. Chunk ids hang
+off the content-addressed version, so text already stored keeps its chunks: `sync`
+reports it `unchanged`, and inserting the same text again with the other chunking
+overwrites chunks by index and leaves any extra ones. Give it another `source_id`
+instead.
 
 ## Unknown keys
 

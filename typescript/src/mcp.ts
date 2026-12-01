@@ -1,6 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
+import { isIPv4, isIPv6 } from "node:net";
 import { z } from "zod";
+import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { diffTimelineView } from "./diff.js";
@@ -9,7 +13,7 @@ import { toOssie } from "./export.js";
 import { BLANK, blankLexicalTokens, checkCypherLimits } from "./internal/cypherGuard.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
-import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr } from "./internal/py.js";
+import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
 import {
   type ContextEvidence,
   DEFAULT_STANCE,
@@ -46,7 +50,7 @@ import {
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
-import type { SeedTier } from "./tiers.js";
+import type { RerankTier, SeedTier } from "./tiers.js";
 import { checkOptions, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
@@ -274,7 +278,7 @@ export const TOOLS: Tool[] = [
       const switched = buildGraph(next, g.store);
       settings = next;
       graph.set(switched);
-      sessionEvidence.length = 0;
+      heldEvidence().length = 0;
       const held = (await switched.namespaces()).find((n) => n.namespace === a.namespace);
       return {
         namespace: a.namespace,
@@ -298,7 +302,9 @@ export const TOOLS: Tool[] = [
       SCHEMA_ARGS +
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
       " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
-      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids.",
+      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
+      " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
+      " above its passages.",
     input: {
       text: str,
       source_id: optStr,
@@ -311,11 +317,13 @@ export const TOOLS: Tool[] = [
       instructions: optObj,
       prompts: optObj,
       replace_source: z.boolean().default(false),
+      chunking: z.enum(CHUNKINGS).default("tokens"),
     },
     run: async (g, a) =>
       surfaced(
         await g.insert.text(a.text, {
           replace_source: a.replace_source,
+          chunking: a.chunking,
           source_id: a.source_id,
           event_time: time(a.event_time, "event_time"),
           metadata: a.metadata,
@@ -397,10 +405,18 @@ export const TOOLS: Tool[] = [
       "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
       "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
       "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
-      "invalidated. resolver and contradiction override the server's for this call. Returns each source's status " +
+      "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
+      "changed file on headings, as insert_text does. Returns each source's status " +
       "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text.",
-    input: { directory: str, globs: optList, remove_missing: z.boolean().default(false), resolver, contradiction },
+    input: {
+      directory: str,
+      globs: optList,
+      remove_missing: z.boolean().default(false),
+      resolver,
+      contradiction,
+      chunking: z.enum(CHUNKINGS).default("tokens"),
+    },
     run: async (g, a) => {
       const folder = codeRoots([a.directory], "sync_folder")[0]!;
       let isDirectory = false;
@@ -409,7 +425,12 @@ export const TOOLS: Tool[] = [
       } catch {}
       if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
       const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
-      const options = { remove_missing: a.remove_missing, resolver: a.resolver, contradiction: a.contradiction };
+      const options = {
+        remove_missing: a.remove_missing,
+        resolver: a.resolver,
+        contradiction: a.contradiction,
+        chunking: a.chunking,
+      };
       return surfaced(
         await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
@@ -839,8 +860,9 @@ export const TOOLS: Tool[] = [
     description:
       'Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking. ' +
       "as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at reads only what the " +
-      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy " +
-      "and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or more " +
+      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy, " +
+      "seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph " +
+      "records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
@@ -858,6 +880,7 @@ export const TOOLS: Tool[] = [
       seeds: optStr,
       skip_hubs: z.boolean().default(false),
       numbered: z.boolean().default(false),
+      rerank: optStr,
     },
     run: async (g, a) => {
       const result = await g.retrieve(a.query ?? null, {
@@ -871,9 +894,10 @@ export const TOOLS: Tool[] = [
         as_of: a.as_of,
         known_at: a.known_at,
         seeds: a.seeds as SeedTier | null | undefined,
-        numbered: a.numbered ? sessionEvidence.length + 1 : false,
+        numbered: a.numbered ? heldEvidence().length + 1 : false,
+        rerank: a.rerank as RerankTier | null | undefined,
       });
-      sessionEvidence.push(...(result.evidence ?? []));
+      heldEvidence().push(...(result.evidence ?? []));
       return result;
     },
   }),
@@ -884,7 +908,7 @@ export const TOOLS: Tool[] = [
       "unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences " +
       "with numbers or capitalized names none of their cited records hold, with the missing terms).",
     input: { answer: str },
-    run: async (_g, a) => checkCitations(a.answer, sessionEvidence),
+    run: async (_g, a) => checkCitations(a.answer, heldEvidence()),
   }),
   tool({
     name: "neighbors",
@@ -1011,6 +1035,17 @@ export const TOOLS: Tool[] = [
 
 let settings: GraphSettings | null = null;
 const sessionEvidence: ContextEvidence[] = [];
+let serverEvidence = new WeakMap<Set<string>, ContextEvidence[]>();
+const evidenceScope = new AsyncLocalStorage<ContextEvidence[]>();
+
+/**
+ * The evidence of the server session running the current call, or the shared list for a call made without a server.
+ *
+ * @return (ContextEvidence[]): the evidence check_citations checks against.
+ */
+function heldEvidence(): ContextEvidence[] {
+  return evidenceScope.getStore() ?? sessionEvidence;
+}
 const graph = new Lazy(async () => {
   if (settings === null) settings = settingsFromEnv();
   const g = SelfGraph.connect(settings);
@@ -1031,6 +1066,7 @@ const graph = new Lazy(async () => {
 export async function configure(value: GraphSettings | null = null): Promise<void> {
   settings = value ?? settingsFromEnv();
   sessionEvidence.length = 0;
+  serverEvidence = new WeakMap();
   await close();
 }
 
@@ -1205,7 +1241,10 @@ async function respond(
   hinted: Set<string>,
   tools: readonly Tool[],
 ) {
-  const { result, isError } = await callTool(target, args, hinted, tools);
+  if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, []);
+  const { result, isError } = await evidenceScope.run(serverEvidence.get(hinted)!, () =>
+    callTool(target, args, hinted, tools),
+  );
   const content = [{ type: "text", text: JSON.stringify(result, null, 2) }];
   const nullable = !isError && NULLABLE.includes(typeof target === "string" ? target : target.name);
   const structured =
@@ -1267,4 +1306,177 @@ export async function runStdio(value: GraphSettings | null = null): Promise<void
   await server.connect(new StdioServerTransport());
   await new Promise<void>((resolve) => process.stdin.once("close", resolve));
   await close();
+}
+
+/**
+ * Whether a host name or address names this machine: localhost, an address in 127.0.0.0/8, or ::1.
+ *
+ * @param name (string | undefined): the name, with or without IPv6 brackets.
+ * @return (boolean): true for a loopback name.
+ */
+function isLoopback(name: string | undefined): boolean {
+  const host = (name ?? "").toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+  if (host === "localhost") return true;
+  if (isIPv4(host)) return host.startsWith("127.");
+  return isIPv6(host) && !host.includes("%") && new URL(`http://[${host}]`).hostname === "[::1]";
+}
+
+/**
+ * The host part of a Host header, without its port.
+ *
+ * @param value (string): the header value, such as 127.0.0.1:8765 or [::1]:8765.
+ * @return (string): the host.
+ */
+function headerHost(value: string): string {
+  if (value.startsWith("[")) return `${value.split("]")[0]}]`;
+  return value.split(":").length === 2 ? value.split(":")[0]! : value;
+}
+
+/**
+ * The host name of an Origin header, or undefined when it has none.
+ *
+ * @param value (string): the header value.
+ * @return (string | undefined): the host name.
+ */
+function originHost(value: string): string | undefined {
+  try {
+    return new URL(value).hostname || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface HttpOptions {
+  host?: string;
+  port?: number | string;
+  token?: string | null;
+}
+
+/**
+ * Validate the HTTP server options, refusing a non-loopback host without a token.
+ *
+ * @param options (HttpOptions): the host, port, and token; a missing token reads SELFGRAPH_MCP_TOKEN.
+ * @return ({host: string; port: number; token: string | null}): the checked options.
+ */
+export function httpOptions(options: HttpOptions): { host: string; port: number; token: string | null } {
+  const host = options.host ?? "127.0.0.1";
+  const port = options.port ?? 8765;
+  const token =
+    (options.token === undefined || options.token === null ? process.env.SELFGRAPH_MCP_TOKEN : options.token) || null;
+  if (!pyStrip(host)) throw new ValidationError("host cannot be empty", { code: "invalid_setting", field: "host" });
+  const text = typeof port === "string" ? pyStrip(port) : port;
+  const n = typeof text === "string" && /^\+?[0-9]{1,5}$/.test(text) ? Number(text) : text;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new ValidationError(`port must be an integer from 1 to 65535, got ${pyRepr(port)}`, {
+      code: "invalid_setting",
+      field: "port",
+    });
+  }
+  if (token === null && !isLoopback(host)) {
+    throw new ValidationError(
+      `host ${pyRepr(host)} is not a loopback address, so the server needs a token; pass --token ` +
+        "(or SELFGRAPH_MCP_TOKEN)",
+      { code: "invalid_setting", field: "token" },
+    );
+  }
+  return { host, port: n, token };
+}
+
+/**
+ * Why the HTTP server refuses a request: a Host or Origin that is not loopback on a loopback server, or no token.
+ *
+ * @param headers (IncomingHttpHeaders): the request headers.
+ * @param loopback (boolean): whether the server is bound to a loopback host.
+ * @param token (string | null): the bearer token the server needs, or null.
+ * @return ([number, string] | null): the status and message, or null to serve the request.
+ */
+export function httpRefusal(
+  headers: IncomingHttpHeaders,
+  loopback: boolean,
+  token: string | null,
+): [number, string] | null {
+  if (loopback && !isLoopback(headerHost(headers.host ?? "")))
+    return [403, "the Host header must name a loopback address"];
+  if (loopback && headers.origin !== undefined && !isLoopback(originHost(headers.origin)))
+    return [403, "the Origin header must name a loopback address"];
+  const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
+  const sent = digest(Buffer.from(headers.authorization ?? "", "latin1"));
+  if (token !== null && !timingSafeEqual(sent, digest(Buffer.from(`Bearer ${token}`))))
+    return [401, "a valid bearer token is required"];
+  return null;
+}
+
+interface HttpTransport {
+  sessionId?: string;
+  onclose?: () => void;
+  handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Configure the backend and serve the tools over streamable HTTP at /mcp, one MCP session per client.
+ *
+ * @param value (GraphSettings | null): the backend settings, or null to read the environment.
+ * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send.
+ * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
+ */
+export async function runHttp(
+  value: GraphSettings | null = null,
+  options: HttpOptions = {},
+): Promise<{ url: string; close(): Promise<void> }> {
+  const checked = checkSettings(value ?? settingsFromEnv());
+  const { host, port, token } = httpOptions(options);
+  const { StreamableHTTPServerTransport } = await loadOptional<{
+    StreamableHTTPServerTransport: new (options: {
+      sessionIdGenerator: () => string;
+      onsessioninitialized: (id: string) => void;
+    }) => HttpTransport;
+  }>(
+    "@modelcontextprotocol/sdk/server/streamableHttp.js",
+    "the MCP server needs '@modelcontextprotocol/sdk'",
+    SelfGraphError,
+  );
+  await configure(checked);
+  const loopback = isLoopback(host);
+  const sessions = new Map<string, HttpTransport>();
+  const send = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) =>
+    res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+  const serve = async (req: IncomingMessage, res: ServerResponse) => {
+    const refusal = httpRefusal(req.headers, loopback, token);
+    if (refusal !== null) {
+      const [status, error] = refusal;
+      return send(res, status, { error }, status === 401 ? { "www-authenticate": "Bearer" } : {});
+    }
+    if (new URL(req.url ?? "/", "http://localhost").pathname !== "/mcp")
+      return res.writeHead(404, { "content-type": "text/plain" }).end("Not Found");
+    const id = req.headers["mcp-session-id"];
+    const transport = typeof id === "string" ? sessions.get(id) : undefined;
+    if (transport !== undefined) return transport.handleRequest(req, res);
+    if (id !== undefined)
+      return send(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null });
+    const fresh = new StreamableHTTPServerTransport({
+      sessionIdGenerator: randomUUID,
+      onsessioninitialized: (sid) => sessions.set(sid, fresh),
+    });
+    fresh.onclose = () => sessions.delete(fresh.sessionId ?? "");
+    await (await buildServer()).connect(fresh);
+    await fresh.handleRequest(req, res);
+    if (fresh.sessionId === undefined) await fresh.close();
+  };
+  const http = createServer((req, res) => {
+    serve(req, res).catch(() => res.headersSent || send(res, 500, { error: "internal error" }));
+  });
+  await new Promise<void>((resolve, reject) => {
+    http.once("error", reject);
+    http.listen(port, host, resolve);
+  });
+  const shown = isIPv6(host) ? `[${host}]` : host;
+  return {
+    url: `http://${shown}:${port}/mcp`,
+    close: async () => {
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+      await close();
+    },
+  };
 }

@@ -324,7 +324,7 @@ describe("MCP tools over Kuzu", () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
     expect(keys("insert_text")).toEqual(
-      "contradiction event_time instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
+      "chunking contradiction event_time instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
         " ",
       ),
     );
