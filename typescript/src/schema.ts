@@ -680,7 +680,7 @@ async function mergedFacts<T extends SchemaSubject>(
   const entityState = new Map<string, [string, JsonObject]>();
   for (const [eid, props] of await nodesById(runner, ns, L_ENTITY, eids)) {
     const stored = decodeEntity(props);
-    entityState.set(eid, [stored.type, stored.properties]);
+    if (!stored.placeholder) entityState.set(eid, [stored.type, stored.properties]);
   }
   for (const { eid, etype, ent } of entityKeys) {
     const [prevType, prevProps] = entityState.get(eid) ?? [etype, null];

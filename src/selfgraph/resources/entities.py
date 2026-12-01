@@ -37,6 +37,8 @@ class Entities(Resource):
     ) -> Entity:
         """Create one entity. The positional order is (name, type), e.g. create("Jane Doe", "Person").
 
+        A placeholder with the same id becomes this entity, keeping its relations.
+
         @param name (str): the entity name.
         @param type (str): the entity type; a schema alias becomes the schema's type name before the id is derived.
         @param id (str | None): explicit id, else derived as type:name; a prefix naming the type's schema alias

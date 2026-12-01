@@ -22,6 +22,7 @@ export interface RelationCreateOptions {
   event_time?: DateTimeInput | null;
   evidence?: readonly EvidenceInput[];
   contradiction?: ContradictionMode | null;
+  placeholders?: boolean;
 }
 
 export interface RelationListOptions {
@@ -46,6 +47,7 @@ const CREATE_KEYS = keysOf<RelationCreateOptions>({
   event_time: true,
   evidence: true,
   contradiction: true,
+  placeholders: true,
 });
 const LIST_KEYS = keysOf<RelationListOptions>({
   from_entity: true,
@@ -67,7 +69,7 @@ export class Relations extends Resource {
   /**
    * Create a relation, or reassert one a contradiction invalidated, as a new current version.
    *
-   * A reassertion carries exactly the given properties and emits a "relation_reasserted" warning naming the retired revision.
+   * A reassertion carries exactly the given properties and emits a "relation_reasserted" warning naming the retired revision. With placeholders, an endpoint the graph does not hold is stored as a placeholder entity and reported as a "placeholder_created" warning, instead of failing.
    *
    * Under contradiction mode llm the cardinality rules run as supersede, then the LLM judges older rival relations and retires the ones the new relation makes untrue.
    *
@@ -76,7 +78,7 @@ export class Relations extends Resource {
    * @param fromEntity (string): the source entity id.
    * @param type (string): the relation type, normalized to UPPER_SNAKE; a schema alias becomes the schema's type.
    * @param toEntity (string): the destination entity id.
-   * @param options (RelationCreateOptions): an explicit id, properties, event time, evidence, and a per-call contradiction mode whose warnings go to stderr.
+   * @param options (RelationCreateOptions): an explicit id, properties, event time, evidence, a per-call contradiction mode whose warnings go to stderr, and placeholders.
    * @return (Relation): the created relation; throws ConflictError when the id already exists.
    */
   async create(
@@ -103,6 +105,7 @@ export class Relations extends Resource {
         properties: options.properties ?? null,
         event_time: eventTime,
         evidence,
+        placeholders: options.placeholders ?? false,
       };
       const check = { ...conflicts, ...(strict && { contradiction: "strict" }) };
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;

@@ -54,6 +54,8 @@ export class Entities extends Resource {
   /**
    * Create one entity, deriving its id as type:name unless options.id is given.
    *
+   * A placeholder with the same id becomes this entity, keeping its relations.
+   *
    * @param name (string): the entity name.
    * @param type (string): the entity type; a schema alias becomes the schema's type name before the id is derived.
    * @param options (EntityCreateOptions): an explicit id, whose prefix naming the type's schema alias becomes the schema type's id form; aliases, external ids, and properties.

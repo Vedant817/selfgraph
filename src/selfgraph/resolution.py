@@ -730,6 +730,9 @@ async def plan_resolution(
 ) -> Resolution:
     """Resolve each new entity without an explicit id against compatible stored and batch entities, and rewrite refs.
 
+    A stored placeholder is never a candidate, since its name is read from its id: only an entity with that very id
+    fills it.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param facts (Extraction): the validated facts.
@@ -756,7 +759,11 @@ async def plan_resolution(
     named = {eid for _, eid, _, _ in keyed}
 
     def keep(props: dict[str, Any]) -> bool:
-        if _ops.entity_type_key(props["type"]) in wanted or props["id"] in named:
+        if props["id"] in named:
+            return True
+        if props.get("placeholder"):
+            return False
+        if _ops.entity_type_key(props["type"]) in wanted:
             return True
         return not fallback_forms.isdisjoint(_folded_forms(props["name"], tuple(props.get("aliases") or ())))
 

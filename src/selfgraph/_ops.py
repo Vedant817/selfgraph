@@ -819,17 +819,50 @@ async def _delete_evidence(runner: Any, ns: str, target_id: str) -> None:
     await runner.delete_nodes_by(ns, L_EVIDENCE, equals={"target_id": target_id})
 
 
-async def _entity_known(runner: Any, ns: str, eid: str, known: set[str] | frozenset[str]) -> bool:
+def placeholder_identity(eid: str) -> tuple[str, str]:
+    """The type and name a placeholder for an entity id carries, read from the id the way entity_id writes it.
+
+    @param eid (str): the canonical entity id the placeholder stands in for.
+    @return (tuple[str, str]): the id's type prefix and its name part with hyphens read as spaces, or the name part
+        as is when that leaves nothing; raises ValidationError when no entity can have the id.
+    """
+    prefix, _, rest = eid.partition(":")
+    name = " ".join(part for part in rest.split("-") if part) or rest
+    try:
+        _ids._require_entity_shape(eid)
+        _validate_entity_identity(eid, prefix, name)
+        _require_id_matches_type(eid, prefix)
+    except ValidationError as exc:
+        raise ValidationError(f"cannot create a placeholder for entity {eid!r}: {exc}") from None
+    return prefix, name
+
+
+async def _entity_known(
+    runner: Any, ns: str, eid: str, known: set[str] | frozenset[str], missing: list[str] | None = None
+) -> bool:
+    """Report whether an entity reference is in known or in the graph, or record it in missing when that is given.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eid (str): the entity reference.
+    @param known (set[str] | frozenset[str]): entity ids that count as present; a set gains each one found stored.
+    @param missing (list[str] | None): receives each absent reference once, which then counts as present.
+    @return (bool): True when the reference is present or recorded in missing.
+    """
     if not isinstance(eid, str):
         raise ValidationError(f"entity reference must be a string id, got {type_name(eid)}")
     if _has_control(eid):
         raise ValidationError("entity reference cannot contain control or surrogate characters")
-    if eid in known:
+    if eid in known or (missing is not None and eid in missing):
         return True
     present = await runner.node_exists(ns, L_ENTITY, eid)
     if present and isinstance(known, set):
         known.add(eid)
-    return present
+    if present or missing is None:
+        return present
+    placeholder_identity(eid)
+    missing.append(eid)
+    return True
 
 
 def _unchecked(eid: Any, known: set[str]) -> bool:
@@ -872,7 +905,13 @@ async def _prefetch_endpoints(
 
 
 async def _require_endpoints(
-    runner: Any, ns: str, from_id: str, to_id: str, hint: str, known: set[str] | frozenset[str] = frozenset()
+    runner: Any,
+    ns: str,
+    from_id: str,
+    to_id: str,
+    hint: str,
+    known: set[str] | frozenset[str] = frozenset(),
+    missing: list[str] | None = None,
 ) -> None:
     """Raise a ValidationError naming each relation endpoint that is neither in known nor in the graph.
 
@@ -882,32 +921,63 @@ async def _require_endpoints(
     @param to_id (str): the destination entity id.
     @param hint (str): the advice appended to the error.
     @param known (set[str] | frozenset[str]): entity ids that count as present.
+    @param missing (list[str] | None): receives each absent endpoint instead of the error, for placeholders.
     @return (None): nothing; raises ValidationError when an endpoint is missing.
     """
-    missing = [
+    absent = [
         f"{end}={eid!r}"
         for end, eid in (("from", from_id), ("to", to_id))
-        if not await _entity_known(runner, ns, eid, known)
+        if not await _entity_known(runner, ns, eid, known, missing)
     ]
-    if missing:
+    if absent:
         raise ValidationError(
-            f"relation endpoint{'s' if len(missing) > 1 else ''} not found ({', '.join(missing)}); {hint}",
+            f"relation endpoint{'s' if len(absent) > 1 else ''} not found ({', '.join(absent)}); {hint}",
             code="unknown_reference",
         )
 
 
 async def _require_entity(
-    runner: Any, ns: str, eid: str | None, context: str, known: set[str] | frozenset[str] = frozenset()
+    runner: Any,
+    ns: str,
+    eid: str | None,
+    context: str,
+    known: set[str] | frozenset[str] = frozenset(),
+    missing: list[str] | None = None,
 ) -> None:
-    if eid is not None and not await _entity_known(runner, ns, eid, known):
+    """Raise a ValidationError when an optional entity reference is neither known nor in the graph.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eid (str | None): the entity reference, or None to skip.
+    @param context (str): what holds the reference, named in the error.
+    @param known (set[str] | frozenset[str]): entity ids that count as present.
+    @param missing (list[str] | None): receives the reference instead of the error, for placeholders.
+    @return (None): nothing; raises ValidationError when the reference is unknown.
+    """
+    if eid is not None and not await _entity_known(runner, ns, eid, known, missing):
         raise ValidationError(f"{context} references unknown entity {eid!r}", code="unknown_reference")
 
 
 async def _require_preference_refs(
-    runner: Any, ns: str, value_entity: str, about_entity: str | None, known: set[str] | frozenset[str] = frozenset()
+    runner: Any,
+    ns: str,
+    value_entity: str,
+    about_entity: str | None,
+    known: set[str] | frozenset[str] = frozenset(),
+    missing: list[str] | None = None,
 ) -> None:
-    await _require_entity(runner, ns, value_entity, "preference", known)
-    await _require_entity(runner, ns, about_entity, "preference about_entity", known)
+    """Raise a ValidationError when a preference's value or about entity is neither known nor in the graph.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param value_entity (str): the preferred entity.
+    @param about_entity (str | None): the entity the preference is about, if any.
+    @param known (set[str] | frozenset[str]): entity ids that count as present.
+    @param missing (list[str] | None): receives each absent reference instead of the error, for placeholders.
+    @return (None): nothing; raises ValidationError on an unknown reference.
+    """
+    await _require_entity(runner, ns, value_entity, "preference", known, missing)
+    await _require_entity(runner, ns, about_entity, "preference about_entity", known, missing)
 
 
 async def _require_trace_refs(
@@ -917,11 +987,23 @@ async def _require_trace_refs(
     outcome_entity: str | None,
     alternative_entities: Iterable[str],
     known: set[str] | frozenset[str] = frozenset(),
+    missing: list[str] | None = None,
 ) -> None:
-    await _require_entity(runner, ns, actor_entity, "decision actor_entity", known)
-    await _require_entity(runner, ns, outcome_entity, "decision outcome_entity", known)
+    """Raise a ValidationError when a decision's actor, outcome, or alternative is neither known nor in the graph.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param actor_entity (str | None): the actor, if any.
+    @param outcome_entity (str | None): the outcome, if any.
+    @param alternative_entities (Iterable[str]): the alternatives.
+    @param known (set[str] | frozenset[str]): entity ids that count as present.
+    @param missing (list[str] | None): receives each absent reference instead of the error, for placeholders.
+    @return (None): nothing; raises ValidationError on an unknown reference.
+    """
+    await _require_entity(runner, ns, actor_entity, "decision actor_entity", known, missing)
+    await _require_entity(runner, ns, outcome_entity, "decision outcome_entity", known, missing)
     for alt in alternative_entities:
-        await _require_entity(runner, ns, alt, "decision alternative_entity", known)
+        await _require_entity(runner, ns, alt, "decision alternative_entity", known, missing)
 
 
 def _canonical_refs(facts: Extraction) -> Extraction:
@@ -968,7 +1050,11 @@ def _canonical_refs(facts: Extraction) -> Extraction:
 
 
 async def validate_facts(
-    runner: Any, ns: str, facts: Extraction, rewrite: Callable[[Extraction], Extraction] | None = None
+    runner: Any,
+    ns: str,
+    facts: Extraction,
+    rewrite: Callable[[Extraction], Extraction] | None = None,
+    placeholders: list[str] | None = None,
 ) -> Extraction:
     """Check every reference in facts before any write so a bad reference fails atomically.
 
@@ -980,6 +1066,8 @@ async def validate_facts(
     @param facts (Extraction): the facts whose references are checked.
     @param rewrite (Callable[[Extraction], Extraction] | None): applied after id canonicalization and before the
         reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
+    @param placeholders (list[str] | None): receives each entity reference that is neither in the facts nor in the
+        graph, in the order first seen, instead of failing on it; None to fail.
     @return (Extraction): the facts with canonical entity ids; raises ValidationError on the first unresolved
         reference.
     """
@@ -1035,6 +1123,7 @@ async def validate_facts(
             "endpoints must be entity ids ('type:name') listed in these facts' entities or already in the graph. "
             "Ids are canonicalized; compute one with selfgraph.entity_id(type, name)",
             entities,
+            placeholders,
         )
 
     for pref in facts.preferences:
@@ -1043,11 +1132,11 @@ async def validate_facts(
         _require_choice("preference stance", pref.stance, _STANCES)
         _require_text("preference key", pref.key)
         _validate_strength(pref.strength)
-        if not await _entity_known(runner, ns, pref.subject_entity, entities):
+        if not await _entity_known(runner, ns, pref.subject_entity, entities, placeholders):
             raise ValidationError(
                 f"preference references unknown subject entity {pref.subject_entity!r}", code="unknown_reference"
             )
-        await _require_preference_refs(runner, ns, pref.value_entity, pref.about_entity, entities)
+        await _require_preference_refs(runner, ns, pref.value_entity, pref.about_entity, entities, placeholders)
 
     for dec in facts.decisions:
         _validate_own_id("decision", dec.id)
@@ -1062,7 +1151,9 @@ async def validate_facts(
         for rel_id in dec.steps:
             if rel_id not in relations and not await relation_exists(runner, ns, rel_id):
                 raise ValidationError(f"decision step references unknown relation {rel_id!r}", code="unknown_reference")
-        await _require_trace_refs(runner, ns, dec.actor_entity, dec.outcome_entity, dec.alternative_entities, entities)
+        await _require_trace_refs(
+            runner, ns, dec.actor_entity, dec.outcome_entity, dec.alternative_entities, entities, placeholders
+        )
     return facts
 
 
@@ -1157,6 +1248,8 @@ async def upsert_entities(
 ) -> list[Entity]:
     """Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
 
+    A stored placeholder takes the input's type, name, aliases, external ids, and properties, and loses its mark.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param ents (list[EntityInput]): entities to upsert, in order.
@@ -1191,7 +1284,7 @@ async def upsert_entities(
     for eid, etype, ename, ent in keyed:
         prev = current.get(eid)
         sources = counts.pop(eid, prev.source_count if prev is not None else 0)
-        if prev is None:
+        if prev is None or prev.placeholder:
             props = encode_entity_props(
                 ns=ns,
                 id=eid,
@@ -1201,8 +1294,10 @@ async def upsert_entities(
                 external_ids=dict(ent.external_ids),
                 properties=_merge_props(None, ent.properties),
                 source_count=sources,
-                created_at=created_at,
+                created_at=created_at if prev is None else prev.created_at,
                 updated_at=created_at,
+                relevance=None if prev is None else prev.relevance,
+                relevance_at=None if prev is None else prev.relevance_at,
             )
         else:
             if etype not in schema_types:
@@ -1237,6 +1332,9 @@ async def upsert_entities(
         current[eid] = decode_entity(props)
         out.append(current[eid])
 
+    for eid, props in writes.items():
+        if eid in stored and stored[eid].placeholder:
+            props["placeholder"] = None
     await _precheck_nodes(runner, ns, L_ENTITY, list(writes.items()))
     for eid, props in writes.items():
         if eid in stored and props["type"] != stored[eid].type:
@@ -1252,6 +1350,60 @@ async def upsert_entities(
     return out
 
 
+def placeholder_warning(entity: Entity) -> InsertWarning:
+    """The insert warning that reports a placeholder written for a reference the graph did not hold.
+
+    @param entity (Entity): the placeholder.
+    @return (InsertWarning): a "placeholder_created" warning naming its id.
+    """
+    return InsertWarning(
+        code="placeholder_created",
+        message=f"entity {entity.id!r} is not in the graph yet; stored a placeholder until an entity with this id is "
+        "inserted",
+    )
+
+
+async def upsert_placeholders(runner: Any, ns: str, eids: list[str], created_at: datetime) -> list[Entity]:
+    """Store a placeholder entity, with no evidence, for each id the graph does not hold yet.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): canonical entity ids; stored ones are left as they are.
+    @param created_at (datetime): timestamp for created and updated fields.
+    @return (list[Entity]): the placeholders written, in input order.
+    """
+    identities = {eid: placeholder_identity(eid) for eid in _dedup_list(eids)}
+    await _lock_nodes(runner, ns, L_ENTITY, list(identities))
+    stored = await _nodes_by_id(runner, ns, L_ENTITY, list(identities))
+    rows = [
+        (
+            eid,
+            encode_entity_props(
+                ns=ns,
+                id=eid,
+                type=etype,
+                name=name,
+                aliases=[],
+                external_ids={},
+                properties={},
+                source_count=0,
+                created_at=created_at,
+                updated_at=created_at,
+                placeholder=True,
+            ),
+        )
+        for eid, (etype, name) in identities.items()
+        if eid not in stored
+    ]
+    await _precheck_nodes(runner, ns, L_ENTITY, rows)
+    by_type: dict[str, list[tuple[str, dict]]] = {}
+    for eid, props in rows:
+        by_type.setdefault(props["type"], []).append((eid, props))
+    for etype, typed in by_type.items():
+        await runner.upsert_nodes(ns, L_ENTITY, typed, extra_label=etype)
+    return [decode_entity(props) for _, props in rows]
+
+
 async def create_entity(
     runner: Any,
     ns: str,
@@ -1264,7 +1416,7 @@ async def create_entity(
     properties: dict[str, Any] | None = None,
     schema_check: SchemaCheck | None = None,
 ) -> Entity:
-    """Create one entity, failing if its id already exists.
+    """Create one entity, failing if its id already exists unless it is a placeholder, which the entity replaces.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -1293,7 +1445,8 @@ async def create_entity(
         subject = EntityInput(id=eid if id else None, type=type, name=name, properties=properties)
         await schema_check(runner, Extraction(entities=[subject]))
     await runner.lock_node(ns, L_ENTITY, eid)
-    if await runner.node_exists(ns, L_ENTITY, eid):
+    held = await get_entity(runner, ns, eid)
+    if held is not None and not held.placeholder:
         raise ConflictError("Entity", eid)
     ts = now()
     props = encode_entity_props(
@@ -1305,9 +1458,16 @@ async def create_entity(
         external_ids=dict(external_ids or {}),
         properties=properties,
         source_count=0,
-        created_at=ts,
+        created_at=ts if held is None else held.created_at,
         updated_at=ts,
+        relevance=None if held is None else held.relevance,
+        relevance_at=None if held is None else held.relevance_at,
     )
+    if held is not None:
+        props["placeholder"] = None
+        await _precheck_nodes(runner, ns, L_ENTITY, [(eid, props)])
+        if held.type != type:
+            await runner.remove_node_label(ns, L_ENTITY, eid, held.type)
     await runner.upsert_node(ns, L_ENTITY, eid, props, extra_label=type)
     return decode_entity(props)
 
@@ -1410,6 +1570,7 @@ async def update_entity(
         updated_at=now(),
         relevance=existing.relevance,
         relevance_at=existing.relevance_at,
+        placeholder=existing.placeholder,
     )
     await _precheck_nodes(runner, ns, L_ENTITY, [(eid, props)])
     if new_type != existing.type:
@@ -3152,6 +3313,7 @@ async def create_relation(
     caps: Mapping[str, RelationCap] | None = None,
     warnings: list[InsertWarning] | None = None,
     dry_run: bool = False,
+    placeholders: bool = False,
 ) -> Relation:
     """Create one relation version, failing if the id already exists unless a contradiction invalidated it.
 
@@ -3176,12 +3338,17 @@ async def create_relation(
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits by relation type.
     @param warnings (list[InsertWarning] | None): receives the contradiction warnings.
     @param dry_run (bool): compute the relation version without writing it.
+    @param placeholders (bool): store a placeholder for an endpoint the graph does not hold, instead of failing.
     @return (Relation): the created relation.
     """
     _require_text("relation from_entity", from_entity)
     _require_text("relation type", type)
     _require_text("relation to_entity", to_entity)
+    _require_bool("placeholders", placeholders)
     from_entity, to_entity = _ids._canonical_id(from_entity), _ids._canonical_id(to_entity)
+    if placeholders:
+        for eid in (from_entity, to_entity):
+            placeholder_identity(eid)
     properties = _merge_props(None, _require_json_mapping("properties", properties))
     event_time = parse_time(event_time, "event_time")
     rtype = _ids.normalize_rel_type(type)
@@ -3227,6 +3394,10 @@ async def create_relation(
     await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, [(rtype, from_entity, to_entity, props), *retired])
     if dry_run:
         return _relation_of({"type": rtype, "from_id": from_entity, "to_id": to_entity, "props": props})
+    if placeholders:
+        held = await upsert_placeholders(runner, ns, [from_entity, to_entity], created_at)
+        if warnings is not None:
+            warnings.extend(map(placeholder_warning, held))
     rel = await _write_relation_version(runner, ns, from_entity, rtype, to_entity, props, retire=None)
     if retired:
         await runner.create_edges(ns, L_ENTITY, L_ENTITY, retired)

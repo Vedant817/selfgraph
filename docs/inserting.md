@@ -246,6 +246,52 @@ CLI `insert facts`, and the MCP `insert_facts` tool give the same errors.
 A [schema](schema.md), passed to the graph or to one insert, guides extraction
 and checks what you write.
 
+### References to entities not yet inserted
+
+Every entity a relation, preference, or decision names must be in the facts or
+already in the graph. Otherwise the whole batch fails with `relation endpoint not
+found` (or `references unknown entity`) and nothing is written. When facts arrive
+from several sources, one source often names an entity that another describes
+later. Pass `placeholders=True` (TypeScript `{ placeholders: true }`) to store a
+placeholder for each such reference instead. It applies to that call only; there
+is no graph-level default.
+
+```python
+result = await graph.insert.facts(
+    {
+        "entities": [{"type": "Company", "name": "Acme"}],
+        "relations": [{"from_entity": "person:jane-doe", "type": "WORKS_AT", "to_entity": "company:acme"}],
+    },
+    placeholders=True,
+)
+result.warnings[0].code  # "placeholder_created"
+```
+
+A placeholder is an ordinary entity with the referenced id and
+`placeholder: true`. It has no evidence, aliases, external ids, or properties, and
+a `source_count` of 0. Its type and name are read from the id: the type is the
+part before the colon and the name is the rest with hyphens read as spaces, so
+`person:jane-doe` holds type `person` and name `jane doe`. When the name part is
+only hyphens, it is kept as written. A reference that no entity could have, such
+as one without a colon or with a reserved prefix like `relation:`, still fails,
+with `cannot create a placeholder for entity ...`.
+
+The insert result reports each placeholder it stores with a `placeholder_created`
+warning and leaves it out of `entities`. Inserting the same facts again finds the
+placeholder in the graph, so it stores nothing and warns nothing.
+
+When a later `insert.facts`, `insert.text`, or `entities.create` supplies an
+entity with that id, the placeholder becomes it: the type, name, aliases, external
+ids, and properties come from the new input, the mark is cleared, and the
+relations, preferences, and decisions that named it stay as they are. Entity
+resolution never offers a placeholder as a merge candidate, since its name is read
+from the id. An entity with another id, however close its name, stays a separate
+entity and the placeholder stays unresolved. `entities.update` keeps the mark.
+
+`relations.create(..., placeholders=True)` does the same for its two endpoints and
+logs `placeholder_created` on the `selfgraph` logger. Use `insert.facts` for
+preferences and decisions.
+
 ## Property values
 
 Properties and metadata hold JSON values.

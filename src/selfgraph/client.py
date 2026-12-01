@@ -725,7 +725,27 @@ class SelfGraph:
         extracted: bool = False,
         extraction: str | None = None,
         replace_source: bool = False,
+        placeholders: bool = False,
     ) -> InsertResult:
+        """Validate and write facts, with optional source provenance, in one store transaction.
+
+        @param facts (Extraction): the facts to write.
+        @param source_id (str | None): the source to record provenance under, or None.
+        @param parsed_text (str | None): the source text, recorded with the source version.
+        @param media_type (str | None): the source's media type.
+        @param metadata (dict[str, JsonValue] | None): the source version's metadata.
+        @param default_event_time (datetime | None): the event time for items that carry none of their own.
+        @param warnings (list[InsertWarning] | None): warnings already raised, reported with the result.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param schema_mode (SchemaMode | None): the per-call schema mode, or None for the graph's.
+        @param resolver (EntityResolver | ResolverMode | None): the per-call entity resolver, or None for the graph's.
+        @param contradiction (ContradictionMode | None): the per-call contradiction mode, or None for the graph's.
+        @param extracted (bool): the facts came from extraction, so strict mode drops what is off schema.
+        @param extraction (str | None): the extraction tier that ran, named in the result's tiers.
+        @param replace_source (bool): retire what earlier versions of the source stated and this one does not.
+        @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
+        @return (InsertResult): the insert result.
+        """
         created_at = now()
         ns = self.namespace
         warnings = list(warnings or [])
@@ -746,7 +766,10 @@ class SelfGraph:
 
         async def _apply(tx: Any) -> InsertResult:
             _ops._require_datetime("event_time", default_event_time)
-            canonical = await _ops.validate_facts(tx, ns, facts, rewrite=lambda o: canonicalize_types(o, active_schema))
+            missing: list[str] | None = [] if placeholders else None
+            canonical = await _ops.validate_facts(
+                tx, ns, facts, rewrite=lambda o: canonicalize_types(o, active_schema), placeholders=missing
+            )
             resolution = None
             if active_resolver is not None:
                 dated = [
@@ -829,6 +852,8 @@ class SelfGraph:
                 schema_types=frozenset(t.name for t in active_schema.entities) if active_schema is not None else (),
                 via=None if resolution is None else resolution.entity_via,
             )
+            if missing:
+                found.extend(map(_ops.placeholder_warning, await _ops.upsert_placeholders(tx, ns, missing, created_at)))
             items = [
                 (
                     rel,

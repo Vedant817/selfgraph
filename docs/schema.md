@@ -181,6 +181,7 @@ result full of `dropped_off_schema` warnings.
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
 | `certified_dropped` | A write changed a certified relation, so its new revision is not certified. |
 | `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, so it was retired. |
+| `placeholder_created` | With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored for it. See [References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted). |
 
 Cardinality is counted per insert call, over that batch's relations only. So:
 

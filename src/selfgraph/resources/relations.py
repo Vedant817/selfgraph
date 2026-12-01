@@ -26,12 +26,14 @@ class Relations(Resource):
         event_time: datetime | str | None = None,
         evidence: Iterable[EvidenceInput] = (),
         contradiction: ContradictionMode | None = None,
+        placeholders: bool = False,
         **options: Any,
     ) -> Relation:
         """Create a relation, or reassert one a contradiction invalidated, as a new current version.
 
         A reassertion carries exactly the given properties and logs a "relation_reasserted" warning naming the
-        retired revision.
+        retired revision. With placeholders, an endpoint the graph does not hold is stored as a placeholder entity
+        and logged as a "placeholder_created" warning, instead of failing.
 
         @param from_entity (str): the source entity id.
         @param type (str): the relation type, normalized to UPPER_SNAKE; a schema alias becomes the schema's type.
@@ -42,9 +44,12 @@ class Relations(Resource):
         @param evidence (Iterable[EvidenceInput]): evidence records supporting the relation.
         @param contradiction (ContradictionMode | None): how to handle a schema max_count conflict, or None for the
             graph's mode; warnings go to the selfgraph logger.
+        @param placeholders (bool): store a placeholder for an endpoint the graph does not hold yet.
         @return (Relation): the created relation; raises ConflictError when the id already exists.
         """
-        check_options("relations.create", options, ["id", "properties", "event_time", "evidence", "contradiction"])
+        check_options(
+            "relations.create", options, ["id", "properties", "event_time", "evidence", "contradiction", "placeholders"]
+        )
         return await self._c._create_relation(
             contradiction,
             from_entity=from_entity,
@@ -54,6 +59,7 @@ class Relations(Resource):
             properties=properties,
             event_time=event_time,
             evidence=_ops.evidence_from_inputs(evidence),
+            placeholders=placeholders,
         )
 
     async def get(self, id: str) -> Relation | None:

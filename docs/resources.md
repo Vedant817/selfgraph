@@ -190,7 +190,11 @@ await graph.relations.versions(rel.id)        # newest first
 await graph.relations.evidence(rel.id)        # Page of Evidence, all versions
 ```
 
-- `create` asserts the fact now, with exactly the given properties.
+- `create` asserts the fact now, with exactly the given properties. Both
+  endpoints must exist, unless `placeholders=True` (TypeScript
+  `{ placeholders: true }`), which stores a
+  [placeholder](inserting.md#references-to-entities-not-yet-inserted) for a
+  missing one and logs `placeholder_created` on the `selfgraph` logger.
 - `update` writes a new version and keeps the old ones.
 - A relation type is normalized to UPPER_SNAKE, splitting camelCase. `works at`,
   `worksAt`, and `WORKS_AT` are one type, and `HTTPServer` is `HTTP_SERVER`. A
