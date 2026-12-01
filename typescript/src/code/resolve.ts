@@ -13,12 +13,13 @@ const ELEMS = new RegExp(
   "^(?:typing\\.)?(?:list|List|Sequence|Iterable|Iterator|set|Set|frozenset|Array|ReadonlyArray|Vec|" +
     `ArrayList|IEnumerable|IList|MutableList|Collection)${WS}*[[<]([\\s\\S]*)[\\]>]$`,
 );
+const SPACES = new RegExp(`${WS}+`, "g");
 const TRAILING = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
 const NULLS = new Set(["None", "null", "undefined", "nil"]);
 
 type Mod = [File, string, File[]];
 type Held = [File, Binding[]];
-type Value = ["sym", Sym] | ["mod", Mod] | ["var", Held];
+type Value = ["sym", Sym] | ["mod", Mod] | ["var", Held] | ["obj", Sym] | ["type", Sym] | ["super", Sym];
 type Found = ["sym", Sym, string] | ["mod", Mod, string] | ["var", Held, string];
 type Entry = ["sym", Sym] | ["import", Binding] | ["var", Binding];
 
@@ -153,8 +154,14 @@ class Sym {
   readonly kind: string;
   readonly name: string;
   parent: Sym | null = null;
+  owner: Sym | null = null;
+  readonly members = new Map<string, Sym>();
+  readonly bases: [File, Binding][] = [];
 
-  constructor(readonly decl: Declaration) {
+  constructor(
+    readonly file: File,
+    readonly decl: Declaration,
+  ) {
     this.id = decl.id;
     this.kind = decl.kind;
     this.name = decl.name;
@@ -180,7 +187,12 @@ class File {
   readonly dir: string;
   readonly r: ResolveSpec;
   readonly m: ModuleSpec;
+  readonly split: RegExp;
+  readonly selfs: string[];
+  readonly supers: string[];
   readonly syms: Sym[];
+  readonly order: Sym[];
+  readonly starts: number[];
   readonly scopes: Scope[];
   readonly scopeStarts: number[];
   readonly top: Scope;
@@ -193,7 +205,14 @@ class File {
     this.dir = dirname(source.path);
     this.r = tables(source.language).resolve ?? {};
     this.m = this.r.modules ?? {};
-    this.syms = model.declarations.map((decl) => new Sym(decl));
+    this.split = new RegExp(this.r.split ?? "\\.");
+    this.selfs = this.r.self ?? [];
+    this.supers = this.r.super ?? [];
+    this.syms = model.declarations.map((decl) => new Sym(this, decl));
+    this.order = [...this.syms].sort(
+      (a, b) => a.decl.span.start - b.decl.span.start || b.decl.span.end - a.decl.span.end,
+    );
+    this.starts = this.order.map((s) => s.decl.span.start);
     const whole = cpLen(source.text.replace(TRAILING, ""));
     const spans = new Map<string, [number, number]>([["0", [0, cpLen(source.text) + 1]]]);
     for (const [a, b] of model.scopes) if (a > 0 || b < whole) spans.set(`${a}:${b}`, [a, b]);
@@ -206,6 +225,18 @@ class File {
       stack.push(scope);
     }
     this.top = this.scopes[0]!;
+  }
+
+  /**
+   * Slice the file text by code point offsets.
+   *
+   * @param start (number): the first code point.
+   * @param end (number): the code point after the last.
+   * @return (string): the text between them.
+   */
+  slice(start: number, end: number): string {
+    const text = this.model.source.text;
+    return cpLen(text) === text.length ? text.slice(start, end) : Array.from(text).slice(start, end).join("");
   }
 }
 
@@ -269,10 +300,29 @@ class Resolver {
       .map((m) => new File(m));
     for (const f of this.files) this.byPath.set(`${f.root}\0${f.path}`, f);
     for (const f of this.files) this.index(f);
+    for (const f of this.files) {
+      for (const sym of f.syms) {
+        if (!sym.decl.owner_type) continue;
+        const found = this.type(f, sym.decl.span.start, sym.decl.owner_type);
+        if (found !== null) {
+          sym.owner = found[0];
+          found[0].members.set(sym.name, sym);
+        }
+      }
+    }
+    for (const f of this.files) {
+      for (const b of f.model.bindings) {
+        if (b.kind !== "base") continue;
+        let cls = b.owner !== null ? f.syms[b.owner]! : null;
+        if (cls === null && b.value) cls = this.type(f, b.span.start, b.value)?.[0] ?? null;
+        cls = cls ?? this.classAt(f, b.span.start);
+        if (cls !== null) cls.bases.push([f, b]);
+      }
+    }
   }
 
   /**
-   * Bind a file's declarations, variables, and imports in the scopes that hold them.
+   * Bind a file's declarations and bindings in the scopes that hold them.
    *
    * @param f (File): the file.
    * @return (void): nothing.
@@ -284,6 +334,7 @@ class Resolver {
     for (const sym of f.syms) {
       const decl = sym.decl;
       sym.parent = decl.parent !== null ? f.syms[decl.parent]! : null;
+      if (sym.parent !== null && TYPE_KINDS.has(sym.parent.kind)) sym.parent.members.set(sym.name, sym);
       const own = spans.get(`${decl.span.start}:${decl.span.end}`);
       if (own !== undefined) own.decl = sym;
       if (decl.owner_type || (sym.kind === "method" && (sym.parent === null || !TYPE_KINDS.has(sym.parent.kind)))) {
@@ -315,6 +366,34 @@ class Resolver {
   }
 
   /**
+   * The innermost declaration of a file whose span holds an offset.
+   *
+   * @param f (File): the file.
+   * @param offset (number): the character offset.
+   * @return (Sym | null): the declaration, or null.
+   */
+  declAt(f: File, offset: number): Sym | null {
+    return innermost(f.starts, f.order, offset, (s) => [s.decl.span.end, s.parent]);
+  }
+
+  /**
+   * The class self or this names at an offset: the nearest enclosing type, or the type a method belongs to.
+   *
+   * @param f (File): the file.
+   * @param offset (number): the character offset.
+   * @return (Sym | null): the class, or null.
+   */
+  classAt(f: File, offset: number): Sym | null {
+    let sym = this.declAt(f, offset);
+    while (sym !== null) {
+      if (TYPE_KINDS.has(sym.kind)) return sym;
+      if (sym.owner !== null) return sym.owner;
+      sym = sym.parent;
+    }
+    return null;
+  }
+
+  /**
    * The name an import binds when the query names none: its member, or the first or last module segment.
    *
    * @param f (File): the file.
@@ -336,9 +415,10 @@ class Resolver {
    * @param f (File): the file.
    * @param offset (number): where the name is used.
    * @param name (string): the name.
+   * @param types (boolean): skip variables, for names in type positions.
    * @return (Found | null): the kind, what it names, and how it was bound ("scope" or "import").
    */
-  lookup(f: File, offset: number, name: string): Found | null {
+  lookup(f: File, offset: number, name: string, types = false): Found | null {
     let scope: Scope | null = this.scopeAt(f, offset);
     const start = scope;
     while (scope !== null) {
@@ -348,10 +428,10 @@ class Resolver {
       for (const [kind, value] of entries) {
         if (kind !== "import") continue;
         const found = this.importOf(f, value);
-        if (found !== null) return [...found, "import"] as Found;
+        if (found !== null && !(types && found[0] === "var")) return [...found, "import"] as Found;
       }
       const held = entries.filter((entry) => entry[0] === "var").map(([, value]) => value as Binding);
-      if (held.length) return ["var", [f, held], "scope"];
+      if (held.length && !types) return ["var", [f, held], "scope"];
       for (const star of scope.stars) {
         const found = this.member(this.importOf(f, star), name);
         if (found !== null && found[0] !== "mod") return [...found, "import"] as Found;
@@ -549,25 +629,274 @@ class Resolver {
   }
 
   /**
-   * Resolve a callee to the declaration it calls, or refuse when its scopes and imports do not determine it.
+   * Resolve a type name, plain or qualified, written at an offset.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where it is written.
+   * @param text (string): the type name.
+   * @return ([Sym, string] | null): the type and how it was found, or null.
+   */
+  type(f: File, offset: number, text: string): [Sym, string] | null {
+    const key = `type\0${f.sid}\0${offset}\0${text}`;
+    if (this.cache.has(key)) return this.cache.get(key) as [Sym, string] | null;
+    if (this.active.has(key)) return null;
+    this.active.add(key);
+    const segs = text.split(/::|\.|\\/).filter((s) => s);
+    let result: [Sym, string] | null = null;
+    if (segs.length === 1 && segs[0] === "Self") {
+      const cls = this.classAt(f, offset);
+      result = cls !== null ? [cls, "member"] : null;
+    } else {
+      const found = this.path(f, offset, segs, true);
+      if (found !== null && found[0][0] === "sym" && TYPE_KINDS.has(found[0][1].kind)) result = [found[0][1], found[1]];
+    }
+    this.active.delete(key);
+    this.cache.set(key, result);
+    return result;
+  }
+
+  /**
+   * Resolve a qualified name whose head is bound in scope or is a module name.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where it is written.
+   * @param segs (string[]): the segments.
+   * @param types (boolean): skip variables for the head.
+   * @return ([Value, string] | null): what it names and how, or null.
+   */
+  path(f: File, offset: number, segs: string[], types = false): [Value, string] | null {
+    if (!segs.length) return null;
+    const found = this.lookup(f, offset, segs[0]!, types);
+    let current: Value | null = found !== null && found[0] !== "var" ? ([found[0], found[1]] as Value) : null;
+    const how = found !== null ? found[2] : "import";
+    let rest = segs.slice(1);
+    if (current === null && Object.keys(f.m).length && segs.length > 1) {
+      for (let k = segs.length - 1; k > 0; k--) {
+        current = this.module(f, segs.slice(0, k).join(f.m.separator ?? "/"));
+        if (current !== null) {
+          rest = segs.slice(k);
+          break;
+        }
+      }
+    }
+    for (const seg of rest) current = current !== null ? this.step(current, seg) : null;
+    return current !== null ? [current, how] : null;
+  }
+
+  /**
+   * Follow one segment of a qualified name from a module, a namespace, or a type.
+   *
+   * @param current (Value): ["sym", declaration] or ["mod", module].
+   * @param seg (string): the segment.
+   * @return (Value | null): what it names, or null.
+   */
+  step(current: Value, seg: string): Value | null {
+    if (current[0] === "mod") return this.member(current, seg);
+    if (current[0] !== "sym") return null;
+    const sym = current[1] as Sym;
+    if (TYPE_KINDS.has(sym.kind)) {
+      const found = this.find(sym, seg);
+      return found !== null ? ["sym", found] : null;
+    }
+    for (const child of sym.file.syms) if (child.parent === sym && child.name === seg) return ["sym", child];
+    return null;
+  }
+
+  /**
+   * Resolve the bases a type names.
+   *
+   * @param cls (Sym): the type.
+   * @return ([Sym, File, Binding, string][]): each base, the file and binding that name it, and how it was found.
+   */
+  basesOf(cls: Sym): [Sym, File, Binding, string][] {
+    const key = `bases\0${cls.id}`;
+    if (this.cache.has(key)) return this.cache.get(key) as [Sym, File, Binding, string][];
+    if (this.active.has(key)) return [];
+    this.active.add(key);
+    const out: [Sym, File, Binding, string][] = [];
+    for (const [f, b] of cls.bases) {
+      const found = this.type(f, b.span.start, b.name);
+      if (found !== null && found[0] !== cls && out.every((o) => o[0] !== found[0]))
+        out.push([found[0], f, b, found[1]]);
+    }
+    this.active.delete(key);
+    this.cache.set(key, out);
+    return out;
+  }
+
+  /**
+   * List the bases a super call in a type reaches: every base for an interface, else its non-interface bases.
+   *
+   * @param cls (Sym): the type.
+   * @return (Sym[]): the bases, in the order the type names them.
+   */
+  supersOf(cls: Sym): Sym[] {
+    return this.basesOf(cls)
+      .map((b) => b[0])
+      .filter((base) => cls.kind === "interface" || base.kind !== "interface");
+  }
+
+  /**
+   * Find a member of a type, through its bases when it does not declare it.
+   *
+   * @param cls (Sym): the type.
+   * @param name (string): the member name.
+   * @return (Sym | null): the member, or null.
+   */
+  find(cls: Sym, name: string): Sym | null {
+    const seen: Sym[] = [];
+    const pending = [cls];
+    while (pending.length && seen.length < 64) {
+      const current = pending.shift()!;
+      if (seen.includes(current)) continue;
+      seen.push(current);
+      const member = current.members.get(name);
+      if (member !== undefined) return member;
+      pending.push(...this.basesOf(current).map((base) => base[0]));
+    }
+    return null;
+  }
+
+  /**
+   * Split a callee or a path into names, reading a field prefix such as Ruby's @ as self.
+   *
+   * @param f (File): the file.
+   * @param text (string): the text.
+   * @return (string[]): the segments, or [] when one of them is not a plain name.
+   */
+  segments(f: File, text: string): string[] {
+    let segs = text
+      .replace(SPACES, "")
+      .split(f.split)
+      .filter((s) => s);
+    const prefix = f.r.field_prefix;
+    if (prefix && segs.length && segs[0]!.startsWith(prefix) && f.selfs.length) {
+      segs = [f.selfs[0]!, segs[0]!.slice(prefix.length), ...segs.slice(1)];
+    }
+    return segs.every((s) => IDENT.test(s)) ? segs : [];
+  }
+
+  /**
+   * Evaluate the receiver of a member access: everything before its last segment.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where it is written.
+   * @param segs (string[]): the receiver segments.
+   * @return (Value | null): ["obj" | "type" | "super", class], ["sym", namespace], or ["mod", module].
+   */
+  receiver(f: File, offset: number, segs: string[]): Value | null {
+    const head = segs[0]!;
+    let current: Value | null;
+    if (f.selfs.includes(head) || f.supers.includes(head)) {
+      const cls = this.classAt(f, offset);
+      if (cls === null) return null;
+      current = [f.supers.includes(head) ? "super" : head === "Self" ? "type" : "obj", cls];
+    } else {
+      let found = this.lookup(f, offset, head);
+      if (found === null && Object.keys(f.m).length) {
+        const path = this.path(f, offset, segs);
+        found = path !== null ? ([path[0][0], path[0][1], path[1]] as Found) : null;
+        segs = segs.slice(0, 1);
+      }
+      if (found === null) return null;
+      current = [found[0], found[1]] as Value;
+    }
+    for (const seg of segs.slice(1)) {
+      if (current === null || !["mod", "sym"].includes(current[0])) return null;
+      current = this.step(current, seg);
+    }
+    if (current !== null && current[0] === "sym" && TYPE_KINDS.has(current[1].kind)) return ["type", current[1]];
+    return current;
+  }
+
+  /**
+   * Find the member a call names on its evaluated receiver.
+   *
+   * @param f (File): the file.
+   * @param receiver (Value | null): the receiver.
+   * @param member (string): the last segment of the callee.
+   * @param how (string): how the receiver was bound.
+   * @return ([Sym, string] | null): the target and how it was found, or null.
+   */
+  final(f: File, receiver: Value | null, member: string, how: string): [Sym, string] | null {
+    if (receiver === null) return null;
+    const [kind, value] = receiver;
+    if (kind === "obj") {
+      const found = this.find(value, member);
+      return found !== null ? [found, "member"] : null;
+    }
+    if (kind === "super") {
+      for (const base of this.supersOf(value)) {
+        const hit = this.find(base, member);
+        if (hit !== null) return [hit, "member"];
+      }
+      return null;
+    }
+    if (kind === "type" && (f.r.constructors ?? []).includes(member)) return [value, how];
+    const step = this.step([kind === "type" ? "sym" : kind, value] as Value, member);
+    return step !== null && step[0] === "sym" ? [step[1], how] : null;
+  }
+
+  /**
+   * Resolve a callee to the declaration it calls, or refuse when scopes, imports, and types do not determine it.
    *
    * @param f (File): the file.
    * @param offset (number): where the call is.
    * @param callee (string): the callee as written.
-   * @return ([Sym, string] | null): the target and how it was found ("scope" or "import").
+   * @return ([Sym, string] | null): the target and how it was found ("scope", "import", or "member").
    */
   resolveCall(f: File, offset: number, callee: string): [Sym, string] | null {
-    if (!IDENT.test(callee)) return null;
-    const found = this.lookup(f, offset, callee);
-    return found !== null && found[0] === "sym" ? [found[1], found[2]] : null;
+    const segs = this.segments(f, callee);
+    if (!segs.length) return null;
+    const cls = this.classAt(f, offset);
+    if (segs.length === 1) {
+      const name = segs[0]!;
+      if (cls !== null && f.supers.includes(name)) {
+        const bases = this.supersOf(cls);
+        return bases.length ? [bases[0]!, "member"] : null;
+      }
+      if (cls !== null && f.selfs.includes(name) && f.r.private_class_scope) return [cls, "member"];
+      if (cls !== null && f.r.implicit) {
+        const member = this.find(cls, name);
+        if (member !== null) return [member, "member"];
+      }
+      const found = this.lookup(f, offset, name);
+      return found !== null && found[0] === "sym" ? [found[1], found[2]] : null;
+    }
+    const head = segs[0]!;
+    let how = "member";
+    if (!f.selfs.includes(head) && !f.supers.includes(head)) {
+      const found = this.lookup(f, offset, head);
+      how = found !== null && found[0] === "var" ? "member" : found !== null ? found[2] : "import";
+    }
+    const receiver = this.receiver(f, offset, segs.slice(0, -1));
+    return this.final(f, receiver, segs[segs.length - 1]!, how);
   }
 
   /**
-   * Resolve every import and call of the project.
+   * Resolve every import, base, and call of the project.
    *
    * @return (ResolvedEdge[]): the edges, file by file in path order, each in document order.
    */
   edges(): ResolvedEdge[] {
+    const heritage = new Map<string, ResolvedEdge[]>();
+    for (const owner of this.files) {
+      for (const sym of owner.syms) {
+        for (const [base, f, b, how] of sym.bases.length ? this.basesOf(sym) : []) {
+          const type = base.kind === "interface" && sym.kind !== "interface" ? "IMPLEMENTS" : "EXTENDS";
+          const edge = {
+            source_id: f.sid,
+            from_id: sym.id,
+            type,
+            to_id: base.id,
+            span: b.span,
+            excerpt: f.slice(b.span.start, b.span.end),
+            resolution: how,
+          };
+          heritage.set(f.sid, [...(heritage.get(f.sid) ?? []), edge]);
+        }
+      }
+    }
     const out: ResolvedEdge[] = [];
     for (const f of this.files) {
       const model = f.model;
@@ -577,7 +906,7 @@ class Resolver {
         for (const b of model.bindings) {
           if (b.kind !== "import" || b.span.start < ref.span.start || b.span.start >= ref.span.end) continue;
           const found = this.importOf(f, b);
-          for (const target of found !== null && found[0] === "mod" ? found[1][2] : []) {
+          for (const target of found !== null && found[0] === "mod" ? (found[1][2] as File[]) : []) {
             if (!targets.includes(target)) targets.push(target);
           }
         }
@@ -595,6 +924,7 @@ class Resolver {
           });
         }
       }
+      out.push(...(heritage.get(f.sid) ?? []));
       for (const call of model.calls) {
         const found = this.resolveCall(f, call.span.start, call.callee);
         if (found === null || found[0].kind === "namespace") continue;
@@ -615,10 +945,11 @@ class Resolver {
 }
 
 /**
- * Resolve the imports and calls of a parsed project into edges between its entities.
+ * Resolve calls, imports, and inheritance across a parsed project into edges between its entities.
  *
- * A module reference is linked to the indexed files it names, and a call only when lexical scopes and imports
- * determine its target; any other call stays a call site. Nothing is matched by a name's spelling alone.
+ * A module reference is linked to the indexed files it names, and a call only when lexical scopes, imports, and the
+ * types its receiver names determine its target; any other call stays a call site. Nothing is matched by a name's
+ * spelling alone.
  *
  * @param project (ProjectModel): the parsed project, with entity ids assigned.
  * @return (ResolvedEdge[]): the resolved edges, each attributed to the file whose text states it.

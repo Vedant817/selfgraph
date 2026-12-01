@@ -34,6 +34,26 @@ const RESOLVED = [
   ["CALLS", "function:ts/app.ts:main", "function:ts/lib/widget.ts:make"],
   ["CALLS", "function:js/main.js:total", "function:js/math.js:add"],
 ];
+const MEMBERS = [
+  ["CALLS", "method:py/basic/a.py:widget.run", "method:py/basic/a.py:widget.render", "member"],
+  ["CALLS", "function:py/basic/main.py:main", "function:py/basic/b/util.py:tweak", "import"],
+  ["CALLS", "function:py/pkg/user.py:main", "function:py/pkg/db.py:history", "import"],
+  ["EXTENDS", "class:py/inherit/dog.py:dog", "class:py/inherit/base.py:animal", "import"],
+  ["CALLS", "method:py/inherit/dog.py:dog.bark", "method:py/inherit/base.py:animal.speak", "member"],
+  ["IMPLEMENTS", "class:ts/app.ts:service", "interface:ts/app.ts:runner", "scope"],
+  ["CALLS", "function:ts/app.ts:main", "function:ts/lib/helpers.ts:helper", "import"],
+  ["CALLS", "method:ts/lib/widget.ts:widget.run", "method:ts/lib/widget.ts:widget.render", "member"],
+];
+const JAVA =
+  "class Base {\n  void ping() {}\n}\n\nclass Box extends Base {\n  void a() {\n    b();\n    ping();\n  }\n\n  void b() {}\n}\n";
+const SUPER =
+  "class A {\n  hi(): number {\n    return 1;\n  }\n}\n\nclass B extends A {\n  constructor() {\n    super();\n  }\n\n" +
+  "  hi(): number {\n    return super.hi() + this.hi();\n  }\n}\n";
+const HERITAGE =
+  "interface Store {\n  open(): void;\n  close(): void;\n}\n\nclass Base {\n  open(): void {}\n}\n\n" +
+  "class Disk extends Base implements Store {\n  open(): void {\n    super.open();\n  }\n\n" +
+  "  close(): void {\n    super.close();\n  }\n}\n\nclass Memory implements Store {\n  constructor() {\n" +
+  "    super();\n  }\n\n  open(): void {}\n\n  close(): void {}\n}\n";
 const REFUSED = [
   "function:py/basic/main.py:mystery",
   "function:py/basic/main.py:save_all",
@@ -57,6 +77,60 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
   const open = freshGraphs(KUZU_SPEC, "code_scope");
   const dir = tempDir("sg-code-scope-");
   const copy = tempDir("sg-code-reresolve-");
+  const inline = tempDir("sg-code-members-");
+  const heritage = tempDir("sg-code-super-");
+
+  it("follows class bases for super calls and never the interfaces a class implements", async () => {
+    writeFileSync(join(heritage, "store.ts"), HERITAGE);
+    const g = open();
+    await g.code.index(heritage);
+    const rows = await relations(g);
+    const resolved = rows
+      .filter((r) => "resolution" in r.properties)
+      .map((r) => [r.type, r.from_entity, r.to_entity, r.properties.resolution].join(" "));
+    expect(resolved.sort()).toEqual([
+      "CALLS method:store.ts:disk.open method:store.ts:base.open member",
+      "EXTENDS class:store.ts:disk class:store.ts:base scope",
+      "IMPLEMENTS class:store.ts:disk interface:store.ts:store scope",
+      "IMPLEMENTS class:store.ts:memory interface:store.ts:store scope",
+    ]);
+    const sites = rows.filter((r) => r.type === "CALL_SITE").map((r) => `${r.from_entity} ${r.to_entity}`);
+    expect(sites.sort()).toEqual([
+      "method:store.ts:disk.close callsite:store.ts:super.close",
+      "method:store.ts:disk.open callsite:store.ts:super.open",
+      "method:store.ts:memory.constructor callsite:store.ts:super",
+    ]);
+  });
+
+  it("resolves member calls and bases through the types their receivers name", async () => {
+    const g = open();
+    await g.code.index(RESOLVE);
+    const byKey = new Map((await relations(g)).map((r) => [`${r.type} ${r.from_entity} ${r.to_entity}`, r.properties]));
+    expect(MEMBERS.filter((e) => byKey.get(e.slice(0, 3).join(" "))?.resolution !== e[3])).toEqual([]);
+    expect(byKey.get("IMPLEMENTS class:ts/app.ts:service interface:ts/app.ts:runner")).toEqual({
+      lines: [9],
+      resolution: "scope",
+    });
+  });
+
+  it.skipIf(!available("java"))("resolves implicit members and super calls through the enclosing class", async () => {
+    writeFileSync(join(inline, "Box.java"), JAVA);
+    writeFileSync(join(inline, "sup.ts"), SUPER);
+    const g = open();
+    await g.code.index(inline);
+    const resolved = (await relations(g))
+      .filter((r) => "resolution" in r.properties)
+      .map((r) => [r.type, r.from_entity, r.to_entity, r.properties.resolution].join(" "));
+    expect(resolved.sort()).toEqual([
+      "CALLS method:box.java:box.a method:box.java:base.ping member",
+      "CALLS method:box.java:box.a method:box.java:box.b member",
+      "CALLS method:sup.ts:b.hi method:sup.ts:a.hi member",
+      "CALLS method:sup.ts:b.hi method:sup.ts:b.hi member",
+      "CONSTRUCTS method:sup.ts:b.constructor class:sup.ts:a member",
+      "EXTENDS class:box.java:box class:box.java:base scope",
+      "EXTENDS class:sup.ts:b class:sup.ts:a scope",
+    ]);
+  });
 
   it("re-resolves callers when a callee changes and retires their edges when it is deleted", async () => {
     const root = join(copy, "proj");
@@ -106,7 +180,7 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     });
     expect(byKey.get("IMPORTS file:js/main.js file:js/math.js")).toEqual({ lines: [1, 2], resolution: "path" });
     const how = new Set(rows.filter((r) => "resolution" in r.properties).map((r) => r.properties.resolution));
-    expect([...how].sort()).toEqual(["import", "path", "scope"]);
+    expect([...how].sort()).toEqual(["import", "member", "path", "scope"]);
     const sites = new Set(rows.filter((r) => r.type === "CALL_SITE").map((r) => r.to_entity));
     expect([sites.has("callsite:py/basic/a.py:helper"), sites.has("callsite:py/basic/main.py:thing.run")]).toEqual([
       true,

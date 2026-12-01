@@ -296,7 +296,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect([...new Set(fromTs.second.files.map((f) => f.status))]).toEqual(["unchanged"]);
   });
 
-  it.skipIf(!live.get("kuzu"))("kuzu: both languages resolve calls and imports into the same graph", async () => {
+  it.skipIf(!live.get("kuzu"))("kuzu: both languages resolve calls, imports, and bases alike", async () => {
     const fromTs = (await ts("kuzu", uniqueNs("conf_resolve_ts"), (g) => codeGraph(g, RESOLVE_FIXTURE))) as {
       relations: [string, string, string, string, { resolution?: string }][];
     };
@@ -306,11 +306,14 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       if (resolution) counts[`${type} ${resolution}`] = (counts[`${type} ${resolution}`] ?? 0) + 1;
     }
     expect(counts).toEqual({
-      "CALLS import": 4,
+      "CALLS import": 7,
+      "CALLS member": 3,
       "CALLS scope": 2,
       "CONSTRUCTS import": 3,
       "CONSTRUCTS scope": 2,
-      "IMPORTS path": 8,
+      "EXTENDS import": 1,
+      "IMPLEMENTS scope": 1,
+      "IMPORTS path": 9,
       "REEXPORTS path": 2,
     });
   });

@@ -88,6 +88,8 @@ what the parser recovered, and each error line is reported as a notice.
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
+| `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
+| `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
@@ -108,9 +110,23 @@ binding is an import, such as `from a import helper` or
 `import make, { Widget } from "./widget"`, the call follows it to the
 declaration that file binds at its top level, through re-exports and
 `export *`, and `resolution` is `import`. A name bound to a variable or
-parameter in a nearer scope, a name neither declared nor imported, and a call
-through a receiver such as `service.save()` stay call sites only. Every call
-keeps its `CALL_SITE` either way.
+parameter in a nearer scope and a name neither declared nor imported stay call
+sites only. Every call keeps its `CALL_SITE` either way.
+
+A call through a receiver resolves when the receiver names a type. `self.render()`
+or `this.render()` finds `render` on the enclosing class, `super.render()` on its
+bases other than the interfaces a class implements, and in Java, C#, Kotlin,
+Scala, C++, Ruby, and Solidity a bare `render()` inside a class finds it the same
+way; `resolution` is then `member`. A module or
+type qualifier, such as `util.tweak()` or `Widget.create()`, follows the import
+or declaration that binds it, and `resolution` says which (`import` or `scope`).
+A member the type does not declare is looked up through its bases. A call
+through a variable or parameter, such as `service.save()`, stays a call site.
+
+A type that names a base declared inside the roots links to it with
+`IMPLEMENTS` when the base is an interface and the type is not, and with
+`EXTENDS` otherwise. The evidence quotes the base as written, and `resolution`
+says how its name was bound.
 
 ## Ids
 

@@ -19,6 +19,7 @@ _ELEMS = re.compile(
     r"ArrayList|IEnumerable|IList|MutableList|Collection)\s*[\[<](.*)[\]>]$",
     re.S,
 )
+_SPACES = re.compile(r"(?a)\s+")
 _NULLS = frozenset({"None", "null", "undefined", "nil"})
 
 
@@ -96,9 +97,12 @@ def _norm(path: str) -> str:
 
 
 class _Sym:
-    def __init__(self, decl: Declaration) -> None:
-        self.decl, self.kind, self.name, self.id = decl, decl.kind, decl.name, decl.id
+    def __init__(self, file: _File, decl: Declaration) -> None:
+        self.file, self.decl, self.kind, self.name, self.id = file, decl, decl.kind, decl.name, decl.id
         self.parent: _Sym | None = None
+        self.owner: _Sym | None = None
+        self.members: dict[str, _Sym] = {}
+        self.bases: list[tuple[_File, Binding]] = []
 
 
 class _Scope:
@@ -117,7 +121,12 @@ class _File:
         self.dir = posixpath.dirname(source.path)
         self.r: dict[str, Any] = tables(source.language).get("resolve", {})
         self.m: dict[str, Any] = self.r.get("modules") or {}
-        self.syms = [_Sym(decl) for decl in model.declarations]
+        self.split = re.compile(self.r.get("split", r"\."))
+        self.selfs: list[str] = self.r.get("self", [])
+        self.supers: list[str] = self.r.get("super", [])
+        self.syms = [_Sym(self, decl) for decl in model.declarations]
+        self.order = sorted(self.syms, key=lambda s: (s.decl.span.start, -s.decl.span.end))
+        self.starts = [s.decl.span.start for s in self.order]
         whole = len(source.text.rstrip())
         inner = [(a, b) for a, b in model.scopes if a > 0 or b < whole]
         spans = sorted({(0, len(source.text) + 1), *inner}, key=lambda s: (s[0], -s[1]))
@@ -160,9 +169,26 @@ class _Resolver:
         self.active: set[Any] = set()
         for f in self.files:
             self._index(f)
+        for f in self.files:
+            for sym in f.syms:
+                if sym.decl.owner_type:
+                    found = self._type(f, sym.decl.span.start, sym.decl.owner_type)
+                    if found is not None:
+                        sym.owner = found[0]
+                        found[0].members[sym.name] = sym
+        for f in self.files:
+            for b in f.model.bindings:
+                if b.kind == "base":
+                    cls = f.syms[b.owner] if b.owner is not None else None
+                    if cls is None and b.value:
+                        held = self._type(f, b.span.start, b.value)
+                        cls = held[0] if held is not None else None
+                    cls = cls or self._class_at(f, b.span.start)
+                    if cls is not None:
+                        cls.bases.append((f, b))
 
     def _index(self, f: _File) -> None:
-        """Bind a file's declarations, variables, and imports in the scopes that hold them.
+        """Bind a file's declarations and bindings in the scopes that hold them.
 
         @param f (_File): the file.
         @return (None): nothing.
@@ -171,6 +197,8 @@ class _Resolver:
         for sym in f.syms:
             decl = sym.decl
             sym.parent = f.syms[decl.parent] if decl.parent is not None else None
+            if sym.parent is not None and sym.parent.kind in TYPE_KINDS:
+                sym.parent.members[sym.name] = sym
             own = spans.get((decl.span.start, decl.span.end))
             if own is not None:
                 own.decl = sym
@@ -198,6 +226,31 @@ class _Resolver:
         """
         return _innermost(f.scope_starts, f.scopes, offset, lambda s: (s.end, s.parent)) or f.top
 
+    def _decl_at(self, f: _File, offset: int) -> _Sym | None:
+        """The innermost declaration of a file whose span holds an offset.
+
+        @param f (_File): the file.
+        @param offset (int): the character offset.
+        @return (_Sym | None): the declaration, or None.
+        """
+        return _innermost(f.starts, f.order, offset, lambda s: (s.decl.span.end, s.parent))
+
+    def _class_at(self, f: _File, offset: int) -> _Sym | None:
+        """The class self or this names at an offset: the nearest enclosing type, or the type a method belongs to.
+
+        @param f (_File): the file.
+        @param offset (int): the character offset.
+        @return (_Sym | None): the class, or None.
+        """
+        sym = self._decl_at(f, offset)
+        while sym is not None:
+            if sym.kind in TYPE_KINDS:
+                return sym
+            if sym.owner is not None:
+                return sym.owner
+            sym = sym.parent
+        return None
+
     def _local(self, f: _File, b: Binding) -> str:
         """The name an import binds when the query names none: its member, or the first or last module segment.
 
@@ -215,12 +268,13 @@ class _Resolver:
             return ""
         return parts[0] if f.m.get("local") == "first" else parts[-1]
 
-    def _lookup(self, f: _File, offset: int, name: str) -> tuple[str, Any, str] | None:
+    def _lookup(self, f: _File, offset: int, name: str, types: bool = False) -> tuple[str, Any, str] | None:
         """Find what a plain name means at an offset, innermost scope first, through the imports that bind it.
 
         @param f (_File): the file.
         @param offset (int): where the name is used.
         @param name (str): the name.
+        @param types (bool): skip variables, for names in type positions.
         @return (tuple[str, Any, str] | None): ("sym", declaration, how), ("var", (file, bindings), how), or
             ("mod", module, how), where how is "scope" or "import".
         """
@@ -235,10 +289,10 @@ class _Resolver:
             for kind, value in entries:
                 if kind == "import":
                     found = self._import(f, value)
-                    if found is not None:
+                    if found is not None and not (types and found[0] == "var"):
                         return found[0], found[1], "import"
             held = [value for kind, value in entries if kind == "var"]
-            if held:
+            if held and not types:
                 return "var", (f, held), "scope"
             for star in scope.stars:
                 found = self._member(self._import(f, star), name)
@@ -417,24 +471,246 @@ class _Resolver:
                 return base
         return ""
 
+    def _type(self, f: _File, offset: int, text: str) -> tuple[_Sym, str] | None:
+        """Resolve a type name, plain or qualified, written at an offset.
+
+        @param f (_File): the file.
+        @param offset (int): where it is written.
+        @param text (str): the type name.
+        @return (tuple[_Sym, str] | None): the type and how it was found, or None.
+        """
+        key = ("type", f.sid, offset, text)
+        if key in self.cache:
+            return self.cache[key]
+        if key in self.active:
+            return None
+        self.active.add(key)
+        segs = [s for s in re.split(r"::|\.|\\", text) if s]
+        result = None
+        if segs == ["Self"]:
+            cls = self._class_at(f, offset)
+            result = (cls, "member") if cls is not None else None
+        else:
+            found = self._path(f, offset, segs, types=True)
+            if found is not None and found[0][0] == "sym" and found[0][1].kind in TYPE_KINDS:
+                result = (found[0][1], found[1])
+        self.active.discard(key)
+        self.cache[key] = result
+        return result
+
+    def _path(self, f: _File, offset: int, segs: list[str], types: bool = False) -> tuple[tuple[str, Any], str] | None:
+        """Resolve a qualified name whose head is bound in scope or is a module name.
+
+        @param f (_File): the file.
+        @param offset (int): where it is written.
+        @param segs (list[str]): the segments.
+        @param types (bool): skip variables for the head.
+        @return (tuple[tuple[str, Any], str] | None): what it names and how, or None.
+        """
+        if not segs:
+            return None
+        found = self._lookup(f, offset, segs[0], types)
+        current: tuple[str, Any] | None = (found[0], found[1]) if found is not None and found[0] != "var" else None
+        how = found[2] if found is not None else "import"
+        rest = segs[1:]
+        if current is None and f.m and len(segs) > 1:
+            for k in range(len(segs) - 1, 0, -1):
+                current = self._module(f, f.m.get("separator", "/").join(segs[:k]))
+                if current is not None:
+                    rest = segs[k:]
+                    break
+        for seg in rest:
+            current = self._step(current, seg) if current is not None else None
+        return (current, how) if current is not None else None
+
+    def _step(self, current: tuple[str, Any], seg: str) -> tuple[str, Any] | None:
+        """Follow one segment of a qualified name from a module, a namespace, or a type.
+
+        @param current (tuple[str, Any]): ("sym", declaration) or ("mod", module).
+        @param seg (str): the segment.
+        @return (tuple[str, Any] | None): what it names, or None.
+        """
+        if current[0] == "mod":
+            return self._member(current, seg)
+        if current[0] != "sym":
+            return None
+        sym = current[1]
+        if sym.kind in TYPE_KINDS:
+            found = self._find(sym, seg)
+            return ("sym", found) if found is not None else None
+        for child in sym.file.syms:
+            if child.parent is sym and child.name == seg:
+                return "sym", child
+        return None
+
+    def _bases(self, cls: _Sym) -> list[tuple[_Sym, _File, Binding, str]]:
+        """Resolve the bases a type names.
+
+        @param cls (_Sym): the type.
+        @return (list[tuple[_Sym, _File, Binding, str]]): each base, the file and binding that name it, and how it
+            was found.
+        """
+        key = ("bases", cls.id)
+        if key in self.cache:
+            return self.cache[key]
+        if key in self.active:
+            return []
+        self.active.add(key)
+        out: list[tuple[_Sym, _File, Binding, str]] = []
+        for f, b in cls.bases:
+            found = self._type(f, b.span.start, b.name)
+            if found is not None and found[0] is not cls and all(found[0] is not o[0] for o in out):
+                out.append((found[0], f, b, found[1]))
+        self.active.discard(key)
+        self.cache[key] = out
+        return out
+
+    def _supers(self, cls: _Sym) -> list[_Sym]:
+        """List the bases a super call in a type reaches: every base for an interface, else its non-interface bases.
+
+        @param cls (_Sym): the type.
+        @return (list[_Sym]): the bases, in the order the type names them.
+        """
+        return [b[0] for b in self._bases(cls) if cls.kind == "interface" or b[0].kind != "interface"]
+
+    def _find(self, cls: _Sym, name: str) -> _Sym | None:
+        """Find a member of a type, through its bases when it does not declare it.
+
+        @param cls (_Sym): the type.
+        @param name (str): the member name.
+        @return (_Sym | None): the member, or None.
+        """
+        seen: list[_Sym] = []
+        pending = [cls]
+        while pending and len(seen) < 64:
+            current = pending.pop(0)
+            if current in seen:
+                continue
+            seen.append(current)
+            if name in current.members:
+                return current.members[name]
+            pending.extend(base[0] for base in self._bases(current))
+        return None
+
+    def _segments(self, f: _File, text: str) -> list[str]:
+        """Split a callee or a path into names, reading a field prefix such as Ruby's @ as self.
+
+        @param f (_File): the file.
+        @param text (str): the text.
+        @return (list[str]): the segments, or [] when one of them is not a plain name.
+        """
+        segs = [s for s in f.split.split(_SPACES.sub("", text)) if s]
+        prefix = f.r.get("field_prefix")
+        if prefix and segs and segs[0].startswith(prefix) and f.selfs:
+            segs = [f.selfs[0], segs[0][len(prefix) :], *segs[1:]]
+        return segs if all(_IDENT.match(s) for s in segs) else []
+
+    def _receiver(self, f: _File, offset: int, segs: list[str]) -> tuple[str, Any] | None:
+        """Evaluate the receiver of a member access: everything before its last segment.
+
+        @param f (_File): the file.
+        @param offset (int): where it is written.
+        @param segs (list[str]): the receiver segments.
+        @return (tuple[str, Any] | None): ("obj", class), ("type", class), ("super", class), ("sym", namespace), or
+            ("mod", module).
+        """
+        head = segs[0]
+        current: tuple[str, Any] | None
+        if head in f.selfs or head in f.supers:
+            cls = self._class_at(f, offset)
+            if cls is None:
+                return None
+            current = ("super" if head in f.supers else "type" if head == "Self" else "obj", cls)
+        else:
+            found = self._lookup(f, offset, head)
+            if found is None and f.m:
+                path = self._path(f, offset, segs)
+                found = (path[0][0], path[0][1], path[1]) if path is not None else None
+                segs = segs[:1]
+            if found is None:
+                return None
+            current = (found[0], found[1])
+        for seg in segs[1:]:
+            if current is None or current[0] not in ("mod", "sym"):
+                return None
+            current = self._step(current, seg)
+        if current is not None and current[0] == "sym" and current[1].kind in TYPE_KINDS:
+            return "type", current[1]
+        return current
+
+    def _final(self, f: _File, receiver: tuple[str, Any] | None, member: str, how: str) -> tuple[_Sym, str] | None:
+        """Find the member a call names on its evaluated receiver.
+
+        @param f (_File): the file.
+        @param receiver (tuple[str, Any] | None): the receiver.
+        @param member (str): the last segment of the callee.
+        @param how (str): how the receiver was bound.
+        @return (tuple[_Sym, str] | None): the target and how it was found, or None.
+        """
+        if receiver is None:
+            return None
+        kind, value = receiver
+        if kind == "obj":
+            found = self._find(value, member)
+            return (found, "member") if found is not None else None
+        if kind == "super":
+            for base in self._supers(value):
+                hit = self._find(base, member)
+                if hit is not None:
+                    return hit, "member"
+            return None
+        if kind == "type" and member in f.r.get("constructors", []):
+            return value, how
+        step = self._step(("sym" if kind == "type" else kind, value), member)
+        return (step[1], how) if step is not None and step[0] == "sym" else None
+
     def _resolve(self, f: _File, offset: int, callee: str) -> tuple[_Sym, str] | None:
-        """Resolve a callee to the declaration it calls, or refuse when its scopes and imports do not determine it.
+        """Resolve a callee to the declaration it calls, or refuse when scopes, imports, and types do not determine
+        it.
 
         @param f (_File): the file.
         @param offset (int): where the call is.
         @param callee (str): the callee as written.
-        @return (tuple[_Sym, str] | None): the target and how it was found ("scope" or "import").
+        @return (tuple[_Sym, str] | None): the target and how it was found ("scope", "import", or "member").
         """
-        if not _IDENT.match(callee):
+        segs = self._segments(f, callee)
+        if not segs:
             return None
-        found = self._lookup(f, offset, callee)
-        return (found[1], found[2]) if found is not None and found[0] == "sym" else None
+        cls = self._class_at(f, offset)
+        if len(segs) == 1:
+            name = segs[0]
+            if cls is not None and name in f.supers:
+                bases = self._supers(cls)
+                return (bases[0], "member") if bases else None
+            if cls is not None and name in f.selfs and f.r.get("private_class_scope"):
+                return cls, "member"
+            if cls is not None and f.r.get("implicit"):
+                member = self._find(cls, name)
+                if member is not None:
+                    return member, "member"
+            found = self._lookup(f, offset, name)
+            return (found[1], found[2]) if found is not None and found[0] == "sym" else None
+        head = segs[0]
+        how = "member"
+        if head not in f.selfs and head not in f.supers:
+            found = self._lookup(f, offset, head)
+            how = "member" if found is not None and found[0] == "var" else found[2] if found is not None else "import"
+        return self._final(f, self._receiver(f, offset, segs[:-1]), segs[-1], how)
 
     def edges(self) -> list[ResolvedEdge]:
-        """Resolve every import and call of the project.
+        """Resolve every import, base, and call of the project.
 
         @return (list[ResolvedEdge]): the edges, file by file in path order, each in document order.
         """
+        heritage: dict[str, list[ResolvedEdge]] = {}
+        for owner in self.files:
+            for sym in owner.syms:
+                for base, f, b, how in self._bases(sym) if sym.bases else []:
+                    rtype = "IMPLEMENTS" if base.kind == "interface" and sym.kind != "interface" else "EXTENDS"
+                    quote = f.model.source.text[b.span.start : b.span.end]
+                    heritage.setdefault(f.sid, []).append(
+                        ResolvedEdge(f.sid, sym.id, rtype, base.id, b.span, quote, how)
+                    )
         out: list[ResolvedEdge] = []
         for f in self.files:
             model = f.model
@@ -451,6 +727,7 @@ class _Resolver:
                 for target in targets:
                     if target is not f:
                         out.append(ResolvedEdge(f.sid, model.id, rtype, target.model.id, ref.span, ref.excerpt, "path"))
+            out.extend(heritage.get(f.sid, []))
             for call in model.calls:
                 found = self._resolve(f, call.span.start, call.callee)
                 if found is None or found[0].kind == "namespace":
@@ -463,10 +740,11 @@ class _Resolver:
 
 
 def resolve(project: ProjectModel) -> list[ResolvedEdge]:
-    """Resolve the imports and calls of a parsed project into edges between its entities.
+    """Resolve calls, imports, and inheritance across a parsed project into edges between its entities.
 
-    A module reference is linked to the indexed files it names, and a call only when lexical scopes and imports
-    determine its target; any other call stays a call site. Nothing is matched by a name's spelling alone.
+    A module reference is linked to the indexed files it names, and a call only when lexical scopes, imports, and the
+    types its receiver names determine its target; any other call stays a call site. Nothing is matched by a name's
+    spelling alone.
 
     @param project (ProjectModel): the parsed project, with entity ids assigned.
     @return (list[ResolvedEdge]): the resolved edges, each attributed to the file whose text states it.
