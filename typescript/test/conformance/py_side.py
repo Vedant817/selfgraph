@@ -51,7 +51,7 @@ from selfgraph.errors import (
     redact_uris,
     surface_hint,
 )
-from selfgraph.extraction.chunking import chunk_text, count_tokens
+from selfgraph.extraction.chunking import chunk_markdown, chunk_text, count_tokens
 from selfgraph.extraction.extractor import (
     LLMExtractor,
     _DecOut,
@@ -2901,6 +2901,7 @@ async def write(graph):
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["placeholders"] = await placeholders(graph)
+    out["markdown_chunking"] = await markdown_chunking(graph)
     out["namespaces"] = await namespace_list(graph)
     return out
 
@@ -2939,6 +2940,36 @@ PLACEHOLDER_FACTS = {
     "preferences": [{"subject_entity": "person:jane-doe", "key": "editor", "value_entity": "tool:vim--9"}],
     "decisions": [{"title": "Pick", "actor_entity": "person:jane-doe", "alternative_entities": ["tool:emacs"]}],
 }
+
+
+MARKDOWN_DOC = (
+    "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n"
+    "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \U0001f680 text\n# Other\nlast"
+)
+
+
+async def markdown_chunking(graph):
+    """Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the chunks, the stored chunk nodes, the plain and numbered context, and the error for an unknown
+        chunking.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_markdown")
+    sv = (await g.insert.text(MARKDOWN_DOC, source_id="guide", chunking="markdown")).source_version
+    chunks = chunk_markdown(MARKDOWN_DOC, max_tokens=8, overlap_tokens=2)
+    numbered = await g.retrieve("Ann widget install", numbered=True)
+    return to_jsonable(
+        {
+            "chunks": [[c.index, c.text, c.start_offset, c.end_offset, c.section] for c in chunks],
+            "stored": await g.store.child_nodes(
+                g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"
+            ),
+            "context": (await g.retrieve("Ann widget install")).context,
+            "numbered": [numbered.context, numbered.evidence],
+            "unknown": await error_of(g.insert.sync({"guide": MARKDOWN_DOC}, chunking="words")),
+        }
+    )
 
 
 async def placeholders(graph):

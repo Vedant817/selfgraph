@@ -131,10 +131,10 @@ default 50) and `[cursor]`.
 | `get_schema` | `[format]` (`selfgraph`, `neo4j`, or `ossie`) |
 | `list_namespaces` | none ([several graphs](#several-graphs)) |
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
-| `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]` |
+| `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)) |
 | `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
 | `index_code` | `[paths]` (directories inside the working directory, default the directory itself), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
-| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]` ([syncing a folder](#syncing-a-folder)) |
+| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
@@ -300,7 +300,7 @@ server's working directory, so start the server in the project directory.
 `sync_folder` runs the same sync as [`selfgraph sync DIR`](cli.md#sync), once,
 on a directory inside the server's working directory. Its arguments are the
 command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
-`resolver`, and `contradiction`.
+`resolver`, `contradiction`, and `chunking`.
 
 - `directory` is checked like an `index_code` path: one that leads outside the
   working directory, or a server started in the home directory or the

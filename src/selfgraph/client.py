@@ -18,6 +18,7 @@ from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
+from .extraction.chunking import Chunking
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
 from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
@@ -788,7 +789,17 @@ class SelfGraph:
         call_prompts: ExtractionPrompts | None,
         schema: Schema | None = None,
         source_id: str | None = None,
+        chunking: Chunking = "tokens",
     ) -> Extractor:
+        """Choose the extractor for one insert: custom, then LLM when the extraction tier is llm, then the fallback.
+
+        @param call_instructions (ExtractionInstructions | None): per-call extraction instructions.
+        @param call_prompts (ExtractionPrompts | None): per-call prompt overrides.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param source_id (str | None): the source id the warnings belong to.
+        @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
+        @return (Extractor): the extractor.
+        """
         if self._extractor is not None:
             return self._extractor
         if self._extraction != "llm" or self._llm is None:
@@ -803,6 +814,7 @@ class SelfGraph:
             call_instructions=call_instructions,
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
+            chunking=chunking,
         )
 
     async def _apply_facts(
@@ -824,6 +836,7 @@ class SelfGraph:
         replace_source: bool = False,
         placeholders: bool = False,
         restated: bool = False,
+        chunking: Chunking = "tokens",
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -844,6 +857,7 @@ class SelfGraph:
         @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
         @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
             what it no longer yields even when the text is unchanged.
+        @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @return (InsertResult): the insert result.
         """
         created_at = now()
@@ -926,6 +940,7 @@ class SelfGraph:
                     metadata=metadata,
                     created_at=created_at,
                     event_time=default_event_time,
+                    chunking=chunking,
                 )
 
             await _ops.preserve_entity_writes(

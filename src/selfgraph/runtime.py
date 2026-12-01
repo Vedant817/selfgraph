@@ -885,7 +885,7 @@ async def sync_files(
     @param paths (Iterable[str]): every file found, by relative path.
     @param changed (Collection[str]): the files to read and sync.
     @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
-    @param options (Any): remove_missing, resolver, and contradiction for insert.sync.
+    @param options (Any): remove_missing, resolver, contradiction, and chunking for insert.sync.
     @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
     """
     sources: dict[str, str | None] = {}

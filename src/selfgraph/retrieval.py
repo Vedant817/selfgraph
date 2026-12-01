@@ -863,17 +863,18 @@ async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[s
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param versions (list[str]): the source version ids.
-    @return (dict[str, list[tuple[str, str]]]): each source version's chunk texts with their chunk ids, in chunk order.
+    @return (dict[str, list[tuple[str, str, str]]]): each source version's chunk sections, texts, and chunk ids, in
+        chunk order.
     """
     edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
     chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [e["to_id"] for e in edges])
-    ordered: dict[str, list[tuple[int, str, str]]] = {sv: [] for sv in versions}
+    ordered: dict[str, list[tuple[int, str, str, str]]] = {sv: [] for sv in versions}
     for e in edges:
         chunk = chunks[e["to_id"]]
         text = (chunk.get("text") or "").strip()
         if text:
-            ordered[e["from_id"]].append((int(chunk["index"]), text, e["to_id"]))
-    return {sv: [(text, cid) for _, text, cid in sorted(found)] for sv, found in ordered.items()}
+            ordered[e["from_id"]].append((int(chunk["index"]), chunk.get("section") or "", text, e["to_id"]))
+    return {sv: [(section, text, cid) for _, section, text, cid in sorted(found)] for sv, found in ordered.items()}
 
 
 async def _collect_passages(
@@ -888,8 +889,8 @@ async def _collect_passages(
 
     Every usable source version of every entity is scored, so a passage is never cut before it is ranked. Chunk
     texts are read a batch of versions at a time, and only the best _MAX_PASSAGES distinct ones are kept between
-    batches. A passage ranks by the query tokens it holds, then by the closeness of the nearest entity that cites
-    its version, then by first read.
+    batches. A passage ranks by the query tokens it and its section hold, then by the closeness of the nearest entity
+    that cites its version, then by first read. A passage with a section starts with a "[section: ...]" line.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
@@ -939,10 +940,11 @@ async def _collect_passages(
     order = 0
     for batch in _ops._batches(list(sv_dist)):
         for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
-            for text, cid in texts:
-                score = len(terms & _stems(_tokens(text)))
-                if score > 0 and text not in best:
-                    best[text] = (-score, sv_dist[sv], order, cid)
+            for section, text, cid in texts:
+                score = len(terms & _stems(_tokens(f"{section}\n{text}")))
+                passage = f"[section: {section}]\n{text}" if section else text
+                if score > 0 and passage not in best:
+                    best[passage] = (-score, sv_dist[sv], order, cid)
                     order += 1
         if len(best) > _MAX_PASSAGES:
             best = dict(heapq.nsmallest(_MAX_PASSAGES, best.items(), key=lambda item: item[1]))

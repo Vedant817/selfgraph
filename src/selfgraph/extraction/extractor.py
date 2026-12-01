@@ -41,7 +41,7 @@ from ..models import (
 )
 from ..protocols import LLMClient
 from ..schema import Schema, canonical_entity_type, render_schema_catalog
-from .chunking import chunk_text
+from .chunking import Chunking, chunk_by
 from .prompts import check_prompts, effective_instruction, effective_prompt, render
 
 __all__ = ["LLMExtractor"]
@@ -215,12 +215,14 @@ class LLMExtractor(_WarningSink):
         call_instructions: ExtractionInstructions | None = None,
         schema: Schema | None = None,
         source_id: str | None = None,
+        chunking: Chunking = "tokens",
     ) -> None:
         check_prompts(prompts)
         check_prompts(call_prompts)
         self._llm = llm
         self._schema = schema
         self._source_id = source_id
+        self._chunking = chunking
         self._schema = schema
         self._client_prompts = prompts
         self._client_instructions = instructions
@@ -242,7 +244,7 @@ class LLMExtractor(_WarningSink):
 
     async def extract(self, document: ParsedDocument) -> Extraction:
         self._warnings = []
-        chunks = chunk_text(document.text)
+        chunks = chunk_by(document.text, self._chunking)
         if not chunks:
             return Extraction()
 

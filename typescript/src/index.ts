@@ -1,5 +1,7 @@
 export {
   type Chunk,
+  type Chunking,
+  chunkMarkdown,
   chunkText,
   countTokens,
   type Encoder,

@@ -56,7 +56,7 @@ res = await graph.insert.text(text, source_id="doc1", metadata={"url": "..."}, e
 
 `res` has `entities`, `relations`, `preferences`, `decisions`, `merges`, and `warnings`. Extraction chunks the text and writes Source, SourceVersion, and Chunk provenance; with a `source_id`, `retrieve()` can return the source passages. Without an LLM, `insert.text` falls back to spaCy NER (the `ner` extra) or a regex pass, which mislabel more and flag themselves in `res.warnings`.
 
-To keep a set of texts in step, such as a folder of notes, `await graph.insert.sync({"notes/a.md": text, ...}, remove_missing=True)` extracts only the sources whose text changed. Each entry in `result.sources` is `unchanged`, `added`, `updated`, or `removed`; a removed source's relations are retired as `replace_source` retires them, and nothing is deleted. CLI `selfgraph sync DIR [--watch]`, MCP `sync_folder` (only inside the server's working directory). See `docs/inserting.md`.
+To keep a set of texts in step, such as a folder of notes, `await graph.insert.sync({"notes/a.md": text, ...}, remove_missing=True)` extracts only the sources whose text changed. Each entry in `result.sources` is `unchanged`, `added`, `updated`, or `removed`; a removed source's relations are retired as `replace_source` retires them, and nothing is deleted. CLI `selfgraph sync DIR [--watch]`, MCP `sync_folder` (only inside the server's working directory). See `docs/inserting.md`. Pass `chunking="markdown"` to either call to split markdown on its headings: each chunk keeps its heading path as `section`, and `retrieve()` shows it as a `SOURCE | [section: ...]` line atop the passage.
 
 For structured facts, skip extraction (no LLM, deterministic):
 

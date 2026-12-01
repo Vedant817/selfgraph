@@ -28,6 +28,7 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
+from .extraction.chunking import CHUNKINGS
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
@@ -500,6 +501,7 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
         remove_missing=args.remove_missing,
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
+        chunking=args.chunking,
     )
     return _inserted(result)
 
@@ -705,6 +707,20 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
         help="entity resolution for this insert (default: the global --resolver)",
     )
     _add_contradiction(p)
+
+
+def _add_chunking(p: argparse.ArgumentParser) -> None:
+    """Add the --chunking flag of the commands that store source text.
+
+    @param p (argparse.ArgumentParser): the parser to add it to.
+    @return (None): nothing.
+    """
+    p.add_argument(
+        "--chunking",
+        default="tokens",
+        choices=CHUNKINGS,
+        help="how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+    )
 
 
 def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bool = False) -> None:
@@ -984,6 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the text replaces --source-id's earlier versions: retire relations only they stated",
     )
+    _add_chunking(it)
     _add_call_overrides(it)
 
     async def insert_text(g, a):
@@ -996,6 +1013,7 @@ def build_parser() -> argparse.ArgumentParser:
                 resolver=a.call_resolver,
                 contradiction=a.call_contradiction,
                 replace_source=a.replace_source,
+                chunking=a.chunking,
             )
         )
 
@@ -1053,6 +1071,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
     )
+    _add_chunking(sy)
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
 
