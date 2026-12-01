@@ -22,7 +22,7 @@ import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "
 import { log, setLogger } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
-import { runStdio } from "./mcp.js";
+import { runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -216,6 +216,8 @@ const choiceArg =
     }
     return value as T;
   };
+
+const MCP_TRANSPORTS = ["stdio", "http"] as const;
 
 const SETTING_CHOICES = new Set(["--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"]);
 
@@ -1149,9 +1151,20 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action(() => writeOut(`${dumps({ selfgraph: version })}\n`));
   program
     .command("mcp")
-    .description("run the MCP server over stdio; it honours the global options listed below")
+    .description("run the MCP server over stdio or streamable HTTP; it honours the global options listed below")
+    .addOption(
+      new Option("--transport <transport>", "default stdio")
+        .choices(MCP_TRANSPORTS)
+        .argParser(choiceArg("--transport", MCP_TRANSPORTS)),
+    )
+    .option("--host <host>", "HTTP address to bind (default 127.0.0.1)")
+    .option("--port <port>", "HTTP port (default 8765)")
+    .option("--token <token>", "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
     .configureHelp({ showGlobalOptions: true })
-    .action((_o, cmd) => runStdio(connectSettings(cmd)));
+    .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
+      if (o.transport === "http") await runHttp(connectSettings(cmd), o);
+      else await runStdio(connectSettings(cmd));
+    });
   program
     .command("install")
     .summary("add the MCP server to an agent's config")

@@ -804,8 +804,12 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="check the connection and create the store's indexes or constraints where the backend has them"
     ).set_defaults(func=_init)
     sub.add_parser("version", help="print the installed version").set_defaults(func=_version)
-    mcp_help = "run the MCP server over stdio; it honours the global options listed below"
-    mcp = sub.add_parser("mcp", help="run the MCP server over stdio", description=mcp_help)
+    mcp_help = "run the MCP server over stdio or streamable HTTP; it honours the global options listed below"
+    mcp = sub.add_parser("mcp", help="run the MCP server over stdio or streamable HTTP", description=mcp_help)
+    mcp.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="default stdio")
+    mcp.add_argument("--host", default="127.0.0.1", help="HTTP address to bind (default 127.0.0.1)")
+    mcp.add_argument("--port", default="8765", help="HTTP port (default 8765)")
+    mcp.add_argument("--token", help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (
@@ -1551,9 +1555,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = check_settings(settings)
         if args.command == "mcp":
-            from .mcp.server import run_stdio
+            from .mcp.server import run_http, run_stdio
 
-            run_stdio(settings)
+            if args.transport == "http":
+                run_http(settings, host=args.host, port=args.port, token=args.token)
+            else:
+                run_stdio(settings)
             return 0
         if args.command == "install":
             return _install(args, {key: v for key, v in flags.items() if v is not None and key not in ignored})

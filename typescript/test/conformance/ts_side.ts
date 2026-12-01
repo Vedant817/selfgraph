@@ -57,7 +57,7 @@ import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
-import { callTool, isBlockedQuery } from "../../src/mcp.js";
+import { callTool, httpOptions, httpRefusal, isBlockedQuery } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -2252,6 +2252,34 @@ async function errorOf(call: () => Promise<unknown>): Promise<object | string> {
   return "accepted";
 }
 
+const HTTP_OPTIONS: [string, number | string][] = [
+  ["0.0.0.0", 8765],
+  ["::", "8765"],
+  ["127.0.0.2", " +8080 "],
+  ["[::1]", 1],
+  ["LocalHost", 65535],
+  ["localhost", "0"],
+  ["localhost", "65536"],
+  ["localhost", "80x"],
+  ["localhost", 1.5],
+  [" ", 8765],
+];
+const HTTP_REQUESTS: [Record<string, string>, boolean, string | null][] = [
+  [{ host: "127.0.0.1:8765" }, true, null],
+  [{ host: "[::1]:8765" }, true, null],
+  [{ host: "localhost" }, true, null],
+  [{ host: "127.9.9.9:1", origin: "http://localhost:3000" }, true, null],
+  [{ host: "evil.example:8765" }, true, null],
+  [{ host: "127.0.0.1.evil.example" }, true, null],
+  [{}, true, null],
+  [{ host: "localhost:1", origin: "null" }, true, null],
+  [{ host: "localhost:1", origin: "http://[::1]:1" }, true, null],
+  [{ host: "localhost:1", origin: "https://evil.example" }, true, null],
+  [{ host: "evil.example", authorization: "Bearer t" }, false, "t"],
+  [{ host: "evil.example", authorization: "bearer t" }, false, "t"],
+  [{ host: "localhost:1" }, true, "t"],
+];
+
 /**
  * Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
  *
@@ -2267,6 +2295,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
   return {
     cypher_query_length: await errorOf(() => graph.runCypher(`RETURN 1 // ${"é".repeat(32_768)}`)),
     cypher_keyword_boundary: { blocked: isBlockedQuery("RETURN 42SET") },
+    mcp_http_options: await Promise.all(
+      HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
+    ),
+    mcp_http_refusals: HTTP_REQUESTS.map(([headers, loopback, token]) => httpRefusal(headers, loopback, token)),
     proto_value_type: await errorOf(() =>
       graph.insert.facts({
         entities: [{ type: "Person", name: "Proto", external_ids: JSON.parse('{"__proto__":1}') }],

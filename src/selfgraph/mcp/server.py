@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hmac
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import re
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 from pydantic import BeforeValidator, Field, StrictBool, create_model
 from pydantic import ValidationError as PydanticValidationError
@@ -51,12 +56,15 @@ from ..runtime import (
 )
 from ..schema import ContradictionMode, SchemaMode
 
-__all__ = ["configure", "close", "build_server", "run_stdio", "TOOLS"]
+__all__ = ["configure", "close", "build_server", "run_stdio", "run_http", "TOOLS"]
 
 _settings: GraphSettings | None = None
 _graph: SelfGraph | None = None
 _opening: asyncio.Future[SelfGraph] | None = None
 _evidence: list[ContextEvidence] = []
+_session_hints: ContextVar[set[str]] = ContextVar("selfgraph_session_hints")
+_session_evidence: ContextVar[list[ContextEvidence]] = ContextVar("selfgraph_session_evidence")
+_client_evidence: WeakKeyDictionary[Any, list[ContextEvidence]] = WeakKeyDictionary()
 
 _WRITE_CLAUSE = re.compile(
     r"\b(CREATE|INSERT|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|RENAME|TRUNCATE|FOREACH|COPY|LOAD|IMPORT|"
@@ -123,6 +131,7 @@ def _error_result(exc: SelfGraphError, tool: str, hinted: set[str]) -> Any:
     @param hinted (set[str]): the codes the session has seen.
     @return (CallToolResult): the error fields, worded for the server, with the tool name.
     """
+    hinted = _session_hints.get(hinted)
     fields = {**exc.to_dict(), "error": surface_hint(str(exc)), "tool": tool}
     code = exc.code
     if code in hinted:
@@ -139,6 +148,7 @@ def _with_warning_hints(result: dict[str, Any], hinted: set[str]) -> dict[str, A
     @param hinted (set[str]): the codes the session has seen.
     @return (dict[str, Any]): the result, with warning_hints when a warning code is new.
     """
+    hinted = _session_hints.get(hinted)
     codes = {w.get("code") for w in result.get("warnings") or [] if isinstance(w, dict)} & WARNING_HINTS.keys()
     hints = {code: WARNING_HINTS[code] for code in sorted(codes - hinted)}
     hinted.update(codes)
@@ -212,6 +222,7 @@ async def configure(settings: GraphSettings | None = None) -> None:
     global _settings
     _settings = settings or settings_from_env()
     _evidence.clear()
+    _client_evidence.clear()
     await close()
 
 
@@ -321,7 +332,7 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
     settings = replace(_settings or settings_from_env(), namespace=namespace)
     switched = build_graph(settings, store=g.store)
     _graph, _settings = switched, settings
-    _evidence.clear()
+    _session_evidence.get(_evidence).clear()
     held = {n.namespace: n for n in await switched.namespaces()}.get(namespace)
     return {
         "namespace": namespace,
@@ -965,9 +976,9 @@ async def retrieve(
         known_at=known_at,
         seeds=seeds,
         skip_hubs=skip_hubs,
-        numbered=len(_evidence) + 1 if numbered else False,
+        numbered=len(_session_evidence.get(_evidence)) + 1 if numbered else False,
     )
-    _evidence.extend(result.evidence or ())
+    _session_evidence.get(_evidence).extend(result.evidence or ())
     return to_jsonable(result)
 
 
@@ -975,7 +986,7 @@ async def check_citations(answer: str) -> dict[str, Any]:
     """Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok,
     unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences
     with numbers or capitalized names none of their cited records hold, with the missing terms)."""
-    return to_jsonable(_check_citations(answer, _evidence))
+    return to_jsonable(_check_citations(answer, _session_evidence.get(_evidence)))
 
 
 async def neighbors(
@@ -1299,18 +1310,28 @@ def _check_arguments(server: Any, name: str, hinted: set[str]) -> None:
 
 
 def _check_tool_name(server: Any, hinted: set[str]) -> None:
-    """Make the server answer a call to an unregistered tool with a structured invalid_argument error result.
+    """Answer an unknown tool with an invalid_argument error result, and keep hints and evidence per client session.
 
     @param server (Any): the MCP server holding the tools.
-    @param hinted (set[str]): the codes the server's session has seen.
+    @param hinted (set[str]): the codes seen by calls made without a client session.
     @return (None): nothing; the server's call_tool is replaced in place.
     """
     call_tool = server.call_tool
+    sessions: WeakKeyDictionary[Any, set[str]] = WeakKeyDictionary()
 
     async def checked_call_tool(name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-        if server._tool_manager.get_tool(name) is None:
-            return _error_result(ValidationError(f"unknown tool {name!r}"), name, hinted)
-        return await call_tool(name, arguments, *args, **kwargs)
+        context = args[0] if args else kwargs.get("context")
+        session = getattr(getattr(context, "_request_context", None), "session", None)
+        client = getattr(session, "_connection", session)
+        scope = _session_hints.set(hinted if client is None else sessions.setdefault(client, set()))
+        held = _session_evidence.set(_evidence if client is None else _client_evidence.setdefault(client, []))
+        try:
+            if server._tool_manager.get_tool(name) is None:
+                return _error_result(ValidationError(f"unknown tool {name!r}"), name, hinted)
+            return await call_tool(name, arguments, *args, **kwargs)
+        finally:
+            _session_evidence.reset(held)
+            _session_hints.reset(scope)
 
     server.call_tool = checked_call_tool
 
@@ -1351,3 +1372,133 @@ def run_stdio(settings: GraphSettings | None = None) -> None:
     """
     asyncio.run(configure(check_settings(settings or settings_from_env())))
     build_server().run()
+
+
+def _is_loopback(name: str | None) -> bool:
+    """Whether a host name or address names this machine: localhost, an address in 127.0.0.0/8, or ::1.
+
+    @param name (str | None): the name, with or without IPv6 brackets.
+    @return (bool): True for a loopback name.
+    """
+    name = (name or "").lower().removeprefix("[").removesuffix("]")
+    if name == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return str(address) == "::1" or (address.version == 4 and address.is_loopback)
+
+
+def _header_host(value: str) -> str:
+    """The host part of a Host header, without its port.
+
+    @param value (str): the header value, such as 127.0.0.1:8765 or [::1]:8765.
+    @return (str): the host.
+    """
+    if value.startswith("["):
+        return value.partition("]")[0] + "]"
+    return value.partition(":")[0] if value.count(":") == 1 else value
+
+
+def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, int, str | None]:
+    """Validate the HTTP server options, refusing a non-loopback host without a token.
+
+    @param host (str): the address to bind.
+    @param port (int | str): the port, from 1 to 65535.
+    @param token (str | None): the bearer token, or None to read SELFGRAPH_MCP_TOKEN.
+    @return (tuple[str, int, str | None]): the host, the port, and the token or None.
+    """
+    token = (os.environ.get("SELFGRAPH_MCP_TOKEN") if token is None else token) or None
+    if not host.strip():
+        raise ValidationError("host cannot be empty", code="invalid_setting", field="host")
+    text = port.strip() if isinstance(port, str) else port
+    number = int(text) if isinstance(text, str) and re.fullmatch(r"\+?[0-9]{1,5}", text) else text
+    if type(number) is not int or not 1 <= number <= 65535:
+        raise ValidationError(
+            f"port must be an integer from 1 to 65535, got {port!r}", code="invalid_setting", field="port"
+        )
+    if token is None and not _is_loopback(host):
+        raise ValidationError(
+            f"host {host!r} is not a loopback address, so the server needs a token; pass --token "
+            "(or SELFGRAPH_MCP_TOKEN)",
+            code="invalid_setting",
+            field="token",
+        )
+    return host, number, token
+
+
+def _http_refusal(headers: dict[str, str], loopback: bool, token: str | None) -> tuple[int, str] | None:
+    """Why the HTTP server refuses a request: a Host or Origin that is not loopback on a loopback server, or no token.
+
+    @param headers (dict[str, str]): the request headers, keys in lower case.
+    @param loopback (bool): whether the server is bound to a loopback host.
+    @param token (str | None): the bearer token the server needs, or None.
+    @return (tuple[int, str] | None): the status and message, or None to serve the request.
+    """
+    if loopback and not _is_loopback(_header_host(headers.get("host", ""))):
+        return 403, "the Host header must name a loopback address"
+    if loopback and "origin" in headers and not _is_loopback(urlsplit(headers["origin"]).hostname):
+        return 403, "the Origin header must name a loopback address"
+    sent = headers.get("authorization", "").encode("latin-1")
+    if token is not None and not hmac.compare_digest(sent, f"Bearer {token}".encode()):
+        return 401, "a valid bearer token is required"
+    return None
+
+
+def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
+    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first.
+
+    @param app (Any): the MCP ASGI app.
+    @param loopback (bool): whether the server is bound to a loopback host.
+    @param token (str | None): the bearer token the server needs, or None.
+    @return (Any): the guarded ASGI app.
+    """
+    from starlette.responses import JSONResponse
+
+    async def guarded(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+            refusal = _http_refusal(headers, loopback, token)
+            if refusal is not None:
+                status, message = refusal
+                extra = {"WWW-Authenticate": "Bearer"} if status == 401 else None
+                return await JSONResponse({"error": message}, status, extra)(scope, receive, send)
+        await app(scope, receive, send)
+
+    return guarded
+
+
+async def _serve_http(settings: GraphSettings, host: str, port: int, token: str | None) -> None:
+    """Serve the tools over streamable HTTP at /mcp until interrupted, then close the graph.
+
+    @param settings (GraphSettings): the checked backend settings.
+    @param host (str): the address to bind.
+    @param port (int): the port.
+    @param token (str | None): the bearer token the server needs, or None.
+    @return (None): nothing.
+    """
+    import uvicorn
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    await configure(settings)
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token)
+    try:
+        await uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")).serve()
+    finally:
+        await close()
+
+
+def run_http(
+    settings: GraphSettings | None = None, *, host: str = "127.0.0.1", port: int | str = 8765, token: str | None = None
+) -> None:
+    """Configure the backend and serve the tools over streamable HTTP at /mcp (blocks).
+
+    @param settings (GraphSettings | None): the backend settings, or None to read the environment.
+    @param host (str): the address to bind; a host that is not loopback needs a token.
+    @param port (int | str): the port.
+    @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN.
+    """
+    checked = check_settings(settings or settings_from_env())
+    asyncio.run(_serve_http(checked, *_http_options(host, port, token)))
