@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from . import _ops
 from ._ops import _require_bool, _require_json_mapping, _require_optional_text, parse_time
 from ._serde import now
+from ._tracing import insert_attributes, sync_attributes, traced_method
 from .errors import ExtractionError, SelfGraphError, ValidationError
 from .extraction.extractor import LLMExtractor
 from .ids import _require_str, _unstorable, content_hash, source_version_id, type_name
@@ -46,6 +47,7 @@ class Insert:
         except Exception as exc:  # noqa: BLE001
             raise ExtractionError(f"extraction failed: {exc}") from exc
 
+    @traced_method("selfgraph.insert.text", insert_attributes)
     async def text(
         self,
         text: str,
@@ -140,6 +142,7 @@ class Insert:
             replace_source=replace_source,
         )
 
+    @traced_method("selfgraph.insert.sync", sync_attributes)
     async def sync(
         self,
         sources: Mapping[str, str | None],
@@ -223,6 +226,7 @@ class Insert:
                 warnings.extend(w.model_copy(update={"source_id": source_id}) for w in notes)
         return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
 
+    @traced_method("selfgraph.insert.facts", insert_attributes)
     async def facts(
         self,
         facts: Extraction | Mapping[str, Any],

@@ -5,6 +5,7 @@ import { NERExtractor } from "./extraction/basic.js";
 import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
 import { comparePy, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
+import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
 import { L_TRACE } from "./labels.js";
 import {
   asInput,
@@ -451,6 +452,22 @@ export class Insert {
    * @return (InsertResult): what was inserted, with source_diff when replace_source is set.
    */
   async text(text: string, options: InsertTextOptions = {}): Promise<InsertResult> {
+    return traced(
+      "selfgraph.insert.text",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => this.extractText(text, options),
+      insertAttributes,
+    );
+  }
+
+  /**
+   * Validate text, extract its facts, and apply them, as insert.text does inside its span.
+   *
+   * @param text (string): the text to extract from.
+   * @param options (InsertTextOptions): the insert.text options.
+   * @return (InsertResult): what was inserted.
+   */
+  private async extractText(text: string, options: InsertTextOptions): Promise<InsertResult> {
     if (typeof text !== "string") throw new ValidationError(`text must be a string, got ${typeName(text)}`);
     checkOptions("insert.text", options, TEXT_KEYS);
     if (isUnstorable(text)) {
@@ -516,6 +533,22 @@ export class Insert {
    * @return (SyncResult): each source's status with its insert result or source diff, and every warning.
    */
   async sync(sources: Record<string, string | null>, options: SyncOptions = {}): Promise<SyncResult> {
+    return traced(
+      "selfgraph.insert.sync",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => this.syncSources(sources, options),
+      syncAttributes,
+    );
+  }
+
+  /**
+   * Sync the sources, as insert.sync does inside its span.
+   *
+   * @param sources (Record<string, string | null>): each source id with its full text, or null to leave it.
+   * @param options (SyncOptions): the insert.sync options.
+   * @return (SyncResult): each source's status and every warning.
+   */
+  private async syncSources(sources: Record<string, string | null>, options: SyncOptions): Promise<SyncResult> {
     checkOptions("insert.sync", options, SYNC_KEYS);
     if (!isPlainObject(sources)) {
       throw new ValidationError(`sources must be a mapping of source id to text, got ${typeName(sources)}`);
@@ -588,6 +621,22 @@ export class Insert {
    * @return (InsertResult): what was inserted.
    */
   async facts(facts: Extraction, options: InsertFactsOptions = {}): Promise<InsertResult> {
+    return traced(
+      "selfgraph.insert.facts",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => this.applyFacts(facts, options),
+      insertAttributes,
+    );
+  }
+
+  /**
+   * Validate and apply ready facts, as insert.facts does inside its span.
+   *
+   * @param facts (Extraction): the facts object.
+   * @param options (InsertFactsOptions): the insert.facts options.
+   * @return (InsertResult): what was inserted.
+   */
+  private async applyFacts(facts: Extraction, options: InsertFactsOptions): Promise<InsertResult> {
     checkOptions("insert.facts", options, FACTS_KEYS);
     requireOptionalText("source_id", options.source_id);
     const placeholders = options.placeholders ?? false;

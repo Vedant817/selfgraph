@@ -5,6 +5,7 @@ import { ValidationError } from "../errors.js";
 import { contentHash, sourceVersionId } from "../ids.js";
 import type { Insert } from "../insert.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
+import { codeIndexAttributes, traced } from "../internal/tracing.js";
 import { L_ENTITY } from "../labels.js";
 import {
   type CodeFile,
@@ -96,6 +97,22 @@ export class Code {
    * @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
    */
   async index(roots: string | readonly string[], options: CodeIndexOptions = {}): Promise<CodeIndexResult> {
+    return traced(
+      "selfgraph.code.index",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => this.indexRoots(roots, options),
+      codeIndexAttributes,
+    );
+  }
+
+  /**
+   * Walk, parse, resolve, and write the roots, as code.index does inside its span.
+   *
+   * @param roots (string | readonly string[]): the directories to index.
+   * @param options (CodeIndexOptions): the code.index options.
+   * @return (CodeIndexResult): each file's status, the skipped files, the notices, and the warnings.
+   */
+  private async indexRoots(roots: string | readonly string[], options: CodeIndexOptions): Promise<CodeIndexResult> {
     checkOptions("code.index", options, INDEX_KEYS);
     const paths = typeof roots === "string" ? [roots] : roots;
     if (!Array.isArray(paths)) {

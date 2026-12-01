@@ -56,6 +56,13 @@ import { casefold } from "../../src/internal/casefold.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
+import {
+  insertAttributes,
+  neighborsAttributes,
+  pathAttributes,
+  retrieveAttributes,
+  syncAttributes,
+} from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
 import { callTool, isBlockedQuery } from "../../src/mcp.js";
 import {
@@ -3126,6 +3133,14 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const syncAgain = await synced.insert.sync(folder);
   const syncEdit = await synced.insert.sync({ "a.md": "Alice works at Acme.", "c.md": null }, { remove_missing: true });
   out.sync = toJsonable({ first: syncFirst, again: syncAgain, edit: syncEdit });
+  const synced1 = syncFirst.sources[0]!.result!;
+  out.span_attributes = [
+    syncAttributes(syncEdit),
+    insertAttributes(synced1),
+    retrieveAttributes(await synced.retrieve("Alice")),
+    neighborsAttributes(await synced.neighbors(synced1.entities[0]!.id)),
+    pathAttributes(await synced.findPath(synced1.entities[0]!.id, synced1.entities.at(-1)!.id)),
+  ];
   await graph.insert.facts(
     {
       entities: [

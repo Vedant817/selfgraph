@@ -5,6 +5,7 @@ import * as ids from "../ids.js";
 import { log } from "../internal/log.js";
 import { pyRepr, pySplit, pyStrip, utf8 } from "../internal/py.js";
 import { parseIso, toIso } from "../internal/time.js";
+import { traced } from "../internal/tracing.js";
 import { LETTER_CLASS, lower } from "../internal/unicode.js";
 import { EDGE_TYPES, preferenceStanceOf } from "../labels.js";
 import { summarizeError } from "../llm/index.js";
@@ -604,7 +605,9 @@ export class LLMExtractor extends WarningSink implements Extractor {
       kind,
       run: async (text: string) => {
         const [system, user] = this.messages(kind, text);
-        const result = await this.llm.generate({ system, user, output: schema });
+        const result = await traced("selfgraph.llm", { "selfgraph.llm.task": "extraction" }, () =>
+          this.llm.generate({ system, user, output: schema }),
+        );
         const parsed = checked.safeParse(result);
         if (!parsed.success) {
           const line = issueLine(parsed.error.issues[0]!, result);
