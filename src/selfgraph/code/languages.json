@@ -191,13 +191,28 @@
       "id": "ruby",
       "name": "Ruby",
       "extensions": [".rb", ".rake"],
-      "grammar": {"pypi": "tree-sitter-ruby", "module": "tree_sitter_ruby", "function": "language", "npm": "tree-sitter-ruby", "wasm": "tree-sitter-ruby.wasm", "version": "0.23.1"}
+      "grammar": {"pypi": "tree-sitter-ruby", "module": "tree_sitter_ruby", "function": "language", "npm": "tree-sitter-ruby", "wasm": "tree-sitter-ruby.wasm", "version": "0.23.1"},
+      "declarations": {"method": "method", "singleton_method": "method", "class": "class", "module": "namespace"},
+      "calls": {"call": null},
+      "imports": {},
+      "require": {"callees": {"require": false, "require_relative": true}, "argument": "arguments", "types": ["string"]}
     },
     {
       "id": "php",
       "name": "PHP",
       "extensions": [".php", ".phtml"],
-      "grammar": {"pypi": "tree-sitter-php", "module": "tree_sitter_php", "function": "language_php", "npm": "tree-sitter-php", "wasm": "tree-sitter-php.wasm", "version": "0.24.1"}
+      "grammar": {"pypi": "tree-sitter-php", "module": "tree_sitter_php", "function": "language_php", "npm": "tree-sitter-php", "wasm": "tree-sitter-php.wasm", "version": "0.24.1"},
+      "declarations": {
+        "function_definition": "function",
+        "method_declaration": "method",
+        "class_declaration": "class",
+        "interface_declaration": "interface",
+        "trait_declaration": "interface",
+        "enum_declaration": "enum",
+        "namespace_definition": "namespace"
+      },
+      "calls": {"function_call_expression": null, "member_call_expression": null, "scoped_call_expression": null, "object_creation_expression": null},
+      "imports": {"namespace_use_declaration": {"steps": [{"types": ["namespace_use_clause"]}, {"types": ["qualified_name", "name"], "fieldless": true}]}}
     },
     {
       "id": "kotlin",
@@ -217,31 +232,69 @@
       "id": "bash",
       "name": "Shell",
       "extensions": [".sh", ".bash"],
-      "grammar": {"pypi": "tree-sitter-bash", "module": "tree_sitter_bash", "function": "language", "npm": "tree-sitter-bash", "wasm": "tree-sitter-bash.wasm", "version": "0.25.1"}
+      "grammar": {"pypi": "tree-sitter-bash", "module": "tree_sitter_bash", "function": "language", "npm": "tree-sitter-bash", "wasm": "tree-sitter-bash.wasm", "version": "0.25.1"},
+      "declarations": {"function_definition": "function"},
+      "calls": {"command": null},
+      "imports": {},
+      "require": {"callees": {"source": false, ".": false}, "argument": "argument", "types": ["word", "string", "raw_string"]},
+      "relative": "^['\"]?\\.\\.?/"
     },
     {
       "id": "lua",
       "name": "Lua",
       "extensions": [".lua"],
-      "grammar": {"pypi": "tree-sitter-lua", "module": "tree_sitter_lua", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-lua", "wasm": "tree-sitter-lua.wasm", "version": "0.4.1"}
+      "grammar": {"pypi": "tree-sitter-lua", "module": "tree_sitter_lua", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-lua", "wasm": "tree-sitter-lua.wasm", "version": "0.4.1"},
+      "declarations": {"function_declaration": "function"},
+      "calls": {"function_call": null},
+      "imports": {},
+      "require": {"callees": {"require": false}, "argument": "arguments", "types": ["string"]}
     },
     {
       "id": "scala",
       "name": "Scala",
       "extensions": [".scala", ".sc"],
-      "grammar": {"pypi": "tree-sitter-scala", "module": "tree_sitter_scala", "function": "language", "npm": "tree-sitter-scala", "wasm": "tree-sitter-scala.wasm", "version": "0.24.0"}
+      "grammar": {"pypi": "tree-sitter-scala", "module": "tree_sitter_scala", "function": "language", "npm": "tree-sitter-scala", "wasm": "tree-sitter-scala.wasm", "version": "0.24.0"},
+      "declarations": {
+        "function_definition": "function",
+        "function_declaration": "function",
+        "class_definition": "class",
+        "object_definition": "class",
+        "trait_definition": "interface",
+        "enum_definition": "enum",
+        "type_definition": "type"
+      },
+      "calls": {"call_expression": null},
+      "imports": {"import_declaration": {"rest": true}}
     },
     {
       "id": "elixir",
       "name": "Elixir",
       "extensions": [".ex", ".exs"],
-      "grammar": {"pypi": "tree-sitter-elixir", "module": "tree_sitter_elixir", "function": "language", "npm": "tree-sitter-elixir", "wasm": "tree-sitter-elixir.wasm", "version": "0.3.5"}
+      "grammar": {"pypi": "tree-sitter-elixir", "module": "tree_sitter_elixir", "function": "language", "npm": "tree-sitter-elixir", "wasm": "tree-sitter-elixir.wasm", "version": "0.3.5"},
+      "declarations": {},
+      "elixir": {"call": "call", "modules": ["defmodule"], "functions": ["def", "defp", "defmacro"]},
+      "calls": {"call": null},
+      "imports": {},
+      "require": {"callees": {"alias": false, "import": false, "require": false, "use": false}, "argument": "arguments", "types": ["alias"]}
     },
     {
       "id": "solidity",
       "name": "Solidity",
       "extensions": [".sol"],
-      "grammar": {"pypi": "tree-sitter-solidity", "module": "tree_sitter_solidity", "function": "language", "npm": "tree-sitter-solidity", "wasm": "tree-sitter-solidity.wasm", "version": "1.2.13"}
+      "grammar": {"pypi": "tree-sitter-solidity", "module": "tree_sitter_solidity", "function": "language", "npm": "tree-sitter-solidity", "wasm": "tree-sitter-solidity.wasm", "version": "1.2.13"},
+      "declarations": {
+        "function_definition": "function",
+        "modifier_definition": "function",
+        "contract_declaration": "class",
+        "library_declaration": "class",
+        "interface_declaration": "interface",
+        "struct_declaration": "struct",
+        "enum_declaration": "enum",
+        "type_alias": "type"
+      },
+      "calls": {"call_expression": null},
+      "imports": {"import_directive": {"steps": [{"field": "source"}]}},
+      "relative": "^['\"]\\.\\.?/"
     },
     {"id": "swift", "name": "Swift", "extensions": [".swift"], "grammar": null},
     {"id": "dart", "name": "Dart", "extensions": [".dart"], "grammar": null},

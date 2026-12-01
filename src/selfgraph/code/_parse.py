@@ -221,6 +221,21 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
     @param node (Any): a captured node.
     @return (tuple[str, Any] | None): the kind and the name node, or None when the node declares nothing.
     """
+    elixir = t.get("elixir")
+    if elixir is not None:
+        if node.type != elixir["call"]:
+            return None
+        target = node.child_by_field_name("target")
+        args = _first_of(node, ("arguments",))
+        head = args.named_children[0] if args is not None and args.named_children else None
+        word = target.text.decode("utf-8") if target is not None else ""
+        if head is None:
+            return None
+        if word in elixir["modules"]:
+            return "namespace", head
+        if word in elixir["functions"]:
+            return "function", head.child_by_field_name("target") or head
+        return None
     spec = t["declarations"].get(node.type)
     if spec is None:
         return None
@@ -245,6 +260,23 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
     else:
         name = _identifier(node)
     return kind, name
+
+
+def _elixir_head(t: dict[str, Any], node: Any) -> bool:
+    """Report whether a node is the head of an Elixir def, which names the function rather than calling it.
+
+    @param t (dict[str, Any]): the language tables.
+    @param node (Any): a call node.
+    @return (bool): True for the first argument of a def, defp, or defmacro call.
+    """
+    elixir = t.get("elixir")
+    if elixir is None or node.parent is None or node.parent.type != "arguments":
+        return False
+    call = node.parent.parent
+    target = call.child_by_field_name("target") if call is not None else None
+    if target is None or target.text.decode("utf-8") not in elixir["functions"]:
+        return False
+    return node.parent.named_children[0].id == node.id
 
 
 def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
@@ -434,7 +466,7 @@ def parse_file(source: SourceFile) -> FileModel:
         while stack and stack[-1][1] <= node.start_byte:
             stack.pop()
         parent = stack[-1][0] if stack else None
-        declared = _declaration(t, node) if "decl" in kinds else None
+        declared = _declaration(t, node) if "decl" in kinds or "call" in kinds else None
         if declared is not None and declared[1] is not None:
             kind, name_node = declared
             name = _clean(text.node(name_node), _LIMITS["callee"])
@@ -459,7 +491,9 @@ def parse_file(source: SourceFile) -> FileModel:
                 )
                 stack.append((len(model.declarations) - 1, node.end_byte))
                 continue
-        if "call" in kinds:
+        if declared is not None and "elixir" in t:
+            continue
+        if "call" in kinds and not _elixir_head(t, node):
             callee = _clean(_callee(t["calls"][node.type], node, text), _LIMITS["callee"])
             if not callee:
                 continue
@@ -477,7 +511,11 @@ def parse_file(source: SourceFile) -> FileModel:
                 CallSite(callee=callee, caller=parent, span=text.span(node), excerpt=text.node(node)[: _LIMITS["call"]])
             )
         if "import" in kinds:
-            for name_node in _import_nodes(t["imports"][node.type], node):
-                raw = text.node(name_node)
+            rule = t["imports"][node.type]
+            if rule.get("rest"):
+                raws = [text.data[node.children[0].end_byte : node.end_byte].decode("utf-8").rstrip(";")]
+            else:
+                raws = [text.node(name_node) for name_node in _import_nodes(rule, node)]
+            for raw in raws:
                 module(raw, bool(relative and relative.search(raw.strip())), node)
     return model

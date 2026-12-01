@@ -53,6 +53,13 @@ namespace.
 | C++ | `cpp` | `.cc` `.cpp` `.cxx` `.hpp` `.hh` `.hxx` `.cu` `.cuh` | as C, plus classes, namespaces, and `Type::method` definitions | `#include` | calls |
 | C# | `c_sharp` | `.cs` | classes, records, structs, interfaces, enums, namespaces, methods, constructors | `using` | calls, `new` |
 | Kotlin | `kotlin` | `.kt` `.kts` | classes, interfaces, objects, type aliases, functions (extension functions are named by receiver type) | `import` | calls |
+| Ruby | `ruby` | `.rb` `.rake` | modules, classes, methods, singleton methods | `require`, `require_relative` | calls |
+| PHP | `php` | `.php` `.phtml` | namespaces, classes, interfaces, traits, enums, functions, methods | `use` | function, method, and static calls, `new` |
+| Shell | `bash` | `.sh` `.bash` | functions | `source`, `.` | commands |
+| Lua | `lua` | `.lua` | named functions | `require()` | calls |
+| Scala | `scala` | `.scala` `.sc` | classes, objects, traits, enums, types, functions | `import` | calls |
+| Elixir | `elixir` | `.ex` `.exs` | `defmodule`, `def`, `defp`, `defmacro` | `alias`, `import`, `require`, `use` | calls |
+| Solidity | `solidity` | `.sol` | contracts, libraries, interfaces, structs, enums, user types, functions, modifiers | `import` | calls |
 
 Swift (`.swift`), Dart (`.dart`), R (`.r`), and SQL (`.sql`) are recognized but
 not parsed yet: no grammar for them is published at one version on both PyPI and
@@ -165,6 +172,16 @@ graph, which a conformance test checks on `tests/fixtures/code`.
 | C++ | `tree-sitter-cpp` | `tree-sitter-cpp` | 0.23.4 |
 | C# | `tree-sitter-c-sharp` | `tree-sitter-c-sharp` | 0.24.0 |
 | Kotlin | `tree-sitter-kotlin` | `@tree-sitter-grammars/tree-sitter-kotlin` | 1.1.0 |
+| Ruby | `tree-sitter-ruby` | `tree-sitter-ruby` | 0.23.1 |
+| PHP | `tree-sitter-php` | `tree-sitter-php` | 0.24.1 |
+| Shell | `tree-sitter-bash` | `tree-sitter-bash` | 0.25.1 |
+| Lua | `tree-sitter-lua` | `@tree-sitter-grammars/tree-sitter-lua` | 0.4.1 |
+| Scala | `tree-sitter-scala` | `tree-sitter-scala` | 0.24.0 |
+| Elixir | `tree-sitter-elixir` | `tree-sitter-elixir` | 0.3.5 |
+| Solidity | `tree-sitter-solidity` | `tree-sitter-solidity` | 1.2.13 |
+
+`tree-sitter-php` publishes wheels only, with no source distribution, so
+`selfgraph[code]` installs only where a wheel exists for the platform.
 
 ### TypeScript install
 
@@ -176,4 +193,11 @@ npm install web-tree-sitter@0.25.10 tree-sitter-typescript@0.23.2 tree-sitter-go
 ```
 
 A missing grammar package skips its files as `grammar_missing`. Each grammar
-package also carries a native Node binding that SelfGraph does not use.
+package also carries a native Node binding that SelfGraph does not use. The
+Elixir and Solidity packages declare the native `tree-sitter` package as a
+required peer, which npm then tries to build. If it fails, add this to your
+`package.json` so that peer resolves to `web-tree-sitter`:
+
+```json
+"overrides": { "tree-sitter": "npm:web-tree-sitter@0.25.10" }
+```

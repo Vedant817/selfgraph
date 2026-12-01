@@ -34,6 +34,13 @@ BY_LANGUAGE = {
     "cpp": ["class:cpp/sample.cpp:shapes.circle", "method:cpp/sample.cpp:circle.scale"],
     "c_sharp": ["namespace:csharp/sample.cs:fixture", "method:csharp/sample.cs:fixture.sample.greet"],
     "kotlin": ["interface:kotlin/sample.kt:greeter", "method:kotlin/sample.kt:string.shout"],
+    "ruby": ["namespace:ruby/sample.rb:fixture", "method:ruby/sample.rb:fixture.sample.build"],
+    "php": ["namespace:php/sample.php:fixture", "method:php/sample.php:sample.format"],
+    "bash": ["function:shell/run.sh:greet", "function:shell/run.sh:main"],
+    "lua": ["function:lua/sample.lua:m.greet", "function:lua/sample.lua:helper"],
+    "scala": ["class:scala/sample.scala:sample", "interface:scala/sample.scala:sample.named"],
+    "elixir": ["namespace:elixir/sample.ex:fixture.sample", "function:elixir/sample.ex:fixture.sample.private_greet"],
+    "solidity": ["class:solidity/sample.sol:sample", "method:solidity/sample.sol:sample.total"],
 }
 for language in ("python", "typescript", "javascript", *BY_LANGUAGE):
     pytest.importorskip(LANGUAGES[language]["grammar"]["module"])
@@ -64,6 +71,23 @@ def relations(g, **filters) -> list:
         return [r async for r in g.relations.iterate(**filters)]
 
     return run(collect())
+
+
+def test_elixir_defs_php_members_and_ruby_scala_shell_imports_are_read():
+    g = fresh_graph("code-languages-more")
+    run(g.code.index(str(FIXTURE)))
+    calls = {r.to_entity for r in relations(g, type="CALL_SITE")}
+    assert {"callsite:php/sample.php:$this.format", "callsite:php/sample.php:bar.name"} <= calls
+    assert not {"callsite:elixir/sample.ex:defmodule", "callsite:elixir/sample.ex:alias"} & calls
+    (greet,) = relations(g, to_entity="callsite:elixir/sample.ex:greet", type="CALL_SITE")
+    assert greet.properties["lines"] == [7]
+    modules = {r.to_entity for r in relations(g, type="USES_MODULE")}
+    assert {
+        "module:ruby:ruby/helpers",
+        "module:scala:scala.collection.mutable",
+        "module:bash:shell/env.sh",
+        "module:elixir:fixture.helpers",
+    } <= modules
 
 
 def test_java_go_rust_c_cpp_csharp_and_kotlin_yield_their_declarations():

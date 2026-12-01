@@ -1249,10 +1249,12 @@ const CODE_PARSE_FILES: [string, string][] = [
     'const x = require("./x");\nconst y = require(name);\nimport("../z").then((r) => r.go());\n' +
       "class C { f = () => g(); static h() { new C(); } }\nmodule.exports = { x };\n",
   ],
+  ["lib/m.ex", "defmodule A.B do\n  import C.D\n  def f(x), do: g(x)\n  defp h, do: f(1)\nend\n"],
+  ["src/m.scala", "import a.b.{C, D};\nobject O { def f(x: Int) = x.g(h(x)) }\n"],
 ];
 
 /**
- * Parse inline sources in four languages and report what each file holds, and which grammars load.
+ * Parse inline sources in six languages and report what each file holds, and which grammars load.
  *
  * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, and notices.
  */

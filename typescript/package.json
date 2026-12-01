@@ -91,18 +91,25 @@
     "@ai-sdk/openai-compatible": "*",
     "@modelcontextprotocol/sdk": "^1.20.0",
     "@tree-sitter-grammars/tree-sitter-kotlin": "1.1.0",
+    "@tree-sitter-grammars/tree-sitter-lua": "0.4.1",
     "ai": ">=6",
     "falkordb": ">=6",
     "js-tiktoken": "^1.0.0",
     "kuzu": ">=0.11",
+    "tree-sitter-bash": "0.25.1",
     "tree-sitter-c": "0.24.1",
     "tree-sitter-c-sharp": "0.24.0",
     "tree-sitter-cpp": "0.23.4",
+    "tree-sitter-elixir": "0.3.5",
     "tree-sitter-go": "0.25.0",
     "tree-sitter-java": "0.23.5",
     "tree-sitter-javascript": "0.25.0",
+    "tree-sitter-php": "0.24.1",
     "tree-sitter-python": "0.25.0",
+    "tree-sitter-ruby": "0.23.1",
     "tree-sitter-rust": "0.24.0",
+    "tree-sitter-scala": "0.24.0",
+    "tree-sitter-solidity": "1.2.13",
     "tree-sitter-typescript": "0.23.2",
     "web-tree-sitter": "0.25.10"
   },
@@ -128,6 +135,9 @@
     "@tree-sitter-grammars/tree-sitter-kotlin": {
       "optional": true
     },
+    "@tree-sitter-grammars/tree-sitter-lua": {
+      "optional": true
+    },
     "ai": {
       "optional": true
     },
@@ -140,6 +150,9 @@
     "kuzu": {
       "optional": true
     },
+    "tree-sitter-bash": {
+      "optional": true
+    },
     "tree-sitter-c": {
       "optional": true
     },
@@ -147,6 +160,9 @@
       "optional": true
     },
     "tree-sitter-cpp": {
+      "optional": true
+    },
+    "tree-sitter-elixir": {
       "optional": true
     },
     "tree-sitter-go": {
@@ -158,10 +174,22 @@
     "tree-sitter-javascript": {
       "optional": true
     },
+    "tree-sitter-php": {
+      "optional": true
+    },
     "tree-sitter-python": {
       "optional": true
     },
+    "tree-sitter-ruby": {
+      "optional": true
+    },
     "tree-sitter-rust": {
+      "optional": true
+    },
+    "tree-sitter-scala": {
+      "optional": true
+    },
+    "tree-sitter-solidity": {
       "optional": true
     },
     "tree-sitter-typescript": {
@@ -180,24 +208,34 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@noble/hashes": "^2.4.0",
     "@tree-sitter-grammars/tree-sitter-kotlin": "1.1.0",
+    "@tree-sitter-grammars/tree-sitter-lua": "0.4.1",
     "@types/node": "^22.10.0",
     "@unicode/unicode-15.0.0": "2.1.0",
     "ai": "^7.0.163",
     "falkordb": "^7.0.0",
     "js-tiktoken": "^1.0.21",
     "kuzu": "^0.11.3",
+    "tree-sitter-bash": "0.25.1",
     "tree-sitter-c": "0.24.1",
     "tree-sitter-c-sharp": "0.24.0",
     "tree-sitter-cpp": "0.23.4",
+    "tree-sitter-elixir": "0.3.5",
     "tree-sitter-go": "0.25.0",
     "tree-sitter-java": "0.23.5",
     "tree-sitter-javascript": "0.25.0",
+    "tree-sitter-php": "0.24.1",
     "tree-sitter-python": "0.25.0",
+    "tree-sitter-ruby": "0.23.1",
     "tree-sitter-rust": "0.24.0",
+    "tree-sitter-scala": "0.24.0",
+    "tree-sitter-solidity": "1.2.13",
     "tree-sitter-typescript": "0.23.2",
     "tsup": "^9.0.0",
     "typescript": "~5.9.3",
     "vitest": "^5.1.0",
     "web-tree-sitter": "0.25.10"
+  },
+  "overrides": {
+    "tree-sitter": "npm:web-tree-sitter@0.25.10"
   }
 }
