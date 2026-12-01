@@ -82,6 +82,7 @@ import {
   hasSurrogate,
   keysOf,
   parseTime,
+  requireBool,
   requireDatetime,
   requireInt,
   requireJsonMapping,
@@ -723,13 +724,54 @@ export const precheckEdges = (
   rows: readonly EdgeWrite[],
 ): void => runner.checkEdgeWrites?.(ns, fromLabel, toLabel, rows);
 
-async function entityKnown(runner: Runner, ns: string, eid: unknown, known: Set<string>): Promise<boolean> {
+/**
+ * The type and name a placeholder for an entity id carries, read from the id the way entityId writes it.
+ *
+ * @param eid (string): the canonical entity id the placeholder stands in for.
+ * @return ([string, string]): the id's type prefix and its name part with hyphens read as spaces, or the name part as is when that leaves nothing; throws ValidationError when no entity can have the id.
+ */
+export function placeholderIdentity(eid: string): [string, string] {
+  const colon = eid.indexOf(":");
+  const prefix = colon < 0 ? eid : eid.slice(0, colon);
+  const rest = colon < 0 ? "" : eid.slice(colon + 1);
+  const name = rest.split("-").filter(Boolean).join(" ") || rest;
+  try {
+    ids.requireEntityShape(eid);
+    validateEntityIdentity(eid, prefix, name);
+    requireIdMatchesType(eid, prefix);
+  } catch (exc) {
+    if (!(exc instanceof ValidationError)) throw exc;
+    throw new ValidationError(`cannot create a placeholder for entity ${pyRepr(eid)}: ${exc.message}`);
+  }
+  return [prefix, name];
+}
+
+/**
+ * Report whether an entity reference is in known or in the graph, or record it in missing when that is given.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eid (unknown): the entity reference.
+ * @param known (Set<string>): entity ids that count as present; gains each one found stored.
+ * @param missing (string[] | undefined): receives each absent reference once, which then counts as present.
+ * @return (Promise<boolean>): true when the reference is present or recorded in missing.
+ */
+async function entityKnown(
+  runner: Runner,
+  ns: string,
+  eid: unknown,
+  known: Set<string>,
+  missing?: string[],
+): Promise<boolean> {
   if (typeof eid !== "string") throw new ValidationError(`entity reference must be a string id, got ${typeName(eid)}`);
   if (hasControl(eid)) throw new ValidationError("entity reference cannot contain control or surrogate characters");
-  if (known.has(eid)) return true;
+  if (known.has(eid) || missing?.includes(eid)) return true;
   const present = await runner.nodeExists(ns, L_ENTITY, eid);
   if (present) known.add(eid);
-  return present;
+  if (present || !missing) return present;
+  placeholderIdentity(eid);
+  missing.push(eid);
+  return true;
 }
 
 /**
@@ -787,6 +829,7 @@ async function prefetchEndpoints(
  * @param toId (unknown): the destination entity id.
  * @param hint (string): the advice appended to the error.
  * @param known (Set<string>): entity ids that count as present.
+ * @param missing (string[] | undefined): receives each absent endpoint instead of the error, for placeholders.
  */
 async function requireEndpoints(
   runner: Runner,
@@ -795,17 +838,18 @@ async function requireEndpoints(
   toId: unknown,
   hint: string,
   known: Set<string> = new Set(),
+  missing?: string[],
 ): Promise<void> {
-  const missing: string[] = [];
+  const absent: string[] = [];
   for (const [end, eid] of [
     ["from", fromId],
     ["to", toId],
   ] as const) {
-    if (!(await entityKnown(runner, ns, eid, known))) missing.push(`${end}=${pyRepr(eid)}`);
+    if (!(await entityKnown(runner, ns, eid, known, missing))) absent.push(`${end}=${pyRepr(eid)}`);
   }
-  if (missing.length) {
+  if (absent.length) {
     throw new ValidationError(
-      `relation endpoint${missing.length > 1 ? "s" : ""} not found (${missing.join(", ")}); ${hint}`,
+      `relation endpoint${absent.length > 1 ? "s" : ""} not found (${absent.join(", ")}); ${hint}`,
       { code: "unknown_reference" },
     );
   }
@@ -817,9 +861,10 @@ async function requireEntity(
   eid: string | null | undefined,
   context: string,
   known: Set<string> = new Set(),
+  missing?: string[],
 ): Promise<void> {
   if (eid == null) return;
-  if (!(await entityKnown(runner, ns, eid, known))) {
+  if (!(await entityKnown(runner, ns, eid, known, missing))) {
     throw new ValidationError(`${context} references unknown entity ${pyRepr(eid)}`, { code: "unknown_reference" });
   }
 }
@@ -829,9 +874,10 @@ async function requirePreferenceRefs(
   ns: string,
   pref: { value_entity: string; about_entity?: string | null },
   known?: Set<string>,
+  missing?: string[],
 ): Promise<void> {
-  await requireEntity(runner, ns, pref.value_entity, "preference", known);
-  await requireEntity(runner, ns, pref.about_entity, "preference about_entity", known);
+  await requireEntity(runner, ns, pref.value_entity, "preference", known, missing);
+  await requireEntity(runner, ns, pref.about_entity, "preference about_entity", known, missing);
 }
 
 async function requireTraceRefs(
@@ -839,11 +885,12 @@ async function requireTraceRefs(
   ns: string,
   trace: { actor_entity: string | null; outcome_entity: string | null; alternative_entities: readonly string[] },
   known?: Set<string>,
+  missing?: string[],
 ): Promise<void> {
-  await requireEntity(runner, ns, trace.actor_entity, "decision actor_entity", known);
-  await requireEntity(runner, ns, trace.outcome_entity, "decision outcome_entity", known);
+  await requireEntity(runner, ns, trace.actor_entity, "decision actor_entity", known, missing);
+  await requireEntity(runner, ns, trace.outcome_entity, "decision outcome_entity", known, missing);
   for (const alt of trace.alternative_entities)
-    await requireEntity(runner, ns, alt, "decision alternative_entity", known);
+    await requireEntity(runner, ns, alt, "decision alternative_entity", known, missing);
 }
 
 /**
@@ -908,6 +955,7 @@ export async function missingEntity(runner: Runner, ns: string, eid: string): Pr
  * @param ns (string): the namespace.
  * @param given (ParsedExtraction): the facts to check.
  * @param rewrite ((facts: ParsedExtraction) => ParsedExtraction | undefined): applied after id canonicalization and before the reference checks, such as the schema's type alias canonicalization, so references in either form resolve.
+ * @param placeholders (string[] | undefined): receives each entity reference that is neither in the facts nor in the graph, in the order first seen, instead of failing on it; undefined to fail.
  * @return (ParsedExtraction): the facts with canonical entity ids.
  */
 export async function validateFacts(
@@ -915,6 +963,7 @@ export async function validateFacts(
   ns: string,
   given: ParsedExtraction,
   rewrite?: (facts: ParsedExtraction) => ParsedExtraction,
+  placeholders?: string[],
 ): Promise<ParsedExtraction> {
   let facts = canonicalRefs(given);
   const idsOf = (o: ParsedExtraction) => o.entities.map((e) => e.id || ids.entityId(e.type, e.name));
@@ -957,6 +1006,7 @@ export async function validateFacts(
       "endpoints must be entity ids ('type:name') listed in these facts' entities or already in the graph. " +
         "Ids are canonicalized; compute one with entityId(type, name)",
       entities,
+      placeholders,
     );
   }
 
@@ -966,12 +1016,12 @@ export async function validateFacts(
     requireChoice("preference stance", pref.stance, STANCES);
     requireStr("preference key", pref.key);
     validateStrength(pref.strength);
-    if (!(await entityKnown(runner, ns, pref.subject_entity, entities))) {
+    if (!(await entityKnown(runner, ns, pref.subject_entity, entities, placeholders))) {
       throw new ValidationError(`preference references unknown subject entity ${pyRepr(pref.subject_entity)}`, {
         code: "unknown_reference",
       });
     }
-    await requirePreferenceRefs(runner, ns, pref, entities);
+    await requirePreferenceRefs(runner, ns, pref, entities, placeholders);
   }
 
   for (const dec of facts.decisions) {
@@ -990,7 +1040,7 @@ export async function validateFacts(
         });
       }
     }
-    await requireTraceRefs(runner, ns, dec, entities);
+    await requireTraceRefs(runner, ns, dec, entities, placeholders);
   }
   return facts;
 }
@@ -1044,6 +1094,8 @@ async function lockNodes(runner: Runner, ns: string, label: string, ids: readonl
 /**
  * Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
  *
+ * A stored placeholder takes the input's type, name, aliases, external ids, and properties, and loses its mark.
+ *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param ents (readonly ParsedEntityInput[]): the entities to upsert, in order.
@@ -1089,7 +1141,7 @@ export async function upsertEntities(
     const prev = current.get(eid);
     const sources = takeCount(counts, eid, prev?.source_count ?? 0);
     let props: Props;
-    if (prev === undefined) {
+    if (prev === undefined || prev.placeholder) {
       props = encodeEntityProps({
         ns,
         id: eid,
@@ -1099,8 +1151,10 @@ export async function upsertEntities(
         external_ids: { ...ent.external_ids },
         properties: mergeProps(null, ent.properties),
         source_count: sources,
-        created_at: createdAt,
+        created_at: prev?.created_at ?? createdAt,
         updated_at: createdAt,
+        relevance: prev?.relevance ?? null,
+        relevance_at: prev?.relevance_at ?? null,
       });
     } else {
       if (!schemaTypes.has(etype)) etype = prev.type;
@@ -1137,6 +1191,9 @@ export async function upsertEntities(
     out.push(current.get(eid)!);
   }
 
+  for (const [eid, props] of writes) {
+    if (stored.get(eid)?.placeholder) props.placeholder = null;
+  }
   precheckNodes(runner, ns, L_ENTITY, [...writes]);
   for (const [eid, props] of writes) {
     const before = stored.get(eid);
@@ -1158,6 +1215,66 @@ export async function upsertEntities(
   return out;
 }
 
+/**
+ * The insert warning that reports a placeholder written for a reference the graph did not hold.
+ *
+ * @param entity (Entity): the placeholder.
+ * @return (InsertWarning): a "placeholder_created" warning naming its id.
+ */
+export function placeholderWarning(entity: Entity): InsertWarning {
+  return insertWarning(
+    "placeholder_created",
+    `entity ${pyRepr(entity.id)} is not in the graph yet; stored a placeholder until an entity with this id is inserted`,
+  );
+}
+
+/**
+ * Store a placeholder entity, with no evidence, for each id the graph does not hold yet.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): canonical entity ids; stored ones are left as they are.
+ * @param createdAt (Date): the timestamp for the created and updated fields.
+ * @return (Entity[]): the placeholders written, in input order.
+ */
+export async function upsertPlaceholders(
+  runner: Runner,
+  ns: string,
+  eids: readonly string[],
+  createdAt: Date,
+): Promise<Entity[]> {
+  const identities = new Map(dedupList(eids).map((eid) => [eid, placeholderIdentity(eid)] as const));
+  await lockNodes(runner, ns, L_ENTITY, [...identities.keys()]);
+  const stored = await nodesById(runner, ns, L_ENTITY, [...identities.keys()]);
+  const rows: NodeRow[] = [];
+  for (const [eid, [type, name]] of identities) {
+    if (stored.has(eid)) continue;
+    const props = encodeEntityProps({
+      ns,
+      id: eid,
+      type,
+      name,
+      aliases: [],
+      external_ids: {},
+      properties: {},
+      source_count: 0,
+      created_at: createdAt,
+      updated_at: createdAt,
+      placeholder: true,
+    });
+    rows.push([eid, props]);
+  }
+  precheckNodes(runner, ns, L_ENTITY, rows);
+  const byType = new Map<string, NodeRow[]>();
+  for (const [eid, props] of rows) {
+    const typed = byType.get(props.type as string) ?? [];
+    typed.push([eid, props]);
+    byType.set(props.type as string, typed);
+  }
+  for (const [etype, typed] of byType) await runner.upsertNodes(ns, L_ENTITY, typed, { extra_label: etype });
+  return rows.map(([, props]) => decodeEntity(props));
+}
+
 export interface CreateEntityArgs {
   name: string;
   type: string;
@@ -1168,7 +1285,7 @@ export interface CreateEntityArgs {
 }
 
 /**
- * Create one entity, failing if its id already exists.
+ * Create one entity, failing if its id already exists unless it is a placeholder, which the entity replaces.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1195,7 +1312,8 @@ export async function createEntity(
   const properties = mergeProps(null, args.properties);
   await schemaCheck?.(runner, { entities: [{ id: args.id ? eid : null, type, name, properties }], relations: [] });
   await runner.lockNode(ns, L_ENTITY, eid);
-  if (await runner.nodeExists(ns, L_ENTITY, eid)) throw new ConflictError("Entity", eid);
+  const held = await getEntity(runner, ns, eid);
+  if (held !== null && !held.placeholder) throw new ConflictError("Entity", eid);
   const ts = new Date();
   const props = encodeEntityProps({
     ns,
@@ -1206,9 +1324,16 @@ export async function createEntity(
     external_ids: { ...(args.external_ids ?? {}) },
     properties,
     source_count: 0,
-    created_at: ts,
+    created_at: held?.created_at ?? ts,
     updated_at: ts,
+    relevance: held?.relevance ?? null,
+    relevance_at: held?.relevance_at ?? null,
   });
+  if (held !== null) {
+    props.placeholder = null;
+    precheckNodes(runner, ns, L_ENTITY, [[eid, props]]);
+    if (held.type !== type) await runner.removeNodeLabel(ns, L_ENTITY, eid, held.type);
+  }
   await runner.upsertNode(ns, L_ENTITY, eid, props, { extra_label: type });
   return decodeEntity(props);
 }
@@ -1309,6 +1434,7 @@ export async function updateEntity(
     updated_at: new Date(),
     relevance: existing.relevance,
     relevance_at: existing.relevance_at,
+    placeholder: existing.placeholder,
   });
   precheckNodes(runner, ns, L_ENTITY, [[eid, props]]);
   if (type !== existing.type) await runner.removeNodeLabel(ns, L_ENTITY, eid, existing.type);
@@ -3301,6 +3427,8 @@ export interface CreateRelationArgs {
   properties?: JsonObject | null;
   event_time?: Date | null;
   evidence: Evidence[];
+  /** Store a placeholder for an endpoint the graph does not hold, instead of failing. */
+  placeholders?: boolean;
 }
 
 /**
@@ -3330,11 +3458,14 @@ export async function createRelation(
   requireStr("relation from_entity", given.from_entity);
   requireStr("relation type", given.type);
   requireStr("relation to_entity", given.to_entity);
+  const placeholders = given.placeholders ?? false;
+  requireBool("placeholders", placeholders);
   const args = {
     ...given,
     from_entity: ids.canonicalId(given.from_entity),
     to_entity: ids.canonicalId(given.to_entity),
   };
+  if (placeholders) for (const eid of [args.from_entity, args.to_entity]) placeholderIdentity(eid);
   requireJsonMapping("properties", args.properties);
   requireDatetime("event_time", args.event_time);
   validateOwnId("relation", args.id);
@@ -3395,6 +3526,10 @@ export async function createRelation(
   precheckEdges(runner, ns, L_ENTITY, L_ENTITY, [[ends.type, ends.from_entity, ends.to_entity, written], ...retired]);
   if (options.dry_run)
     return relationOf({ type: rtype, from_id: args.from_entity, to_id: args.to_entity, props: written });
+  if (placeholders) {
+    const held = await upsertPlaceholders(runner, ns, [args.from_entity, args.to_entity], createdAt);
+    options.warnings?.push(...held.map(placeholderWarning));
+  }
   const rel = await writeRelationVersion(runner, ns, ends, written, null);
   if (retired.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, retired);
   await writeEvidence(runner, ns, records, createdAt);

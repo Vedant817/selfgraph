@@ -134,6 +134,7 @@ export interface Entity {
   updated_at: Date;
   relevance: number | null;
   relevance_at: Date | null;
+  placeholder: boolean;
 }
 
 export interface Certification {

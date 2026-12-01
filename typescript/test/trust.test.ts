@@ -70,6 +70,7 @@ const entity = (id: string, name: string, type = "Thing"): Entity => ({
   updated_at: utc(2026),
   relevance: null,
   relevance_at: null,
+  placeholder: false,
 });
 
 const relation = (id: string, from: string, to: string): Relation => ({

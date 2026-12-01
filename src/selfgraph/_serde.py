@@ -220,6 +220,7 @@ def encode_entity_props(
     updated_at: datetime,
     relevance: float | None = None,
     relevance_at: datetime | None = None,
+    placeholder: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": id,
@@ -233,6 +234,7 @@ def encode_entity_props(
         "created_at": to_iso(created_at),
         "updated_at": to_iso(updated_at),
         **relevance_props(relevance, relevance_at),
+        **({"placeholder": True} if placeholder else {}),
     }
 
 
@@ -267,6 +269,7 @@ def decode_entity(props: dict[str, Any]) -> Entity:
         updated_at=from_iso(props["updated_at"]),
         relevance=_relevance_of(props),
         relevance_at=from_iso(props.get("relevance_at")),
+        placeholder=bool(props.get("placeholder")),
     )
 
 

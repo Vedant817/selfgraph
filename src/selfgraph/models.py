@@ -423,6 +423,7 @@ class Entity(BaseModel):
     updated_at: datetime
     relevance: float | None = None
     relevance_at: datetime | None = None
+    placeholder: bool = False
 
 
 class Certification(BaseModel):

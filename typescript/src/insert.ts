@@ -82,6 +82,7 @@ export interface InsertFactsOptions {
   schema_mode?: SchemaMode | null;
   resolver?: EntityResolver | ResolverMode | null;
   contradiction?: ContradictionMode | null;
+  placeholders?: boolean;
 }
 
 const FACTS_KEYS = keysOf<InsertFactsOptions>({
@@ -91,6 +92,7 @@ const FACTS_KEYS = keysOf<InsertFactsOptions>({
   schema_mode: true,
   resolver: true,
   contradiction: true,
+  placeholders: true,
 });
 const TEXT_KEYS = keysOf<InsertTextOptions>({
   source_id: true,
@@ -202,6 +204,7 @@ export class Insert {
    * @param contradiction (ContradictionMode | null): the per-call contradiction mode, or null for the graph's.
    * @param extracted (boolean): the facts came from extraction, so strict mode drops what is off schema instead of throwing.
    * @param extraction (string | null): the extraction tier that ran, named in the result's tiers, or null when nothing was extracted.
+   * @param placeholders (boolean): store a placeholder for each entity reference the graph does not hold yet.
    * @return (InsertResult): the insert result.
    */
   private async apply(
@@ -213,6 +216,7 @@ export class Insert {
     contradiction: ContradictionMode | null,
     extracted = false,
     extraction: string | null = null,
+    placeholders = false,
   ): Promise<InsertResult> {
     const createdAt = new Date();
     const activeSchema = schema ?? this.graph.schema;
@@ -229,7 +233,8 @@ export class Insert {
       contradiction: judged ? "llm" : conflicts,
     };
     return this.graph.write(async (tx, ns) => {
-      const canonical = await ops.validateFacts(tx, ns, facts, (o) => canonicalizeTypes(o, activeSchema));
+      const missing: string[] | undefined = placeholders ? [] : undefined;
+      const canonical = await ops.validateFacts(tx, ns, facts, (o) => canonicalizeTypes(o, activeSchema), missing);
       const stamped = {
         ...canonical,
         relations: canonical.relations.map((r) => ({ ...r, event_time: r.event_time ?? source.default_event_time })),
@@ -305,6 +310,9 @@ export class Insert {
         new Set(activeSchema?.entities.map((t) => t.name) ?? []),
         resolution?.entity_via ?? null,
       );
+      if (missing?.length) {
+        found.push(...(await ops.upsertPlaceholders(tx, ns, missing, createdAt)).map(ops.placeholderWarning));
+      }
       const items = resolved.relations.map(
         (rel) => [rel, ops.relationEvidence(rel.evidence, baseEvidence, source.source_id, sourceVersion)] as const,
       );
@@ -474,13 +482,19 @@ export class Insert {
   /**
    * Merge ready facts as idempotent upserts, validating every reference before any write.
    *
+   * With placeholders, an entity reference that is neither in the facts nor in the graph is stored as a placeholder
+   * entity instead of failing the batch, and each one is reported as a "placeholder_created" warning. A later insert
+   * or entities.create of an entity with that id fills it in.
+   *
    * @param facts (Extraction): the facts object.
-   * @param options (InsertFactsOptions): the source id to record provenance under, and event_time, the default event time for relations, preferences, and decisions that carry none of their own.
+   * @param options (InsertFactsOptions): the source id to record provenance under, event_time, the default event time for relations, preferences, and decisions that carry none of their own, and placeholders.
    * @return (InsertResult): what was inserted.
    */
   async facts(facts: Extraction, options: InsertFactsOptions = {}): Promise<InsertResult> {
     checkOptions("insert.facts", options, FACTS_KEYS);
     requireOptionalText("source_id", options.source_id);
+    const placeholders = options.placeholders ?? false;
+    requireBool("placeholders", placeholders);
     const eventTime = parseTime(options.event_time, "event_time");
     const parsed = parseOrThrow(Extraction, facts, "facts");
     return this.apply(
@@ -498,6 +512,9 @@ export class Insert {
       options.schema_mode ?? null,
       options.resolver ?? null,
       options.contradiction ?? null,
+      false,
+      null,
+      placeholders,
     );
   }
 }

@@ -72,6 +72,7 @@ export function encodeEntityProps(args: {
   updated_at: Date;
   relevance?: number | null;
   relevance_at?: Date | null;
+  placeholder?: boolean;
 }): Props {
   return {
     id: args.id,
@@ -85,6 +86,7 @@ export function encodeEntityProps(args: {
     created_at: toIso(args.created_at),
     updated_at: toIso(args.updated_at),
     ...relevanceProps(args.relevance ?? null, args.relevance_at ?? null),
+    ...(args.placeholder ? { placeholder: true } : {}),
   };
 }
 
@@ -113,6 +115,7 @@ export function decodeEntity(props: Props): Entity {
       updated_at: date(props.updated_at),
       relevance: optNum(props.relevance),
       relevance_at: fromIso(props.relevance_at),
+      placeholder: Boolean(props.placeholder),
     };
   } catch {
     throw storedDataError(props);

@@ -144,6 +144,7 @@ class Insert:
         schema_mode: SchemaMode | None = None,
         resolver: EntityResolver | ResolverMode | None = None,
         contradiction: ContradictionMode | None = None,
+        placeholders: bool = False,
         **options: Any,
     ) -> InsertResult:
         """Merge ready facts into the graph as idempotent upserts.
@@ -153,6 +154,10 @@ class Insert:
         writes incrementally, so a mid-batch failure can leave earlier writes in place.
         Re-running the same facts reconciles a partial write rather than duplicating it.
 
+        With placeholders, an entity reference that is neither in the facts nor in the graph is stored as a
+        placeholder entity instead of failing the batch, and each one is reported as a "placeholder_created"
+        warning. A later insert or entities.create of an entity with that id fills it in.
+
         @param facts (Extraction | Mapping[str, Any]): the facts to merge.
         @param source_id (str | None): optional source id to attach as provenance.
         @param event_time (datetime | str | None): the default event time (a datetime or ISO 8601 text) for
@@ -160,12 +165,16 @@ class Insert:
         @param resolver (EntityResolver | ResolverMode | None): entity resolution for this call, else the graph's.
         @param contradiction (ContradictionMode | None): how to handle a relation that breaks a schema max_count,
             or None for the graph's mode.
+        @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
         @return (InsertResult): the inserted entities, relations, preferences, decisions, and merges.
         """
         check_options(
-            "insert.facts", options, ["source_id", "event_time", "schema", "schema_mode", "resolver", "contradiction"]
+            "insert.facts",
+            options,
+            ["source_id", "event_time", "schema", "schema_mode", "resolver", "contradiction", "placeholders"],
         )
         _require_optional_text("source_id", source_id)
+        _require_bool("placeholders", placeholders)
         if facts is None:
             raise ValidationError("invalid facts: expected object")
         return await self._c._apply_facts(
@@ -179,4 +188,5 @@ class Insert:
             schema_mode=schema_mode,
             resolver=resolver,
             contradiction=contradiction,
+            placeholders=placeholders,
         )

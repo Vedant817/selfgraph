@@ -2454,7 +2454,42 @@ async def write(graph):
     }
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
+    out["placeholders"] = await placeholders(graph)
     return out
+
+
+PLACEHOLDER_FACTS = {
+    "entities": [{"type": "Company", "name": "Acme"}],
+    "relations": [{"from_entity": "Person:Jane Doe", "type": "WORKS_AT", "to_entity": "company:acme"}],
+    "preferences": [{"subject_entity": "person:jane-doe", "key": "editor", "value_entity": "tool:vim--9"}],
+    "decisions": [{"title": "Pick", "actor_entity": "person:jane-doe", "alternative_entities": ["tool:emacs"]}],
+}
+
+
+async def placeholders(graph):
+    """Insert facts whose references are not in the graph yet as placeholders, then fill two of them in.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the errors, the warnings, the relation and entities written, and the stored nodes before and
+        after the fill.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_placeholders")
+    bad = {"relations": [{"from_entity": "a@b:x", "type": "R", "to_entity": "company:acme"}]}
+    out = {
+        "default": (await error_of(g.insert.facts(PLACEHOLDER_FACTS)))["error"].split(";")[0],
+        "bad_reference": await error_of(g.insert.facts(bad, placeholders=True)),
+        "bad_flag": await error_of(g.insert.facts(PLACEHOLDER_FACTS, placeholders="yes")),
+    }
+    first = await g.insert.facts(PLACEHOLDER_FACTS, placeholders=True)
+    again = await g.insert.facts(PLACEHOLDER_FACTS, placeholders=True)
+    out["warnings"] = [[w.code, w.message] for w in first.warnings]
+    out["again"] = [w.code for w in again.warnings]
+    out["stored"] = await g.store.get_node(g.namespace, "Entity", "tool:vim--9")
+    out["relation_create"] = await g.relations.create("person:jane-doe", "KNOWS", "person:max", placeholders=True)
+    out["created"] = await g.entities.create("Vim", "Tool", id="tool:vim--9", properties={"major": 9})
+    out["filled"] = await g.insert.facts({"entities": [{"type": "Person", "name": "Jane Doe", "aliases": ["JD"]}]})
+    out["stored_filled"] = await g.store.get_node(g.namespace, "Entity", "person:jane-doe")
+    return to_jsonable(out)
 
 
 async def unmerge(graph):
@@ -3492,8 +3527,12 @@ async def dump(graph, ns):
         mismatched_dimensions = "no error"
     except ValidationError as exc:
         mismatched_dimensions = str(exc)
+    held = SelfGraph(store=store, namespace=f"{ns}_placeholders")
     return to_jsonable(
         {
+            "placeholders": {
+                "entities": [e async for e in held.entities.iterate()],
+            },
             "explicit_alias_refs": await explicit_alias_refs(graph),
             "diff": await graph.diff("1900-01-01", "2100-01-01"),
             "diff_timeline": [

@@ -210,6 +210,7 @@ export function storedEntity(fields: Pick<Entity, "id" | "type" | "name"> & Part
     updated_at: at,
     relevance: null,
     relevance_at: null,
+    placeholder: false,
     ...fields,
   };
 }
