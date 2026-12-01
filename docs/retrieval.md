@@ -45,6 +45,11 @@ certification from marker substrings in the content or from a truncated header.
 A graph record is not automatically certified simply because its header says
 `GRAPH`. Literal marks and Unicode bracket lookalikes remain readable as data.
 
+A [placeholder](inserting.md#references-to-entities-not-yet-inserted) appears by
+its id, as in `GRAPH | person:jane-doe -[WORKS_AT]-> Acme`, and gets no entity
+record of its own, since no source gave its name or type. It still seeds and is
+walked like any entity, and stays in `subgraph` with `placeholder: true`.
+
 Passage line endings are normalized while retaining line layout. Embedded line
 separators in graph records become visible `\n` text so a stored field cannot
 start a new header. Terminal control characters and bidirectional formatting

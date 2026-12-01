@@ -175,7 +175,8 @@ export const TOOLS: Tool[] = [
     description:
       "Check the graph can answer before relying on it: whether the store is reachable and the namespace holds " +
       "entities, the counts of entities, relations, preferences, decisions, and sources, and lint (orphan entities, " +
-      "relations with no evidence, decisions with a retired step, types the schema does not declare).",
+      "relations with no evidence, decisions with a retired step, types the schema does not declare, unresolved " +
+      "placeholders).",
     input: {},
     run: (g) => g.readiness(),
   }),
@@ -274,7 +275,10 @@ export const TOOLS: Tool[] = [
       "server's entity resolution for this call; each merge is in the result's merges. contradiction (off, " +
       "warn, supersede, llm) overrides how a relation that breaks a schema max_count is handled: warn keeps both " +
       "and reports it, supersede retires the older relation." +
-      SCHEMA_ARGS,
+      SCHEMA_ARGS +
+      " placeholders stores a placeholder entity for a reference that is neither in the facts nor in the graph, " +
+      "instead of failing, and reports each one as a placeholder_created warning; inserting an entity with that id " +
+      "later fills it in.",
     input: {
       facts: z.record(z.string(), z.any()),
       source_id: optStr,
@@ -283,6 +287,7 @@ export const TOOLS: Tool[] = [
       contradiction,
       schema: optObj,
       schema_mode: schemaMode,
+      placeholders: z.boolean().default(false),
     },
     run: async (g, a) =>
       surfaced(
@@ -293,6 +298,7 @@ export const TOOLS: Tool[] = [
           contradiction: a.contradiction,
           schema: a.schema as Schema | null | undefined,
           schema_mode: a.schema_mode,
+          placeholders: a.placeholders,
         }),
       ),
   }),
@@ -321,9 +327,11 @@ export const TOOLS: Tool[] = [
     name: "list_entities",
     description:
       "List entities, optionally filtered by type and/or name (an exact, case-sensitive match on the current " +
-      "name). Paged via next_cursor.",
-    input: { type: optStr, name: optStr, limit, cursor },
-    run: (g, a) => g.entities.list({ type: a.type, name: a.name, limit: a.limit, cursor: a.cursor }),
+      "name). placeholder true lists only the placeholders still waiting for their entity, false only the rest. " +
+      "Paged via next_cursor.",
+    input: { type: optStr, name: optStr, limit, cursor, placeholder: z.boolean().nullish() },
+    run: (g, a) =>
+      g.entities.list({ type: a.type, name: a.name, limit: a.limit, cursor: a.cursor, placeholder: a.placeholder }),
   }),
   tool({
     name: "find_entities",

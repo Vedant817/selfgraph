@@ -651,7 +651,7 @@ export interface AnswerabilityReport {
 }
 
 export interface LintIssue {
-  code: "orphan_entity" | "unsupported_fact" | "stale_decision_step" | "type_off_schema";
+  code: "orphan_entity" | "unsupported_fact" | "stale_decision_step" | "type_off_schema" | "unresolved_placeholder";
   count: number;
   sample: string[];
 }

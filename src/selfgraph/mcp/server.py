@@ -281,7 +281,8 @@ async def get_schema(format: Literal["selfgraph", "neo4j", "ossie"] = "selfgraph
 async def check_readiness() -> dict[str, Any]:
     """Check the graph can answer before relying on it: whether the store is reachable and the namespace holds
     entities, the counts of entities, relations, preferences, decisions, and sources, and lint (orphan entities,
-    relations with no evidence, decisions with a retired step, types the schema does not declare)."""
+    relations with no evidence, decisions with a retired step, types the schema does not declare, unresolved
+    placeholders)."""
     g = await _graph_handle()
     return to_jsonable(await g.readiness())
 
@@ -367,6 +368,7 @@ async def insert_facts(
     contradiction: ContradictionMode | None = None,
     schema: dict | None = None,
     schema_mode: SchemaMode | None = None,
+    placeholders: StrictBool = False,
 ) -> dict[str, Any]:
     """Merge ready facts (entities/relations/preferences/decisions) in one call.
 
@@ -381,7 +383,9 @@ async def insert_facts(
     fuzzy, or llm) overrides the server's entity resolution for this call; each merge is in the result's merges.
     contradiction (off, warn, supersede, llm) overrides how a relation that breaks a schema max_count is handled:
     warn keeps both and reports it, supersede retires the older relation. schema (a SelfGraph schema object) and
-    schema_mode (off, warn, strict) override the server's for this call.
+    schema_mode (off, warn, strict) override the server's for this call. placeholders stores a placeholder entity for a
+    reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
+    placeholder_created warning; inserting an entity with that id later fills it in.
     """
     at = parse_time(event_time, "event_time")
     g = await _graph_handle()
@@ -395,6 +399,7 @@ async def insert_facts(
                 contradiction=contradiction,
                 schema=schema,
                 schema_mode=schema_mode,
+                placeholders=placeholders,
             )
         )
     )
@@ -424,12 +429,17 @@ async def get_entity(id: str) -> dict[str, Any] | None:
 
 
 async def list_entities(
-    type: str | None = None, name: str | None = None, limit: Integer = DEFAULT_PAGE_LIMIT, cursor: str | None = None
+    type: str | None = None,
+    name: str | None = None,
+    limit: Integer = DEFAULT_PAGE_LIMIT,
+    cursor: str | None = None,
+    placeholder: StrictBool | None = None,
 ) -> dict[str, Any]:
     """List entities, optionally filtered by type and/or name (an exact, case-sensitive match on the current name).
-    Paged via next_cursor."""
+    placeholder true lists only the placeholders still waiting for their entity, false only the rest. Paged via
+    next_cursor."""
     g = await _graph_handle()
-    return to_jsonable(await g.entities.list(type=type, name=name, limit=limit, cursor=cursor))
+    return to_jsonable(await g.entities.list(type=type, name=name, limit=limit, cursor=cursor, placeholder=placeholder))
 
 
 async def find_entities(

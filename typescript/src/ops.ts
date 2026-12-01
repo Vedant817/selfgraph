@@ -1443,15 +1443,15 @@ export async function updateEntity(
 }
 
 /**
- * List entities, optionally filtered by type and exact name.
+ * List entities, optionally filtered by type, exact name, and placeholder mark.
  *
  * The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
- * alias canonicalization) when given. Stores match properties exactly, so a type filter reads entities in id order
- * and filters them here.
+ * alias canonicalization) when given. Stores match properties exactly, so a type or placeholder filter reads
+ * entities in id order and filters them here.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ type?: string | null; name?: string | null; skip: number; limit: number; canonical?: (type: string) => string; after?: string | null }): the type filter, exact name filter, page, schema type canonicalizer, and the id to list after for keyset paging.
+ * @param args ({ type?: string | null; name?: string | null; skip: number; limit: number; canonical?: (type: string) => string; after?: string | null; placeholder?: boolean | null }): the type filter, exact name filter, page, schema type canonicalizer, the id to list after for keyset paging, and true for placeholders only or false for the rest.
  * @return (Entity[]): the entities.
  */
 export async function listEntities(
@@ -1464,25 +1464,31 @@ export async function listEntities(
     limit: number;
     canonical?: (type: string) => string;
     after?: string | null;
+    placeholder?: boolean | null;
   },
 ): Promise<Entity[]> {
   requireOptionalText("type filter", args.type);
   requireOptionalText("name filter", args.name);
+  const placeholder = args.placeholder ?? null;
+  if (placeholder !== null) requireBool("placeholder filter", placeholder);
   const equals: Props = {};
   if (args.name != null) equals.name = cleanText(args.name);
-  if (args.type == null) {
+  if (args.type == null && placeholder === null) {
     return (
       await runner.matchNodes(ns, L_ENTITY, { equals, skip: args.skip, limit: args.limit, id_gt: args.after })
     ).map(decodeEntity);
   }
   const key = (etype: string): string => entityTypeKey(etype, args.canonical);
-  const wanted = key(args.type);
+  const wanted = args.type == null ? null : key(args.type);
+  const keep = (row: Props): boolean =>
+    (wanted === null || key(row.type as string) === wanted) &&
+    (placeholder === null || Boolean(row.placeholder) === placeholder);
   const found: Props[] = [];
   let read = 0;
   while (found.length < args.skip + args.limit) {
     const rows = await runner.matchNodes(ns, L_ENTITY, { equals, skip: read, limit: BATCH, id_gt: args.after });
     read += rows.length;
-    found.push(...rows.filter((r) => key(r.type as string) === wanted));
+    found.push(...rows.filter(keep));
     if (rows.length < BATCH) break;
   }
   return found.slice(args.skip, args.skip + args.limit).map(decodeEntity);

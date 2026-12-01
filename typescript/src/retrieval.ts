@@ -1007,6 +1007,16 @@ async function collectPreferences(
 }
 
 /**
+ * Name an entity in the context: by its name, or by its id when it is a placeholder, whose name no source gave.
+ *
+ * @param e (Entity): the entity.
+ * @return (string): the text the context shows for it.
+ */
+function displayName(e: Entity): string {
+  return e.placeholder ? e.id : e.name;
+}
+
+/**
  * Fill the token budget with passages, then relations, preferences, decisions, and entities, nearest first.
  *
  * @param passages (string[]): the ranked source passages.
@@ -1016,7 +1026,7 @@ async function collectPreferences(
  * @param budgetTokens (number): the token budget; the first line that does not fit ends the context, and a first line that does not fit is cut to the budget.
  * @param countTokens ((text: string) => number): the token counter.
  * @param hubs (ReadonlySet<string>): hub entity ids; a relation line through one is marked "(via hub)".
- * @return (string): the context text. Certified relations come first among equally close ones and are marked "[certified]".
+ * @return (string): the context text. Certified relations come first among equally close ones and are marked "[certified]". A placeholder gets no line of its own.
  */
 function assemble(
   passages: string[],
@@ -1095,7 +1105,7 @@ function assemble(
   }
 
   for (const e of [...entities].sort((a, b) => distOf(a.id) - distOf(b.id))) {
-    if (!add(`${e.name} [${e.type}]`, budgetTokens)) break;
+    if (!e.placeholder && !add(`${e.name} [${e.type}]`, budgetTokens)) break;
   }
 
   return lines.length || first === null ? lines.join("\n") : truncate(first, budgetTokens, countTokens);
@@ -1289,7 +1299,7 @@ async function run(
     decisions = decisions.filter((d) => refsOf(d).every((r) => visible.has(r)));
   }
   const passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
-  const names = new Map(entities.map((e) => [e.id, e.name]));
+  const names = new Map(entities.map((e) => [e.id, displayName(e)]));
   const mentioned = new Set<string>();
   for (const p of preferences) mentioned.add(p.subject_entity).add(p.value_entity);
   for (const d of decisions) for (const x of [d.outcome_entity, ...d.alternative_entities]) if (x) mentioned.add(x);
@@ -1301,7 +1311,7 @@ async function run(
   );
   for (const eid of mentioned) {
     const entity = known.get(eid);
-    if (!names.has(eid) && entity !== undefined) names.set(eid, entity.name);
+    if (!names.has(eid) && entity !== undefined) names.set(eid, displayName(entity));
   }
   if (asOf !== null) preferences = preferences.filter((p) => names.has(p.subject_entity) && names.has(p.value_entity));
   const subgraph = { entities, relations, preferences, decisions };
@@ -1782,7 +1792,7 @@ function reaches(
  *
  * @param question (string): the question.
  * @param terms (string[] | null): the terms to check, or null to take them from the question.
- * @param entities (Entity[]): the entities to match.
+ * @param given (Entity[]): the entities to match; a placeholder never matches, since no source gave its name or type.
  * @param relations (Relation[]): the relations to match and walk.
  * @param keys (Iterable<string>): the property and preference keys to match.
  * @param schema (ParsedSchema | null): its entity types, definitions, and relation types match too.
@@ -1792,12 +1802,13 @@ function reaches(
 export function answerability(
   question: string,
   terms: string[] | null,
-  entities: Entity[],
+  given: Entity[],
   relations: Relation[],
   keys: Iterable<string>,
   schema: ParsedSchema | null,
   depth: number,
 ): AnswerabilityReport {
+  const entities = given.filter((e) => !e.placeholder);
   const definitions = definitionIndex(schema);
   const found = schemaForms(schema, definitions);
   const explicit = terms !== null;

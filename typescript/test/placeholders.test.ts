@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { ConflictError, type Extraction, ids, ValidationError } from "../src/index.js";
+import { ConflictError, type Extraction, ids, type SelfGraph, ValidationError } from "../src/index.js";
 import { captureLog, forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const FACTS: Extraction = {
@@ -8,6 +8,18 @@ const FACTS: Extraction = {
   relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
 };
 const WORKS = ids.relationId("person:jane-doe", "WORKS_AT", "company:acme");
+
+/**
+ * Collect the ids an async generator of entities yields.
+ *
+ * @param items (AsyncGenerator<{ id: string }>): the entities.
+ * @return (Promise<string[]>): their ids in order.
+ */
+async function idsOf(items: AsyncGenerator<{ id: string }>): Promise<string[]> {
+  const out: string[] = [];
+  for await (const item of items) out.push(item.id);
+  return out;
+}
 
 /**
  * The entity id a placeholder_created warning names.
@@ -19,6 +31,37 @@ const named = (message: string): string => message.split("'")[1]!;
 
 function suite(spec: StoreSpec) {
   const open = freshGraphs(spec, "ph");
+  const placeholderIds = async (g: SelfGraph) => (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
+
+  it("filters the list by the placeholder mark and lints what is unresolved", async () => {
+    const g = open();
+    await g.insert.facts(FACTS, { placeholders: true });
+    expect(await placeholderIds(g)).toEqual(["person:jane-doe"]);
+    expect((await g.entities.list({ placeholder: false })).items.map((e) => e.id)).toEqual(["company:acme"]);
+    expect((await g.entities.list({ type: "Person", placeholder: true })).items.map((e) => e.id)).toEqual([
+      "person:jane-doe",
+    ]);
+    expect(await idsOf(g.entities.iterate({ placeholder: true }))).toEqual(["person:jane-doe"]);
+    await expect(g.entities.list({ placeholder: "yes" as unknown as boolean })).rejects.toThrow(
+      "placeholder filter must be a boolean",
+    );
+    const lint = (await g.readiness()).lint.find((issue) => issue.code === "unresolved_placeholder");
+    expect(lint?.sample).toEqual(["person:jane-doe"]);
+  });
+
+  it("names a placeholder by its id in retrieval and leaves it out of check_answerable", async () => {
+    const g = open();
+    await g.insert.facts(FACTS, { placeholders: true });
+    const context = (await g.retrieve("acme")).context;
+    expect(context).toContain("GRAPH | person:jane-doe -[WORKS_AT]-> Acme");
+    expect(context).not.toContain("jane doe");
+    expect(context).not.toContain("[person]");
+    const report = await g.checkAnswerable("jane doe");
+    expect([report.verdict, report.terms[0]!.status]).toEqual(["not_answerable", "missing"]);
+    await g.insert.facts({ entities: [{ type: "Person", name: "Jane Doe" }] });
+    expect((await g.retrieve("acme")).context).toContain("Jane Doe -[WORKS_AT]-> Acme");
+    expect((await g.checkAnswerable("jane doe")).verdict).toBe("answerable");
+  });
 
   it("stores a placeholder typed and named from the id and reports it, and fails without the option", async () => {
     const g = open();

@@ -2470,7 +2470,7 @@ async def placeholders(graph):
     """Insert facts whose references are not in the graph yet as placeholders, then fill two of them in.
 
     @param graph (SelfGraph): the graph whose store holds the isolated case.
-    @return (dict): the errors, the warnings, the relation and entities written, and the stored nodes before and
+    @return (dict): the errors, warnings, stored nodes, list filters, lint, context, and answerability before and
         after the fill.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_placeholders")
@@ -2485,10 +2485,16 @@ async def placeholders(graph):
     out["warnings"] = [[w.code, w.message] for w in first.warnings]
     out["again"] = [w.code for w in again.warnings]
     out["stored"] = await g.store.get_node(g.namespace, "Entity", "tool:vim--9")
+    out["listed"] = [e.id for e in (await g.entities.list(placeholder=True)).items]
+    out["lint"] = (await g.readiness()).lint
+    out["context"] = (await g.retrieve("acme editor")).context
+    out["answerable"] = await g.check_answerable("jane doe at acme")
     out["relation_create"] = await g.relations.create("person:jane-doe", "KNOWS", "person:max", placeholders=True)
     out["created"] = await g.entities.create("Vim", "Tool", id="tool:vim--9", properties={"major": 9})
     out["filled"] = await g.insert.facts({"entities": [{"type": "Person", "name": "Jane Doe", "aliases": ["JD"]}]})
     out["stored_filled"] = await g.store.get_node(g.namespace, "Entity", "person:jane-doe")
+    out["listed_after"] = [e.id for e in (await g.entities.list(placeholder=True)).items]
+    out["context_after"] = (await g.retrieve("acme editor")).context
     return to_jsonable(out)
 
 
@@ -3532,6 +3538,7 @@ async def dump(graph, ns):
         {
             "placeholders": {
                 "entities": [e async for e in held.entities.iterate()],
+                "real": [e.id async for e in held.entities.iterate(placeholder=False)],
             },
             "explicit_alias_refs": await explicit_alias_refs(graph),
             "diff": await graph.diff("1900-01-01", "2100-01-01"),

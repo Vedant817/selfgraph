@@ -557,7 +557,8 @@ class SelfGraph:
 
     async def readiness(self) -> Readiness:
         """Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts
-        and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types).
+        and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types,
+        unresolved placeholders).
 
         An unreachable store is reported, not raised. This reads every item in the namespace and writes nothing.
 

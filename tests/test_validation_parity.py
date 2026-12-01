@@ -99,7 +99,7 @@ def test_376_evidence_rejects_coerced_offsets(offset, value):
         (
             lambda g: g.entities.list(limt=5),
             "limt",
-            "unknown option 'limt' for entities.list; did you mean 'limit'? (valid options: type, name, cursor, limit)",
+            "unknown option 'limt' for entities.list; did you mean 'limit'? (valid options: type, name, cursor, limit, placeholder)",
         ),
         (
             lambda g: g.maintenance.prune(apply=True),
