@@ -21,6 +21,7 @@ from .._diff import timeline_view
 from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
+from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
@@ -380,6 +381,7 @@ async def insert_text(
     instructions: dict | None = None,
     prompts: dict | None = None,
     replace_source: StrictBool = False,
+    chunking: Chunking = "tokens",
 ) -> dict[str, Any]:
     """Extract facts from text and merge them into the graph. Uses the configured LLM, or with none
     configured falls back to a built-in LLM-free extractor (coarser). event_time (ISO 8601 or relative such as 7d) is
@@ -392,7 +394,8 @@ async def insert_text(
     schema_mode (off, warn, strict) override the server's for this call. instructions and prompts override the
     extraction instructions and prompt templates for this call. replace_source (needs source_id) treats the text as
     the new content of that source: relations only its older versions stated are retired, and source_diff lists
-    the kept, added, and retired relation ids.
+    the kept, added, and retired relation ids. chunking markdown splits the stored text on headings and keeps each
+    chunk's section, which retrieve shows above its passages.
     """
     g = await _graph_handle()
     return to_jsonable(
@@ -409,6 +412,7 @@ async def insert_text(
                 instructions=instructions,
                 prompts=prompts,
                 replace_source=replace_source,
+                chunking=chunking,
             )
         )
     )
@@ -485,13 +489,15 @@ async def sync_folder(
     remove_missing: StrictBool = False,
     resolver: ResolverMode | None = None,
     contradiction: ContradictionMode | None = None,
+    chunking: Chunking = "tokens",
 ) -> dict[str, Any]:
     """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
     its path relative to directory, and only the files whose text changed are extracted again. directory is inside the
     server's working directory; nothing outside it is read, and a linked file that leads outside it is skipped. globs
     picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories are skipped). remove_missing
     retires every other source in the namespace, so relations only it stated are invalidated. resolver and
-    contradiction override the server's for this call. Returns each source's status (added, updated, unchanged,
+    contradiction override the server's for this call. chunking markdown splits each changed file on headings, as
+    insert_text does. Returns each source's status (added, updated, unchanged,
     removed) with its insert result or source diff, and every warning, with a source_skipped warning per file that
     could not be read as text.
     """
@@ -500,7 +506,12 @@ async def sync_folder(
         raise ValidationError(f"{directory!r} is not a directory", field="directory")
     found = scan_folder(folder, [sync_glob(pattern) for pattern in globs or SYNC_GLOBS])
     g = await _graph_handle()
-    options = {"remove_missing": remove_missing, "resolver": resolver, "contradiction": contradiction}
+    options = {
+        "remove_missing": remove_missing,
+        "resolver": resolver,
+        "contradiction": contradiction,
+        "chunking": chunking,
+    }
     result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
     return to_jsonable(surfaced(result))
 

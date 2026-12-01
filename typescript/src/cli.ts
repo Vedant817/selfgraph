@@ -10,7 +10,7 @@ import {
   type OptionValues,
   Command as Program,
 } from "@commander-js/extra-typings";
-
+import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
@@ -119,6 +119,14 @@ const contradictionOption = () =>
   )
     .choices(CONTRADICTION_MODES)
     .argParser(choiceArg("--contradiction", CONTRADICTION_MODES));
+const chunkingOption = () =>
+  new Option(
+    "--chunking <mode>",
+    "how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+  )
+    .choices(CHUNKINGS)
+    .argParser(choiceArg("--chunking", CHUNKINGS))
+    .default("tokens" as const);
 const directionOption = () =>
   new Option("--direction <d>", "out follows relations the way they point, in against it, both either way")
     .choices(DIRECTIONS)
@@ -440,6 +448,7 @@ type SyncFlags = {
   watch?: number | true;
   resolver?: string;
   contradiction?: string;
+  chunking?: Chunking;
 };
 
 /**
@@ -477,6 +486,7 @@ async function syncCliFiles(
     remove_missing: o.removeMissing === true,
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
+    chunking: o.chunking,
   });
   return inserted(result);
 }
@@ -1502,6 +1512,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       [],
     )
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -1514,6 +1525,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             resolver: (o.resolver as ResolverMode | undefined) ?? null,
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
+            chunking: o.chunking,
           })
           .then(inserted),
       ),
@@ -1560,6 +1572,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
       secondsArg,
     )
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));

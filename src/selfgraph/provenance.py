@@ -14,7 +14,7 @@ from ._serde import (
     child_edge_id,
     to_iso,
 )
-from .extraction.chunking import chunk_text
+from .extraction.chunking import Chunking, chunk_by
 from .models import Evidence
 
 
@@ -28,6 +28,7 @@ async def record_source(
     metadata: dict[str, Any] | None,
     created_at: datetime,
     event_time: datetime | None = None,
+    chunking: Chunking = "tokens",
 ) -> tuple[str, list[Evidence]]:
     """Write the source, content-addressed version, and chunks; return the version id and its base evidence.
 
@@ -39,6 +40,7 @@ async def record_source(
     @param metadata (dict[str, Any] | None): optional metadata stored on the version.
     @param created_at (datetime): the insert timestamp; content stored before keeps every field of its first insert.
     @param event_time (datetime | None): when the content took effect, stored on the version node when set.
+    @param chunking (Chunking): "tokens", or "markdown" to split on headings and store each chunk's section.
     @return (tuple[str, list[Evidence]]): the source version id and one source-level evidence (chunk_id None).
     """
     sv = _ids.source_version_id(source_id, _ids.content_hash(parsed_text.encode("utf-8")))
@@ -71,7 +73,7 @@ async def record_source(
     )
 
     chunks = []
-    for chunk in chunk_text(parsed_text):
+    for chunk in chunk_by(parsed_text, chunking):
         cid = _ids.chunk_id(sv, chunk.index)
         chunks.append(
             (
@@ -83,6 +85,7 @@ async def record_source(
                     "text": chunk.text,
                     "start_offset": chunk.start_offset,
                     "end_offset": chunk.end_offset,
+                    **({} if chunk.section is None else {"section": chunk.section}),
                 },
             )
         )

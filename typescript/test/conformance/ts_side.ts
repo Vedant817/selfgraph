@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { loadTokenizer } from "../../src/chunking.js";
+import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
@@ -3401,6 +3401,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.placeholders = await placeholders(graph);
+  out.markdown_chunking = await markdownChunking(graph);
   out.namespaces = await namespaceList(graph);
   return out;
 }
@@ -3430,6 +3431,32 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
       .filter((n) => n.namespace.startsWith(prefix))
       .map((n) => ({ ...n, namespace: n.namespace.replace(graph.namespace, "<ns>") })),
   };
+}
+
+const MARKDOWN_DOC =
+  "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n" +
+  "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \u{1f680} text\n# Other\nlast";
+
+/**
+ * Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the chunks, the stored chunk nodes, the plain and numbered context, and the error for an unknown chunking.
+ */
+async function markdownChunking(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_markdown` });
+  const sv = (await g.insert.text(MARKDOWN_DOC, { source_id: "guide", chunking: "markdown" })).source_version!;
+  await loadTokenizer();
+  const chunks = chunkMarkdown(MARKDOWN_DOC, { max_tokens: 8, overlap_tokens: 2 });
+  const stored = await g.store.childNodes(g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk");
+  const numbered = await g.retrieve("Ann widget install", { numbered: true });
+  return toJsonable({
+    chunks: chunks.map((c) => [c.index, c.text, c.start_offset, c.end_offset, c.section]),
+    stored: stored.sort((a, b) => Number(a.index) - Number(b.index)),
+    context: (await g.retrieve("Ann widget install")).context,
+    numbered: [numbered.context, numbered.evidence],
+    unknown: await errorOf(() => g.insert.sync({ guide: MARKDOWN_DOC }, { chunking: "words" as Chunking })),
+  });
 }
 
 const PLACEHOLDER_FACTS: Extraction = {

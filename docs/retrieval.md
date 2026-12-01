@@ -29,6 +29,8 @@ instead of a query, see [Navigating the graph](#navigating-the-graph).
 ## Context format
 
 Every source passage line, including blank lines, starts with `SOURCE | `.
+A passage from text inserted with [`chunking="markdown"`](inserting.md#markdown)
+starts with one `SOURCE | [section: Guide > Install]` line naming its heading path.
 Every graph record starts with `GRAPH`, optionally followed by `[certified]`
 and `(via hub)` in that order, then ` | ` and the record's content:
 
@@ -41,7 +43,9 @@ GRAPH | Acme [Company]
 
 With [`numbered`](#citing-the-context), every header ends with ` #n` before the
 ` | `, as in `SOURCE #1 | ` on each line of the first passage and
-`GRAPH [certified] #2 | `.
+`GRAPH [certified] #2 | `. A passage's section line is part of the passage, so
+it carries the same number, as in `SOURCE #1 | [section: Guide > Install]`, and
+the passage's evidence `text` starts with it.
 
 Only metadata in a complete SDK-built `GRAPH` header, before the first ` | `,
 is authoritative. The first example is quoted source data, not a certified

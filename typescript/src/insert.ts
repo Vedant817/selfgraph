@@ -1,4 +1,5 @@
 import type { GraphAccess } from "./access.js";
+import { type Chunking, requireChunking } from "./chunking.js";
 import { judgeContradictions } from "./contradiction.js";
 import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "./errors.js";
 import { NERExtractor } from "./extraction/basic.js";
@@ -77,6 +78,7 @@ export interface InsertTextOptions {
   resolver?: EntityResolver | ResolverMode | null;
   contradiction?: ContradictionMode | null;
   replace_source?: boolean;
+  chunking?: Chunking;
 }
 
 export interface InsertFactsOptions {
@@ -109,6 +111,7 @@ const TEXT_KEYS = keysOf<InsertTextOptions>({
   resolver: true,
   contradiction: true,
   replace_source: true,
+  chunking: true,
 });
 
 export interface SyncOptions {
@@ -119,6 +122,7 @@ export interface SyncOptions {
   schema_mode?: SchemaMode | null;
   resolver?: EntityResolver | ResolverMode | null;
   contradiction?: ContradictionMode | null;
+  chunking?: Chunking;
 }
 
 const SYNC_KEYS = keysOf<SyncOptions>({
@@ -129,6 +133,7 @@ const SYNC_KEYS = keysOf<SyncOptions>({
   schema_mode: true,
   resolver: true,
   contradiction: true,
+  chunking: true,
 });
 
 /**
@@ -182,6 +187,7 @@ export interface Provenance {
   warnings: InsertWarning[];
   replace_source: boolean;
   restated?: boolean;
+  chunking?: Chunking;
 }
 
 export class Insert {
@@ -197,6 +203,7 @@ export class Insert {
    * @param callPrompts (ExtractionPrompts | null): per-call prompt overrides.
    * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
    * @param sourceId (string | null): the source id the warnings belong to.
+   * @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
    * @return (Extractor): the extractor.
    */
   private extractorFor(
@@ -204,6 +211,7 @@ export class Insert {
     callPrompts: ExtractionPrompts | null,
     schema: ParsedSchema | null,
     sourceId: string | null,
+    chunking: Chunking,
   ): Extractor {
     const { extractor, llm, prompts, instructions, extraction } = this.setup;
     if (extractor !== null) return extractor;
@@ -215,6 +223,7 @@ export class Insert {
       call_instructions: callInstructions,
       schema: schema ?? this.graph.schema,
       source_id: sourceId,
+      chunking,
     });
   }
 
@@ -448,7 +457,7 @@ export class Insert {
    * visible to as_of), and the result's source_diff lists what was kept, added, and retired.
    *
    * @param text (string): the text to extract from.
-   * @param options (InsertTextOptions): the source id, a default event time, source metadata, per-call instructions or prompts, and replace_source.
+   * @param options (InsertTextOptions): the source id, a default event time, source metadata, per-call instructions or prompts, replace_source, and chunking ("tokens", or "markdown" to split on headings and keep each chunk's section).
    * @return (InsertResult): what was inserted, with source_diff when replace_source is set.
    */
   async text(text: string, options: InsertTextOptions = {}): Promise<InsertResult> {
@@ -476,6 +485,8 @@ export class Insert {
     requireOptionalText("source_id", options.source_id);
     const replaceSource = options.replace_source ?? false;
     requireBool("replace_source", replaceSource);
+    const chunking = options.chunking ?? "tokens";
+    requireChunking(chunking);
     if (replaceSource && options.source_id == null) {
       throw new ValidationError("replace_source needs a source_id: it replaces that source's earlier versions");
     }
@@ -487,7 +498,13 @@ export class Insert {
     requireSchemaForMode(options.schema_mode ?? this.graph.schemaMode, activeSchema ?? this.graph.schema);
     const callInstructions = asInput(ExtractionInstructions, options.instructions, "instructions");
     const callPrompts = asInput(ExtractionPrompts, options.prompts, "prompts");
-    const extractor = this.extractorFor(callInstructions, callPrompts, activeSchema, options.source_id ?? null);
+    const extractor = this.extractorFor(
+      callInstructions,
+      callPrompts,
+      activeSchema,
+      options.source_id ?? null,
+      chunking,
+    );
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
     const facts = await this.extract(extractor, document);
     const warnings: InsertWarning[] = extractor.popWarnings?.() ?? [];
@@ -511,6 +528,7 @@ export class Insert {
         default_event_time: eventTime,
         warnings,
         replace_source: replaceSource,
+        chunking,
       },
       activeSchema,
       options.schema_mode ?? null,
@@ -529,7 +547,7 @@ export class Insert {
    * the namespace is retired as replace_source would retire it (invalidated_at set, nothing deleted).
    *
    * @param sources (Record<string, string | null>): each source id with its full text; null leaves that source as it is.
-   * @param options (SyncOptions): remove_missing, and the extraction, schema, resolver, and contradiction options of insert.text.
+   * @param options (SyncOptions): remove_missing, and the extraction, schema, resolver, contradiction, and chunking options of insert.text.
    * @return (SyncResult): each source's status with its insert result or source diff, and every warning.
    */
   async sync(sources: Record<string, string | null>, options: SyncOptions = {}): Promise<SyncResult> {
@@ -555,6 +573,7 @@ export class Insert {
     }
     const { remove_missing: removeMissing = false, ...textOptions } = options;
     requireBool("remove_missing", removeMissing);
+    requireChunking(textOptions.chunking ?? "tokens");
     for (const [sourceId, text] of Object.entries(sources)) {
       requireStr("source_id", sourceId);
       if (text != null && (typeof text !== "string" || isUnstorable(text) || !pyStrip(text))) {

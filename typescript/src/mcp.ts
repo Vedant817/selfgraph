@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 
 import { z } from "zod";
+import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { diffTimelineView } from "./diff.js";
@@ -293,7 +294,9 @@ export const TOOLS: Tool[] = [
       SCHEMA_ARGS +
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
       " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
-      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids.",
+      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
+      " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
+      " above its passages.",
     input: {
       text: str,
       source_id: optStr,
@@ -306,11 +309,13 @@ export const TOOLS: Tool[] = [
       instructions: optObj,
       prompts: optObj,
       replace_source: z.boolean().default(false),
+      chunking: z.enum(CHUNKINGS).default("tokens"),
     },
     run: async (g, a) =>
       surfaced(
         await g.insert.text(a.text, {
           replace_source: a.replace_source,
+          chunking: a.chunking,
           source_id: a.source_id,
           event_time: time(a.event_time, "event_time"),
           metadata: a.metadata,
@@ -392,10 +397,18 @@ export const TOOLS: Tool[] = [
       "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
       "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
       "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
-      "invalidated. resolver and contradiction override the server's for this call. Returns each source's status " +
+      "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
+      "changed file on headings, as insert_text does. Returns each source's status " +
       "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text.",
-    input: { directory: str, globs: optList, remove_missing: z.boolean().default(false), resolver, contradiction },
+    input: {
+      directory: str,
+      globs: optList,
+      remove_missing: z.boolean().default(false),
+      resolver,
+      contradiction,
+      chunking: z.enum(CHUNKINGS).default("tokens"),
+    },
     run: async (g, a) => {
       const folder = codeRoots([a.directory], "sync_folder")[0]!;
       let isDirectory = false;
@@ -404,7 +417,12 @@ export const TOOLS: Tool[] = [
       } catch {}
       if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
       const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
-      const options = { remove_missing: a.remove_missing, resolver: a.resolver, contradiction: a.contradiction };
+      const options = {
+        remove_missing: a.remove_missing,
+        resolver: a.resolver,
+        contradiction: a.contradiction,
+        chunking: a.chunking,
+      };
       return surfaced(
         await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
