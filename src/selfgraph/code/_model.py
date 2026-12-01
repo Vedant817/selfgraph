@@ -95,6 +95,7 @@ class ProjectModel:
     roots: list[str]
     names: list[str]
     files: list[FileModel] = field(default_factory=list)
+    configs: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

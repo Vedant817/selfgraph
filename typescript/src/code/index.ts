@@ -1,3 +1,5 @@
+import { lstat, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
 import { contentHash, sourceVersionId } from "../ids.js";
@@ -22,7 +24,7 @@ import { checkRoots, limitsOf, walk } from "./files.js";
 import { LANGUAGES } from "./languages.js";
 import type { FileModel, ResolvedEdge } from "./model.js";
 import { available, parseFile } from "./parse.js";
-import { resolve } from "./resolve.js";
+import { CONFIG_FILES, resolve } from "./resolve.js";
 
 export interface CodeIndexOptions {
   languages?: readonly string[] | null;
@@ -31,6 +33,7 @@ export interface CodeIndexOptions {
   remove_missing?: boolean;
 }
 
+const CONFIG_BYTES = 262_144;
 const INDEX_KEYS = keysOf<CodeIndexOptions>({ languages: true, ignore: true, limits: true, remove_missing: true });
 
 /**
@@ -49,6 +52,30 @@ function strings(name: string, value: unknown): string[] | null {
     }
   }
   return [...value];
+}
+
+/**
+ * Read the project files that guide resolution at the top of each root: tsconfig.json, jsconfig.json, package.json,
+ * go.mod, and Cargo.toml.
+ *
+ * @param roots (string[]): the real root paths.
+ * @return (Promise<Record<string, string>[]>): per root, each such file that is a regular UTF-8 file within the size bound.
+ */
+async function configsOf(roots: string[]): Promise<Record<string, string>[]> {
+  const out: Record<string, string>[] = [];
+  for (const root of roots) {
+    const found: Record<string, string> = {};
+    for (const name of CONFIG_FILES) {
+      try {
+        const path = join(root, name);
+        const info = await lstat(path);
+        if (!info.isFile() || info.size > CONFIG_BYTES) continue;
+        found[name] = new TextDecoder("utf-8", { fatal: true }).decode(await readFile(path));
+      } catch {}
+    }
+    out.push(found);
+  }
+  return out;
 }
 
 export class Code {
@@ -102,7 +129,7 @@ export class Code {
       models.push(model);
       notices.push(...model.notices);
     }
-    const project = { roots: real, names: prefixes, files: models };
+    const project = { roots: real, names: prefixes, files: models, configs: await configsOf(real) };
     assignIds(project);
     const edges = new Map<string, ResolvedEdge[]>();
     for (const edge of resolve(project)) edges.set(edge.source_id, [...(edges.get(edge.source_id) ?? []), edge]);

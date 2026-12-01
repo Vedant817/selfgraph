@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -27,7 +28,7 @@ from ._files import check_limits, check_roots, walk
 from ._languages import LANGUAGES
 from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
-from ._resolve import resolve
+from ._resolve import CONFIG_FILES, resolve
 
 if TYPE_CHECKING:
     from ..client import SelfGraph
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = ["Code", "PARSE_WORKERS"]
 
 PARSE_WORKERS = max(1, min(4, os.cpu_count() or 1))
+_CONFIG_BYTES = 262_144
 
 
 def _strings(name: str, value: Any) -> list[str] | None:
@@ -52,6 +54,30 @@ def _strings(name: str, value: Any) -> list[str] | None:
         if not isinstance(item, str):
             raise ValidationError(f"{name} must be a list of strings, got an item of type {type_name(item)}")
     return list(value)
+
+
+def _configs(roots: list[str]) -> list[dict[str, str]]:
+    """Read the project files that guide resolution at the top of each root: tsconfig.json, jsconfig.json,
+    package.json, go.mod, and Cargo.toml.
+
+    @param roots (list[str]): the real root paths.
+    @return (list[dict[str, str]]): per root, each such file that is a regular UTF-8 file within the size bound.
+    """
+    out: list[dict[str, str]] = []
+    for root in roots:
+        found: dict[str, str] = {}
+        for name in CONFIG_FILES:
+            path = os.path.join(root, name)
+            try:
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _CONFIG_BYTES:
+                    continue
+                with open(path, "rb") as handle:
+                    found[name] = handle.read(_CONFIG_BYTES).decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+        out.append(found)
+    return out
 
 
 def _parse_all(files: list[SourceFile]) -> list[FileModel | None]:
@@ -134,7 +160,8 @@ class Code:
             else:
                 models.append(model)
                 notices.extend(model.notices)
-        project = ProjectModel(roots=real, names=prefixes, files=models)
+        configs = await asyncio.to_thread(_configs, real)
+        project = ProjectModel(roots=real, names=prefixes, files=models, configs=configs)
         assign_ids(project)
         edges: dict[str, list[ResolvedEdge]] = {}
         for edge in await asyncio.to_thread(resolve, project):

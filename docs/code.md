@@ -97,6 +97,13 @@ that type: `func (s *Store) Read()` is `Store.Read`. Lines and columns count
 from 1, and columns count characters. JavaScript and TypeScript share the module
 language `javascript`, and C and C++ share `c`.
 
+## Resolution
+
+Resolution never guesses: a call or import is linked only when what the source
+and the project files say settles its target, and `resolution` records how
+(`scope`, `import`, `member`, or `path`). Anything else stays a call site or a
+module. Nothing is matched by a name's spelling alone.
+
 An import that names a file inside the roots links the two files with `IMPORTS`,
 or `REEXPORTS` for a re-export, and `resolution` is `path`. The file is found the
 way the language finds it: Python reads leading dots and packages with their
@@ -136,6 +143,35 @@ A type that names a base declared inside the roots links to it with
 `IMPLEMENTS` when the base is an interface and the type is not, and with
 `EXTENDS` otherwise. The evidence quotes the base as written, and `resolution`
 says how its name was bound.
+
+Other languages find imported files their own way. Go reads the module path in
+`go.mod` and an import names every file of a package directory. Rust follows
+`crate::`, `self::`, and `super::` from the crate root and `mod.rs` files, and
+the package name in `Cargo.toml`. Java, Kotlin, and PHP map a package or
+namespace to folders, and C, C++, Ruby, Shell, Lua, and Solidity look next to
+the file and at each root. In TypeScript and JavaScript, `paths` and `baseUrl` in
+a `tsconfig.json` or `jsconfig.json` map aliases such as `@lib/*`, and the `name`
+in a `package.json` maps that package to its `source`, `module`, or `main` file,
+so roots indexed together resolve across each other. These project files are
+read only at the top of each root, and never run.
+
+A plain name that no enclosing scope or import binds is looked up in the
+language's package, with `resolution` `scope`:
+
+- Go, Java, C#, Kotlin, and Scala: the files in the same directory.
+- C, C++, Ruby, Shell, and Solidity: first the files a file includes or requires,
+  directly or through others, nearest first.
+- C, C++, Ruby, and PHP: then the whole root. The name resolves only when exactly
+  one file of the same language in the same root declares it at its top level;
+  two definitions leave the call a call site. A C or C++ `static` function is
+  never visible from another file, and a definition in another root is never
+  used. C and C++ do not see each other this way, and `.h` headers count as C.
+
+A call on another call's result, such as `make().render()` or
+`super().__init__()`, resolves through the type the inner call returns, with
+`member`. A Lua module that returns a table, as in `local M = {}` and
+`return M`, exposes the functions defined on it, so `util.helper()` after
+`local util = require("util")` reaches `M.helper`.
 
 ## Ids
 
