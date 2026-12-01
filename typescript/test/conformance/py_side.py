@@ -1112,13 +1112,42 @@ CODE_PARSE_FILES = [
     ),
     ("lib/m.ex", "defmodule A.B do\n  import C.D\n  def f(x), do: g(x)\n  defp h, do: f(1)\nend\n"),
     ("src/m.scala", "import a.b.{C, D};\nobject O { def f(x: Int) = x.g(h(x)) }\n"),
+    (
+        "src/A.java",
+        "import java.io.*;\nclass A extends B {\n  Svc s;\n  Item m(Foo f) { var xs = f.load(); return f.go(); }\n}\n",
+    ),
+    (
+        "cmd/main.go",
+        'package main\nimport f "fmt"\ntype S struct { db *DB }\nfunc (s *S) Run() (*R, error) { y := s.db.Q(); return y, nil }\n',
+    ),
+    (
+        "src/lib.rs",
+        "use a::b::{C, self};\nuse g::*;\nimpl T for S {}\nfn run(x: &Foo) -> Option<Bar> { let y = Baz { n: 1 }; y }\n",
+    ),
+    ("src/a.cpp", "class A : public B { Svc *s; };\nItem run(Foo &f) { Bar b = make(); return f.go(); }\n"),
+    (
+        "src/A.cs",
+        "using System;\nclass A : B, IC {\n  Svc s;\n  Item M(Foo f) { Bar x = new Bar(); return f.Go(); }\n}\n",
+    ),
+    ("lib/a.rb", "require 'x'\nclass A < B::C\n  def f(n)\n    @x = C.new\n    y = n\n  end\nend\n"),
+    (
+        "src/a.php",
+        "<?php\nuse App\\Svc as S;\nclass A extends B {\n  function m(Foo $f): Item { $this->x = new Bar(); return $f; }\n}\n",
+    ),
+    (
+        "src/A.kt",
+        "import d.E as F\nclass A(val s: Svc) : B(), I {\n  val x: Foo? = make()\n  fun m(n: Bar) { val y = n.go() }\n}\n",
+    ),
+    ("m.lua", 'local json = require("json")\nlocal M = {}\nreturn M\n'),
+    ("c/T.sol", "contract T is Base {\n  function f(uint a) public returns (uint) { uint b = a; return b; }\n}\n"),
 ]
 
 
 def code_parse():
-    """Parse inline sources in six languages and report what each file holds, and which grammars load.
+    """Parse inline sources in sixteen languages and report what each file holds, and which grammars load.
 
-    @return (dict): the availability of six languages and each source's lines, declarations, modules, calls, and notices.
+    @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
+        bindings, scopes, and notices.
     """
     from dataclasses import asdict
 
@@ -1132,6 +1161,8 @@ def code_parse():
                 "declarations": [asdict(d) for d in f.declarations],
                 "modules": [asdict(m) for m in f.modules],
                 "calls": [asdict(c) for c in f.calls],
+                "bindings": [asdict(b) for b in f.bindings],
+                "scopes": f.scopes,
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }

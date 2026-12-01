@@ -38,6 +38,14 @@ export interface CallSite {
   id: string;
 }
 
+export interface Binding {
+  kind: string;
+  name: string;
+  value: string;
+  span: Span;
+  owner: number | null;
+}
+
 export interface SourceFile {
   root: number;
   path: string;
@@ -52,6 +60,8 @@ export interface FileModel {
   declarations: Declaration[];
   modules: ModuleRef[];
   calls: CallSite[];
+  bindings: Binding[];
+  scopes: [number, number][];
   notices: CodeNotice[];
   id: string;
 }

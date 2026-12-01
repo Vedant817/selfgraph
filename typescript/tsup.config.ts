@@ -7,6 +7,7 @@ const shared = {
   splitting: true,
   shims: true,
   noExternal: ["@commander-js/extra-typings", "@noble/hashes", "@unicode/unicode-15.0.0"],
+  loader: { ".scm": "text" },
 } as const;
 
 export default defineConfig([

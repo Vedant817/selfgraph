@@ -5,11 +5,13 @@ import posixpath
 import re
 from bisect import bisect_left
 from functools import cache
+from importlib import resources
 from typing import Any
 
 from ..models import CodeNotice
 from ._languages import DATA, LANGUAGES, tables
-from ._model import CallSite, Declaration, FileModel, ModuleRef, SourceFile, Span
+from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, SourceFile, Span
+from ._resolve import clean_type
 
 __all__ = ["available", "parse_file"]
 
@@ -21,6 +23,9 @@ _WS = re.compile(r"\s+")
 _GENERICS = re.compile(r"<[^<>]*>")
 _QUOTES = {'"': '"', "'": "'", "`": "`", "<": ">"}
 _FILE_NOTICES = 20
+_NAME = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*$")
+_PATH = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$")
+_BASES = ("reference.class", "reference.implementation", "reference.interface")
 
 
 @cache
@@ -44,6 +49,30 @@ def _grammar(language: str) -> Any:
         if t.get(key):
             parts.append("[" + " ".join(f"({node})" for node in t[key]) + "] @" + name)
     return lang, tree_sitter.Query(lang, "\n".join(parts))
+
+
+@cache
+def _queries(language: str) -> Any:
+    """Load the queries call resolution reads for a language: the grammar packages' own query files it names, and the
+    repository's.
+
+    @param language (str): the language id.
+    @return (Any): the compiled query, or None when the language names none.
+    """
+    import tree_sitter
+
+    sources: list[str] = []
+    for name in tables(language).get("resolve", {}).get("queries", []):
+        if "/" in name:
+            owner, file = name.split("/", 1)
+            try:
+                found = resources.files(LANGUAGES[owner]["grammar"]["module"]).joinpath("queries", file)
+                sources.append(found.read_text("utf-8"))
+            except (ImportError, OSError):
+                continue
+        else:
+            sources.append(resources.files(__package__).joinpath("queries", name + ".scm").read_text("utf-8"))
+    return tree_sitter.Query(_grammar(language)[0], "\n".join(sources)) if sources else None
 
 
 def available(language: str) -> bool:
@@ -419,8 +448,112 @@ def _errors(root: Any, path: str) -> list[CodeNotice]:
     return sorted(notices, key=lambda n: n.line or 0)
 
 
+def _describe(t: dict[str, Any], node: Any, text: _Text, called: Any) -> str:
+    """Describe what a bound expression holds, for type flow: a call, a copied name, or an attribute path.
+
+    @param t (dict[str, Any]): the language tables.
+    @param node (Any): the expression node.
+    @param text (_Text): the file text.
+    @param called (Any): a function that returns a call node's callee text.
+    @return (str): "call:<callee>", "copy:<name>", "path:<a.b>", or "" when nothing is known.
+    """
+    if node.type in t["calls"]:
+        callee = called(node)
+        return "call:" + callee if callee else ""
+    value = _clean(text.node(node), _LIMITS["callee"])
+    if _NAME.match(value):
+        return "copy:" + value
+    return "path:" + value if _PATH.match(value) else ""
+
+
+def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model: FileModel, called: Any) -> None:
+    """Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
+
+    @param language (str): the language id.
+    @param t (dict[str, Any]): the language tables.
+    @param root (Any): the root node.
+    @param text (_Text): the file text.
+    @param model (FileModel): the parsed file, which receives the scopes and bindings.
+    @param called (Any): a function that returns a call node's callee text.
+    @return (None): nothing.
+    """
+    import tree_sitter
+
+    query = _queries(language)
+    if query is None:
+        return
+    decls = {(d.span.start, d.span.end): i for i, d in enumerate(model.declarations)}
+    scopes: set[tuple[int, int]] = set()
+    out: list[Binding] = []
+    for _, caps in tree_sitter.QueryCursor(query).matches(root):
+
+        def one(name: str, caps: dict[str, list[Any]] = caps) -> Any:
+            """The first node this match captured under a name.
+
+            @param name (str): the capture name.
+            @param caps (dict[str, list[Any]]): the match's captures.
+            @return (Any): the node, or None.
+            """
+            nodes = caps.get(name)
+            return nodes[0] if nodes else None
+
+        for node in caps.get("local.scope", []):
+            span = text.span(node)
+            scopes.add((span.start, span.end))
+        module = one("import.module")
+        if module is not None:
+            local = one("local.definition.import") or one("import.default")
+            name = one("import.name")
+            member = "default" if one("import.default") is not None else (text.node(name) if name is not None else "")
+            spec = _specifier(text.node(module)) + ("#" + member if member else "")
+            kind = "star" if "import.star" in caps else "import"
+            out.append(Binding(kind, text.node(local) if local is not None else "", spec, text.span(module)))
+            statement = one("import.reexport")
+            if statement is not None:
+                out.append(Binding("reexport", "", "", text.span(statement)))
+            continue
+        for key, nodes in caps.items():
+            if not key.startswith("local.definition") or key == "local.definition.import":
+                continue
+            kind = key[len("local.definition.") :] if key != "local.definition" else "var"
+            kind = kind if kind in ("field", "loop", "enter") else "var"
+            declared = one("local.type")
+            value = one("local.value")
+            desc = clean_type(text.node(declared)) if declared is not None else ""
+            if not desc and value is not None:
+                desc = _describe(t, value, text, called)
+            out.append(Binding(kind, text.node(nodes[0]), desc, text.span(nodes[0])))
+        owner = one("local.owner")
+        index = decls.get((text.span(owner).start, text.span(owner).end)) if owner is not None else None
+        returned = one("local.return")
+        returns = clean_type(text.node(returned)) if returned is not None else ""
+        if returns and index is not None:
+            out.append(Binding("return", "", returns, text.span(returned), index))
+        base = one("local.base")
+        if (
+            base is None
+            and "name" in caps
+            and any(key in caps and caps[key][0].type not in t["calls"] for key in _BASES)
+        ):
+            base = one("name")
+        if base is not None:
+            named = clean_type(text.node(base))
+            held = clean_type(text.node(owner)) if owner is not None and index is None else ""
+            if named.startswith("type:"):
+                out.append(Binding("base", named[5:], held[5:], text.span(base), index))
+        result = one("local.result")
+        if result is not None:
+            out.append(Binding("result", "", _describe(t, result, text, called), text.span(result)))
+        for key in ("export.default", "export.table"):
+            node = one(key)
+            if node is not None:
+                out.append(Binding(key[7:], text.node(node), "", text.span(node)))
+    model.scopes = sorted(scopes)
+    model.bindings = sorted(out, key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
+
+
 def parse_file(source: SourceFile) -> FileModel:
-    """Parse one source file into its declarations, module references, call sites, and syntax notices.
+    """Parse one source file into its declarations, module references, call sites, bindings, and syntax notices.
 
     @param source (SourceFile): the file, with its language and text.
     @return (FileModel): the parsed file; raises RuntimeError when the parser returns no tree.
@@ -446,6 +579,9 @@ def parse_file(source: SourceFile) -> FileModel:
     directory = posixpath.dirname(source.path)
     relative = re.compile(t["relative"]) if "relative" in t else None
     require = t.get("require")
+
+    def called(node: Any) -> str:
+        return _clean(_callee(t["calls"][node.type], node, text), _LIMITS["callee"])
 
     def module(raw: str, rel: bool, node: Any) -> bool:
         spec = _specifier(raw)
@@ -494,7 +630,7 @@ def parse_file(source: SourceFile) -> FileModel:
         if declared is not None and "elixir" in t:
             continue
         if "call" in kinds and not _elixir_head(t, node):
-            callee = _clean(_callee(t["calls"][node.type], node, text), _LIMITS["callee"])
+            callee = called(node)
             if not callee:
                 continue
             if require is not None and callee in require["callees"]:
@@ -518,4 +654,5 @@ def parse_file(source: SourceFile) -> FileModel:
                 raws = [text.node(name_node) for name_node in _import_nodes(rule, node)]
             for raw in raws:
                 module(raw, bool(relative and relative.search(raw.strip())), node)
+    _resolution(source.language, t, root, text, model, called)
     return model

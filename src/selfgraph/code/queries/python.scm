@@ -1,0 +1,30 @@
+[(module) (function_definition) (class_definition) (lambda)] @local.scope
+
+(parameters (identifier) @local.definition)
+(typed_parameter (identifier) @local.definition type: (type) @local.type)
+(typed_default_parameter name: (identifier) @local.definition type: (type) @local.type)
+(default_parameter name: (identifier) @local.definition value: (_) @local.value)
+(assignment left: (identifier) @local.definition type: (type)? @local.type right: (_)? @local.value)
+(assignment left: (identifier) @local.definition right: (await (_) @local.value))
+(class_definition body: (block (expression_statement
+  (assignment left: (identifier) @local.definition.field type: (type)? @local.type right: (_)? @local.value))))
+((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @local.definition.field)
+  right: (_) @local.value)
+  (#any-of? @_self "self" "cls"))
+(for_statement left: (identifier) @local.definition.loop right: (_) @local.value)
+(assignment left: (identifier) @local.definition.loop right: (subscript value: (_) @local.value))
+(as_pattern (_) @local.value alias: (as_pattern_target (identifier) @local.definition.enter))
+((call function: (identifier) @_isinstance
+  arguments: (argument_list . (identifier) @local.definition . [(identifier) (attribute)] @local.type .))
+  (#eq? @_isinstance "isinstance"))
+
+(function_definition return_type: (type) @local.return) @local.owner
+(return_statement (_) @local.result)
+(class_definition superclasses: (argument_list [(identifier) (attribute)] @local.base))
+
+(import_statement name: (dotted_name) @import.module)
+(import_statement name: (aliased_import name: (dotted_name) @import.module alias: (identifier) @local.definition.import))
+(import_from_statement module_name: (_) @import.module name: (dotted_name) @import.name)
+(import_from_statement module_name: (_) @import.module
+  name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @local.definition.import))
+(import_from_statement module_name: (_) @import.module (wildcard_import) @import.star)

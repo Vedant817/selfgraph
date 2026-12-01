@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { Language, Node, Parser, Query } from "web-tree-sitter";
 import { comparePy, PY_WS_CLASS, pyCollapseWs, pyStrip } from "../internal/py.js";
@@ -11,7 +12,9 @@ import {
   type LanguageSpec,
   tables,
 } from "./languages.js";
-import type { FileModel, SourceFile, Span } from "./model.js";
+import type { Binding, FileModel, SourceFile, Span } from "./model.js";
+import { QUERIES } from "./queries.js";
+import { cleanType } from "./resolve.js";
 
 type TreeSitter = typeof import("web-tree-sitter");
 
@@ -24,10 +27,14 @@ const TRAILING_WS = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 const FILE_NOTICES = 20;
 const RUNTIME = DATA.runtime.npm;
+const NAME = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*$/;
+const PATH = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$/;
+const BASES = ["reference.class", "reference.implementation", "reference.interface"];
 
 const requireFrom = createRequire(import.meta.url);
 let runtime: Promise<TreeSitter> | null = null;
 const grammars = new Map<string, Promise<[Language, Query]>>();
+const resolutionQueries = new Map<string, Promise<Query | null>>();
 
 /**
  * Read a key that a language table defines itself, never one inherited from Object.prototype.
@@ -88,6 +95,38 @@ function grammar(language: string): Promise<[Language, Query]> {
       return [lang, new Query(lang, parts.join("\n"))] as [Language, Query];
     })();
     grammars.set(language, loading);
+  }
+  return loading;
+}
+
+/**
+ * Load the queries call resolution reads for a language: the grammar packages' own query files it names, and the
+ * repository's.
+ *
+ * @param language (string): the language id.
+ * @return (Promise<Query | null>): the compiled query, or null when the language names none.
+ */
+function resolutionQuery(language: string): Promise<Query | null> {
+  let loading = resolutionQueries.get(language);
+  if (loading === undefined) {
+    loading = (async () => {
+      const [lang] = await grammar(language);
+      const { Query } = await runtime!;
+      const sources: string[] = [];
+      for (const name of tables(language).resolve?.queries ?? []) {
+        const slash = name.indexOf("/");
+        if (slash < 0) {
+          sources.push(QUERIES[name]!);
+          continue;
+        }
+        try {
+          const npm = LANGUAGES.get(name.slice(0, slash))!.grammar!.npm;
+          sources.push(readFileSync(requireFrom.resolve(`${npm}/queries/${name.slice(slash + 1)}`), "utf8"));
+        } catch {}
+      }
+      return sources.length ? new Query(lang, sources.join("\n")) : null;
+    })();
+    resolutionQueries.set(language, loading);
   }
   return loading;
 }
@@ -542,7 +581,121 @@ function dirname(path: string): string {
 }
 
 /**
- * Parse one source file into its declarations, module references, call sites, and syntax notices.
+ * Report whether a node is one of a language's call nodes.
+ *
+ * @param t (LanguageSpec): the language tables.
+ * @param node (Node): the node.
+ * @return (boolean): true when the calls table names its type.
+ */
+function isCall(t: LanguageSpec, node: Node): boolean {
+  return t.calls !== undefined && Object.hasOwn(t.calls, node.type);
+}
+
+/**
+ * Describe what a bound expression holds, for type flow: a call, a copied name, or an attribute path.
+ *
+ * @param t (LanguageSpec): the language tables.
+ * @param node (Node): the expression node.
+ * @param text (Text): the file text.
+ * @return (string): "call:<callee>", "copy:<name>", "path:<a.b>", or "" when nothing is known.
+ */
+function describe(t: LanguageSpec, node: Node, text: Text): string {
+  if (isCall(t, node)) {
+    const called = clean(callee(own(t.calls, node.type) ?? null, node, text), LIMITS.callee);
+    return called ? `call:${called}` : "";
+  }
+  const value = clean(text.node(node), LIMITS.callee);
+  if (NAME.test(value)) return `copy:${value}`;
+  return PATH.test(value) ? `path:${value}` : "";
+}
+
+/**
+ * Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
+ *
+ * @param language (string): the language id.
+ * @param t (LanguageSpec): the language tables.
+ * @param root (Node): the root node.
+ * @param text (Text): the file text.
+ * @param model (FileModel): the parsed file, which receives the scopes and bindings.
+ * @return (Promise<void>): resolves once the model holds them.
+ */
+async function resolution(language: string, t: LanguageSpec, root: Node, text: Text, model: FileModel): Promise<void> {
+  const query = await resolutionQuery(language);
+  if (query === null) return;
+  const decls = new Map(model.declarations.map((d, i) => [`${d.span.start}:${d.span.end}`, i]));
+  const scopes = new Map<string, [number, number]>();
+  const out: Binding[] = [];
+  const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
+    out.push({ kind, name, value, span, owner });
+  for (const match of query.matches(root)) {
+    const caps = new Map<string, Node[]>();
+    for (const capture of match.captures) caps.set(capture.name, [...(caps.get(capture.name) ?? []), capture.node]);
+    const one = (name: string): Node | null => caps.get(name)?.[0] ?? null;
+    for (const node of caps.get("local.scope") ?? []) {
+      const span = text.span(node);
+      scopes.set(`${span.start}:${span.end}`, [span.start, span.end]);
+    }
+    const module = one("import.module");
+    if (module !== null) {
+      const local = one("local.definition.import") ?? one("import.default");
+      const name = one("import.name");
+      const member = one("import.default") !== null ? "default" : name !== null ? text.node(name) : "";
+      const spec = specifier(text.node(module)) + (member ? `#${member}` : "");
+      bind(
+        caps.has("import.star") ? "star" : "import",
+        local !== null ? text.node(local) : "",
+        spec,
+        text.span(module),
+      );
+      const statement = one("import.reexport");
+      if (statement !== null) bind("reexport", "", "", text.span(statement));
+      continue;
+    }
+    for (const [key, nodes] of caps) {
+      if (!key.startsWith("local.definition") || key === "local.definition.import") continue;
+      const suffix = key === "local.definition" ? "var" : key.slice("local.definition.".length);
+      const kind = ["field", "loop", "enter"].includes(suffix) ? suffix : "var";
+      const declared = one("local.type");
+      const value = one("local.value");
+      let desc = declared !== null ? cleanType(text.node(declared)) : "";
+      if (!desc && value !== null) desc = describe(t, value, text);
+      bind(kind, text.node(nodes[0]!), desc, text.span(nodes[0]!));
+    }
+    const owner = one("local.owner");
+    const ownerSpan = owner !== null ? text.span(owner) : null;
+    const index = ownerSpan !== null ? (decls.get(`${ownerSpan.start}:${ownerSpan.end}`) ?? null) : null;
+    const returned = one("local.return");
+    const returns = returned !== null ? cleanType(text.node(returned)) : "";
+    if (returns && index !== null) bind("return", "", returns, text.span(returned!), index);
+    let base = one("local.base");
+    if (base === null && caps.has("name") && BASES.some((key) => caps.has(key) && !isCall(t, caps.get(key)![0]!))) {
+      base = one("name");
+    }
+    if (base !== null) {
+      const named = cleanType(text.node(base));
+      const held = owner !== null && index === null ? cleanType(text.node(owner)) : "";
+      if (named.startsWith("type:")) bind("base", named.slice(5), held.slice(5), text.span(base), index);
+    }
+    const result = one("local.result");
+    if (result !== null) bind("result", "", describe(t, result, text), text.span(result));
+    for (const key of ["export.default", "export.table"]) {
+      const node = one(key);
+      if (node !== null) bind(key.slice(7), text.node(node), "", text.span(node));
+    }
+  }
+  model.scopes = [...scopes.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  model.bindings = out.sort(
+    (a, b) =>
+      a.span.start - b.span.start ||
+      a.span.end - b.span.end ||
+      comparePy(a.kind, b.kind) ||
+      comparePy(a.name, b.name) ||
+      comparePy(a.value, b.value),
+  );
+}
+
+/**
+ * Parse one source file into its declarations, module references, call sites, bindings, and syntax notices.
  *
  * @param source (SourceFile): the file, with its language and text.
  * @return (Promise<FileModel>): the parsed file; throws when the parser returns no tree.
@@ -563,6 +716,8 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       declarations: [],
       modules: [],
       calls: [],
+      bindings: [],
+      scopes: [],
       notices: [],
       id: "",
     };
@@ -655,6 +810,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         for (const raw of raws) module(raw, relative?.test(pyStrip(raw)) === true, node);
       }
     }
+    await resolution(source.language, t, root, text, model);
     return model;
   } finally {
     tree?.delete();
