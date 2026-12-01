@@ -727,6 +727,7 @@ class SelfGraph:
         extraction: str | None = None,
         replace_source: bool = False,
         placeholders: bool = False,
+        restated: bool = False,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -745,6 +746,8 @@ class SelfGraph:
         @param extraction (str | None): the extraction tier that ran, named in the result's tiers.
         @param replace_source (bool): retire what earlier versions of the source stated and this one does not.
         @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
+        @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
+            what it no longer yields even when the text is unchanged.
         @return (InsertResult): the insert result.
         """
         created_at = now()
@@ -886,7 +889,9 @@ class SelfGraph:
                 retired, notes = (
                     ([], [])
                     if incomplete
-                    else await _ops.replace_source(tx, ns, source_id, source_version, prior - produced, at, created_at)
+                    else await _ops.replace_source(
+                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
+                    )
                 )
                 found.extend(notes)
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
