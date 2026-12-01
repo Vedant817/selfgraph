@@ -263,9 +263,9 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result).toEqual(py("code_walk", "-", "-"));
   });
 
-  it("parses Python declarations into the same names, spans and excerpts in both languages", async () => {
+  it("parses declarations, calls, imports and syntax errors the same way in both languages", async () => {
     const result = await codeParse();
-    expect(result.available).toEqual([true, false, false]);
+    expect(result.available).toEqual([true, true, true, true, false, false]);
     expect(result).toEqual(py("code_parse", "-", "-"));
   });
 

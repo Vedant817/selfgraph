@@ -1,7 +1,16 @@
 import { createRequire } from "node:module";
 import type { Language, Node, Parser, Query } from "web-tree-sitter";
 import { comparePy, PY_WS_CLASS, pyCollapseWs, pyStrip } from "../internal/py.js";
-import { DATA, type DeclarationSpec, LANGUAGES, type LanguageSpec, tables } from "./languages.js";
+import type { CodeNotice } from "../models.js";
+import {
+  type CallSpec,
+  DATA,
+  type DeclarationSpec,
+  type ImportRule,
+  LANGUAGES,
+  type LanguageSpec,
+  tables,
+} from "./languages.js";
 import type { FileModel, SourceFile, Span } from "./model.js";
 
 type TreeSitter = typeof import("web-tree-sitter");
@@ -11,6 +20,8 @@ const METHOD_OWNERS = new Set(DATA.method_owners);
 const NAME_TYPES = ["identifier", "simple_identifier", "type_identifier", "word", "object_reference"];
 const DECLARATOR_NAMES = ["identifier", "field_identifier", "operator_name"];
 const TRAILING_WS = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
+const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
+const FILE_NOTICES = 20;
 const RUNTIME = DATA.runtime.npm;
 
 const requireFrom = createRequire(import.meta.url);
@@ -47,10 +58,10 @@ export function available(language: string): boolean {
 }
 
 /**
- * Load a language's tree-sitter grammar and its declaration query once.
+ * Load a language's tree-sitter grammar and its capture query once.
  *
  * @param language (string): the language id.
- * @return (Promise<[Language, Query]>): the grammar and the query that captures its declarations.
+ * @return (Promise<[Language, Query]>): the grammar and the query that captures its declarations, calls, and imports.
  */
 function grammar(language: string): Promise<[Language, Query]> {
   let loading = grammars.get(language);
@@ -63,9 +74,17 @@ function grammar(language: string): Promise<[Language, Query]> {
       const { Language, Query } = await runtime;
       const spec = LANGUAGES.get(language)!.grammar!;
       const lang = await Language.load(requireFrom.resolve(`${spec.npm}/${spec.wasm}`));
-      const types = Object.keys(tables(language).declarations ?? {});
-      const query = types.length ? `[${types.map((node) => `(${node})`).join(" ")}] @decl` : "";
-      return [lang, new Query(lang, query)] as [Language, Query];
+      const t = tables(language);
+      const parts: string[] = [];
+      for (const [name, types] of [
+        ["decl", t.declarations],
+        ["call", t.calls],
+        ["import", t.imports],
+      ] as const) {
+        const keys = Object.keys(types ?? {});
+        if (keys.length) parts.push(`[${keys.map((node) => `(${node})`).join(" ")}] @${name}`);
+      }
+      return [lang, new Query(lang, parts.join("\n"))] as [Language, Query];
     })();
     grammars.set(language, loading);
   }
@@ -253,7 +272,140 @@ function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null 
 }
 
 /**
- * Parse one source file into its declarations, each with its qualified name, parent, span, and excerpts.
+ * The callee expression of a call node as written, or "" when the node is not a call to report.
+ *
+ * @param spec (CallSpec | null): the call table entry, null for the general rule.
+ * @param node (Node): the call node.
+ * @param text (Text): the file text.
+ * @return (string): the callee text.
+ */
+function callee(spec: CallSpec | null, node: Node, text: Text): string {
+  if (spec !== null && spec.field !== undefined) {
+    const target = node.childForFieldName(spec.field);
+    if (target === null || (spec.types !== undefined && !spec.types.includes(target.type))) return "";
+    return text.node(target);
+  }
+  for (const field of ["function", "method", "target", "name"]) {
+    const target = node.childForFieldName(field);
+    if (target !== null) return text.node(target);
+  }
+  const first = namedChildren(node)[0];
+  return first !== undefined ? text.node(first) : "";
+}
+
+/**
+ * Read a module specifier out of its source text, dropping matching quotes or angle brackets.
+ *
+ * @param raw (string): the specifier as written.
+ * @return (string): the specifier.
+ */
+function specifier(raw: string): string {
+  let spec = clean(raw, 10_000);
+  if (spec.length >= 2 && Object.hasOwn(QUOTES, spec[0]!) && spec[spec.length - 1] === QUOTES[spec[0]!]) {
+    spec = pyStrip(spec.slice(1, -1));
+  }
+  return spec;
+}
+
+/**
+ * Collapse "." and ".." segments of a relative slash-separated path.
+ *
+ * @param path (string): the path.
+ * @return (string): the normalized path, "." when nothing is left.
+ */
+function normpath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+    else parts.push(part);
+  }
+  return parts.join("/") || ".";
+}
+
+/**
+ * Name the module an import refers to: the specifier, or for a relative one the path it leads to from the file.
+ *
+ * @param directory (string): the importing file's directory, relative to its root.
+ * @param spec (string): the module specifier as written.
+ * @param relative (boolean): whether the specifier is relative to the importing file.
+ * @return (string): the module name.
+ */
+function moduleName(directory: string, spec: string, relative: boolean): string {
+  if (!relative) return spec;
+  if (spec.startsWith("./") || spec.startsWith("../")) return normpath(`${directory}/${spec}`);
+  if (spec.startsWith(".")) {
+    const dots = spec.length - spec.replace(/^\.+/, "").length;
+    const rest = spec.slice(dots).replaceAll(".", "/");
+    return normpath(`${directory}/${"../".repeat(dots - 1)}${rest}`);
+  }
+  return normpath(`${directory}/${spec}`);
+}
+
+/**
+ * Follow an import rule's field steps from an import node to the nodes that hold its module specifiers.
+ *
+ * @param rule (ImportRule): the import table entry.
+ * @param node (Node): the import node.
+ * @return (Node[]): the specifier nodes, in order.
+ */
+function importNodes(rule: ImportRule, node: Node): Node[] {
+  let current = [node];
+  for (const step of rule.steps ?? []) {
+    current = current.flatMap((cur) =>
+      cur.childrenForFieldName(step.field!).filter((child): child is Node => child !== null),
+    );
+  }
+  return current.map((n) => {
+    const field = own(rule.unwrap, n.type);
+    return field !== undefined ? (n.childForFieldName(field) ?? n) : n;
+  });
+}
+
+/**
+ * List the lines that hold a syntax error or a missing node, at most twenty per file.
+ *
+ * @param root (Node): the root node of a tree that has errors.
+ * @param path (string): the file's source id.
+ * @return (CodeNotice[]): one notice per line, in line order.
+ */
+function syntaxErrors(root: Node, path: string): CodeNotice[] {
+  const notices: CodeNotice[] = [];
+  const lines = new Set<number>();
+  const pending = [root];
+  while (pending.length && notices.length < FILE_NOTICES) {
+    const node = pending.pop()!;
+    if (node.isError || node.isMissing) {
+      const line = node.startPosition.row + 1;
+      if (!lines.has(line)) {
+        lines.add(line);
+        const what = node.isError ? "a syntax error" : `a missing ${node.type}`;
+        notices.push({ path, line, code: "syntax_error", message: `line ${line} has ${what}` });
+      }
+      continue;
+    }
+    pending.push(
+      ...children(node)
+        .filter((child) => child.hasError || child.isMissing)
+        .reverse(),
+    );
+  }
+  return notices.sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
+}
+
+/**
+ * The directory part of a slash-separated path, "" for a bare file name.
+ *
+ * @param path (string): the path.
+ * @return (string): the directory.
+ */
+function dirname(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash < 0 ? "" : path.slice(0, slash);
+}
+
+/**
+ * Parse one source file into its declarations, module references, call sites, and syntax notices.
  *
  * @param source (SourceFile): the file, with its language and text.
  * @return (Promise<FileModel>): the parsed file; throws when the parser returns no tree.
@@ -268,33 +420,94 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
   const tree = parser.parse(source.text);
   try {
     if (tree === null) throw new Error("the parser returned no tree");
-    const model: FileModel = { source, lines: text.lineStarts.length, declarations: [] };
-    const nodes = query
-      .captures(tree.rootNode)
-      .map((capture) => capture.node)
-      .sort((a, b) => a.startIndex - b.startIndex || b.endIndex - a.endIndex || comparePy(a.type, b.type));
+    const model: FileModel = {
+      source,
+      lines: text.lineStarts.length,
+      declarations: [],
+      modules: [],
+      calls: [],
+      notices: [],
+    };
+    const root = tree.rootNode;
+    if (root.hasError) model.notices.push(...syntaxErrors(root, source.source_id));
+    const roles = new Map<number, [Node, Set<string>]>();
+    for (const capture of query.captures(root)) {
+      let entry = roles.get(capture.node.id);
+      if (entry === undefined) {
+        entry = [capture.node, new Set()];
+        roles.set(capture.node.id, entry);
+      }
+      entry[1].add(capture.name);
+    }
+    const ordered = [...roles.values()].sort(
+      ([a], [b]) => a.startIndex - b.startIndex || b.endIndex - a.endIndex || comparePy(a.type, b.type),
+    );
+    const directory = dirname(source.path);
+    const relative = t.relative !== undefined ? new RegExp(t.relative, "u") : null;
+    const require = t.require;
+    const module = (raw: string, rel: boolean, node: Node): boolean => {
+      const spec = specifier(raw);
+      if (spec) {
+        model.modules.push({
+          specifier: spec,
+          module: moduleName(directory, spec, rel),
+          relative: rel,
+          span: text.span(node),
+          excerpt: head(text.node(node), LIMITS.import),
+        });
+      }
+      return spec !== "";
+    };
     const stack: [number, number][] = [];
-    for (const node of nodes) {
+    for (const [node, kinds] of ordered) {
       while (stack.length && stack[stack.length - 1]![1] <= node.startIndex) stack.pop();
       const parent = stack.length ? stack[stack.length - 1]![0] : null;
-      const declared = declaration(t, node);
-      if (declared === null || declared[1] === null) continue;
-      let kind = declared[0];
-      const name = clean(text.node(declared[1]), LIMITS.callee);
-      if (!name) continue;
-      const owner = parent !== null ? model.declarations[parent]! : null;
-      if (kind === "function" && owner !== null && METHOD_OWNERS.has(owner.kind)) kind = "method";
-      const body = text.node(node);
-      model.declarations.push({
-        kind,
-        name,
-        qualified: owner !== null ? `${owner.qualified}.${name}` : name,
-        parent,
-        span: text.span(node),
-        signature: head(body.split("\n", 1)[0]!.replace(TRAILING_WS, ""), LIMITS.signature),
-        excerpt: head(body, LIMITS.declaration),
-      });
-      stack.push([model.declarations.length - 1, node.endIndex]);
+      const declared = kinds.has("decl") ? declaration(t, node) : null;
+      if (declared !== null && declared[1] !== null) {
+        let kind = declared[0];
+        const name = clean(text.node(declared[1]), LIMITS.callee);
+        if (name) {
+          const owner = parent !== null ? model.declarations[parent]! : null;
+          if (kind === "function" && owner !== null && METHOD_OWNERS.has(owner.kind)) kind = "method";
+          const body = text.node(node);
+          model.declarations.push({
+            kind,
+            name,
+            qualified: owner !== null ? `${owner.qualified}.${name}` : name,
+            parent,
+            span: text.span(node),
+            signature: head(body.split("\n", 1)[0]!.replace(TRAILING_WS, ""), LIMITS.signature),
+            excerpt: head(body, LIMITS.declaration),
+          });
+          stack.push([model.declarations.length - 1, node.endIndex]);
+          continue;
+        }
+      }
+      if (kinds.has("call")) {
+        const called = clean(callee(own(t.calls, node.type) ?? null, node, text), LIMITS.callee);
+        if (!called) continue;
+        const forced = require !== undefined ? own(require.callees, called) : undefined;
+        if (require !== undefined && forced !== undefined) {
+          let arg = node.childForFieldName(require.argument) ?? firstOf(node, [require.argument]);
+          if (arg !== null && !require.types.includes(arg.type)) arg = namedChildren(arg)[0] ?? null;
+          if (arg !== null && require.types.includes(arg.type)) {
+            const raw = text.node(arg);
+            if (module(raw, forced || relative?.test(raw) === true, node)) continue;
+          }
+        }
+        model.calls.push({
+          callee: called,
+          caller: parent,
+          span: text.span(node),
+          excerpt: head(text.node(node), LIMITS.call),
+        });
+      }
+      if (kinds.has("import")) {
+        for (const named of importNodes(own(t.imports, node.type)!, node)) {
+          const raw = text.node(named);
+          module(raw, relative?.test(pyStrip(raw)) === true, node);
+        }
+      }
     }
     return model;
   } finally {

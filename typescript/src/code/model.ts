@@ -1,3 +1,5 @@
+import type { CodeNotice } from "../models.js";
+
 export interface Span {
   start: number;
   end: number;
@@ -17,6 +19,21 @@ export interface Declaration {
   excerpt: string;
 }
 
+export interface ModuleRef {
+  specifier: string;
+  module: string;
+  relative: boolean;
+  span: Span;
+  excerpt: string;
+}
+
+export interface CallSite {
+  callee: string;
+  caller: number | null;
+  span: Span;
+  excerpt: string;
+}
+
 export interface SourceFile {
   root: number;
   path: string;
@@ -29,4 +46,7 @@ export interface FileModel {
   source: SourceFile;
   lines: number;
   declarations: Declaration[];
+  modules: ModuleRef[];
+  calls: CallSite[];
+  notices: CodeNotice[];
 }
