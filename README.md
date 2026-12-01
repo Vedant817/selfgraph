@@ -25,13 +25,14 @@
 - **Light by default, powerful on request.** One `level` option moves every capability from free and deterministic to LLM-backed.
 - **Knows when it has no answer.** An LLM-free answerability check, readiness lint, and certified facts tell an agent what the graph holds.
 - **No vector store.** Retrieval walks the graph from keyword matches and returns the source passages. Embeddings are optional.
+- **Code too.** `graph.code.index` puts a codebase in the graph: files, declarations, imports, and the calls it can resolve, each cited by file and line.
 - **SDK, CLI, and MCP server** over the same graph, in Python and TypeScript.
 
 ## Install
 
 ```bash
 pip install selfgraph            # Neo4j, Memgraph, and HydraDB
-pip install "selfgraph[all]"     # plus LLM extraction, Kuzu, FalkorDB, spaCy, tiktoken, and MCP
+pip install "selfgraph[all]"     # plus LLM extraction, Kuzu, FalkorDB, spaCy, tiktoken, MCP, and code parsing
 ```
 
 Every extra is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
@@ -198,6 +199,7 @@ selfgraph --store neo4j --uri bolt://localhost:7687 retrieve "who runs Acme" --c
 - [Ontology](https://github.com/hydra-db/selfgraph/blob/main/docs/ontology.md): terms, synonyms, grounding a question, drafts from table metadata
 - [Entity resolution](https://github.com/hydra-db/selfgraph/blob/main/docs/resolution.md): merging duplicates
 - [Resources](https://github.com/hydra-db/selfgraph/blob/main/docs/resources.md): entities, relations, preferences, decisions, ids
+- [Code](https://github.com/hydra-db/selfgraph/blob/main/docs/code.md): indexing a codebase, call resolution, and its accuracy
 - [Retrieval](https://github.com/hydra-db/selfgraph/blob/main/docs/retrieval.md) and [maintenance](https://github.com/hydra-db/selfgraph/blob/main/docs/maintenance.md)
 - [Answering safely](https://github.com/hydra-db/selfgraph/blob/main/docs/trust.md): readiness, answerability, hubs, certified facts
 - [Backends](https://github.com/hydra-db/selfgraph/blob/main/docs/backends.md), [CLI](https://github.com/hydra-db/selfgraph/blob/main/docs/cli.md), [MCP](https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md), [errors](https://github.com/hydra-db/selfgraph/blob/main/docs/errors.md), [TypeScript](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md)

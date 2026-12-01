@@ -1,7 +1,8 @@
 # Code
 
 `graph.code.index` parses a codebase into a graph of files, declarations, module
-references, and call sites, and writes it through the normal insert path. Every
+references, and call sites, links each call, import, and base type whose target
+it can settle, and writes it through the normal insert path. Every
 fact carries evidence that quotes the lines it came from, so an answer can cite a
 file and a line. Read the graph back with the usual tools: `retrieve`,
 `neighbors`, `find_path`, `entities`, `relations`, and raw Cypher.
@@ -173,6 +174,27 @@ A call on another call's result, such as `make().render()` or
 `return M`, exposes the functions defined on it, so `util.helper()` after
 `local util = require("util")` reaches `M.helper`.
 
+## Accuracy
+
+[`benchmarks/code`](../benchmarks/code/README.md) compares the `CALLS` and
+`CONSTRUCTS` edges with a reference resolver at each call site: Jedi for Python
+and the TypeScript type checker for TypeScript and JavaScript. Measured on
+2026-12-01, at each call whose target the reference finds inside the root:
+
+| Root | Precision | Recall |
+|------|-----------|--------|
+| `src/selfgraph` | 100.0% | 99.7% |
+| `typescript/src` | 100.0% | 95.4% |
+| requests (`src/requests`) | 100.0% | 99.6% |
+| ky | 100.0% | 96.6% |
+
+Precision counts the calls both resolvers answer, and no root has a
+disagreement. Counting every call SelfGraph links but the reference does not as
+wrong gives 99.5%, 100.0%, 93.8%, and 100.0%; most of those are aliases the
+reference does not follow. The calls left unresolved go through objects built at
+run time, untyped parameters, or classes built by a function call. The
+benchmark's README has the method and the commits measured.
+
 ## Ids
 
 Ids follow the usual [id rules](resources.md#ids): they are canonical, so they are
@@ -299,10 +321,14 @@ Install `web-tree-sitter` and the grammar packages for your languages at the
 versions above, for example:
 
 ```bash
-npm install web-tree-sitter@0.25.10 tree-sitter-typescript@0.23.2 tree-sitter-go@0.25.0
+npm install web-tree-sitter@0.25.10 tree-sitter-typescript@0.23.2 tree-sitter-javascript@0.25.0
 ```
 
-A missing grammar package skips its files as `grammar_missing`. Each grammar
+A missing grammar package skips its files as `grammar_missing`. Resolving
+TypeScript and TSX also reads the scope queries the JavaScript grammar package
+ships, so install `tree-sitter-javascript` alongside `tree-sitter-typescript`;
+without it, TypeScript files are still indexed but fewer of their calls resolve.
+Each grammar
 package also carries a native Node binding that SelfGraph does not use. The
 Elixir and Solidity packages declare the native `tree-sitter` package as a
 required peer, which npm then tries to build. If it fails, add this to your
@@ -311,3 +337,65 @@ required peer, which npm then tries to build. If it fails, add this to your
 ```json
 "overrides": { "tree-sitter": "npm:web-tree-sitter@0.25.10" }
 ```
+
+## For contributors
+
+The language tables live in `src/selfgraph/code/languages.json`, which the
+Python package loads and the TypeScript build bundles. For each language it
+names the grammar packages, the node types that declare something and the kind
+each declares, the node types that are calls, how to read a module name out of
+each import, and the `resolve` entry. Change a grammar version there, in
+`pyproject.toml`, and in `typescript/package.json` together, and run the
+conformance test.
+
+A run has the same steps in both SDKs:
+
+1. Walk the roots (`_files.py`, `files.ts`) and parse each file (`_parse.py`,
+   `parse.ts`) into a `ProjectModel` (`_model.py`, `model.ts`): per file its
+   declarations with their parent and owner type, its module references, its
+   call sites with the callee as written and the caller, and the scopes and
+   bindings its resolution queries capture. Python parses in a thread pool of up
+   to four workers.
+2. Give every file, declaration, module, and call site its id (`assign_ids` in
+   `_facts.py`, `facts.ts`).
+3. Call `resolve(project)` (`_resolve.py`, `resolve.ts`), which returns
+   `ResolvedEdge`s: a source id, the two entity ids, a relation type, a span, a
+   quote, and how it was resolved.
+4. Turn each file and its edges into facts (`file_facts`) and write the files
+   whose digest changed (`_index.py`, `index.ts`). An edge counts toward the
+   digest of the file whose source id it names, so a file is written again when
+   an edge it states changes.
+
+Resolution is declarative. Each language's `resolve` entry lists the tree-sitter
+queries it runs: a grammar package's own `locals.scm` or `tags.scm`, written
+`"javascript/locals.scm"` and read from the installed package, and the
+repository's queries in `src/selfgraph/code/queries/<name>.scm`, which both SDKs
+load. The resolver reads these captures:
+
+| Capture | Meaning |
+|---------|---------|
+| `@local.scope` | A node that opens a scope. |
+| `@local.definition` | A name bound in the innermost scope, with `@local.type` for its declared type and `@local.value` for the expression it holds. `.field` binds an attribute of the enclosing class, `.loop` an element of `@local.value`, `.enter` what a context manager yields. |
+| `@import.module` | An import's module, with `@import.name` for the member it imports, `@local.definition.import` or `@import.default` for the local name, `@import.star` for a wildcard, and `@import.reexport` on a statement that re-exports. |
+| `@local.base` | A base type of the enclosing class, or of `@local.owner`. The grammars' own `@reference.class`, `@reference.implementation`, and `@reference.interface` captures on nodes that are not calls count too. |
+| `@local.return`, `@local.result` | A function's declared return type, with the function as `@local.owner`, and a returned expression. |
+| `@export.default`, `@export.table` | The name a JavaScript module exports as default, and the table a Lua module returns. |
+
+The rest of the entry is data: the receiver words (`self`, `super`), the callee
+separators (`split`), whether a call without a receiver reaches the class's
+members (`implicit`), whether methods see class-level names
+(`private_class_scope`), the package scope (`package`), constructor members
+(`constructors`), and under `modules` how an import maps to files: its
+`separator`, the `suffixes` to try, where to `search`, `relative` dots,
+`directory` packages, `anchors` such as `crate`, and the project `configs` it
+reads. The resolver is one generic function per SDK over these captures and this
+table, so a language gains resolution by adding queries and data. It must stay
+deterministic and identical in both SDKs, and must never pick a target by a
+name's spelling.
+
+The tests are `tests/test_code*.py` and `typescript/test/code*.test.ts`, on the
+sources in `tests/fixtures/code` and `tests/fixtures/code-resolve`. The `code`
+and `code_resolve` conformance cases index those folders with both SDKs and
+compare the graphs. Run the benchmark before and after a resolver change: it
+should not add a disagreement, and the examples it prints show which calls to
+look at.
