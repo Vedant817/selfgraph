@@ -7,7 +7,7 @@
 | [`decay`](#decay) | Scores how relevant each entity and relation still is. |
 | [`prune`](#prune) | Removes what falls below a bar. |
 | [`dedupe_relations`](#dedupe_relations) | Merges duplicate relations. |
-| [`rename_type`](#rename_type) | Renames an entity type and moves its ids. |
+| [`rename_type`](#rename_type) | Renames an entity or relation type and moves its ids. |
 | [`duplicate_entities`](#duplicate_entities) | Lists entities that name the same thing. Read only. |
 
 Nothing runs on its own. The first four are dry runs by default. Pass
@@ -172,12 +172,19 @@ A new id that is already stored is a conflict: the dry run lists it in
 `conflicts`, and the apply raises `ConflictError` before writing anything. A
 rename that changes only letter case keeps every id.
 
-`new` follows the rules of an entity type. With a schema, an alias becomes its
-type name, and a type the schema does not declare adds an
-`unknown_entity_type` warning, or fails with `schema_violation` in strict
-mode. The `RenameTypeResult` counts the `entities`, `relations`, `preferences`,
-and `decisions` that move, lists `conflicts` and `warnings`, and once applied
-logs one INFO line.
+`rename_type(old, new, kind="relation")` renames a relation type instead.
+Every version of every relation of type `old`, matched after normalizing it
+like any relation type, takes type `new`. A derived relation id is derived
+again and an explicit one is kept; evidence, decision steps, and the relations
+each one retired follow the new id. A new id that is already stored is a
+conflict, as for entities.
+
+`new` follows the rules of an entity or relation type. With a schema, an alias
+becomes its type name, and a type the schema does not declare adds an
+`unknown_entity_type` or `unknown_relation_type` warning, or fails with
+`schema_violation` in strict mode. The `RenameTypeResult` counts the
+`entities`, `relations`, `preferences`, and `decisions` that move, lists
+`conflicts` and `warnings`, and once applied logs one INFO line.
 
 ## duplicate_entities
 
@@ -245,10 +252,12 @@ selfgraph maintenance prune --older-than 2025-01-01 --relation-type VISITED
 selfgraph maintenance prune --min-relevance 0.05 --apply
 selfgraph maintenance dedupe-relations --apply
 selfgraph maintenance rename-type Company Organization --apply
+selfgraph maintenance rename-type WORKS_AT EMPLOYED_BY --relation --apply
 selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit 20
 ```
 
-- The CLI writes only with `--apply`. `decay` also takes `--now`.
+- The CLI writes only with `--apply`. `decay` also takes `--now`, and
+  `rename-type` takes `--relation` for `kind="relation"`.
 - The MCP tools `maintenance_decay`, `maintenance_prune`,
   `maintenance_dedupe_relations`, and `maintenance_rename_type` take the same
   arguments, with `dry_run` defaulting to true. The read-only `maintenance_duplicate_entities` takes `type`, `threshold`,
@@ -259,6 +268,6 @@ selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit
 await graph.maintenance.decay({ half_life_days: 30, dry_run: false });
 await graph.maintenance.prune({ older_than: "2025-01-01", dry_run: false });
 await graph.maintenance.dedupeRelations({ dry_run: false });
-await graph.maintenance.renameType("Company", "Organization", { dry_run: false });
+await graph.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation", dry_run: false });
 await graph.maintenance.duplicateEntities({ type: "Company", threshold: 0.95 });
 ```

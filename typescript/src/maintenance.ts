@@ -610,6 +610,51 @@ export async function renameEntityType(
 }
 
 /**
+ * Give every relation of one type, with every version, a new type, deriving its id again when it was derived.
+ *
+ * Evidence, decision steps, and the relations each one retired follow the new ids. Nothing is written when a new id is already stored.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param old (string): the relation type to rename, in any spelling normalizeRelType accepts.
+ * @param type (string): the new relation type, already normalized and validated.
+ * @param apply (boolean): write the rename; false only plans it.
+ * @return (RenameTypeResult): what moves, and the new ids already stored; throws ConflictError on apply when any is.
+ */
+export async function renameRelationType(
+  runner: GraphPrimitives,
+  ns: string,
+  old: string,
+  type: string,
+  apply: boolean,
+): Promise<RenameTypeResult> {
+  const rtype = normalizeRelType(old);
+  const edges = await ops.allEdges(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY, type: rtype });
+  const sources = [...new Set(edges.map((e) => e.from_id))].sort(comparePy);
+  await ops.lockNodes(runner, ns, L_ENTITY, apply ? sources : []);
+  const rids = relationIds(edges, new Map(), type);
+  const changed = [...rids].filter(([rid, nid]) => rid !== nid).map(([rid]) => rid);
+  const tids = await ops.tracesTouchingRelations(runner, ns, changed);
+  const conflicts = new Set<string>();
+  for (const rid of changed) if (await ops.relationExists(runner, ns, rids.get(rid)!)) conflicts.add(rids.get(rid)!);
+  const result: RenameTypeResult = {
+    dry_run: !apply,
+    old: rtype,
+    new: type,
+    entities: 0,
+    relations: rids.size,
+    preferences: 0,
+    decisions: tids.size,
+    conflicts: [...conflicts].sort(comparePy),
+    warnings: [],
+  };
+  if (!apply) return result;
+  if (result.conflicts.length) throw new ConflictError("Relation", result.conflicts[0]!);
+  await ops.repointSteps(runner, ns, tids.keys(), await moveRelations(runner, ns, edges, new Map(), type));
+  return result;
+}
+
+/**
  * Find what makes a graph a weak source of answers, without changing it.
  *
  * orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not declare. unresolved_placeholder: a placeholder entity that no insert has filled in yet.

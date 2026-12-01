@@ -1135,11 +1135,16 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
   mt.command("rename-type")
-    .description("rename an entity type and move its ids; prints the plan unless --apply")
-    .argument("<old>", "the entity type to rename")
-    .argument("<new>", "the new entity type")
+    .description("rename an entity or relation type; prints the plan unless --apply")
+    .argument("<old>", "the type to rename")
+    .argument("<new>", "the new type")
+    .option("--relation", "rename a relation type instead of an entity type", false)
     .option("--apply", "rename what the plan lists", false)
-    .action((old, type, o, cmd) => emit(cmd, (g) => g.maintenance.renameType(old, type, { dry_run: !o.apply })));
+    .action((old, type, o, cmd) =>
+      emit(cmd, (g) =>
+        g.maintenance.renameType(old, type, { kind: o.relation ? "relation" : "entity", dry_run: !o.apply }),
+      ),
+    );
   mt.command("duplicate-entities")
     .description("list groups of entities the default resolver would merge")
     .option("--type <type>", "only entities of this type and the types it may merge with")

@@ -3754,6 +3754,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   await g.entities.create("Ann", "Employer");
   const plan = await g.maintenance.renameType("company", "Employer");
   const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const relation = await g.maintenance.renameType("works at", "employed_by", { kind: "relation", dry_run: false });
   const edges = [];
   for (const label of ["Entity", "Profile", "DecisionTrace"])
     edges.push(await graph.store.matchEdges(ns, { from_label: label }));
@@ -3763,12 +3764,14 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   return toJsonable({
     plan,
     done,
+    relation,
     edges,
     nodes,
     errors: [
       await errorOf(() => g.maintenance.renameType("Person", "Employer", { dry_run: false })),
       await errorOf(() => g.maintenance.renameType("Person", "Relation")),
       await errorOf(() => g.maintenance.renameType("Person", " ")),
+      await errorOf(() => g.maintenance.renameType("LIKES", "X", { kind: "edge" as never })),
     ],
   });
 }

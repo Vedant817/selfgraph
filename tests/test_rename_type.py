@@ -5,6 +5,43 @@ from selfgraph import ConflictError, EvidenceInput, ValidationError
 from selfgraph.ids import decision_id, preference_id, relation_id
 
 
+def test_rename_relation_type_keeps_versions_evidence_steps_and_retirements(capsys):
+    g = employment_graph("rn", contradiction="supersede")
+    first = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", evidence=[EvidenceInput(source_id="s1")]))
+    run(g.relations.update(first.id, set_properties={"role": "dev"}))
+    run(g.relations.create("person:ann", "WORKS_AT", "company:globex"))
+    run(g.decisions.create("Join", steps=[first.id]))
+    plan = run(g.maintenance.rename_type("works at", "employed_by", kind="relation"))
+    assert (plan.old, plan.new, plan.entities, plan.relations, plan.decisions) == ("WORKS_AT", "EMPLOYED_BY", 0, 2, 1)
+    assert [w.code for w in plan.warnings] == ["unknown_relation_type"] and plan.conflicts == []
+    assert run(g.maintenance.rename_type("WORKS_AT", "EMPLOYED_BY", kind="relation", dry_run=False)).relations == 2
+    assert run(g.relations.get(first.id)) is None
+    moved = relation_id("person:ann", "EMPLOYED_BY", "company:acme")
+    versions = run(g.relations.versions(moved, newest_first=False))
+    assert [(v.type, v.revision, v.properties) for v in versions] == [
+        ("EMPLOYED_BY", 1, {}),
+        ("EMPLOYED_BY", 2, {"role": "dev"}),
+    ]
+    assert versions[-1].invalidated_by == relation_id("person:ann", "EMPLOYED_BY", "company:globex")
+    assert [e.source_id for e in run(g.relations.evidence(moved)).items] == ["s1"]
+    assert [s.relation_id for s in run(g.decisions.list()).items[0].steps] == [moved]
+
+    run(g.relations.create("person:ann", "LIKES", "company:acme"))
+    run(g.relations.create("person:ann", "ENJOYS", "company:acme"))
+    taken = relation_id("person:ann", "ENJOYS", "company:acme")
+    assert cli(g, ["maintenance", "rename-type", "likes", "enjoys", "--relation"], capsys)["conflicts"] == [taken]
+    with pytest.raises(ConflictError, match=taken):
+        run(g.maintenance.rename_type("LIKES", "ENJOYS", kind="relation", dry_run=False))
+    for kind, new in (("relation", "prefers"), ("edge", "X")):
+        with pytest.raises(ValidationError):
+            run(g.maintenance.rename_type("LIKES", new, kind=kind))
+    with mcp_session("rn") as srv:
+        run(srv.create_entity("Ann", "Person"))
+        run(srv.create_relation("person:ann", "KNOWS", "person:ann"))
+        assert run(srv.maintenance_rename_type("knows", "MET", kind="relation", dry_run=False))["relations"] == 1
+        assert run(srv.get_relation(relation_id("person:ann", "MET", "person:ann")))["type"] == "MET"
+
+
 def _staffed():
     g = employment_graph("rn", contradiction="supersede")
     run(g.entities.create("Initech", "Startup"))
