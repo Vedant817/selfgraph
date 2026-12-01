@@ -342,6 +342,44 @@ These apply to the CLI and the MCP server. `SelfGraph.connect(schema=...)` and
 `from_env` accept a file path or the schema itself. `selfgraph schema` prints the
 active schema, and the MCP `get_schema` tool returns it.
 
+## Suggesting a schema from the graph
+
+`suggest_schema` drafts a schema from what a namespace already stores, so a graph
+built without one can adopt one. It reads every entity and current relation a
+page at a time, writes nothing, and calls no LLM.
+
+```python
+draft = await graph.suggest_schema()                  # TypeScript: await graph.suggestSchema()
+missing = await graph.suggest_schema(extend=True)     # { extend: true }
+common = await graph.suggest_schema(min_count=3)      # { min_count: 3 }
+```
+
+- **Entity types.** Every stored type, with each property that holds a non-null
+  value. Types that differ only in letter case are one type, named by the
+  spelling most entities use. Placeholders are left out.
+- **Property types.** `boolean`, `integer`, `float`, `datetime` (ISO 8601 text),
+  `string`, or `json` (lists and objects). Integers mixed with floats give
+  `float`, dates mixed with other text give `string`, and any other mix gives
+  `json`, so every stored value checks against the suggestion. A property is
+  `required` when every entity of the type holds it.
+- **Relation types.** Every current relation type, with the `from` and `to`
+  types seen and its own properties, inferred the same way.
+- **`min_count`** (default 1) leaves out types, relation types, and properties
+  seen on fewer items. A type left out is also left out of endpoint lists.
+- **`extend=True`** needs a graph schema (else `schema_required`) and returns
+  only what it does not declare yet. Stored types are first renamed to the
+  schema's names and aliases. A declared type lists only its new properties,
+  inherited ones counting as declared. A declared relation type lists only new
+  endpoint types (none where its endpoint lists no types) and new properties. A
+  declared type that a new endpoint names appears with no properties, so the
+  result is itself a valid schema.
+- Every list is in name order.
+
+The CLI is `selfgraph schema suggest [--extend] [--min-count N] [--format
+selfgraph|neo4j]`, and the read-only MCP tool is `suggest_schema` with
+`extend`, `min_count`, and `format`. `neo4j` prints a
+[Neo4j graph schema](#neo4j-graph-schema-interop).
+
 ## Neo4j graph schema interop
 
 SelfGraph reads and writes the Neo4j graph schema JSON used by

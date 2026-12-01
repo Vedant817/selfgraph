@@ -87,7 +87,8 @@ _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "n
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
-schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology"""
+schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology
+schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types"""
 _USAGE_CODES = frozenset(
     {
         "invalid_argument",
@@ -418,6 +419,17 @@ async def _schema_export(graph, args):
     if graph.schema is None:
         raise ValidationError(f"no schema to export; {_NO_SCHEMA}", code="schema_required")
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
+
+
+async def _schema_suggest(graph, args):
+    """Suggest a schema from the stored types, as SelfGraph or Neo4j graph schema JSON.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): extend, min_count, and format.
+    @return (Schema | dict): the suggested schema, or its Neo4j rendering.
+    """
+    schema = await graph.suggest_schema(extend=args.extend, min_count=args.min_count)
+    return schema.to_neo4j_ontology() if args.format == "neo4j" else schema
 
 
 _WRITE_ERRORS = {
@@ -823,6 +835,11 @@ def build_parser() -> argparse.ArgumentParser:
     se = sca.add_parser("export", help="print the active schema (--schema) as a Neo4j graph schema or Ossie ontology")
     se.add_argument("--to", dest="target", choices=["neo4j", "ossie"], default="neo4j", help="the target format")
     se.set_defaults(func=_schema_export)
+    ss = sca.add_parser("suggest", help="suggest a schema from the types, properties, and endpoints stored")
+    ss.add_argument("--extend", action="store_true", help="print only what the active schema (--schema) lacks")
+    ss.add_argument("--min-count", type=int, default=1, help="fewest items a type or property needs (default 1)")
+    ss.add_argument("--format", choices=["selfgraph", "neo4j"], default="selfgraph", help="the output format")
+    ss.set_defaults(func=_schema_suggest)
 
     sub.add_parser(
         "readiness", help="check the store is reachable and the namespace holds data, with counts and lint"

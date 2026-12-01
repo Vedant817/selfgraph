@@ -14,6 +14,7 @@ export {
   type DiffOptions,
   SelfGraph,
   type SelfGraphOptions,
+  type SuggestSchemaOptions,
 } from "./client.js";
 export type { Code, CodeIndexOptions } from "./code/index.js";
 export { neighborsDot, neighborsMermaid } from "./diagram.js";

@@ -78,6 +78,7 @@ from .schema import (
     require_contradiction_mode,
     require_schema_for_mode,
     require_schema_mode,
+    suggest_from_graph,
 )
 
 __all__ = ["SelfGraph"]
@@ -638,6 +639,29 @@ class SelfGraph:
         except StoreError as exc:
             return Readiness(ready=False, reachable=False, error=str(exc), **fields)
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
+
+    async def suggest_schema(self, *, extend: bool = False, min_count: int = 1) -> Schema:
+        """Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+
+        Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as
+        its values need, and required when every entity of the type holds it. Each relation type gets the from and
+        to types seen. Placeholders are left out. Nothing is written.
+
+        @param extend (bool): return only what the graph schema does not declare yet: new types, relation types,
+            endpoint types, and properties. Needs a graph schema.
+        @param min_count (int): the fewest entities, relations, or values a type or property needs, at least 1.
+        @return (Schema): the suggested schema, every list in name order.
+        """
+        _ops._require_bool("extend", extend)
+        _ops._require_int("min_count", min_count)
+        if min_count < 1:
+            raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
+        if extend and self._schema is None:
+            raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
+        reader = await self._reader()
+        entities = await scan_entities(reader, self.namespace)
+        relations = await scan_relations(reader, self.namespace)
+        return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
 
     async def namespaces(self) -> list[NamespaceInfo]:
         """List every namespace in the store that holds entities, sources, or decisions, not only this graph's.

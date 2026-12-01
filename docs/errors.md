@@ -98,9 +98,9 @@ The `embeddings` seeds tier needs an embedder. Pass one with the SDK's
 
 #### `schema_required`
 
-Strict schema mode, or exporting the schema, needs a schema. Pass one: the
-`schema` option, or `--schema`. Do not switch to schema mode `warn` unless the
-user asks.
+Strict schema mode, exporting the schema, or suggesting what it lacks needs a
+schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema
+mode `warn` unless the user asks.
 
 #### `schema_violation`
 

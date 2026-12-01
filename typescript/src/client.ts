@@ -64,6 +64,7 @@ import {
   requireSchemaMode,
   type Schema,
   type SchemaMode,
+  suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
 import { clamp, type ExtractionTier, type Level, PRESETS, requireLevel, requireTier, type SeedTier } from "./tiers.js";
@@ -72,6 +73,7 @@ import {
   isRelativeTime,
   keysOf,
   parseTime,
+  requireBool,
   requireInt,
   requireJsonMapping,
   requireList,
@@ -95,6 +97,13 @@ export interface DiffOptions {
 
 const DIFF_KEYS = keysOf<DiffOptions>({ entity: true, cursor: true, limit: true });
 const ANSWERABLE_KEYS = keysOf<CheckAnswerableOptions>({ terms: true, as_of: true, known_at: true, depth: true });
+
+export interface SuggestSchemaOptions {
+  extend?: boolean;
+  min_count?: number;
+}
+
+const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true });
 
 export interface SelfGraphOptions {
   llm?: LLMArg;
@@ -427,6 +436,29 @@ export class SelfGraph {
       counts,
       lint,
     };
+  }
+
+  /**
+   * Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+   *
+   * Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as its values need, and required when every entity of the type holds it. Each relation type gets the from and to types seen. Placeholders are left out. Nothing is written.
+   *
+   * @param options (SuggestSchemaOptions): extend returns only what the graph schema does not declare yet (new types, relation types, endpoint types, and properties) and needs a graph schema; min_count, at least 1, is the fewest entities, relations, or values a type or property needs.
+   * @return (ParsedSchema): the suggested schema, every list in name order.
+   */
+  async suggestSchema(options: SuggestSchemaOptions = {}): Promise<ParsedSchema> {
+    checkOptions("suggest_schema", options, SUGGEST_KEYS);
+    const extend = options.extend ?? false;
+    const minCount = options.min_count ?? 1;
+    requireBool("extend", extend);
+    requireInt("min_count", minCount);
+    if (minCount < 1) throw new ValidationError(`min_count must be >= 1, got ${minCount}`, { field: "min_count" });
+    if (extend && this.schema === null) {
+      throw new ValidationError("extend needs a graph schema to compare against", { code: "schema_required" });
+    }
+    return this.graph.read(async (store, ns) =>
+      suggestFromGraph(await scanEntities(store, ns), await scanRelations(store, ns), this.schema, extend, minCount),
+    );
   }
 
   /**
