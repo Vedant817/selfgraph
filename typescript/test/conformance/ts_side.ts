@@ -28,6 +28,7 @@ import type {
   EntityMatch,
   Evidence,
   GraphStore,
+  ImpactResult,
   NeighborsResult,
   Page,
   PathResult,
@@ -3153,6 +3154,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
+  out.code_impact = await codeImpact(graph);
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
@@ -3785,6 +3787,58 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.neighbors("thing:a", { types: [] })),
       await errorOf(() => g.neighbors("thing:a", { limit: 0 })),
       await errorOf(() => g.neighbors("nocolon")),
+    ],
+  });
+}
+
+/**
+ * Follow calls transitively in both directions with ties, types, a depth, a limit, as_of, and a deleted entity.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each walk's entities, distances, and via relations, one full result, and the errors.
+ */
+async function codeImpact(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_impact` });
+  const calls = [
+    ["ab", "CALLS", "2020"],
+    ["bc", "CALLS", "2020"],
+    ["cd", "CALLS", "2020"],
+    ["de", "CALLS", "2020"],
+    ["ef", "CONSTRUCTS", "2020"],
+    ["ac", "CALLS", "2031"],
+    ["ga", "USES", "2020"],
+    ["fx", "CALLS", "2020"],
+  ] as const;
+  const relations = calls.map(([pair, rtype, year]) => ({
+    id: `relation:${pair}`,
+    from_entity: `function:${pair[0]}`,
+    type: rtype,
+    to_entity: `function:${pair[1]}`,
+    event_time: `${year}-01-01`,
+  }));
+  await g.insert.facts({ entities: [..."abcdefgx"].map((name) => ({ type: "Function", name })), relations });
+  await g.entities.delete("function:x");
+  const walk = (result: ImpactResult) => [
+    ...result.reached.map((r) => [r.entity.id, r.distance, r.via.id]),
+    result.truncated,
+  ];
+  return toJsonable({
+    walks: [
+      walk(await g.code.impact("function:f")),
+      walk(await g.code.impact("function:a", { direction: "out" })),
+      walk(await g.code.impact("function:c", { types: ["uses", "Calls"] })),
+      walk(await g.code.impact("function:a", { direction: "out", max_depth: 2 })),
+      walk(await g.code.impact("function:a", { direction: "out", limit: 3 })),
+      walk(await g.code.impact("function:a", { direction: "out", as_of: "2025-01-01" })),
+    ],
+    full: await g.code.impact("Function:E", { max_depth: 1 }),
+    errors: [
+      await errorOf(() => g.code.impact("function:x")),
+      await errorOf(() => g.code.impact("function:a", { direction: "both" as "in" })),
+      await errorOf(() => g.code.impact("function:a", { max_depth: 0 })),
+      await errorOf(() => g.code.impact("function:a", { limit: 0 })),
+      await errorOf(() => g.code.impact("function:a", { types: [] })),
+      await errorOf(() => g.code.impact("nocolon")),
     ],
   });
 }

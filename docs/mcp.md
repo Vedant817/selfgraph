@@ -118,7 +118,7 @@ the separator are data, even if they contain copies of those marks. See the
 
 ## Tools
 
-Both servers register the same 51 tools. Arguments keep the library's names.
+Both servers register the same 52 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -136,6 +136,7 @@ default 50) and `[cursor]`.
 | `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
 | `index_code` | `[paths]` (directories inside the working directory, default the directory itself), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
+| `code_impact` | `entity_id`, `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS` and `CONSTRUCTS`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]` ([impact](code.md#impact)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
@@ -182,7 +183,7 @@ last number the first returned, so every number names one record.
 
 | Annotation | Tools |
 |------------|-------|
-| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `suggest_schema`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
+| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `suggest_schema`, `retrieve`, `neighbors`, `find_path`, `code_impact`, `graph_diff`, `run_cypher` |
 | `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, and `maintenance_rename_type`. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, `insert_facts`, `index_code`, `sync_folder`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
@@ -296,6 +297,10 @@ server's working directory, so start the server in the project directory.
 - It returns `roots`, `counts` by status, `changed` (each file that was added,
   updated, or removed, with its entity and relation counts), `skipped`,
   `notices`, `ignored`, and `warnings`, instead of every file.
+
+`code_impact` then takes an id from the indexed graph, such as
+`function:src/db.py:connect`, and lists every caller that reaches it, or with
+`direction` `out` everything it calls ([impact](code.md#impact)).
 
 ## Syncing a folder
 

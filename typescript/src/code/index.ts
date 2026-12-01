@@ -14,10 +14,12 @@ import {
   type CodeNotice,
   type CodeSkip,
   Extraction,
+  type ImpactResult,
   type InsertWarning,
   parseOrThrow,
 } from "../models.js";
 import * as ops from "../ops.js";
+import { type CodeImpactOptions, codeImpact } from "../retrieval.js";
 import { decodeEntity } from "../serde.js";
 import { checkOptions, keyHint, keysOf, requireBool, typeName } from "../validate.js";
 import { assignIds, type FileFacts, fileFacts } from "./facts.js";
@@ -84,6 +86,17 @@ export class Code {
     private readonly graph: GraphAccess,
     private readonly insert: Insert,
   ) {}
+
+  /**
+   * Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
+   *
+   * @param entityId (string): the declaration or file to start from.
+   * @param options (CodeImpactOptions): direction ("in", the default, or "out"), types (null follows CALLS and CONSTRUCTS), max_depth (null follows until nothing new is reached), limit (default 500), as_of, and known_at.
+   * @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it, and whether limit cut the list; throws NotFoundError when the entity does not exist.
+   */
+  async impact(entityId: string, options: CodeImpactOptions = {}): Promise<ImpactResult> {
+    return codeImpact(this.graph, entityId, options);
+  }
 
   /**
    * Index source code into the graph: files, declarations, module references, and call sites, with evidence.

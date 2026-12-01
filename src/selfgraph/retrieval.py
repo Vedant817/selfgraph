@@ -35,6 +35,8 @@ from .models import (
     ContextEvidence,
     DecisionTrace,
     Entity,
+    ImpactedEntity,
+    ImpactResult,
     Neighbor,
     NeighborsResult,
     PathResult,
@@ -1380,6 +1382,60 @@ async def _first_stored(graph: SelfGraph, ns: str, known: dict[str, Entity], ids
     return stored
 
 
+async def _walk(
+    graph: SelfGraph,
+    start: Entity,
+    depth: int | None,
+    direction: str,
+    types: frozenset[str] | None,
+    limit: int,
+    as_of: AsOf | None,
+) -> tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]:
+    """Walk breadth first from one entity with one batched adjacency read per hop, keeping the nearest, then by id.
+
+    @param graph (SelfGraph): the open graph.
+    @param start (Entity): the entity to start from.
+    @param depth (int | None): the most hops, or None to walk until nothing new is reached.
+    @param direction (str): "out", "in", or "both".
+    @param types (frozenset[str] | None): the relation types to follow, or None for every type.
+    @param limit (int): the most entities to reach, not counting the start.
+    @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @return (tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]): the start and the
+        entities reached in order, each one's distance, every relation walked by id, the lowest id relation that
+        first reached each entity, and whether limit cut the walk.
+    """
+    ns = graph.namespace
+    known = {start.id: start}
+    dist = {start.id: 0}
+    walked: dict[str, Relation] = {}
+    via: dict[str, Relation] = {}
+    level = [start.id]
+    truncated = False
+    hop = 0
+    while level and hop != depth:
+        hop += 1
+        adjacency = await _neighbors(graph, ns, level, as_of)
+        first: dict[str, Relation] = {}
+        for node in level:
+            for rel, other, _ in _steps(adjacency[node], node, direction, types):
+                walked[rel.id] = rel
+                if other not in dist and (other not in first or rel.id < first[other].id):
+                    first[other] = rel
+        room = limit - len(dist) + 1
+        kept = await _first_stored(graph, ns, known, sorted(first), room + 1)
+        truncated = len(kept) > room
+        level = kept[:room]
+        for eid in level:
+            dist[eid] = hop
+            via[eid] = first[eid]
+        if truncated:
+            break
+    entities = [known[eid] for eid in dist]
+    if as_of is not None and as_of.known is not None:
+        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    return entities, dist, walked, via, truncated
+
+
 async def neighbors(
     graph: SelfGraph,
     entity_id: str,
@@ -1405,37 +1461,43 @@ async def neighbors(
     @return (NeighborsResult): the start, each entity reached with its distance, the relations walked among them,
         and whether limit cut the list; raises NotFoundError when the start does not exist.
     """
-    ns = graph.namespace
-    start = await _endpoint(graph, ns, entity_id)
-    known = {start.id: start}
-    dist = {start.id: 0}
-    walked: dict[str, Relation] = {}
-    level = [start.id]
-    truncated = False
-    for hop in range(1, depth + 1):
-        if not level:
-            break
-        adjacency = await _neighbors(graph, ns, level, as_of)
-        reached: set[str] = set()
-        for node in level:
-            for rel, other, _ in _steps(adjacency[node], node, direction, types):
-                walked[rel.id] = rel
-                if other not in dist:
-                    reached.add(other)
-        room = limit - len(dist) + 1
-        kept = await _first_stored(graph, ns, known, sorted(reached), room + 1)
-        truncated = len(kept) > room
-        level = kept[:room]
-        dist.update((eid, hop) for eid in level)
-        if truncated:
-            break
-    entities = [known[eid] for eid in dist]
-    if as_of is not None and as_of.known is not None:
-        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    start = await _endpoint(graph, graph.namespace, entity_id)
+    entities, dist, walked, _, truncated = await _walk(graph, start, depth, direction, types, limit, as_of)
     return NeighborsResult(
         start=entities[0],
         neighbors=[Neighbor(entity=e, distance=dist[e.id]) for e in entities[1:]],
         relations=sorted(_within(walked.values(), dist), key=lambda r: r.id),
+        truncated=truncated,
+    )
+
+
+async def impact(
+    graph: SelfGraph,
+    entity_id: str,
+    *,
+    direction: str,
+    types: frozenset[str],
+    max_depth: int | None,
+    limit: int,
+    as_of: AsOf | None = None,
+) -> ImpactResult:
+    """Follow relations of the given types from one entity, one way, until nothing new is reached or max_depth.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param entity_id (str): the canonical id of the entity to start from.
+    @param direction (str): "in" for what reaches it, "out" for what it reaches.
+    @param types (frozenset[str]): the relation types to follow.
+    @param max_depth (int | None): the most hops, or None for no bound.
+    @param limit (int): the most entities to return, not counting the start.
+    @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it,
+        and whether limit cut the list; raises NotFoundError when the start does not exist.
+    """
+    start = await _endpoint(graph, graph.namespace, entity_id)
+    entities, dist, _, via, truncated = await _walk(graph, start, max_depth, direction, types, limit, as_of)
+    return ImpactResult(
+        start=entities[0],
+        reached=[ImpactedEntity(entity=e, distance=dist[e.id], via=via[e.id]) for e in entities[1:]],
         truncated=truncated,
     )
 

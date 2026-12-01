@@ -27,7 +27,14 @@ import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges } from "./ops.
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
-import { type Direction, NEIGHBORS_DEFAULTS, PATH_DEFAULTS, RETRIEVE_DEFAULTS, type Strategy } from "./retrieval.js";
+import {
+  type Direction,
+  IMPACT_DEFAULTS,
+  NEIGHBORS_DEFAULTS,
+  PATH_DEFAULTS,
+  RETRIEVE_DEFAULTS,
+  type Strategy,
+} from "./retrieval.js";
 import {
   bindParams,
   checkedCypher,
@@ -427,6 +434,34 @@ export const TOOLS: Tool[] = [
         await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
     },
+  }),
+  tool({
+    name: "code_impact",
+    description:
+      "Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and " +
+      "beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out " +
+      "what it reaches. types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
+      "new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation " +
+      "that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time, " +
+      "as in retrieve.",
+    input: {
+      entity_id: str,
+      direction: z.string().default(IMPACT_DEFAULTS.direction),
+      types: optList,
+      max_depth: z.number().int().nullish(),
+      limit: z.number().int().min(1).default(IMPACT_DEFAULTS.limit),
+      as_of: optStr,
+      known_at: optStr,
+    },
+    run: (g, a) =>
+      g.code.impact(a.entity_id, {
+        direction: a.direction as "in" | "out",
+        types: a.types,
+        max_depth: a.max_depth,
+        limit: a.limit,
+        as_of: a.as_of,
+        known_at: a.known_at,
+      }),
   }),
   tool({
     name: "create_entity",
@@ -1136,6 +1171,7 @@ const READ_ONLY = [
   "find_entities",
   "neighbors",
   "find_path",
+  "code_impact",
   "run_cypher",
   "entity_evidence",
   "entity_merges",

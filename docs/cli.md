@@ -86,6 +86,7 @@ settings from the environment are ignored silently.
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. |
 | `sync DIR` | Syncs the text files under `DIR`, extracting only those that changed, once or with `--watch` until interrupted. See [`sync`](#sync). |
 | `code index DIR...` | Indexes source code into the graph, writing only the files that changed, once or with `--watch` until interrupted. See [`code index`](#code-index). |
+| `code impact ID` | Follows calls from a code entity transitively. See [`code impact`](#code-impact). |
 | `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. `list --placeholder` lists only placeholders. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
@@ -241,6 +242,25 @@ writes only the changed files. It prints one line per file that changed, such
 as `updated src/app.py (1 added, 22 kept, 0 retired)`, and runs until
 interrupted. A `SECONDS` that is not a positive number, or a limit that is not
 an integer, fails with exit code 2.
+
+### `code impact`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code impact function:src/db.py:connect
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code impact function:src/main.py:main --out --depth 3
+```
+
+Runs [`graph.code.impact`](code.md#impact) and prints the result as JSON: the
+start, each entity reached with its `distance` and the `via` relation that
+first reached it, and `truncated`.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--out` | | Follow what the entity reaches instead of what reaches it. |
+| `--depth N` | none | Most hops. Without it the walk goes on until nothing new is reached. |
+| `--type TYPE` | `CALLS`, `CONSTRUCTS` | Follow this relation type instead, repeatable. |
+| `--limit N` | 500 | Most entities to print. `truncated` is true when more were reachable. |
+| `--as-of`, `--known-at` | now | Walk the graph as of a time, or only what it held then. |
 
 ### `query`
 

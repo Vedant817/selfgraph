@@ -47,6 +47,7 @@ import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
 import {
   DIRECTIONS,
+  IMPACT_DEFAULTS,
   MAX_DEPTH,
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
@@ -1577,9 +1578,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
 
-  const code = program
-    .command("code")
-    .description("index source code into the graph")
+  const codeCommands = program.command("code").description("index source code into the graph, or follow its calls");
+  const code = codeCommands
     .command("index <directories...>")
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
@@ -1598,6 +1598,27 @@ export function buildParser(): Command<[], GlobalOptions> {
       secondsArg,
     )
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
+  codeCommands
+    .command("impact <id>")
+    .description("follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    .option("--out", "follow what it reaches instead of what reaches it")
+    .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
+    .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])
+    .option("--limit <n>", "most entities to return", intArg("--limit"), IMPACT_DEFAULTS.limit)
+    .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .action((id, o, cmd) =>
+      emit(cmd, (g) =>
+        g.code.impact(id, {
+          direction: o.out === true ? "out" : "in",
+          types: listOrNull(o.type),
+          max_depth: o.depth ?? null,
+          limit: o.limit,
+          as_of: o.asOf,
+          known_at: o.knownAt,
+        }),
+      ),
+    );
 
   entityCommands(program);
   relationCommands(program);

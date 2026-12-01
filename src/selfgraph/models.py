@@ -72,6 +72,8 @@ __all__ = [
     "UnsupportedSentence",
     "Neighbor",
     "NeighborsResult",
+    "ImpactedEntity",
+    "ImpactResult",
     "PathStep",
     "PathResult",
     "Stance",
@@ -1161,6 +1163,18 @@ class NeighborsResult(BaseModel):
     start: Entity
     neighbors: list[Neighbor] = Field(default_factory=list)
     relations: list[Relation] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class ImpactedEntity(BaseModel):
+    entity: Entity
+    distance: int
+    via: Relation
+
+
+class ImpactResult(BaseModel):
+    start: Entity
+    reached: list[ImpactedEntity] = Field(default_factory=list)
     truncated: bool = False
 
 
