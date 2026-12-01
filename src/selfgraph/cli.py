@@ -75,6 +75,7 @@ _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names di
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.sid, n.name LIMIT 5' --param ns=default
   Kuzu (one node table N, the record as JSON in doc):
     selfgraph query "MATCH (n:N {label: 'Entity', ns: \\$ns}) RETURN n.id, n.doc LIMIT 5" --param ns=default"""
+_READ_ONLY_HELP = "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -827,6 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--host", default="127.0.0.1", help="HTTP address to bind (default 127.0.0.1)")
     mcp.add_argument("--port", default="8765", help="HTTP port (default 8765)")
     mcp.add_argument("--token", help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (

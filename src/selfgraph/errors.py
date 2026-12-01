@@ -72,7 +72,7 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "invalid_setting": (
         "A graph setting is missing or wrong: `uri`, `store`, `llm_provider`, `llm_model`, `llm_timeout`, "
-        "`llm_concurrency`, or the provider in the LLM config. Fix the setting, flag, or `SELFGRAPH_*` "
+        "`llm_concurrency`, `read_only`, or the provider in the LLM config. Fix the setting, flag, or `SELFGRAPH_*` "
         "variable the message names."
     ),
     "llm_required": (
