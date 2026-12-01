@@ -24,6 +24,22 @@ def _bench(monkeypatch, name):
     return importlib.import_module(name)
 
 
+def test_agent_benchmark_dataset_is_consistent(monkeypatch):
+    documents = _bench(monkeypatch, "harness").load_documents()
+    questions = json.loads((BENCH / "data" / "questions.json").read_text(encoding="utf-8"))
+    facts = json.loads((BENCH / "data" / "facts.json").read_text(encoding="utf-8"))
+    corpus = " ".join(d.text for d in documents).lower()
+    kinds = {"lookup", "multi_hop", "connection", "impact", "temporal", "aggregation", "unanswerable"}
+
+    assert len(documents) == 31 and all(d.date and d.title for d in documents)
+    assert len(questions) == 38 and len({q["id"] for q in questions}) == len(questions)
+    assert {q["kind"] for q in questions} == kinds and all(q["question"] and q["answer"] for q in questions)
+    assert all(e["name"].lower() in corpus for e in facts["entities"])
+    assert all(a.lower() in corpus for e in facts["entities"] for a in e.get("aliases", []))
+    dates = {d.id: d.date for d in documents}
+    assert all(r["event_time"] >= dates[r["evidence"][0]["source_id"]] for r in facts["relations"])
+
+
 class ScriptedModel:
     def __init__(self, harness):
         """A chat client that plays a fixed tool-calling script per condition and grades by containment.
