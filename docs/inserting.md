@@ -136,7 +136,8 @@ Each source gets one status:
   `resolver`, and `contradiction`, passed to each `insert.text`.
 
 From the command line, [`selfgraph sync`](cli.md#sync) syncs a folder of `.md`
-and `.txt` files once, or keeps watching it.
+and `.txt` files once, or keeps watching it. An agent runs the same sync with the
+MCP [`sync_folder`](mcp.md#syncing-a-folder) tool.
 
 ### With an LLM
 

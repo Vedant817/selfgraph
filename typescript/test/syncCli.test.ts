@@ -3,8 +3,9 @@ import { join } from "node:path";
 
 import { beforeAll, expect, it } from "vitest";
 
-import { globPattern, watchFolder } from "../src/cli.js";
+import { watchFolder } from "../src/cli.js";
 import type { SyncResult } from "../src/index.js";
+import { globPattern } from "../src/runtime.js";
 import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir } from "./helpers.js";
 
 const dir = tempDir("sg-sync-cli-");

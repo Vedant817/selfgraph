@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -36,7 +36,7 @@ from .errors import (
     surface_hint,
 )
 from .extraction.prompts import check_prompts
-from .ids import _MAX_JSON_DEPTH, MAX_SAFE_INTEGER, _require_clean_json, _require_namespace
+from .ids import _MAX_JSON_DEPTH, MAX_SAFE_INTEGER, _require_clean_json, _require_namespace, _unstorable
 from .llm.base import check_llm_config
 from .models import (
     LLM_CONCURRENCY,
@@ -46,6 +46,7 @@ from .models import (
     ExtractionInstructions,
     ExtractionPrompts,
     InsertResult,
+    InsertWarning,
     LLMConfig,
     PruneResult,
     Relation,
@@ -754,17 +755,18 @@ async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | 
     raise NotFoundError("Relation", rid, f"{invalidated_note(latest)}; {hint}")
 
 
-def code_roots(paths: list[str] | None) -> list[str]:
-    """Resolve the directories an MCP index_code call names, keeping them inside the server's working directory.
+def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
+    """Resolve the directories an MCP index_code or sync_folder call names, keeping them inside the working directory.
 
     @param paths (list[str] | None): directories relative to the working directory, or None for the directory itself.
+    @param tool (str): the tool name the error messages start with.
     @return (list[str]): the real paths; raises ValidationError when the working directory is the home or filesystem
         root, or a path leads outside it.
     """
     base = os.path.realpath(os.getcwd())
     if base == os.path.realpath(os.path.expanduser("~")) or os.path.dirname(base) == base:
         raise ValidationError(
-            "index_code reads only directories inside the server's working directory, which is the home or "
+            f"{tool} reads only directories inside the server's working directory, which is the home or "
             "filesystem root here; start the server in the project directory"
         )
     roots: list[str] = []
@@ -772,7 +774,7 @@ def code_roots(paths: list[str] | None) -> list[str]:
         real = os.path.realpath(os.path.join(base, path))
         if real != base and not real.startswith(base + os.sep):
             raise ValidationError(
-                f"index_code reads only directories inside the server's working directory; {path!r} is outside it"
+                f"{tool} reads only directories inside the server's working directory; {path!r} is outside it"
             )
         roots.append(real)
     return roots
@@ -800,6 +802,103 @@ def code_summary(result: CodeIndexResult) -> dict[str, Any]:
         "ignored": result.ignored,
         "warnings": to_jsonable(result.warnings),
     }
+
+
+SYNC_GLOBS = ("**/*.md", "**/*.txt")
+
+
+def sync_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
+
+    @param pattern (str): the glob, such as notes/?.txt.
+    @return (re.Pattern[str]): the pattern, for fullmatch.
+    """
+    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
+    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
+
+
+def scan_folder(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
+    """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
+
+    @param folder (Path): the folder.
+    @param globs (list[re.Pattern[str]]): the compiled globs.
+    @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
+    """
+    found: dict[str, tuple[int, int]] = {}
+    pending = [(folder, "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = prefix + entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if not entry.name.startswith("."):
+                        pending.append((Path(entry.path), f"{path}/"))
+                elif entry.is_file() and any(glob.fullmatch(path) for glob in globs):
+                    try:
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    found[path] = (stat.st_mtime_ns, stat.st_size)
+    return found
+
+
+def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | None, str | None]:
+    """Read a file as UTF-8 text for sync.
+
+    @param folder (Path): the synced folder.
+    @param path (str): the file's relative path.
+    @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
+    @return (tuple[str | None, str | None]): the text, or None with the reason the file is skipped.
+    """
+    if inside is not None and not os.path.realpath(folder / path).startswith(inside + os.sep):
+        return None, "it leads outside the server's working directory"
+    try:
+        data = (folder / path).read_bytes()
+    except OSError:
+        return None, "it cannot be read"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "it is not valid UTF-8 text"
+    if not text.strip():
+        return None, "it is empty"
+    if _unstorable(text):
+        return None, "it holds a NUL character"
+    return text, None
+
+
+async def sync_files(
+    graph: SelfGraph,
+    folder: Path,
+    paths: Iterable[str],
+    changed: Collection[str],
+    *,
+    inside: str | None = None,
+    **options: Any,
+) -> SyncResult:
+    """Sync the changed files of a folder, leaving the others as they are.
+
+    @param graph (SelfGraph): the open graph.
+    @param folder (Path): the synced folder.
+    @param paths (Iterable[str]): every file found, by relative path.
+    @param changed (Collection[str]): the files to read and sync.
+    @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
+    @param options (Any): remove_missing, resolver, and contradiction for insert.sync.
+    @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+    """
+    sources: dict[str, str | None] = {}
+    skipped: list[InsertWarning] = []
+    for path in sorted(paths):
+        text, reason = _source_text(folder, path, inside) if path in changed else (None, None)
+        sources[path] = text
+        if reason is not None:
+            message = f"{path} was skipped: {reason}"
+            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
+    result = await graph.insert.sync(sources, **options)
+    result.warnings[:0] = skipped
+    return result
 
 
 def to_jsonable(obj: Any) -> Any:

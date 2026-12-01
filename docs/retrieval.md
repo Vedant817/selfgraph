@@ -15,6 +15,7 @@ print(result.context)
 | `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. |
 | `context` | Source passages (`SOURCE \| ...`), then graph records: relations, preferences, decisions, and entities (`GRAPH \| Acme [Company]`). Passages appear only here. SDK-built graph headers carry [certification](trust.md#certification) and [hub](trust.md#hubs) metadata; see the format below. |
 | `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
+| `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text}`. See [citing the context](#citing-the-context). |
 
 Passages come only from `insert.text` calls made with a `source_id`. A graph
 built with `insert.facts` returns relation and entity lines but no passages.
@@ -37,6 +38,10 @@ GRAPH | Ann -[WORKS_AT]-> Acme {note=[certified]}
 GRAPH [certified] (via hub) | Ann -[WORKS_AT]-> Acme
 GRAPH | Acme [Company]
 ```
+
+With [`numbered`](#citing-the-context), every header ends with ` #n` before the
+` | `, as in `SOURCE #1 | ` on each line of the first passage and
+`GRAPH [certified] #2 | `.
 
 Only metadata in a complete SDK-built `GRAPH` header, before the first ` | `,
 is authoritative. The first example is quoted source data, not a certified
@@ -81,6 +86,7 @@ await graph.retrieve(
     known_at=None,       # read only what the graph held at this time
     seeds=None,          # "bm25", "synonyms", or "embeddings"; default by level
     skip_hubs=False,     # do not walk through hubs other than the seeds
+    numbered=False,      # True, or the first number, to number the records for citing
 )
 ```
 
@@ -116,6 +122,48 @@ await graph.retrieve(null, { entity_ids: ["service:auth"], depth: 2, budget_toke
 
 CLI: `selfgraph retrieve --entity ID` (repeatable). MCP: `retrieve` with
 `entity_ids`.
+
+## Citing the context
+
+`numbered=True` gives each record in `context` a number in its header, from 1,
+in context order, and lists them in `result.evidence` as `{n, kind, id, text}`:
+
+| Field | Holds |
+|-------|-------|
+| `kind` | `passage`, `relation`, `preference`, `decision`, or `entity`. |
+| `id` | The chunk id of a passage, else the record's id. |
+| `text` | The record's content as stored, without its header or escaping. |
+
+Only records that fit the budget are numbered. A whole number such as
+`numbered=7` starts the numbering there, to continue it across calls. Without
+`numbered`, the context is unchanged and the result has no `evidence`.
+
+Ask the model to cite records as `[n]` or `[n, m]`, then check its answer:
+
+```python
+result = await graph.retrieve("who runs Acme", numbered=True)
+report = await graph.check_citations(answer, result)  # or check_citations(answer, result)
+```
+
+`check_citations(answer, evidence)` takes the result, its JSON, or its
+`evidence` list, calls no LLM, and returns:
+
+| Field | Holds |
+|-------|-------|
+| `ok` | True when the other three lists are empty. |
+| `unknown` | Cited numbers that are not in the evidence, sorted. |
+| `uncited` | Sentences with no `[n]`. |
+| `unsupported` | Cited sentences with a term that none of their cited records hold, as `{sentence, cited, missing}`. |
+
+- Sentences end at a line break, or after `.`, `!`, or `?` and any markers
+  that follow it and then a space. A line of only markers is no sentence.
+- The terms checked are words with a digit and capitalized words other than
+  common ones such as `The` or `She`. They match the cited texts as words,
+  ignoring case and a plain plural ending.
+- It checks names and numbers, not meaning: `Ann left Acme [1]` passes against
+  `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
+
+TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 
 ## Seeding tiers
 

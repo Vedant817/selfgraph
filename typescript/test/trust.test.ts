@@ -12,6 +12,7 @@ import {
   KuzuStore,
   type LLMClient,
   Neo4jStore,
+  type Readiness,
   type Relation,
   SelfGraph,
   type SelfGraphOptions,
@@ -476,7 +477,8 @@ function suite(spec: StoreSpec): void {
     const g = open({ extractor: lineExtractor, schema });
     const empty = await g.readiness();
     expect([empty.ready, empty.reachable, empty.has_schema, empty.lint]).toEqual([false, true, true, []]);
-    expect(empty.counts).toEqual({ entities: 0, relations: 0, preferences: 0, decisions: 0, sources: 0 });
+    const none = { entities: 0, relations: 0, preferences: 0, decisions: 0, sources: 0 };
+    expect(empty.counts).toEqual({ ...none, entity_types: {}, relation_types: {} });
     const first = await g.insert.text("ann KNOWS bob", { source_id: "hr" });
     await g.insert.facts({
       entities: [
@@ -489,7 +491,11 @@ function suite(spec: StoreSpec): void {
     await g.insert.text("ann LIKES cy", { source_id: "hr", replace_source: true });
     const report = await g.readiness();
     expect([report.ready, report.store, report.namespace]).toEqual([true, g.store.constructor.name, g.namespace]);
-    expect(report.counts).toEqual({ entities: 4, relations: 1, preferences: 0, decisions: 1, sources: 1 });
+    expect(report.counts).toEqual({
+      ...{ entities: 4, relations: 1, preferences: 0, decisions: 1, sources: 1 },
+      entity_types: { Gadget: 1, Thing: 3 },
+      relation_types: { LIKES: 1 },
+    });
     const decision = (await g.decisions.list()).items[0]!.id;
     expect(Object.fromEntries(report.lint.map((i) => [i.code, [i.count, i.sample]]))).toEqual({
       orphan_entity: [1, ["gadget:lamp"]],
@@ -958,7 +964,7 @@ describe("agent trust over the CLI and MCP", () => {
     const ontology = join(dir, "ann.json");
     writeFileSync(ontology, JSON.stringify({ ...ANN_AT_ACME, relations: [worksAt("person:ann", "company:acme")] }));
     const rel = (cli(["insert", "facts", ontology]).out as { relations: Array<{ id: string }> }).relations[0]!;
-    expect((cli(["readiness"]).out as { counts: { relations: number } }).counts.relations).toBe(1);
+    expect((cli(["readiness"]).out as Readiness).counts.relation_types).toEqual({ WORKS_AT: 1 });
     expect((cli(["check-answerable", "where", "does", "Ann", "work"]).out as { verdict: string }).verdict).toBe(
       "answerable",
     );

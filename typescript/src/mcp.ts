@@ -1,4 +1,7 @@
+import { realpathSync, statSync } from "node:fs";
+
 import { z } from "zod";
+import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { diffTimelineView } from "./diff.js";
 import { internalError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
@@ -8,6 +11,7 @@ import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
 import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr } from "./internal/py.js";
 import {
+  type ContextEvidence,
   DEFAULT_STANCE,
   DEFAULT_STATUS,
   type EvidenceInput,
@@ -31,9 +35,13 @@ import {
   codeSummary,
   currentRelation,
   type GraphSettings,
+  globPattern,
   namespaceListing,
+  SYNC_GLOBS,
+  scanFolder,
   settingsFromEnv,
   surfaced,
+  syncFiles,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
@@ -178,9 +186,9 @@ export const TOOLS: Tool[] = [
     name: "check_readiness",
     description:
       "Check the graph can answer before relying on it: whether the store is reachable and the namespace holds " +
-      "entities, the counts of entities, relations, preferences, decisions, and sources, and lint (orphan entities, " +
-      "relations with no evidence, decisions with a retired step, types the schema does not declare, unresolved " +
-      "placeholders).",
+      "entities, the counts of entities, relations, preferences, decisions, and sources, entities and relations by " +
+      "type, and lint (orphan entities, relations with no evidence, decisions with a retired step, types the schema " +
+      "does not declare, unresolved placeholders).",
     input: {},
     run: (g) => g.readiness(),
   }),
@@ -235,7 +243,8 @@ export const TOOLS: Tool[] = [
     description:
       "Switch the namespace every other tool reads and writes for the rest of the session, on the same store " +
       "connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns " +
-      "the namespace, the previous one, and its entity and current relation counts.",
+      "the namespace, the previous one, and its entity and current relation counts. It clears the evidence " +
+      "check_citations checks against.",
     input: { namespace: str },
     run: async (g, a) => {
       requireNamespace(a.namespace);
@@ -243,6 +252,7 @@ export const TOOLS: Tool[] = [
       const switched = buildGraph(next, g.store);
       settings = next;
       graph.set(switched);
+      sessionEvidence.length = 0;
       const held = (await switched.namespaces()).find((n) => n.namespace === a.namespace);
       return {
         namespace: a.namespace,
@@ -354,6 +364,32 @@ export const TOOLS: Tool[] = [
       const roots = codeRoots(a.paths);
       return codeSummary(
         surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing })),
+      );
+    },
+  }),
+  tool({
+    name: "sync_folder",
+    description:
+      "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
+      "is its path relative to directory, and only the files whose text changed are extracted again. directory is " +
+      "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
+      "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
+      "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
+      "invalidated. resolver and contradiction override the server's for this call. Returns each source's status " +
+      "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
+      "source_skipped warning per file that could not be read as text.",
+    input: { directory: str, globs: optList, remove_missing: z.boolean().default(false), resolver, contradiction },
+    run: async (g, a) => {
+      const folder = codeRoots([a.directory], "sync_folder")[0]!;
+      let isDirectory = false;
+      try {
+        isDirectory = statSync(folder).isDirectory();
+      } catch {}
+      if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
+      const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
+      const options = { remove_missing: a.remove_missing, resolver: a.resolver, contradiction: a.contradiction };
+      return surfaced(
+        await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
     },
   }),
@@ -784,7 +820,9 @@ export const TOOLS: Tool[] = [
       "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy " +
       "and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
-      "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.",
+      "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
+      "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
+      "text}, continuing from the last number of this session, so cite records as [n] and check with check_citations.",
     input: {
       query: optStr,
       entity_ids: optList,
@@ -797,9 +835,10 @@ export const TOOLS: Tool[] = [
       known_at: optStr,
       seeds: optStr,
       skip_hubs: z.boolean().default(false),
+      numbered: z.boolean().default(false),
     },
-    run: (g, a) =>
-      g.retrieve(a.query ?? null, {
+    run: async (g, a) => {
+      const result = await g.retrieve(a.query ?? null, {
         entity_ids: a.entity_ids,
         skip_hubs: a.skip_hubs,
         strategy: a.strategy as Strategy | null | undefined,
@@ -810,7 +849,20 @@ export const TOOLS: Tool[] = [
         as_of: a.as_of,
         known_at: a.known_at,
         seeds: a.seeds as SeedTier | null | undefined,
-      }),
+        numbered: a.numbered ? sessionEvidence.length + 1 : false,
+      });
+      sessionEvidence.push(...(result.evidence ?? []));
+      return result;
+    },
+  }),
+  tool({
+    name: "check_citations",
+    description:
+      "Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok, " +
+      "unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences " +
+      "with numbers or capitalized names none of their cited records hold, with the missing terms).",
+    input: { answer: str },
+    run: async (_g, a) => checkCitations(a.answer, sessionEvidence),
   }),
   tool({
     name: "neighbors",
@@ -936,6 +988,7 @@ export const TOOLS: Tool[] = [
 ];
 
 let settings: GraphSettings | null = null;
+const sessionEvidence: ContextEvidence[] = [];
 const graph = new Lazy(async () => {
   if (settings === null) settings = settingsFromEnv();
   const g = SelfGraph.connect(settings);
@@ -955,6 +1008,7 @@ const graph = new Lazy(async () => {
  */
 export async function configure(value: GraphSettings | null = null): Promise<void> {
   settings = value ?? settingsFromEnv();
+  sessionEvidence.length = 0;
   await close();
 }
 
@@ -1052,6 +1106,7 @@ const READ_ONLY = [
   "relation_evidence",
   "check_readiness",
   "check_answerable",
+  "check_citations",
   "maintenance_duplicate_entities",
 ];
 const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type"];
@@ -1059,6 +1114,7 @@ const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", 
 const IDEMPOTENT = [
   "insert_facts",
   "index_code",
+  "sync_folder",
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "maintenance_rename_type",
