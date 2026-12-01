@@ -41,6 +41,7 @@ from .llm.base import check_llm_config
 from .models import (
     LLM_CONCURRENCY,
     LLM_TIMEOUT,
+    CodeIndexResult,
     CypherResult,
     ExtractionInstructions,
     ExtractionPrompts,
@@ -91,7 +92,7 @@ _IGNORED_BY_STORE = {"kuzu": ("auth", "database")}
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
 _FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL"
 _PARAM_REF = re.compile(r"\$(\w+)")
-_Hinted = TypeVar("_Hinted", InsertResult, SyncResult, PruneResult)
+_Hinted = TypeVar("_Hinted", InsertResult, SyncResult, CodeIndexResult, PruneResult)
 
 
 @dataclass
@@ -346,13 +347,14 @@ def bind_params(query: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def surfaced(result: _Hinted) -> _Hinted:
-    """Reword an insert or sync result's warnings, or a prune result's note, for the CLI and MCP server, which take
-    settings from flags or the environment.
+    """Reword an insert, sync, or code index result's warnings, or a prune result's note, for the CLI and MCP server,
+    which take settings from flags or the environment.
 
-    @param result (InsertResult | SyncResult | PruneResult): the insert, sync, or prune result.
-    @return (InsertResult | SyncResult | PruneResult): the same result.
+    @param result (InsertResult | SyncResult | CodeIndexResult | PruneResult): the insert, sync, code index, or prune
+        result.
+    @return (InsertResult | SyncResult | CodeIndexResult | PruneResult): the same result.
     """
-    if isinstance(result, (InsertResult, SyncResult)):
+    if isinstance(result, (InsertResult, SyncResult, CodeIndexResult)):
         for warning in result.warnings:
             warning.message = surface_hint(warning.message)
     elif result.note is not None:
@@ -750,6 +752,54 @@ async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | 
     if latest.invalidated_at is None:
         return None
     raise NotFoundError("Relation", rid, f"{invalidated_note(latest)}; {hint}")
+
+
+def code_roots(paths: list[str] | None) -> list[str]:
+    """Resolve the directories an MCP index_code call names, keeping them inside the server's working directory.
+
+    @param paths (list[str] | None): directories relative to the working directory, or None for the directory itself.
+    @return (list[str]): the real paths; raises ValidationError when the working directory is the home or filesystem
+        root, or a path leads outside it.
+    """
+    base = os.path.realpath(os.getcwd())
+    if base == os.path.realpath(os.path.expanduser("~")) or os.path.dirname(base) == base:
+        raise ValidationError(
+            "index_code reads only directories inside the server's working directory, which is the home or "
+            "filesystem root here; start the server in the project directory"
+        )
+    roots: list[str] = []
+    for path in ["."] if paths is None else paths:
+        real = os.path.realpath(os.path.join(base, path))
+        if real != base and not real.startswith(base + os.sep):
+            raise ValidationError(
+                f"index_code reads only directories inside the server's working directory; {path!r} is outside it"
+            )
+        roots.append(real)
+    return roots
+
+
+def code_summary(result: CodeIndexResult) -> dict[str, Any]:
+    """Shorten a code index result for an agent: counts by status, the files that changed, and every skip and notice.
+
+    @param result (CodeIndexResult): the result.
+    @return (dict[str, Any]): the summary.
+    """
+    counts = dict.fromkeys(("added", "updated", "unchanged", "removed"), 0)
+    for entry in result.files:
+        counts[entry.status] += 1
+    return {
+        "roots": result.roots,
+        "counts": counts,
+        "changed": [
+            {"path": f.path, "status": f.status, "entities": f.entities, "relations": f.relations}
+            for f in result.files
+            if f.status != "unchanged"
+        ],
+        "skipped": to_jsonable(result.skipped),
+        "notices": to_jsonable(result.notices),
+        "ignored": result.ignored,
+        "warnings": to_jsonable(result.warnings),
+    }
 
 
 def to_jsonable(obj: Any) -> Any:

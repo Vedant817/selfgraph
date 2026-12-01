@@ -285,11 +285,13 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
 
   it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {
     const fromTs = (await ts("kuzu", uniqueNs("conf_code_ts"), codeGraph)) as {
+      second: { files: { status: string }[] };
       entities: unknown[];
       languages: unknown[];
     };
     expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
     expect([fromTs.entities.length, fromTs.languages.length]).toEqual([178, 18]);
+    expect([...new Set(fromTs.second.files.map((f) => f.status))]).toEqual(["unchanged"]);
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {

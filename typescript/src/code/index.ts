@@ -1,7 +1,8 @@
 import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
+import { contentHash, sourceVersionId } from "../ids.js";
 import type { Insert } from "../insert.js";
-import { comparePy, pyRepr } from "../internal/py.js";
+import { comparePy, pyRepr, utf8 } from "../internal/py.js";
 import { L_ENTITY } from "../labels.js";
 import {
   type CodeFile,
@@ -14,7 +15,8 @@ import {
   parseOrThrow,
 } from "../models.js";
 import * as ops from "../ops.js";
-import { checkOptions, keyHint, keysOf, typeName } from "../validate.js";
+import { decodeEntity } from "../serde.js";
+import { checkOptions, keyHint, keysOf, requireBool, typeName } from "../validate.js";
 import { assignIds, type FileFacts, fileFacts } from "./facts.js";
 import { checkRoots, limitsOf, walk } from "./files.js";
 import { LANGUAGES } from "./languages.js";
@@ -25,9 +27,10 @@ export interface CodeIndexOptions {
   languages?: readonly string[] | null;
   ignore?: readonly string[] | null;
   limits?: Partial<CodeLimits> | null;
+  remove_missing?: boolean;
 }
 
-const INDEX_KEYS = keysOf<CodeIndexOptions>({ languages: true, ignore: true, limits: true });
+const INDEX_KEYS = keysOf<CodeIndexOptions>({ languages: true, ignore: true, limits: true, remove_missing: true });
 
 /**
  * Validate an optional list of strings.
@@ -56,10 +59,10 @@ export class Code {
   /**
    * Index source code into the graph: files, declarations, module references, and call sites, with evidence.
    *
-   * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots), written as a replacement of that source, so what it no longer states is retired. The project is never run, built, or installed.
+   * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots). A file whose facts and text are unchanged since the last run costs no write. A changed file replaces its source, so what it no longer states is retired. The project is never run, built, or installed.
    *
    * @param roots (string | readonly string[]): one directory, or up to eight that form one graph.
-   * @param options (CodeIndexOptions): the language ids to index (null for every language with an installed grammar), extra ignore patterns in .gitignore syntax applied at each root, and bounds on files, bytes, entries, entities, and relations.
+   * @param options (CodeIndexOptions): the language ids to index (null for every language with an installed grammar), extra ignore patterns in .gitignore syntax applied at each root, bounds on files, bytes, entries, entities, and relations, and remove_missing to retire the files indexed before that this run did not index (default true).
    * @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
    */
   async index(roots: string | readonly string[], options: CodeIndexOptions = {}): Promise<CodeIndexResult> {
@@ -78,6 +81,8 @@ export class Code {
     }
     const patterns = strings("ignore", options.ignore) ?? [];
     const bounds = limitsOf(options.limits);
+    const removeMissing = options.remove_missing ?? true;
+    requireBool("remove_missing", removeMissing);
     const [real, prefixes] = await checkRoots([...paths]);
     const found = await walk(real, prefixes, { languages: selected, patterns, limits: bounds, available });
     const skipped: CodeSkip[] = [...found.skipped];
@@ -105,6 +110,11 @@ export class Code {
       }
     }
     const [files, warnings] = await this.write(facts);
+    if (removeMissing) {
+      const [removed, notes] = await this.remove(new Set(models.map((model) => model.source.source_id)));
+      files.push(...removed);
+      warnings.push(...notes);
+    }
     return {
       roots: real,
       files: files.sort((a, b) => comparePy(a.path, b.path)),
@@ -116,7 +126,7 @@ export class Code {
   }
 
   /**
-   * Write each file's facts as a replacement of its source.
+   * Write each file whose facts or text changed, as a replacement of its source, and skip the rest.
    *
    * @param facts (readonly (readonly [FileModel, FileFacts])[]): each parsed file with the facts it states.
    * @return ([CodeFile[], InsertWarning[]]): each file's status, and the warnings of the writes.
@@ -128,10 +138,32 @@ export class Code {
     const warnings: InsertWarning[] = [];
     for (const [model, fact] of facts) {
       const source = model.source;
+      const path = source.source_id;
+      const version = sourceVersionId(path, contentHash(utf8(source.text)));
+      const current = await this.graph.read((store, ns) => ops.currentVersions(store, ns, path));
+      const counts = { entities: fact.entities.length, relations: fact.relations.length };
+      const props = stored.get(model.id);
+      const digest = fact.entities[0]!.properties.digest;
+      if (
+        current.length === 1 &&
+        current[0] === version &&
+        props !== undefined &&
+        decodeEntity(props).properties.digest === digest
+      ) {
+        files.push({
+          path,
+          status: "unchanged",
+          language: source.language,
+          source_version: version,
+          ...counts,
+          source_diff: null,
+        });
+        continue;
+      }
       const result = await this.insert.apply(
         parseOrThrow(Extraction, fact, "facts"),
         {
-          source_id: source.source_id,
+          source_id: path,
           parsed_text: source.text,
           media_type: "text/plain",
           metadata: { language: source.language },
@@ -145,15 +177,47 @@ export class Code {
         null,
       );
       files.push({
-        path: source.source_id,
-        status: stored.has(model.id) ? "updated" : "added",
+        path,
+        status: current.length ? "updated" : "added",
         language: source.language,
         source_version: result.source_version,
-        entities: fact.entities.length,
-        relations: fact.relations.length,
+        ...counts,
         source_diff: result.source_diff,
       });
       warnings.push(...result.warnings);
+    }
+    return [files, warnings];
+  }
+
+  /**
+   * Retire the sources of indexed files that this run did not index.
+   *
+   * @param kept (Set<string>): the source ids this run indexed.
+   * @return ([CodeFile[], InsertWarning[]]): a removed status per retired file, and the warnings.
+   */
+  private async remove(kept: Set<string>): Promise<[CodeFile[], InsertWarning[]]> {
+    const listed = await this.graph.read((store, ns) =>
+      ops.scan((skip, limit) => ops.listEntities(store, ns, { type: "File", skip, limit, placeholder: false })),
+    );
+    const files: CodeFile[] = [];
+    const warnings: InsertWarning[] = [];
+    for (const entity of listed) {
+      const path = entity.properties.path;
+      if (typeof path !== "string" || kept.has(path) || !Object.hasOwn(entity.properties, "digest")) continue;
+      const at = new Date();
+      const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, path, at, at));
+      if (removed === null) continue;
+      const [retired, notes] = removed;
+      files.push({
+        path,
+        status: "removed",
+        language: null,
+        source_version: null,
+        entities: 0,
+        relations: 0,
+        source_diff: { kept: [], added: [], retired },
+      });
+      warnings.push(...notes.map((w) => ({ ...w, source_id: path })));
     }
     return [files, warnings];
   }

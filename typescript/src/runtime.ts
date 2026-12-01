@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 
 import type { SelfGraph } from "./client.js";
 import {
@@ -26,6 +26,7 @@ import { checkLlmConfig } from "./llm/index.js";
 import { scanEntities, scanRelations } from "./maintenance.js";
 import {
   asInput,
+  type CodeIndexResult,
   type CypherResult,
   conflictingPrefix,
   ExtractionInstructions,
@@ -145,12 +146,62 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
 }
 
 /**
- * Reword an insert or sync result's warnings, or a prune result's note, for the CLI and MCP server, which take settings from flags or the environment.
+ * Resolve the directories an MCP index_code call names, keeping them inside the server's working directory.
  *
- * @param result (InsertResult | SyncResult | PruneResult): the insert, sync, or prune result.
- * @return (InsertResult | SyncResult | PruneResult): the same result.
+ * @param paths (readonly string[] | null | undefined): directories relative to the working directory, or null for the directory itself.
+ * @return (string[]): the real paths; throws ValidationError when the working directory is the home or filesystem root, or a path leads outside it.
  */
-export function surfaced<T extends InsertResult | SyncResult | PruneResult>(result: T): T {
+export function codeRoots(paths: readonly string[] | null | undefined): string[] {
+  const base = realpathSync(process.cwd());
+  if (base === realpathSync(homedir()) || dirname(base) === base) {
+    throw new ValidationError(
+      "index_code reads only directories inside the server's working directory, which is the home or " +
+        "filesystem root here; start the server in the project directory",
+    );
+  }
+  return (paths ?? ["."]).map((path) => {
+    let real = resolve(base, path);
+    try {
+      real = realpathSync(real);
+    } catch {}
+    if (real !== base && !real.startsWith(base + sep)) {
+      throw new ValidationError(
+        `index_code reads only directories inside the server's working directory; ${pyRepr(path)} is outside it`,
+      );
+    }
+    return real;
+  });
+}
+
+/**
+ * Shorten a code index result for an agent: counts by status, the files that changed, and every skip and notice.
+ *
+ * @param result (CodeIndexResult): the result.
+ * @return (Record<string, unknown>): the summary.
+ */
+export function codeSummary(result: CodeIndexResult): Record<string, unknown> {
+  const counts: Record<string, number> = { added: 0, updated: 0, unchanged: 0, removed: 0 };
+  for (const entry of result.files) counts[entry.status]! += 1;
+  return {
+    roots: result.roots,
+    counts,
+    changed: result.files
+      .filter((f) => f.status !== "unchanged")
+      .map((f) => ({ path: f.path, status: f.status, entities: f.entities, relations: f.relations })),
+    skipped: result.skipped,
+    notices: result.notices,
+    ignored: result.ignored,
+    warnings: result.warnings,
+  };
+}
+
+/**
+ * Reword an insert, sync, or code index result's warnings, or a prune result's note, for the CLI and MCP server, which take settings from flags or the environment.
+ *
+ * @param result (InsertResult | SyncResult | CodeIndexResult | PruneResult): the insert, sync, code index, or prune result.
+ * @return (InsertResult | SyncResult | CodeIndexResult | PruneResult): the same result.
+ */
+export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult | PruneResult>(result: T): T {
   if ("warnings" in result) {
     for (const warning of result.warnings) warning.message = surfaceHint(warning.message);
   } else if (result.note !== null) {

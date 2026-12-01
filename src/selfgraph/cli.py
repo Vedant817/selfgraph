@@ -18,6 +18,7 @@ from . import _ops
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
 from ._install import AGENTS, apply_changes, plan_install, server_command
+from .code._files import SKIPPED_NAMES
 from .errors import (
     WARNING_HINTS,
     NotFoundError,
@@ -28,7 +29,7 @@ from .errors import (
     surface_hint,
 )
 from .ids import _unstorable
-from .models import InsertWarning, Stance, Status, SyncedSource, SyncResult, TimelineEvent
+from .models import CodeLimits, InsertWarning, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
@@ -560,15 +561,16 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
     return _inserted(result)
 
 
-def _synced_line(source: SyncedSource) -> str:
-    """One line for a source a sync changed: its status, id, and relation counts.
+def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
+    """One line for a source a sync or code index changed: its status, id, and relation counts.
 
-    @param source (SyncedSource): the synced source.
+    @param status (str): the source's status.
+    @param name (str): the source id.
+    @param diff (SourceDiff | None): the relations the change added, kept, and retired, or None.
     @return (str): the line.
     """
-    diff = source.source_diff
     counts = "" if diff is None else f" ({len(diff.added)} added, {len(diff.kept)} kept, {len(diff.retired)} retired)"
-    return f"{source.status} {source.source_id}{counts}"
+    return f"{status} {name}{counts}"
 
 
 async def _watch(graph, args) -> AsyncIterator[str]:
@@ -588,7 +590,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
         if seen is None or changed or gone:
             for source in (await _sync_files(graph, args, folder, found, changed)).sources:
                 if source.status != "unchanged":
-                    yield _synced_line(source)
+                    yield _changed_line(source.status, source.source_id, source.source_diff)
         seen = found
         await asyncio.sleep(args.watch)
 
@@ -607,6 +609,75 @@ async def _sync(graph, args):
         found = _scan(folder, [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS])
         return await _sync_files(graph, args, folder, found, found.keys())
     async for line in _watch(graph, args):
+        print(line, flush=True)
+
+
+def _code_options(args) -> dict[str, Any]:
+    """The graph.code.index options a parsed code index command asks for.
+
+    @param args (argparse.Namespace): the parsed command.
+    @return (dict[str, Any]): the keyword arguments for graph.code.index.
+    """
+    limits = {key: getattr(args, f"limit_{key}") for key in CodeLimits.model_fields}
+    return {
+        "languages": args.language,
+        "ignore": args.ignore,
+        "limits": {key: value for key, value in limits.items() if value is not None} or None,
+        "remove_missing": not args.keep_missing,
+    }
+
+
+def _code_stamps(roots: list[str]) -> dict[str, tuple[int, int]]:
+    """The mtime and size of every file under the roots, outside hidden and dependency folders.
+
+    @param roots (list[str]): the root directories.
+    @return (dict[str, tuple[int, int]]): each file's path and its mtime and size.
+    """
+    found: dict[str, tuple[int, int]] = {}
+    pending = list(roots)
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        if not entry.name.startswith(".") and entry.name not in SKIPPED_NAMES:
+                            pending.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        stat = entry.stat(follow_symlinks=False)
+                        found[entry.path] = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            continue
+    return found
+
+
+async def _code_watch(graph, args) -> AsyncIterator[str]:
+    """Index code, then poll its directories and index again when a file changes, yielding a line per changed file.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed code index command; watch holds the seconds between polls.
+    @return (AsyncIterator[str]): one line per file each run added, updated, or removed.
+    """
+    seen: dict[str, tuple[int, int]] | None = None
+    while True:
+        found = _code_stamps(args.directories)
+        if found != seen:
+            for entry in _inserted(await graph.code.index(args.directories, **_code_options(args))).files:
+                if entry.status != "unchanged":
+                    yield _changed_line(entry.status, entry.path, entry.source_diff)
+            seen = found
+        await asyncio.sleep(args.watch)
+
+
+async def _code_index(graph, args):
+    """Index code once and return the result, or with --watch print a line per change until interrupted.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed code index command.
+    @return (CodeIndexResult | None): the result, or None with --watch.
+    """
+    if args.watch is None:
+        return _inserted(await graph.code.index(args.directories, **_code_options(args)))
+    async for line in _code_watch(graph, args):
         print(line, flush=True)
 
 
@@ -1036,6 +1107,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
+
+    code = sub.add_parser("code", help="index source code into the graph").add_subparsers(dest="action", required=True)
+    ci = code.add_parser(
+        "index",
+        help="parse source files into files, declarations, module references, and call sites; unchanged "
+        "files cost no write",
+    )
+    ci.add_argument("directories", nargs="+", metavar="DIRECTORY", help="one root, or up to eight that form one graph")
+    ci.add_argument("--language", action="append", metavar="LANGUAGE", help="index only this language id (repeatable)")
+    ci.add_argument(
+        "--ignore", action="append", metavar="PATTERN", help="extra ignore pattern in .gitignore syntax (repeatable)"
+    )
+    ci.add_argument(
+        "--keep-missing",
+        action="store_true",
+        help="keep the files indexed before that this run did not index, instead of retiring them",
+    )
+    for key, default in CodeLimits().model_dump().items():
+        flag = f"--limit-{key.replace('_', '-')}"
+        ci.add_argument(flag, dest=f"limit_{key}", type=int, metavar="N", help=f"{key} limit (default {default})")
+    ci.add_argument(
+        "--watch",
+        nargs="?",
+        const=2.0,
+        type=_seconds,
+        metavar="SECONDS",
+        help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
+    )
+    ci.set_defaults(func=_code_index)
 
     ent = sub.add_parser(
         "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"

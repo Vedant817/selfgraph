@@ -12,6 +12,7 @@ import {
 } from "@commander-js/extra-typings";
 
 import { SelfGraph } from "./client.js";
+import { SKIPPED_NAMES } from "./code/files.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
@@ -22,6 +23,8 @@ import { comparePy, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
 import { runStdio } from "./mcp.js";
 import {
+  CODE_LIMITS,
+  type CodeIndexResult,
   DEFAULT_STANCE,
   DEFAULT_STATUS,
   type EvidenceInput,
@@ -32,9 +35,9 @@ import {
   type JsonObject,
   type NeighborsResult,
   type PathResult,
+  type SourceDiff,
   Stance,
   Status,
-  type SyncedSource,
   type SyncResult,
   type TimelineEvent,
 } from "./models.js";
@@ -413,7 +416,7 @@ async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: Sel
  * @param result (T): the insert or sync result.
  * @return (T): the same result, its warnings worded for the CLI.
  */
-function inserted<T extends InsertResult | SyncResult>(result: T): T {
+function inserted<T extends InsertResult | SyncResult | CodeIndexResult>(result: T): T {
   for (const w of surfaced(result).warnings) {
     if (!LOGGED_WARNINGS.includes(w.code)) log(`${w.code}: ${w.message}`);
   }
@@ -550,16 +553,17 @@ async function syncFiles(
 }
 
 /**
- * One line for a source a sync changed: its status, id, and relation counts.
+ * One line for a source a sync or code index changed: its status, id, and relation counts.
  *
- * @param source (SyncedSource): the synced source.
+ * @param status (string): the source's status.
+ * @param name (string): the source id.
+ * @param diff (SourceDiff | null): the relations the change added, kept, and retired, or null.
  * @return (string): the line.
  */
-function syncedLine(source: SyncedSource): string {
-  const diff = source.source_diff;
+function changedLine(status: string, name: string, diff: SourceDiff | null): string {
   const counts =
     diff === null ? "" : ` (${diff.added.length} added, ${diff.kept.length} kept, ${diff.retired.length} retired)`;
-  return `${source.status} ${source.source_id}${counts}`;
+  return `${status} ${name}${counts}`;
 }
 
 /**
@@ -580,7 +584,7 @@ export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlag
     const gone = seen !== null && o.removeMissing === true && [...seen.keys()].some((path) => !found.has(path));
     if (seen === null || changed.size || gone) {
       for (const source of (await syncFiles(graph, folder, o, found.keys(), changed)).sources) {
-        if (source.status !== "unchanged") yield syncedLine(source);
+        if (source.status !== "unchanged") yield changedLine(source.status, source.source_id, source.source_diff);
       }
     }
     seen = found;
@@ -611,6 +615,99 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
   const graph = SelfGraph.connect(connectSettings(cmd));
   try {
     for await (const line of watchFolder(graph, directory, o)) await writeOut(`${line}\n`);
+  } finally {
+    await graph.close();
+  }
+}
+
+type CodeFlags = {
+  language: string[];
+  ignore: string[];
+  keepMissing?: true;
+  watch?: number | true;
+} & Record<string, unknown>;
+
+/**
+ * The graph.code.index options a parsed code index command asks for.
+ *
+ * @param o (CodeFlags): the command's flags.
+ * @return (CodeIndexOptions): the options for graph.code.index.
+ */
+function codeOptions(o: CodeFlags) {
+  const limits = Object.fromEntries(
+    Object.keys(CODE_LIMITS)
+      .map((key) => [key, o[`limit_${key}`.replace(/_(\w)/g, (_, c: string) => c.toUpperCase())]] as const)
+      .filter(([, value]) => value !== undefined),
+  );
+  return {
+    languages: o.language.length ? o.language : null,
+    ignore: o.ignore.length ? o.ignore : null,
+    limits: Object.keys(limits).length ? limits : null,
+    remove_missing: o.keepMissing !== true,
+  };
+}
+
+/**
+ * The mtime and size of every file under the roots, outside hidden and dependency folders.
+ *
+ * @param roots (string[]): the root directories.
+ * @return (Map<string, string>): each file's path and its mtime and size.
+ */
+function codeStamps(roots: string[]): Map<string, string> {
+  const found = new Map<string, string>();
+  const pending = [...roots];
+  while (pending.length) {
+    const directory = pending.pop()!;
+    try {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = join(directory, entry.name);
+        if (entry.isDirectory()) {
+          if (!entry.name.startsWith(".") && !SKIPPED_NAMES.has(entry.name)) pending.push(path);
+        } else if (entry.isFile()) {
+          const info = statSync(path, { bigint: true });
+          found.set(path, `${info.mtimeNs}:${info.size}`);
+        }
+      }
+    } catch {}
+  }
+  return found;
+}
+
+/**
+ * Index code, then poll its directories and index again when a file changes, yielding a line per changed file.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param directories (string[]): the roots.
+ * @param o (CodeFlags): the command's flags; watch holds the seconds between polls, or true for 2.
+ * @return (AsyncGenerator<string>): one line per file each run added, updated, or removed.
+ */
+export async function* watchCode(graph: SelfGraph, directories: string[], o: CodeFlags): AsyncGenerator<string> {
+  const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
+  let seen: Map<string, string> | null = null;
+  for (;;) {
+    const found = codeStamps(directories);
+    if (seen === null || seen.size !== found.size || [...found].some(([path, stamp]) => seen!.get(path) !== stamp)) {
+      for (const entry of inserted(await graph.code.index(directories, codeOptions(o))).files) {
+        if (entry.status !== "unchanged") yield changedLine(entry.status, entry.path, entry.source_diff);
+      }
+      seen = found;
+    }
+    await sleep(seconds * 1000);
+  }
+}
+
+/**
+ * Run the code index command: once, printing the result, or with --watch until interrupted, printing a line per change.
+ *
+ * @param cmd (Command): the command being run.
+ * @param directories (string[]): the roots.
+ * @param o (CodeFlags): the command's flags.
+ */
+async function codeCommand(cmd: { optsWithGlobals(): GlobalOptions }, directories: string[], o: CodeFlags) {
+  if (o.watch === undefined) return emit(cmd, async (g) => inserted(await g.code.index(directories, codeOptions(o))));
+  const graph = SelfGraph.connect(connectSettings(cmd));
+  try {
+    for await (const line of watchCode(graph, directories, o)) await writeOut(`${line}\n`);
   } finally {
     await graph.close();
   }
@@ -1505,6 +1602,28 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
+
+  const code = program
+    .command("code")
+    .description("index source code into the graph")
+    .command("index <directories...>")
+    .description(
+      "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
+    )
+    .option("--language <LANGUAGE>", "index only this language id (repeatable)", collect, [])
+    .option("--ignore <PATTERN>", "extra ignore pattern in .gitignore syntax (repeatable)", collect, [])
+    .option("--keep-missing", "keep the files indexed before that this run did not index, instead of retiring them");
+  for (const [key, value] of Object.entries(CODE_LIMITS)) {
+    const flag = `--limit-${key.replaceAll("_", "-")}`;
+    code.option(`${flag} <N>`, `${key} limit (default ${value})`, intArg(flag));
+  }
+  code
+    .option(
+      "--watch [SECONDS]",
+      "keep polling the directories every SECONDS (default 2) and index again when a file changes",
+      secondsArg,
+    )
+    .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
 
   entityCommands(program);
   relationCommands(program);

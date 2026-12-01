@@ -120,8 +120,8 @@ def test_python_typescript_tsx_and_javascript_yield_their_declarations():
     assert main.type == "Method" and main.name == "Service.run" and main.aliases == ["run"]
     assert main.properties["line"] == 9 and main.properties["signature"] == "def run(self, user: User) -> str:"
     again = run(g.code.index(FIXTURE))
-    assert {f.status for f in again.files} == {"updated"}
-    assert all(f.source_diff is not None and not f.source_diff.retired for f in again.files)
+    assert {f.status for f in again.files} == {"unchanged"}
+    assert all(f.source_diff is None for f in again.files)
 
 
 def test_ids_are_the_same_in_two_namespaces():

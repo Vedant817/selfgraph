@@ -37,6 +37,7 @@ namespace.
 | `roots` | | One directory, or up to eight that form one graph. With several, each path starts with its root's directory name, so the roots need different names and must not overlap. |
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
+| `remove_missing` | `True` | Retire the files indexed before that this run did not index. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
 ## Languages
@@ -108,8 +109,8 @@ a quote of the declaration, import, or call (up to 2400 characters for a
 declaration and 1200 for the others), and `start_offset` and `end_offset`, which
 count characters in the file, so `text[start_offset:end_offset]` is the quote.
 
-The result lists every file with its `status` (`added`, or `updated` when the
-graph already held it), `language`, `source_version`, `entities` and `relations`
+The result lists every file with its `status` (`added`, `updated`, `unchanged`,
+or `removed`, see [Incremental runs](#incremental-runs)), `language`, `source_version`, `entities` and `relations`
 counts, and `source_diff`. `notices` lists syntax errors and unreadable ignore
 files, `ignored` counts the paths the ignore rules excluded, and `skipped` lists
 each file that was not indexed with its `reason`:
@@ -126,6 +127,30 @@ each file that was not indexed with its `reason`:
 | `not_utf8` | The file is not valid UTF-8. |
 | `unreadable` | The file cannot be read. |
 | `unparsable` | The parser could not read the file. |
+
+## Incremental runs
+
+Run `graph.code.index` again after an edit and only what changed is written:
+
+- A file whose text and facts match its current source version is `unchanged`.
+  It costs no write and its `source_diff` is null.
+- A changed file is `updated`: its source is replaced, so a declaration, import,
+  or call it no longer holds is retired, and `source_diff` lists the relations
+  added, kept, and retired.
+- A new file is `added`.
+- With `remove_missing` (the default), a file indexed before that this run did
+  not index, because it was deleted, renamed, or is now ignored or skipped, is
+  `removed`: its source is retired like a replaced source with no facts. Its
+  entities stay, but no current relation reaches them through it.
+
+A renamed file shows as `removed` under its old path and `added` under its new
+one. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)
+and `as_of` still show the old code. Pass `remove_missing=False` to index part of
+a codebase, such as one language, without retiring the rest.
+
+From the command line, `selfgraph code index DIR --watch` indexes again each time
+a file changes ([CLI](cli.md#code-index)). The MCP `index_code` tool runs the same
+index on directories inside the server's working directory ([MCP](mcp.md#indexing-code)).
 
 ## Several roots
 

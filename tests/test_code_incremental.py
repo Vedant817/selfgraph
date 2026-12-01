@@ -1,0 +1,111 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import pytest
+from helpers import fresh_graph, mcp_session, run
+
+from selfgraph import ValidationError
+from selfgraph.cli import _code_watch, build_parser, dispatch
+
+pytest.importorskip("tree_sitter_python")
+
+FIXTURE = Path(__file__).parent / "fixtures" / "code"
+
+
+def tree(root: Path, files: dict[str, str]) -> Path:
+    """Write a small source tree.
+
+    @param root (Path): the root directory.
+    @param files (dict[str, str]): each relative path with its text.
+    @return (Path): the root.
+    """
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    return root
+
+
+def statuses(result) -> dict[str, str]:
+    """Map each file a code index changed to its status.
+
+    @param result (CodeIndexResult): the result.
+    @return (dict[str, str]): each path that is not unchanged, with its status.
+    """
+    return {f.path: f.status for f in result.files if f.status != "unchanged"}
+
+
+def test_a_second_run_over_unchanged_files_writes_nothing():
+    g = fresh_graph("code-again")
+    run(g.code.index(str(FIXTURE)))
+    rows = run(g.relations.list(limit=1000)).items
+    since = max(r.created_at for r in rows)
+    again = run(g.code.index(str(FIXTURE)))
+    assert statuses(again) == {} and again.files
+    diff = run(g.diff(since))
+    assert (diff.entities_created, diff.relations_added, diff.relations_retired, diff.relations_revised) == (
+        [],
+        [],
+        [],
+        [],
+    )
+
+
+def test_edit_rename_and_delete_retire_what_the_files_no_longer_contain(tmp_path):
+    root = tree(tmp_path, {"a.py": "def old():\n    pass\n", "b.py": "def keep():\n    pass\n", "c.py": "X = 1\n"})
+    g = fresh_graph("code-edit")
+    run(g.code.index(str(root)))
+    (root / "a.py").write_text("def new():\n    pass\n", encoding="utf-8")
+    (root / "b.py").rename(root / "d.py")
+    (root / "c.py").unlink()
+    result = run(g.code.index(str(root)))
+    assert statuses(result) == {"a.py": "updated", "b.py": "removed", "c.py": "removed", "d.py": "added"}
+    removed = {f.path: f.source_diff.retired for f in result.files if f.status == "removed"}
+    assert len(removed["b.py"]) == 1 and removed["c.py"] == []
+    contains = {r.to_entity for r in run(g.relations.list(type="CONTAINS", limit=100)).items}
+    assert contains == {"function:a.py:new", "function:d.py:keep"}
+    old = run(g.relations.list(to_entity="function:a.py:old", include_invalidated=True)).items
+    assert [r.invalidated_at is not None for r in old] == [True]
+    (root / "d.py").unlink()
+    kept = run(g.code.index(str(root), remove_missing=False))
+    assert statuses(kept) == {} and run(g.relations.list(to_entity="function:d.py:keep")).items
+    with pytest.raises(ValidationError, match="remove_missing must be a boolean"):
+        run(g.code.index(str(root), remove_missing="no"))
+
+
+def test_cli_code_index_runs_once_watches_and_rejects_a_bad_limit(tmp_path, capsys):
+    root = tree(tmp_path, {"a.py": "def a():\n    pass\n", "b.py": "def b():\n    pass\n"})
+    g = fresh_graph("code-cli")
+    run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--language", "python"])))
+    assert [f["status"] for f in json.loads(capsys.readouterr().out)["files"]] == ["added", "added"]
+    watched = fresh_graph("code-watch")
+    lines = _code_watch(watched, build_parser().parse_args(["code", "index", str(root), "--watch", "0.01"]))
+    assert [run(anext(lines)) for _ in range(2)] == [
+        "added a.py (1 added, 0 kept, 0 retired)",
+        "added b.py (1 added, 0 kept, 0 retired)",
+    ]
+    (root / "a.py").write_text("def a():\n    pass\n\n\ndef c():\n    pass\n", encoding="utf-8")
+    assert run(asyncio.wait_for(anext(lines), 10)) == "updated a.py (1 added, 1 kept, 0 retired)"
+    run(lines.aclose())
+    with pytest.raises(ValidationError, match=r"^--limit-files expects an integer, got 'x'$") as bad:
+        build_parser().parse_args(["code", "index", str(root), "--limit-files", "x"])
+    assert bad.value.field == "limit_files"
+
+
+def test_mcp_index_code_reads_only_inside_the_working_directory(tmp_path, monkeypatch):
+    root = tree(tmp_path / "project", {"src/a.py": "def a():\n    pass\n"})
+    monkeypatch.chdir(root)
+    with mcp_session(prefix="mcp-code") as srv:
+        summary = run(srv.index_code(paths=["src"]))
+        assert summary["roots"] == [os.path.realpath(root / "src")]
+        assert summary["counts"] == {"added": 1, "updated": 0, "unchanged": 0, "removed": 0}
+        assert summary["changed"] == [{"path": "a.py", "status": "added", "entities": 2, "relations": 1}]
+        assert run(srv.index_code())["counts"]["removed"] == 1
+        for outside in ("..", str(tmp_path), "src/../.."):
+            with pytest.raises(ValidationError, match=f"; {outside!r} is outside it$"):
+                run(srv.index_code(paths=[outside]))
+        for base in (os.path.expanduser("~"), os.sep):
+            monkeypatch.chdir(base)
+            with pytest.raises(ValidationError, match="which is the home or filesystem root here"):
+                run(srv.index_code())

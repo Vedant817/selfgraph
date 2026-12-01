@@ -1145,12 +1145,14 @@ CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".
 
 
 async def code_graph(graph):
-    """Index the code fixture and read back the result, its languages, every entity, and every relation with evidence.
+    """Index the code fixture twice and read back both results, the languages, every entity, and every relation with
+    evidence.
 
     @param graph (SelfGraph): the graph, in a fresh namespace.
-    @return (dict): the index result, the languages it parsed, and the stored graph.
+    @return (dict): the index result, the second run's result, the languages it parsed, and the stored graph.
     """
     result = await graph.code.index(CODE_FIXTURE)
+    second = await graph.code.index(CODE_FIXTURE)
     entities = sorted([e async for e in graph.entities.iterate()], key=lambda e: e.id)
     rows = []
     for r in sorted([r async for r in graph.relations.iterate()], key=lambda r: r.id):
@@ -1162,6 +1164,7 @@ async def code_graph(graph):
         rows.append([r.id, r.from_entity, r.type, r.to_entity, r.properties, evidence])
     return {
         "result": to_jsonable(result),
+        "second": to_jsonable(second),
         "languages": sorted({f.language or "" for f in result.files}),
         "entities": [[e.id, e.type, e.name, e.aliases, e.properties] for e in entities],
         "relations": rows,

@@ -27,6 +27,8 @@ import {
   bindParams,
   checkedCypher,
   checkSettings,
+  codeRoots,
+  codeSummary,
   currentRelation,
   type GraphSettings,
   namespaceListing,
@@ -334,6 +336,23 @@ export const TOOLS: Tool[] = [
           placeholders: a.placeholders,
         }),
       ),
+  }),
+  tool({
+    name: "index_code",
+    description:
+      "Index source code into the graph: files, declarations such as Function and Class, module references, and call " +
+      "sites, each cited by file and line. paths are directories inside the server's working directory (default: the " +
+      "working directory itself); nothing outside it is read, and the project is never run or built. Unchanged files " +
+      "cost no write. languages limits the run to these language ids. remove_missing retires the files indexed before " +
+      "that this run did not index. Returns counts by status, the files that changed, and the skipped files and " +
+      "notices.",
+    input: { paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
+    run: async (g, a) => {
+      const roots = codeRoots(a.paths);
+      return codeSummary(
+        surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing })),
+      );
+    },
   }),
   tool({
     name: "create_entity",
@@ -1026,6 +1045,7 @@ const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations"];
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
 const IDEMPOTENT = [
   "insert_facts",
+  "index_code",
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "certify_relation",
