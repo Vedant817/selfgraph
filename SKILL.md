@@ -213,6 +213,8 @@ To cite, pass `numbered=True`: each context record gets `#n` in its header (`GRA
 
 `strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a datetime, ISO 8601 text, or a relative time such as `7d`; no offset means UTC) reads the graph as it was at that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its cost grows linearly with the graph. `rerank="lexical"` (or `"embeddings"` with an `embedder=`) reorders the context records by relevance to the query before the budget cuts them; it is `off` by default. See `docs/retrieval.md`.
 
+`await graph.search("charge card", types=["Function"], kinds=["entity"], k=20)` ranks entities (by the seeding tiers) and source passages (BM25 over chunk text) for a query with no walk and no context: `result.hits` lists `{kind, id, score, matched, entity | passage}`, best first, then by id, and `rerank` rescores them. Matching splits camelCase words, so `charge card` finds `chargeCard` and `charge_card`. Use it to get ids; use `retrieve` for context to answer from.
+
 ## Navigating from a known entity
 
 ```python

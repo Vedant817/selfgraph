@@ -30,12 +30,15 @@ import type {
   Preference,
   Relation,
   RetrievalResult,
+  SearchHit,
+  SearchPassage,
+  SearchResult,
   Subgraph,
   TermCoverage,
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { Embedder, GraphPrimitives, Props } from "./protocols.js";
-import { canonicalRelationType, type ParsedSchema } from "./schema.js";
+import { canonicalEntityType, canonicalRelationType, type ParsedSchema } from "./schema.js";
 import { decodeEntity } from "./serde.js";
 import { definitionIndex, expandTokens, groundedTerms, schemaForms, stem } from "./terms.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
@@ -79,6 +82,8 @@ const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
 const EMBED_CACHE = 50_000;
 const RRF_K = 60;
+const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
+export const KINDS = ["entity", "passage"] as const;
 export const HUB_DEGREE = 50;
 const MAX_MATCHES = 10;
 
@@ -136,6 +141,17 @@ function shortTokens(text: string): Set<string> {
   const out = new Set<string>();
   for (const t of wordRuns(fold(text))) if (cpLen(t) === 1) out.add(t);
   return out;
+}
+
+/**
+ * Append the parts of each camelCase or PascalCase word, so chargeCard also matches charge card.
+ *
+ * @param text (string): the text to read.
+ * @return (string): the text, then the parts of every word with an inner case change.
+ */
+function codeWords(text: string): string {
+  const parts = wordRuns(text).filter((w) => w.search(CASE_BREAK) >= 0);
+  return [text, ...parts.map((w) => w.replace(CASE_BREAK, " "))].join(" ");
 }
 
 function entityText(e: Entity): string {
@@ -393,6 +409,7 @@ export function selectSeeds(entities: Entity[], queryTokens: Set<string>, k: num
  * @param exact (Set<string>): short query tokens that seed an entity whose whole name equals one.
  * @param asOf (AsOf | null): score only the entities visible at this time, or null for all.
  * @param valid (Preference[] | null): the preference versions valid at asOf.
+ * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
  * @return (Array<[Entity, number]>): seed entities with their scores, best first.
  */
 async function scanSeeds(
@@ -403,6 +420,7 @@ async function scanSeeds(
   exact: Set<string>,
   asOf: ops.AsOf | null,
   valid: Preference[] | null,
+  keep: ((e: Entity) => boolean) | null = null,
 ): Promise<Array<[Entity, number]>> {
   let stats: CorpusStats | null = null;
   let kept: Kept | null = [[], 0];
@@ -410,7 +428,7 @@ async function scanSeeds(
   let firstDocs: EntityDoc[] | null = null;
   let pagesRead = 0;
   let queryStems: Set<string> = new Set();
-  for await (const page of entityPages(store, ns, asOf, valid)) {
+  for await (const page of entityPages(store, ns, asOf, valid, keep)) {
     let docs: EntityDoc[] | null;
     [stats, docs] = seedCorpus(page, queryTokens, stats, kept !== null);
     pagesRead += 1;
@@ -427,7 +445,7 @@ async function scanSeeds(
   const retained = kept;
   async function* scored(): AsyncGenerator<[Entity[], EntityDoc[] | null]> {
     if (pagesRead === 1) yield [first, firstDocs];
-    else if (retained === null) for await (const page of entityPages(store, ns, asOf, valid)) yield [page, null];
+    else if (retained === null) for await (const page of entityPages(store, ns, asOf, valid, keep)) yield [page, null];
     else if (retained[0].length) yield [retained[0].map(([entity]) => entity), retained[0].map(([, doc]) => doc)];
   }
   let best: Array<[Entity, number]> = [];
@@ -445,6 +463,7 @@ async function scanSeeds(
  * @param ns (string): the namespace to read.
  * @param asOf (AsOf | null): keep only the entities visible at this time, or null for all.
  * @param valid (Preference[] | null): the preference versions valid at asOf.
+ * @param keep (((e: Entity) => boolean) | null): keep only the entities it accepts, or null for all.
  * @return (AsyncGenerator<Entity[]>): the pages.
  */
 async function* entityPages(
@@ -452,11 +471,13 @@ async function* entityPages(
   ns: string,
   asOf: ops.AsOf | null,
   valid: Preference[] | null,
+  keep: ((e: Entity) => boolean) | null = null,
 ): AsyncGenerator<Entity[]> {
-  for await (const page of ops.keyset(
+  for await (let page of ops.keyset(
     (after, limit) => ops.listEntities(store, ns, { skip: 0, limit, after }),
     SEED_PAGE,
   )) {
+    if (keep !== null) page = page.filter(keep);
     if (asOf === null || valid === null) {
       yield page;
       continue;
@@ -512,6 +533,7 @@ async function embed(embedder: Embedder, texts: string[]): Promise<number[][]> {
  * @param k (number): the maximum number of seeds to keep.
  * @param asOf (AsOf | null): score only the entities visible at this time, or null for all.
  * @param valid (Preference[] | null): the preference versions valid at asOf.
+ * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
  * @return (Array<[Entity, number]>): the entities with a positive similarity, with it.
  */
 async function embeddingSeeds(
@@ -521,6 +543,7 @@ async function embeddingSeeds(
   k: number,
   asOf: ops.AsOf | null,
   valid: Preference[] | null,
+  keep: ((e: Entity) => boolean) | null = null,
 ): Promise<Array<[Entity, number]>> {
   const ns = graph.namespace;
   const { embeddings: cache } = graph.tiers;
@@ -528,7 +551,7 @@ async function embeddingSeeds(
   const [target] = await embed(embedder, [query]);
   const key = (eid: string): string => JSON.stringify([ns, eid]);
   let best: Array<[Entity, number]> = [];
-  for await (const page of entityPages(store, ns, asOf, valid)) {
+  for await (const page of entityPages(store, ns, asOf, valid, keep)) {
     const texts = new Map(page.map((e) => [e.id, entityText(e)]));
     const found = new Map<string, number[]>();
     for (const e of page) {
@@ -578,6 +601,48 @@ function fuse(rankings: ReadonlyArray<ReadonlyArray<[Entity, number]>>, k: numbe
     [...scores].map(([eid, score]) => [entities.get(eid)!, score] as [Entity, number]),
     k,
   );
+}
+
+/**
+ * Rank entities for a query on the seeding ladder: BM25, schema synonyms, then the embedder fused in.
+ *
+ * @param graph (GraphAccess): the graph, for its schema and embedder.
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param query (string): the query text.
+ * @param k (number): the maximum number of entities to keep.
+ * @param seeds (SeedTier): the seeding tier.
+ * @param asOf (AsOf | null): score only the entities visible at this time, or null for all.
+ * @param valid (Preference[] | null): the preference versions valid at asOf.
+ * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
+ * @param code (boolean): also split the query's camelCase words, as search does.
+ * @return ([Array<[Entity, number]>, string, Set<string>]): the entities with their scores, best first, the tier that ran, and the query tokens they were matched on.
+ */
+async function seed(
+  graph: GraphAccess,
+  store: GraphPrimitives,
+  ns: string,
+  query: string,
+  k: number,
+  seeds: SeedTier,
+  asOf: ops.AsOf | null,
+  valid: Preference[] | null,
+  keep: ((e: Entity) => boolean) | null = null,
+  code = false,
+): Promise<[Array<[Entity, number]>, string, Set<string>]> {
+  let found = tokens(code ? codeWords(query) : query);
+  const exact = shortTokens(query);
+  let tier = "bm25";
+  if (seeds !== "bm25" && graph.schema !== null) {
+    found = expandTokens(found, graph.schema, tokens);
+    tier = "synonyms";
+  }
+  let scored = found.size || exact.size ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep) : [];
+  if (seeds === "embeddings" && graph.tiers.embedder !== null) {
+    scored = fuse([scored, await embeddingSeeds(graph, store, query, k, asOf, valid, keep)], k);
+    tier = "embeddings";
+  }
+  return [scored, tier, found];
 }
 
 /**
@@ -1061,21 +1126,15 @@ function displayName(e: Entity): string {
 type ContextLine = [kind: ContextEvidence["kind"], id: string, header: string, text: string];
 
 /**
- * Reorder the passages among themselves and the graph records among themselves by relevance to the query.
+ * Score texts by relevance to the query with a reranking tier.
  *
  * @param graph (GraphAccess): the graph, with its embedder or reranker.
  * @param tier (string): "lexical", "embeddings", or "custom".
- * @param query (string): the query, or the seed entities' names and aliases.
- * @param records (ContextLine[]): each record's kind, id, header, and text, passages first.
- * @return (ContextLine[]): the records, passages still first, best first, ties in their given order.
+ * @param query (string): the query.
+ * @param texts (string[]): the texts to score.
+ * @return (number[]): one score per text, higher first.
  */
-async function rerankRecords(
-  graph: GraphAccess,
-  tier: string,
-  query: string,
-  records: ContextLine[],
-): Promise<ContextLine[]> {
-  const texts = records.map(([, , , text]) => text);
+async function rerankScores(graph: GraphAccess, tier: string, query: string, texts: string[]): Promise<number[]> {
   let scores: number[];
   if (tier === "lexical") {
     const queryTokens = tokens(query);
@@ -1101,6 +1160,26 @@ async function rerankRecords(
       throw new ValidationError("reranker scores must be finite numbers");
     }
   }
+  return scores;
+}
+
+/**
+ * Reorder the passages among themselves and the graph records among themselves by relevance to the query.
+ *
+ * @param graph (GraphAccess): the graph, with its embedder or reranker.
+ * @param tier (string): "lexical", "embeddings", or "custom".
+ * @param query (string): the query, or the seed entities' names and aliases.
+ * @param records (ContextLine[]): each record's kind, id, header, and text, passages first.
+ * @return (ContextLine[]): the records, passages still first, best first, ties in their given order.
+ */
+async function rerankRecords(
+  graph: GraphAccess,
+  tier: string,
+  query: string,
+  records: ContextLine[],
+): Promise<ContextLine[]> {
+  const texts = records.map(([, , , text]) => text);
+  const scores = await rerankScores(graph, tier, query, texts);
   const section = (i: number): number => (records[i]![0] === "passage" ? 0 : 1);
   const order = records.map((_, i) => i).sort((a, b) => section(a) - section(b) || scores[b]! - scores[a]!);
   return order.map((i) => records[i]!);
@@ -1412,19 +1491,7 @@ async function run(
     seeded = "entity_ids";
   } else {
     queryTokens = tokens(query);
-    const exact = shortTokens(query);
-    let seedTokens = queryTokens;
-    seeded = "bm25";
-    if (seeds !== "bm25" && graph.schema !== null) {
-      seedTokens = expandTokens(queryTokens, graph.schema, tokens);
-      seeded = "synonyms";
-    }
-    seedsScored = seedTokens.size || exact.size ? await scanSeeds(store, ns, seedTokens, k, exact, asOf, valid) : [];
-    if (seeds === "embeddings" && graph.tiers.embedder !== null) {
-      const semantic = await embeddingSeeds(graph, store, query, k, asOf, valid);
-      seedsScored = fuse([seedsScored, semantic], k);
-      seeded = "embeddings";
-    }
+    [seedsScored, seeded] = await seed(graph, store, ns, query, k, seeds, asOf, valid);
   }
   const seedIds = seedsScored.map(([e]) => e.id);
   const known = new Map(seedsScored.map(([e]) => [e.id, e]));
@@ -1515,6 +1582,151 @@ async function run(
     hubs: [...hubs].sort(comparePy),
     ...(cited === null ? {} : { evidence: cited }),
   };
+}
+
+export type SearchKind = (typeof KINDS)[number];
+
+export interface SearchOptions {
+  types?: readonly string[] | null;
+  kinds?: readonly SearchKind[] | null;
+  k?: number;
+  seeds?: SeedTier | null;
+  rerank?: RerankTier | null;
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
+}
+
+const SEARCH_KEYS = keysOf<SearchOptions>({
+  types: true,
+  kinds: true,
+  k: true,
+  seeds: true,
+  rerank: true,
+  as_of: true,
+  known_at: true,
+});
+
+/**
+ * List the query tokens a hit holds: by stem among its tokens, or as a substring as the grep boost counts.
+ *
+ * @param found (Set<string>): the query tokens.
+ * @param folded (string): the hit's folded text, or "" to skip substrings.
+ * @param doc (string[]): the hit's tokens.
+ * @return (string[]): the matched tokens, sorted.
+ */
+function matched(found: Set<string>, folded: string, doc: string[]): string[] {
+  const stems = stemSet(doc);
+  return [...found].filter((t) => stems.has(stem(t)) || grepScore(new Set([t]), folded)).sort(comparePy);
+}
+
+/**
+ * Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace.
+ * @param queryTokens (Set<string>): the query tokens.
+ * @param k (number): the most passages to keep.
+ * @param asOf (AsOf | null): read only the source versions quotable at this time, as retrieve does.
+ * @return (SearchHit[]): the best k passage hits, ties by chunk id.
+ */
+async function passageHits(
+  store: GraphPrimitives,
+  ns: string,
+  queryTokens: Set<string>,
+  k: number,
+  asOf: ops.AsOf | null,
+): Promise<SearchHit[]> {
+  const terms = stemSet(queryTokens);
+  let stats: CorpusStats | null = null;
+  const found = new Map<string, [string, SearchPassage, string[]]>();
+  for await (const page of ops.keyset((after, limit) =>
+    store.matchNodes(ns, L_SOURCE_VERSION, { id_gt: after, limit }),
+  )) {
+    const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
+    const docs: string[][] = [];
+    for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {
+      for (const [section, text, cid] of chunks) {
+        const doc = tokenList(codeWords(`${section}\n${text}`));
+        docs.push(doc);
+        const kept = found.get(text);
+        if ((!kept || comparePy(cid, kept[0]) < 0) && [...stemSet(doc)].some((t) => terms.has(t))) {
+          const source = versions.get(sv)!.source_id as string;
+          found.set(text, [cid, { source_id: source, source_version: sv, section, text }, doc]);
+        }
+      }
+    }
+    stats = corpusStats(queryTokens, docs, stats);
+  }
+  if (stats === null) return [];
+  const [idf, avgdl] = weights(stats);
+  const hits = [...found.values()].map(([id, passage, doc]): SearchHit => {
+    const score = bm25(terms, idf, doc, avgdl);
+    return { kind: "passage", id, score, matched: matched(queryTokens, "", doc), entity: null, passage };
+  });
+  return hits.sort((a, b) => b.score - a.score || comparePy(a.id, b.id)).slice(0, k);
+}
+
+/**
+ * Rank the entities and source passages that match a query, without walking the graph or building context: the seeding ladder recalls entities, BM25 over chunk text recalls passages, and the rerank tier reorders the hits.
+ *
+ * @param graph (GraphAccess): the graph to read.
+ * @param query (string): the query.
+ * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of and known_at, read as retrieve reads them.
+ * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, best first, ties by id, and the tiers that ran.
+ */
+export async function search(graph: GraphAccess, query: string, options: SearchOptions = {}): Promise<SearchResult> {
+  checkOptions("search", options, SEARCH_KEYS);
+  if (typeof query !== "string") throw new ValidationError(`query must be a string, got ${typeName(query)}`);
+  if (!pyStrip(query)) throw new ValidationError("query cannot be empty");
+  const types = options.types ?? null;
+  const kinds = options.kinds ?? null;
+  for (const [name, given] of [
+    ["types", types],
+    ["kinds", kinds],
+  ] as const) {
+    if (given === null) continue;
+    requireList(name, given);
+    if (!given.length) {
+      throw new ValidationError(`${name} must name at least one ${name.slice(0, -1)}`, { field: name });
+    }
+  }
+  const wrong = (kinds ?? []).find((kind) => !(KINDS as readonly string[]).includes(kind));
+  if (wrong !== undefined) {
+    throw new ValidationError(`kinds must be entity or passage, got ${pyRepr(wrong)}`, { field: "kinds" });
+  }
+  const k = options.k ?? RETRIEVE_DEFAULTS.k;
+  requireInt("k", k);
+  if (k < 1) throw new ValidationError(`k must be >= 1, got ${k}`, { field: "k" });
+  const { embedder, max_tier: maxTier } = graph.tiers;
+  const seeds = options.seeds == null ? graph.tiers.seeds : seedTier(options.seeds, embedder, maxTier);
+  const rerank = options.rerank == null ? graph.tiers.rerank : rerankTier(options.rerank, embedder, maxTier);
+  const asOf = ops.parseAsOf(options.as_of, options.known_at);
+  const wanted = kinds ?? KINDS;
+  return graph.read(async (store, ns) => {
+    let hits: SearchHit[] = [];
+    let tier = "bm25";
+    if (wanted.includes("entity")) {
+      const valid = asOf === null ? null : await ops.preferencesAsOf(store, ns, asOf);
+      const key = (etype: string): string => ops.entityTypeKey(etype, (t) => canonicalEntityType(t, graph.schema));
+      const keys = types === null ? null : new Set(types.map(key));
+      const keep = keys === null ? null : (e: Entity): boolean => keys.has(key(e.type));
+      const [scored, ran, found] = await seed(graph, store, ns, query, k, seeds, asOf, valid, keep, true);
+      tier = ran;
+      for (const [entity, score] of scored) {
+        const hit = matched(found, ...entityDoc(entity));
+        hits.push({ kind: "entity", id: entity.id, score, matched: hit, entity, passage: null });
+      }
+    }
+    if (wanted.includes("passage")) hits.push(...(await passageHits(store, ns, tokens(codeWords(query)), k, asOf)));
+    if (rerank !== "off" && hits.length) {
+      const words = rerank === "lexical" ? codeWords : (text: string) => text;
+      const texts = hits.map((h) => words(h.entity ? entityText(h.entity) : h.passage!.text));
+      const scores = await rerankScores(graph, rerank, words(query), texts);
+      hits = hits.map((h, i) => ({ ...h, score: scores[i]! }));
+    }
+    hits.sort((a, b) => b.score - a.score || comparePy(a.id, b.id));
+    return { query, hits: hits.slice(0, k), tiers: { seeds: tier, rerank } };
+  });
 }
 
 export const DIRECTIONS = ["out", "in", "both"] as const;

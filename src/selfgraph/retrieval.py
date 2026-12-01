@@ -43,10 +43,13 @@ from .models import (
     Relation,
     RetrievalResult,
     RetrievalSeed,
+    SearchHit,
+    SearchPassage,
+    SearchResult,
     Subgraph,
     TermCoverage,
 )
-from .schema import canonical_relation_type
+from .schema import canonical_entity_type, canonical_relation_type
 from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, stem
 
 _log = logging.getLogger("selfgraph")
@@ -55,7 +58,7 @@ if TYPE_CHECKING:
     from .client import SelfGraph
     from .schema import Schema
 
-__all__ = ["answerability", "check_answerable", "find_path", "neighbors", "retrieve"]
+__all__ = ["answerability", "check_answerable", "find_path", "neighbors", "retrieve", "search"]
 
 _STOPWORDS = frozenset(
     {
@@ -159,6 +162,8 @@ _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
 _EMBED_CACHE = 50_000
 _RRF_K = 60
+_CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+KINDS = ("entity", "passage")
 HUB_DEGREE = 50
 _MAX_MATCHES = 10
 DIRECTIONS = ("out", "in", "both")
@@ -208,6 +213,15 @@ def _short_tokens(text: str) -> set[str]:
     @return (set[str]): the distinct casefolded one-character tokens.
     """
     return {t for t in _word_runs(_fold(text)) if len(t) == 1}
+
+
+def _code_words(text: str) -> str:
+    """Append the parts of each camelCase or PascalCase word, so chargeCard also matches charge card.
+
+    @param text (str): the text to read.
+    @return (str): the text, then the parts of every word with an inner case change.
+    """
+    return " ".join([text, *(_CASE_BREAK.sub(" ", w) for w in _word_runs(text) if _CASE_BREAK.search(w))])
 
 
 def _entity_text(e: Entity) -> str:
@@ -449,6 +463,7 @@ async def _scan_seeds(
     exact: set[str],
     as_of: AsOf | None,
     valid: list[Preference] | None,
+    keep: Callable[[Entity], bool] | None = None,
 ) -> list[tuple[Entity, float]]:
     """Rank every entity as a seed, as _select_seeds does, streaming id-ordered pages.
 
@@ -459,6 +474,7 @@ async def _scan_seeds(
     @param exact (set[str]): short query tokens that seed an entity whose whole name equals one.
     @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
+    @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
     stats = None
@@ -467,7 +483,7 @@ async def _scan_seeds(
     first_docs: list[tuple[str, list[str]]] | None = None
     pages_read = 0
     query_stems: set[str] | None = None
-    async for page in _entity_pages(graph, ns, as_of, valid):
+    async for page in _entity_pages(graph, ns, as_of, valid, keep):
         stats, docs = _seed_corpus(page, query_tokens, stats, retain=kept is not None)
         pages_read += 1
         if pages_read == 1:
@@ -483,7 +499,7 @@ async def _scan_seeds(
         if pages_read == 1:
             yield first, first_docs
         elif kept is None:
-            async for page in _entity_pages(graph, ns, as_of, valid):
+            async for page in _entity_pages(graph, ns, as_of, valid, keep):
                 yield page, None
         elif kept[0]:
             yield [entity for entity, _ in kept[0]], [doc for _, doc in kept[0]]
@@ -496,17 +512,20 @@ async def _scan_seeds(
     return best
 
 
-async def _entity_pages(graph: SelfGraph, ns: str, as_of: AsOf | None, valid: list[Preference] | None):
+async def _entity_pages(graph: SelfGraph, ns: str, as_of: AsOf | None, valid: list[Preference] | None, keep=None):
     """Stream every entity in id-ordered pages, keeping only those visible at as_of when it is set.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
     @param as_of (AsOf | None): keep only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
+    @param keep (Callable[[Entity], bool] | None): keep only the entities it accepts, or None for all.
     @return (AsyncIterator[list[Entity]]): the pages.
     """
     fetch = partial(_ops.list_entities, graph.store, ns, type=None, name=None, skip=0)
     async for page in _ops._keyset(lambda after, limit: fetch(limit=limit, after=after), page=_SEED_PAGE):
+        if keep is not None:
+            page = [e for e in page if keep(e)]
         if as_of is not None:
             visible = await _visible_at(graph, ns, page, as_of, valid or [])
             page = [e for e in page if e.id in visible]
@@ -540,7 +559,7 @@ async def _embed(embedder, texts: list[str]) -> list[list[float]]:
 
 
 async def _embedding_seeds(
-    graph: SelfGraph, ns: str, query: str, k: int, as_of: AsOf | None, valid: list[Preference] | None
+    graph: SelfGraph, ns: str, query: str, k: int, as_of: AsOf | None, valid: list[Preference] | None, keep=None
 ) -> list[tuple[Entity, float]]:
     """Rank every entity by the embedder's similarity between its text and the query, best first.
 
@@ -553,12 +572,13 @@ async def _embedding_seeds(
     @param k (int): the maximum number of seeds to keep.
     @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
     @param valid (list[Preference] | None): the preference versions valid at as_of.
+    @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
     @return (list[tuple[Entity, float]]): the entities with a positive similarity, with it.
     """
     embedder, cache = graph._embedder, graph._embeddings
     (target,) = await embedder.embed([query])
     best: list[tuple[Entity, float]] = []
-    async for page in _entity_pages(graph, ns, as_of, valid):
+    async for page in _entity_pages(graph, ns, as_of, valid, keep):
         texts = {e.id: _entity_text(e) for e in page}
         found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == texts[e.id]}
         stale = [e.id for e in page if e.id not in found]
@@ -588,6 +608,41 @@ def _fuse(rankings: list[list[tuple[Entity, float]]], k: int) -> list[tuple[Enti
             entities[entity.id] = entity
             scores[entity.id] = scores.get(entity.id, 0.0) + 1.0 / (_RRF_K + rank + 1)
     return heapq.nsmallest(k, ((entities[eid], score) for eid, score in scores.items()), key=_seed_rank)
+
+
+async def _seed(
+    graph: SelfGraph,
+    ns: str,
+    query: str,
+    k: int,
+    seeds: str,
+    as_of: AsOf | None,
+    valid: list[Preference] | None,
+    keep: Callable[[Entity], bool] | None = None,
+    code: bool = False,
+) -> tuple[list[tuple[Entity, float]], str, set[str]]:
+    """Rank entities for a query on the seeding ladder: BM25, schema synonyms, then the embedder fused in.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param query (str): the query text.
+    @param k (int): the maximum number of entities to keep.
+    @param seeds (str): the seeding tier: "bm25", "synonyms", or "embeddings".
+    @param as_of (AsOf | None): score only the entities visible at this time, or None for all.
+    @param valid (list[Preference] | None): the preference versions valid at as_of.
+    @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
+    @param code (bool): also split the query's camelCase words, as search does.
+    @return (tuple[list[tuple[Entity, float]], str, set[str]]): the entities with their scores, best first, the tier
+        that ran, and the query tokens they were matched on.
+    """
+    tokens, exact, tier = _tokens(_code_words(query) if code else query), _short_tokens(query), "bm25"
+    if seeds != "bm25" and graph.schema is not None:
+        tokens, tier = expand_tokens(tokens, graph.schema, _tokens), "synonyms"
+    scored = await _scan_seeds(graph, ns, tokens, k, exact, as_of, valid, keep) if tokens or exact else []
+    if seeds == "embeddings" and graph._embedder is not None:
+        scored = _fuse([scored, await _embedding_seeds(graph, ns, query, k, as_of, valid, keep)], k)
+        tier = "embeddings"
+    return scored, tier, tokens
 
 
 async def _traverse(
@@ -1010,16 +1065,15 @@ def _display_name(e: Entity) -> str:
     return e.id if e.placeholder else e.name
 
 
-async def _rerank(graph: SelfGraph, tier: str, query: str, records: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
-    """Reorder the passages among themselves and the graph records among themselves by relevance to the query.
+async def _rerank_scores(graph: SelfGraph, tier: str, query: str, texts: list[str]) -> list[float]:
+    """Score texts by relevance to the query with a reranking tier.
 
     @param graph (SelfGraph): the open graph, with its embedder or reranker.
     @param tier (str): "lexical", "embeddings", or "custom".
-    @param query (str): the query, or the seed entities' names and aliases.
-    @param records (list[tuple[str, ...]]): each record's kind, id, header, and text, passages first.
-    @return (list[tuple[str, ...]]): the records, passages still first, best first, ties in their given order.
+    @param query (str): the query.
+    @param texts (list[str]): the texts to score.
+    @return (list[float]): one score per text, higher first.
     """
-    texts = [record[-1] for record in records]
     if tier == "lexical":
         query_tokens = _tokens(query)
         docs = [_token_list(text) for text in texts]
@@ -1038,6 +1092,19 @@ async def _rerank(graph: SelfGraph, tier: str, query: str, records: list[tuple[s
             raise ValidationError(f"reranker returned {len(scores)} scores for {len(texts)} records")
         if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in scores):
             raise ValidationError("reranker scores must be finite numbers")
+    return scores
+
+
+async def _rerank(graph: SelfGraph, tier: str, query: str, records: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """Reorder the passages among themselves and the graph records among themselves by relevance to the query.
+
+    @param graph (SelfGraph): the open graph, with its embedder or reranker.
+    @param tier (str): "lexical", "embeddings", or "custom".
+    @param query (str): the query, or the seed entities' names and aliases.
+    @param records (list[tuple[str, ...]]): each record's kind, id, header, and text, passages first.
+    @return (list[tuple[str, ...]]): the records, passages still first, best first, ties in their given order.
+    """
+    scores = await _rerank_scores(graph, tier, query, [record[-1] for record in records])
     order = sorted(range(len(records)), key=lambda i: (records[i][0] != "passage", -scores[i]))
     return [records[i] for i in order]
 
@@ -1281,18 +1348,8 @@ async def retrieve(
         query_tokens = _tokens(topic)
         seed_tier = "entity_ids"
     else:
-        topic = query
-        query_tokens, exact = _tokens(query), _short_tokens(query)
-        seed_tokens = query_tokens
-        seed_tier = "bm25"
-        if seeds != "bm25" and graph.schema is not None:
-            seed_tokens = expand_tokens(query_tokens, graph.schema, _tokens)
-            seed_tier = "synonyms"
-        seeds_scored = await _scan_seeds(graph, ns, seed_tokens, k, exact, as_of, valid) if seed_tokens or exact else []
-        if seeds == "embeddings" and graph._embedder is not None:
-            semantic = await _embedding_seeds(graph, ns, query, k, as_of, valid)
-            seeds_scored = _fuse([seeds_scored, semantic], k)
-            seed_tier = "embeddings"
+        topic, query_tokens = query, _tokens(query)
+        seeds_scored, seed_tier, _ = await _seed(graph, ns, query, k, seeds, as_of, valid)
     seed_ids = [e.id for e, _ in seeds_scored]
     known = {e.id: e for e, _ in seeds_scored}
 
@@ -1378,6 +1435,107 @@ async def retrieve(
         hubs=sorted(hubs),
         evidence=evidence,
     )
+
+
+def _matched(tokens: set[str], folded: str, doc: list[str]) -> list[str]:
+    """List the query tokens a hit holds: by stem among its tokens, or as a substring as the grep boost counts.
+
+    @param tokens (set[str]): the query tokens.
+    @param folded (str): the hit's folded text, or "" to skip substrings.
+    @param doc (list[str]): the hit's tokens.
+    @return (list[str]): the matched tokens, sorted.
+    """
+    stems = _stems(doc)
+    return sorted(t for t in tokens if stem(t) in stems or _grep_score({t}, folded))
+
+
+async def _passage_hits(
+    graph: SelfGraph, ns: str, query_tokens: set[str], k: int, as_of: AsOf | None
+) -> list[SearchHit]:
+    """Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param query_tokens (set[str]): the query tokens.
+    @param k (int): the most passages to keep.
+    @param as_of (AsOf | None): read only the source versions quotable at this time, as retrieve does.
+    @return (list[SearchHit]): the best k passage hits, ties by chunk id.
+    """
+    terms, stats = _stems(query_tokens), None
+    found: dict[str, tuple[str, SearchPassage, list[str]]] = {}
+    fetch = partial(graph.store.match_nodes, ns, L_SOURCE_VERSION)
+    async for page in _ops._keyset(lambda after, limit: fetch(id_gt=after, limit=limit)):
+        versions = {v["id"]: v for v in page if _quotable(v, as_of)}
+        docs = []
+        for sv, chunks in (await _chunk_texts(graph, ns, list(versions))).items():
+            for section, text, cid in chunks:
+                doc = _token_list(_code_words(f"{section}\n{text}"))
+                docs.append(doc)
+                if (text not in found or cid < found[text][0]) and not terms.isdisjoint(_stems(doc)):
+                    passage = SearchPassage(
+                        source_id=versions[sv]["source_id"], source_version=sv, section=section, text=text
+                    )
+                    found[text] = (cid, passage, doc)
+        stats = _corpus_stats(query_tokens, docs, stats)
+    if stats is None:
+        return []
+    idf, avgdl = _weights(stats)
+    hits = [
+        SearchHit(
+            kind="passage",
+            id=cid,
+            score=_bm25(terms, idf, doc, avgdl),
+            matched=_matched(query_tokens, "", doc),
+            passage=p,
+        )
+        for cid, p, doc in found.values()
+    ]
+    return heapq.nsmallest(k, hits, key=lambda h: (-h.score, h.id))
+
+
+async def search(
+    graph: SelfGraph,
+    query: str,
+    *,
+    types: list[str] | None,
+    kinds: tuple[str, ...],
+    k: int,
+    seeds: str,
+    rerank: str,
+    as_of: AsOf | None,
+) -> SearchResult:
+    """Rank entities and passages for a query without walking the graph: seeding recall, then the rerank tier.
+
+    @param graph (SelfGraph): the open graph.
+    @param query (str): the query.
+    @param types (list[str] | None): the entity types to keep; a schema alias matches its type. None keeps all.
+    @param kinds (tuple[str, ...]): "entity", "passage", or both.
+    @param k (int): the most hits to return.
+    @param seeds (str): the seeding tier for entities.
+    @param rerank (str): the reranking tier: "off", "lexical", "embeddings", or "custom".
+    @param as_of (AsOf | None): read the graph at this time, as retrieve does, or None for now.
+    @return (SearchResult): the hits, best first, ties by id, and the tiers that ran.
+    """
+    ns, hits, tier = graph.namespace, [], "bm25"
+    if "entity" in kinds:
+        valid = None if as_of is None else await _ops.preferences_as_of(graph.store, ns, as_of)
+        key = partial(_ops.entity_type_key, canonical=partial(canonical_entity_type, schema=graph.schema))
+        wanted = None if types is None else {key(t) for t in types}
+        keep = None if wanted is None else (lambda e: key(e.type) in wanted)
+        scored, tier, tokens = await _seed(graph, ns, query, k, seeds, as_of, valid, keep, code=True)
+        for e, score in scored:
+            hits.append(
+                SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, *_entity_doc(e)), entity=e)
+            )
+    if "passage" in kinds:
+        hits += await _passage_hits(graph, ns, _tokens(_code_words(query)), k, as_of)
+    if rerank != "off" and hits:
+        words = _code_words if rerank == "lexical" else str
+        texts = [words(_entity_text(h.entity) if h.entity else h.passage.text) for h in hits]
+        scores = await _rerank_scores(graph, rerank, words(query), texts)
+        hits = [h.model_copy(update={"score": float(s)}) for h, s in zip(hits, scores, strict=True)]
+    hits.sort(key=lambda h: (-h.score, h.id))
+    return SearchResult(query=query, hits=hits[:k], tiers={"seeds": tier, "rerank": rerank})
 
 
 def require_hops(name: str, value: object) -> None:
