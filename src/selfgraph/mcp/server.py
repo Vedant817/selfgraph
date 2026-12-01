@@ -31,6 +31,8 @@ from ..runtime import (
     build_graph,
     check_settings,
     checked_cypher,
+    code_roots,
+    code_summary,
     current_relation,
     namespace_listing,
     parse_time,
@@ -432,6 +434,22 @@ async def insert_facts(
             )
         )
     )
+
+
+async def index_code(
+    paths: list[str] | None = None,
+    languages: list[str] | None = None,
+    remove_missing: StrictBool = True,
+) -> dict[str, Any]:
+    """Index source code into the graph: files, declarations such as Function and Class, module references, and call
+    sites, each cited by file and line. paths are directories inside the server's working directory (default: the
+    working directory itself); nothing outside it is read, and the project is never run or built. Unchanged files cost
+    no write. languages limits the run to these language ids. remove_missing retires the files indexed before that
+    this run did not index. Returns counts by status, the files that changed, and the skipped files and notices.
+    """
+    roots = code_roots(paths)
+    g = await _graph_handle()
+    return code_summary(surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing)))
 
 
 async def create_entity(
@@ -1044,6 +1062,7 @@ TOOLS = [
     use_namespace,
     insert_text,
     insert_facts,
+    index_code,
     create_entity,
     get_entity,
     list_entities,
@@ -1107,6 +1126,7 @@ _DESTRUCTIVE = frozenset({"maintenance_prune", "maintenance_dedupe_relations"})
 _IDEMPOTENT = frozenset(
     {
         "insert_facts",
+        "index_code",
         "maintenance_prune",
         "maintenance_dedupe_relations",
         "certify_relation",

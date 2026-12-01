@@ -118,7 +118,7 @@ the separator are data, even if they contain copies of those marks. See the
 
 ## Tools
 
-Both servers register the same 46 tools. Arguments keep the library's names.
+Both servers register the same 47 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -133,6 +133,7 @@ default 50) and `[cursor]`.
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
 | `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]` |
 | `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
+| `index_code` | `[paths]` (directories inside the working directory, default the directory itself), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
@@ -170,7 +171,7 @@ default 50) and `[cursor]`.
 |------------|-------|
 | `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
 | `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, and `maintenance_dedupe_relations`. |
-| `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
+| `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `index_code`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
 ### Argument rules
 
@@ -266,6 +267,22 @@ graphs without a restart.
   file, which only one process can open at a time.
 - The other tools take no `namespace` argument. Switch first, then call them.
   `run_cypher` still sees every namespace.
+
+## Indexing code
+
+`index_code` runs [`graph.code.index`](code.md) on directories inside the
+server's working directory, so start the server in the project directory.
+
+- `paths` are resolved against the working directory after following links. A
+  path that leads outside it, such as `..` or an absolute path elsewhere, fails
+  with `invalid_argument`.
+- When the working directory is the home directory or the filesystem root, every
+  call fails with `invalid_argument`, so a server started there cannot read a
+  whole disk.
+- Unchanged files cost no write ([incremental runs](code.md#incremental-runs)).
+- It returns `roots`, `counts` by status, `changed` (each file that was added,
+  updated, or removed, with its entity and relation counts), `skipped`,
+  `notices`, `ignored`, and `warnings`, instead of every file.
 
 ## Embedding
 

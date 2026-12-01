@@ -126,8 +126,8 @@ function suite(spec: StoreSpec): void {
     expect([run?.type, run?.name, run?.aliases]).toEqual(["Method", "Service.run", ["run"]]);
     expect(run?.properties).toMatchObject({ line: 9, signature: "def run(self, user: User) -> str:" });
     const again = await g.code.index(FIXTURE);
-    expect(new Set(again.files.map((f) => f.status))).toEqual(new Set(["updated"]));
-    expect(again.files.every((f) => f.source_diff !== null && f.source_diff.retired.length === 0)).toBe(true);
+    expect(new Set(again.files.map((f) => f.status))).toEqual(new Set(["unchanged"]));
+    expect(again.files.every((f) => f.source_diff === null)).toBe(true);
   });
 
   it("derives the same ids in two namespaces", async () => {

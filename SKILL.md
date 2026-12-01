@@ -233,6 +233,14 @@ groups = await graph.maintenance.duplicate_entities(type="Company")  # [{entitie
 
 `decay` stores a `relevance` score in `[0, 1)` on entities and current relations without a new version; retrieval uses it only to break seed ties. `prune` needs `min_relevance` or `older_than` and deletes through the normal cascades. `dedupe_relations` merges parallel relations with the same endpoints and type into the lowest id, moving decision steps to the survivor; it never deletes a decision. All three are dry runs unless `dry_run=False` (CLI `--apply`). `duplicate_entities(type=None, threshold=0.92, limit=100)` is read only: it groups stored entities the fuzzy default resolver would merge (shared external id, name or alias match, or a similar name `distinct_names` keeps together, so `Project 12` and `Project 13` never pair), highest confidence first; pass two ids of a group to `entities.merge`. CLI `selfgraph maintenance duplicate-entities`, MCP `maintenance_duplicate_entities`. See `docs/maintenance.md`.
 
+## Code
+
+```python
+result = await graph.code.index("./myapp", languages=["python"], remove_missing=True)  # code extra
+```
+
+`graph.code.index` parses a codebase into `File`, `Module`, declaration (`Function`, `Method`, `Class`, ...), and `CallSite` entities linked by `CONTAINS`, `USES_MODULE`, and `CALL_SITE`, each with evidence quoting the file. Ids look like `file:<path>` and `function:<path>:<qualified name>`. Each file is a source: a rerun writes only changed files (`unchanged` costs nothing), and `remove_missing` retires deleted ones. CLI `selfgraph code index DIR... [--watch]`, MCP `index_code` (only inside the server's working directory). Walk it with `neighbors` and `find_path`. See `docs/code.md`.
+
 ## Backends
 
 ```python
@@ -257,7 +265,7 @@ selfgraph retrieve "who led the acquisition" --context-only
 selfgraph mcp
 ```
 
-`selfgraph mcp` serves 46 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text, where no offset means UTC, or a relative time: a positive whole number of `m`, `h`, `d`, or `w` before now, such as `7d`. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. `list_namespaces` lists the graphs in the store with their counts, and `use_namespace` switches every tool to another one on the same connection, without a restart. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
+`selfgraph mcp` serves 47 tools over stdio that mirror the SDK (listed in `docs/mcp.md`). Configure with flags or `SELFGRAPH_STORE`, `SELFGRAPH_URI`, `SELFGRAPH_AUTH`, `SELFGRAPH_DATABASE`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LLM_PROVIDER`, `SELFGRAPH_LLM_MODEL`, `SELFGRAPH_LLM_API_KEY`, `SELFGRAPH_LLM_BASE_URL`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_SCHEMA`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_INSTRUCTIONS`, and `SELFGRAPH_PROMPTS`. With no store and no URI they use embedded Kuzu at `~/.selfgraph/default.kuzu`. Time arguments are ISO 8601 text, where no offset means UTC, or a relative time: a positive whole number of `m`, `h`, `d`, or `w` before now, such as `7d`. The MCP `run_cypher` tool is read-only and not namespace-scoped, so filter on `ns`. `list_namespaces` lists the graphs in the store with their counts, and `use_namespace` switches every tool to another one on the same connection, without a restart. CLI exit codes: 0 success, 1 runtime failure, 2 invalid input, 130 interrupted, 141 closed stdout (`docs/cli.md`).
 
 ## Errors
 

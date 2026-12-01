@@ -84,6 +84,7 @@ settings from the environment are ignored silently.
 | `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. |
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. |
 | `sync DIR` | Syncs the text files under `DIR`, extracting only those that changed, once or with `--watch` until interrupted. See [`sync`](#sync). |
+| `code index DIR...` | Indexes source code into the graph, writing only the files that changed, once or with `--watch` until interrupted. See [`code index`](#code-index). |
 | `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. `list --placeholder` lists only placeholders. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
@@ -208,6 +209,32 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 `--remove-missing` retires every source in the namespace that is not a file
 under `DIR`, including ones written by `insert text` or `insert facts`. Give a
 synced folder its own `--namespace` when the graph holds other sources.
+
+### `code index`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./myapp
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./api ./lib --language python --watch
+```
+
+Runs [`graph.code.index`](code.md) on one directory, or up to eight that form one
+graph, and prints the result as JSON, with each warning on stderr.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--language LANGUAGE` | every language with a grammar | Index only this language id, repeatable. |
+| `--ignore PATTERN` | | Extra ignore pattern in `.gitignore` syntax, repeatable. |
+| `--keep-missing` | | Keep the files indexed before that this run did not index, instead of retiring them. |
+| `--limit-files`, `--limit-file-bytes`, `--limit-total-bytes`, `--limit-entries`, `--limit-entities`, `--limit-relations N` | see [limits](code.md#limits-and-exclusions) | Change one bound of the run. |
+| `--watch [SECONDS]` | 2 seconds | Keep polling and index again when a file changes. Put the directories before `--watch`. |
+
+With `--watch`, it indexes once, then checks the modification time and size of
+each file under the roots, outside hidden and dependency folders, every
+`SECONDS`. When one changed, appeared, or went away, it indexes again, which
+writes only the changed files. It prints one line per file that changed, such
+as `updated src/app.py (1 added, 22 kept, 0 retired)`, and runs until
+interrupted. A `SECONDS` that is not a positive number, or a limit that is not
+an integer, fails with exit code 2.
 
 ### `query`
 

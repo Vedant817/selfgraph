@@ -4,12 +4,13 @@ import asyncio
 import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from .. import _ops
-from .._serde import L_ENTITY
+from .._serde import L_ENTITY, decode_entity, now
 from ..errors import ValidationError
-from ..ids import type_name
+from ..ids import content_hash, source_version_id, type_name
 from ..models import (
     CodeFile,
     CodeIndexResult,
@@ -17,6 +18,7 @@ from ..models import (
     CodeSkip,
     Extraction,
     InsertWarning,
+    SourceDiff,
     as_input,
     key_hint,
 )
@@ -79,12 +81,14 @@ class Code:
         languages: Sequence[str] | None = None,
         ignore: Sequence[str] | None = None,
         limits: CodeLimits | Mapping[str, Any] | None = None,
+        remove_missing: bool = True,
     ) -> CodeIndexResult:
         """Index source code into the graph: files, declarations, module references, and call sites, with evidence.
 
         Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when
-        there are several roots), written as a replacement of that source, so what it no longer states is retired.
-        The project is never run, built, or installed.
+        there are several roots). A file whose facts and text are unchanged since the last run costs no write. A
+        changed file replaces its source, so what it no longer states is retired. The project is never run, built, or
+        installed.
 
         @param roots (str | os.PathLike[str] | Sequence[str | os.PathLike[str]]): one directory, or up to eight that
             form one graph.
@@ -92,6 +96,7 @@ class Code:
             for every language with an installed grammar.
         @param ignore (Sequence[str] | None): extra ignore patterns in .gitignore syntax, applied at each root.
         @param limits (CodeLimits | Mapping[str, Any] | None): bounds on files, bytes, entries, entities, and relations.
+        @param remove_missing (bool): retire the files indexed before that this run did not index.
         @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
         """
         if isinstance(roots, str | os.PathLike):
@@ -106,6 +111,7 @@ class Code:
                 )
         patterns = _strings("ignore", ignore) or []
         bounds = check_limits(limits)
+        _ops._require_bool("remove_missing", remove_missing)
         real, prefixes = check_roots([os.fspath(r) if isinstance(r, os.PathLike) else r for r in roots])
         found = await asyncio.to_thread(
             walk, real, prefixes, languages=selected, patterns=patterns, limits=bounds, available=available
@@ -130,6 +136,10 @@ class Code:
                     f"code index exceeds {bound} {kind}; index a narrower folder or raise the {kind} limit"
                 )
         files, warnings = await self._write(facts)
+        if remove_missing:
+            removed, notes = await self._remove({model.source.source_id for model in models})
+            files.extend(removed)
+            warnings.extend(notes)
         return CodeIndexResult(
             roots=real,
             files=sorted(files, key=lambda f: f.path),
@@ -140,20 +150,32 @@ class Code:
         )
 
     async def _write(self, facts: list[tuple[FileModel, dict[str, Any]]]) -> tuple[list[CodeFile], list[InsertWarning]]:
-        """Write each file's facts as a replacement of its source.
+        """Write each file whose facts or text changed, as a replacement of its source, and skip the rest.
 
         @param facts (list[tuple[FileModel, dict[str, Any]]]): each parsed file with the facts it states.
         @return (tuple[list[CodeFile], list[InsertWarning]]): each file's status, and the warnings of the writes.
         """
         reader = await self._c._reader()
-        stored = await _ops._nodes_by_id(reader, self._c.namespace, L_ENTITY, [model.id for model, _ in facts])
+        ns = self._c.namespace
+        stored = await _ops._nodes_by_id(reader, ns, L_ENTITY, [model.id for model, _ in facts])
         files: list[CodeFile] = []
         warnings: list[InsertWarning] = []
         for model, fact in facts:
             source = model.source
+            path = source.source_id
+            version = source_version_id(path, content_hash(source.text.encode("utf-8")))
+            current = await _ops.current_versions(reader, ns, path)
+            counts = {"entities": len(fact["entities"]), "relations": len(fact["relations"])}
+            props = stored.get(model.id)
+            digest = fact["entities"][0]["properties"]["digest"]
+            if current == [version] and props is not None and decode_entity(props).properties.get("digest") == digest:
+                files.append(
+                    CodeFile(path=path, status="unchanged", language=source.language, source_version=version, **counts)
+                )
+                continue
             result = await self._c._apply_facts(
                 as_input(Extraction, fact, "facts"),
-                source_id=source.source_id,
+                source_id=path,
                 parsed_text=source.text,
                 media_type="text/plain",
                 metadata={"language": source.language},
@@ -162,14 +184,37 @@ class Code:
             )
             files.append(
                 CodeFile(
-                    path=source.source_id,
-                    status="updated" if model.id in stored else "added",
+                    path=path,
+                    status="updated" if current else "added",
                     language=source.language,
                     source_version=result.source_version,
-                    entities=len(fact["entities"]),
-                    relations=len(fact["relations"]),
                     source_diff=result.source_diff,
+                    **counts,
                 )
             )
             warnings.extend(result.warnings)
+        return files, warnings
+
+    async def _remove(self, kept: set[str]) -> tuple[list[CodeFile], list[InsertWarning]]:
+        """Retire the sources of indexed files that this run did not index.
+
+        @param kept (set[str]): the source ids this run indexed.
+        @return (tuple[list[CodeFile], list[InsertWarning]]): a removed status per retired file, and the warnings.
+        """
+        reader = await self._c._reader()
+        ns = self._c.namespace
+        listed = await _ops._paged(partial(_ops.list_entities, reader, ns, type="File", name=None, placeholder=False))
+        files: list[CodeFile] = []
+        warnings: list[InsertWarning] = []
+        for entity in listed:
+            path = entity.properties.get("path")
+            if not isinstance(path, str) or path in kept or "digest" not in entity.properties:
+                continue
+            at = now()
+            removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=path, at=at, known=at))
+            if removed is None:
+                continue
+            retired, notes = removed
+            files.append(CodeFile(path=path, status="removed", source_diff=SourceDiff(retired=retired)))
+            warnings.extend(w.model_copy(update={"source_id": path}) for w in notes)
         return files, warnings
