@@ -176,8 +176,9 @@ default 50) and `[cursor]`.
 
 **Types.**
 
-- Time arguments (`event_time`, `as_of`, `known_at`, `now`, `older_than`) are ISO 8601 text,
-  read as the [CLI time flags](cli.md#arguments) are.
+- Time arguments (`event_time`, `as_of`, `known_at`, `since`, `until`, `now`, `older_than`) are ISO 8601
+  text or a [relative time](inserting.md#relative-times) such as `7d`, read as the
+  [CLI time flags](cli.md#arguments) are.
 - Boolean arguments (`dry_run`, `include_invalidated`, `newest_first`) accept only
   JSON `true` or `false`.
 - Number arguments (`limit`, `depth`, `k`, `max_nodes`, `budget_tokens`,
@@ -328,8 +329,8 @@ code.
 
 ## Changes between known times
 
-`graph_diff(since, until=None, entity=None, timeline=False, limit=None, cursor=None)` is a read-only tool. Pass ISO 8601 timestamps for
-the `(since, until]` known-time window. It returns the same lists as
+`graph_diff(since, until=None, entity=None, timeline=False, limit=None, cursor=None)` is a read-only tool. Pass ISO 8601 timestamps or relative
+times such as `7d` for the `(since, until]` known-time window. It returns the same lists as
 `graph.diff`: created entities; added, revised, retired, certified, and
 uncertified relations; added and revised preferences; created and updated
 decisions; merges and unmerges; and added source versions. `until` defaults to
@@ -340,7 +341,8 @@ that involve that entity id ([one entity](retrieval.md#one-entity)).
 `next_cursor` instead of the lists, each event `{at, change, record}`, oldest
 first ([timeline](retrieval.md#timeline)). `limit` returns one page of up to
 `limit` changes in timeline order, with `next_cursor` set while more follow;
-pass it back as `cursor`, with the same `since` and `entity`, for the next page.
+pass it back as `cursor`, with the same `since` and `entity`, for the next page;
+a relative `since` such as `7d` is read from the cursor.
 A cursor from another window or entity fails with `invalid_cursor`
 ([pages](retrieval.md#pages)).
 See [diff semantics and limits](retrieval.md#changes-between-known-times).

@@ -79,7 +79,7 @@ def _lenient_event_time(value: str | None) -> datetime | None:
         year = int(text)
         return datetime(year, 1, 1, tzinfo=timezone.utc) if year >= 1 else None
     try:
-        return parse_time(text, "event_time")
+        return parse_time(text, "event_time", relative=False)
     except ValidationError:
         return None
 

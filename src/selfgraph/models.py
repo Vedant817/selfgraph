@@ -790,7 +790,7 @@ class EntityInput(InputModel):
 
 
 def _facts_time(value: Any) -> Any:
-    """Read a facts time the way parse_time reads every other time argument, with the TypeScript port's errors.
+    """Read a facts time as parse_time reads ISO 8601 text, with no relative form and the TypeScript port's errors.
 
     @param value (Any): a datetime, ISO 8601 text, or None.
     @return (Any): the datetime, or None; raises ValueError for any other type or for text that is not ISO 8601.
@@ -802,7 +802,7 @@ def _facts_time(value: Any) -> Any:
     from ._ops import parse_time
 
     try:
-        return parse_time(value, "event_time")
+        return parse_time(value, "event_time", relative=False)
     except ValidationError as exc:
         raise ValueError(f"Invalid ISO 8601 string: {json.dumps(value, ensure_ascii=False)}") from exc
 

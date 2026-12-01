@@ -295,20 +295,20 @@ function isIso(value: unknown): value is string {
 }
 
 /**
- * Decode a diff cursor, requiring the same since and entity, and the same until when one is given.
+ * Decode a diff cursor, requiring the same entity, and the same since and until when they are given.
  *
  * @param cursor (unknown): the next_cursor of a previous page, or null to start.
- * @param since (Date): the window's exclusive lower bound.
+ * @param since (Date | null): the window's exclusive lower bound, or null to take the cursor's.
  * @param until (Date | null): the window's inclusive upper bound, or null to take the cursor's.
  * @param entity (string | null): the canonical entity id the diff is scoped to, or null.
- * @return ({ until: Date; after: Position } | null): the cursor's until and the last change it covered, or null to start.
+ * @return ({ since: Date; until: Date; after: Position } | null): the cursor's since and until and the last change it covered, or null to start.
  */
 export function decodeDiffCursor(
   cursor: unknown,
-  since: Date,
+  since: Date | null,
   until: Date | null,
   entity: string | null,
-): { until: Date; after: Position } | null {
+): { since: Date; until: Date; after: Position } | null {
   const text = cursorText(cursor, (t) => {
     let value: unknown;
     try {
@@ -319,7 +319,8 @@ export function decodeDiffCursor(
     if (!Array.isArray(value) || value.length !== 7 || JSON.stringify(value) !== t) return false;
     const [start, end, eid, at, change, id, revision] = value;
     return (
-      start === toIso(since) &&
+      isIso(start) &&
+      (since === null || start === toIso(since)) &&
       eid === entity &&
       isIso(end) &&
       (until === null || end === toIso(until)) &&
@@ -331,8 +332,12 @@ export function decodeDiffCursor(
     );
   });
   if (text === null) return null;
-  const [, end, , at, change, id, revision] = JSON.parse(text);
-  return { until: parseIso(end), after: { at: parseIso(at), change, record: { id, revision } } };
+  const [start, end, , at, change, id, revision] = JSON.parse(text);
+  return {
+    since: parseIso(start),
+    until: parseIso(end),
+    after: { at: parseIso(at), change, record: { id, revision } },
+  };
 }
 
 /**

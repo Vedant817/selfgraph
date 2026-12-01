@@ -624,7 +624,7 @@ describe("MCP tools over Kuzu", () => {
     expect(decay.entities["t:a"]).toBeGreaterThan(0);
     await mcpError("maintenance_prune", { older_than: "not a date" });
     expect(await invalid("maintenance_decay", { now: "soon" })).toBe(
-      "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)",
+      "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
     );
     expect(await mcpOk("get_entity", { id: "t:a" })).not.toBeNull();
   });

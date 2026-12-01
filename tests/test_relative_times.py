@@ -1,0 +1,147 @@
+import itertools
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from helpers import cli, fresh_graph, instant, mcp_session, run
+
+import selfgraph.client as client_module
+from selfgraph import ValidationError, _ops
+from selfgraph._ops import parse_as_of, parse_time
+from selfgraph._serde import from_iso
+from selfgraph.cli import build_parser, main
+from selfgraph.extraction.extractor import _lenient_event_time
+
+AT = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+REJECTED = ["0d", "00m", "-1d", "+1d", "7 d", " 7d", "7d ", "7D", "7M", "7mo", "1y", "1.5d", "7", "d", "7d\n", "٧d"]
+
+
+def stepping_clock(monkeypatch):
+    """Make each read of the clock an hour later than the last, so two reads in one call would disagree.
+
+    @param monkeypatch (pytest.MonkeyPatch): the fixture that patches the clock.
+    @return (None): nothing; the clock starts at AT.
+    """
+    ticks = (AT + timedelta(hours=n) for n in itertools.count())
+    for module in (client_module, _ops):
+        monkeypatch.setattr(module, "now", lambda: next(ticks))
+
+
+def ann_graph():
+    g = fresh_graph("relative")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]}))
+    run(g.insert.facts({"entities": [{"type": "Company", "name": "Globex"}]}))
+    return g
+
+
+def test_each_unit_counts_back_from_the_given_now():
+    assert parse_time("90m", "since", AT) == AT - timedelta(minutes=90)
+    assert parse_time("2h", "since", AT) == AT - timedelta(hours=2)
+    assert parse_time("7d", "since", AT) == AT - timedelta(days=7)
+    assert parse_time("1w", "since", AT) == AT - timedelta(weeks=1)
+    assert parse_time("007d", "since", AT) == AT - timedelta(days=7)
+    before = datetime.now(timezone.utc)
+    got = parse_time("1h", "as_of")
+    assert before - timedelta(hours=1) <= got <= datetime.now(timezone.utc) - timedelta(hours=1)
+    assert got.tzinfo is not None
+
+
+@pytest.mark.parametrize("text", REJECTED)
+def test_other_forms_stay_invalid_and_name_the_relative_form(text):
+    with pytest.raises(ValidationError) as exc:
+        parse_time(text, "since", AT)
+    assert exc.value.code == "invalid_argument"
+    assert exc.value.field == "since"
+    assert str(exc.value) == (
+        f"invalid since: {text!r} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)"
+    )
+
+
+def test_a_count_before_year_one_is_out_of_range():
+    for text in ("520000w", "9" * 5000 + "m"):
+        with pytest.raises(ValidationError, match="^since is outside the representable datetime range$"):
+            parse_time(text, "since", AT)
+    assert parse_time("100000w", "since", AT).year == 109
+
+
+def test_one_call_reads_since_and_until_against_one_now(monkeypatch):
+    g = fresh_graph("relative")
+    stepping_clock(monkeypatch)
+    d = run(g.diff("7d", "1d"))
+    assert (d.since, d.until) == (AT - timedelta(days=7), AT - timedelta(days=1))
+    stepping_clock(monkeypatch)
+    d = run(g.diff("1h"))
+    assert (d.since, d.until) == (AT - timedelta(hours=1), AT)
+    stepping_clock(monkeypatch)
+    assert parse_as_of("1d", "2d") == (AT - timedelta(days=1), AT - timedelta(days=2))
+
+
+def test_later_diff_pages_read_relative_bounds_from_the_cursor(monkeypatch):
+    g = ann_graph()
+    base = datetime.now(timezone.utc) + timedelta(minutes=10)
+    ticks = (base + timedelta(minutes=n) for n in itertools.count())
+    monkeypatch.setattr(client_module, "now", lambda: next(ticks))
+    page = run(g.diff("1h", "1m", limit=1))
+    first = page.next_cursor
+    window = (page.since, page.until)
+    assert window == (base - timedelta(hours=1), base - timedelta(minutes=1))
+    ids = [e.id for e in page.entities_created]
+    while page.next_cursor is not None:
+        page = run(g.diff("1h", "1m", cursor=page.next_cursor, limit=1))
+        assert (page.since, page.until) == window
+        ids += [e.id for e in page.entities_created]
+    assert sorted(ids) == ["company:acme", "company:globex", "person:ann"]
+    with pytest.raises(ValidationError) as exc:
+        run(g.diff(window[0] + timedelta(seconds=1), cursor=first, limit=1))
+    assert exc.value.code == "invalid_cursor"
+
+
+def test_event_time_and_as_of_take_relative_times_while_facts_items_stay_iso():
+    g = ann_graph()
+    before = instant()
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="3d"))
+    after = instant()
+    assert before - timedelta(days=3) <= acme.event_time <= after - timedelta(days=3)
+    run(g.relations.create("person:ann", "KNOWS", "company:globex"))
+    facts = {"relations": [{"from_entity": "person:ann", "type": "VISITED", "to_entity": "company:globex"}]}
+    marked = instant()
+    visited = run(g.insert.facts(facts, event_time="2w")).relations[0]
+    assert marked - timedelta(weeks=2) <= visited.event_time <= instant() - timedelta(weeks=2)
+    assert {r.id for r in run(g.retrieve("Ann", as_of="1d")).subgraph.relations} == {acme.id, visited.id}
+    assert {r.id for r in run(g.neighbors("person:ann", as_of="1d")).relations} == {acme.id, visited.id}
+    assert run(g.retrieve("Ann", known_at="1d")).subgraph.relations == []
+    relation = {"from_entity": "person:ann", "type": "VISITED", "to_entity": "company:acme", "event_time": "7d"}
+    with pytest.raises(ValidationError, match='invalid ISO 8601 string: "7d"'):
+        run(g.insert.facts({"relations": [relation]}))
+    schema = {"entities": [{"name": "Company", "properties": [{"name": "founded", "type": "datetime"}]}]}
+    strict = fresh_graph("relative", schema=schema, schema_mode="strict")
+    with pytest.raises(ValidationError):
+        run(strict.entities.create("Initech", "Company", properties={"founded": "7d"}))
+    assert _lenient_event_time("7d") is None
+
+
+def test_cli_time_flags_take_relative_times_and_say_so(capsys):
+    g = ann_graph()
+    out = cli(g, ["diff", "--since", "7d", "--until", "1d", "--json"], capsys)
+    assert from_iso(out["until"]) - from_iso(out["since"]) == timedelta(days=6)
+    before = instant()
+    rel = cli(g, ["relation", "create", "person:ann", "WORKS_AT", "company:acme", "--event-time", "3d"], capsys)
+    assert from_iso(rel["event_time"]) >= before - timedelta(days=3)
+    assert cli(g, ["retrieve", "Ann", "--as-of", "1d"], capsys)["subgraph"]["relations"][0]["id"] == rel["id"]
+    assert main(["--store", "kuzu", "--uri", ":memory:", "diff", "--since", "7D"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error[invalid_argument]: invalid since: '7D' is not an ISO 8601 date or time")
+    assert "or a relative time (e.g. 7d)" in err and "field: since" in err
+    diff_help = build_parser()._subparsers._group_actions[0].choices["diff"].format_help()
+    assert "relative such as 7d" in " ".join(diff_help.split())
+
+
+def test_mcp_time_arguments_take_relative_times():
+    with mcp_session(prefix="relative") as srv:
+        run(srv.insert_facts({"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]}))
+        d = run(srv.graph_diff("7d", "1d"))
+        assert from_iso(d["until"]) - from_iso(d["since"]) == timedelta(days=6)
+        rel = run(srv.create_relation("person:ann", "WORKS_AT", "company:acme", event_time="3d"))
+        assert [r["id"] for r in run(srv.retrieve("Ann", as_of="1d"))["subgraph"]["relations"]] == [rel["id"]]
+        assert run(srv.neighbors("person:ann", known_at="1d"))["relations"] == []
+        with pytest.raises(ValidationError, match="^invalid as_of: '7D' .* or a relative time \\(e.g. 7d\\)$"):
+            run(srv.retrieve("Ann", as_of="7D"))

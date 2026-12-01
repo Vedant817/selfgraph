@@ -87,6 +87,31 @@ LENIENT_EVENT_TIMES = [
     None,
 ]
 
+RELATIVE_TIMES = [
+    "90m",
+    "2h",
+    "7d",
+    "1w",
+    "007d",
+    "100000w",
+    "520000w",
+    "99999999999999999999w",
+    "0d",
+    "00m",
+    "-1d",
+    "+1d",
+    "7 d",
+    " 7d",
+    "7D",
+    "7mo",
+    "1y",
+    "1.5d",
+    "7",
+    "d",
+    "7d\n",
+    "\u0667d",
+]
+
 ISO_TIMES = [
     "2021-03-04T10:15:00Z",
     "2021-03-04 10:15",
@@ -882,6 +907,7 @@ def schema_warnings():
         "deep_property_errors": deep_property_errors(),
         "llm_setting_errors": llm_setting_errors(),
         "iso_times": iso_times(),
+        "relative_times": relative_times(),
         "terms_subtypes": [
             sorted(expand_tokens(_tokens(q), sub_schema, _tokens))
             for sub_schema in [
@@ -1108,6 +1134,21 @@ def iso_times():
     for text in ISO_TIMES:
         try:
             out.append(json_iso(parse_time(text, "as_of")))
+        except ValidationError as exc:
+            out.append(str(exc))
+    return out
+
+
+def relative_times():
+    """Parse each RELATIVE_TIMES string as a time argument counted back from a fixed now.
+
+    @return (list[str]): each time in UTC, or the validation error.
+    """
+    at = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    out = []
+    for text in RELATIVE_TIMES:
+        try:
+            out.append(json_iso(parse_time(text, "since", at)))
         except ValidationError as exc:
             out.append(str(exc))
     return out

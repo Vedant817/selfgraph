@@ -150,8 +150,9 @@ graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 
 ## As of a point in time
 
-`as_of` reads the graph as it was valid at time T. It takes a datetime or ISO
-8601 text (no offset means UTC; CLI `--as-of`). A record's effective time is its
+`as_of` reads the graph as it was valid at time T. It takes a datetime, ISO
+8601 text (no offset means UTC; CLI `--as-of`), or a
+[relative time](inserting.md#relative-times) such as `7d`. A record's effective time is its
 `event_time` if set, else its `created_at`.
 
 | Record | Visible at T when |
@@ -377,7 +378,8 @@ exporting again gives the same JSON.
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of
 stored change. `SyncSelfGraph` has the same method. The window is
 `(since, until]` on the known-time axis, not `event_time`. `until` defaults to
-now; naive times mean UTC.
+now; naive times mean UTC. Both also take [relative times](inserting.md#relative-times)
+read against one now, so `graph.diff("7d", "1d")` covers exactly six days.
 
 | List | Holds | In the window when |
 |------|-------|--------------------|
@@ -455,7 +457,8 @@ while page.next_cursor is not None:
 
 The cursor is opaque and tied to the window and `entity`. It carries the first
 page's `until`, so later pages need not repeat it; an `until` that is passed must
-match. A cursor from another window or entity, or one that was altered, fails
+match. A relative `since` or `until`, such as `7d`, is read from the cursor on
+later pages, so passing the same `7d` again keeps the first page's window. A cursor from another window or entity, or one that was altered, fails
 with `invalid_cursor`. Without `limit` the diff is one result and `next_cursor`
 is `None`. Each page reads the window again; when `until` is later than now, a
 change stored between pages lands on a later page. TypeScript uses
