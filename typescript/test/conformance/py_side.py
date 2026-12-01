@@ -2379,6 +2379,7 @@ async def write(graph):
     out["navigation"] = await navigation(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["entity_lookup"] = await entity_lookup(graph)
+    out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
@@ -3344,6 +3345,60 @@ async def navigation(graph):
                 await error_of(g.neighbors("thing:a", types=[])),
                 await error_of(g.neighbors("thing:a", limit=0)),
                 await error_of(g.neighbors("nocolon")),
+            ],
+        }
+    )
+
+
+async def duplicate_groups(graph):
+    """Find duplicate entities by external id, alias, and similarity, with type, schema, threshold, and limit.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): each finder call's groups and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_dupes", resolver="exact")
+    entities = [
+        {"type": "Person", "name": "Ada Lovelace", "external_ids": {"crm": "1"}},
+        {"type": "Person", "name": "Augusta King", "external_ids": {"crm": "1"}},
+        {"type": "Person", "name": "Jonathan Smithers"},
+        {"type": "Person", "name": "Jonathon Smithers"},
+        {"type": "Company", "name": "Initech", "external_ids": {"crm": "7"}},
+        {"type": "Company", "name": "Initech Systems", "aliases": ["INITECH"]},
+        {"type": "Company", "name": "Initrode", "external_ids": {"crm": "7"}},
+        {"type": "Product", "name": "Initech"},
+        {"type": "Place", "name": "\u00c9cole", "aliases": ["NYC"]},
+        {"type": "Place", "name": "Ecole Normale", "aliases": ["nyc"]},
+        {"type": "Project", "name": "Project 12"},
+        {"type": "Project", "name": "Project 13"},
+    ]
+    visit = {"from_entity": "person:ada-lovelace", "type": "VISITED", "to_entity": "place:nyc"}
+    await g.insert.facts({"entities": entities, "relations": [visit]}, placeholders=True)
+    schema = {"entities": [{"name": "Org", "aliases": ["Firm"]}, {"name": "Company", "parent": "Org"}]}
+    typed = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_dupes_schema", schema=schema, resolver="exact")
+    await typed.insert.facts(
+        {
+            "entities": [
+                {"type": "Org", "name": "Acme", "aliases": ["AC"]},
+                {"type": "Company", "name": "Acme Widgets", "aliases": ["ac"]},
+            ]
+        }
+    )
+    finder = g.maintenance.duplicate_entities
+    return to_jsonable(
+        {
+            "groups": [
+                await finder(),
+                await finder(limit=2),
+                await finder(type="person", threshold=1),
+                await finder(threshold=0.5, type="Project"),
+                await finder(threshold=0.97),
+                await typed.maintenance.duplicate_entities(type="firm"),
+            ],
+            "errors": [
+                await error_of(finder(threshold=0.0)),
+                await error_of(finder(threshold=1.5)),
+                await error_of(finder(limit=0)),
+                await error_of(finder(bogus=1)),
             ],
         }
     )

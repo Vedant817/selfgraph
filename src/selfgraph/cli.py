@@ -884,6 +884,13 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
+    mu = mta.add_parser("duplicate-entities", help="list groups of entities the default resolver would merge")
+    mu.add_argument("--type", help="only entities of this type and the types it may merge with")
+    mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
+    mu.add_argument("--limit", type=int, default=100, help="most groups to return (default 100)")
+    mu.set_defaults(
+        func=lambda g, a: g.maintenance.duplicate_entities(type=a.type, threshold=a.threshold, limit=a.limit)
+    )
 
     ins = sub.add_parser("insert", help="insert text or facts").add_subparsers(dest="what", required=True)
     it = ins.add_parser("text", help="extract facts from text (LLM if configured, else NER or regex)")

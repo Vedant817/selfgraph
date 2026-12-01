@@ -6,12 +6,22 @@ from functools import partial
 from typing import Any
 
 from .. import _maintenance as _m
-from .. import _ops
+from .. import _ops, resolution
 from .._serde import aware, json_iso, to_iso
 from .._serde import now as _now
 from ..errors import DECAY_HINT, ValidationError
 from ..ids import normalize_rel_type
-from ..models import DecayResult, DedupeGroup, DedupeResult, DeleteResult, Entity, PruneResult, Relation, check_options
+from ..models import (
+    DecayResult,
+    DedupeGroup,
+    DedupeResult,
+    DeleteResult,
+    DuplicateEntityGroup,
+    Entity,
+    PruneResult,
+    Relation,
+    check_options,
+)
 from ..schema import canonical_entity_type, canonical_relation_type
 from ._common import Resource
 
@@ -303,3 +313,33 @@ class Maintenance(Resource):
             sum(len(g.duplicates) for g in merged),
         )
         return result
+
+    async def duplicate_entities(
+        self, *, type: str | None = None, threshold: float = 0.92, limit: int = 100, **options: Any
+    ) -> list[DuplicateEntityGroup]:
+        """List groups of stored entities the default resolver would merge, without changing anything.
+
+        A pair is reported when its types are compatible and DefaultResolver(fuzzy=True, threshold=threshold) would
+        merge them: a shared external id, a folded name or alias match, or a similar name that distinct_names keeps
+        together. A group is a connected set of pairs with the confidence and reason of its strongest pair.
+
+        @param type (str | None): only entities of this type and the types it may merge with, ignoring letter case.
+        @param threshold (float): the name similarity a similarity pair needs, in (0, 1].
+        @param limit (int): the most groups to return.
+        @return (list[DuplicateEntityGroup]): each group's entity ids in id order, reason, and confidence; highest
+            confidence first, then by id.
+        """
+        check_options("maintenance.duplicateEntities", options, ["type", "threshold", "limit"])
+        _ops._require_optional_text("type filter", type)
+        resolver = resolution.DefaultResolver(fuzzy=True, threshold=threshold)
+        _ops._require_int("limit", limit)
+        if limit < 1:
+            raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        return await resolution.duplicate_entities(
+            await self._c._reader(),
+            self._c.namespace,
+            resolver,
+            type=None if type is None else _ops._clean_text(type),
+            limit=int(limit),
+            schema=self._c.schema,
+        )

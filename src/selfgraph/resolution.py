@@ -39,6 +39,7 @@ from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import resolve_llm
 from .models import (
     DecisionTraceInput,
+    DuplicateEntityGroup,
     Entity,
     EntityInput,
     EntityMatch,
@@ -82,6 +83,7 @@ _ALIAS_CONFIDENCE = 0.95
 _PREFIX_LIMIT = 4
 _PREFIX_SCALE = 0.1
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
+_DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
 _LLM_SYSTEM = (
     "You decide whether two mentions name the same real-world entity. Answer same=true only when you are "
@@ -445,6 +447,88 @@ async def find_entities(
                 found.append(EntityMatch(entity=ent, score=hit[0], matched=hit[1]))
     found.sort(key=lambda m: (-m.score, m.entity.id))
     return found[:limit]
+
+
+def _strength(hit: tuple[float, str]) -> tuple[float, int]:
+    """Rank a pair's score for picking a group's strongest pair: higher confidence, then external id, alias, similarity.
+
+    @param hit (tuple[float, str]): the confidence and reason.
+    @return (tuple[float, int]): the sort key, larger is stronger.
+    """
+    return hit[0], -_DUPLICATE_REASONS.index(hit[1])
+
+
+def _root(parent: dict[str, str], eid: str) -> str:
+    """Follow a union-find parent map to the root of an entity's group.
+
+    @param parent (dict[str, str]): each joined id's parent.
+    @param eid (str): the entity id.
+    @return (str): the root id.
+    """
+    while parent.get(eid, eid) != eid:
+        eid = parent[eid]
+    return eid
+
+
+async def duplicate_entities(
+    runner: Any, ns: str, resolver: DefaultResolver, *, type: str | None, limit: int, schema: Schema | None
+) -> list[DuplicateEntityGroup]:
+    """Group the stored entities a fuzzy default resolver would merge, reading every entity in id order.
+
+    Two entities pair when their types are compatible and the resolver scores one against the other; a group is a
+    connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
+    @param type (str | None): only entities whose type may merge with this cleaned type, or None for every type.
+    @param limit (int): the most groups to return.
+    @param schema (Schema | None): the active schema, for type compatibility.
+    @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id.
+    """
+    wanted = None if type is None else compatible_types(type, schema)
+    buckets: dict[str, list[Entity]] = {}
+    fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
+    async for rows in _ops._keyset(lambda after, size: fetch(limit=size, id_gt=after)):
+        for ent in map(decode_entity, rows):
+            tkey = _ops.entity_type_key(ent.type)
+            if ent.placeholder or (wanted is not None and tkey not in wanted):
+                continue
+            for key in (f"type:{tkey}", *match_keys(ent.name, ent.aliases, ent.external_ids)):
+                buckets.setdefault(key, []).append(ent)
+    compatible: dict[str, set[str]] = {}
+    seen: set[tuple[str, str]] = set()
+    parent: dict[str, str] = {}
+    links: list[tuple[str, str, tuple[float, str]]] = []
+    for key, bucket in buckets.items():
+        typed = key.startswith("type:")
+        for i, a in enumerate(bucket):
+            if not typed and a.type not in compatible:
+                compatible[a.type] = compatible_types(a.type, schema)
+            for b in bucket[i + 1 :]:
+                if not typed:
+                    bkey = _ops.entity_type_key(b.type)
+                    if bkey == _ops.entity_type_key(a.type) or bkey not in compatible[a.type] or (a.id, b.id) in seen:
+                        continue
+                    seen.add((a.id, b.id))
+                hit = resolver.score(a, b)
+                if hit is not None:
+                    links.append((a.id, b.id, hit))
+                    ra, rb = _root(parent, a.id), _root(parent, b.id)
+                    parent[max(ra, rb)] = min(ra, rb)
+    members: dict[str, set[str]] = {}
+    best: dict[str, tuple[float, str]] = {}
+    for a_id, b_id, hit in links:
+        root = _root(parent, a_id)
+        members.setdefault(root, set()).update((a_id, b_id))
+        if root not in best or _strength(hit) > _strength(best[root]):
+            best[root] = hit
+    groups = [
+        DuplicateEntityGroup(entities=sorted(ids), confidence=best[root][0], reason=best[root][1])
+        for root, ids in members.items()
+    ]
+    groups.sort(key=lambda g: (-g.confidence, g.entities[0]))
+    return groups[:limit]
 
 
 class LLMResolver:

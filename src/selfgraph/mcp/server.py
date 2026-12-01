@@ -996,6 +996,18 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
     return to_jsonable(await g.maintenance.dedupe_relations(dry_run=dry_run))
 
 
+async def maintenance_duplicate_entities(
+    type: str | None = None, threshold: Number = 0.92, limit: PositiveInteger = 100
+) -> list[dict[str, Any]]:
+    """List groups of stored entities the default resolver would merge: a shared external id, a name or alias match
+    ignoring case, or a similar name at or above threshold (names with different numbers, such as Project 12 and
+    Project 13, never pair). Only compatible types pair; type keeps that type and the types it may merge with.
+    Returns {entities, reason, confidence} groups, highest confidence first, then by id. Read only: pass two ids of
+    a group to merge_entities to merge them."""
+    g = await _graph_handle()
+    return to_jsonable(await g.maintenance.duplicate_entities(type=type, threshold=threshold, limit=limit))
+
+
 async def graph_diff(
     since: str, until: str | None = None, entity: str | None = None, timeline: StrictBool = False
 ) -> dict[str, Any]:
@@ -1065,6 +1077,7 @@ TOOLS = [
     maintenance_decay,
     maintenance_prune,
     maintenance_dedupe_relations,
+    maintenance_duplicate_entities,
 ]
 
 
@@ -1082,6 +1095,7 @@ _READ_ONLY = frozenset(
         "relation_evidence",
         "check_readiness",
         "check_answerable",
+        "maintenance_duplicate_entities",
     }
 )
 _DESTRUCTIVE = frozenset({"maintenance_prune", "maintenance_dedupe_relations"})

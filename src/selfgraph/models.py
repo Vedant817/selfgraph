@@ -49,6 +49,7 @@ __all__ = [
     "PruneResult",
     "DedupeGroup",
     "DedupeResult",
+    "DuplicateEntityGroup",
     "CypherResult",
     "EntityInput",
     "EvidenceInput",
@@ -724,6 +725,12 @@ class DedupeResult(_PlanResult):
     certified: list[DedupeGroup] = Field(default_factory=list)
     deleted: DeleteResult | None = None
     note: str | None = None
+
+
+class DuplicateEntityGroup(BaseModel):
+    entities: list[str]
+    reason: Literal["external_id", "alias", "similarity"]
+    confidence: float
 
 
 class CypherResult(BaseModel):

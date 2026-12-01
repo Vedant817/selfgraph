@@ -990,6 +990,14 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .description("merge duplicate parallel relations; prints the plan unless --apply")
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
+  mt.command("duplicate-entities")
+    .description("list groups of entities the default resolver would merge")
+    .option("--type <type>", "only entities of this type and the types it may merge with")
+    .option("--threshold <n>", "name similarity a pair needs (default 0.92)", floatArg("--threshold"))
+    .option("--limit <n>", "most groups to return (default 100)", intArg("--limit"))
+    .action((o, cmd) =>
+      emit(cmd, (g) => g.maintenance.duplicateEntities({ type: o.type, threshold: o.threshold, limit: o.limit })),
+    );
 }
 
 /**
