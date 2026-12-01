@@ -10,7 +10,7 @@ from typing import Any
 
 from ..models import CodeNotice
 from ._languages import DATA, LANGUAGES, tables
-from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, Route, SourceFile, Span
+from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, Request, Route, SourceFile, Span
 from ._resolve import clean_type
 
 __all__ = ["available", "parse_file"]
@@ -29,6 +29,8 @@ _BASES = ("reference.class", "reference.implementation", "reference.interface")
 _HTTP = DATA["http"]
 _PARAM = re.compile(r"(?a):(\w+)|<(?:\w+:)?(\w+)>")
 _VERB_PATH = re.compile(r"([A-Z]+) +(/.*)", re.S)
+_ORIGIN = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/?#]*")
+_UNTIL_QUERY = re.compile(r"[^?#]*")
 
 
 @cache
@@ -578,6 +580,32 @@ def _routes(
     return out
 
 
+def _requests(found: dict[int, dict[str, Any]], text: _Text) -> list[Request]:
+    """Turn the client call captures of a file into requests, keeping those whose URL is a literal with a path.
+
+    @param found (dict[int, dict[str, Any]]): the client call captures, by the start of their verb.
+    @param text (_Text): the file text.
+    @return (list[Request]): the requests, in document order, with the method "" when the call does not fix it.
+    """
+    out: list[Request] = []
+    for _, caps in sorted(found.items()):
+        url = _literal(text.node(caps["request.url"])) if "request.url" in caps else None
+        origin = _ORIGIN.match(url or "")
+        path = _UNTIL_QUERY.match(url[origin.end() :] if origin and url else url or "")[0]
+        if origin and not path:
+            path = "/"
+        if url is None or not path.startswith("/"):
+            continue
+        method = _HTTP["verbs"][text.node(caps["request.verb"])]
+        if "request.method" in caps:
+            listed = _methods(text.node(caps["request.method"]))
+            method = listed[0] if listed is not None and len(listed) == 1 else ""
+        line, quote = _line(text, caps["request.verb"])
+        at = text.span(caps["request.verb"]).start
+        out.append(Request("" if "request.unknown" in caps else method, path, at, line, quote))
+    return out
+
+
 def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model: FileModel, called: Any) -> None:
     """Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
 
@@ -599,6 +627,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
     out: list[Binding] = []
     routes: dict[int, dict[str, Any]] = {}
     owners: dict[int, dict[str, Any]] = {}
+    requests: dict[int, dict[str, Any]] = {}
     for _, caps in tree_sitter.QueryCursor(query).matches(root):
 
         def one(name: str, caps: dict[str, list[Any]] = caps) -> Any:
@@ -619,6 +648,12 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             bucket = owners if "route.owner" in caps else routes
             bucket.setdefault(anchor.start_byte, {}).update(
                 {k: v[0] for k, v in caps.items() if k.startswith("route.")}
+            )
+            continue
+        verb = one("request.verb")
+        if verb is not None:
+            requests.setdefault(verb.start_byte, {}).update(
+                {k: v[0] for k, v in caps.items() if k.startswith("request.")}
             )
             continue
         module = one("import.module")
@@ -671,6 +706,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
                 out.append(Binding(key[7:], text.node(node), "", text.span(node)))
     model.scopes = sorted(scopes)
     model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls)
+    model.requests = _requests(requests, text)
     model.bindings = sorted(out, key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
 
 

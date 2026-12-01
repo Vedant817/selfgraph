@@ -287,13 +287,17 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result).toEqual(py("code_facts", "-", "-"));
   });
 
-  it.skipIf(!live.get("kuzu"))("kuzu: both languages link routes to their handlers alike", async () => {
-    const fromTs = (await ts("kuzu", uniqueNs("conf_endpoints_ts"), (g) => codeGraph(g, ENDPOINTS_FIXTURE))) as {
-      relations: [string, string, string, string][];
-    };
-    expect(fromTs).toEqual(py("code_endpoints", "kuzu", uniqueNs("conf_endpoints_py")));
-    expect(fromTs.relations.filter((r) => r[2] === "EXPOSES").length).toBe(16);
-  });
+  it.skipIf(!live.get("kuzu"))(
+    "kuzu: both languages link routes to their handlers and client calls alike",
+    async () => {
+      const fromTs = (await ts("kuzu", uniqueNs("conf_endpoints_ts"), (g) => codeGraph(g, ENDPOINTS_FIXTURE))) as {
+        relations: [string, string, string, string][];
+      };
+      expect(fromTs).toEqual(py("code_endpoints", "kuzu", uniqueNs("conf_endpoints_py")));
+      expect(fromTs.relations.filter((r) => r[2] === "EXPOSES").length).toBe(16);
+      expect(fromTs.relations.filter((r) => r[2] === "REQUESTS").length).toBe(7);
+    },
+  );
 
   it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {
     const fromTs = (await ts("kuzu", uniqueNs("conf_code_ts"), codeGraph)) as {

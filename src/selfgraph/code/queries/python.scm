@@ -37,3 +37,7 @@
   arguments: (argument_list (keyword_argument name: (identifier) @_methods value: (_) @route.methods))))
   (#eq? @route.verb "route")
   (#eq? @_methods "methods"))
+((call function: (attribute object: (identifier) @_client attribute: (identifier) @request.verb)
+  arguments: (argument_list . (string) @request.url))
+  (#any-of? @_client "requests" "httpx")
+  (#any-of? @request.verb "get" "post" "put" "patch" "delete"))

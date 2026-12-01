@@ -1140,6 +1140,10 @@ CODE_PARSE_FILES = [
     ),
     ("m.lua", 'local json = require("json")\nlocal M = {}\nreturn M\n'),
     ("c/T.sol", "contract T is Base {\n  function f(uint a) public returns (uint) { uint b = a; return b; }\n}\n"),
+    (
+        "web/api.js",
+        'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
+    ),
 ]
 
 
@@ -1147,7 +1151,7 @@ def code_parse():
     """Parse inline sources in sixteen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
-        bindings, scopes, routes, and notices.
+        bindings, scopes, routes, requests, and notices.
     """
     from dataclasses import asdict
 
@@ -1164,6 +1168,7 @@ def code_parse():
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
                 "routes": [asdict(r) for r in f.routes],
+                "requests": [asdict(r) for r in f.requests],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }

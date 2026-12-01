@@ -1279,12 +1279,16 @@ const CODE_PARSE_FILES: [string, string][] = [
   ],
   ["m.lua", 'local json = require("json")\nlocal M = {}\nreturn M\n'],
   ["c/T.sol", "contract T is Base {\n  function f(uint a) public returns (uint) { uint b = a; return b; }\n}\n"],
+  [
+    "web/api.js",
+    'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
+  ],
 ];
 
 /**
  * Parse inline sources in sixteen languages and report what each file holds, and which grammars load.
  *
- * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, and notices.
+ * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, and notices.
  */
 export async function codeParse(): Promise<Record<string, unknown>> {
   const files = [];

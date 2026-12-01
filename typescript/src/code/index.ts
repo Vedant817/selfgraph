@@ -87,7 +87,7 @@ export class Code {
   /**
    * Index source code into the graph: files, declarations, module references, and call sites, with evidence.
    *
-   * A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its handler to an Endpoint with EXPOSES.
+   * A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its handler to an Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it matches with REQUESTS.
    *
    * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots). A file whose facts and text are unchanged since the last run costs no write. A changed file replaces its source, so what it no longer states is retired. The project is never run, built, or installed.
    *
