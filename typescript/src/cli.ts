@@ -12,6 +12,7 @@ import {
 } from "@commander-js/extra-typings";
 
 import { SelfGraph } from "./client.js";
+import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
@@ -29,6 +30,8 @@ import {
   type InsertWarning,
   insertWarning,
   type JsonObject,
+  type NeighborsResult,
+  type PathResult,
   Stance,
   Status,
   type SyncedSource,
@@ -116,6 +119,11 @@ const directionOption = () =>
     .choices(DIRECTIONS)
     .argParser(choiceArg("--direction", DIRECTIONS))
     .default("both" as const);
+const formatOption = () =>
+  new Option("--format <f>", "print JSON, or a mermaid or dot diagram")
+    .choices(DIAGRAM_FORMATS)
+    .argParser(choiceArg("--format", DIAGRAM_FORMATS))
+    .default("json" as const);
 
 type GlobalOptions = {
   store?: string;
@@ -143,6 +151,18 @@ const collect = (value: string, prev: string[]): string[] => [...prev, value];
 
 class Text {
   constructor(readonly text: string) {}
+}
+
+/**
+ * Render a neighbors or path walk as --format asks: the result as JSON, or a diagram's text.
+ *
+ * @param result (NeighborsResult | PathResult): the walk.
+ * @param format (DiagramFormat): json, mermaid, or dot.
+ * @return (NeighborsResult | PathResult | Text): the result, or its diagram.
+ */
+function drawn(result: NeighborsResult | PathResult, format: DiagramFormat): NeighborsResult | PathResult | Text {
+  if (format === "json") return result;
+  return new Text(format === "mermaid" ? neighborsMermaid(result) : neighborsDot(result));
 }
 
 /**
@@ -1341,16 +1361,20 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .option("--limit <n>", "most entities to return", intArg("--limit"), NEIGHBORS_DEFAULTS.limit)
+    .addOption(formatOption())
     .action((id, o, cmd) =>
-      emit(cmd, (g) =>
-        g.neighbors(id, {
-          depth: o.depth,
-          direction: o.direction,
-          types: listOrNull(o.type),
-          limit: o.limit,
-          as_of: o.asOf,
-          known_at: o.knownAt,
-        }),
+      emit(cmd, async (g) =>
+        drawn(
+          await g.neighbors(id, {
+            depth: o.depth,
+            direction: o.direction,
+            types: listOrNull(o.type),
+            limit: o.limit,
+            as_of: o.asOf,
+            known_at: o.knownAt,
+          }),
+          o.format,
+        ),
       ),
     );
   program
@@ -1361,15 +1385,19 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--type <type>", "follow only relations of this type (repeatable)", collect, [])
     .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
     .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .addOption(formatOption())
     .action((fromId, toId, o, cmd) =>
-      emit(cmd, (g) =>
-        g.findPath(fromId, toId, {
-          max_depth: o.maxDepth,
-          direction: o.direction,
-          types: listOrNull(o.type),
-          as_of: o.asOf,
-          known_at: o.knownAt,
-        }),
+      emit(cmd, async (g) =>
+        drawn(
+          await g.findPath(fromId, toId, {
+            max_depth: o.maxDepth,
+            direction: o.direction,
+            types: listOrNull(o.type),
+            as_of: o.asOf,
+            known_at: o.knownAt,
+          }),
+          o.format,
+        ),
       ),
     );
 

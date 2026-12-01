@@ -305,7 +305,19 @@ stops once it has reached more than `limit` entities. `find_path` searches from
 both ends at once, a whole level per query, and grows the smaller side, so a
 path of four hops reads at most four levels.
 
-From the CLI, run `selfgraph neighbors ID` and `selfgraph path FROM TO` (see
+To draw a walk, `neighbors_mermaid(result)` and `neighbors_dot(result)`
+(TypeScript `neighborsMermaid`, `neighborsDot`) render a neighbors or a path
+result as Mermaid or Graphviz DOT text, the same in both SDKs:
+
+```python
+from selfgraph import neighbors_dot, neighbors_mermaid
+
+print(neighbors_mermaid(await graph.neighbors("company:acme", depth=2)))
+print(neighbors_dot(await graph.find_path("person:ann", "company:globex")))
+```
+
+From the CLI, run `selfgraph neighbors ID` and `selfgraph path FROM TO`, with
+`--format mermaid` or `--format dot` for a diagram (see
 [CLI](cli.md#neighbors-and-path)). The MCP tools are `neighbors` and
 `find_path`.
 

@@ -14,6 +14,7 @@ export {
   SelfGraph,
   type SelfGraphOptions,
 } from "./client.js";
+export { neighborsDot, neighborsMermaid } from "./diagram.js";
 export { diffTimeline } from "./diff.js";
 export {
   ConflictError,

@@ -25,6 +25,8 @@ from selfgraph import (
     ValidationError,
     _serde,
     ids,
+    neighbors_dot,
+    neighbors_mermaid,
 )
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
@@ -2377,6 +2379,7 @@ async def write(graph):
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
+    out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
@@ -3402,6 +3405,36 @@ async def duplicate_groups(graph):
             ],
         }
     )
+
+
+async def diagrams(graph):
+    """Render neighbors and paths with special characters, astral and private-use ids, and a newline as Mermaid and DOT.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list[list[str]]): each walk's Mermaid and DOT text.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_diagram")
+    bmp, astral = f"thing:{chr(0xE000)}", f"thing:{chr(0x10000)}"
+    await g.insert.facts(
+        {
+            "entities": [
+                {"id": "thing:ada", "type": "Thing", "name": 'Ada "the" [Countess]'},
+                {"id": bmp, "type": "Thing", "name": "Engine #1 <b> & {x}|(y)`\\"},
+                {"id": astral, "type": "Thing", "name": "Zo" + chr(0xEB) + " " + chr(0x6771) + chr(0x10000)},
+                {"id": "thing:bob", "type": "Thing", "name": "Bob"},
+            ],
+            "relations": [
+                {"id": "relation:1", "from_entity": "thing:bob", "type": "KNOWS", "to_entity": "thing:ada"},
+                {"id": "relation:2", "from_entity": "thing:ada", "type": "BUILT", "to_entity": bmp},
+                {"id": "relation:3", "from_entity": astral, "type": "USES", "to_entity": bmp},
+            ],
+        }
+    )
+    near = await g.neighbors("thing:ada", depth=2)
+    lost = await g.find_path(bmp, "thing:bob", direction="out")
+    path = await g.find_path("thing:bob", astral)
+    path.start.name += chr(10) + chr(13) + chr(0x2028)
+    return [[neighbors_mermaid(r), neighbors_dot(r)] for r in (near, path, lost)]
 
 
 async def retrieval_entity_ids(graph):

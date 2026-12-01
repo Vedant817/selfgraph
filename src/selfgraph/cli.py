@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, NoReturn, get_args
 
 from . import _ops
+from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._install import AGENTS, apply_changes, plan_install, server_command
 from .errors import (
     WARNING_HINTS,
@@ -247,6 +248,19 @@ async def _retrieve(graph, args):
         skip_hubs=args.skip_hubs,
     )
     return _Text(result.context) if args.context_only else result
+
+
+async def _drawn(walk, fmt: str):
+    """Await a neighbors or path walk and render it as --format asks: the result as JSON, or a diagram's text.
+
+    @param walk (Awaitable[NeighborsResult | PathResult]): the walk.
+    @param fmt (str): json, mermaid, or dot.
+    @return (NeighborsResult | PathResult | _Text): the result, or its diagram.
+    """
+    result = await walk
+    if fmt == "json":
+        return result
+    return _Text(neighbors_mermaid(result) if fmt == "mermaid" else neighbors_dot(result))
 
 
 def _timeline_line(event: TimelineEvent) -> str:
@@ -610,7 +624,7 @@ def _id_command(sub: Any, resource: str, action: str, *, paged: bool = False, **
 
 
 def _add_walk(p: argparse.ArgumentParser) -> None:
-    """Add the flags a graph walk takes: --direction, --type, --as-of, and --known-at.
+    """Add the flags a graph walk takes: --direction, --type, --as-of, --known-at, and --format.
 
     @param p (argparse.ArgumentParser): the parser to add them to.
     @return (None): nothing.
@@ -624,6 +638,12 @@ def _add_walk(p: argparse.ArgumentParser) -> None:
     p.add_argument("--type", action="append", help="follow only relations of this type (repeatable)")
     p.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
     p.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
+    p.add_argument(
+        "--format",
+        choices=DIAGRAM_FORMATS,
+        default="json",
+        help="print JSON, or a mermaid or dot diagram (default json)",
+    )
 
 
 def _add_contradiction(p: argparse.ArgumentParser) -> None:
@@ -831,14 +851,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_walk(nb)
     nb.add_argument("--limit", type=int, default=100, help="most entities to return (default 100)")
     nb.set_defaults(
-        func=lambda g, a: g.neighbors(
-            a.id,
-            depth=a.depth,
-            direction=a.direction,
-            types=a.type,
-            limit=a.limit,
-            as_of=a.as_of,
-            known_at=a.known_at,
+        func=lambda g, a: _drawn(
+            g.neighbors(
+                a.id,
+                depth=a.depth,
+                direction=a.direction,
+                types=a.type,
+                limit=a.limit,
+                as_of=a.as_of,
+                known_at=a.known_at,
+            ),
+            a.format,
         )
     )
     pt = sub.add_parser("path", help="find one shortest path between two entities")
@@ -849,14 +872,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_walk(pt)
     pt.set_defaults(
-        func=lambda g, a: g.find_path(
-            a.from_id,
-            a.to_id,
-            max_depth=a.max_depth,
-            direction=a.direction,
-            types=a.type,
-            as_of=a.as_of,
-            known_at=a.known_at,
+        func=lambda g, a: _drawn(
+            g.find_path(
+                a.from_id,
+                a.to_id,
+                max_depth=a.max_depth,
+                direction=a.direction,
+                types=a.type,
+                as_of=a.as_of,
+                known_at=a.known_at,
+            ),
+            a.format,
         )
     )
 
