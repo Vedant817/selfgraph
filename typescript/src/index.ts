@@ -7,6 +7,7 @@ export {
   setTokenizer,
   type Tokenizer,
 } from "./chunking.js";
+export { checkCitations } from "./citations.js";
 export {
   buildGraph,
   type CheckAnswerableOptions,
@@ -42,12 +43,14 @@ export {
   type AnswerabilityReport,
   type Certification,
   CertificationInput,
+  type CitationReport,
   CODE_LIMITS,
   type CodeFile,
   type CodeIndexResult,
   type CodeLimits,
   type CodeNotice,
   type CodeSkip,
+  type ContextEvidence,
   type CypherResult,
   type CypherRow,
   DateTimeInput,
@@ -95,8 +98,10 @@ export {
   PromptTemplate,
   type PruneResult,
   type Readiness,
+  type ReadinessCounts,
   type Relation,
   RelationInput,
+  type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
   type SourceDiff,
@@ -112,6 +117,7 @@ export {
   type TimelineChange,
   type TimelineEvent,
   type UnmergeResult,
+  type UnsupportedSentence,
 } from "./models.js";
 export { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 export { dumps, toJsonable } from "./output.js";

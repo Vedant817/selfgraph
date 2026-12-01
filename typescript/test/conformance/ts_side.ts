@@ -1,6 +1,6 @@
 import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,7 @@ import type {
   RetrievalResult,
 } from "../../src/index.js";
 import {
+  checkCitations,
   FalkorDBStore,
   fromNeo4jOntology,
   fromTables,
@@ -70,10 +71,14 @@ import {
   buildLlm,
   DEFAULT_SETTINGS,
   falkorCredentials,
+  globPattern,
   llmConcurrency,
   llmTimeout,
   namespaceListing,
   parseJson,
+  SYNC_GLOBS,
+  scanFolder,
+  syncFiles,
 } from "../../src/runtime.js";
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
@@ -2010,7 +2015,17 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["list_entities", { limit: -9007199254740992 }],
   ["insert_facts", { facts: {}, resolver: "bogus" }],
   ["insert_text", { text: "x", resolver: "bogus" }],
+  ["sync_folder", { directory: "x", remove_missing: "yes" }],
+  ["sync_folder", { directory: "x", globs: "*.md" }],
 ];
+
+const SYNC_TREE: Record<string, string> = {
+  "a.md": "Alice works at Acme.",
+  "notes/b.txt": "Bob knows Carol.",
+  ".hidden/c.md": "Dan met Erin.",
+  "d.json": "Dan met Erin.",
+  "empty.md": " \n",
+};
 
 const TOKEN_CHUNK_TEXTS = [
   "Line one \x85Line two",
@@ -2160,6 +2175,37 @@ export async function kuzuOpenErrors(): Promise<object> {
     return { locked, read_only_empty: await opened(join(root, "none.kuzu"), { read_only: true }) };
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Sync the same folder as the Python side, with files to skip and a link that leads out of it.
+ *
+ * @param graph (SelfGraph): the graph.
+ * @return (Promise<object>): each source's id and status, and each skipped file with its message.
+ */
+async function syncedFolder(graph: SelfGraph): Promise<object> {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "sg-conf-sync-")));
+  try {
+    const root = join(base, "root");
+    for (const [path, text] of Object.entries(SYNC_TREE)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    writeFileSync(
+      join(root, "bad.md"),
+      Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x20, 0x61, 0x75, 0x20, 0x6c, 0x61, 0x69, 0x74]),
+    );
+    writeFileSync(join(base, "secret.md"), "Dan met Erin.");
+    symlinkSync(join(base, "secret.md"), join(root, "link.md"));
+    const found = scanFolder(root, SYNC_GLOBS.map(globPattern));
+    const result = await syncFiles(graph, root, found.keys(), new Set(found.keys()), {}, root);
+    return {
+      sources: result.sources.map((s) => [s.source_id, s.status]),
+      skipped: result.warnings.filter((w) => w.code === "source_skipped").map((w) => [w.source_id, w.message]),
+    };
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 }
 
@@ -2619,6 +2665,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     out.facts_none = exc.message;
   }
   out.mcp_arguments = await mcpArgumentErrors();
+  out.synced_folder = await syncedFolder(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];
   for (const bad of [{ crm: "" }, { crm: " \t" }]) {
@@ -3093,7 +3140,9 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.navigation = await navigation(graph);
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
+  out.citations = await citations(graph);
   out.entity_lookup = await entityLookup(graph);
+  out.rename_type = await renamedTypes(graph);
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
@@ -3396,7 +3445,8 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   out.again = again.warnings.map((w) => w.code);
   out.stored = await g.store.getNode(g.namespace, "Entity", "tool:vim--9");
   out.listed = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
-  out.lint = (await g.readiness()).lint;
+  const ready = await g.readiness();
+  [out.lint, out.counts] = [ready.lint, ready.counts];
   out.context = (await g.retrieve("acme editor")).context;
   out.answerable = await g.checkAnswerable("jane doe at acme");
   out.relation_create = await g.relations.create("person:jane-doe", "KNOWS", "person:max", { placeholders: true });
@@ -3541,6 +3591,41 @@ async function pluralSeeds(
     };
   }
   return out;
+}
+
+/**
+ * Number a retrieve's context from 1 and from 4, then check answers with markers, Unicode, and bad input.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): both numbered contexts and evidence, each report, and the errors.
+ */
+async function citations(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_cite` });
+  await g.insert.facts({
+    entities: [
+      { type: "Person", name: "Zoë" },
+      { type: "City", name: "Århus" },
+    ],
+  });
+  await g.insert.facts({ relations: [{ from_entity: "person:zoë", type: "LIVES_IN", to_entity: "city:århus" }] });
+  await g.insert.text("Zoë moved to Århus in 2021.\nShe teaches 3 classes.", { source_id: "bio" });
+  const first = await g.retrieve("Zoë Århus", { numbered: true });
+  const later = await g.retrieve("Zoë", { numbered: 4, budget_tokens: 40 });
+  const answers = [
+    "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
+    "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
+    "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+  ];
+  return toJsonable({
+    numbered: [first, later].map((r) => [r.context, r.evidence]),
+    reports: answers.map((a) => checkCitations(a, first)),
+    errors: [
+      await errorOf(() => g.retrieve("Zoë", { numbered: 0 })),
+      await errorOf(() => g.retrieve("Zoë", { numbered: "1" as never })),
+      await errorOf(() => g.checkCitations("x", [{ n: 1 }])),
+      await errorOf(() => g.checkCitations(null as never, [])),
+    ],
+  });
 }
 
 /**
@@ -3747,6 +3832,55 @@ async function restatedSource(graph: SelfGraph): Promise<unknown> {
     current: await Promise.all([bob, cy, dan, eve].map(async (rid) => (await g.relations.get(rid))!.is_current)),
     now: (await g.retrieve("ann fay")).context,
     as_of: (await g.retrieve("ann fay", { as_of: "2024-06-01T00:00:00Z" })).context,
+  });
+}
+
+async function renamedTypes(graph: SelfGraph): Promise<unknown> {
+  const ns = `${graph.namespace}_rename`;
+  const schema = {
+    entities: [{ name: "Person" }, { name: "Company" }],
+    relations: [{ type: "WORKS_AT", from: { max_count: 1 } }],
+  };
+  const g = new SelfGraph(graph.store, { namespace: ns, schema, contradiction: "supersede" });
+  const named = [
+    ["Person", "Ann"],
+    ["Company", "Acme"],
+    ["Company", "Globex"],
+  ];
+  await g.insert.facts({ entities: named.map(([type, name]) => ({ type, name })) });
+  const first = await g.relations.create("person:ann", "WORKS_AT", "company:acme", {
+    evidence: [{ source_id: "s1", quote: "Ann" }],
+    event_time: "2020-01-01T00:00:00Z",
+  });
+  await g.relations.update(first.id, { set_properties: { role: "dev" } });
+  await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2024-01-01T00:00:00Z" });
+  await g.preferences.create("person:ann", "employer", "company:globex", { about_entity: "company:acme" });
+  await g.decisions.create("Join", {
+    steps: [first.id],
+    actor_entity: "company:acme",
+    alternative_entities: ["company:globex"],
+  });
+  await g.entities.create("Acme Corp", "Company", { id: "company:acme-corp" });
+  await g.entities.merge("company:acme", "company:acme-corp");
+  await g.entities.create("Ann", "Employer");
+  const plan = await g.maintenance.renameType("company", "Employer");
+  const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const edges = [];
+  for (const label of ["Entity", "Profile", "DecisionTrace"])
+    edges.push(await graph.store.matchEdges(ns, { from_label: label }));
+  const nodes = [];
+  for (const label of ["Entity", "Evidence", "EntityMerge", "DecisionStep"])
+    nodes.push(await graph.store.matchNodes(ns, label));
+  return toJsonable({
+    plan,
+    done,
+    edges,
+    nodes,
+    errors: [
+      await errorOf(() => g.maintenance.renameType("Person", "Employer", { dry_run: false })),
+      await errorOf(() => g.maintenance.renameType("Person", "Relation")),
+      await errorOf(() => g.maintenance.renameType("Person", " ")),
+    ],
   });
 }
 

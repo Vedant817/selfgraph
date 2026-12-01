@@ -14,6 +14,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
@@ -24,6 +25,7 @@ from .insert import Insert
 from .llm.base import resolve_llm
 from .models import (
     AnswerabilityReport,
+    CitationReport,
     CypherResult,
     DecisionTrace,
     DecisionTraceInput,
@@ -60,7 +62,7 @@ from .resources import Decisions, Entities, Maintenance, Preferences, Relations
 from .resources._common import page_limit
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
-from .retrieval import followed, require_hops
+from .retrieval import first_number, followed, require_hops
 from .retrieval import neighbors as _neighbors
 from .retrieval import retrieve as _retrieve
 from .schema import (
@@ -371,6 +373,7 @@ class SelfGraph:
         known_at: datetime | str | None = None,
         seeds: tiers.SeedTier | None = None,
         skip_hubs: bool = False,
+        numbered: bool | int = False,
         **options: Any,
     ) -> RetrievalResult:
         """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
@@ -391,6 +394,8 @@ class SelfGraph:
         @param seeds (SeedTier | None): how to seed: "bm25", "synonyms" to also expand schema synonyms, "embeddings"
             to fuse embedder similarity with BM25, or None for the graph's tier.
         @param skip_hubs (bool): do not walk through hubs, entities with at least 50 relations, other than seeds.
+        @param numbered (bool | int): True to number each context record in its header ("#n") and list it in
+            evidence, or a whole number to start the numbering from.
         @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
         """
         check_options(
@@ -407,6 +412,7 @@ class SelfGraph:
                 "known_at",
                 "seeds",
                 "skip_hubs",
+                "numbered",
             ],
         )
         if query is None and entity_ids is None:
@@ -434,6 +440,7 @@ class SelfGraph:
         max_nodes = int(max_nodes)
         budget_tokens = int(budget_tokens)
         _ops._require_bool("skip_hubs", skip_hubs)
+        first = first_number(numbered)
         as_of = _ops.parse_as_of(as_of, known_at)
         await self._ensure_ready()
         return await _retrieve(
@@ -448,7 +455,17 @@ class SelfGraph:
             as_of=as_of,
             seeds=seed_tier,
             skip_hubs=skip_hubs,
+            numbered=first,
         )
+
+    async def check_citations(self, answer: str, evidence: Any) -> CitationReport:
+        """Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
+
+        @param answer (str): the answer, citing context records as [n] or [n, m].
+        @param evidence (Any): the RetrievalResult of retrieve(numbered=True), its JSON, or its evidence list.
+        @return (CitationReport): ok, unknown numbers, uncited sentences, and unsupported cited sentences.
+        """
+        return check_citations(answer, evidence)
 
     async def check_answerable(
         self,

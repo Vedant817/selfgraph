@@ -17,6 +17,7 @@ from . import _ops
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
 from ._install import AGENTS, apply_changes, plan_install, server_command
+from .citations import check_citations
 from .code._files import SKIPPED_NAMES
 from .errors import (
     WARNING_HINTS,
@@ -27,8 +28,7 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
-from .ids import _unstorable
-from .models import CodeLimits, InsertWarning, SourceDiff, Stance, Status, SyncResult, TimelineEvent
+from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
@@ -37,6 +37,7 @@ from .runtime import (
     PREFERENCE_CLEARABLE,
     SETTING_KEYS,
     STORES,
+    SYNC_GLOBS,
     GraphSettings,
     bind_params,
     build_graph,
@@ -52,9 +53,12 @@ from .runtime import (
     read_json,
     read_text,
     require_changes,
+    scan_folder,
     settings_from_env,
     store_kind,
     surfaced,
+    sync_files,
+    sync_glob,
 )
 from .schema import ContradictionMode, Schema, SchemaMode
 from .tiers import LADDERS, LEVELS
@@ -81,7 +85,6 @@ _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges w
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
-_SYNC_GLOBS = ("**/*.md", "**/*.txt")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology
@@ -230,6 +233,10 @@ async def _version(graph, args):
     return {"selfgraph": _installed_version()}
 
 
+async def _check_citations(graph, args):
+    return check_citations(read_text(args.answer), read_json(args.evidence))
+
+
 async def _schema(graph, args):
     if graph.schema is None:
         print(f"note: {_NO_SCHEMA}", file=sys.stderr)
@@ -249,6 +256,7 @@ async def _retrieve(graph, args):
         known_at=args.known_at,
         seeds=args.seeds,
         skip_hubs=args.skip_hubs,
+        numbered=args.numbered,
     )
     return _Text(result.context) if args.context_only else result
 
@@ -486,65 +494,6 @@ def _seconds(value: str) -> float:
     return seconds
 
 
-def _glob(pattern: str) -> re.Pattern[str]:
-    """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
-
-    @param pattern (str): the glob, such as notes/?.txt.
-    @return (re.Pattern[str]): the pattern, for fullmatch.
-    """
-    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
-    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
-
-
-def _scan(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
-    """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
-
-    @param folder (Path): the folder.
-    @param globs (list[re.Pattern[str]]): the compiled globs.
-    @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
-    """
-    found: dict[str, tuple[int, int]] = {}
-    pending = [(folder, "")]
-    while pending:
-        directory, prefix = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                path = prefix + entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.startswith("."):
-                        pending.append((Path(entry.path), f"{path}/"))
-                elif entry.is_file() and any(glob.fullmatch(path) for glob in globs):
-                    try:
-                        stat = entry.stat()
-                    except OSError:
-                        continue
-                    found[path] = (stat.st_mtime_ns, stat.st_size)
-    return found
-
-
-def _source_text(folder: Path, path: str) -> tuple[str | None, str | None]:
-    """Read a file as UTF-8 text for sync.
-
-    @param folder (Path): the synced folder.
-    @param path (str): the file's relative path.
-    @return (tuple[str | None, str | None]): the text, or None with the reason the file is skipped.
-    """
-    try:
-        data = (folder / path).read_bytes()
-    except OSError:
-        return None, "it cannot be read"
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, "it is not valid UTF-8 text"
-    if not text.strip():
-        return None, "it is empty"
-    if _unstorable(text):
-        return None, "it holds a NUL character"
-    return text, None
-
-
 async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: Collection[str]) -> SyncResult:
     """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
 
@@ -555,21 +504,15 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
     @param changed (Collection[str]): the files to read and sync.
     @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
     """
-    sources: dict[str, str | None] = {}
-    skipped: list[InsertWarning] = []
-    for path in sorted(paths):
-        text, reason = _source_text(folder, path) if path in changed else (None, None)
-        sources[path] = text
-        if reason is not None:
-            message = f"{path} was skipped: {reason}"
-            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
-    result = await graph.insert.sync(
-        sources,
+    result = await sync_files(
+        graph,
+        folder,
+        paths,
+        changed,
         remove_missing=args.remove_missing,
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
     )
-    result.warnings[:0] = skipped
     return _inserted(result)
 
 
@@ -593,10 +536,10 @@ async def _watch(graph, args) -> AsyncIterator[str]:
     @return (AsyncIterator[str]): one line per source each sync added, updated, or removed.
     """
     folder = Path(args.directory)
-    globs = [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS]
+    globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
     seen: dict[str, tuple[int, int]] | None = None
     while True:
-        found = _scan(folder, globs)
+        found = scan_folder(folder, globs)
         changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
         gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
         if seen is None or changed or gone:
@@ -618,7 +561,7 @@ async def _sync(graph, args):
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
     if args.watch is None:
-        found = _scan(folder, [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS])
+        found = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
         return await _sync_files(graph, args, folder, found, found.keys())
     async for line in _watch(graph, args):
         print(line, flush=True)
@@ -962,7 +905,12 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
     rt.add_argument("--skip-hubs", action="store_true", help="do not walk through entities with 50 or more relations")
     rt.add_argument("--context-only", action="store_true", help="print only the context text, not the JSON result")
+    rt.add_argument("--numbered", action="store_true", help="number each context record and list them in evidence")
     rt.set_defaults(func=_retrieve)
+    cc = sub.add_parser("check-citations", help="check an answer's [n] citations against retrieve --numbered evidence")
+    cc.add_argument("answer", metavar="ANSWER_FILE", help="the answer text file, or - for stdin")
+    cc.add_argument("--evidence", required=True, metavar="FILE", help="the JSON that retrieve --numbered printed")
+    cc.set_defaults(func=_check_citations)
 
     nb = sub.add_parser("neighbors", help="list the entities within --depth hops of an entity, nearest first")
     nb.add_argument("id")
@@ -1029,6 +977,11 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
+    mr = mta.add_parser("rename-type", help="rename an entity type and move its ids; prints the plan unless --apply")
+    mr.add_argument("old", help="the entity type to rename")
+    mr.add_argument("new", help="the new entity type")
+    mr.add_argument("--apply", action="store_true", help="rename what the plan lists")
+    mr.set_defaults(func=lambda g, a: g.maintenance.rename_type(a.old, a.new, dry_run=not a.apply))
     mu = mta.add_parser("duplicate-entities", help="list groups of entities the default resolver would merge")
     mu.add_argument("--type", help="only entities of this type and the types it may merge with")
     mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
@@ -1554,7 +1507,7 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        if args.command == "version":
+        if args.command in ("version", "check-citations"):
             return await dispatch(None, args)
         graph = build_graph(settings)
         try:
