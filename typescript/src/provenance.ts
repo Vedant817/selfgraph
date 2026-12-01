@@ -1,4 +1,4 @@
-import { loadTokenizer } from "./chunking.js";
+import { type Chunking, chunkBy, loadTokenizer } from "./chunking.js";
 import * as ids from "./ids.js";
 import { pyJsonDumps, pyStr, utf8 } from "./internal/py.js";
 import { toIso } from "./internal/time.js";
@@ -12,7 +12,7 @@ import { evidenceOf } from "./serde.js";
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), and the time the content took effect.
+ * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, and "markdown" chunking to split on headings and store each chunk's section.
  * @return ([string, Evidence[]]): the source version id and the base evidence.
  */
 export async function recordSource(
@@ -25,6 +25,7 @@ export async function recordSource(
     metadata: JsonObject | null;
     created_at: Date;
     event_time?: Date | null;
+    chunking?: Chunking;
   },
 ): Promise<[string, Evidence[]]> {
   const { source_id: sourceId, parsed_text: text } = args;
@@ -49,8 +50,8 @@ export async function recordSource(
     revision: 1,
   });
 
-  const { chunkText } = await loadTokenizer();
-  const chunks: NodeRow[] = chunkText(text).map((chunk) => {
+  await loadTokenizer();
+  const chunks: NodeRow[] = chunkBy(text, args.chunking ?? "tokens").map((chunk) => {
     const cid = ids.chunkId(sv, chunk.index);
     return [
       cid,
@@ -61,6 +62,7 @@ export async function recordSource(
         text: chunk.text,
         start_offset: chunk.start_offset,
         end_offset: chunk.end_offset,
+        ...(chunk.section === undefined ? {} : { section: chunk.section }),
       },
     ];
   });

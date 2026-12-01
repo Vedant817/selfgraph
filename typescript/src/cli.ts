@@ -10,7 +10,7 @@ import {
   type OptionValues,
   Command as Program,
 } from "@commander-js/extra-typings";
-
+import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
@@ -77,7 +77,7 @@ import {
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES } from "./schema.js";
-import { LEVELS, SEED_TIERS } from "./tiers.js";
+import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { parseTime } from "./validate.js";
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
@@ -119,6 +119,14 @@ const contradictionOption = () =>
   )
     .choices(CONTRADICTION_MODES)
     .argParser(choiceArg("--contradiction", CONTRADICTION_MODES));
+const chunkingOption = () =>
+  new Option(
+    "--chunking <mode>",
+    "how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+  )
+    .choices(CHUNKINGS)
+    .argParser(choiceArg("--chunking", CHUNKINGS))
+    .default("tokens" as const);
 const directionOption = () =>
   new Option("--direction <d>", "out follows relations the way they point, in against it, both either way")
     .choices(DIRECTIONS)
@@ -442,6 +450,7 @@ type SyncFlags = {
   watch?: number | true;
   resolver?: string;
   contradiction?: string;
+  chunking?: Chunking;
 };
 
 /**
@@ -479,6 +488,7 @@ async function syncCliFiles(
     remove_missing: o.removeMissing === true,
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
+    chunking: o.chunking,
   });
   return inserted(result);
 }
@@ -1420,6 +1430,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(SEED_TIERS)
         .argParser(choiceArg("--seeds", SEED_TIERS)),
     )
+    .addOption(
+      new Option("--rerank <tier>", "reranking tier (default: the level's)")
+        .choices(RERANK_TIERS)
+        .argParser(choiceArg("--rerank", RERANK_TIERS)),
+    )
     .option("--depth <n>", "traversal hops", intArg("--depth"), RETRIEVE_DEFAULTS.depth)
     .option("--k <n>", "seed count", intArg("--k"), RETRIEVE_DEFAULTS.k)
     .option("--max-nodes <n>", "entity cap", intArg("--max-nodes"), RETRIEVE_DEFAULTS.max_nodes)
@@ -1443,6 +1458,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           seeds: o.seeds,
           skip_hubs: o.skipHubs === true,
           numbered: o.numbered === true,
+          rerank: o.rerank,
         });
         return o.contextOnly ? new Text(result.context) : result;
       }),
@@ -1515,6 +1531,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       [],
     )
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -1527,6 +1544,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             resolver: (o.resolver as ResolverMode | undefined) ?? null,
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
+            chunking: o.chunking,
           })
           .then(inserted),
       ),
@@ -1573,6 +1591,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
       secondsArg,
     )
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));

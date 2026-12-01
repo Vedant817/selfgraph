@@ -79,6 +79,17 @@ export interface Embedder {
   embed(texts: string[]): Promise<number[][]>;
 }
 
+export interface Reranker {
+  /**
+   * Return one relevance score per context record text, in order, higher first.
+   *
+   * @param query (string): the retrieve query.
+   * @param texts (string[]): the context records' texts.
+   * @return (number[]): the scores.
+   */
+  score(query: string, texts: string[]): Promise<number[]>;
+}
+
 export interface GraphPrimitives {
   runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult>;
   getNode(ns: string, label: string, id: string): Promise<Props | null>;

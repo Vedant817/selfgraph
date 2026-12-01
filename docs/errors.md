@@ -93,8 +93,8 @@ or `--llm-provider` and `--llm-model` in the CLI and MCP server. Do not lower
 
 #### `embedder_required`
 
-The `embeddings` seeds tier needs an embedder. Pass one with the SDK's
-`embedder` option. Do not switch to another seeds tier unless the user asks.
+The `embeddings` seeds or rerank tier needs an embedder. Pass one with the
+SDK's `embedder` option. Do not switch to another tier unless the user asks.
 
 #### `schema_required`
 

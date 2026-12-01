@@ -26,6 +26,7 @@ from .._diff import timeline_view
 from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
+from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
@@ -391,6 +392,7 @@ async def insert_text(
     instructions: dict | None = None,
     prompts: dict | None = None,
     replace_source: StrictBool = False,
+    chunking: Chunking = "tokens",
 ) -> dict[str, Any]:
     """Extract facts from text and merge them into the graph. Uses the configured LLM, or with none
     configured falls back to a built-in LLM-free extractor (coarser). event_time (ISO 8601 or relative such as 7d) is
@@ -403,7 +405,8 @@ async def insert_text(
     schema_mode (off, warn, strict) override the server's for this call. instructions and prompts override the
     extraction instructions and prompt templates for this call. replace_source (needs source_id) treats the text as
     the new content of that source: relations only its older versions stated are retired, and source_diff lists
-    the kept, added, and retired relation ids.
+    the kept, added, and retired relation ids. chunking markdown splits the stored text on headings and keeps each
+    chunk's section, which retrieve shows above its passages.
     """
     g = await _graph_handle()
     return to_jsonable(
@@ -420,6 +423,7 @@ async def insert_text(
                 instructions=instructions,
                 prompts=prompts,
                 replace_source=replace_source,
+                chunking=chunking,
             )
         )
     )
@@ -496,13 +500,15 @@ async def sync_folder(
     remove_missing: StrictBool = False,
     resolver: ResolverMode | None = None,
     contradiction: ContradictionMode | None = None,
+    chunking: Chunking = "tokens",
 ) -> dict[str, Any]:
     """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
     its path relative to directory, and only the files whose text changed are extracted again. directory is inside the
     server's working directory; nothing outside it is read, and a linked file that leads outside it is skipped. globs
     picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories are skipped). remove_missing
     retires every other source in the namespace, so relations only it stated are invalidated. resolver and
-    contradiction override the server's for this call. Returns each source's status (added, updated, unchanged,
+    contradiction override the server's for this call. chunking markdown splits each changed file on headings, as
+    insert_text does. Returns each source's status (added, updated, unchanged,
     removed) with its insert result or source diff, and every warning, with a source_skipped warning per file that
     could not be read as text.
     """
@@ -511,7 +517,12 @@ async def sync_folder(
         raise ValidationError(f"{directory!r} is not a directory", field="directory")
     found = scan_folder(folder, [sync_glob(pattern) for pattern in globs or SYNC_GLOBS])
     g = await _graph_handle()
-    options = {"remove_missing": remove_missing, "resolver": resolver, "contradiction": contradiction}
+    options = {
+        "remove_missing": remove_missing,
+        "resolver": resolver,
+        "contradiction": contradiction,
+        "chunking": chunking,
+    }
     result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
     return to_jsonable(surfaced(result))
 
@@ -954,13 +965,15 @@ async def retrieve(
     seeds: str | None = None,
     skip_hubs: StrictBool = False,
     numbered: StrictBool = False,
+    rerank: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
     as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at
     reads only what the graph held at that time, leaving out facts and corrections written later; alone it also sets
-    as_of. strategy and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or
-    more relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the
-    walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.
+    as_of. strategy, seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages
+    and graph records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more
+    relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the walk
+    at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
     text}, continuing from the last number of this session, so cite records as [n] and check with check_citations."""
     g = await _graph_handle()
@@ -977,6 +990,7 @@ async def retrieve(
         seeds=seeds,
         skip_hubs=skip_hubs,
         numbered=len(_session_evidence.get(_evidence)) + 1 if numbered else False,
+        rerank=rerank,
     )
     _session_evidence.get(_evidence).extend(result.evidence or ())
     return to_jsonable(result)

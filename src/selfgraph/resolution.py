@@ -33,6 +33,7 @@ from ._serde import (
     now,
     to_iso,
 )
+from ._tracing import traced
 from ._unicode import DECIMAL_CLASS
 from .errors import ExtractionError, NotFoundError, ValidationError, needs_llm
 from .extraction.extractor import _FALLBACK_TYPE
@@ -590,7 +591,11 @@ class LLMResolver:
         ]
         band = sorted(((s, e) for s, e in scored if low <= s < high), key=lambda pair: (-pair[0], pair[1].id))
         for similarity, ent in band[: self.max_questions]:
-            answer = await self._llm.generate(system=_LLM_SYSTEM, user=_question(candidate, ent), output=_SameEntity)
+            answer = await traced(
+                "selfgraph.llm",
+                {"selfgraph.llm.task": "resolution"},
+                self._llm.generate(system=_LLM_SYSTEM, user=_question(candidate, ent), output=_SameEntity),
+            )
             same = answer.get("same") if isinstance(answer, Mapping) else getattr(answer, "same", None)
             if type(same) is not bool:
                 raise ExtractionError(

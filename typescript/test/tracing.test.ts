@@ -1,0 +1,204 @@
+import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { z } from "zod";
+
+import { available } from "../src/code/parse.js";
+import { type LLMClient, NotFoundError } from "../src/index.js";
+import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir } from "./helpers.js";
+
+const FACTS = {
+  entities: [
+    { type: "Person", name: "Ann" },
+    { type: "Company", name: "Acme" },
+  ],
+  relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" }],
+};
+
+const EMPTY_LLM: LLMClient = {
+  async generate({ output }) {
+    const kind = Object.keys((output as z.ZodObject<z.ZodRawShape>).shape)[0]!;
+    return { [kind]: [] } as never;
+  },
+};
+
+const exporter = new InMemorySpanExporter();
+
+beforeAll(() => {
+  context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+  trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }));
+});
+
+afterAll(() => {
+  trace.disable();
+  context.disable();
+});
+
+beforeEach(() => exporter.reset());
+
+const HIDE_API = `export async function resolve(specifier, context, next) {
+  if (specifier === "@opentelemetry/api") {
+    throw Object.assign(new Error("Cannot find package '@opentelemetry/api'"), { code: "ERR_MODULE_NOT_FOUND" });
+  }
+  return next(specifier, context);
+}
+`;
+
+const PROVIDER = `import { trace } from "API";
+import { BasicTracerProvider, SimpleSpanProcessor } from "SDK";
+const exporter = {
+  export(spans, done) {
+    for (const span of spans) process.stderr.write(\`span \${span.name}\\n\`);
+    done({ code: 0 });
+  },
+  shutdown: async () => {},
+};
+trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }));
+`;
+
+const finished = () => exporter.getFinishedSpans().map((s) => [s.name, { ...s.attributes }] as const);
+
+function suite(spec: StoreSpec): void {
+  const open = freshGraphs(spec, "trace");
+
+  it("emits spans for inserts and reads with counts and tiers", async () => {
+    const g = open();
+    const ns = g.namespace;
+    await g.insert.facts(FACTS);
+    await g.retrieve("Ann");
+    await g.neighbors("person:ann");
+    await g.findPath("person:ann", "company:acme");
+    expect(finished()).toEqual([
+      [
+        "selfgraph.insert.facts",
+        {
+          "selfgraph.namespace": ns,
+          "selfgraph.entities": 2,
+          "selfgraph.relations": 1,
+          "selfgraph.preferences": 0,
+          "selfgraph.decisions": 0,
+          "selfgraph.merges": 0,
+          "selfgraph.warnings": 0,
+          "selfgraph.tier.resolution": "default",
+          "selfgraph.tier.contradiction": "warn",
+        },
+      ],
+      [
+        "selfgraph.retrieve",
+        {
+          "selfgraph.namespace": ns,
+          "selfgraph.seeds": 1,
+          "selfgraph.entities": 2,
+          "selfgraph.relations": 1,
+          "selfgraph.hubs": 0,
+          "selfgraph.tier.seeds": "bm25",
+          "selfgraph.tier.traversal": "bfs",
+          "selfgraph.tier.rerank": "off",
+        },
+      ],
+      [
+        "selfgraph.neighbors",
+        {
+          "selfgraph.namespace": ns,
+          "selfgraph.entities": 1,
+          "selfgraph.relations": 1,
+          "selfgraph.truncated": false,
+        },
+      ],
+      ["selfgraph.find_path", { "selfgraph.namespace": ns, "selfgraph.found": true, "selfgraph.steps": 1 }],
+    ]);
+    expect(new Set(exporter.getFinishedSpans().map((s) => s.instrumentationScope.name))).toEqual(
+      new Set(["selfgraph"]),
+    );
+  });
+
+  it("nests text and LLM spans under sync without text in attributes", async () => {
+    const g = open({ llm: EMPTY_LLM });
+    await g.insert.sync({ doc: "Ann works at Acme in Paris." });
+    const spans = exporter.getFinishedSpans();
+    const byName = new Map(spans.map((s) => [s.name, s]));
+    const text = byName.get("selfgraph.insert.text")!;
+    const sync = byName.get("selfgraph.insert.sync")!;
+    expect(text.parentSpanContext?.spanId).toBe(sync.spanContext().spanId);
+    const llm = spans.filter((s) => s.name === "selfgraph.llm");
+    expect(llm.length).toBeGreaterThan(0);
+    expect(new Set(llm.map((s) => s.attributes["selfgraph.llm.task"]))).toEqual(new Set(["extraction"]));
+    expect(llm.every((s) => s.parentSpanContext?.spanId === text.spanContext().spanId)).toBe(true);
+    expect({ ...sync.attributes }).toEqual({
+      "selfgraph.namespace": g.namespace,
+      "selfgraph.sources": 1,
+      "selfgraph.sources.added": 1,
+      "selfgraph.sources.updated": 0,
+      "selfgraph.sources.unchanged": 0,
+      "selfgraph.sources.removed": 0,
+      "selfgraph.warnings": 0,
+    });
+    expect(text.attributes["selfgraph.tier.extraction"]).toBe("llm");
+    const values = spans.flatMap((s) => Object.values(s.attributes));
+    expect(values.some((v) => typeof v === "string" && (v.includes("Ann") || v.includes("Paris")))).toBe(false);
+  });
+
+  it("sets the status and code on an error", async () => {
+    const g = open();
+    await expect(g.neighbors("person:nobody")).rejects.toThrow(NotFoundError);
+    const [span] = exporter.getFinishedSpans();
+    expect(span!.status).toEqual({ code: SpanStatusCode.ERROR, message: "not_found" });
+    expect(span!.attributes["selfgraph.error.code"]).toBe("not_found");
+    expect(span!.attributes["error.type"]).toBe("not_found");
+    expect(span!.events).toEqual([]);
+  });
+
+  it.runIf(available("python"))("emits a span for code.index", async () => {
+    const dir = tempDir("trace-code");
+    writeFileSync(join(dir, "app.py"), "def main():\n    return 1\n");
+    const g = open();
+    await g.code.index(dir);
+    const span = exporter.getFinishedSpans().find((s) => s.name === "selfgraph.code.index")!;
+    expect({ ...span.attributes }).toEqual({
+      "selfgraph.namespace": g.namespace,
+      "selfgraph.files": 1,
+      "selfgraph.files.added": 1,
+      "selfgraph.files.updated": 0,
+      "selfgraph.files.unchanged": 0,
+      "selfgraph.files.removed": 0,
+      "selfgraph.skipped": 0,
+      "selfgraph.warnings": 0,
+    });
+  });
+}
+
+describe("built CLI", () => {
+  beforeAll(buildCli);
+
+  it("sends spans to a provider set at startup, and none once the API cannot load", () => {
+    const dir = tempDir("sg-trace-");
+    const url = (name: string) => pathToFileURL(createRequire(import.meta.url).resolve(name)).href;
+    const imports = (...names: string[]) => names.map((n) => `--import=${pathToFileURL(join(dir, n))}`).join(" ");
+    writeFileSync(join(dir, "hooks.mjs"), HIDE_API);
+    writeFileSync(
+      join(dir, "hide.mjs"),
+      'import { register } from "node:module";\nregister("./hooks.mjs", import.meta.url);\n',
+    );
+    const provider = PROVIDER.replace("API", url("@opentelemetry/api"));
+    writeFileSync(join(dir, "provider.mjs"), provider.replace("SDK", url("@opentelemetry/sdk-trace-base")));
+    const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu"), "--namespace", "trace"];
+    const env = { NODE_OPTIONS: imports("provider.mjs") };
+    const inserted = runCli([...kuzu, "insert", "facts", "-"], { input: JSON.stringify(FACTS), env });
+    expect([inserted.code, inserted.err.match(/^span .*$/gm)]).toEqual([0, ["span selfgraph.insert.facts"]]);
+    const near = runCli([...kuzu, "neighbors", "person:ann"], {
+      env: { NODE_OPTIONS: imports("hide.mjs", "provider.mjs") },
+    });
+    expect([near.out, near.err.includes("span ")]).toMatchObject([
+      { neighbors: [{ entity: { id: "company:acme" } }] },
+      false,
+    ]);
+  });
+});
+
+await forEachStore("tracing", suite);

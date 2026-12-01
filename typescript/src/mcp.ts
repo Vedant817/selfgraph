@@ -4,6 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
 import { z } from "zod";
+import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { diffTimelineView } from "./diff.js";
@@ -48,7 +49,7 @@ import {
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
-import type { SeedTier } from "./tiers.js";
+import type { RerankTier, SeedTier } from "./tiers.js";
 import { checkOptions, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
@@ -296,7 +297,9 @@ export const TOOLS: Tool[] = [
       SCHEMA_ARGS +
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
       " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
-      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids.",
+      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
+      " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
+      " above its passages.",
     input: {
       text: str,
       source_id: optStr,
@@ -309,11 +312,13 @@ export const TOOLS: Tool[] = [
       instructions: optObj,
       prompts: optObj,
       replace_source: z.boolean().default(false),
+      chunking: z.enum(CHUNKINGS).default("tokens"),
     },
     run: async (g, a) =>
       surfaced(
         await g.insert.text(a.text, {
           replace_source: a.replace_source,
+          chunking: a.chunking,
           source_id: a.source_id,
           event_time: time(a.event_time, "event_time"),
           metadata: a.metadata,
@@ -395,10 +400,18 @@ export const TOOLS: Tool[] = [
       "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
       "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
       "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
-      "invalidated. resolver and contradiction override the server's for this call. Returns each source's status " +
+      "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
+      "changed file on headings, as insert_text does. Returns each source's status " +
       "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text.",
-    input: { directory: str, globs: optList, remove_missing: z.boolean().default(false), resolver, contradiction },
+    input: {
+      directory: str,
+      globs: optList,
+      remove_missing: z.boolean().default(false),
+      resolver,
+      contradiction,
+      chunking: z.enum(CHUNKINGS).default("tokens"),
+    },
     run: async (g, a) => {
       const folder = codeRoots([a.directory], "sync_folder")[0]!;
       let isDirectory = false;
@@ -407,7 +420,12 @@ export const TOOLS: Tool[] = [
       } catch {}
       if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
       const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
-      const options = { remove_missing: a.remove_missing, resolver: a.resolver, contradiction: a.contradiction };
+      const options = {
+        remove_missing: a.remove_missing,
+        resolver: a.resolver,
+        contradiction: a.contradiction,
+        chunking: a.chunking,
+      };
       return surfaced(
         await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
@@ -837,8 +855,9 @@ export const TOOLS: Tool[] = [
     description:
       'Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking. ' +
       "as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at reads only what the " +
-      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy " +
-      "and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or more " +
+      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy, " +
+      "seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph " +
+      "records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
@@ -856,6 +875,7 @@ export const TOOLS: Tool[] = [
       seeds: optStr,
       skip_hubs: z.boolean().default(false),
       numbered: z.boolean().default(false),
+      rerank: optStr,
     },
     run: async (g, a) => {
       const result = await g.retrieve(a.query ?? null, {
@@ -870,6 +890,7 @@ export const TOOLS: Tool[] = [
         known_at: a.known_at,
         seeds: a.seeds as SeedTier | null | undefined,
         numbered: a.numbered ? heldEvidence().length + 1 : false,
+        rerank: a.rerank as RerankTier | null | undefined,
       });
       heldEvidence().push(...(result.evidence ?? []));
       return result;

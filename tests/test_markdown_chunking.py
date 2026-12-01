@@ -1,0 +1,112 @@
+import re
+
+import pytest
+from helpers import cli, extracting_llm, fresh_graph, mcp_session, run
+
+from selfgraph import SelfGraphError, ValidationError
+from selfgraph.extraction import chunk_markdown, chunk_text
+
+DOC = (
+    "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n"
+    "Ann installs the Widget.\n### \n#### Deep\nrocket text\n# Empty\n\n# Other\nlast"
+)
+
+
+def stored_chunks(g, sv):
+    """Read a source version's stored chunk nodes in order.
+
+    @param g (SelfGraph): the graph.
+    @param sv (str): the source version id.
+    @return (list[dict]): the chunk nodes.
+    """
+    return run(g.store.child_nodes(g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"))
+
+
+def test_chunk_markdown_splits_on_headings_outside_fences_and_keeps_each_section():
+    chunks = chunk_markdown(DOC)
+    assert [(c.index, c.section) for c in chunks] == [
+        (0, ""),
+        (1, "Guide"),
+        (2, "Guide > Install"),
+        (3, "Guide > Install > Deep"),
+        (4, "Other"),
+    ]
+    assert all(DOC[c.start_offset : c.end_offset] == c.text for c in chunks)
+    assert chunks[1].text.endswith("```sh\n# not a heading\n```\n")
+    small = chunk_markdown(DOC, max_tokens=4, overlap_tokens=1)
+    assert len(small) > len(chunks)
+    for section in {c.section for c in chunks}:
+        start = min(c.start_offset for c in chunks if c.section == section)
+        end = max(c.end_offset for c in chunks if c.section == section)
+        assert all(start <= c.start_offset and c.end_offset <= end for c in small if c.section == section)
+    assert chunk_text(DOC)[0].section is None
+    assert chunk_markdown("  \n") == []
+    with pytest.raises(ValidationError, match="max_tokens must be at least 1"):
+        chunk_markdown("", max_tokens=0)
+
+
+def test_markdown_chunking_stores_sections_and_shows_them_above_passages():
+    g = fresh_graph("md")
+    plain = run(g.insert.text(DOC, source_id="plain"))
+    assert "section" not in stored_chunks(g, plain.source_version)[0]
+    result = run(g.insert.text(DOC, source_id="guide", chunking="markdown"))
+    stored = stored_chunks(g, result.source_version)
+    assert [c["section"] for c in stored] == ["", "Guide", "Guide > Install", "Guide > Install > Deep", "Other"]
+    assert stored[2]["id"] == f"{result.source_version}:chunk:2"
+    lines = run(g.retrieve("Ann widget install")).context.splitlines()
+    at = lines.index("SOURCE | [section: Guide > Install]")
+    assert lines[at + 1 : at + 3] == ["SOURCE | ## Install", "SOURCE | Ann installs the Widget."]
+
+
+def test_numbered_retrieve_numbers_the_section_line_with_its_passage():
+    g = fresh_graph("md-num")
+    sv = run(g.insert.text(DOC, source_id="guide", chunking="markdown")).source_version
+    plain = run(g.retrieve("Ann widget install"))
+    result = run(g.retrieve("Ann widget install", numbered=True))
+    install = next(r for r in result.evidence if r.id == f"{sv}:chunk:2")
+    assert install.kind == "passage"
+    assert install.text == "[section: Guide > Install]\n## Install\r\nAnn installs the Widget."
+    lines = result.context.split("\n")
+    at = lines.index(f"SOURCE #{install.n} | [section: Guide > Install]")
+    assert lines[at + 1 : at + 3] == [
+        f"SOURCE #{install.n} | ## Install",
+        f"SOURCE #{install.n} | Ann installs the Widget.",
+    ]
+    assert plain.context == "\n".join(re.sub(r" #[0-9]+ \| ", " | ", line, count=1) for line in lines)
+    assert len({line.split(" | ", 1)[0] for line in lines}) == len(result.evidence)
+    assert run(g.check_citations(f"Ann installs the Widget [{install.n}].", result)).ok
+
+
+def test_markdown_chunking_reaches_the_llm_sync_cli_and_mcp(capsys):
+    llm = extracting_llm([("Person", "Ann"), ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme")])
+    g = fresh_graph("md-llm", llm=llm, extraction="llm")
+    result = run(g.insert.text(DOC, source_id="guide", chunking="markdown"))
+    assert sum(name == "_EntitiesOut" for name, _, _ in llm.calls) == 5
+    ids = {c["id"] for c in stored_chunks(g, result.source_version)}
+    cited = {e.chunk_id for e in run(g.relations.evidence(result.relations[0].id)).items}
+    assert cited and cited <= ids
+    synced = run(g.insert.sync({"other": DOC}, chunking="markdown"))
+    assert stored_chunks(g, synced.sources[0].source_version)[4]["section"] == "Other"
+    for call in (g.insert.text(DOC, chunking="words"), g.insert.sync({}, chunking="words")):
+        with pytest.raises(ValidationError, match="^chunking must be one of tokens, markdown, got 'words'$") as raised:
+            run(call)
+        assert (raised.value.code, raised.value.field) == ("invalid_argument", "chunking")
+    out = cli(g, ["insert", "text", DOC, "--source-id", "cli", "--chunking", "markdown"], capsys)
+    assert stored_chunks(g, out["source_version"])[1]["section"] == "Guide"
+    with pytest.raises(SelfGraphError, match="--chunking got 'words'; choose from tokens, markdown") as raised:
+        cli(g, ["sync", ".", "--chunking", "words"], capsys)
+    assert raised.value.field == "chunking"
+    with mcp_session("md-mcp") as srv:
+        sv = run(srv.insert_text(DOC, source_id="mcp", chunking="markdown"))["source_version"]
+        graph = run(srv._graph_handle())
+        assert stored_chunks(graph, sv)[3]["section"] == "Guide > Install > Deep"
+
+
+def test_mcp_sync_folder_takes_chunking(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "guide.md").write_bytes(DOC.encode("utf-8"))
+    monkeypatch.chdir(tmp_path)
+    with mcp_session("md-sync") as srv:
+        sv = run(srv.sync_folder("notes", chunking="markdown"))["sources"][0]["source_version"]
+        sections = [c["section"] for c in stored_chunks(run(srv._graph_handle()), sv)]
+        assert sections == ["", "Guide", "Guide > Install", "Guide > Install > Deep", "Other"]
