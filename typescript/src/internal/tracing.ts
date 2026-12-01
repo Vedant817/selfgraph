@@ -6,6 +6,7 @@ import type {
   NeighborsResult,
   PathResult,
   RetrievalResult,
+  SearchResult,
   SyncResult,
 } from "../models.js";
 import { isMissing } from "./optional.js";
@@ -134,6 +135,22 @@ export function retrieveAttributes(result: RetrievalResult): Attributes {
     "selfgraph.entities": result.subgraph.entities.length,
     "selfgraph.relations": result.subgraph.relations.length,
     "selfgraph.hubs": result.hubs.length,
+    ...tierAttributes(result.tiers),
+  };
+}
+
+/**
+ * Count the hits a search returned by kind, with the tiers that ran.
+ *
+ * @param result (SearchResult): the search result.
+ * @return (Attributes): the attributes.
+ */
+export function searchAttributes(result: SearchResult): Attributes {
+  const entities = result.hits.filter((h) => h.kind === "entity").length;
+  return {
+    "selfgraph.hits": result.hits.length,
+    "selfgraph.entities": entities,
+    "selfgraph.passages": result.hits.length - entities,
     ...tierAttributes(result.tiers),
   };
 }

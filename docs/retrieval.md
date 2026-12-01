@@ -270,6 +270,8 @@ found.hits[0].id  # "function:billing.chargecard"
 quotable source versions once, a page of versions at a time, and keep only the
 chunks that share a word with the query.
 
+CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
+
 ## As of a point in time
 
 `as_of` reads the graph as it was valid at time T. It takes a datetime, ISO

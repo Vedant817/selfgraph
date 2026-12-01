@@ -1003,6 +1003,26 @@ async def check_citations(answer: str) -> dict[str, Any]:
     return to_jsonable(_check_citations(answer, _session_evidence.get(_evidence)))
 
 
+async def search(
+    query: str,
+    types: list[str] | None = None,
+    kinds: list[str] | None = None,
+    k: PositiveInteger = 20,
+    seeds: str | None = None,
+    rerank: str | None = None,
+    as_of: str | None = None,
+    known_at: str | None = None,
+) -> dict[str, Any]:
+    """Rank the entities and source passages matching a query, best first, without walking the graph or building
+    context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity or
+    passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. Use it
+    to find ids for neighbors, find_path, or retrieve with entity_ids. as_of and known_at work as in retrieve."""
+    g = await _graph_handle()
+    return to_jsonable(
+        await g.search(query, types=types, kinds=kinds, k=k, seeds=seeds, rerank=rerank, as_of=as_of, known_at=known_at)
+    )
+
+
 async def neighbors(
     entity_id: str,
     depth: PositiveInteger = 1,
@@ -1197,6 +1217,7 @@ TOOLS = [
     graph_diff,
     retrieve,
     check_citations,
+    search,
     neighbors,
     find_path,
     maintenance_decay,
@@ -1213,6 +1234,7 @@ _READ_ONLY = frozenset(
         "get_schema",
         "suggest_schema",
         "retrieve",
+        "search",
         "find_entities",
         "neighbors",
         "find_path",

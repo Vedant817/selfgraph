@@ -10,7 +10,13 @@ import { Insert } from "./insert.js";
 import { checkCypherLimits } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
 import { epochMicros } from "./internal/time.js";
-import { neighborsAttributes, pathAttributes, retrieveAttributes, traced } from "./internal/tracing.js";
+import {
+  neighborsAttributes,
+  pathAttributes,
+  retrieveAttributes,
+  searchAttributes,
+  traced,
+} from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
 import { inspect, scanEntities, scanRelations } from "./maintenance.js";
@@ -430,7 +436,12 @@ export class SelfGraph {
    * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, best first, ties by id, and the tiers that ran.
    */
   async search(query: string, options: SearchOptions = {}): Promise<SearchResult> {
-    return search(this.graph, query, options);
+    return traced(
+      "selfgraph.search",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => search(this.graph, query, options),
+      searchAttributes,
+    );
   }
 
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
