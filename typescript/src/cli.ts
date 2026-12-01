@@ -12,7 +12,7 @@ import {
 } from "@commander-js/extra-typings";
 
 import { SelfGraph } from "./client.js";
-import { diffTimeline } from "./diff.js";
+import { diffTimeline, diffTimelineView } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
 import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "./install.js";
@@ -1221,15 +1221,21 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--until <iso>", "inclusive known-time upper bound (ISO 8601; default now)", timeArg("until"))
     .option("--entity <id>", "list only the changes that involve this entity id")
     .option("--timeline", "list the changes as one time-ordered list of events")
+    .option("--limit <n>", "most changes per page, in timeline order (default: all of them)", intArg("--limit"))
+    .option("--cursor <cursor>", "next_cursor of the previous page (same --since and --entity)")
     .option("--json", "print structured changes instead of a summary")
     .action((o, cmd) =>
       emit(cmd, async (g) => {
-        const result = await g.diff(o.since, o.until, { entity: o.entity });
+        const result = await g.diff(o.since, o.until, { entity: o.entity, cursor: o.cursor, limit: o.limit });
         const events = o.timeline ? diffTimeline(result) : null;
+        if (o.json && events !== null && (o.limit !== undefined || o.cursor !== undefined)) {
+          return diffTimelineView(result);
+        }
         if (o.json) return events ?? result;
         const lines = [`Changes (${toIso(result.since)}, ${toIso(result.until)}]`];
         lines.push(...result.limitations.map((limitation) => `Note: ${limitation}`));
-        if (events !== null) return new Text([...lines, ...events.map(timelineLine)].join("\n"));
+        const more = result.next_cursor === null ? [] : [`Next cursor: ${result.next_cursor}`];
+        if (events !== null) return new Text([...lines, ...events.map(timelineLine), ...more].join("\n"));
         for (const e of result.entities_created) lines.push(`+ entity ${e.id}`);
         for (const [mark, relations] of [
           ["+", result.relations_added],
@@ -1278,7 +1284,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             `${result.entities_merged.length} merges, ${result.entities_unmerged.length} unmerges, ` +
             `${result.source_versions_added.length} source versions added`,
         );
-        return new Text(lines.join("\n"));
+        return new Text([...lines, ...more].join("\n"));
       }),
     );
   program

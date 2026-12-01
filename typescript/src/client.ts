@@ -1,5 +1,5 @@
 import { contradictionTier, GraphAccess, seedTier } from "./access.js";
-import { aboutEntity, graphDiff } from "./diff.js";
+import { aboutEntity, decodeDiffCursor, graphDiff, pageDiff } from "./diff.js";
 import { needsLlm, StoreError, ValidationError } from "./errors.js";
 import { obsidianVault } from "./export.js";
 import { checkPrompts } from "./extraction/prompts.js";
@@ -29,6 +29,7 @@ import {
 import * as ops from "./ops.js";
 import type { Embedder, Extractor, GraphStore } from "./protocols.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
+import { pageLimit } from "./resources/common.js";
 import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
 import {
   checkAnswerable,
@@ -79,9 +80,11 @@ export interface CheckAnswerableOptions {
 const LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the missing terms ask about";
 export interface DiffOptions {
   entity?: string | null;
+  cursor?: string | null;
+  limit?: number | null;
 }
 
-const DIFF_KEYS = keysOf<DiffOptions>({ entity: true });
+const DIFF_KEYS = keysOf<DiffOptions>({ entity: true, cursor: true, limit: true });
 const ANSWERABLE_KEYS = keysOf<CheckAnswerableOptions>({ terms: true, as_of: true, known_at: true, depth: true });
 
 export interface SelfGraphOptions {
@@ -280,18 +283,22 @@ export class SelfGraph {
    *
    * @param since (DateTimeInput): exclusive lower bound, with no offset read as UTC.
    * @param until (DateTimeInput | null): inclusive upper bound, or now.
-   * @param options (DiffOptions): entity, to keep only the changes that involve this entity id.
-   * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added and revised; decisions created and updated; merges and unmerges; source versions added.
+   * @param options (DiffOptions): entity, to keep only the changes that involve this entity id; limit, the most changes in one page (1 to 1000) in timeline order; cursor, the next_cursor of a previous page of the same window and entity, whose until applies when until is null.
+   * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added and revised; decisions created and updated; merges and unmerges; source versions added; next_cursor when a later page holds more.
    */
   async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
     checkOptions("diff", options, DIFF_KEYS);
     const start = parseTime(since, "since");
-    const end = parseTime(until, "until") ?? new Date();
+    const given = parseTime(until, "until");
     if (start === null) throw new ValidationError("since is required");
-    if (epochMicros(end) < epochMicros(start)) throw new ValidationError("until must be at or after since");
     const eid = options.entity == null ? null : canonicalEntityId(options.entity);
+    const size = options.limit == null ? null : pageLimit({ limit: options.limit });
+    const cursor = decodeDiffCursor(options.cursor, start, given, eid);
+    const end = given ?? cursor?.until ?? new Date();
+    if (epochMicros(end) < epochMicros(start)) throw new ValidationError("until must be at or after since");
     const result = await this.graph.read((runner, ns) => graphDiff(runner, ns, start, end));
-    return eid === null ? result : aboutEntity(result, eid);
+    if (eid !== null) aboutEntity(result, eid);
+    return size === null && cursor === null ? result : pageDiff(result, eid, cursor?.after ?? null, size);
   }
 
   /**

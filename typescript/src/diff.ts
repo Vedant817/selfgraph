@@ -1,5 +1,5 @@
 import { comparePy } from "./internal/py.js";
-import { epochMicros, fromIso } from "./internal/time.js";
+import { epochMicros, fromIso, parseIso, toIso } from "./internal/time.js";
 import { L_ENTITY, L_MERGE, L_PROFILE, L_SOURCE_VERSION, L_TRACE } from "./labels.js";
 import {
   type Certification,
@@ -13,6 +13,7 @@ import {
 import { decodeTraces, edgesAt, keyset, preferenceOf, relationOf } from "./ops.js";
 import type { GraphPrimitives, Props } from "./protocols.js";
 import { decodeMerges } from "./resolution.js";
+import { cursorText, encodeCursor } from "./resources/common.js";
 import { decodeEntity, decodeSourceVersion } from "./serde.js";
 
 const order = (a: { id: string; revision: number }, b: { id: string; revision: number }): number =>
@@ -109,6 +110,7 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     entities_unmerged: [],
     source_versions_added: [],
     limitations: ["Deletes and entity edits are not visible."],
+    next_cursor: null,
   };
   const within = (stamp: Date | null): boolean =>
     stamp !== null && epochMicros(since) < epochMicros(stamp) && epochMicros(stamp) <= epochMicros(until);
@@ -222,12 +224,146 @@ export function diffTimeline(diff: GraphDiff): TimelineEvent[] {
     entity_unmerged: timed(diff.entities_unmerged, (m) => m.reverted_at),
     source_version_added: timed(diff.source_versions_added, (v) => v.created_at),
   };
-  const revision = (e: TimelineEvent): number => ("revision" in e.record ? e.record.revision : 0);
-  return TIMELINE_CHANGES.flatMap((change) => when[change].map((e) => ({ ...e, change }))).sort(
-    (a, b) =>
-      epochMicros(a.at) - epochMicros(b.at) ||
-      TIMELINE_CHANGES.indexOf(a.change) - TIMELINE_CHANGES.indexOf(b.change) ||
-      comparePy(a.record.id, b.record.id) ||
-      revision(a) - revision(b),
+  return TIMELINE_CHANGES.flatMap((change) => when[change].map((e) => ({ ...e, change }))).sort(compareEvents);
+}
+
+/**
+ * A diff as one time-ordered list of events, the shape graph_diff returns with timeline.
+ *
+ * @param diff (GraphDiff): the diff or one page of it.
+ * @return (object): since, until, events, limitations, and next_cursor.
+ */
+export function diffTimelineView(diff: GraphDiff) {
+  const { since, until, limitations, next_cursor } = diff;
+  return { since, until, events: diffTimeline(diff), limitations, next_cursor };
+}
+
+type Position = Pick<TimelineEvent, "at" | "change"> & { record: { id: string; revision?: number } };
+type ChangeList = Exclude<
+  { [K in keyof GraphDiff]: GraphDiff[K] extends unknown[] ? K : never }[keyof GraphDiff],
+  "limitations"
+>;
+
+/**
+ * The revision of an event's record, 0 for a record without one.
+ *
+ * @param event (Position): the event.
+ * @return (number): the revision.
+ */
+const revisionOf = (event: Position): number => event.record.revision ?? 0;
+
+/**
+ * Order two events on the timeline: by time, then change kind, record id, and revision.
+ *
+ * @param a (Position): the first event.
+ * @param b (Position): the second event.
+ * @return (number): negative, zero, or positive as a sorts before, with, or after b.
+ */
+function compareEvents(a: Position, b: Position): number {
+  return (
+    epochMicros(a.at) - epochMicros(b.at) ||
+    TIMELINE_CHANGES.indexOf(a.change) - TIMELINE_CHANGES.indexOf(b.change) ||
+    comparePy(a.record.id, b.record.id) ||
+    revisionOf(a) - revisionOf(b)
   );
+}
+
+/**
+ * The GraphDiff list that holds one change kind, e.g. entities_created for entity_created.
+ *
+ * @param change (TimelineChange): the change kind.
+ * @return (ChangeList): the list's field name.
+ */
+function field(change: TimelineChange): ChangeList {
+  const cut = change.lastIndexOf("_");
+  const noun = change.slice(0, cut);
+  return `${noun.endsWith("y") ? `${noun.slice(0, -1)}ies` : `${noun}s`}${change.slice(cut)}` as ChangeList;
+}
+
+/**
+ * Whether a cursor field is a UTC time in the exact form the cursor writes.
+ *
+ * @param value (unknown): the field.
+ * @return (boolean): true for canonical ISO text.
+ */
+function isIso(value: unknown): value is string {
+  try {
+    return typeof value === "string" && toIso(parseIso(value)) === value;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decode a diff cursor, requiring the same since and entity, and the same until when one is given.
+ *
+ * @param cursor (unknown): the next_cursor of a previous page, or null to start.
+ * @param since (Date): the window's exclusive lower bound.
+ * @param until (Date | null): the window's inclusive upper bound, or null to take the cursor's.
+ * @param entity (string | null): the canonical entity id the diff is scoped to, or null.
+ * @return ({ until: Date; after: Position } | null): the cursor's until and the last change it covered, or null to start.
+ */
+export function decodeDiffCursor(
+  cursor: unknown,
+  since: Date,
+  until: Date | null,
+  entity: string | null,
+): { until: Date; after: Position } | null {
+  const text = cursorText(cursor, (t) => {
+    let value: unknown;
+    try {
+      value = JSON.parse(t);
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(value) || value.length !== 7 || JSON.stringify(value) !== t) return false;
+    const [start, end, eid, at, change, id, revision] = value;
+    return (
+      start === toIso(since) &&
+      eid === entity &&
+      isIso(end) &&
+      (until === null || end === toIso(until)) &&
+      isIso(at) &&
+      TIMELINE_CHANGES.includes(change) &&
+      typeof id === "string" &&
+      Number.isSafeInteger(revision) &&
+      revision >= 0
+    );
+  });
+  if (text === null) return null;
+  const [, end, , at, change, id, revision] = JSON.parse(text);
+  return { until: parseIso(end), after: { at: parseIso(at), change, record: { id, revision } } };
+}
+
+/**
+ * Keep one page of a diff: up to limit changes in timeline order after the cursor's last one.
+ *
+ * @param diff (GraphDiff): the whole diff, filtered in place.
+ * @param entity (string | null): the canonical entity id the diff is scoped to, which the next cursor carries.
+ * @param after (Position | null): the last change already read, or null.
+ * @param limit (number | null): the page size, or null for every remaining change.
+ * @return (GraphDiff): the same diff holding only the page's changes, with next_cursor set when more follow.
+ */
+export function pageDiff(
+  diff: GraphDiff,
+  entity: string | null,
+  after: Position | null,
+  limit: number | null,
+): GraphDiff {
+  const events = diffTimeline(diff);
+  const next = after === null ? 0 : events.findIndex((e) => compareEvents(e, after) > 0);
+  const start = next < 0 ? events.length : next;
+  const end = limit === null ? events.length : Math.min(start + limit, events.length);
+  const kept = new Map(TIMELINE_CHANGES.map((change) => [change, new Set<unknown>()]));
+  for (const e of events.slice(start, end)) kept.get(e.change)!.add(e.record);
+  const lists = diff as Record<ChangeList, unknown[]>;
+  for (const change of TIMELINE_CHANGES)
+    lists[field(change)] = lists[field(change)].filter((r) => kept.get(change)!.has(r));
+  const last = events[end - 1];
+  const window = [toIso(diff.since), toIso(diff.until), entity];
+  diff.next_cursor =
+    end < events.length && last
+      ? encodeCursor(JSON.stringify([...window, toIso(last.at), last.change, last.record.id, revisionOf(last)]))
+      : null;
+  return diff;
 }

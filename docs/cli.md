@@ -349,6 +349,8 @@ selfgraph diff --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z
 selfgraph diff --since 2026-01-01T00:00:00Z --json
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth --timeline
+selfgraph diff --since 2026-01-01T00:00:00Z --limit 100
+selfgraph diff --since 2026-01-01T00:00:00Z --limit 100 --cursor CURSOR
 ```
 
 The default output lists one line per change: `+` for created entities, added
@@ -362,5 +364,10 @@ The known-time window is `(since, until]`; `until` defaults to now.
 in time order, `AT CHANGE ID` with ` revision N` for relations and preferences,
 in place of the grouped lines and counts; with `--json` it prints the events
 ([timeline](retrieval.md#timeline)).
+`--limit N` prints one page of up to N changes in timeline order and, while more
+follow, a last line `Next cursor: CURSOR`; pass it as `--cursor` with the same
+`--since` and `--entity` for the next page ([pages](retrieval.md#pages)). With
+`--json` the result carries `next_cursor`; `--timeline --json` with `--limit` or
+`--cursor` prints `since`, `until`, `events`, `limitations`, and `next_cursor`.
 Deletes and entity edits are not visible. JSON includes this note in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).

@@ -15,6 +15,7 @@ from pydantic import ValidationError as PydanticValidationError
 from pydantic_core import core_schema
 
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
+from .._diff import timeline_view
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
@@ -987,26 +988,30 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
 
 
 async def graph_diff(
-    since: str, until: str | None = None, entity: str | None = None, timeline: StrictBool = False
+    since: str,
+    until: str | None = None,
+    entity: str | None = None,
+    timeline: StrictBool = False,
+    limit: Integer | None = None,
+    cursor: str | None = None,
 ) -> dict[str, Any]:
     """List the history stored in the known-time window (since, until]; deletes and entity edits are not visible.
     entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since,
-    until, events (each {at, change, record}, oldest first) and limitations instead of the lists.
+    until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists.
+    limit pages the changes in timeline order; pass next_cursor back as cursor, with the same since and entity, for
+    the next page.
 
     @param since (str): exclusive lower bound as an ISO 8601 known time.
-    @param until (str | None): inclusive upper bound, or now.
+    @param until (str | None): inclusive upper bound, or now; with a cursor, the cursor's.
     @param entity (str | None): keep only the changes that involve this entity id.
     @param timeline (bool): return the changes as one time-ordered list of events.
-    @return (dict[str, Any]): the change lists per kind, or the events, and limitations.
+    @param limit (int | None): the most changes in one page, or None for all of them.
+    @param cursor (str | None): the next_cursor of the previous page.
+    @return (dict[str, Any]): the change lists per kind, or the events, limitations, and next_cursor.
     """
     g = await _graph_handle()
-    result = await g.diff(since, until, entity=entity)
-    if not timeline:
-        return to_jsonable(result)
-    events = result.timeline()
-    return to_jsonable(
-        {"since": result.since, "until": result.until, "events": events, "limitations": result.limitations}
-    )
+    result = await g.diff(since, until, entity=entity, cursor=cursor, limit=limit)
+    return to_jsonable(timeline_view(result) if timeline else result)
 
 
 TOOLS = [

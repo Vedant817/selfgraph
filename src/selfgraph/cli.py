@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, NoReturn, get_args
 
 from . import _ops
+from ._diff import timeline_view
 from ._install import AGENTS, apply_changes, plan_install, server_command
 from .errors import (
     WARNING_HINTS,
@@ -260,15 +261,18 @@ def _timeline_line(event: TimelineEvent) -> str:
 
 
 async def _diff(graph, args):
-    result = await graph.diff(args.since, args.until, entity=args.entity)
+    result = await graph.diff(args.since, args.until, entity=args.entity, cursor=args.cursor, limit=args.limit)
     events = result.timeline() if args.timeline else None
+    if args.json and events is not None and (args.limit is not None or args.cursor is not None):
+        return timeline_view(result)
     if args.json:
         return result if events is None else events
     lines = [f"Changes ({result.since.isoformat()}, {result.until.isoformat()}]"]
     lines += [f"Note: {limitation}" for limitation in result.limitations]
+    more = [] if result.next_cursor is None else [f"Next cursor: {result.next_cursor}"]
     if events is not None:
         lines += [_timeline_line(e) for e in events]
-        return _Text("\n".join(lines))
+        return _Text("\n".join(lines + more))
     lines += [f"+ entity {e.id}" for e in result.entities_created]
     for mark, relations in (("+", result.relations_added), ("~", result.relations_revised)):
         lines += [
@@ -300,7 +304,7 @@ async def _diff(graph, args):
         f"{len(result.entities_merged)} merges, {len(result.entities_unmerged)} unmerges, "
         f"{len(result.source_versions_added)} source versions added"
     )
-    return _Text("\n".join(lines))
+    return _Text("\n".join(lines + more))
 
 
 async def _prune(graph, args):
@@ -806,6 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
     diff.add_argument("--until", type=_time("until"), help="inclusive known-time upper bound (ISO 8601; default now)")
     diff.add_argument("--entity", help="list only the changes that involve this entity id")
     diff.add_argument("--timeline", action="store_true", help="list the changes as one time-ordered list of events")
+    diff.add_argument("--limit", type=int, help="most changes per page, in timeline order (default: all of them)")
+    diff.add_argument("--cursor", help="next_cursor of the previous page (same --since and --entity)")
     diff.add_argument("--json", action="store_true", help="print structured changes instead of a summary")
     diff.set_defaults(func=_diff)
 

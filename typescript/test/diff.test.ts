@@ -35,7 +35,8 @@ function suite(spec: StoreSpec): void {
     const end = await instant();
     const d = await g.diff(start, end);
     const events = diffTimeline(d);
-    const { since: _s, until: _u, limitations: _l, ...lists } = d;
+    const { since: _s, until: _u, limitations: _l, next_cursor: more, ...lists } = d;
+    expect(more).toBeNull();
     expect(events).toHaveLength(Object.values(lists).reduce((n, items) => n + items.length, 0));
     const times = events.map((e) => e.at.getTime());
     expect(times).toEqual([...times].sort((a, b) => a - b));
@@ -169,7 +170,8 @@ function suite(spec: StoreSpec): void {
     const late = await g.diff(middle, end);
     expect([late.entities_merged, late.preferences_added, late.decisions_created]).toEqual([[], [], []]);
     expect(late.entities_unmerged.map((m) => m.id)).toEqual([record!.id]);
-    const { since: _s, until: _u, limitations: _l, ...after } = await g.diff(end);
+    const { since: _s, until: _u, limitations: _l, next_cursor: more, ...after } = await g.diff(end);
+    expect(more).toBeNull();
     expect(Object.values(after).every((list) => list.length === 0)).toBe(true);
   });
 

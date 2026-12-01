@@ -589,6 +589,7 @@ class GraphDiff(BaseModel):
     entities_unmerged: list[MergeRecord] = Field(default_factory=list)
     source_versions_added: list[SourceVersion] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=lambda: ["Deletes and entity edits are not visible."])
+    next_cursor: str | None = None
 
     def timeline(self) -> list[TimelineEvent]:
         """The same changes as one list of events, oldest first, each at the known time that put it in the window.

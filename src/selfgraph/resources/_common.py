@@ -46,7 +46,7 @@ def encode_cursor(position: int | str) -> str:
     return base64.urlsafe_b64encode(str(position).encode("utf-8")).decode("ascii")
 
 
-def _cursor_text(cursor: str | None, valid: Callable[[str], bool]) -> str | None:
+def cursor_text(cursor: str | None, valid: Callable[[str], bool]) -> str | None:
     """Decode a cursor's text, requiring the exact encoding encode_cursor writes and a position valid accepts.
 
     @param cursor (str | None): the opaque cursor from a previous page, or None to start.
@@ -72,7 +72,7 @@ def decode_cursor(cursor: str | None) -> int:
     @param cursor (str | None): the opaque cursor from a previous page, or None to start.
     @return (int): the offset to resume from.
     """
-    text = _cursor_text(cursor, lambda t: t.isascii() and t.isdecimal() and str(int(t)) == t and int(t) < _MAX_OFFSET)
+    text = cursor_text(cursor, lambda t: t.isascii() and t.isdecimal() and str(int(t)) == t and int(t) < _MAX_OFFSET)
     return 0 if text is None else int(text)
 
 
@@ -94,11 +94,26 @@ def decode_key_cursor(cursor: str | None, kind: str) -> str | None:
             and (kind == "entity" or lower(prefix) == kind)
         )
 
-    return _cursor_text(cursor, valid)
+    return cursor_text(cursor, valid)
 
 
 _MAX_LIMIT = 1000
 DEFAULT_PAGE_LIMIT = 50
+
+
+def page_limit(limit: Any) -> int:
+    """Validate a page size: an integer from 1 to 1000.
+
+    @param limit (Any): the requested page size.
+    @return (int): the page size.
+    """
+    _require_int("limit", limit)
+    limit = int(limit)
+    if limit < 1:
+        raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+    if limit > _MAX_LIMIT:
+        raise ValidationError(f"limit must be <= {_MAX_LIMIT}, got {limit}", field="limit")
+    return limit
 
 
 class Resource:
@@ -127,12 +142,7 @@ class Resource:
         @param filters (Any): filter keyword arguments forwarded to op.
         @return (Page[T]): the page; the extra row only signals a next page.
         """
-        _require_int("limit", limit)
-        limit = int(limit)
-        if limit < 1:
-            raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
-        if limit > _MAX_LIMIT:
-            raise ValidationError(f"limit must be <= {_MAX_LIMIT}, got {limit}", field="limit")
+        limit = page_limit(limit)
         reader, ns = await self._c._reader(), self._c.namespace
         if by_id is not None:
             after = decode_key_cursor(cursor, by_id)

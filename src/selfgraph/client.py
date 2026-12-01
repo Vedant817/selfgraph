@@ -10,7 +10,7 @@ from typing import Any
 
 from . import _ops, tiers
 from ._cypher_guard import check_cypher_limits
-from ._diff import about_entity, graph_diff
+from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_TRACE, aware, now
@@ -56,6 +56,7 @@ from .resolution import (
     trim_resolution,
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations
+from .resources._common import page_limit
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
 from .retrieval import followed, require_hops
@@ -535,26 +536,41 @@ class SelfGraph:
         return await _find_path(self, from_id, to_id, max_depth=max_depth, direction=direction, types=follow, as_of=at)
 
     async def diff(
-        self, since: datetime | str, until: datetime | str | None = None, *, entity: str | None = None
+        self,
+        since: datetime | str,
+        until: datetime | str | None = None,
+        *,
+        entity: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
     ) -> GraphDiff:
         """List the history stored in the known-time window (since, until], defaulting until to now.
 
         @param since (datetime | str): exclusive lower bound, naive times read as UTC.
-        @param until (datetime | str | None): inclusive upper bound, or now.
+        @param until (datetime | str | None): inclusive upper bound, or now; with a cursor, the cursor's.
         @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
-        @return (GraphDiff): the change lists per kind: entities, relations, certifications, and history.
+        @param cursor (str | None): the next_cursor of a previous page of the same window and entity, or None.
+        @param limit (int | None): the most changes in one page, 1 to 1000, in timeline order, or None for all.
+        @return (GraphDiff): the change lists per kind: entities, relations, certifications, and history, with
+            next_cursor set when a later page holds more.
         """
         start = _ops.parse_time(since, "since")
         end = _ops.parse_time(until, "until")
         if start is None:
             raise ValidationError("since is required")
         start = aware(start)
-        end = now() if end is None else aware(end)
+        eid = None if entity is None else canonical_entity_id(entity)
+        size = None if limit is None else page_limit(limit)
+        after = decode_diff_cursor(cursor, start, None if end is None else aware(end), eid)
+        end = (now() if after is None else after[0]) if end is None else aware(end)
         if end < start:
             raise ValidationError("until must be at or after since")
-        eid = None if entity is None else canonical_entity_id(entity)
         result = await graph_diff(await self._reader(), self.namespace, start, end)
-        return result if eid is None else about_entity(result, eid)
+        if eid is not None:
+            about_entity(result, eid)
+        if size is None and after is None:
+            return result
+        return page(result, eid, None if after is None else after[1], size)
 
     async def readiness(self) -> Readiness:
         """Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts
