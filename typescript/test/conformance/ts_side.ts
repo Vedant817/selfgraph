@@ -1,11 +1,12 @@
 import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
+import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
 import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { diffTimeline } from "../../src/diff.js";
@@ -1098,6 +1099,83 @@ export function codeIgnore(): {
     languages: CODE_LANGUAGE_NAMES.map((name) => languageFor(name)?.id ?? null),
     tables: Object.fromEntries([...LANGUAGES.keys()].map((lang) => [lang, tables(lang).id])),
   };
+}
+
+const CODE_WALK_TREE: Record<string, string> = {
+  ".gitignore": "gen/\n*.tmp.py\n",
+  "a.py": "caf\u00e9 = '\u{1f600}'\n",
+  "B.py": "b = 1\n",
+  "drop.tmp.py": "d = 1\n",
+  "gen/x.py": "x = 1\n",
+  "pkg/.selfgraphignore": "!keep.tmp.py\n/local.py\n",
+  "pkg/keep.tmp.py": "k = 1\n",
+  "pkg/local.py": "l = 1\n",
+  "pkg/sub/local.py": "s = 1\n",
+  "pkg/deep/z.py": "z = 1\n",
+  "odd/.gitignore/x": "",
+  "node_modules/d/x.py": "x = 1\n",
+  ".hidden/x.py": "x = 1\n",
+  "README.md": "# r\n",
+  "web/app.min.js": "x()\n",
+  "web/view.ts": "export const v = 1;\n",
+  "go/main.go": "package main\n",
+  "rb/a.rb": "def a; end\n",
+  "App.swift": "class App {}\n",
+  "big.py": "x = 1\n".repeat(40),
+  "blob.py": "x = 1\u0000\n",
+};
+const CODE_WALK_LIMITS: unknown[] = [
+  { files: 0 },
+  { files: "9" },
+  { file: 9 },
+  [1],
+  { files: 2 },
+  { entries: 3 },
+  { total_bytes: 9 },
+];
+
+/**
+ * Build the same tree as the Python side, walk it, and report the files, skips, notices and limit errors.
+ *
+ * @return (Promise<Record<string, unknown>>): the walked files, skips, notices and counts, and each bad or tight limit's error fields.
+ */
+export async function codeWalk(): Promise<Record<string, unknown>> {
+  const base = mkdtempSync(join(tmpdir(), "sg-conf-walk-"));
+  const root = join(base, "proj");
+  const run = async (limits: unknown, languages: string[] | null = null, patterns: string[] = []) => {
+    const [real, prefixes] = await checkRoots([root]);
+    return walk(real, prefixes, { languages, patterns, limits: limitsOf(limits), available: (lang) => lang !== "go" });
+  };
+  const error = async (limits: unknown): Promise<unknown> => {
+    try {
+      await run(limits);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field ?? null, exc.message];
+    }
+    return null;
+  };
+  try {
+    for (const [path, text] of Object.entries(CODE_WALK_TREE)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    writeFileSync(join(root, "latin.py"), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x20, 0x3d, 0x20, 0x31, 0x0a]));
+    symlinkSync(join(root, "a.py"), join(root, "link.py"));
+    symlinkSync(join(root, "pkg"), join(root, "linkdir"), "dir");
+    const out = await run({ file_bytes: 100 }, ["python", "typescript", "go", "swift"], ["deep/"]);
+    const errors = [];
+    for (const limits of CODE_WALK_LIMITS) errors.push(await error(limits));
+    return {
+      files: out.files.map((f) => [f.root, f.path, f.source_id, f.language, f.text]),
+      skipped: out.skipped,
+      notices: out.notices,
+      counts: [out.ignored, out.entries, out.bytes],
+      errors,
+    };
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 }
 
 const PINNED_UNICODE_TEXTS = [

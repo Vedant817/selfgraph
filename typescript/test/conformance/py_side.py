@@ -30,6 +30,8 @@ from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
+from selfgraph.code._files import check_limits, check_roots
+from selfgraph.code._files import walk as walk_code
 from selfgraph.code._ignore import ignored, parse_rules
 from selfgraph.code._languages import LANGUAGES, language_for, tables
 from selfgraph.errors import (
@@ -974,6 +976,75 @@ def code_ignore():
         "languages": [lang["id"] if lang else None for lang in found],
         "tables": {lang: tables(lang)["id"] for lang in LANGUAGES},
     }
+
+
+CODE_WALK_TREE = {
+    ".gitignore": "gen/\n*.tmp.py\n",
+    "a.py": "caf\u00e9 = '\U0001f600'\n",
+    "B.py": "b = 1\n",
+    "drop.tmp.py": "d = 1\n",
+    "gen/x.py": "x = 1\n",
+    "pkg/.selfgraphignore": "!keep.tmp.py\n/local.py\n",
+    "pkg/keep.tmp.py": "k = 1\n",
+    "pkg/local.py": "l = 1\n",
+    "pkg/sub/local.py": "s = 1\n",
+    "pkg/deep/z.py": "z = 1\n",
+    "odd/.gitignore/x": "",
+    "node_modules/d/x.py": "x = 1\n",
+    ".hidden/x.py": "x = 1\n",
+    "README.md": "# r\n",
+    "web/app.min.js": "x()\n",
+    "web/view.ts": "export const v = 1;\n",
+    "go/main.go": "package main\n",
+    "rb/a.rb": "def a; end\n",
+    "App.swift": "class App {}\n",
+    "big.py": "x = 1\n" * 40,
+    "blob.py": "x = 1\u0000\n",
+}
+CODE_WALK_LIMITS = [{"files": 0}, {"files": "9"}, {"file": 9}, [1], {"files": 2}, {"entries": 3}, {"total_bytes": 9}]
+
+
+def code_walk():
+    """Build the same tree as the TypeScript side, walk it, and report the files, skips, notices and limit errors.
+
+    @return (dict): the walked files, skips, notices and counts, and each bad or tight limit's error fields.
+    """
+    import shutil
+    import tempfile
+
+    def run(limits, languages=None, patterns=()):
+        real, prefixes = check_roots([root])
+        options = {"languages": languages, "patterns": list(patterns), "limits": check_limits(limits)}
+        return walk_code(real, prefixes, **options, available=lambda language: language != "go")
+
+    def error(limits):
+        try:
+            run(limits)
+        except ValidationError as exc:
+            return [exc.code, exc.field, str(exc)]
+        return None
+
+    base = tempfile.mkdtemp(prefix="sg-conf-walk-")
+    try:
+        root = os.path.join(base, "proj")
+        for path, text in CODE_WALK_TREE.items():
+            os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
+            with open(os.path.join(root, path), "w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+        with open(os.path.join(root, "latin.py"), "wb") as handle:
+            handle.write(b"caf\xe9 = 1\n")
+        os.symlink(os.path.join(root, "a.py"), os.path.join(root, "link.py"))
+        os.symlink(os.path.join(root, "pkg"), os.path.join(root, "linkdir"))
+        out = run({"file_bytes": 100}, ["python", "typescript", "go", "swift"], ["deep/"])
+        return {
+            "files": [[f.root, f.path, f.source_id, f.language, f.text] for f in out.files],
+            "skipped": [skip.model_dump() for skip in out.skipped],
+            "notices": [notice.model_dump() for notice in out.notices],
+            "counts": [out.ignored, out.entries, out.bytes],
+            "errors": [error(limits) for limits in CODE_WALK_LIMITS],
+        }
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 PINNED_UNICODE_TEXTS = [
@@ -3909,6 +3980,9 @@ async def main():
         return
     if cmd == "code_ignore":
         json.dump(code_ignore(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "code_walk":
+        json.dump(code_walk(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)

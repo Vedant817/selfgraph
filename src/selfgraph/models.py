@@ -77,6 +77,9 @@ __all__ = [
     "SyncedSource",
     "SyncResult",
     "SyncStatus",
+    "CodeLimits",
+    "CodeSkip",
+    "CodeNotice",
     "SourceVersion",
     "TermCoverage",
     "AnswerabilityReport",
@@ -624,6 +627,28 @@ class SyncedSource(BaseModel):
 class SyncResult(BaseModel):
     sources: list[SyncedSource] = Field(default_factory=list)
     warnings: list[InsertWarning] = Field(default_factory=list)
+
+
+class CodeLimits(BaseModel):
+    files: int = 5000
+    file_bytes: int = 1_048_576
+    total_bytes: int = 52_428_800
+    entries: int = 200_000
+    entities: int = 200_000
+    relations: int = 500_000
+
+
+class CodeSkip(BaseModel):
+    path: str
+    reason: str
+    message: str
+
+
+class CodeNotice(BaseModel):
+    path: str
+    line: int | None = None
+    code: str
+    message: str
 
 
 class UnmergeResult(BaseModel):
