@@ -117,7 +117,7 @@ the separator are data, even if they contain copies of those marks. See the
 
 ## Tools
 
-Both servers register the same 44 tools. Arguments keep the library's names.
+Both servers register the same 45 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -137,6 +137,7 @@ default 50) and `[cursor]`.
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
 | `find_entities` | `[name]` or `[external_id]` (one `{system: id}` pair), `[type]`, `[fuzzy]`, `[limit]` (default 10) ([looking up entities](resolution.md#looking-up-entities)) |
 | `get_entity`, `delete_entity`, `entity_evidence`, `entity_merges` | `id` |
+| `merge_entities` | `survivor_id`, `absorbed_id` ([merging by hand](resolution.md#merging-stored-entities-by-hand)) |
 | `unmerge_entity` | `merge_id` |
 | `create_relation` | `from_entity`, `type`, `to_entity`, `[id]`, `[properties]`, `[event_time]`, `[contradiction]`, `[evidence]` |
 | `update_relation` | `id`, `[set_properties]`, `[remove_properties]`, `[event_time]`, `[evidence]` |

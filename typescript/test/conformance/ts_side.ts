@@ -2696,6 +2696,40 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     [restoredNames.survivor!.name, restoredNames.survivor!.aliases],
     [restoredNames.entity.id, restoredNames.entity.name, restoredNames.entity.aliases],
   ];
+  const byHand = new SelfGraph(graph.store, { namespace: `${graph.namespace}_by_hand`, resolver: "exact" });
+  const handAcme = {
+    type: "Company",
+    name: "Acme Widgets",
+    aliases: ["AW"],
+    external_ids: { t: "A" },
+    properties: { n: 5 },
+  };
+  const handOwns = { from_entity: "company:acme-widgets", type: "OWNS", to_entity: "company:acme" };
+  const handWorks = { from_entity: "person:ada", type: "WORKS_AT", to_entity: "company:acme-widgets" };
+  const handPeople = [{ type: "Company", name: "Acme" }, handAcme, { type: "Person", name: "Ada" }];
+  await byHand.insert.facts({ entities: handPeople, relations: [handOwns, handWorks] }, { source_id: "s1" });
+  const hand = await byHand.entities.merge("company:acme", "company:acme-widgets");
+  const handRec = hand.merges[0]!;
+  const handUndone = await byHand.entities.unmerge(handRec.id);
+  out.merge_by_hand = {
+    record: [
+      handRec.reason,
+      handRec.confidence,
+      handRec.added_aliases,
+      handRec.added_external_ids,
+      handRec.added_properties,
+    ],
+    rewrites: handRec.rewrites.map((r) => [r.kind, r.id, r.existed, r.dropped]),
+    survivor: [hand.entities[0]!.aliases, hand.entities[0]!.external_ids, hand.entities[0]!.properties],
+    moved: hand.relations.map((r) => r.id),
+    warnings: hand.warnings.map((w) => [w.code, w.message]),
+    restored: [handUndone.entity.id, handUndone.entity.aliases, handUndone.relations.map((r) => r.id).sort()],
+    errors: [
+      await errorOf(() => byHand.entities.merge("company:acme", "company:acme")),
+      await errorOf(() => byHand.entities.merge("company:acme", "person:ada")),
+      await errorOf(() => byHand.entities.merge("company:acme", "company:acme-widget")),
+    ],
+  };
   const replacedSrc = new SelfGraph(graph.store, {
     namespace: `${graph.namespace}_replace_src`,
     extraction: "regex",

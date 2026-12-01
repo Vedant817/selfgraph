@@ -1,0 +1,124 @@
+import { expect, it } from "vitest";
+
+import { NotFoundError, relationId, type SelfGraph, ValidationError } from "../src/index.js";
+import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+
+const [ACME, ACME_W, ADA, GLOBEX] = ["company:acme", "company:acme-widgets", "person:ada", "company:globex"];
+const WORKS = { from_entity: ADA, type: "WORKS_AT", to_entity: ACME_W, evidence: [{ source_id: "s1", quote: "q" }] };
+const ENTITIES = [
+  { type: "Company", name: "Acme", properties: { hq: "SF" } },
+  {
+    type: "Company",
+    name: "Acme Widgets",
+    aliases: ["AW"],
+    external_ids: { ticker: "AC" },
+    properties: { hq: "NY", size: 5 },
+  },
+  { type: "Person", name: "Ada" },
+  { type: "Company", name: "Globex" },
+];
+const RELATIONS = [
+  WORKS,
+  { from_entity: ACME_W, type: "PARTNER_OF", to_entity: GLOBEX, properties: { since: 2020 } },
+  { from_entity: ACME_W, type: "OWNS", to_entity: ACME },
+];
+
+const sorted = <T>(items: T[]): T[] => items.sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
+
+/**
+ * Read entities, relations, preferences, and decisions with their evidence, without timestamps.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<unknown>): the snapshot.
+ */
+async function state(g: SelfGraph): Promise<unknown> {
+  const entities: Record<string, unknown> = {};
+  for (const e of (await g.entities.list({ limit: 1000 })).items) {
+    const evidence = sorted((await g.entities.evidence(e.id)).items.map((v) => [v.source_id, v.quote]));
+    entities[e.id] = [e.name, [...e.aliases].sort(), e.external_ids, e.properties, e.source_count, evidence];
+  }
+  const relations: Record<string, unknown> = {};
+  for (const r of (await g.relations.list({ include_invalidated: true, limit: 1000 })).items) {
+    const evidence = sorted((await g.relations.evidence(r.id)).items.map((v) => [v.source_id, v.quote]));
+    relations[r.id] = [r.revision, r.is_current, r.properties, r.source_count, evidence];
+  }
+  const prefs = (await g.preferences.list({ limit: 1000 })).items.map((p) => [p.id, p.about_entity, p.strength]);
+  const decisions = (await g.decisions.list({ limit: 1000 })).items.map((d) => [
+    d.id,
+    d.actor_entity,
+    d.outcome_entity,
+    d.alternative_entities,
+    d.steps.map((s) => s.relation_id),
+  ]);
+  return [entities, relations, prefs, decisions];
+}
+
+function suite(spec: StoreSpec) {
+  const open = freshGraphs(spec, "merge");
+  const graph = async (): Promise<SelfGraph> => {
+    const g = open({ resolver: "exact" });
+    const [works] = (await g.insert.facts({ entities: ENTITIES, relations: [WORKS] }, { source_id: "s1" })).relations;
+    const decision = { title: "pick", actor_entity: ADA, outcome_entity: ACME_W, alternative_entities: [GLOBEX] };
+    const preference = { subject_entity: ADA, key: "vendor", value_entity: ACME_W, strength: 0.5 };
+    const facts = { entities: ENTITIES, relations: RELATIONS, preferences: [preference] };
+    await g.insert.facts({ ...facts, decisions: [{ ...decision, steps: [works!.id] }] }, { source_id: "s2" });
+    return g;
+  };
+
+  it("moves everything to the survivor and unmerge restores it", async () => {
+    const g = await graph();
+    const before = (await state(g)) as [unknown, Record<string, unknown[]>];
+    const res = await g.entities.merge(ACME, ACME_W);
+    expect(await g.entities.get(ACME_W)).toBeNull();
+    const survivor = (await g.entities.get(ACME))!;
+    expect([survivor.name, [...survivor.aliases].sort()]).toEqual(["Acme", ["AW", "Acme Widgets"]]);
+    expect([survivor.external_ids, survivor.properties]).toEqual([{ ticker: "AC" }, { hq: "SF", size: 5 }]);
+    const entityEvidence = (await g.entities.evidence(ACME)).items.map((e) => [e.source_id, e.quote]);
+    expect(sorted(entityEvidence)).toEqual([
+      ["s1", null],
+      ["s2", null],
+    ]);
+    const rels = new Map((await g.relations.list()).items.map((r) => [`${r.from_entity} ${r.type} ${r.to_entity}`, r]));
+    expect([...rels.keys()].sort()).toEqual([`${ACME} PARTNER_OF ${GLOBEX}`, `${ADA} WORKS_AT ${ACME}`]);
+    const works = rels.get(`${ADA} WORKS_AT ${ACME}`)!.id;
+    const moved = sorted((await g.relations.evidence(works)).items.map((e) => [e.source_id, e.quote]));
+    expect(moved).toEqual(before[1][relationId(ADA, "WORKS_AT", ACME_W)]!.at(-1));
+    expect((await g.preferences.list()).items.map((p) => p.value_entity)).toEqual([ACME]);
+    const [dec] = (await g.decisions.list()).items;
+    expect([dec!.outcome_entity, dec!.steps.map((s) => s.relation_id)]).toEqual([ACME, [works]]);
+    expect(res.warnings.map((w) => w.code)).toEqual(["entity_merged", "merge_self_loop"]);
+    const [rec] = (await g.entities.merges(ACME)).items;
+    expect([rec!.id, rec!.absorbed_id, rec!.reason, rec!.confidence]).toEqual([res.merges[0]!.id, ACME_W, "manual", 1]);
+    await g.entities.unmerge(rec!.id);
+    expect(await state(g)).toEqual(before);
+  });
+
+  it.each([
+    [ACME, "company:nope", NotFoundError, undefined],
+    ["company:nope", ACME, NotFoundError, undefined],
+    [ACME, ACME, ValidationError, "absorbed_id"],
+    [ACME, ADA, ValidationError, "absorbed_id"],
+    ["company:ghost", ACME, ValidationError, "survivor_id"],
+  ])("refuses merging %s and %s", async (survivor, absorbed, error, field) => {
+    const g = await graph();
+    const ghost = { from_entity: ADA, type: "KNOWS", to_entity: "company:ghost" };
+    await g.insert.facts({ relations: [ghost] }, { placeholders: true });
+    const err = await g.entities.merge(survivor, absorbed).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(error);
+    expect((err as { field?: string }).field).toBe(field);
+  });
+
+  it("follows schema type compatibility", async () => {
+    const schema = { entities: [{ name: "Org" }, { name: "Company", parent: "Org" }, { name: "Person" }] };
+    const g = open({ schema });
+    await g.insert.facts({
+      entities: [
+        { type: "Org", name: "Acme" },
+        { type: "Company", name: "Acme Widgets" },
+      ],
+    });
+    expect((await g.entities.merge("org:acme", ACME_W)).merges[0]!.survivor_id).toBe("org:acme");
+  });
+}
+
+await forEachStore("entities.merge", suite);

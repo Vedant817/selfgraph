@@ -11,6 +11,7 @@ from ..models import (
     Entity,
     EntityMatch,
     Evidence,
+    InsertResult,
     JsonValue,
     MergeRecord,
     Page,
@@ -179,6 +180,16 @@ class Entities(Resource):
         """
         check_options("entities.merges", options, ["cursor", "limit"])
         return await self._page(resolution.list_merges, id, cursor=cursor, limit=limit)
+
+    async def merge(self, survivor_id: str, absorbed_id: str) -> InsertResult:
+        """Merge a stored entity into another as entity resolution would, with reason manual, so unmerge reverses it.
+
+        @param survivor_id (str): the entity that keeps its id, name, type, and values.
+        @param absorbed_id (str): the entity whose names, references, and evidence move to the survivor.
+        @return (InsertResult): the survivor, the moved relations, preferences, and decisions, the merge record, and
+            the entity_merged and merge_self_loop warnings.
+        """
+        return await self._c._write(resolution.merge_entities, survivor_id, absorbed_id, self._c.schema)
 
     async def unmerge(self, merge_id: str) -> UnmergeResult:
         """Reverse one merge: recreate the absorbed entity, drop the aliases it added, and move its references back.

@@ -399,6 +399,15 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.entities.merges(a.id, { limit: a.limit, cursor: a.cursor }),
   }),
   tool({
+    name: "merge_entities",
+    description:
+      "Merge a stored entity into another as entity resolution would: the survivor keeps its id, name, type, and " +
+      "values; the absorbed entity's names become aliases and its relations, preferences, decisions, and evidence " +
+      "move over. Recorded with reason manual, so unmerge_entity reverses it.",
+    input: { survivor_id: str, absorbed_id: str },
+    run: (g, a) => g.entities.merge(a.survivor_id, a.absorbed_id),
+  }),
+  tool({
     name: "unmerge_entity",
     description:
       "Reverse one merge by merge id: recreate the absorbed entity, drop the aliases it added to the survivor, " +

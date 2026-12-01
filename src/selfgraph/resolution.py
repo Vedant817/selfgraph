@@ -19,8 +19,11 @@ from ._serde import (
     L_EVIDENCE,
     L_MERGE,
     L_MERGE_ENTRY,
+    L_PROFILE,
     L_SOURCE_VERSION,
     L_TRACE,
+    PREFERENCE_EDGE_TYPES,
+    R_CONSIDERED,
     _dumps,
     _loads,
     decode_entity,
@@ -42,6 +45,7 @@ from .models import (
     Evidence,
     EvidenceInput,
     Extraction,
+    InsertResult,
     InsertWarning,
     LLMConfig,
     MergeRecord,
@@ -1267,6 +1271,166 @@ def merge_warnings(records: list[MergeRecord]) -> list[InsertWarning]:
         )
         for rec in records
     ]
+
+
+def _own_id(oid: str, derived: str) -> str | None:
+    return None if oid == derived else oid
+
+
+async def merge_entities(
+    runner: Any, ns: str, survivor_id: str, absorbed_id: str, schema: Schema | None
+) -> InsertResult:
+    """Merge one stored entity into another as a resolver merge would, with reason manual, so unmerge reverses it.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param survivor_id (str): the entity that keeps its id, name, type, and values.
+    @param absorbed_id (str): the entity folded into it.
+    @param schema (Schema | None): the active schema, for type compatibility.
+    @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
+    """
+    pair = [_ids.canonical_entity_id(survivor_id), _ids.canonical_entity_id(absorbed_id)]
+    survivor_id, absorbed_id = pair
+    if survivor_id == absorbed_id:
+        raise ValidationError(f"cannot merge entity {absorbed_id!r} into itself", field="absorbed_id")
+    await _ops._lock_nodes(runner, ns, L_ENTITY, sorted(pair))
+    found = await _ops._nodes_by_id(runner, ns, L_ENTITY, pair)
+    for eid in pair:
+        if eid not in found:
+            raise await _ops.missing_entity(runner, ns, eid)
+    survivor, absorbed = decode_entity(found[survivor_id]), decode_entity(found[absorbed_id])
+    if survivor.placeholder:
+        raise ValidationError(
+            f"entity {survivor_id!r} is a placeholder; merge it into a stored entity instead", field="survivor_id"
+        )
+    if _ops.entity_type_key(survivor.type) not in compatible_types(absorbed.type, schema):
+        raise ValidationError(
+            f"cannot merge {absorbed.type} {absorbed_id!r} into {survivor.type} {survivor_id!r}: "
+            "the types are not compatible",
+            field="absorbed_id",
+        )
+    edges = [
+        e
+        for side in ("from_in", "to_in")
+        for e in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, side, [absorbed_id])
+        if _ops._is_relation_type(e["type"])
+    ]
+    current = sorted({r.id: r for r in map(_ops._relation_of, edges) if r.is_current}.values(), key=lambda r: r.id)
+    for rel in current:
+        if rel.certified_at is not None:
+            raise ValidationError(
+                f"relation {rel.id} is certified, and merging {absorbed_id!r} into {survivor_id!r} would change it",
+                code="relation_certified",
+            )
+    profile = _ids.profile_id(absorbed_id)
+    pref_edges = [
+        *await _ops._edges_into(runner, ns, L_PROFILE, None, "from_in", [profile], current_only=True),
+        *await _ops._edges_into(runner, ns, L_PROFILE, L_ENTITY, "to_in", [absorbed_id], current_only=True),
+        *await _ops._preferences_about(runner, ns, {absorbed_id}),
+    ]
+    prefs = {e["props"]["id"]: _ops._preference_of(e) for e in pref_edges if e["type"] in PREFERENCE_EDGE_TYPES}
+    tids = set(await _ops._traces_touching_entities(runner, ns, [absorbed_id]))
+    considered = await _ops._edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", [absorbed_id], type=R_CONSIDERED)
+    tids |= {e["from_id"] for e in considered}
+    traces = await _ops.get_traces(runner, ns, sorted(tids))
+    moving = {r.id for r in current}
+    facts = Extraction(
+        relations=[
+            RelationInput(
+                id=_own_id(r.id, _ids.relation_id(r.from_entity, r.type, r.to_entity)),
+                **r.model_dump(include={"from_entity", "type", "to_entity", "properties", "event_time"}),
+            )
+            for r in current
+        ],
+        preferences=[
+            PreferenceInput(
+                id=_own_id(p.id, _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity)),
+                **p.model_dump(include=set(PreferenceInput.model_fields) - {"id"}),
+            )
+            for _, p in sorted(prefs.items())
+        ],
+        decisions=[
+            DecisionTraceInput(
+                id=_own_id(d.id, _ids.decision_id(d.actor_entity, d.title)),
+                steps=[
+                    s.relation_id
+                    for s in d.steps
+                    if s.relation_id in moving or absorbed_id not in (s.from_entity, s.to_entity)
+                ],
+                **d.model_dump(include=set(DecisionTraceInput.model_fields) - {"id", "steps"}),
+            )
+            for d in traces
+        ],
+    )
+    evidence = {r.id: [decode_evidence(row) for row in await _evidence_rows(runner, ns, r.id)] for r in current}
+    own = [decode_evidence(row) for row in await _evidence_rows(runner, ns, absorbed_id)]
+    for rid in _ops._dedup_list(e["props"]["id"] for e in edges):
+        await runner.delete_edges(ns, rid)
+        await _ops._delete_evidence(runner, ns, rid)
+    for pid in sorted(prefs):
+        await runner.delete_edges(ns, pid)
+    for tid in sorted(tids):
+        await _ops._delete_trace_quietly(runner, ns, tid)
+    await runner.delete_nodes(ns, L_PROFILE, [profile])
+    await _ops._delete_evidence(runner, ns, absorbed_id)
+    await runner.delete_nodes(ns, L_ENTITY, [absorbed_id])
+
+    at = now()
+    candidate = EntityInput(**absorbed.model_dump(include={"type", "name", "aliases", "external_ids", "properties"}))
+    merge = _Merge(
+        absorbed_id, survivor_id, candidate, ResolutionDecision(target_id=survivor_id, confidence=1.0, reason="manual")
+    )
+    merge.note(_absorb_into(survivor, candidate, absorbed.name))
+    resolution, held = Resolution(facts, [merge]), []
+    mapping = {absorbed_id: survivor_id}
+    rewritten = await _rewrite_refs(
+        runner, ns, facts, mapping, {absorbed_id: merge}, resolution.warnings, resolution.via, held
+    )
+    for rw, _ in held:
+        rw.evidence = evidence.pop(_rid_of(RelationInput.model_validate(rw.original)))
+    [entity] = await _ops.upsert_entities(
+        runner,
+        ns,
+        [_redirect(candidate, survivor)],
+        evidence=own,
+        created_at=at,
+        via={survivor_id: [_ids.entity_merge_id(survivor_id, absorbed_id)]},
+    )
+    items = [(rel, evidence[rid]) for rid, rel in zip(evidence, rewritten.relations, strict=True)]
+    relations = await _ops.upsert_relations(
+        runner,
+        ns,
+        items,
+        default_event_time=None,
+        created_at=at,
+        via=[[resolution.statements(rel)] * len(ev) for rel, ev in items],
+    )
+    preferences = await _ops.upsert_preferences(
+        runner, ns, list(rewritten.preferences), default_event_time=None, created_at=at
+    )
+    decisions = [
+        await _ops.upsert_trace(
+            runner,
+            ns,
+            tid=d.id or _ids.decision_id(d.actor_entity, d.title),
+            step_rel_ids=list(d.steps),
+            status=d.status or "completed",
+            created_at=at,
+            **d.model_dump(include={"title", "actor_entity", "summary", "rationale", "outcome_entity", "event_time"}),
+            alternative_entities=list(d.alternative_entities),
+        )
+        for d in rewritten.decisions
+    ]
+    records = await save_merges(runner, ns, resolution, source_id=None, source_version=None, evidence=[], created_at=at)
+    return InsertResult(
+        created_at=at,
+        entities=[entity],
+        relations=_ops.unique_by_id(relations),
+        preferences=_ops.unique_by_id(preferences),
+        decisions=decisions,
+        warnings=[*merge_warnings(records), *resolution.warnings],
+        merges=records,
+    )
 
 
 async def list_merges(runner: Any, ns: str, entity_id: str, *, skip: int, limit: int) -> list[MergeRecord]:

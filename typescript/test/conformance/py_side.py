@@ -2275,6 +2275,40 @@ async def write(graph):
         [restored_names.survivor.name, restored_names.survivor.aliases],
         [restored_names.entity.id, restored_names.entity.name, restored_names.entity.aliases],
     ]
+    by_hand = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_hand", resolver="exact")
+    hand_acme = {
+        "type": "Company",
+        "name": "Acme Widgets",
+        "aliases": ["AW"],
+        "external_ids": {"t": "A"},
+        "properties": {"n": 5},
+    }
+    hand_owns = {"from_entity": "company:acme-widgets", "type": "OWNS", "to_entity": "company:acme"}
+    hand_works = {"from_entity": "person:ada", "type": "WORKS_AT", "to_entity": "company:acme-widgets"}
+    hand_people = [{"type": "Company", "name": "Acme"}, hand_acme, {"type": "Person", "name": "Ada"}]
+    await by_hand.insert.facts({"entities": hand_people, "relations": [hand_owns, hand_works]}, source_id="s1")
+    hand = await by_hand.entities.merge("company:acme", "company:acme-widgets")
+    [hand_rec] = hand.merges
+    hand_undone = await by_hand.entities.unmerge(hand_rec.id)
+    out["merge_by_hand"] = {
+        "record": [
+            hand_rec.reason,
+            hand_rec.confidence,
+            hand_rec.added_aliases,
+            hand_rec.added_external_ids,
+            hand_rec.added_properties,
+        ],
+        "rewrites": [[r.kind, r.id, r.existed, r.dropped] for r in hand_rec.rewrites],
+        "survivor": [hand.entities[0].aliases, hand.entities[0].external_ids, hand.entities[0].properties],
+        "moved": [r.id for r in hand.relations],
+        "warnings": [[w.code, w.message] for w in hand.warnings],
+        "restored": [hand_undone.entity.id, hand_undone.entity.aliases, sorted(r.id for r in hand_undone.relations)],
+        "errors": [
+            await error_of(by_hand.entities.merge("company:acme", "company:acme")),
+            await error_of(by_hand.entities.merge("company:acme", "person:ada")),
+            await error_of(by_hand.entities.merge("company:acme", "company:acme-widget")),
+        ],
+    }
     replaced_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_replace_src", extraction="regex")
     rv1 = await replaced_src.insert.text("Alice works at Acme. Alice knows Bob.", source_id="hr")
     await replaced_src.relations.certify(rv1.relations[1].id, by="hr")

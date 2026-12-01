@@ -1,0 +1,126 @@
+import pytest
+from helpers import cli, fresh_graph, mcp_session, run
+
+from selfgraph import NotFoundError, ValidationError, relation_id
+
+ACME, ACME_INC, ADA, GLOBEX = "company:acme", "company:acme-widgets", "person:ada", "company:globex"
+WORKS = {"from_entity": ADA, "type": "WORKS_AT", "to_entity": ACME_INC, "evidence": [{"source_id": "s1", "quote": "q"}]}
+FACTS = {
+    "entities": [
+        {"type": "Company", "name": "Acme", "properties": {"hq": "SF"}},
+        {
+            "type": "Company",
+            "name": "Acme Widgets",
+            "aliases": ["AW"],
+            "external_ids": {"ticker": "AC"},
+            "properties": {"hq": "NY", "size": 5},
+        },
+        {"type": "Person", "name": "Ada"},
+        {"type": "Company", "name": "Globex"},
+    ],
+    "relations": [
+        WORKS,
+        {"from_entity": ACME_INC, "type": "PARTNER_OF", "to_entity": GLOBEX, "properties": {"since": 2020}},
+        {"from_entity": ACME_INC, "type": "OWNS", "to_entity": ACME},
+    ],
+    "preferences": [{"subject_entity": ADA, "key": "vendor", "value_entity": ACME_INC, "strength": 0.5}],
+    "decisions": [
+        {
+            "title": "pick",
+            "actor_entity": ADA,
+            "outcome_entity": ACME_INC,
+            "alternative_entities": [GLOBEX],
+            "steps": [],
+        }
+    ],
+}
+
+
+def _graph(**kwargs):
+    g = fresh_graph("merge", resolver="exact", **kwargs)
+    works = run(g.insert.facts({"entities": FACTS["entities"], "relations": [WORKS]}, source_id="s1")).relations[0]
+    facts = {**FACTS, "decisions": [{**FACTS["decisions"][0], "steps": [works.id]}]}
+    run(g.insert.facts(facts, source_id="s2"))
+    return g
+
+
+def _state(g):
+    entities = {}
+    for ent in run(g.entities.list(limit=1000)).items:
+        evidence = sorted((e.source_id, e.quote) for e in run(g.entities.evidence(ent.id)).items)
+        entities[ent.id] = (ent.name, sorted(ent.aliases), ent.external_ids, ent.properties, ent.source_count, evidence)
+    relations = {}
+    for rel in run(g.relations.list(include_invalidated=True, limit=1000)).items:
+        evidence = sorted((e.source_id, e.quote) for e in run(g.relations.evidence(rel.id)).items)
+        relations[rel.id] = (rel.revision, rel.is_current, rel.properties, rel.source_count, evidence)
+    prefs = [(p.id, p.about_entity, p.strength) for p in run(g.preferences.list(limit=1000)).items]
+    decisions = [
+        (d.id, d.actor_entity, d.outcome_entity, d.alternative_entities, [s.relation_id for s in d.steps])
+        for d in run(g.decisions.list(limit=1000)).items
+    ]
+    return entities, relations, prefs, decisions
+
+
+def test_merge_moves_everything_to_the_survivor_and_unmerge_restores_it():
+    g = _graph()
+    before = _state(g)
+    res = run(g.entities.merge(ACME, ACME_INC))
+    assert run(g.entities.get(ACME_INC)) is None
+    survivor = run(g.entities.get(ACME))
+    assert (survivor.name, sorted(survivor.aliases)) == ("Acme", ["AW", "Acme Widgets"])
+    assert (survivor.external_ids, survivor.properties) == ({"ticker": "AC"}, {"hq": "SF", "size": 5})
+    assert sorted((e.source_id, e.quote) for e in run(g.entities.evidence(ACME)).items) == [("s1", None), ("s2", None)]
+    rels = {(r.from_entity, r.type, r.to_entity): r for r in run(g.relations.list()).items}
+    assert set(rels) == {(ADA, "WORKS_AT", ACME), (ACME, "PARTNER_OF", GLOBEX)}
+    works = rels[ADA, "WORKS_AT", ACME].id
+    moved = sorted((e.source_id, e.quote) for e in run(g.relations.evidence(works)).items)
+    assert moved == before[1][relation_id(ADA, "WORKS_AT", ACME_INC)][-1]
+    [pref] = run(g.preferences.list()).items
+    assert pref.value_entity == ACME
+    [dec] = run(g.decisions.list()).items
+    assert (dec.outcome_entity, [s.relation_id for s in dec.steps]) == (ACME, [works])
+    assert [w.code for w in res.warnings] == ["entity_merged", "merge_self_loop"]
+    [rec] = run(g.entities.merges(ACME)).items
+    assert (rec.id, rec.absorbed_id, rec.reason, rec.confidence) == (res.merges[0].id, ACME_INC, "manual", 1.0)
+    run(g.entities.unmerge(rec.id))
+    assert _state(g) == before
+
+
+@pytest.mark.parametrize(
+    "survivor, absorbed, error, field",
+    [
+        (ACME, "company:nope", NotFoundError, None),
+        ("company:nope", ACME, NotFoundError, None),
+        (ACME, ACME, ValidationError, "absorbed_id"),
+        (ACME, ADA, ValidationError, "absorbed_id"),
+        ("company:ghost", ACME, ValidationError, "survivor_id"),
+    ],
+)
+def test_merge_refuses_missing_same_incompatible_and_placeholder_entities(survivor, absorbed, error, field):
+    g = _graph()
+    run(
+        g.insert.facts(
+            {"relations": [{"from_entity": ADA, "type": "KNOWS", "to_entity": "company:ghost"}]}, placeholders=True
+        )
+    )
+    with pytest.raises(error) as exc:
+        run(g.entities.merge(survivor, absorbed))
+    assert getattr(exc.value, "field", None) == field
+
+
+def test_merge_follows_schema_type_compatibility():
+    schema = {"entities": [{"name": "Org"}, {"name": "Company", "parent": "Org"}, {"name": "Person"}]}
+    g = fresh_graph("merge", schema=schema)
+    run(g.insert.facts({"entities": [{"type": "Org", "name": "Acme"}, {"type": "Company", "name": "Acme Widgets"}]}))
+    assert run(g.entities.merge("org:acme", ACME_INC)).merges[0].survivor_id == "org:acme"
+
+
+def test_cli_and_mcp_merge_entities(capsys):
+    g = _graph()
+    out = cli(g, ["entity", "merge", ACME, ACME_INC], capsys)
+    assert (out["merges"][0]["reason"], out["entities"][0]["id"]) == ("manual", ACME)
+    with mcp_session("mergemcp") as srv:
+        run(srv.insert_facts({"entities": FACTS["entities"]}))
+        res = run(srv.merge_entities(ACME, ACME_INC))
+        assert [m["absorbed_id"] for m in res["merges"]] == [ACME_INC]
+        assert [m["id"] for m in run(srv.entity_merges(ACME))["items"]] == [res["merges"][0]["id"]]

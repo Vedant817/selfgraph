@@ -597,7 +597,7 @@ const callResolver = () =>
 function entityCommands(program: Command<[], GlobalOptions>): void {
   const ent = program
     .command("entity")
-    .description("create/get/list/find/evidence/merges/unmerge/update/delete entities");
+    .description("create/get/list/find/evidence/merges/merge/unmerge/update/delete entities");
   ent
     .command("create")
     .description("create an entity")
@@ -662,6 +662,10 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
   paging(ent.command("merges <id>").description("list the entities merged into an entity")).action((id, o, cmd) =>
     emit(cmd, (g) => g.entities.merges(id, { cursor: o.cursor, limit: o.limit })),
   );
+  ent
+    .command("merge <survivor> <absorbed>")
+    .description("merge ABSORBED into SURVIVOR as entity resolution would")
+    .action((survivor, absorbed, _o, cmd) => emit(cmd, (g) => g.entities.merge(survivor, absorbed)));
   ent
     .command("unmerge <id>")
     .description("reverse a merge by merge id")

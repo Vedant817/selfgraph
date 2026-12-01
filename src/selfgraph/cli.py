@@ -972,7 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
     sy.set_defaults(func=_sync)
 
     ent = sub.add_parser(
-        "entity", help="create/get/list/find/evidence/merges/unmerge/update/delete entities"
+        "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
     ).add_subparsers(dest="action", required=True)
     ec = ent.add_parser("create", help="create an entity")
     ec.add_argument("--name", required=True)
@@ -1019,6 +1019,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _id_command(ent, "entities", "evidence", paged=True, help="list the evidence supporting an entity")
     _id_command(ent, "entities", "merges", paged=True, help="list the entities merged into an entity")
+    em = ent.add_parser("merge", help="merge ABSORBED into SURVIVOR as entity resolution would")
+    em.add_argument("survivor")
+    em.add_argument("absorbed")
+    em.set_defaults(func=lambda g, a: g.entities.merge(a.survivor, a.absorbed))
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")
     eu = ent.add_parser("update", help="change an entity's name, type, aliases, external ids, or properties")
     eu.add_argument("id")

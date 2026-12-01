@@ -1577,7 +1577,7 @@ export async function tracesTouchingRelations(
  * @return (Map<string, Set<string>>): each referencing trace id and the ids of its steps that matched, none when only
  *   the trace node does.
  */
-async function tracesTouchingEntities(
+export async function tracesTouchingEntities(
   runner: Runner,
   ns: string,
   eids: readonly string[],
@@ -1740,7 +1740,7 @@ function allEdges(
  * @param eids (ReadonlySet<string>): the entity ids.
  * @return (EdgeRow[]): the current preference edge rows.
  */
-async function preferencesAbout(runner: Runner, ns: string, eids: ReadonlySet<string>): Promise<EdgeRow[]> {
+export async function preferencesAbout(runner: Runner, ns: string, eids: ReadonlySet<string>): Promise<EdgeRow[]> {
   const equals = eids.size === 1 ? { about_entity: [...eids][0]! } : null;
   const rows = await allEdges(runner, ns, { from_label: L_PROFILE, current_only: true, equals });
   return equals ? rows : rows.filter((e) => eids.has(e.props.about_entity as string));
@@ -1892,7 +1892,7 @@ export async function deleteRelations(
   return counts;
 }
 
-const isRelationType = (rtype: string): boolean => !EDGE_TYPES.has(rtype);
+export const isRelationType = (rtype: string): boolean => !EDGE_TYPES.has(rtype);
 
 type RelationEnds = Pick<Relation, "from_entity" | "type" | "to_entity">;
 
