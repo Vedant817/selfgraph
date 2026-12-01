@@ -1100,10 +1100,27 @@ def _truncate(text: str, budget: int) -> str:
     return text[:lo]
 
 
+async def _id_seeds(graph: SelfGraph, ns: str, entity_ids: list[str]) -> list[tuple[Entity, float]]:
+    """Read the entities a retrieve starts from by id, each a seed at full score.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param entity_ids (list[str]): the canonical entity ids, in the order to keep them.
+    @return (list[tuple[Entity, float]]): each entity with score 1.0; raises NotFoundError for the first missing id.
+    """
+    known: dict[str, Entity] = {}
+    await _load(graph, ns, known, entity_ids)
+    for eid in entity_ids:
+        if eid not in known:
+            raise NotFoundError("Entity", eid)
+    return [(known[eid], 1.0) for eid in entity_ids]
+
+
 async def retrieve(
     graph: SelfGraph,
-    query: str,
+    query: str | None,
     *,
+    entity_ids: list[str] | None = None,
     strategy: str = "bfs",
     depth: int = 3,
     k: int = 20,
@@ -1113,11 +1130,11 @@ async def retrieve(
     seeds: str = "bm25",
     skip_hubs: bool = False,
 ) -> RetrievalResult:
-    """Retrieve graph context for a query via keyword seeds and bounded traversal.
+    """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
 
     Seeding climbs a ladder: "bm25" scores entities lexically; "synonyms" first adds the name of each schema
     entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and
-    fuses the two rankings.
+    fuses the two rankings. With entity_ids, those entities are the seeds at score 1.0, all of them whatever k is.
 
     Entities with at least HUB_DEGREE relations reached by the walk are listed in hubs, and a context line through
     one that is not a seed is marked "(via hub)": a link through a hub is weak evidence of a real connection.
@@ -1130,7 +1147,9 @@ async def retrieve(
     entities, decisions, and source versions are left out, so the read shows what the graph held then.
 
     @param graph (SelfGraph): the open graph to read.
-    @param query (str): the natural-language query to seed from.
+    @param query (str | None): the natural-language query to seed from, or None to seed from entity_ids.
+    @param entity_ids (list[str] | None): canonical entity ids to seed from at full score in place of a query; the
+        names and aliases of those entities then rank the passages.
     @param strategy (str): "bfs" or "dfs" traversal order, or "ppr" to rank the BFS subgraph by PageRank.
     @param depth (int): the maximum number of hops from a seed.
     @param k (int): the maximum number of seed entities.
@@ -1154,18 +1173,23 @@ async def retrieve(
             raise ValidationError(f"{name} must be >= {least}, got {value}", field=name)
 
     ns = graph.namespace
-    query_tokens, exact = _tokens(query), _short_tokens(query)
-    seed_tokens = query_tokens
-    seed_tier = "bm25"
-    if seeds != "bm25" and graph.schema is not None:
-        seed_tokens = expand_tokens(query_tokens, graph.schema, _tokens)
-        seed_tier = "synonyms"
     valid = None if as_of is None else await _ops.preferences_as_of(graph.store, ns, as_of)
-    seeds_scored = await _scan_seeds(graph, ns, seed_tokens, k, exact, as_of, valid) if seed_tokens or exact else []
-    if seeds == "embeddings" and graph._embedder is not None:
-        semantic = await _embedding_seeds(graph, ns, query, k, as_of, valid)
-        seeds_scored = _fuse([seeds_scored, semantic], k)
-        seed_tier = "embeddings"
+    if query is None:
+        seeds_scored = await _id_seeds(graph, ns, entity_ids or [])
+        query_tokens = _tokens(" ".join(n for e, _ in seeds_scored for n in (e.name, *e.aliases)))
+        seed_tier = "entity_ids"
+    else:
+        query_tokens, exact = _tokens(query), _short_tokens(query)
+        seed_tokens = query_tokens
+        seed_tier = "bm25"
+        if seeds != "bm25" and graph.schema is not None:
+            seed_tokens = expand_tokens(query_tokens, graph.schema, _tokens)
+            seed_tier = "synonyms"
+        seeds_scored = await _scan_seeds(graph, ns, seed_tokens, k, exact, as_of, valid) if seed_tokens or exact else []
+        if seeds == "embeddings" and graph._embedder is not None:
+            semantic = await _embedding_seeds(graph, ns, query, k, as_of, valid)
+            seeds_scored = _fuse([seeds_scored, semantic], k)
+            seed_tier = "embeddings"
     seed_ids = [e.id for e, _ in seeds_scored]
     known = {e.id: e for e, _ in seeds_scored}
 
@@ -1224,7 +1248,7 @@ async def retrieve(
         len(passages),
     )
     return RetrievalResult(
-        query=query,
+        query=query or "",
         strategy=strategy,
         seeds=[RetrievalSeed(id=e.id, score=s) for e, s in seeds_scored],
         subgraph=Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions),

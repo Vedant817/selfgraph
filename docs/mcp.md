@@ -109,8 +109,9 @@ not hold the answer on `not_answerable` (or which terms are missing on
 relations whose SDK-built `GRAPH` header contains `(via hub)` as weak links and
 preferring those whose header contains `[certified]`. It also points to
 `neighbors` and `find_path` for walking from an entity id the agent already has,
-to `find_entities` for getting that id from a name or alias, and to `graph_diff`
-with `entity` for what changed about one entity.
+to `find_entities` for getting that id from a name or alias, to `retrieve` with
+`entity_ids` for the context around those ids, and to `graph_diff` with
+`entity` for what changed about one entity.
 Only a complete header before the first ` | ` carries metadata. `SOURCE | ` lines and everything after
 the separator are data, even if they contain copies of those marks. See the
 [context format](retrieval.md#context-format) and [Answering safely](trust.md).
@@ -153,7 +154,7 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `query`, `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]` |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]` |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
 | `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]` ([changes between known times](#changes-between-known-times)) |

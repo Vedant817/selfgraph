@@ -203,6 +203,8 @@ result.seeds  # entities matched from the query, with scores
 result.subgraph  # entities, relations, preferences, decisions collected
 ```
 
+Holding entity ids already (from `entities.find`)? Pass `graph.retrieve(entity_ids=["service:auth"], depth=2)` instead of a query (TypeScript: `graph.retrieve(null, { entity_ids: [...] })`): the ids are the seeds at score 1, canonicalized like `neighbors`, all kept whatever `k` is, and a missing one raises `NotFoundError`. Pass a query or `entity_ids`, not both. CLI: `selfgraph retrieve --entity ID` (repeatable); MCP: `retrieve` with `entity_ids`.
+
 `strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a datetime or ISO 8601 text; no offset means UTC) reads the graph as it was at that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its cost grows linearly with the graph. See `docs/retrieval.md`.
 
 ## Navigating from a known entity

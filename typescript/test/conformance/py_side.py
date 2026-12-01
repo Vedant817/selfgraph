@@ -2377,6 +2377,7 @@ async def write(graph):
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
+    out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
@@ -3398,6 +3399,44 @@ async def duplicate_groups(graph):
                 await error_of(finder(threshold=1.5)),
                 await error_of(finder(limit=0)),
                 await error_of(finder(bogus=1)),
+            ],
+        }
+    )
+
+
+async def retrieval_entity_ids(graph):
+    """Retrieve from given entity ids, in another case and repeated, at a depth, by PageRank, as_of, and the errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each result's query, seeds, tiers, and context, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_ids")
+    links = [("auth", "DEPENDS_ON", "db", "2020"), ("db", "RUNS_ON", "h1", "2030"), ("core", "OWNS", "auth", "2020")]
+    relations = [
+        {"from_entity": f"thing:{a}", "type": rtype, "to_entity": f"thing:{b}", "event_time": f"{year}-01-01"}
+        for a, rtype, b, year in links
+    ]
+    await g.insert.facts({"entities": [{"type": "Thing", "name": n} for n in ("Auth", "DB", "H1", "Core")]})
+    await g.insert.facts({"relations": relations})
+    owns = (await g.relations.list(type="OWNS")).items[0]
+    await g.relations.certify(owns.id, by="sre")
+    await g.insert.text("Auth keeps sessions short.", source_id="note")
+
+    def shown(result):
+        return {"query": result.query, "seeds": result.seeds, "tiers": result.tiers, "context": result.context}
+
+    return to_jsonable(
+        {
+            "results": [
+                shown(await g.retrieve(entity_ids=["Thing:Auth", "thing:auth"], depth=1)),
+                shown(await g.retrieve(entity_ids=["thing:h1", "thing:core"], k=1, strategy="ppr")),
+                shown(await g.retrieve(entity_ids=["thing:db"], as_of="2025-01-01")),
+            ],
+            "errors": [
+                await error_of(g.retrieve()),
+                await error_of(g.retrieve("auth", entity_ids=["thing:auth"])),
+                await error_of(g.retrieve(entity_ids=[])),
+                await error_of(g.retrieve(entity_ids=["thing:zed"])),
             ],
         }
     )

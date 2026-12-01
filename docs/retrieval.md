@@ -70,7 +70,8 @@ metadata.
 
 ```python
 await graph.retrieve(
-    query,
+    query,               # or None with entity_ids
+    entity_ids=None,     # start from these entities instead of a query
     strategy=None,       # "bfs" or "dfs" from the seeds, or "ppr" for PageRank ranking; default by level
     depth=3,             # hops from each seed
     k=20,                # seed entities
@@ -83,8 +84,38 @@ await graph.retrieve(
 )
 ```
 
-These raise `ValidationError`: an empty `query` (`query cannot be empty`), a
-negative `depth`, or a `k`, `max_nodes`, or `budget_tokens` below 1.
+These raise `ValidationError`: an empty `query` (`query cannot be empty`),
+both or neither of `query` and `entity_ids`, a negative `depth`, or a `k`,
+`max_nodes`, or `budget_tokens` below 1.
+
+## From entity ids
+
+When you already hold entity ids, from `entities.find` or an earlier result,
+pass them as `entity_ids` instead of a query to get the same budgeted context
+around them:
+
+```python
+await graph.retrieve(entity_ids=["service:auth"], depth=2, budget_tokens=1500)
+```
+
+```ts
+await graph.retrieve(null, { entity_ids: ["service:auth"], depth: 2, budget_tokens: 1500 });
+```
+
+- The given entities are the seeds, each at score 1, in the order given, and
+  all of them stay in `result.seeds`: `k` does not cut them.
+- Ids are canonicalized as `neighbors` does, so `Service:Auth` is
+  `service:auth`; a repeated id seeds once.
+- A missing id raises `NotFoundError`, and an empty list raises
+  `ValidationError`.
+- `result.query` is `""` and `result.tiers["seeds"]` is `entity_ids`.
+- Passages rank by the names and aliases of the given entities, in place of
+  query words.
+- `strategy`, `depth`, `max_nodes`, `skip_hubs`, `as_of`, `known_at`, the
+  context format, and its trust marks work as they do for a query.
+
+CLI: `selfgraph retrieve --entity ID` (repeatable). MCP: `retrieve` with
+`entity_ids`.
 
 ## Seeding tiers
 
@@ -219,8 +250,9 @@ grows linearly with the number of those sources.
 
 ## Navigating the graph
 
-`retrieve` starts from a text query. When you already hold an entity id, two
-reads walk the graph from it directly, with no seeding and no context text.
+`retrieve` starts from a text query, or from [entity ids](#from-entity-ids).
+When you already hold an entity id, two reads walk the graph from it directly,
+with no seeding and no context text.
 
 ```python
 near = await graph.neighbors("company:acme", depth=2)                # what Acme is linked to

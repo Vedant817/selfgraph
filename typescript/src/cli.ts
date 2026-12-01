@@ -1294,8 +1294,9 @@ export function buildParser(): Command<[], GlobalOptions> {
       }),
     );
   program
-    .command("retrieve <query...>")
+    .command("retrieve [query...]")
     .description("retrieve graph context for a query; unquoted words join into one query")
+    .option("--entity <id>", "start from this entity id instead of a query (repeatable)", collect, [])
     .addOption(
       new Option("--strategy <s>", "traversal order, or ppr for PageRank ranking")
         .choices(STRATEGIES)
@@ -1316,7 +1317,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--context-only", "print only the context text, not the JSON result")
     .action((words, o, cmd) =>
       emit(cmd, async (g) => {
-        const result = await g.retrieve(words.join(" "), {
+        const result = await g.retrieve(words.length ? words.join(" ") : null, {
+          entity_ids: listOrNull(o.entity),
           strategy: o.strategy,
           depth: o.depth,
           k: o.k,
