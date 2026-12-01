@@ -291,8 +291,8 @@ in force when it has no `until`. A relation already in the graph keeps its own;
 use `relations.certify` to mark it.
 
 `event_time` (CLI `--event-time`) is the default for relations, preferences, and
-decisions that carry none. Time arguments take a datetime or ISO 8601 text. No
-offset means UTC.
+decisions that carry none. Time arguments take a datetime, ISO 8601 text, or a
+[relative time](#relative-times) such as `7d`. No offset means UTC.
 
 Both SDKs read one ISO 8601 grammar on every Python version: `YYYY-MM-DD`,
 optionally followed by `T`, `t`, or a space and `HH`, `HH:MM`, or `HH:MM:SS` with
@@ -301,7 +301,7 @@ a fraction after `.` or `,`, then `Z` or an offset such as `+05`, `+0530`, or
 `2021-W09-4`, and ordinal dates are rejected.
 
 The `event_time` of each relation, preference, and decision in the facts is read
-the same way. A bare year such as `"2021"`, a number, or a boolean is rejected,
+the same way, as ISO 8601 only. A bare year such as `"2021"`, a number, or a boolean is rejected,
 not read as Unix seconds. A preference `strength` and an evidence `confidence`
 must be numbers; text such as `"0.9"` and booleans are rejected. Both SDKs, the
 CLI `insert facts`, and the MCP `insert_facts` tool give the same errors.
@@ -361,6 +361,23 @@ To see what is still unresolved, list placeholders with
 `unresolved_placeholder` issue in [`graph.readiness()`](trust.md#readiness).
 Retrieval names a placeholder by its id in context lines and gives it no entity
 line of its own, and `check_answerable` does not match question terms against it.
+
+### Relative times
+
+Every time argument (`event_time`, `as_of`, `known_at`, `since`, `until`, `now`,
+`older_than`) also takes a relative time: a positive whole number followed by
+`m` (minutes), `h` (hours), `d` (days), or `w` (weeks), read as that long before
+now in UTC. `7d` is seven days ago and `90m` is ninety minutes ago.
+
+The number is ASCII digits with no sign, space, or fraction, and the unit is
+lowercase, so `0d`, `-1d`, `7 d`, `7D`, and `1.5d` are rejected. There are no
+calendar units such as months or years and no natural language. Anything else
+that is not ISO 8601 raises `ValidationError` with code `invalid_argument`.
+
+One call reads all its relative times against the same now, so
+`graph.diff("7d", "1d")` covers exactly six days. Later diff pages read a
+relative `since` or `until` from the cursor ([pages](retrieval.md#pages)). The `event_time` inside
+facts, schema `datetime` properties, and extracted times take ISO 8601 only.
 
 ## Property values
 

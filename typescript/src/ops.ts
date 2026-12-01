@@ -3836,13 +3836,14 @@ export interface AsOf {
 /**
  * Parse the as_of and known_at arguments, reading a time with no offset as UTC; known_at alone sets both.
  *
- * @param asOf (unknown): the valid time, as a Date, ISO 8601 text, or null.
+ * @param asOf (unknown): the valid time, as a Date, ISO 8601 or relative text, or null.
  * @param knownAt (unknown): the time the graph knew it by, in the same forms.
  * @return (AsOf | null): the times to read at, or null to read the current graph.
  */
 export function parseAsOf(asOf: unknown, knownAt: unknown): AsOf | null {
-  const valid = parseTime(asOf, "as_of");
-  const known = parseTime(knownAt, "known_at");
+  const at = new Date();
+  const valid = parseTime(asOf, "as_of", at);
+  const known = parseTime(knownAt, "known_at", at);
   if (valid === null && known === null) return null;
   return { valid: valid ?? known!, known };
 }

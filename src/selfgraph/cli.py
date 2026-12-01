@@ -10,7 +10,6 @@ import os
 import re
 import sys
 from collections.abc import AsyncIterator, Callable, Collection, Iterable
-from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
@@ -63,7 +62,7 @@ from .tiers import LADDERS, LEVELS
 __all__ = ["main", "build_parser"]
 
 _JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text"
-_ISO = "ISO 8601; no offset means UTC"
+_ISO = "ISO 8601, no offset means UTC, or relative such as 7d"
 _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.id, n.name LIMIT 5' --param ns=default
@@ -173,18 +172,19 @@ _ARGUMENT_VALUE = re.compile(r"^(?:argument --[\w-]+: )?(?:invalid \w+ value|inv
 _SETTING_FLAGS = frozenset({"--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"})
 
 
-def _time(field: str) -> Callable[[str], datetime | None]:
-    """An argparse type that parses an ISO 8601 flag with the shared parser.
+def _time(field: str) -> Callable[[str], str]:
+    """An argparse type that checks an ISO 8601 or relative time flag with the shared parser and keeps its text.
 
     @param field (str): the parameter name, for the error.
-    @return (Callable[[str], datetime | None]): the converter.
+    @return (Callable[[str], str]): the converter, which leaves parsing to the call so its relative times share one now.
     """
 
-    def convert(value: str) -> datetime | None:
+    def convert(value: str) -> str:
         try:
-            return parse_time(value, field)
+            parse_time(value, field)
         except ValidationError as exc:
             raise ValidationError(str(exc), field=field) from exc
+        return value
 
     return convert
 
@@ -923,8 +923,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=lambda g, a: checked_cypher(g, a.cypher, bind_params(a.cypher, _kv(a.param, "--param"))))
 
     diff = sub.add_parser("diff", help="list stored changes by known time, in (since, until]")
-    diff.add_argument("--since", required=True, type=_time("since"), help="exclusive known-time lower bound (ISO 8601)")
-    diff.add_argument("--until", type=_time("until"), help="inclusive known-time upper bound (ISO 8601; default now)")
+    diff.add_argument("--since", required=True, type=_time("since"), help=f"exclusive known-time lower bound ({_ISO})")
+    diff.add_argument("--until", type=_time("until"), help=f"inclusive known-time upper bound ({_ISO}; default now)")
     diff.add_argument("--entity", help="list only the changes that involve this entity id")
     diff.add_argument("--timeline", action="store_true", help="list the changes as one time-ordered list of events")
     diff.add_argument("--limit", type=int, help="most changes per page, in timeline order (default: all of them)")

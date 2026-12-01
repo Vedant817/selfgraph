@@ -42,7 +42,7 @@ graph = SelfGraph(store=store, schema=schema)
 
 **Properties.** Property types are `string`, `integer`, `float`, `boolean`,
 `datetime`, or `json`. A `datetime` is ISO 8601 text, parsed like the CLI time
-flags.
+flags but without the relative form.
 
 **Parents.** An entity type may name a `parent`. A child inherits its parent's
 properties, including required ones. Endpoint checks follow the parent chain, so

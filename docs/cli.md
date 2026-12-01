@@ -261,10 +261,11 @@ text. `NaN`, `Infinity`, and `-Infinity` are not JSON, so they stay text, while 
 number too large for a float, such as `1e400`, raises `ValidationError`. A pair
 without `=` fails naming the flag (`--prop expects KEY=VALUE`).
 
-**Time flags** (`--event-time`, `--as-of`, `--known-at`, `--now`, `--older-than`) take ISO 8601
-text. No offset, or a bare date, means UTC. Times in output are UTC with a `Z`
-suffix. `insert facts --event-time` is the default for items without their
-own.
+**Time flags** (`--event-time`, `--as-of`, `--known-at`, `--since`, `--until`,
+`--now`, `--older-than`) take ISO 8601 text or a
+[relative time](inserting.md#relative-times) such as `7d`. No offset, or a bare
+date, means UTC. Times in output are UTC with a `Z` suffix. `insert facts
+--event-time` is the default for items without their own.
 
 **Updates.**
 
@@ -392,6 +393,7 @@ Watch the property argument: `entities.update` and `preferences.update` take
 ```bash
 selfgraph diff --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z
 selfgraph diff --since 2026-01-01T00:00:00Z --json
+selfgraph diff --since 7d --until 1d
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth
 selfgraph diff --since 2026-01-01T00:00:00Z --entity service:auth --timeline
 selfgraph diff --since 2026-01-01T00:00:00Z --limit 100

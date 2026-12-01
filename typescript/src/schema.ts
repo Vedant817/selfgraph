@@ -505,7 +505,7 @@ function typeOk(value: unknown, expected: PropertyType): boolean {
   if (expected === "datetime") {
     if (typeof value !== "string") return false;
     try {
-      parseTime(value, "value");
+      parseTime(value, "value", null, false);
       return true;
     } catch {
       return false;

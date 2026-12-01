@@ -66,6 +66,7 @@ import { decodeEvidence } from "./serde.js";
 import { clamp, type ExtractionTier, type Level, PRESETS, requireLevel, requireTier, type SeedTier } from "./tiers.js";
 import {
   checkOptions,
+  isRelativeTime,
   keysOf,
   parseTime,
   requireInt,
@@ -290,20 +291,22 @@ export class SelfGraph {
    *
    * @param since (DateTimeInput): exclusive lower bound, with no offset read as UTC.
    * @param until (DateTimeInput | null): inclusive upper bound, or now.
-   * @param options (DiffOptions): entity, to keep only the changes that involve this entity id; limit, the most changes in one page (1 to 1000) in timeline order; cursor, the next_cursor of a previous page of the same window and entity, whose until applies when until is null.
+   * @param options (DiffOptions): entity, to keep only the changes that involve this entity id; limit, the most changes in one page (1 to 1000) in timeline order; cursor, the next_cursor of a previous page of the same window and entity, whose until applies when until is null, and whose since and until replace a relative since or until so every page keeps one window.
    * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added and revised; decisions created and updated; merges and unmerges; source versions added; next_cursor when a later page holds more.
    */
   async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
     checkOptions("diff", options, DIFF_KEYS);
-    const start = parseTime(since, "since");
-    const given = parseTime(until, "until");
+    const at = new Date();
+    const start = parseTime(since, "since", at);
+    const given = options.cursor != null && isRelativeTime(until) ? null : parseTime(until, "until", at);
     if (start === null) throw new ValidationError("since is required");
     const eid = options.entity == null ? null : canonicalEntityId(options.entity);
     const size = options.limit == null ? null : pageLimit({ limit: options.limit });
-    const cursor = decodeDiffCursor(options.cursor, start, given, eid);
-    const end = given ?? cursor?.until ?? new Date();
-    if (epochMicros(end) < epochMicros(start)) throw new ValidationError("until must be at or after since");
-    const result = await this.graph.read((runner, ns) => graphDiff(runner, ns, start, end));
+    const cursor = decodeDiffCursor(options.cursor, isRelativeTime(since) ? null : start, given, eid);
+    const from = cursor?.since ?? start;
+    const end = cursor?.until ?? given ?? at;
+    if (epochMicros(end) < epochMicros(from)) throw new ValidationError("until must be at or after since");
+    const result = await this.graph.read((runner, ns) => graphDiff(runner, ns, from, end));
     if (eid !== null) aboutEntity(result, eid);
     return size === null && cursor === null ? result : pageDiff(result, eid, cursor?.after ?? null, size);
   }

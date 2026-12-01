@@ -258,16 +258,16 @@ def _is_iso(value: Any) -> bool:
 
 
 def decode_diff_cursor(
-    cursor: str | None, since: datetime, until: datetime | None, entity: str | None
-) -> tuple[datetime, tuple[datetime, int, str, int]] | None:
-    """Decode a diff cursor, requiring the same since and entity, and the same until when one is given.
+    cursor: str | None, since: datetime | None, until: datetime | None, entity: str | None
+) -> tuple[datetime, datetime, tuple[datetime, int, str, int]] | None:
+    """Decode a diff cursor, requiring the same entity, and the same since and until when they are given.
 
     @param cursor (str | None): the next_cursor of a previous page, or None to start.
-    @param since (datetime): the window's exclusive lower bound.
+    @param since (datetime | None): the window's exclusive lower bound, or None to take the cursor's.
     @param until (datetime | None): the window's inclusive upper bound, or None to take the cursor's.
     @param entity (str | None): the canonical entity id the diff is scoped to, or None.
-    @return (tuple[datetime, tuple[datetime, int, str, int]] | None): the cursor's until and the timeline key of
-        the last change it covered, or None to start.
+    @return (tuple[datetime, datetime, tuple[datetime, int, str, int]] | None): the cursor's since and until and
+        the timeline key of the last change it covered, or None to start.
     """
 
     def valid(text: str) -> bool:
@@ -279,7 +279,8 @@ def decode_diff_cursor(
             return False
         start, end, eid, at, change, rid, revision = value
         return (
-            start == to_iso(since)
+            _is_iso(start)
+            and (since is None or start == to_iso(since))
             and eid == entity
             and _is_iso(end)
             and (until is None or end == to_iso(until))
@@ -293,8 +294,8 @@ def decode_diff_cursor(
     text = cursor_text(cursor, valid)
     if text is None:
         return None
-    _, end, _, at, change, rid, revision = json.loads(text)
-    return aware(from_iso(end)), (aware(from_iso(at)), _RANK[change], rid, revision)
+    start, end, _, at, change, rid, revision = json.loads(text)
+    return aware(from_iso(start)), aware(from_iso(end)), (aware(from_iso(at)), _RANK[change], rid, revision)
 
 
 def page(

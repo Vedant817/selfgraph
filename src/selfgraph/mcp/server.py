@@ -331,15 +331,15 @@ async def check_answerable(
     with nothing stored for it is schema_only and counts as missing. verdict is answerable, partial (missing lists
     what the graph lacks), uncertain (matched entities are not connected within depth hops, or only through a hub),
     or not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so
-    try retrieve before concluding. as_of (ISO 8601) judges the graph as it stood then; known_at judges only what
-    the graph held at that time, leaving out facts and corrections written later."""
+    try retrieve before concluding. as_of (ISO 8601 or relative such as 7d) judges the graph as it stood then; known_at
+    judges only what the graph held at that time, leaving out facts and corrections written later."""
     g = await _graph_handle()
     return to_jsonable(
         await g.check_answerable(
             question,
             terms=terms,
-            as_of=parse_time(as_of, "as_of"),
-            known_at=parse_time(known_at, "known_at"),
+            as_of=as_of,
+            known_at=known_at,
             depth=depth,
         )
     )
@@ -359,8 +359,8 @@ async def insert_text(
     replace_source: StrictBool = False,
 ) -> dict[str, Any]:
     """Extract facts from text and merge them into the graph. Uses the configured LLM, or with none
-    configured falls back to a built-in LLM-free extractor (coarser). event_time (ISO 8601) is the default
-    valid time for what is extracted; metadata is stored on the source.
+    configured falls back to a built-in LLM-free extractor (coarser). event_time (ISO 8601 or relative such as 7d) is
+    the default valid time for what is extracted; metadata is stored on the source.
 
     Idempotent: ids are derived deterministically from content, so re-inserting the
     same text converges on the same graph instead of duplicating it. Safe to retry. resolver (exact, default,
@@ -409,13 +409,13 @@ async def insert_facts(
     and for anything you may retry. References are validated before any write; the batch
     is atomic on transactional backends (Neo4j, Memgraph), while auto-commit backends
     (HydraDB, Kuzu, FalkorDB) apply writes incrementally, so a mid-batch failure can
-    leave earlier writes in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601) is the
-    default valid time for relations, preferences, and decisions that carry none of their own. resolver (exact, default,
-    fuzzy, or llm) overrides the server's entity resolution for this call; each merge is in the result's merges.
-    contradiction (off, warn, supersede, llm) overrides how a relation that breaks a schema max_count is handled:
-    warn keeps both and reports it, supersede retires the older relation. schema (a SelfGraph schema object) and
-    schema_mode (off, warn, strict) override the server's for this call. placeholders stores a placeholder entity for a
-    reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
+    leave earlier writes in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601 or relative such
+    as 7d) is the default valid time for relations, preferences, and decisions that carry none of their own. resolver
+    (exact, default, fuzzy, or llm) overrides the server's entity resolution for this call; each merge is in the
+    result's merges. contradiction (off, warn, supersede, llm) overrides how a relation that breaks a schema max_count
+    is handled: warn keeps both and reports it, supersede retires the older relation. schema (a SelfGraph schema object)
+    and schema_mode (off, warn, strict) override the server's for this call. placeholders stores a placeholder entity
+    for a reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
     placeholder_created warning; inserting an entity with that id later fills it in.
     """
     at = parse_time(event_time, "event_time")
@@ -577,7 +577,7 @@ async def create_relation(
     """Create a directed, versioned relationship between two entities. from_entity and
     to_entity are existing entity ids ('type:name'); create the entities first. The type
     normalizes to UPPER_SNAKE, so 'works at' and 'WORKS_AT' are the same relation.
-    event_time (ISO 8601) is when the fact became true. Creating a relation a contradiction
+    event_time (ISO 8601 or relative such as 7d) is when the fact became true. Creating a relation a contradiction
     invalidated reasserts it. contradiction (off, warn, supersede, llm) overrides how a schema
     max_count conflict is handled. evidence lists records {source_id, chunk_id?, quote?, start_offset?,
     end_offset?, confidence?} supporting it."""
@@ -635,9 +635,9 @@ async def update_relation(
     evidence: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Create a new version of a relationship with changed properties; remove_properties ignores keys that are
-    absent. event_time (ISO 8601) is when the new version became true; omit it to keep the current one. evidence
-    lists records {source_id, chunk_id?, quote?, start_offset?, end_offset?, confidence?} to add; existing evidence
-    is kept."""
+    absent. event_time (ISO 8601 or relative such as 7d) is when the new version became true; omit it to keep the
+    current one. evidence lists records {source_id, chunk_id?, quote?, start_offset?, end_offset?, confidence?} to add;
+    existing evidence is kept."""
     changes = require_changes(
         present(
             set_properties=set_properties,
@@ -694,7 +694,7 @@ async def create_preference(
     event_time: str | None = None,
 ) -> dict[str, Any]:
     """Record that an entity prefers or avoids a value (stance: preference|disinterest).
-    Omit id to derive one; a manual id must start with 'preference:'. event_time (ISO 8601)
+    Omit id to derive one; a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d)
     is when the preference became true."""
     g = await _graph_handle()
     return to_jsonable(
@@ -739,8 +739,8 @@ async def update_preference(
     clear: list[Literal[PREFERENCE_CLEARABLE]] | None = None,  # type: ignore[valid-type]
 ) -> dict[str, Any]:
     """Update a preference (new version). properties merge in; remove_properties drop keys. event_time
-    (ISO 8601) is when the new version became true; omit it to keep the current one. clear lists fields to
-    clear: strength, about_entity, event_time."""
+    (ISO 8601 or relative such as 7d) is when the new version became true; omit it to keep the current one. clear lists
+    fields to clear: strength, about_entity, event_time."""
     changes = require_changes(
         present(
             strength=strength,
@@ -780,7 +780,7 @@ async def create_decision(
 ) -> dict[str, Any]:
     """Record a decision trace. steps (optional, default empty) are ids of relations that already exist (relation:...,
     from create_relation or list_relations), in order; they are the path that led to the outcome.
-    event_time (ISO 8601) is when the decision was made."""
+    event_time (ISO 8601 or relative such as 7d) is when the decision was made."""
     g = await _graph_handle()
     return to_jsonable(
         await g.decisions.create(
@@ -812,9 +812,9 @@ async def update_decision(
     clear: list[Literal[DECISION_CLEARABLE]] | None = None,  # type: ignore[valid-type]
 ) -> dict[str, Any]:
     """Update fields of a decision trace in place; it keeps no version history. An omitted field keeps its
-    value; an explicit null clears actor_entity, summary, rationale, outcome_entity, or event_time (ISO 8601),
-    and steps [] empties the steps. clear lists fields to clear the same way, alternative_entities and steps
-    to []."""
+    value; an explicit null clears actor_entity, summary, rationale, outcome_entity, or event_time (ISO 8601 or relative
+    such as 7d), and steps [] empties the steps. clear lists fields to clear the same way, alternative_entities and
+    steps to []."""
     g = await _graph_handle()
     nullable = {
         "actor_entity": actor_entity,
@@ -891,10 +891,10 @@ async def retrieve(
     skip_hubs: StrictBool = False,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
-    as_of (ISO 8601; no offset means UTC) reads the graph as it stood at that time. known_at reads only what the
-    graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy
-    and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or more
-    relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the
+    as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at
+    reads only what the graph held at that time, leaving out facts and corrections written later; alone it also sets
+    as_of. strategy and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or
+    more relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the
     walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds."""
     g = await _graph_handle()
     return to_jsonable(
@@ -906,8 +906,8 @@ async def retrieve(
             k=k,
             max_nodes=max_nodes,
             budget_tokens=budget_tokens,
-            as_of=parse_time(as_of, "as_of"),
-            known_at=parse_time(known_at, "known_at"),
+            as_of=as_of,
+            known_at=known_at,
             seeds=seeds,
             skip_hubs=skip_hubs,
         )
@@ -935,8 +935,8 @@ async def neighbors(
             direction=direction,
             types=types,
             limit=limit,
-            as_of=parse_time(as_of, "as_of"),
-            known_at=parse_time(known_at, "known_at"),
+            as_of=as_of,
+            known_at=known_at,
         )
     )
 
@@ -962,8 +962,8 @@ async def find_path(
             max_depth=max_depth,
             direction=direction,
             types=types,
-            as_of=parse_time(as_of, "as_of"),
-            known_at=parse_time(known_at, "known_at"),
+            as_of=as_of,
+            known_at=known_at,
         )
     )
 
@@ -973,8 +973,8 @@ async def maintenance_decay(
 ) -> dict[str, Any]:
     """Score every entity and current relation by recency (half-life decay from its latest timestamp) and
     frequency (sources, plus degree for entities) and store it as relevance, without a new version. Never
-    deletes. now (ISO 8601) defaults to the current time. Dry run by default: returns the scores; pass
-    dry_run false to write them."""
+    deletes. now (ISO 8601 or relative such as 7d) defaults to the current time. Dry run by default: returns the scores;
+    pass dry_run false to write them."""
     g = await _graph_handle()
     at = parse_time(now, "now")
     return to_jsonable(await g.maintenance.decay(half_life_days=half_life_days, now=at, dry_run=dry_run))
@@ -989,10 +989,10 @@ async def maintenance_prune(
     dry_run: StrictBool = True,
 ) -> dict[str, Any]:
     """Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched
-    before older_than (ISO 8601); types narrows entities and relation_types relations (given only one, the other
-    kind is not matched). Needs min_relevance or older_than. Certified relations and the entities they connect are
-    kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a removal
-    would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like
+    before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only
+    one, the other kind is not matched). Needs min_relevance or older_than. Certified relations and the entities they
+    connect are kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge
+    a removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like
     delete_entity."""
     g = await _graph_handle()
     cutoff = parse_time(older_than, "older_than")
@@ -1041,7 +1041,7 @@ async def graph_diff(
     limit pages the changes in timeline order; pass next_cursor back as cursor, with the same since and entity, for
     the next page.
 
-    @param since (str): exclusive lower bound as an ISO 8601 known time.
+    @param since (str): exclusive lower bound as an ISO 8601 or relative known time.
     @param until (str | None): inclusive upper bound, or now; with a cursor, the cursor's.
     @param entity (str | None): keep only the changes that involve this entity id.
     @param timeline (bool): return the changes as one time-ordered list of events.
