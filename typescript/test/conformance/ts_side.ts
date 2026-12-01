@@ -1459,6 +1459,32 @@ const EXPORT_FACTS: Extraction = {
     },
   ],
 };
+const SUGGEST_FACTS: Extraction = {
+  entities: [
+    { type: "person", name: "Ann", properties: { age: 30, born: "1990-01-02", tags: ["a"], é: 1 } },
+    { type: "Person", name: "Bob", properties: { age: 30.5, born: "long ago", tags: { k: true } } },
+    { type: "Person", name: "Cy", properties: { age: 41, born: "1985-03-04", active: true, nick: null } },
+    { type: "org", name: "Acme", properties: { founded: "2001-02-03T04:05:06Z" } },
+    { type: "Widget", name: "W" },
+  ],
+  relations: [
+    { from_entity: "person:ann", type: "WORKS_AT", to_entity: "org:acme", properties: { since: 2020 } },
+    { from_entity: "person:cy", type: "WORKS_AT", to_entity: "org:acme", properties: { since: 2021.5 } },
+    { from_entity: "person:bob", type: "KNOWS", to_entity: "ghost:x" },
+    { from_entity: "widget:w", type: "PART_OF", to_entity: "org:acme" },
+  ],
+};
+const SUGGEST_SCHEMA: Schema = {
+  entities: [
+    { name: "Agent", properties: [{ name: "born", type: "datetime" }] },
+    { name: "Person", parent: "Agent", aliases: ["human"], properties: [{ name: "age", type: "float" }] },
+    { name: "Company", aliases: ["org"] },
+  ],
+  relations: [
+    { type: "WORKS_AT", from: { types: ["Agent"] }, to: { types: ["org"] }, properties: [{ name: "since" }] },
+    { type: "part of", from: { types: ["human"] } },
+  ],
+};
 const EXPORT_LATER: Extraction = {
   entities: [
     { type: "Person", name: "Cy" },
@@ -3090,6 +3116,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_property_order = (await propertyOrder.retrieve("Ada")).context;
   out.vault_names = await vaultNames(graph);
   out.export_facts = await exportRoundTrip(graph);
+  out.suggest_schema = await suggestedSchemas(graph);
   try {
     await graph.insert.facts(
       {
@@ -3837,6 +3864,30 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
   const first = await g.exportFacts();
   await back.insert.facts(first, { placeholders: true });
   return { first, second: await back.exportFacts() };
+}
+
+/**
+ * Suggest schemas from case-split types, mixed values, a placeholder, and a schema to extend, and bad options.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, unknown>>): each suggestion and each error's fields.
+ */
+async function suggestedSchemas(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_suggest` });
+  await g.insert.facts(SUGGEST_FACTS, { placeholders: true });
+  const extended = new SelfGraph(graph.store, { namespace: g.namespace, schema: SUGGEST_SCHEMA });
+  return {
+    plain: await g.suggestSchema(),
+    min_count: await g.suggestSchema({ min_count: 2 }),
+    extend: await extended.suggestSchema({ extend: true }),
+    neo4j: toNeo4jOntology(await extended.suggestSchema()),
+    errors: [
+      await errorOf(() => g.suggestSchema({ extend: true })),
+      await errorOf(() => g.suggestSchema({ min_count: 0 })),
+      await errorOf(() => g.suggestSchema({ min_count: "2" as never })),
+      await errorOf(() => g.suggestSchema({ extend: "yes" as never })),
+    ],
+  };
 }
 
 async function vaultNames(graph: SelfGraph): Promise<string[]> {

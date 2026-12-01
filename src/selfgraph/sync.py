@@ -164,6 +164,9 @@ class SyncSelfGraph:
     def namespaces(self):
         return self._run(self._async.namespaces())
 
+    def suggest_schema(self, **kwargs: Any):
+        return self._run(self._async.suggest_schema(**kwargs))
+
     def export_obsidian(self):
         return self._run(self._async.export_obsidian())
 

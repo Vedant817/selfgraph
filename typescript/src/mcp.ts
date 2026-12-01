@@ -223,6 +223,23 @@ export const TOOLS: Tool[] = [
     },
   }),
   tool({
+    name: "suggest_schema",
+    description:
+      "Suggest a schema from what the namespace stores: each entity type with its property names, inferred types, " +
+      "and required flags, and each relation type with the from and to types seen. Placeholders are left out. extend " +
+      "returns only what the active schema does not declare yet (new types, relation types, endpoint types, properties). " +
+      'min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema.',
+    input: {
+      extend: z.boolean().default(false),
+      min_count: z.number().int().min(1).default(1),
+      format: z.enum(["selfgraph", "neo4j"]).default("selfgraph"),
+    },
+    run: async (g, a) => {
+      const suggested = await g.suggestSchema({ extend: a.extend, min_count: a.min_count });
+      return a.format === "neo4j" ? toNeo4jOntology(suggested) : suggested;
+    },
+  }),
+  tool({
     name: "list_namespaces",
     description:
       "List the namespaces in the store that hold data, each a separate graph, with its entity and current relation " +
@@ -1031,6 +1048,7 @@ type ToolAnnotations = { readOnlyHint: true } | { destructiveHint: boolean; idem
 
 const READ_ONLY = [
   "get_schema",
+  "suggest_schema",
   "graph_diff",
   "retrieve",
   "find_entities",

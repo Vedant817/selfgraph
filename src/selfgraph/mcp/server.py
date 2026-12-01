@@ -283,6 +283,18 @@ async def get_schema(format: Literal["selfgraph", "neo4j", "ossie"] = "selfgraph
     return to_jsonable(g.schema)
 
 
+async def suggest_schema(
+    extend: bool = False, min_count: PositiveInteger = 1, format: Literal["selfgraph", "neo4j"] = "selfgraph"
+) -> dict[str, Any]:
+    """Suggest a schema from what the namespace stores: each entity type with its property names, inferred types,
+    and required flags, and each relation type with the from and to types seen. Placeholders are left out. extend
+    returns only what the active schema does not declare yet (new types, relation types, endpoint types, properties).
+    min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema."""
+    g = await _graph_handle()
+    schema = await g.suggest_schema(extend=extend, min_count=min_count)
+    return schema.to_neo4j_ontology() if format == "neo4j" else to_jsonable(schema)
+
+
 async def list_namespaces() -> dict[str, Any]:
     """List the namespaces in the store that hold data, each a separate graph, with its entity and current relation
     counts. active is the namespace the other tools read and write; use_namespace switches it."""
@@ -1062,6 +1074,7 @@ TOOLS = [
     check_readiness,
     check_answerable,
     get_schema,
+    suggest_schema,
     list_namespaces,
     use_namespace,
     insert_text,
@@ -1113,6 +1126,7 @@ _READ_ONLY = frozenset(
     {
         "graph_diff",
         "get_schema",
+        "suggest_schema",
         "retrieve",
         "find_entities",
         "neighbors",

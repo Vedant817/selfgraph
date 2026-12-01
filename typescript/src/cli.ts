@@ -1260,7 +1260,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description(
       "schema: print the active schema (--schema FILE), or null\n" +
         "schema import [--from neo4j] FILE: convert a Neo4j graph schema\n" +
-        "schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology",
+        "schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology\n" +
+        "schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types",
     )
     .action((_o, cmd) =>
       emit(cmd, async (g) => {
@@ -1306,6 +1307,23 @@ export function buildParser(): Command<[], GlobalOptions> {
         if (g.schema === null)
           throw new ValidationError(`no schema to export; ${NO_SCHEMA}`, { code: "schema_required" });
         return o.to === "ossie" ? toOssie(g.schema) : toNeo4jOntology(g.schema);
+      }),
+    );
+  schema
+    .command("suggest")
+    .description("suggest a schema from the types, properties, and endpoints stored")
+    .option("--extend", "print only what the active schema (--schema) lacks")
+    .option("--min-count <n>", "fewest items a type or property needs (default 1)", intArg("--min-count"), 1)
+    .addOption(
+      new Option("--format <format>", "the output format")
+        .choices(["selfgraph", "neo4j"])
+        .argParser(choiceArg("--format", ["selfgraph", "neo4j"]))
+        .default("selfgraph"),
+    )
+    .action((o, cmd) =>
+      emit(cmd, async (g) => {
+        const suggested = await g.suggestSchema({ extend: o.extend === true, min_count: o.minCount });
+        return o.format === "neo4j" ? toNeo4jOntology(suggested) : suggested;
       }),
     );
   program

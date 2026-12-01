@@ -1381,6 +1381,32 @@ EXPORT_LATER = {
         {"from_entity": "person:dee", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"},
     ],
 }
+SUGGEST_FACTS = {
+    "entities": [
+        {"type": "person", "name": "Ann", "properties": {"age": 30, "born": "1990-01-02", "tags": ["a"], "é": 1}},
+        {"type": "Person", "name": "Bob", "properties": {"age": 30.5, "born": "long ago", "tags": {"k": True}}},
+        {"type": "Person", "name": "Cy", "properties": {"age": 41, "born": "1985-03-04", "active": True, "nick": None}},
+        {"type": "org", "name": "Acme", "properties": {"founded": "2001-02-03T04:05:06Z"}},
+        {"type": "Widget", "name": "W"},
+    ],
+    "relations": [
+        {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "org:acme", "properties": {"since": 2020}},
+        {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "org:acme", "properties": {"since": 2021.5}},
+        {"from_entity": "person:bob", "type": "KNOWS", "to_entity": "ghost:x"},
+        {"from_entity": "widget:w", "type": "PART_OF", "to_entity": "org:acme"},
+    ],
+}
+SUGGEST_SCHEMA = {
+    "entities": [
+        {"name": "Agent", "properties": [{"name": "born", "type": "datetime"}]},
+        {"name": "Person", "parent": "Agent", "aliases": ["human"], "properties": [{"name": "age", "type": "float"}]},
+        {"name": "Company", "aliases": ["org"]},
+    ],
+    "relations": [
+        {"type": "WORKS_AT", "from": {"types": ["Agent"]}, "to": {"types": ["org"]}, "properties": [{"name": "since"}]},
+        {"type": "part of", "from": {"types": ["human"]}},
+    ],
+}
 
 ZOE = ids.entity_id("Person", "Zoë Ångström")
 
@@ -2643,6 +2669,7 @@ async def write(graph):
     out["retrieval_property_order"] = (await property_order.retrieve("Ada")).context
     out["vault_names"] = await vault_names(graph)
     out["export_facts"] = await export_round_trip(graph)
+    out["suggest_schema"] = await suggested_schemas(graph)
     try:
         await graph.insert.facts(
             {
@@ -3837,6 +3864,31 @@ async def export_round_trip(graph):
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
     return {"first": first, "second": await back.export_facts()}
+
+
+async def suggested_schemas(graph):
+    """Suggest schemas from case-split types, mixed values, a placeholder, and a schema to extend, and bad options.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each suggestion and each error's fields.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_suggest")
+    await g.insert.facts(SUGGEST_FACTS, placeholders=True)
+    extended = SelfGraph(store=graph.store, namespace=g.namespace, schema=SUGGEST_SCHEMA)
+    return to_jsonable(
+        {
+            "plain": await g.suggest_schema(),
+            "min_count": await g.suggest_schema(min_count=2),
+            "extend": await extended.suggest_schema(extend=True),
+            "neo4j": (await extended.suggest_schema()).to_neo4j_ontology(),
+            "errors": [
+                await error_of(g.suggest_schema(extend=True)),
+                await error_of(g.suggest_schema(min_count=0)),
+                await error_of(g.suggest_schema(min_count="2")),
+                await error_of(g.suggest_schema(extend="yes")),
+            ],
+        }
+    )
 
 
 async def vault_names(graph):
