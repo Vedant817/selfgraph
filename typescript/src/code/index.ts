@@ -20,8 +20,9 @@ import { checkOptions, keyHint, keysOf, requireBool, typeName } from "../validat
 import { assignIds, type FileFacts, fileFacts } from "./facts.js";
 import { checkRoots, limitsOf, walk } from "./files.js";
 import { LANGUAGES } from "./languages.js";
-import type { FileModel } from "./model.js";
+import type { FileModel, ResolvedEdge } from "./model.js";
 import { available, parseFile } from "./parse.js";
+import { resolve } from "./resolve.js";
 
 export interface CodeIndexOptions {
   languages?: readonly string[] | null;
@@ -58,6 +59,8 @@ export class Code {
 
   /**
    * Index source code into the graph: files, declarations, module references, and call sites, with evidence.
+   *
+   * A call whose target its scopes determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type.
    *
    * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots). A file whose facts and text are unchanged since the last run costs no write. A changed file replaces its source, so what it no longer states is retired. The project is never run, built, or installed.
    *
@@ -99,8 +102,11 @@ export class Code {
       models.push(model);
       notices.push(...model.notices);
     }
-    assignIds({ roots: real, names: prefixes, files: models });
-    const facts = models.map((model) => [model, fileFacts(model, [])] as const);
+    const project = { roots: real, names: prefixes, files: models };
+    assignIds(project);
+    const edges = new Map<string, ResolvedEdge[]>();
+    for (const edge of resolve(project)) edges.set(edge.source_id, [...(edges.get(edge.source_id) ?? []), edge]);
+    const facts = models.map((model) => [model, fileFacts(model, edges.get(model.source.source_id) ?? [])] as const);
     for (const kind of ["entities", "relations"] as const) {
       const bound = bounds[kind];
       if (facts.reduce((sum, [, f]) => sum + f[kind].length, 0) > bound) {

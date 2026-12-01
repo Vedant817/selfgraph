@@ -25,8 +25,9 @@ from ..models import (
 from ._facts import assign_ids, file_facts
 from ._files import check_limits, check_roots, walk
 from ._languages import LANGUAGES
-from ._model import FileModel, ProjectModel, SourceFile
+from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
+from ._resolve import resolve
 
 if TYPE_CHECKING:
     from ..client import SelfGraph
@@ -85,6 +86,9 @@ class Code:
     ) -> CodeIndexResult:
         """Index source code into the graph: files, declarations, module references, and call sites, with evidence.
 
+        A call whose target its scopes determine also links the caller to that declaration with CALLS, or CONSTRUCTS
+        for a type.
+
         Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when
         there are several roots). A file whose facts and text are unchanged since the last run costs no write. A
         changed file replaces its source, so what it no longer states is retired. The project is never run, built, or
@@ -128,8 +132,12 @@ class Code:
             else:
                 models.append(model)
                 notices.extend(model.notices)
-        assign_ids(ProjectModel(roots=real, names=prefixes, files=models))
-        facts = [(model, file_facts(model, [])) for model in models]
+        project = ProjectModel(roots=real, names=prefixes, files=models)
+        assign_ids(project)
+        edges: dict[str, list[ResolvedEdge]] = {}
+        for edge in await asyncio.to_thread(resolve, project):
+            edges.setdefault(edge.source_id, []).append(edge)
+        facts = [(model, file_facts(model, edges.get(model.source.source_id, []))) for model in models]
         for kind, bound in (("entities", bounds.entities), ("relations", bounds.relations)):
             if sum(len(f[kind]) for _, f in facts) > bound:
                 raise ValidationError(

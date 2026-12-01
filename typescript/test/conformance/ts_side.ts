@@ -1340,16 +1340,18 @@ export async function codeFacts(): Promise<FileFacts[]> {
 }
 
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));
+export const RESOLVE_FIXTURE = `${CODE_FIXTURE}-resolve`;
 
 /**
- * Index the code fixture twice and read back both results, the languages, every entity, and every relation with evidence.
+ * Index a code fixture twice and read back both results, the languages, every entity, and every relation with evidence.
  *
  * @param graph (SelfGraph): the graph, in a fresh namespace.
+ * @param fixture (string): the fixture folder.
  * @return (Promise<unknown>): the index result, the second run's result, the languages it parsed, and the stored graph.
  */
-export async function codeGraph(graph: SelfGraph): Promise<unknown> {
-  const result = await graph.code.index(CODE_FIXTURE);
-  const second = await graph.code.index(CODE_FIXTURE);
+export async function codeGraph(graph: SelfGraph, fixture = CODE_FIXTURE): Promise<unknown> {
+  const result = await graph.code.index(fixture);
+  const second = await graph.code.index(fixture);
   const byId = (a: { id: string }, b: { id: string }) => comparePy(a.id, b.id);
   const entities = (await collect(graph.entities.iterate())).sort(byId);
   const rows: unknown[] = [];
