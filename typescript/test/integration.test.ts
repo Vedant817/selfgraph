@@ -88,6 +88,28 @@ function suite(spec: StoreSpec) {
   const ns = uniqueNs(`ts_${spec.name}`);
   const fresh = freshGraphs(spec, "fresh");
 
+  it("lists each namespace with its entity and current relation counts", async () => {
+    const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => new SelfGraph(graph.store, { namespace: `${ns}_list_${x}` }));
+    await a!.insert.facts({
+      entities: [
+        { name: "A", type: "T", id: "t:a" },
+        { name: "B", type: "T", id: "t:b" },
+      ],
+      relations: [{ id: "relation:ab", from_entity: "t:a", type: "KNOWS", to_entity: "t:b" }],
+    });
+    await a!.relations.update("relation:ab", { set_properties: { w: 1 } });
+    await b!.entities.create("Solo", "Person");
+    await c!.decisions.create("Only a decision");
+    const listed = await d!.namespaces();
+    expect(listed.filter((n) => n.namespace.startsWith(`${ns}_list_`))).toEqual([
+      { namespace: a!.namespace, entities: 2, relations: 1 },
+      { namespace: b!.namespace, entities: 1, relations: 0 },
+      { namespace: c!.namespace, entities: 0, relations: 0 },
+    ]);
+    const names = listed.map((n) => n.namespace);
+    expect(names).toEqual([...names].sort());
+  });
+
   it("rejects a blank external id value so unrelated entities never merge", async () => {
     const g = fresh();
     const ann = await g.entities.create("Ann Lee", "Person");

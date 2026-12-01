@@ -5,7 +5,17 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
-from helpers import AB_FACTS, HYDRADB, KUZU, RAW_CYPHER, error_links, mcp_session, preference_update_recorder, run
+from helpers import (
+    AB_FACTS,
+    HYDRADB,
+    KUZU,
+    RAW_CYPHER,
+    error_links,
+    mcp_session,
+    preference_update_recorder,
+    run,
+    unique_ns,
+)
 
 import selfgraph
 import selfgraph.mcp.server as srv
@@ -35,6 +45,47 @@ def tool_failure(server, tool, args):
 def server():
     with mcp_session():
         yield srv.build_server()
+
+
+def test_namespace_tools_list_switch_and_scope_every_tool():
+    with mcp_session(prefix="ns-first"):
+        first = run(srv.list_namespaces())["active"]
+        second = unique_ns("ns-second")
+        run(srv.insert_facts(AB_FACTS))
+        store = srv._graph.store
+        switched = run(srv.use_namespace(second))
+        assert switched == {"namespace": second, "previous": first, "entities": 0, "relations": 0, "empty": True}
+        assert srv._graph.store is store
+        assert run(srv.list_entities())["items"] == []
+        assert run(srv.get_relation("relation:ab")) is None
+        run(srv.create_entity("Solo", "Person"))
+        assert run(srv.check_readiness())["namespace"] == second
+        listed = run(srv.list_namespaces())
+        assert listed["active"] == second
+        counts = {n["namespace"]: (n["entities"], n["relations"]) for n in listed["namespaces"]}
+        assert (counts[first], counts[second]) == ((2, 1), (1, 0))
+        run(srv.close())
+        assert [e["id"] for e in run(srv.list_entities())["items"]] == ["person:solo"]
+        back = run(srv.use_namespace(first))
+        assert back == {"namespace": first, "previous": second, "entities": 2, "relations": 1, "empty": False}
+        assert sorted(e["id"] for e in run(srv.list_entities())["items"]) == ["t:a", "t:b"]
+        for bad, message in ((" x", "cannot start or end with whitespace"), ("", "cannot be empty")):
+            with pytest.raises(ValidationError, match=f"^namespace {message}$"):
+                run(srv.use_namespace(bad))
+        assert run(srv.list_namespaces())["active"] == first
+
+
+@needs_mcp
+def test_namespace_tools_through_the_server(server):
+    assert (
+        tool_failure(server, "use_namespace", {"namespace": 5})["error"]
+        == "invalid arguments: namespace: expected string"
+    )
+    assert tool_failure(server, "use_namespace", {"namespace": " x"})["code"] == "invalid_argument"
+    target = unique_ns("ns-server")
+    result = run(server.call_tool("use_namespace", {"namespace": target}))
+    assert result.structured_content["empty"] is True
+    assert run(server.call_tool("list_namespaces", {})).structured_content["active"] == target
 
 
 def test_tools_build_and_read_graph():
@@ -255,7 +306,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 42
+    assert len(names) == len(TOOL_NAMES) == 44
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -275,6 +326,8 @@ def test_server_metadata_tools_and_annotations(server):
         assert tools[name]["destructiveHint"] is True and tools[name]["idempotentHint"] is True
     assert tools["create_entity"]["destructiveHint"] is False and tools["create_entity"]["idempotentHint"] is False
     assert tools["insert_facts"]["idempotentHint"] is True
+    assert tools["list_namespaces"]["readOnlyHint"] is True
+    assert tools["use_namespace"]["destructiveHint"] is False and tools["use_namespace"]["idempotentHint"] is True
     assert "case or spacing" in srv.update_entity.__doc__
 
 

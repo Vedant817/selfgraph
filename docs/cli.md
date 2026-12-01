@@ -74,6 +74,7 @@ settings from the environment are ignored silently.
 | `install` | Adds the MCP server to an agent's config. See [`install`](#install). |
 | `schema` | Prints the active schema, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
 | `readiness` | Prints whether the store is reachable and the namespace holds data, with counts and lint ([readiness](trust.md#readiness)). |
+| `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its entity and current relation counts. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
 | `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
 | `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault, overwriting notes of the same name ([Export to Obsidian](retrieval.md#export-to-obsidian)). |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
@@ -324,6 +325,7 @@ methods (`runCypher`) and options in a trailing object
 | `relations.evidence` | `relation evidence` | `relation_evidence` |
 | `relations.certify(id, by=)`, `uncertify(id)` | `relation certify ID --by NAME`, `relation uncertify ID` | `certify_relation` `id`, `by`; `uncertify_relation` |
 | `readiness()`, `check_answerable(question, terms=)` | `readiness`, `check-answerable QUESTION --term T` | `check_readiness`, `check_answerable` |
+| `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
 | `insert.sync(sources, remove_missing=)` | `sync DIR --remove-missing` (reads the files) | none |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |

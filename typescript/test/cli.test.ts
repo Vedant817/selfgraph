@@ -61,6 +61,19 @@ describe("built CLI against Kuzu", () => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
 
+  it("lists the namespaces that hold data, with counts and the active one", () => {
+    seed(["--namespace", "cli_ns_a"], "Ann", "Bob");
+    seed(["--namespace", "cli_ns_b"], "Cy");
+    const listed = cli([...kuzu, "--namespace", "cli_ns_new", "namespaces"]);
+    expect(listed.code).toBe(0);
+    const out = listed.out as { active: string; namespaces: { namespace: string }[] };
+    expect(out.active).toBe("cli_ns_new");
+    expect(out.namespaces.filter((n) => n.namespace.startsWith("cli_ns_"))).toEqual([
+      { namespace: "cli_ns_a", entities: 2, relations: 0 },
+      { namespace: "cli_ns_b", entities: 1, relations: 0 },
+    ]);
+  });
+
   it("inserts facts with placeholders and lists them", () => {
     const ns = ["--namespace", "cli_placeholders"];
     const path = join(dir, "placeholders.json");

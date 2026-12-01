@@ -81,6 +81,7 @@ __all__ = [
     "ignored_settings",
     "cypher_names",
     "checked_cypher",
+    "namespace_listing",
 ]
 
 _log = logging.getLogger("selfgraph")
@@ -670,15 +671,17 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     return replace(settings, schema=schema, instructions=instructions, prompts=prompts)
 
 
-def build_graph(settings: GraphSettings) -> SelfGraph:
-    """Construct a SelfGraph from settings, closing the store when a later step fails; does not call initialize.
+def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> SelfGraph:
+    """Construct a SelfGraph from settings, closing a store it opened when a later step fails; does not call initialize.
 
     @param settings (GraphSettings): the resolved store, LLM, and schema configuration.
+    @param store (GraphStore | None): an open store to reuse instead of opening one from the settings.
     @return (SelfGraph): the constructed graph.
     """
     settings = check_settings(settings)
     namespace = "default" if settings.namespace is None else settings.namespace
-    store = _build_store(settings)
+    owned = store is None
+    store = _build_store(settings) if store is None else store
     try:
         return SelfGraph(
             store=store,
@@ -694,7 +697,8 @@ def build_graph(settings: GraphSettings) -> SelfGraph:
             max_tier=settings.max_tier or "max",
         )
     except BaseException:
-        _close_unused(store)
+        if owned:
+            _close_unused(store)
         raise
 
 
@@ -717,6 +721,15 @@ def _close_unused(store: GraphStore) -> None:
     closing = threading.Thread(target=close, name="selfgraph-close-store")
     closing.start()
     closing.join()
+
+
+async def namespace_listing(graph: SelfGraph) -> dict[str, Any]:
+    """The namespaces of the graph's store with their counts, and the one the graph reads and writes.
+
+    @param graph (SelfGraph): the graph.
+    @return (dict[str, Any]): active, the graph's namespace, and namespaces, the store's non-empty ones.
+    """
+    return {"active": graph.namespace, "namespaces": to_jsonable(await graph.namespaces())}
 
 
 async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | None:

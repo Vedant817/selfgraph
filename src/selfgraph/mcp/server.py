@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, StrictBool, create_model
@@ -16,7 +17,7 @@ from pydantic_core import core_schema
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
-from ..ids import MAX_SAFE_INTEGER, type_name
+from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
 from ..models import Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT
@@ -30,6 +31,7 @@ from ..runtime import (
     check_settings,
     checked_cypher,
     current_relation,
+    namespace_listing,
     parse_time,
     present,
     require_changes,
@@ -276,6 +278,32 @@ async def get_schema(format: Literal["selfgraph", "neo4j", "ossie"] = "selfgraph
     if format == "ossie" and g.schema is not None:
         return g.schema.to_ossie()
     return to_jsonable(g.schema)
+
+
+async def list_namespaces() -> dict[str, Any]:
+    """List the namespaces in the store that hold data, each a separate graph, with its entity and current relation
+    counts. active is the namespace the other tools read and write; use_namespace switches it."""
+    return await namespace_listing(await _graph_handle())
+
+
+async def use_namespace(namespace: str) -> dict[str, Any]:
+    """Switch the namespace every other tool reads and writes for the rest of the session, on the same store
+    connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns the
+    namespace, the previous one, and its entity and current relation counts."""
+    global _graph, _settings
+    _require_namespace(namespace)
+    g = await _graph_handle()
+    settings = replace(_settings or settings_from_env(), namespace=namespace)
+    switched = build_graph(settings, store=g.store)
+    _graph, _settings = switched, settings
+    held = {n.namespace: n for n in await switched.namespaces()}.get(namespace)
+    return {
+        "namespace": namespace,
+        "previous": g.namespace,
+        "entities": held.entities if held else 0,
+        "relations": held.relations if held else 0,
+        "empty": held is None,
+    }
 
 
 async def check_readiness() -> dict[str, Any]:
@@ -985,6 +1013,8 @@ TOOLS = [
     check_readiness,
     check_answerable,
     get_schema,
+    list_namespaces,
+    use_namespace,
     insert_text,
     insert_facts,
     create_entity,
@@ -1045,7 +1075,14 @@ _READ_ONLY = frozenset(
 )
 _DESTRUCTIVE = frozenset({"maintenance_prune", "maintenance_dedupe_relations"})
 _IDEMPOTENT = frozenset(
-    {"insert_facts", "maintenance_prune", "maintenance_dedupe_relations", "certify_relation", "uncertify_relation"}
+    {
+        "insert_facts",
+        "maintenance_prune",
+        "maintenance_dedupe_relations",
+        "certify_relation",
+        "uncertify_relation",
+        "use_namespace",
+    }
 )
 INSTRUCTIONS = (
     "SelfGraph is a knowledge graph built from text. To answer from it: call check_readiness once to confirm the "

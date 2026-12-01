@@ -44,6 +44,10 @@ export interface MatchEdgesOptions {
   id_gt?: string | null;
 }
 
+export interface CountEdgesOptions {
+  current_only?: boolean;
+}
+
 export interface LLMClient {
   /**
    * Return structured output for one prompt. Extraction calls this once per pass for each chunk (entities, relations, preferences, decisions), each with a different output schema, so the reply must match the schema it is given; a mismatch throws ExtractionError naming the pass.
@@ -110,6 +114,13 @@ export interface GraphPrimitives {
   upsertNewNodes?(ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions): Promise<void>;
   removeNodeLabel(ns: string, label: string, id: string, dropLabel: string): Promise<void>;
   matchNodes(ns: string, label: string, options?: MatchNodesOptions): Promise<Props[]>;
+  /**
+   * Count the nodes of a label in each namespace.
+   *
+   * @param label (string): the node label.
+   * @return (Map<string, number>): the count per namespace, for namespaces holding any.
+   */
+  countNodesByNs(label: string): Promise<Map<string, number>>;
   deleteNode(ns: string, label: string, id: string): Promise<void>;
   /**
    * Detach-delete many nodes of a label by id; unknown ids are skipped.
@@ -151,6 +162,15 @@ export interface GraphPrimitives {
   updateCurrentEdge(ns: string, id: string, props: Props): Promise<void>;
   deleteEdges(ns: string, id: string): Promise<number>;
   matchEdges(ns: string, options: MatchEdgesOptions): Promise<EdgeRow[]>;
+  /**
+   * Count the edges between two node labels in each namespace.
+   *
+   * @param fromLabel (string): the source node label.
+   * @param toLabel (string): the destination node label.
+   * @param options (CountEdgesOptions): current_only counts only current versions.
+   * @return (Map<string, number>): the count per namespace, for namespaces holding any.
+   */
+  countEdgesByNs(fromLabel: string, toLabel: string, options?: CountEdgesOptions): Promise<Map<string, number>>;
   childNodes(ns: string, parentLabel: string, parentId: string, edgeType: string, childLabel: string): Promise<Props[]>;
   deleteEdgesTouchingByType(ns: string, label: string, id: string, type: string): Promise<void>;
   /**

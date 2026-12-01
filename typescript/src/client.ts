@@ -20,6 +20,7 @@ import {
   type GraphDiff,
   type JsonValue,
   type LintIssue,
+  type NamespaceInfo,
   type NeighborsResult,
   type PathResult,
   type Readiness,
@@ -398,6 +399,17 @@ export class SelfGraph {
   }
 
   /**
+   * List every namespace in the store that holds entities, sources, or decisions, not only this graph's.
+   *
+   * Each one carries its entity and current relation counts, read with a few count queries rather than a read of every item. A namespace with nothing stored is not listed.
+   *
+   * @return (NamespaceInfo[]): the namespaces in name order.
+   */
+  async namespaces(): Promise<NamespaceInfo[]> {
+    return this.graph.read((store) => ops.listNamespaces(store));
+  }
+
+  /**
    * Render the namespace as an Obsidian vault: a note per entity with its links, and a note per decision.
    *
    * Only current relations and preferences are written. Nothing is written to disk; the CLI's export obsidian command writes the notes to a folder.
@@ -417,15 +429,16 @@ export class SelfGraph {
 }
 
 /**
- * Construct a SelfGraph from settings, closing the store when a later step fails; does not initialize the store.
+ * Construct a SelfGraph from settings, closing a store it opened when a later step fails; does not initialize the store.
  *
  * @param value (GraphSettings): the resolved store, LLM, and schema configuration.
+ * @param reuse (GraphStore | null): an open store to reuse instead of opening one from the settings.
  * @return (SelfGraph): the constructed graph.
  */
-export function buildGraph(value: GraphSettings): SelfGraph {
+export function buildGraph(value: GraphSettings, reuse: GraphStore | null = null): SelfGraph {
   const settings = checkSettings(value);
   const namespace = settings.namespace ?? DEFAULT_SETTINGS.namespace;
-  const store = buildStore(settings);
+  const store = reuse ?? buildStore(settings);
   try {
     return new SelfGraph(store, {
       llm: buildLlm(settings),
@@ -440,7 +453,7 @@ export function buildGraph(value: GraphSettings): SelfGraph {
       max_tier: (settings.max_tier || "max") as Level,
     });
   } catch (error) {
-    store.close?.().catch(() => undefined);
+    if (reuse === null) store.close?.().catch(() => undefined);
     throw error;
   }
 }
