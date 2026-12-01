@@ -1,4 +1,4 @@
-import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,6 +70,64 @@ const HERITAGE =
   "class Disk extends Base implements Store {\n  open(): void {\n    super.open();\n  }\n\n" +
   "  close(): void {\n    super.close();\n  }\n}\n\nclass Memory implements Store {\n  constructor() {\n" +
   "    super();\n  }\n\n  open(): void {}\n\n  close(): void {}\n}\n";
+const LANGUAGES = [
+  ["CALLS", "function:ts/app.ts:main", "method:ts/lib/widget.ts:widget.render", "member"],
+  ["CALLS", "method:py/inherit/dog.py:dog.__init__", "method:py/inherit/base.py:animal.__init__", "member"],
+  ["IMPORTS", "file:ts/app.ts", "file:ts/lib/index.ts", "path"],
+  ["IMPORTS", "file:go/app/b.go", "file:go/util/util.go", "path"],
+  ["CALLS", "function:go/app/b.go:main", "function:go/app/a.go:helper", "scope"],
+  ["CONSTRUCTS", "function:go/app/b.go:main", "struct:go/app/a.go:widget", "scope"],
+  ["CALLS", "function:go/app/b.go:use", "method:go/app/a.go:widget.run", "member"],
+  ["CALLS", "method:go/app/b.go:server.start", "method:go/util/util.go:store.save", "member"],
+  ["CALLS", "method:go/app/b.go:server.listen", "function:go/util/util.go:newstore", "import"],
+  ["CALLS", "function:rust/src/app.rs:main", "method:rust/src/widget.rs:widget.new", "import"],
+  ["CALLS", "function:rust/src/app.rs:main", "function:rust/src/widget.rs:helper", "import"],
+  ["CALLS", "method:rust/src/widget.rs:widget.draw", "method:rust/src/widget.rs:widget.helper", "member"],
+  ["IMPLEMENTS", "struct:rust/src/widget.rs:widget", "interface:rust/src/widget.rs:draw", "scope"],
+  ["EXTENDS", "class:java/app/service.java:service", "class:java/app/widget.java:widget", "scope"],
+  ["CALLS", "method:java/app/service.java:service.go", "method:java/app/gadget.java:gadget.tick", "member"],
+  ["EXTENDS", "class:ruby/dog.rb:dog", "class:ruby/animal.rb:animal", "scope"],
+  ["CONSTRUCTS", "method:ruby/dog.rb:dog.make", "class:ruby/animal.rb:animal", "scope"],
+  ["CALLS", "method:ruby/dog.rb:dog.bark", "method:ruby/animal.rb:animal.speak", "member"],
+  ["CALLS", "method:kotlin/widget.kt:widget.run", "method:kotlin/widget.kt:widget.render", "member"],
+  ["CALLS", "method:php/widget.php:widget.run", "method:php/widget.php:widget.render", "member"],
+  ["CALLS", "method:cpp/kernel.cu:tensor.size", "method:cpp/kernel.cu:tensor.rows", "member"],
+  ["IMPLEMENTS", "class:csharp/shapes.cs:shapes.square", "interface:csharp/shapes.cs:shapes.ishape", "scope"],
+  ["CALLS", "method:csharp/shapes.cs:shapes.board.total", "method:csharp/shapes.cs:shapes.square.area", "member"],
+];
+const ONE_DEFINITION = [
+  [
+    "ruby",
+    "rb",
+    "class Helper\nend\n",
+    "def run\n  Helper.new\nend\n",
+    "CONSTRUCTS method:one/b.rb:run class:one/a.rb:helper",
+  ],
+  [
+    "c",
+    "c",
+    "int helper(void) { return 1; }\nstatic int hidden(void) { return 2; }\n",
+    "int run(void) { return helper() + hidden(); }\n",
+    "CALLS function:one/b.c:run function:one/a.c:helper",
+  ],
+  [
+    "cpp",
+    "cpp",
+    "int helper() { return 1; }\nstatic int hidden() { return 2; }\n",
+    "int run() { return helper() + hidden(); }\n",
+    "CALLS function:one/b.cpp:run function:one/a.cpp:helper",
+  ],
+  [
+    "php",
+    "php",
+    "<?php\nfunction helper() { return 1; }\n",
+    "<?php\nfunction run() { return helper(); }\n",
+    "CALLS function:one/b.php:run function:one/a.php:helper",
+  ],
+] as const;
+const LUA =
+  "local M = {}\n\nfunction M.helper()\n  return 1\nend\n\nfunction M.twice()\n  return M.helper() * 2\nend\n\n" +
+  "function M:size()\n  return 2\nend\n\nreturn M\n";
 const REFUSED = [
   "function:py/basic/main.py:mystery",
   "function:py/basic/main.py:save_all",
@@ -89,6 +147,18 @@ async function relations(g: SelfGraph): Promise<Relation[]> {
   return out;
 }
 
+/**
+ * List a graph's resolved relations as "TYPE from to resolution" lines.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<string[]>): the lines.
+ */
+async function resolved(g: SelfGraph): Promise<string[]> {
+  return (await relations(g))
+    .filter((r) => "resolution" in r.properties)
+    .map((r) => [r.type, r.from_entity, r.to_entity, r.properties.resolution].join(" "));
+}
+
 describe.skipIf(!available("python") || !available("typescript"))("code call resolution in scope", () => {
   const open = freshGraphs(KUZU_SPEC, "code_scope");
   const dir = tempDir("sg-code-scope-");
@@ -96,6 +166,79 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
   const inline = tempDir("sg-code-members-");
   const heritage = tempDir("sg-code-super-");
   const flow = tempDir("sg-code-flow-");
+  const single = tempDir("sg-code-one-");
+  const configs = tempDir("sg-code-configs-");
+
+  it.skipIf(!ONE_DEFINITION.every(([language]) => available(language)))(
+    "resolves a top-level name across its root only when one file defines it",
+    async () => {
+      for (const [language, ext, definition, caller, edge] of ONE_DEFINITION) {
+        const files = {
+          "one/a": definition,
+          "one/b": caller,
+          "two/a": definition,
+          "two/c": definition,
+          "two/b": caller,
+        };
+        for (const [name, text] of Object.entries({ ...files, "app/b": caller })) {
+          mkdirSync(join(single, language, name, ".."), { recursive: true });
+          writeFileSync(join(single, language, `${name}.${ext}`), text);
+        }
+        const g = open();
+        await g.code.index(["one", "two", "app"].map((root) => join(single, language, root)));
+        expect(await resolved(g)).toEqual([`${edge} scope`]);
+      }
+    },
+  );
+
+  it.skipIf(!["go", "rust", "java", "ruby", "kotlin", "php", "cpp", "c_sharp"].every((l) => available(l)))(
+    "resolves Go, Rust, Java, Ruby, Kotlin, PHP, C++, and C# calls with their project files",
+    async () => {
+      const g = open();
+      await g.code.index(RESOLVE);
+      const lines = await resolved(g);
+      expect(LANGUAGES.filter((e) => !lines.includes(e.join(" ")))).toEqual([]);
+      const keys = lines.map((line) => line.slice(0, line.lastIndexOf(" ")));
+      expect(keys).not.toContain(
+        "CALLS method:java/app/service.java:service.go method:java/app/widget.java:widget.tick",
+      );
+      expect(keys).not.toContain("CALLS function:rust/src/app.rs:main method:rust/src/widget.rs:widget.helper");
+    },
+  );
+
+  it.skipIf(!available("lua"))("resolves package names, tsconfig paths, and Lua tables across files", async () => {
+    const [lib, app] = [join(configs, "lib"), join(configs, "app")];
+    mkdirSync(join(lib, "src"), { recursive: true });
+    mkdirSync(join(app, "ui"), { recursive: true });
+    writeFileSync(
+      join(lib, "package.json"),
+      '{"name": "@acme/web", "main": "dist/index.js", "source": "src/index.ts"}',
+    );
+    writeFileSync(join(lib, "src", "index.ts"), "export function render(): number {\n  return 1;\n}\n");
+    writeFileSync(
+      join(app, "tsconfig.json"),
+      '{\n  // aliases\n  "compilerOptions": {"paths": {"@ui/*": ["ui/*"]},},\n}\n',
+    );
+    writeFileSync(join(app, "ui", "button.ts"), "export function press(): number {\n  return 2;\n}\n");
+    writeFileSync(
+      join(app, "view.ts"),
+      'import { render } from "@acme/web";\nimport { press } from "@ui/button";\n\n' +
+        "export const view = () => render() + press();\n",
+    );
+    writeFileSync(join(app, "util.lua"), LUA);
+    writeFileSync(join(app, "main.lua"), 'local util = require("util")\n\nreturn util.helper() + util.size()\n');
+    const g = open();
+    await g.code.index([app, lib]);
+    expect(await resolved(g)).toEqual(
+      expect.arrayContaining([
+        "CALLS function:app/view.ts:view function:lib/src/index.ts:render import",
+        "CALLS function:app/view.ts:view function:app/ui/button.ts:press import",
+        "CALLS function:app/util.lua:m.twice function:app/util.lua:m.helper scope",
+        "CALLS file:app/main.lua function:app/util.lua:m.helper import",
+        "CALLS file:app/main.lua function:app/util.lua:m:size import",
+      ]),
+    );
+  });
 
   it("resolves receivers through the types that variables, fields, and returns hold", async () => {
     const g = open();

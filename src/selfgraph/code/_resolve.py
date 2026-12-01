@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 from bisect import bisect_right
@@ -8,8 +9,9 @@ from typing import Any
 from ._languages import tables
 from ._model import Binding, Declaration, FileModel, ProjectModel, ResolvedEdge
 
-__all__ = ["clean_type", "resolve"]
+__all__ = ["CONFIG_FILES", "clean_type", "resolve"]
 
+CONFIG_FILES = ("tsconfig.json", "jsconfig.json", "package.json", "go.mod", "Cargo.toml")
 TYPE_KINDS = frozenset({"class", "struct", "interface", "enum", "type"})
 FUNC_KINDS = frozenset({"function", "method"})
 _DEPTH = 6
@@ -98,6 +100,34 @@ def _norm(path: str) -> str:
     return "/".join(parts)
 
 
+def _json(text: str) -> Any:
+    """Parse a JSON file that may hold comments and trailing commas, as tsconfig.json does.
+
+    @param text (str): the file text.
+    @return (Any): the parsed value, or None.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i : j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            i = n if text.find("\n", i) < 0 else text.find("\n", i)
+        elif text.startswith("/*", i):
+            i = n if text.find("*/", i) < 0 else text.find("*/", i) + 2
+        else:
+            out.append(text[i])
+            i += 1
+    try:
+        return json.loads(re.sub(r"(?a),(\s*[}\]])", r"\1", "".join(out)))
+    except ValueError:
+        return None
+
+
 class _Sym:
     def __init__(self, file: _File, decl: Declaration) -> None:
         self.file, self.decl, self.kind, self.name, self.id = file, decl, decl.kind, decl.name, decl.id
@@ -168,6 +198,7 @@ def _innermost(starts: list[int], items: list[Any], offset: int, up: Any) -> Any
 class _Resolver:
     def __init__(self, project: ProjectModel) -> None:
         self.roots = project.roots
+        self.configs = project.configs or [{} for _ in project.roots]
         self.files = [_File(m) for m in sorted(project.files, key=lambda m: m.source.source_id)]
         self.by_path = {(f.root, f.path): f for f in self.files}
         self.cache: dict[Any, Any] = {}
@@ -286,7 +317,8 @@ class _Resolver:
         return parts[0] if f.m.get("local") == "first" else parts[-1]
 
     def _lookup(self, f: _File, offset: int, name: str, types: bool = False) -> tuple[str, Any, str] | None:
-        """Find what a plain name means at an offset, innermost scope first, through the imports that bind it.
+        """Find what a plain name means at an offset, innermost scope first, through the imports that bind it,
+        then the package scope.
 
         @param f (_File): the file.
         @param offset (int): where the name is used.
@@ -316,7 +348,66 @@ class _Resolver:
                 if found is not None and found[0] != "mod":
                     return found[0], found[1], "import"
             scope = scope.parent
+        found = self._package(f, name)
+        return ("sym", found, "scope") if found is not None else None
+
+    def _package(self, f: _File, name: str) -> _Sym | None:
+        """Find a top-level declaration in the files a file includes, or that share its package.
+
+        @param f (_File): the file.
+        @param name (str): the name.
+        @return (_Sym | None): the declaration when exactly one file of the package declares it, else None.
+        """
+        if f.m.get("transitive"):
+            for other in self._reachable(f):
+                hit = self._top_sym(other, name)
+                if hit is not None:
+                    return hit
+        kind = f.r.get("package")
+        if kind not in ("directory", "global"):
+            return None
+        found: list[_Sym] = []
+        for other in self.files:
+            if other is f or other.root != f.root or other.r is not f.r or (kind == "directory" and other.dir != f.dir):
+                continue
+            hit = self._top_sym(other, name)
+            if hit is not None and not hit.decl.signature.startswith("static "):
+                found.append(hit)
+        return found[0] if len(found) == 1 else None
+
+    def _top_sym(self, f: _File, name: str) -> _Sym | None:
+        """The declaration a file binds at its top level under a name.
+
+        @param f (_File): the file.
+        @param name (str): the name.
+        @return (_Sym | None): the declaration, or None.
+        """
+        for kind, value in f.top.names.get(name, []):
+            if kind == "sym":
+                return value
         return None
+
+    def _reachable(self, f: _File) -> list[_File]:
+        """The files a file includes, requires, or imports, directly or through others, nearest first.
+
+        @param f (_File): the file.
+        @return (list[_File]): the files.
+        """
+        key = ("reach", f.sid)
+        if key not in self.cache:
+            out: list[_File] = []
+            frontier = [f]
+            for _ in range(_DEPTH):
+                following = []
+                for current in frontier:
+                    for ref in current.model.modules:
+                        for target in self._files(current, ref.specifier, ref.relative):
+                            if target is not f and target not in out:
+                                out.append(target)
+                                following.append(target)
+                frontier = following
+            self.cache[key] = out
+        return self.cache[key]
 
     def _import(self, f: _File, b: Binding) -> tuple[str, Any] | None:
         """Resolve an import binding to the declaration, variable, or module it names.
@@ -390,7 +481,8 @@ class _Resolver:
         return found[0] if len(found) == 1 else None
 
     def _top(self, m: _File, name: str) -> tuple[str, Any] | None:
-        """What a file's top level binds under a name, including what it imports or re-exports.
+        """What a file's top level binds under a name, including what it imports or re-exports and a returned
+        table's fields.
 
         @param m (_File): the file.
         @param name (str): the name.
@@ -406,6 +498,12 @@ class _Resolver:
         held = [value for kind, value in entries if kind == "var"]
         if held:
             return "var", (m, held)
+        for b in m.model.bindings:
+            if b.kind == "table":
+                for sep in (".", ":"):
+                    hit = self._top_sym(m, b.name + sep + name)
+                    if hit is not None:
+                        return "sym", hit
         for star in m.top.stars:
             hit = self._member(self._import(m, star), name)
             if hit is not None and hit[0] != "mod":
@@ -450,9 +548,9 @@ class _Resolver:
                     bases.append((f.root, place if place is not None else self._anchor(f, where)))
             if "root" in search:
                 bases.extend((i, "") for i in range(len(self.roots)) if i != f.root)
+        candidates = [(root, _norm(f"{base}/{path}")) for root, base in bases] + self._configured(f, text)
         out: list[_File] = []
-        for root, base in bases:
-            full = _norm(f"{base}/{path}")
+        for root, full in candidates:
             if full.startswith(".."):
                 continue
             if m.get("directory"):
@@ -487,6 +585,53 @@ class _Resolver:
             if any((f.root, posixpath.join(base, marker)) in self.by_path for marker in f.m.get("markers", [])):
                 return base
         return ""
+
+    def _configured(self, f: _File, text: str) -> list[tuple[int, str]]:
+        """The paths a module name maps to through the project files the language reads: tsconfig paths and
+        baseUrl, package.json names, the go.mod module path, and the Cargo package name.
+
+        @param f (_File): the file.
+        @param text (str): the module name.
+        @return (list[tuple[int, str]]): (root index, path) pairs to try.
+        """
+        out: list[tuple[int, str]] = []
+        for kind in f.m.get("configs", []):
+            if kind == "tsconfig":
+                config = self.configs[f.root]
+                data = _json(config.get("tsconfig.json") or config.get("jsconfig.json") or "")
+                options = data.get("compilerOptions") if isinstance(data, dict) else None
+                if not isinstance(options, dict):
+                    continue
+                base = options["baseUrl"] if isinstance(options.get("baseUrl"), str) else "."
+                paths = options.get("paths") if isinstance(options.get("paths"), dict) else {}
+                for pattern, targets in paths.items():
+                    head, star, tail = pattern.partition("*")
+                    if text == pattern or (star and text.startswith(head) and text.endswith(tail)):
+                        middle = text[len(head) : len(text) - len(tail)] if star else ""
+                        for target in targets if isinstance(targets, list) else []:
+                            if isinstance(target, str):
+                                out.append((f.root, _norm(f"{base}/{target.replace('*', middle)}")))
+                if "baseUrl" in options:
+                    out.append((f.root, _norm(f"{base}/{text}")))
+                continue
+            for index, config in enumerate(self.configs):
+                if kind == "package.json":
+                    data = _json(config.get("package.json", ""))
+                    name = data.get("name") if isinstance(data, dict) else None
+                    if isinstance(name, str) and name and (text == name or text.startswith(name + "/")):
+                        sub = text[len(name) + 1 :]
+                        entries = [sub, "src/" + sub] if sub else [data.get(k) for k in ("source", "module", "main")]
+                        out.extend((index, _norm(e)) for e in [*entries, "index", "src/index"] if isinstance(e, str))
+                elif kind == "go.mod":
+                    found = re.search(r"(?am)^\s*module\s+(\S+)", config.get("go.mod", ""))
+                    if found and (text == found.group(1) or text.startswith(found.group(1) + "/")):
+                        out.append((index, text[len(found.group(1)) + 1 :]))
+                elif kind == "Cargo.toml":
+                    found = re.search(r'(?am)^\s*name\s*=\s*"([^"]+)"', config.get("Cargo.toml", ""))
+                    head, _, rest = text.partition("::")
+                    if found and found.group(1).replace("-", "_") == head:
+                        out.append((index, _norm("src/" + rest.replace("::", "/"))))
+        return out
 
     def _type(self, f: _File, offset: int, text: str) -> tuple[_Sym, str] | None:
         """Resolve a type name, plain or qualified, written at an offset.
@@ -785,6 +930,39 @@ class _Resolver:
             return "type", current[1]
         return current if current is not None and current[0] != "elems" else None
 
+    def _chain(self, f: _File, offset: int, callee: str, depth: int) -> tuple[_Sym, str] | None:
+        """Resolve a callee whose receiver is another call's result, such as make().render.
+
+        @param f (_File): the file.
+        @param offset (int): where the call is.
+        @param callee (str): the callee as written, with a ")" before its last segments.
+        @param depth (int): the type-flow depth so far.
+        @return (tuple[_Sym, str] | None): the member and "member", or None.
+        """
+        text = _SPACES.sub("", callee)
+        close = text.rfind(")")
+        found = re.match(r"(?a)^(?:\?\.|\.|->|::)(.+)$", text[close + 1 :])
+        if not found or "(" in found.group(1):
+            return None
+        level, start = 0, -1
+        for i in range(close, -1, -1):
+            level += {")": 1, "(": -1}.get(text[i], 0)
+            if level == 0:
+                start = i
+                break
+        inner = text[:start].removesuffix("?.") if start > 0 else ""
+        segs = self._segments(f, found.group(1))
+        if not inner or not segs:
+            return None
+        if inner in f.supers or inner == "super":
+            cls = self._class_at(f, offset)
+            receiver: tuple[str, Any] | None = ("super", cls) if cls is not None else None
+        else:
+            receiver = self._eval(f, offset, "call:" + inner, depth + 1)
+        for seg in segs[:-1]:
+            receiver = self._field(receiver[1], seg, depth + 1) if receiver and receiver[0] == "obj" else None
+        return self._final(f, receiver, segs[-1], "member")
+
     def _final(self, f: _File, receiver: tuple[str, Any] | None, member: str, how: str) -> tuple[_Sym, str] | None:
         """Find the member a call names on its evaluated receiver.
 
@@ -823,6 +1001,11 @@ class _Resolver:
         """
         if depth > _DEPTH:
             return None
+        if ")" in callee:
+            return self._chain(f, offset, callee, depth)
+        top = self._top_sym(f, callee) if not _IDENT.match(callee) else None
+        if top is not None:
+            return top, "scope"
         segs = self._segments(f, callee)
         if not segs:
             return None

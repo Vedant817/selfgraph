@@ -1,7 +1,8 @@
-import { comparePy, cpLen, PY_WS_CLASS, pyStrip } from "../internal/py.js";
+import { comparePy, cpLen, isPlainObject, PY_WS_CLASS, pyStrip } from "../internal/py.js";
 import { type ModuleSpec, type ResolveSpec, tables } from "./languages.js";
 import type { Binding, Declaration, FileModel, ProjectModel, ResolvedEdge } from "./model.js";
 
+export const CONFIG_FILES = ["tsconfig.json", "jsconfig.json", "package.json", "go.mod", "Cargo.toml"] as const;
 const TYPE_KINDS = new Set(["class", "struct", "interface", "enum", "type"]);
 const FUNC_KINDS = new Set(["function", "method"]);
 const DEPTH = 6;
@@ -158,6 +159,38 @@ function partition(text: string, sep: string, last = false): [string, string, st
   return [text.slice(0, at), sep, text.slice(at + sep.length)];
 }
 
+/**
+ * Parse a JSON file that may hold comments and trailing commas, as tsconfig.json does.
+ *
+ * @param text (string): the file text.
+ * @return (unknown): the parsed value, or null.
+ */
+function parseJson(text: string): unknown {
+  const out: string[] = [];
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    if (text[i] === '"') {
+      let j = i + 1;
+      while (j < n && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out.push(text.slice(i, j + 1));
+      i = j + 1;
+    } else if (text.startsWith("//", i)) {
+      i = text.indexOf("\n", i) < 0 ? n : text.indexOf("\n", i);
+    } else if (text.startsWith("/*", i)) {
+      i = text.indexOf("*/", i) < 0 ? n : text.indexOf("*/", i) + 2;
+    } else {
+      out.push(text[i]!);
+      i += 1;
+    }
+  }
+  try {
+    return JSON.parse(out.join("").replace(new RegExp(`,(${WS}*[}\\]])`, "g"), "$1"));
+  } catch {
+    return null;
+  }
+}
+
 class Sym {
   readonly id: string;
   readonly kind: string;
@@ -300,6 +333,7 @@ function same(a: Value, b: Value): boolean {
 
 class Resolver {
   readonly roots: string[];
+  readonly configs: Record<string, string>[];
   readonly files: File[];
   readonly byPath = new Map<string, File>();
   readonly cache = new Map<string, unknown>();
@@ -307,6 +341,7 @@ class Resolver {
 
   constructor(project: ProjectModel) {
     this.roots = project.roots;
+    this.configs = project.configs?.length ? project.configs : project.roots.map(() => ({}));
     this.files = [...project.files]
       .sort((a, b) => comparePy(a.source.source_id, b.source.source_id))
       .map((m) => new File(m));
@@ -433,7 +468,8 @@ class Resolver {
   }
 
   /**
-   * Find what a plain name means at an offset, innermost scope first, through the imports that bind it.
+   * Find what a plain name means at an offset, innermost scope first, through the imports that bind it, then the
+   * package scope.
    *
    * @param f (File): the file.
    * @param offset (number): where the name is used.
@@ -461,7 +497,77 @@ class Resolver {
       }
       scope = scope.parent;
     }
+    const found = this.packageOf(f, name);
+    return found !== null ? ["sym", found, "scope"] : null;
+  }
+
+  /**
+   * Find a top-level declaration in the files a file includes, or that share its package.
+   *
+   * @param f (File): the file.
+   * @param name (string): the name.
+   * @return (Sym | null): the declaration when exactly one file of the package declares it, else null.
+   */
+  packageOf(f: File, name: string): Sym | null {
+    if (f.m.transitive) {
+      for (const other of this.reachable(f)) {
+        const hit = this.topSym(other, name);
+        if (hit !== null) return hit;
+      }
+    }
+    const kind = f.r.package;
+    if (kind !== "directory" && kind !== "global") return null;
+    const found: Sym[] = [];
+    for (const other of this.files) {
+      if (other === f || other.root !== f.root || other.r !== f.r || (kind === "directory" && other.dir !== f.dir)) {
+        continue;
+      }
+      const hit = this.topSym(other, name);
+      if (hit !== null && !hit.decl.signature.startsWith("static ")) found.push(hit);
+    }
+    return found.length === 1 ? found[0]! : null;
+  }
+
+  /**
+   * The declaration a file binds at its top level under a name.
+   *
+   * @param f (File): the file.
+   * @param name (string): the name.
+   * @return (Sym | null): the declaration, or null.
+   */
+  topSym(f: File, name: string): Sym | null {
+    for (const [kind, value] of f.top.names.get(name) ?? []) if (kind === "sym") return value as Sym;
     return null;
+  }
+
+  /**
+   * The files a file includes, requires, or imports, directly or through others, nearest first.
+   *
+   * @param f (File): the file.
+   * @return (File[]): the files.
+   */
+  reachable(f: File): File[] {
+    const key = `reach\0${f.sid}`;
+    if (!this.cache.has(key)) {
+      const out: File[] = [];
+      let frontier = [f];
+      for (let round = 0; round < DEPTH; round++) {
+        const following: File[] = [];
+        for (const current of frontier) {
+          for (const ref of current.model.modules) {
+            for (const target of this.filesOf(current, ref.specifier, ref.relative)) {
+              if (target !== f && !out.includes(target)) {
+                out.push(target);
+                following.push(target);
+              }
+            }
+          }
+        }
+        frontier = following;
+      }
+      this.cache.set(key, out);
+    }
+    return this.cache.get(key) as File[];
   }
 
   /**
@@ -541,7 +647,7 @@ class Resolver {
   }
 
   /**
-   * What a file's top level binds under a name, including what it imports or re-exports.
+   * What a file's top level binds under a name, including what it imports or re-exports and a returned table's fields.
    *
    * @param m (File): the file.
    * @param name (string): the name.
@@ -553,6 +659,13 @@ class Resolver {
     for (const [kind, value] of entries) if (kind === "import") return this.importOf(m, value);
     const held = entries.filter(([kind]) => kind === "var").map(([, value]) => value as Binding);
     if (held.length) return ["var", [m, held]];
+    for (const b of m.model.bindings) {
+      if (b.kind !== "table") continue;
+      for (const sep of [".", ":"]) {
+        const hit = this.topSym(m, b.name + sep + name);
+        if (hit !== null) return ["sym", hit];
+      }
+    }
     for (const star of m.top.stars) {
       const hit = this.member(this.importOf(m, star), name);
       if (hit !== null && hit[0] !== "mod") return hit;
@@ -605,9 +718,12 @@ class Resolver {
         for (let i = 0; i < this.roots.length; i++) if (i !== f.root) bases.push([i, ""]);
       }
     }
+    const candidates: [number, string][] = [
+      ...bases.map(([root, base]): [number, string] => [root, norm(`${base}/${path}`)]),
+      ...this.configured(f, text),
+    ];
     let out: File[] = [];
-    for (const [root, base] of bases) {
-      const full = norm(`${base}/${path}`);
+    for (const [root, full] of candidates) {
       if (full.startsWith("..")) continue;
       if (m.directory) {
         out = this.files.filter((o) => o.root === root && o.dir === full && o.r === f.r);
@@ -649,6 +765,62 @@ class Resolver {
       }
     }
     return "";
+  }
+
+  /**
+   * The paths a module name maps to through the project files the language reads: tsconfig paths and baseUrl,
+   * package.json names, the go.mod module path, and the Cargo package name.
+   *
+   * @param f (File): the file.
+   * @param text (string): the module name.
+   * @return ([number, string][]): (root index, path) pairs to try.
+   */
+  configured(f: File, text: string): [number, string][] {
+    const out: [number, string][] = [];
+    for (const kind of f.m.configs ?? []) {
+      if (kind === "tsconfig") {
+        const config = this.configs[f.root]!;
+        const data = parseJson(config["tsconfig.json"] || config["jsconfig.json"] || "");
+        const options = isPlainObject(data) ? data.compilerOptions : null;
+        if (!isPlainObject(options)) continue;
+        const base = typeof options.baseUrl === "string" ? options.baseUrl : ".";
+        const paths = isPlainObject(options.paths) ? options.paths : {};
+        for (const [pattern, targets] of Object.entries(paths)) {
+          const [head, star, tail] = partition(pattern, "*");
+          if (text === pattern || (star && text.startsWith(head) && text.endsWith(tail))) {
+            const middle = star ? text.slice(head.length, text.length - tail.length) : "";
+            for (const target of Array.isArray(targets) ? targets : []) {
+              if (typeof target === "string") out.push([f.root, norm(`${base}/${target.replaceAll("*", middle)}`)]);
+            }
+          }
+        }
+        if (Object.hasOwn(options, "baseUrl")) out.push([f.root, norm(`${base}/${text}`)]);
+        continue;
+      }
+      this.configs.forEach((config, index) => {
+        if (kind === "package.json") {
+          const data = parseJson(config["package.json"] ?? "");
+          const name = isPlainObject(data) ? data.name : null;
+          if (typeof name === "string" && name && (text === name || text.startsWith(`${name}/`))) {
+            const sub = text.slice(name.length + 1);
+            const entries = sub
+              ? [sub, `src/${sub}`]
+              : ["source", "module", "main"].map((k) => (data as Record<string, unknown>)[k]);
+            for (const e of [...entries, "index", "src/index"]) if (typeof e === "string") out.push([index, norm(e)]);
+          }
+        } else if (kind === "go.mod") {
+          const found = new RegExp(`^${WS}*module${WS}+([^ \\t\\n\\r\\f\\v]+)`, "m").exec(config["go.mod"] ?? "");
+          if (found && (text === found[1] || text.startsWith(`${found[1]}/`)))
+            out.push([index, text.slice(found[1]!.length + 1)]);
+        } else if (kind === "Cargo.toml") {
+          const found = new RegExp(`^${WS}*name${WS}*=${WS}*"([^"]+)"`, "m").exec(config["Cargo.toml"] ?? "");
+          const [head, , rest] = partition(text, "::");
+          if (found && found[1]!.replaceAll("-", "_") === head)
+            out.push([index, norm(`src/${rest.replaceAll("::", "/")}`)]);
+        }
+      });
+    }
+    return out;
   }
 
   /**
@@ -964,6 +1136,46 @@ class Resolver {
   }
 
   /**
+   * Resolve a callee whose receiver is another call's result, such as make().render.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where the call is.
+   * @param callee (string): the callee as written, with a ")" before its last segments.
+   * @param depth (number): the type-flow depth so far.
+   * @return ([Sym, string] | null): the member and "member", or null.
+   */
+  chain(f: File, offset: number, callee: string, depth: number): [Sym, string] | null {
+    const text = callee.replace(SPACES, "");
+    const close = text.lastIndexOf(")");
+    const found = /^(?:\?\.|\.|->|::)(.+)$/.exec(text.slice(close + 1));
+    if (!found || found[1]!.includes("(")) return null;
+    let level = 0;
+    let start = -1;
+    for (let i = close; i >= 0; i--) {
+      level += text[i] === ")" ? 1 : text[i] === "(" ? -1 : 0;
+      if (level === 0) {
+        start = i;
+        break;
+      }
+    }
+    let inner = start > 0 ? text.slice(0, start) : "";
+    if (inner.endsWith("?.")) inner = inner.slice(0, -2);
+    const segs = this.segments(f, found[1]!);
+    if (!inner || !segs.length) return null;
+    let receiver: Value | null;
+    if (f.supers.includes(inner) || inner === "super") {
+      const cls = this.classAt(f, offset);
+      receiver = cls !== null ? ["super", cls] : null;
+    } else {
+      receiver = this.evaluate(f, offset, `call:${inner}`, depth + 1);
+    }
+    for (const seg of segs.slice(0, -1)) {
+      receiver = receiver !== null && receiver[0] === "obj" ? this.field(receiver[1], seg, depth + 1) : null;
+    }
+    return this.final(f, receiver, segs[segs.length - 1]!, "member");
+  }
+
+  /**
    * Find the member a call names on its evaluated receiver.
    *
    * @param f (File): the file.
@@ -1002,6 +1214,9 @@ class Resolver {
    */
   resolveCall(f: File, offset: number, callee: string, depth = 0): [Sym, string] | null {
     if (depth > DEPTH) return null;
+    if (callee.includes(")")) return this.chain(f, offset, callee, depth);
+    const top = !IDENT.test(callee) ? this.topSym(f, callee) : null;
+    if (top !== null) return [top, "scope"];
     const segs = this.segments(f, callee);
     if (!segs.length) return null;
     const cls = this.classAt(f, offset);

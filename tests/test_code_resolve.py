@@ -73,6 +73,65 @@ HERITAGE = (
     "  close(): void {\n    super.close();\n  }\n}\n\nclass Memory implements Store {\n  constructor() {\n"
     "    super();\n  }\n\n  open(): void {}\n\n  close(): void {}\n}\n"
 )
+LANGUAGES = [
+    ("CALLS", "function:ts/app.ts:main", "method:ts/lib/widget.ts:widget.render", "member"),
+    ("CALLS", "method:py/inherit/dog.py:dog.__init__", "method:py/inherit/base.py:animal.__init__", "member"),
+    ("IMPORTS", "file:ts/app.ts", "file:ts/lib/index.ts", "path"),
+    ("IMPORTS", "file:go/app/b.go", "file:go/util/util.go", "path"),
+    ("CALLS", "function:go/app/b.go:main", "function:go/app/a.go:helper", "scope"),
+    ("CONSTRUCTS", "function:go/app/b.go:main", "struct:go/app/a.go:widget", "scope"),
+    ("CALLS", "function:go/app/b.go:use", "method:go/app/a.go:widget.run", "member"),
+    ("CALLS", "method:go/app/b.go:server.start", "method:go/util/util.go:store.save", "member"),
+    ("CALLS", "method:go/app/b.go:server.listen", "function:go/util/util.go:newstore", "import"),
+    ("CALLS", "function:rust/src/app.rs:main", "method:rust/src/widget.rs:widget.new", "import"),
+    ("CALLS", "function:rust/src/app.rs:main", "function:rust/src/widget.rs:helper", "import"),
+    ("CALLS", "method:rust/src/widget.rs:widget.draw", "method:rust/src/widget.rs:widget.helper", "member"),
+    ("IMPLEMENTS", "struct:rust/src/widget.rs:widget", "interface:rust/src/widget.rs:draw", "scope"),
+    ("EXTENDS", "class:java/app/service.java:service", "class:java/app/widget.java:widget", "scope"),
+    ("CALLS", "method:java/app/service.java:service.go", "method:java/app/gadget.java:gadget.tick", "member"),
+    ("EXTENDS", "class:ruby/dog.rb:dog", "class:ruby/animal.rb:animal", "scope"),
+    ("CONSTRUCTS", "method:ruby/dog.rb:dog.make", "class:ruby/animal.rb:animal", "scope"),
+    ("CALLS", "method:ruby/dog.rb:dog.bark", "method:ruby/animal.rb:animal.speak", "member"),
+    ("CALLS", "method:kotlin/widget.kt:widget.run", "method:kotlin/widget.kt:widget.render", "member"),
+    ("CALLS", "method:php/widget.php:widget.run", "method:php/widget.php:widget.render", "member"),
+    ("CALLS", "method:cpp/kernel.cu:tensor.size", "method:cpp/kernel.cu:tensor.rows", "member"),
+    ("IMPLEMENTS", "class:csharp/shapes.cs:shapes.square", "interface:csharp/shapes.cs:shapes.ishape", "scope"),
+    ("CALLS", "method:csharp/shapes.cs:shapes.board.total", "method:csharp/shapes.cs:shapes.square.area", "member"),
+]
+ONE_DEFINITION = [
+    (
+        "ruby",
+        "rb",
+        "class Helper\nend\n",
+        "def run\n  Helper.new\nend\n",
+        "CONSTRUCTS method:one/b.rb:run class:one/a.rb:helper",
+    ),
+    (
+        "c",
+        "c",
+        "int helper(void) { return 1; }\nstatic int hidden(void) { return 2; }\n",
+        "int run(void) { return helper() + hidden(); }\n",
+        "CALLS function:one/b.c:run function:one/a.c:helper",
+    ),
+    (
+        "cpp",
+        "cpp",
+        "int helper() { return 1; }\nstatic int hidden() { return 2; }\n",
+        "int run() { return helper() + hidden(); }\n",
+        "CALLS function:one/b.cpp:run function:one/a.cpp:helper",
+    ),
+    (
+        "php",
+        "php",
+        "<?php\nfunction helper() { return 1; }\n",
+        "<?php\nfunction run() { return helper(); }\n",
+        "CALLS function:one/b.php:run function:one/a.php:helper",
+    ),
+]
+LUA = (
+    "local M = {}\n\nfunction M.helper()\n  return 1\nend\n\nfunction M.twice()\n  return M.helper() * 2\nend\n\n"
+    "function M:size()\n  return 2\nend\n\nreturn M\n"
+)
 REFUSED = [
     "function:py/basic/main.py:mystery",
     "function:py/basic/main.py:save_all",
@@ -92,6 +151,78 @@ def relations(g) -> list:
         return [r async for r in g.relations.iterate()]
 
     return run(collect())
+
+
+def resolved(g) -> set[str]:
+    """List a graph's resolved relations as "TYPE from to resolution" lines.
+
+    @param g (SelfGraph): the graph.
+    @return (set[str]): the lines.
+    """
+    rows = relations(g)
+    return {
+        " ".join((r.type, r.from_entity, r.to_entity, r.properties["resolution"]))
+        for r in rows
+        if "resolution" in r.properties
+    }
+
+
+@pytest.mark.parametrize(("language", "ext", "definition", "caller", "edge"), ONE_DEFINITION)
+def test_a_top_level_name_resolves_across_its_root_only_when_one_file_defines_it(
+    tmp_path, language, ext, definition, caller, edge
+):
+    pytest.importorskip(f"tree_sitter_{language}")
+    files = {"one/a": definition, "one/b": caller, "two/a": definition, "two/c": definition, "two/b": caller}
+    for name, text in {**files, "app/b": caller}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / f"{name}.{ext}").write_text(text, "utf-8")
+    g = fresh_graph(f"code-one-definition-{language}")
+    run(g.code.index([str(tmp_path / root) for root in ("one", "two", "app")]))
+    assert resolved(g) == {edge + " scope"}
+
+
+def test_go_rust_java_ruby_kotlin_php_cpp_and_csharp_calls_resolve_with_project_files():
+    for grammar in ("go", "rust", "java", "ruby", "kotlin", "php", "cpp", "c_sharp"):
+        pytest.importorskip(f"tree_sitter_{grammar}")
+    g = fresh_graph("code-languages")
+    run(g.code.index(str(RESOLVE)))
+    lines = resolved(g)
+    assert [e for e in LANGUAGES if " ".join(e) not in lines] == []
+    assert not {line.rsplit(" ", 1)[0] for line in lines} & {
+        "CALLS method:java/app/service.java:service.go method:java/app/widget.java:widget.tick",
+        "CALLS function:rust/src/app.rs:main method:rust/src/widget.rs:widget.helper",
+    }
+
+
+def test_package_names_tsconfig_paths_and_lua_tables_resolve_across_files(tmp_path):
+    pytest.importorskip("tree_sitter_lua")
+    lib, app = tmp_path / "lib", tmp_path / "app"
+    (lib / "src").mkdir(parents=True)
+    (app / "ui").mkdir(parents=True)
+    (lib / "package.json").write_text(
+        '{"name": "@acme/web", "main": "dist/index.js", "source": "src/index.ts"}', "utf-8"
+    )
+    (lib / "src" / "index.ts").write_text("export function render(): number {\n  return 1;\n}\n", "utf-8")
+    (app / "tsconfig.json").write_text(
+        '{\n  // aliases\n  "compilerOptions": {"paths": {"@ui/*": ["ui/*"]},},\n}\n', "utf-8"
+    )
+    (app / "ui" / "button.ts").write_text("export function press(): number {\n  return 2;\n}\n", "utf-8")
+    (app / "view.ts").write_text(
+        'import { render } from "@acme/web";\nimport { press } from "@ui/button";\n\n'
+        "export const view = () => render() + press();\n",
+        "utf-8",
+    )
+    (app / "util.lua").write_text(LUA, "utf-8")
+    (app / "main.lua").write_text('local util = require("util")\n\nreturn util.helper() + util.size()\n', "utf-8")
+    g = fresh_graph("code-configs")
+    run(g.code.index([str(app), str(lib)]))
+    assert {
+        "CALLS function:app/view.ts:view function:lib/src/index.ts:render import",
+        "CALLS function:app/view.ts:view function:app/ui/button.ts:press import",
+        "CALLS function:app/util.lua:m.twice function:app/util.lua:m.helper scope",
+        "CALLS file:app/main.lua function:app/util.lua:m.helper import",
+        "CALLS file:app/main.lua function:app/util.lua:m:size import",
+    } <= resolved(g)
 
 
 def test_receivers_resolve_through_the_types_variables_fields_and_returns_hold():
