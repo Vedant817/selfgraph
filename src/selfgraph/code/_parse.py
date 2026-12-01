@@ -18,6 +18,7 @@ _METHOD_OWNERS = frozenset(DATA["method_owners"])
 _NAME_TYPES = ("identifier", "simple_identifier", "type_identifier", "word", "object_reference")
 _DECLARATOR_NAMES = ("identifier", "field_identifier", "operator_name")
 _WS = re.compile(r"\s+")
+_GENERICS = re.compile(r"<[^<>]*>")
 _QUOTES = {'"': '"', "'": "'", "`": "`", "<": ">"}
 _FILE_NOTICES = 20
 
@@ -118,6 +119,25 @@ def _first_of(node: Any, types: tuple[str, ...] | list[str]) -> Any:
     return None
 
 
+def _descendant(node: Any, types: tuple[str, ...], depth: int = 0) -> Any:
+    """The first node of one of the given types at or below a node, depth first, at most six levels down.
+
+    @param node (Any): the node to search from.
+    @param types (tuple[str, ...]): the node types.
+    @param depth (int): the current depth.
+    @return (Any): the node found, or None.
+    """
+    if node is None or depth > 6:
+        return None
+    if node.type in types:
+        return node
+    for child in node.named_children:
+        found = _descendant(child, types, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
 def _identifier(node: Any) -> Any:
     """Find the node that names a declaration: its name field, its declarator chain, or a leading identifier.
 
@@ -142,6 +162,56 @@ def _identifier(node: Any) -> Any:
                 return qualified
         declarator = declarator.child_by_field_name("declarator")
     return _first_of(node, _NAME_TYPES)
+
+
+def _last_segment(text: str) -> str:
+    """The last name of a dotted or "::" path, without type arguments, pointers, or references.
+
+    @param text (str): the path, such as "std::vector<T>" or "pkg.Type".
+    @return (str): the last name, or "".
+    """
+    while True:
+        stripped = _GENERICS.sub("", text)
+        if stripped == text:
+            break
+        text = stripped
+    parts = [part for part in re.split(r"::|\.", text.strip()) if part]
+    return parts[-1].strip("*& ") if parts else ""
+
+
+def _owner_type(language: str, node: Any, text: _Text) -> str | None:
+    """The type a function belongs to without being nested in it: a Go receiver, a Rust impl, a C++ qualified name.
+
+    @param language (str): the language id.
+    @param node (Any): the function declaration node.
+    @param text (_Text): the file text.
+    @return (str | None): the type name, or None.
+    """
+    found = ""
+    if language == "go" and node.type == "method_declaration":
+        receiver = node.child_by_field_name("receiver")
+        param = _first_of(receiver, ("parameter_declaration",)) if receiver is not None else None
+        kind = param.child_by_field_name("type") if param is not None else None
+        named = _descendant(kind, ("type_identifier",))
+        found = text.node(named) if named is not None else ""
+    elif language == "rust":
+        parent = node.parent
+        impl = parent.parent if parent is not None and parent.type == "declaration_list" else None
+        kind = impl.child_by_field_name("type") if impl is not None and impl.type == "impl_item" else None
+        found = _last_segment(text.node(kind)) if kind is not None else ""
+    elif language in ("c", "cpp"):
+        qualified = _descendant(node.child_by_field_name("declarator"), ("qualified_identifier",))
+        if qualified is not None:
+            parts = [part for part in _GENERICS.sub("", text.node(qualified)).split("::") if part]
+            found = parts[-2].strip() if len(parts) > 1 else ""
+    elif language == "kotlin" and node.type == "function_declaration":
+        for i, child in enumerate(node.children):
+            if node.field_name_for_child(i) == "name":
+                break
+            if child.type == "user_type":
+                found = _last_segment(text.node(child))
+                break
+    return found or None
 
 
 def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
@@ -189,13 +259,30 @@ def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
         target = node.child_by_field_name(spec["field"])
         if target is None or ("types" in spec and target.type not in spec["types"]):
             return ""
-        return text.node(target)
+        name = text.node(target)
+        return "" if spec.get("capitalized") and not re.match(r"[A-Z]", _last_segment(name)) else name
+    target = None
     for field in ("function", "method", "target", "name"):
         target = node.child_by_field_name(field)
         if target is not None:
-            return text.node(target)
-    named = node.named_children
-    return text.node(named[0]) if named else ""
+            break
+    if target is None:
+        named = node.named_children
+        target = named[0] if named else None
+    if target is None:
+        return ""
+    name = text.node(target)
+    receiver = None
+    for field in ("receiver", "object", "scope"):
+        receiver = node.child_by_field_name(field)
+        if receiver is not None:
+            break
+    method = node.child_by_field_name("method") or node.child_by_field_name("name")
+    if receiver is not None and method is not None and target.start_byte == method.start_byte:
+        owner = text.node(receiver)
+        if owner and "\n" not in owner:
+            name = owner + "." + text.node(method)
+    return name
 
 
 def _specifier(raw: str) -> str:
@@ -247,7 +334,7 @@ def _module_name(directory: str, spec: str, relative: bool) -> str:
 
 
 def _import_nodes(rule: dict[str, Any], node: Any) -> list[Any]:
-    """Follow an import rule's field steps from an import node to the nodes that hold its module specifiers.
+    """Follow an import rule's steps (a field, named children of some types, or descendants) to its specifier nodes.
 
     @param rule (dict[str, Any]): the import table entry.
     @param node (Any): the import node.
@@ -255,7 +342,24 @@ def _import_nodes(rule: dict[str, Any], node: Any) -> list[Any]:
     """
     current = [node]
     for step in rule.get("steps", []):
-        current = [child for cur in current for child in cur.children_by_field_name(step["field"])]
+        found: list[Any] = []
+        for cur in current:
+            if "field" in step:
+                found.extend(cur.children_by_field_name(step["field"]))
+            elif "types" in step:
+                for i, child in enumerate(cur.children):
+                    fielded = step.get("fieldless") and cur.field_name_for_child(i) is not None
+                    if child.is_named and child.type in step["types"] and not fielded:
+                        found.append(child)
+            else:
+                pending = list(reversed(cur.named_children))
+                while pending:
+                    child = pending.pop()
+                    if child.type in step["descendants"]:
+                        found.append(child)
+                    else:
+                        pending.extend(reversed(child.named_children))
+        current = found
     unwrap = rule.get("unwrap", {})
     return [(n.child_by_field_name(unwrap[n.type]) or n) if n.type in unwrap else n for n in current]
 
@@ -336,15 +440,18 @@ def parse_file(source: SourceFile) -> FileModel:
             name = _clean(text.node(name_node), _LIMITS["callee"])
             if name:
                 owner = model.declarations[parent] if parent is not None else None
-                if kind == "function" and owner is not None and owner.kind in _METHOD_OWNERS:
+                owner_type = _owner_type(source.language, node, text) if kind in ("function", "method") else None
+                prefix = ".".join(part for part in (owner.qualified if owner is not None else "", owner_type) if part)
+                if kind == "function" and (owner_type or (owner is not None and owner.kind in _METHOD_OWNERS)):
                     kind = "method"
                 body = text.node(node)
                 model.declarations.append(
                     Declaration(
                         kind=kind,
                         name=name,
-                        qualified=owner.qualified + "." + name if owner is not None else name,
+                        qualified=prefix + "." + name if prefix else name,
                         parent=parent,
+                        owner_type=owner_type,
                         span=text.span(node),
                         signature=body.split("\n", 1)[0].rstrip()[: _LIMITS["signature"]],
                         excerpt=body[: _LIMITS["declaration"]],

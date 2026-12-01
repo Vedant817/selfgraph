@@ -85,37 +85,107 @@
       "id": "java",
       "name": "Java",
       "extensions": [".java"],
-      "grammar": {"pypi": "tree-sitter-java", "module": "tree_sitter_java", "function": "language", "npm": "tree-sitter-java", "wasm": "tree-sitter-java.wasm", "version": "0.23.5"}
+      "grammar": {"pypi": "tree-sitter-java", "module": "tree_sitter_java", "function": "language", "npm": "tree-sitter-java", "wasm": "tree-sitter-java.wasm", "version": "0.23.5"},
+      "declarations": {
+        "method_declaration": "method",
+        "constructor_declaration": "method",
+        "class_declaration": "class",
+        "record_declaration": "class",
+        "interface_declaration": "interface",
+        "annotation_type_declaration": "interface",
+        "enum_declaration": "enum"
+      },
+      "calls": {"method_invocation": null, "object_creation_expression": {"field": "type"}},
+      "imports": {"import_declaration": {"steps": [{"types": ["scoped_identifier", "identifier"]}]}}
     },
     {
       "id": "go",
       "name": "Go",
       "extensions": [".go"],
-      "grammar": {"pypi": "tree-sitter-go", "module": "tree_sitter_go", "function": "language", "npm": "tree-sitter-go", "wasm": "tree-sitter-go.wasm", "version": "0.25.0"}
+      "grammar": {"pypi": "tree-sitter-go", "module": "tree_sitter_go", "function": "language", "npm": "tree-sitter-go", "wasm": "tree-sitter-go.wasm", "version": "0.25.0"},
+      "declarations": {
+        "function_declaration": "function",
+        "method_declaration": "method",
+        "type_spec": {"field": "type", "kinds": {"struct_type": "struct", "interface_type": "interface"}, "kind": "type"},
+        "type_alias": "type"
+      },
+      "calls": {
+        "call_expression": null,
+        "composite_literal": {"field": "type", "types": ["type_identifier", "qualified_type", "generic_type"], "capitalized": true}
+      },
+      "imports": {"import_declaration": {"steps": [{"descendants": ["import_spec"]}, {"field": "path"}]}}
     },
     {
       "id": "rust",
       "name": "Rust",
       "extensions": [".rs"],
-      "grammar": {"pypi": "tree-sitter-rust", "module": "tree_sitter_rust", "function": "language", "npm": "tree-sitter-rust", "wasm": "tree-sitter-rust.wasm", "version": "0.24.0"}
+      "grammar": {"pypi": "tree-sitter-rust", "module": "tree_sitter_rust", "function": "language", "npm": "tree-sitter-rust", "wasm": "tree-sitter-rust.wasm", "version": "0.24.0"},
+      "declarations": {
+        "function_item": "function",
+        "function_signature_item": "function",
+        "struct_item": "struct",
+        "union_item": "struct",
+        "enum_item": "enum",
+        "trait_item": "interface",
+        "type_item": "type",
+        "mod_item": "namespace"
+      },
+      "calls": {"call_expression": null},
+      "imports": {"use_declaration": {"steps": [{"field": "argument"}], "unwrap": {"use_as_clause": "path"}}}
     },
     {
       "id": "c",
       "name": "C",
       "extensions": [".c", ".h"],
-      "grammar": {"pypi": "tree-sitter-c", "module": "tree_sitter_c", "function": "language", "npm": "tree-sitter-c", "wasm": "tree-sitter-c.wasm", "version": "0.24.1"}
+      "grammar": {"pypi": "tree-sitter-c", "module": "tree_sitter_c", "function": "language", "npm": "tree-sitter-c", "wasm": "tree-sitter-c.wasm", "version": "0.24.1"},
+      "modules": "c",
+      "declarations": {
+        "function_definition": "function",
+        "struct_specifier": {"kind": "struct", "requires": "body"},
+        "union_specifier": {"kind": "struct", "requires": "body"},
+        "enum_specifier": {"kind": "enum", "requires": "body"},
+        "type_definition": "type"
+      },
+      "calls": {"call_expression": null},
+      "imports": {"preproc_include": {"steps": [{"field": "path"}]}},
+      "relative": "^\""
     },
     {
       "id": "cpp",
       "name": "C++",
       "extensions": [".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".cu", ".cuh"],
-      "grammar": {"pypi": "tree-sitter-cpp", "module": "tree_sitter_cpp", "function": "language", "npm": "tree-sitter-cpp", "wasm": "tree-sitter-cpp.wasm", "version": "0.23.4"}
+      "grammar": {"pypi": "tree-sitter-cpp", "module": "tree_sitter_cpp", "function": "language", "npm": "tree-sitter-cpp", "wasm": "tree-sitter-cpp.wasm", "version": "0.23.4"},
+      "modules": "c",
+      "declarations": {
+        "function_definition": "function",
+        "class_specifier": {"kind": "class", "requires": "body"},
+        "struct_specifier": {"kind": "struct", "requires": "body"},
+        "union_specifier": {"kind": "struct", "requires": "body"},
+        "enum_specifier": {"kind": "enum", "requires": "body"},
+        "type_definition": "type",
+        "namespace_definition": "namespace"
+      },
+      "calls": {"call_expression": null},
+      "imports": {"preproc_include": {"steps": [{"field": "path"}]}},
+      "relative": "^\""
     },
     {
       "id": "c_sharp",
       "name": "C#",
       "extensions": [".cs"],
-      "grammar": {"pypi": "tree-sitter-c-sharp", "module": "tree_sitter_c_sharp", "function": "language", "npm": "tree-sitter-c-sharp", "wasm": "tree-sitter-c_sharp.wasm", "version": "0.24.0"}
+      "grammar": {"pypi": "tree-sitter-c-sharp", "module": "tree_sitter_c_sharp", "function": "language", "npm": "tree-sitter-c-sharp", "wasm": "tree-sitter-c_sharp.wasm", "version": "0.24.0"},
+      "declarations": {
+        "method_declaration": "method",
+        "constructor_declaration": "method",
+        "class_declaration": "class",
+        "record_declaration": "class",
+        "struct_declaration": "struct",
+        "interface_declaration": "interface",
+        "enum_declaration": "enum",
+        "namespace_declaration": "namespace"
+      },
+      "calls": {"invocation_expression": null, "object_creation_expression": {"field": "type"}},
+      "imports": {"using_directive": {"steps": [{"types": ["qualified_name", "identifier"], "fieldless": true}]}}
     },
     {
       "id": "ruby",
@@ -133,7 +203,15 @@
       "id": "kotlin",
       "name": "Kotlin",
       "extensions": [".kt", ".kts"],
-      "grammar": {"pypi": "tree-sitter-kotlin", "module": "tree_sitter_kotlin", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-kotlin", "wasm": "tree-sitter-kotlin.wasm", "version": "1.1.0"}
+      "grammar": {"pypi": "tree-sitter-kotlin", "module": "tree_sitter_kotlin", "function": "language", "npm": "@tree-sitter-grammars/tree-sitter-kotlin", "wasm": "tree-sitter-kotlin.wasm", "version": "1.1.0"},
+      "declarations": {
+        "function_declaration": "function",
+        "class_declaration": {"kind": "class", "tokens": {"interface": "interface"}},
+        "object_declaration": "class",
+        "type_alias": "type"
+      },
+      "calls": {"call_expression": null},
+      "imports": {"import": {"steps": [{"types": ["qualified_identifier", "identifier"]}]}}
     },
     {
       "id": "bash",

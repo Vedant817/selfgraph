@@ -1312,10 +1312,10 @@ export async function codeFacts(): Promise<FileFacts[]> {
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));
 
 /**
- * Index the code fixture and read back the result, every entity, and every current relation with its evidence.
+ * Index the code fixture and read back the result, its languages, every entity, and every relation with evidence.
  *
  * @param graph (SelfGraph): the graph, in a fresh namespace.
- * @return (Promise<unknown>): the index result and the stored graph.
+ * @return (Promise<unknown>): the index result, the languages it parsed, and the stored graph.
  */
 export async function codeGraph(graph: SelfGraph): Promise<unknown> {
   const result = await graph.code.index(CODE_FIXTURE);
@@ -1336,6 +1336,7 @@ export async function codeGraph(graph: SelfGraph): Promise<unknown> {
   }
   return {
     result: toJsonable(result),
+    languages: [...new Set(result.files.map((f) => f.language ?? ""))].sort(comparePy),
     entities: entities.map((e) => [e.id, e.type, e.name, e.aliases, e.properties]),
     relations: rows,
   };

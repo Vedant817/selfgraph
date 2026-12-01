@@ -284,9 +284,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   });
 
   it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {
-    const fromTs = (await ts("kuzu", uniqueNs("conf_code_ts"), codeGraph)) as { entities: unknown[] };
+    const fromTs = (await ts("kuzu", uniqueNs("conf_code_ts"), codeGraph)) as {
+      entities: unknown[];
+      languages: unknown[];
+    };
     expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
-    expect(fromTs.entities).toHaveLength(56);
+    expect([fromTs.entities.length, fromTs.languages.length]).toEqual([127, 11]);
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {

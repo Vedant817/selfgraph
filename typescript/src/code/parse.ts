@@ -19,6 +19,7 @@ const LIMITS = DATA.excerpts;
 const METHOD_OWNERS = new Set(DATA.method_owners);
 const NAME_TYPES = ["identifier", "simple_identifier", "type_identifier", "word", "object_reference"];
 const DECLARATOR_NAMES = ["identifier", "field_identifier", "operator_name"];
+const GENERICS = /<[^<>]*>/g;
 const TRAILING_WS = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "`": "`", "<": ">" };
 const FILE_NOTICES = 20;
@@ -214,6 +215,24 @@ function firstOf(node: Node, types: readonly string[]): Node | null {
 }
 
 /**
+ * The first node of one of the given types at or below a node, depth first, at most six levels down.
+ *
+ * @param node (Node | null): the node to search from.
+ * @param types (readonly string[]): the node types.
+ * @param depth (number): the current depth.
+ * @return (Node | null): the node found, or null.
+ */
+function descendant(node: Node | null, types: readonly string[], depth = 0): Node | null {
+  if (node === null || depth > 6) return null;
+  if (types.includes(node.type)) return node;
+  for (const child of namedChildren(node)) {
+    const found = descendant(child, types, depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/**
  * Find the node that names a declaration: its name field, its declarator chain, or a leading identifier.
  *
  * @param node (Node): the declaration node.
@@ -237,6 +256,67 @@ function identifier(node: Node): Node | null {
     declarator = declarator.childForFieldName("declarator");
   }
   return firstOf(node, NAME_TYPES);
+}
+
+/**
+ * The last name of a dotted or "::" path, without type arguments, pointers, or references.
+ *
+ * @param text (string): the path, such as "std::vector<T>" or "pkg.Type".
+ * @return (string): the last name, or "".
+ */
+function lastSegment(text: string): string {
+  for (;;) {
+    const stripped = text.replace(GENERICS, "");
+    if (stripped === text) break;
+    text = stripped;
+  }
+  const parts = pyStrip(text)
+    .split(/::|\./)
+    .filter((part) => part);
+  return parts.length ? pyStrip(parts[parts.length - 1]!, "*& ") : "";
+}
+
+/**
+ * The type a function belongs to without being nested in it: a Go receiver, a Rust impl, a C++ qualified name.
+ *
+ * @param language (string): the language id.
+ * @param node (Node): the function declaration node.
+ * @param text (Text): the file text.
+ * @return (string | null): the type name, or null.
+ */
+function ownerType(language: string, node: Node, text: Text): string | null {
+  let found = "";
+  if (language === "go" && node.type === "method_declaration") {
+    const receiver = node.childForFieldName("receiver");
+    const param = receiver !== null ? firstOf(receiver, ["parameter_declaration"]) : null;
+    const named = descendant(param !== null ? param.childForFieldName("type") : null, ["type_identifier"]);
+    found = named !== null ? text.node(named) : "";
+  } else if (language === "rust") {
+    const parent = node.parent;
+    const impl = parent !== null && parent.type === "declaration_list" ? parent.parent : null;
+    const kind = impl !== null && impl.type === "impl_item" ? impl.childForFieldName("type") : null;
+    found = kind !== null ? lastSegment(text.node(kind)) : "";
+  } else if (language === "c" || language === "cpp") {
+    const qualified = descendant(node.childForFieldName("declarator"), ["qualified_identifier"]);
+    if (qualified !== null) {
+      const parts = text
+        .node(qualified)
+        .replace(GENERICS, "")
+        .split("::")
+        .filter((part) => part);
+      found = parts.length > 1 ? pyStrip(parts[parts.length - 2]!) : "";
+    }
+  } else if (language === "kotlin" && node.type === "function_declaration") {
+    const all = node.children;
+    for (let i = 0; i < all.length; i++) {
+      if (node.fieldNameForChild(i) === "name") break;
+      if (all[i]?.type === "user_type") {
+        found = lastSegment(text.node(all[i]!));
+        break;
+      }
+    }
+  }
+  return found || null;
 }
 
 /**
@@ -283,14 +363,25 @@ function callee(spec: CallSpec | null, node: Node, text: Text): string {
   if (spec !== null && spec.field !== undefined) {
     const target = node.childForFieldName(spec.field);
     if (target === null || (spec.types !== undefined && !spec.types.includes(target.type))) return "";
-    return text.node(target);
+    const name = text.node(target);
+    return spec.capitalized && !/^[A-Z]/.test(lastSegment(name)) ? "" : name;
   }
+  let target: Node | null = null;
   for (const field of ["function", "method", "target", "name"]) {
-    const target = node.childForFieldName(field);
-    if (target !== null) return text.node(target);
+    target = node.childForFieldName(field);
+    if (target !== null) break;
   }
-  const first = namedChildren(node)[0];
-  return first !== undefined ? text.node(first) : "";
+  target ??= namedChildren(node)[0] ?? null;
+  if (target === null) return "";
+  let name = text.node(target);
+  const receiver =
+    node.childForFieldName("receiver") ?? node.childForFieldName("object") ?? node.childForFieldName("scope");
+  const method = node.childForFieldName("method") ?? node.childForFieldName("name");
+  if (receiver !== null && method !== null && target.startIndex === method.startIndex) {
+    const owner = text.node(receiver);
+    if (owner && !owner.includes("\n")) name = `${owner}.${text.node(method)}`;
+  }
+  return name;
 }
 
 /**
@@ -343,7 +434,7 @@ function moduleName(directory: string, spec: string, relative: boolean): string 
 }
 
 /**
- * Follow an import rule's field steps from an import node to the nodes that hold its module specifiers.
+ * Follow an import rule's steps (a field, named children of some types, or descendants) to its specifier nodes.
  *
  * @param rule (ImportRule): the import table entry.
  * @param node (Node): the import node.
@@ -352,9 +443,27 @@ function moduleName(directory: string, spec: string, relative: boolean): string 
 function importNodes(rule: ImportRule, node: Node): Node[] {
   let current = [node];
   for (const step of rule.steps ?? []) {
-    current = current.flatMap((cur) =>
-      cur.childrenForFieldName(step.field!).filter((child): child is Node => child !== null),
-    );
+    const found: Node[] = [];
+    for (const cur of current) {
+      if (step.field !== undefined) {
+        found.push(...cur.childrenForFieldName(step.field).filter((child): child is Node => child !== null));
+      } else if (step.types !== undefined) {
+        const all = cur.children;
+        for (let i = 0; i < all.length; i++) {
+          const child = all[i];
+          const fielded = step.fieldless === true && cur.fieldNameForChild(i) !== null;
+          if (child?.isNamed && step.types.includes(child.type) && !fielded) found.push(child);
+        }
+      } else {
+        const pending = namedChildren(cur).reverse();
+        while (pending.length) {
+          const child = pending.pop()!;
+          if (step.descendants!.includes(child.type)) found.push(child);
+          else pending.push(...namedChildren(child).reverse());
+        }
+      }
+    }
+    current = found;
   }
   return current.map((n) => {
     const field = own(rule.unwrap, n.type);
@@ -470,13 +579,16 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         const name = clean(text.node(declared[1]), LIMITS.callee);
         if (name) {
           const owner = parent !== null ? model.declarations[parent]! : null;
-          if (kind === "function" && owner !== null && METHOD_OWNERS.has(owner.kind)) kind = "method";
+          const owned = kind === "function" || kind === "method" ? ownerType(source.language, node, text) : null;
+          const prefix = [owner !== null ? owner.qualified : "", owned ?? ""].filter((part) => part).join(".");
+          if (kind === "function" && (owned || (owner !== null && METHOD_OWNERS.has(owner.kind)))) kind = "method";
           const body = text.node(node);
           model.declarations.push({
             kind,
             name,
-            qualified: owner !== null ? `${owner.qualified}.${name}` : name,
+            qualified: prefix ? `${prefix}.${name}` : name,
             parent,
+            owner_type: owned,
             span: text.span(node),
             signature: head(body.split("\n", 1)[0]!.replace(TRAILING_WS, ""), LIMITS.signature),
             excerpt: head(body, LIMITS.declaration),

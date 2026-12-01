@@ -39,16 +39,141 @@ namespace.
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
-Python, TypeScript (`typescript`, `tsx`), and JavaScript are parsed. Hidden files
-and folders, dependency and build folders such as `node_modules`, and symbolic
-links are never indexed.
+## Languages
 
-Each file is a source whose id is its path, written as a
-[replacement](inserting.md#replacing-a-source) of that source. The result lists
-every file with its `status` (`added`, or `updated` when the graph already held
-it), `language`, `source_version`, `entities` and `relations` counts, and
-`source_diff`. `skipped` lists each file that was not indexed with its `reason`
-(`unsupported`, `generated`, `not_selected`, `no_grammar`, `grammar_missing`,
-`too_large`, `binary`, `not_utf8`, `unreadable`, or `unparsable`), `notices`
-lists syntax errors and unreadable ignore files, and `ignored` counts the paths
-the ignore rules excluded.
+| Language | Id | Extensions | Declarations | Imports | Calls |
+|----------|----|------------|--------------|---------|-------|
+| TypeScript | `typescript`, `tsx` | `.ts` `.mts` `.cts`, `.tsx` | functions, generator functions, declared functions, classes, methods and method signatures, interfaces, type aliases, enums, namespaces, `const f = () => ...` and class fields holding a function | `import`, `export ... from`, `require()`, `import()` | calls, `new` |
+| JavaScript | `javascript` | `.js` `.jsx` `.mjs` `.cjs` | functions, classes, methods, `const f = () => ...`, class fields holding a function | same as TypeScript | calls, `new` |
+| Python | `python` | `.py` `.pyi` | functions, classes; a function in a class is a method | `import`, `from ... import` | calls |
+| Java | `java` | `.java` | classes, records, interfaces, annotation types, enums, methods, constructors | `import` | method calls, `new` |
+| Go | `go` | `.go` | functions, methods (named by receiver type), structs, interfaces, other types | `import` | calls, exported composite literals |
+| Rust | `rust` | `.rs` | functions (methods inside `impl`, named by its type), structs, unions, enums, traits, type aliases, modules | `use` | calls |
+| C | `c` | `.c` `.h` | function definitions, structs, unions, enums with a body, typedefs | `#include` | calls |
+| C++ | `cpp` | `.cc` `.cpp` `.cxx` `.hpp` `.hh` `.hxx` `.cu` `.cuh` | as C, plus classes, namespaces, and `Type::method` definitions | `#include` | calls |
+| C# | `c_sharp` | `.cs` | classes, records, structs, interfaces, enums, namespaces, methods, constructors | `using` | calls, `new` |
+| Kotlin | `kotlin` | `.kt` `.kts` | classes, interfaces, objects, type aliases, functions (extension functions are named by receiver type) | `import` | calls |
+
+Swift (`.swift`), Dart (`.dart`), R (`.r`), and SQL (`.sql`) are recognized but
+not parsed yet: no grammar for them is published at one version on both PyPI and
+npm, so the two SDKs could not build the same graph. Their files are skipped with
+the reason `no_grammar`.
+
+Parsing works on syntax alone. A file with a syntax error is still indexed with
+what the parser recovered, and each error line is reported as a notice.
+
+## The graph
+
+| Entity type | Id | Name | Properties |
+|-------------|----|------|------------|
+| `File` | `file:<path>` | the path | `path`, `language`, `lines`, `digest` |
+| `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters) |
+| `Module` | `module:<language>:<name>` | the module as imported; a relative import is named by the path it leads to | `language`, `relative` |
+| `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get` | `path`, `language` |
+
+| Relation | From | To | Properties |
+|----------|------|----|------------|
+| `CONTAINS` | a file, or the declaration a declaration is nested in | the declaration | `line` |
+| `USES_MODULE` | a file | a module it imports | `lines` |
+| `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
+
+A method defined outside its type, such as a Go method, a Rust `impl` method, a
+C++ `Type::method` definition, or a Kotlin extension function, is qualified by
+that type: `func (s *Store) Read()` is `Store.Read`. Lines and columns count
+from 1, and columns count characters. JavaScript and TypeScript share the module
+language `javascript`, and C and C++ share `c`.
+
+## Ids
+
+Ids follow the usual [id rules](resources.md#ids): they are canonical, so they are
+lowercase with whitespace turned into `-`. An id does not depend on line numbers,
+so moving a function within its file keeps its id. Two declarations that would
+share an id, such as overloads or names that differ only in case, are told apart
+in document order: the second gets `#2`, the third `#3`. An id longer than 1000
+bytes is cut and ends with `~` and a digest of the whole.
+
+## Sources and evidence
+
+Each file is a source whose id is its path relative to its root, with forward
+slashes, written as a [replacement](inserting.md#replacing-a-source) of that
+source. Every relation carries one evidence record per occurrence: the source id,
+a quote of the declaration, import, or call (up to 2400 characters for a
+declaration and 1200 for the others), and `start_offset` and `end_offset`, which
+count characters in the file, so `text[start_offset:end_offset]` is the quote.
+
+The result lists every file with its `status` (`added`, or `updated` when the
+graph already held it), `language`, `source_version`, `entities` and `relations`
+counts, and `source_diff`. `notices` lists syntax errors and unreadable ignore
+files, `ignored` counts the paths the ignore rules excluded, and `skipped` lists
+each file that was not indexed with its `reason`:
+
+| Skip reason | Meaning |
+|-------------|---------|
+| `unsupported` | No language claims the file's extension. |
+| `generated` | A minified, generated, or declaration file: `*.min.js`, `*.d.ts`, `*.generated.ts` and their variants. |
+| `not_selected` | The language is not in `languages`. |
+| `no_grammar` | The language is recognized but has no grammar yet. |
+| `grammar_missing` | The language's grammar package is not installed. |
+| `too_large` | The file is larger than `file_bytes`. |
+| `binary` | The file holds a NUL byte. |
+| `not_utf8` | The file is not valid UTF-8. |
+| `unreadable` | The file cannot be read. |
+| `unparsable` | The parser could not read the file. |
+
+## Several roots
+
+`roots` can name up to eight directories that form one graph, such as a service
+and the library it uses. With more than one root, each path starts with its
+root's directory name, as in `api/src/main.py`, so the roots need different names
+and must not overlap.
+
+## Limits and exclusions
+
+| Limit | Default | When exceeded |
+|-------|---------|---------------|
+| `files` | 5000 | The run fails before any write. |
+| `file_bytes` | 1 MiB | The file is skipped as `too_large`. |
+| `total_bytes` | 50 MiB | The run fails before any write. |
+| `entries` | 200,000 directory entries walked | The run fails before any write. |
+| `entities` | 200,000 | The run fails before any write. |
+| `relations` | 500,000 | The run fails before any write. |
+
+Hidden files and folders, dependency and build folders such as `node_modules`,
+`vendor`, and `target`, and symbolic links are never read. Neither are paths
+matched by a `.gitignore` or `.selfgraphignore` file in a root or below it, or by
+the `ignore` option: the last matching pattern wins, `!` keeps a path again, and
+a file under an ignored directory cannot be kept again.
+
+## Grammars
+
+Parsing uses [tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammars.
+Python loads each grammar's compiled wheel from PyPI; TypeScript loads the `.wasm`
+file that the same grammar's npm package ships, through `web-tree-sitter`. Both
+pin the same versions, so the two SDKs build the same trees and write the same
+graph, which a conformance test checks on `tests/fixtures/code`.
+
+| Language | PyPI | npm | Version |
+|----------|------|-----|---------|
+| runtime | `tree-sitter` 0.25.2 | `web-tree-sitter` 0.25.10 | |
+| TypeScript, TSX | `tree-sitter-typescript` | `tree-sitter-typescript` | 0.23.2 |
+| JavaScript | `tree-sitter-javascript` | `tree-sitter-javascript` | 0.25.0 |
+| Python | `tree-sitter-python` | `tree-sitter-python` | 0.25.0 |
+| Java | `tree-sitter-java` | `tree-sitter-java` | 0.23.5 |
+| Go | `tree-sitter-go` | `tree-sitter-go` | 0.25.0 |
+| Rust | `tree-sitter-rust` | `tree-sitter-rust` | 0.24.0 |
+| C | `tree-sitter-c` | `tree-sitter-c` | 0.24.1 |
+| C++ | `tree-sitter-cpp` | `tree-sitter-cpp` | 0.23.4 |
+| C# | `tree-sitter-c-sharp` | `tree-sitter-c-sharp` | 0.24.0 |
+| Kotlin | `tree-sitter-kotlin` | `@tree-sitter-grammars/tree-sitter-kotlin` | 1.1.0 |
+
+### TypeScript install
+
+Install `web-tree-sitter` and the grammar packages for your languages at the
+versions above, for example:
+
+```bash
+npm install web-tree-sitter@0.25.10 tree-sitter-typescript@0.23.2 tree-sitter-go@0.25.0
+```
+
+A missing grammar package skips its files as `grammar_missing`. Each grammar
+package also carries a native Node binding that SelfGraph does not use.

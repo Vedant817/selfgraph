@@ -14,6 +14,7 @@ export interface Declaration {
   name: string;
   qualified: string;
   parent: number | null;
+  owner_type: string | null;
   span: Span;
   signature: string;
   excerpt: string;
