@@ -346,6 +346,32 @@ the notes into a folder you can open as a vault.
 - A decision note, in `decisions/`, links its actor, outcome, alternatives, and
   steps in order.
 
+## Export as facts
+
+```python
+facts = await graph.export_facts()  # TypeScript: await graph.exportFacts()
+await other_graph.insert.facts(facts, placeholders=True)
+```
+
+`export_facts` returns the namespace's current state in the shape
+[`insert.facts`](inserting.md#from-facts) reads, and writes nothing.
+`selfgraph export facts FILE` writes it to `FILE`, or to stdout without one.
+
+- It lists entities with their aliases, external ids, and properties; current
+  relations with their properties, event time, evidence, and
+  [certifications](trust.md#certification); current preferences; and decisions
+  with their steps. Ids are kept.
+- Each list is ordered by id, and a field appears only when it is set, so both
+  SDKs write the same file.
+- Retired versions, sources and chunks, merge records, and entity evidence are
+  left out. Relation evidence is listed without its source version, the way an
+  insert without a source records it, once per record that insert would keep.
+- Placeholders are left out of the entities, so insert with `placeholders=True`
+  to restore them. A decision step whose relation is retired is left out.
+
+Inserting an export into an empty namespace, with the same settings, and
+exporting again gives the same JSON.
+
 ## Changes between known times
 
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of

@@ -354,6 +354,24 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
 }
 
 /**
+ * Word a failed file write the same way the Python CLI does.
+ *
+ * @param exc (unknown): the error the write threw.
+ * @return (string): the reason, such as "permission denied".
+ */
+function writeError(exc: unknown): string {
+  const kinds: Record<string, string> = {
+    EEXIST: "file exists",
+    ENOTDIR: "not a directory",
+    EISDIR: "is a directory",
+    EACCES: "permission denied",
+    EPERM: "permission denied",
+    ENOENT: "no such directory",
+  };
+  return kinds[(exc as NodeJS.ErrnoException).code ?? ""] ?? (exc as Error).message;
+}
+
+/**
  * Open the graph from the command's settings, run one call, print its JSON, and close the graph.
  *
  * @param cmd (Command): the command being run.
@@ -1189,9 +1207,8 @@ export function buildParser(): Command<[], GlobalOptions> {
         }),
       ),
     );
-  program
-    .command("export")
-    .description("export the graph")
+  const exporter = program.command("export").description("export the graph");
+  exporter
     .command("obsidian <directory>")
     .description("write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     .action((directory, _o, cmd) =>
@@ -1204,19 +1221,26 @@ export function buildParser(): Command<[], GlobalOptions> {
             writeFileSync(target, text, "utf8");
           }
         } catch (exc) {
-          const kind =
-            {
-              EEXIST: "file exists",
-              ENOTDIR: "not a directory",
-              EACCES: "permission denied",
-              EPERM: "permission denied",
-              ENOENT: "no such directory",
-            }[(exc as NodeJS.ErrnoException).code ?? ""] ?? (exc as Error).message;
-          throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${kind}`, {
+          throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${writeError(exc)}`, {
             field: "directory",
           });
         }
         return { directory: normalize(directory).replace(/(.)\/+$/, "$1"), notes: Object.keys(notes).length };
+      }),
+    );
+  exporter
+    .command("facts [file]")
+    .description("write the namespace's current state as insert facts JSON to FILE, or stdout")
+    .action((file: string | undefined, _o, cmd) =>
+      emit(cmd, async (g) => {
+        const facts = await g.exportFacts();
+        if (file === undefined) return facts;
+        try {
+          writeFileSync(file, `${dumps(facts)}\n`, "utf8");
+        } catch (exc) {
+          throw new ValidationError(`cannot write the facts to ${pyRepr(file)}: ${writeError(exc)}`, { field: "file" });
+        }
+        return { file, ...Object.fromEntries(Object.entries(facts).map(([key, items]) => [key, items.length])) };
       }),
     );
   maintenanceCommands(program);

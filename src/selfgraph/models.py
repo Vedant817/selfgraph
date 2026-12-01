@@ -53,6 +53,7 @@ __all__ = [
     "CypherResult",
     "EntityInput",
     "EvidenceInput",
+    "CertificationInput",
     "RelationInput",
     "PreferenceInput",
     "DecisionTraceInput",
@@ -853,6 +854,28 @@ class EvidenceInput(InputModel):
         return value
 
 
+class CertificationInput(InputModel):
+    input_label: ClassVar[str] = "certification"
+
+    by: str
+    at: FactsTime = None
+    until: FactsTime = None
+
+    @field_validator("by")
+    @classmethod
+    def _require_by(cls, value: str) -> str:
+        if not value.strip():
+            raise ValidationError("certification by must be a non-empty string")
+        _require_no_control("certification by", value)
+        return value
+
+    @model_validator(mode="after")
+    def _require_at(self) -> "CertificationInput":
+        if self.at is None:
+            raise ValidationError("certification at must be a datetime or ISO 8601 text")
+        return self
+
+
 class RelationInput(InputModel):
     input_label: ClassVar[str] = "relation"
 
@@ -863,11 +886,24 @@ class RelationInput(InputModel):
     properties: dict[str, JsonValue] = Field(default_factory=dict)
     event_time: FactsTime = None
     evidence: list[EvidenceInput] = Field(default_factory=list)
+    certifications: list[CertificationInput] = Field(default_factory=list)
 
     @field_validator("type")
     @classmethod
     def _normalize_type(cls, value: str) -> str:
         return normalize_rel_type(value)
+
+    @model_serializer(mode="wrap")
+    def _omit_no_certifications(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize the relation, leaving out certifications when it lists none, as the TypeScript port does.
+
+        @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
+        @return (dict[str, Any]): the serialized relation.
+        """
+        data = handler(self)
+        if not self.certifications:
+            data.pop("certifications", None)
+        return data
 
     _proto_keys = field_validator("properties", mode="before")(_reject_proto_keys)
     _clean_json = _check(_require_clean_json, "relation property", "properties")

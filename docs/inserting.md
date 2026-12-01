@@ -284,6 +284,12 @@ await graph.insert.facts({
 })
 ```
 
+A relation can list `certifications`, each `{by, at, until}`, as an
+[export](retrieval.md#export-as-facts) writes them. They are stored only on a
+relation the insert creates, and the last one is the [mark](trust.md#certification)
+in force when it has no `until`. A relation already in the graph keeps its own;
+use `relations.certify` to mark it.
+
 `event_time` (CLI `--event-time`) is the default for relations, preferences, and
 decisions that carry none. Time arguments take a datetime or ISO 8601 text. No
 offset means UTC.
