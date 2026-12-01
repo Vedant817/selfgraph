@@ -306,14 +306,14 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       if (resolution) counts[`${type} ${resolution}`] = (counts[`${type} ${resolution}`] ?? 0) + 1;
     }
     expect(counts).toEqual({
-      "CALLS import": 7,
-      "CALLS member": 3,
+      "CALLS import": 9,
+      "CALLS member": 14,
       "CALLS scope": 2,
       "CONSTRUCTS import": 3,
-      "CONSTRUCTS scope": 2,
+      "CONSTRUCTS scope": 3,
       "EXTENDS import": 1,
       "IMPLEMENTS scope": 1,
-      "IMPORTS path": 9,
+      "IMPORTS path": 10,
       "REEXPORTS path": 2,
     });
   });

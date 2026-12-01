@@ -44,6 +44,22 @@ const MEMBERS = [
   ["CALLS", "function:ts/app.ts:main", "function:ts/lib/helpers.ts:helper", "import"],
   ["CALLS", "method:ts/lib/widget.ts:widget.run", "method:ts/lib/widget.ts:widget.render", "member"],
 ];
+const FLOWS = [
+  ["method:py/basic/a.py:service.go", "method:py/basic/a.py:widget.run"],
+  ["function:py/basic/main.py:main", "method:py/basic/a.py:widget.run"],
+  ["function:py/basic/main.py:handle", "method:py/basic/a.py:widget.render"],
+  ["function:py/flow/app.py:run", "method:py/flow/factory.py:engine.start"],
+  ["method:py/flow/app.py:service.go", "method:py/flow/factory.py:engine.start"],
+  ["function:py/flow/typed.py:narrow", "method:py/flow/typed.py:item.run"],
+  ["method:ts/app.ts:service.run", "method:ts/lib/widget.ts:widget.run"],
+  ["method:ts/app.ts:service.run", "method:ts/lib/widget.ts:widget.render"],
+  ["function:ts/app.ts:main", "method:ts/lib/widget.ts:widget.run"],
+  ["function:ts/app.ts:main", "method:ts/app.ts:service.run"],
+];
+const AMBIGUOUS =
+  "class A:\n    def go(self):\n        return 1\n\n\nclass B:\n    def go(self):\n        return 2\n\n\n" +
+  "def pick(flag):\n    x = A()\n    if flag:\n        x = B()\n    return x.go()\n\n\n" +
+  "def alias():\n    f = pick\n    return f(True)\n";
 const JAVA =
   "class Base {\n  void ping() {}\n}\n\nclass Box extends Base {\n  void a() {\n    b();\n    ping();\n  }\n\n  void b() {}\n}\n";
 const SUPER =
@@ -79,6 +95,29 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
   const copy = tempDir("sg-code-reresolve-");
   const inline = tempDir("sg-code-members-");
   const heritage = tempDir("sg-code-super-");
+  const flow = tempDir("sg-code-flow-");
+
+  it("resolves receivers through the types that variables, fields, and returns hold", async () => {
+    const g = open();
+    await g.code.index(RESOLVE);
+    const calls = (await relations(g)).filter((r) => r.type === "CALLS");
+    const byKey = new Map(calls.map((r) => [`${r.from_entity} ${r.to_entity}`, r.properties]));
+    expect(FLOWS.filter((e) => byKey.get(e.join(" "))?.resolution !== "member")).toEqual([]);
+    expect(byKey.get("function:py/flow/typed.py:process method:py/flow/typed.py:item.run")).toEqual({
+      lines: [11, 14, 15],
+      resolution: "member",
+    });
+  });
+
+  it("keeps a call on a variable whose bindings disagree as a call site", async () => {
+    writeFileSync(join(flow, "m.py"), AMBIGUOUS);
+    const g = open();
+    await g.code.index(flow);
+    const calls = (await relations(g)).filter((r) => r.type === "CALLS");
+    expect(calls.map((r) => [r.from_entity, r.to_entity, r.properties.resolution])).toEqual([
+      ["function:m.py:alias", "function:m.py:pick", "scope"],
+    ]);
+  });
 
   it("follows class bases for super calls and never the interfaces a class implements", async () => {
     writeFileSync(join(heritage, "store.ts"), HERITAGE);
