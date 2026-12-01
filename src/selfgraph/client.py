@@ -355,8 +355,9 @@ class SelfGraph:
 
     async def retrieve(
         self,
-        query: str,
+        query: str | None = None,
         *,
+        entity_ids: list[str] | None = None,
         strategy: str | None = None,
         depth: int = 3,
         k: int = 20,
@@ -368,9 +369,11 @@ class SelfGraph:
         skip_hubs: bool = False,
         **options: Any,
     ) -> RetrievalResult:
-        """Retrieve graph context for a query via keyword seeds and bounded traversal.
+        """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
 
-        @param query (str): the natural-language query to seed from.
+        @param query (str | None): the natural-language query to seed from; give this or entity_ids.
+        @param entity_ids (list[str] | None): the entities to start from instead, each a seed at score 1.0 kept in
+            seeds whatever k is; ids are canonicalized as neighbors does, and a missing one raises NotFoundError.
         @param strategy (str | None): "bfs" or "dfs" traversal order, "ppr" for personalized PageRank ranking, or
             None for the level's default.
         @param depth (int): the maximum number of hops from a seed.
@@ -389,11 +392,31 @@ class SelfGraph:
         check_options(
             "retrieve",
             options,
-            ["strategy", "depth", "k", "max_nodes", "budget_tokens", "as_of", "known_at", "seeds", "skip_hubs"],
+            [
+                "entity_ids",
+                "strategy",
+                "depth",
+                "k",
+                "max_nodes",
+                "budget_tokens",
+                "as_of",
+                "known_at",
+                "seeds",
+                "skip_hubs",
+            ],
         )
-        if not isinstance(query, str):
+        if query is None and entity_ids is None:
+            raise ValidationError("pass a query or entity_ids", field="query")
+        if query is not None and entity_ids is not None:
+            raise ValidationError("pass a query or entity_ids, not both", field="entity_ids")
+        if entity_ids is not None:
+            _ops._require_list("entity_ids", entity_ids)
+            if not entity_ids:
+                raise ValidationError("entity_ids must name at least one entity", field="entity_ids")
+            entity_ids = list(dict.fromkeys(canonical_entity_id(eid) for eid in entity_ids))
+        elif not isinstance(query, str):
             raise ValidationError(f"query must be a string, got {type_name(query)}")
-        if not query.strip():
+        elif not query.strip():
             raise ValidationError("query cannot be empty")
         if strategy is None:
             strategy = self._strategy
@@ -412,6 +435,7 @@ class SelfGraph:
         return await _retrieve(
             self,
             query,
+            entity_ids=entity_ids,
             strategy=strategy,
             depth=depth,
             k=k,

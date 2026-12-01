@@ -1134,6 +1134,7 @@ function truncate(text: string, budget: number, countTokens: (text: string) => n
 export type Strategy = (typeof STRATEGIES)[number];
 
 export interface RetrieveOptions {
+  entity_ids?: string[] | null;
   strategy?: Strategy | null;
   depth?: number;
   k?: number;
@@ -1146,6 +1147,7 @@ export interface RetrieveOptions {
 }
 
 const RETRIEVE_KEYS = keysOf<RetrieveOptions>({
+  entity_ids: true,
   strategy: true,
   depth: true,
   k: true,
@@ -1158,23 +1160,37 @@ const RETRIEVE_KEYS = keysOf<RetrieveOptions>({
 });
 
 /**
- * Retrieve graph context for a query via keyword seeds and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
+ * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
  *
  * @param graph (GraphAccess): the graph to read.
- * @param query (string): the natural-language query to seed from.
+ * @param query (string | null): the natural-language query to seed from, or null to seed from options.entity_ids.
  * Entities with at least HUB_DEGREE relations reached by the walk are listed in hubs, and a context line through one that is not a seed is marked "(via hub)": a link through a hub is weak evidence of a real connection.
  *
- * @param options (RetrieveOptions): the strategy and seeding tier (the graph's defaults when null), hop depth, seed count, entity cap, token budget, and as_of, the point in time to read the graph at (no offset means UTC; null for now), known_at, to read only what the graph held at that time (alone, it also sets as_of), and skip_hubs, to not walk through hubs other than the seeds.
+ * @param options (RetrieveOptions): entity_ids, the entities to start from in place of a query (canonicalized as neighbors does; a missing one throws NotFoundError), the strategy and seeding tier (the graph's defaults when null), hop depth, seed count, entity cap, token budget, and as_of, the point in time to read the graph at (no offset means UTC; null for now), known_at, to read only what the graph held at that time (alone, it also sets as_of), and skip_hubs, to not walk through hubs other than the seeds.
  * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
  */
 export async function retrieve(
   graph: GraphAccess,
-  query: string,
+  query: string | null = null,
   options: RetrieveOptions = {},
 ): Promise<RetrievalResult> {
-  if (typeof query !== "string") throw new ValidationError(`query must be a string, got ${typeName(query)}`);
-  if (!pyStrip(query)) throw new ValidationError("query cannot be empty");
   checkOptions("retrieve", options, RETRIEVE_KEYS);
+  let entityIds = options.entity_ids ?? null;
+  if (query === null && entityIds === null) throw new ValidationError("pass a query or entity_ids", { field: "query" });
+  if (query !== null && entityIds !== null) {
+    throw new ValidationError("pass a query or entity_ids, not both", { field: "entity_ids" });
+  }
+  if (entityIds !== null) {
+    requireList("entity_ids", entityIds);
+    if (!entityIds.length) {
+      throw new ValidationError("entity_ids must name at least one entity", { field: "entity_ids" });
+    }
+    entityIds = [...new Set(entityIds.map(canonicalEntityId))];
+  } else if (typeof query !== "string") {
+    throw new ValidationError(`query must be a string, got ${typeName(query)}`);
+  } else if (!pyStrip(query)) {
+    throw new ValidationError("query cannot be empty");
+  }
   const { embedder, max_tier: maxTier } = graph.tiers;
   const seeds = options.seeds == null ? graph.tiers.seeds : seedTier(options.seeds, embedder, maxTier);
   if (options.strategy != null && typeof options.strategy !== "string") {
@@ -1206,11 +1222,12 @@ export async function retrieve(
     if (value < least) throw new ValidationError(`${name} must be >= ${least}, got ${value}`, { field: name });
   }
   return graph.read((store, ns) =>
-    run(graph, store, ns, query, { strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs }),
+    run(graph, store, ns, query, { entityIds, strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs }),
   );
 }
 
 interface RunOptions {
+  entityIds: string[] | null;
   strategy: string;
   depth: number;
   k: number;
@@ -1222,12 +1239,30 @@ interface RunOptions {
 }
 
 /**
+ * Read the entities a retrieve starts from by id, each a seed at full score.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param entityIds (string[]): the canonical entity ids, in the order to keep them.
+ * @return ([Entity, number][]): each entity with score 1; throws NotFoundError for the first missing id.
+ */
+async function idSeeds(store: GraphPrimitives, ns: string, entityIds: string[]): Promise<[Entity, number][]> {
+  const known = new Map<string, Entity>();
+  await load(store, ns, known, entityIds);
+  return entityIds.map((eid) => {
+    const entity = known.get(eid);
+    if (entity === undefined) throw new NotFoundError("Entity", eid);
+    return [entity, 1];
+  });
+}
+
+/**
  * Seed, traverse, collect, and assemble the context, with validated options.
  *
  * @param graph (GraphAccess): the graph, for its schema and embedder.
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
- * @param query (string): the query.
+ * @param query (string | null): the query, or null to seed from opts.entityIds.
  * @param opts (RunOptions): the validated options.
  * @return (RetrievalResult): the retrieval result.
  */
@@ -1235,25 +1270,34 @@ async function run(
   graph: GraphAccess,
   store: GraphPrimitives,
   ns: string,
-  query: string,
+  query: string | null,
   opts: RunOptions,
 ): Promise<RetrievalResult> {
-  const { strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs } = opts;
+  const { entityIds, strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs } = opts;
   const { countTokens } = await loadTokenizer();
-  const queryTokens = tokens(query);
-  const exact = shortTokens(query);
-  let seedTokens = queryTokens;
-  let seeded: SeedTier = "bm25";
-  if (seeds !== "bm25" && graph.schema !== null) {
-    seedTokens = expandTokens(queryTokens, graph.schema, tokens);
-    seeded = "synonyms";
-  }
   const valid = asOf === null ? null : await ops.preferencesAsOf(store, ns, asOf);
-  let seedsScored = seedTokens.size || exact.size ? await scanSeeds(store, ns, seedTokens, k, exact, asOf, valid) : [];
-  if (seeds === "embeddings" && graph.tiers.embedder !== null) {
-    const semantic = await embeddingSeeds(graph, store, query, k, asOf, valid);
-    seedsScored = fuse([seedsScored, semantic], k);
-    seeded = "embeddings";
+  let seedsScored: [Entity, number][];
+  let queryTokens: Set<string>;
+  let seeded: string;
+  if (query === null) {
+    seedsScored = await idSeeds(store, ns, entityIds ?? []);
+    queryTokens = tokens(seedsScored.flatMap(([e]) => [e.name, ...e.aliases]).join(" "));
+    seeded = "entity_ids";
+  } else {
+    queryTokens = tokens(query);
+    const exact = shortTokens(query);
+    let seedTokens = queryTokens;
+    seeded = "bm25";
+    if (seeds !== "bm25" && graph.schema !== null) {
+      seedTokens = expandTokens(queryTokens, graph.schema, tokens);
+      seeded = "synonyms";
+    }
+    seedsScored = seedTokens.size || exact.size ? await scanSeeds(store, ns, seedTokens, k, exact, asOf, valid) : [];
+    if (seeds === "embeddings" && graph.tiers.embedder !== null) {
+      const semantic = await embeddingSeeds(graph, store, query, k, asOf, valid);
+      seedsScored = fuse([seedsScored, semantic], k);
+      seeded = "embeddings";
+    }
   }
   const seedIds = seedsScored.map(([e]) => e.id);
   const known = new Map(seedsScored.map(([e]) => [e.id, e]));
@@ -1321,7 +1365,7 @@ async function run(
   const context = assemble(passages, subgraph, names, dist, budgetTokens, countTokens, marked);
 
   return {
-    query,
+    query: query ?? "",
     strategy,
     seeds: seedsScored.map(([e, score]) => ({ id: e.id, score })),
     subgraph,

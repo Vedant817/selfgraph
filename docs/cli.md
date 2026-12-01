@@ -116,11 +116,14 @@ rule are in [MCP quick setup](mcp.md#quick-setup).
 
 ### `retrieve`
 
-Unquoted words join into one query, so `retrieve who works at Acme` works. See
-[Retrieval](retrieval.md).
+Unquoted words join into one query, so `retrieve who works at Acme` works.
+`--entity ID` starts from that entity instead of a query; repeat it for more
+than one, and pass no query with it. See [Retrieval](retrieval.md) and
+[From entity ids](retrieval.md#from-entity-ids).
 
 | Flag | Default | Meaning |
 |------|---------|---------|
+| `--entity` | | An entity id to start from instead of a query (repeatable). |
 | `--strategy` | by level | `bfs`, `dfs`, or `ppr`. |
 | `--seeds` | by level | `bm25` or `synonyms`. See [seeding tiers](retrieval.md#seeding-tiers). |
 | `--depth` | 3 | Hops from each seed. |

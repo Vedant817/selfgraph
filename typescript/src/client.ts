@@ -295,13 +295,13 @@ export class SelfGraph {
   }
 
   /**
-   * Retrieve graph context for a query via keyword seeds and bounded traversal.
+   * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    *
-   * @param query (string): the natural-language query to seed from.
-   * @param options (RetrieveOptions): strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), and skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds).
+   * @param query (string | null): the natural-language query to seed from; null to start from options.entity_ids.
+   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), and skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds).
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
-  async retrieve(query: string, options: RetrieveOptions = {}): Promise<RetrievalResult> {
+  async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
     return retrieve(this.graph, query, options);
   }
 
