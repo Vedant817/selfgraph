@@ -86,8 +86,9 @@ class Code:
     ) -> CodeIndexResult:
         """Index source code into the graph: files, declarations, module references, and call sites, with evidence.
 
-        A call whose target its scopes determine also links the caller to that declaration with CALLS, or CONSTRUCTS
-        for a type.
+        A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export.
+        A call whose target its scopes and imports determine also links the caller to that declaration with CALLS, or
+        CONSTRUCTS for a type.
 
         Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when
         there are several roots). A file whose facts and text are unchanged since the last run costs no write. A
@@ -189,6 +190,8 @@ class Code:
                 metadata={"language": source.language},
                 default_event_time=None,
                 replace_source=True,
+                placeholders=True,
+                restated=True,
             )
             files.append(
                 CodeFile(
@@ -200,7 +203,7 @@ class Code:
                     **counts,
                 )
             )
-            warnings.extend(result.warnings)
+            warnings.extend(w for w in result.warnings if w.code != "placeholder_created")
         return files, warnings
 
     async def _remove(self, kept: set[str]) -> tuple[list[CodeFile], list[InsertWarning]]:

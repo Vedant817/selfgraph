@@ -296,15 +296,23 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect([...new Set(fromTs.second.files.map((f) => f.status))]).toEqual(["unchanged"]);
   });
 
-  it.skipIf(!live.get("kuzu"))("kuzu: both languages resolve scoped calls into the same graph", async () => {
+  it.skipIf(!live.get("kuzu"))("kuzu: both languages resolve calls and imports into the same graph", async () => {
     const fromTs = (await ts("kuzu", uniqueNs("conf_resolve_ts"), (g) => codeGraph(g, RESOLVE_FIXTURE))) as {
       relations: [string, string, string, string, { resolution?: string }][];
     };
     expect(fromTs).toEqual(py("code_resolve", "kuzu", uniqueNs("conf_resolve_py")));
-    expect(fromTs.relations.filter((r) => r[4].resolution).map((r) => [r[2], r[4].resolution])).toEqual([
-      ["CALLS", "scope"],
-      ["CONSTRUCTS", "scope"],
-    ]);
+    const counts: Record<string, number> = {};
+    for (const [, , type, , { resolution }] of fromTs.relations) {
+      if (resolution) counts[`${type} ${resolution}`] = (counts[`${type} ${resolution}`] ?? 0) + 1;
+    }
+    expect(counts).toEqual({
+      "CALLS import": 4,
+      "CALLS scope": 2,
+      "CONSTRUCTS import": 3,
+      "CONSTRUCTS scope": 2,
+      "IMPORTS path": 8,
+      "REEXPORTS path": 2,
+    });
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {
