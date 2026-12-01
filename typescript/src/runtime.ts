@@ -36,6 +36,7 @@ import {
   type LLMConfig,
   type PruneResult,
   type Relation,
+  type SyncResult,
 } from "./models.js";
 import { invalidatedNote } from "./ops.js";
 import type { GraphStore } from "./protocols.js";
@@ -133,12 +134,12 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
 }
 
 /**
- * Reword an insert result's warnings, or a prune result's note, for the CLI and MCP server, which take settings from flags or the environment.
+ * Reword an insert or sync result's warnings, or a prune result's note, for the CLI and MCP server, which take settings from flags or the environment.
  *
- * @param result (InsertResult | PruneResult): the insert or prune result.
- * @return (InsertResult | PruneResult): the same result.
+ * @param result (InsertResult | SyncResult | PruneResult): the insert, sync, or prune result.
+ * @return (InsertResult | SyncResult | PruneResult): the same result.
  */
-export function surfaced<T extends InsertResult | PruneResult>(result: T): T {
+export function surfaced<T extends InsertResult | SyncResult | PruneResult>(result: T): T {
   if ("warnings" in result) {
     for (const warning of result.warnings) warning.message = surfaceHint(warning.message);
   } else if (result.note !== null) {

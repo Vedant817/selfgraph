@@ -1,0 +1,86 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { beforeAll, expect, it } from "vitest";
+
+import { globPattern, watchFolder } from "../src/cli.js";
+import type { SyncResult } from "../src/index.js";
+import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir } from "./helpers.js";
+
+const dir = tempDir("sg-sync-cli-");
+const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu"), "--namespace", "cli_sync"];
+const cli = (args: string[]) => runCli([...kuzu, ...args], { env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined } });
+
+const open = freshGraphs(KUZU_SPEC, "sync_watch");
+
+beforeAll(buildCli);
+
+it("compiles globs where only ** spans directories", () => {
+  const [deep, top] = [globPattern("**/*.md"), globPattern("*.md")];
+  expect(["a.md", "x/y/a.md", "a.mdx", "a.txt"].map((p) => deep.test(p))).toEqual([true, true, false, false]);
+  expect(["a.md", "x/a.md"].map((p) => top.test(p))).toEqual([true, false]);
+  expect([globPattern("notes/?.txt").test("notes/a.txt"), globPattern("notes/?.txt").test("notes/ab.txt")]).toEqual([
+    true,
+    false,
+  ]);
+});
+
+it("syncs a folder of text files, skipping hidden folders and files that are not UTF-8", () => {
+  const folder = join(dir, "notes");
+  for (const sub of ["deep", ".hidden"]) mkdirSync(join(folder, sub), { recursive: true });
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  writeFileSync(join(folder, "deep", "b.txt"), "Bob knows Carol.");
+  writeFileSync(join(folder, ".hidden", "c.md"), "Dan met Erin.");
+  writeFileSync(join(folder, "d.json"), "Dan met Erin.");
+  writeFileSync(join(folder, "bad.md"), Buffer.from([0x43, 0x61, 0x66, 0xe9]));
+  writeFileSync(join(folder, "empty.md"), " \n");
+  const first = cli(["sync", folder]);
+  expect(first.code).toBe(0);
+  const out = first.out as SyncResult;
+  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
+    ["a.md", "added"],
+    ["deep/b.txt", "added"],
+  ]);
+  expect(out.warnings.slice(0, 2).map((w) => [w.code, w.source_id, w.message])).toEqual([
+    ["source_skipped", "bad.md", "bad.md was skipped: it is not valid UTF-8 text"],
+    ["source_skipped", "empty.md", "empty.md was skipped: it is empty"],
+  ]);
+  expect(first.err).toContain("selfgraph: source_skipped: bad.md was skipped: it is not valid UTF-8 text\n");
+  const again = cli(["sync", folder, "--glob", "*.md", "--remove-missing"]);
+  expect((again.out as SyncResult).sources.map((s) => [s.source_id, s.status])).toEqual([
+    ["a.md", "unchanged"],
+    ["deep/b.txt", "removed"],
+  ]);
+});
+
+it("rejects a missing directory and a bad interval", () => {
+  const nope = join(dir, "nope");
+  const missing = cli(["sync", nope]);
+  expect([missing.code, missing.err]).toEqual([
+    2,
+    cliError("invalid_argument", `'${nope}' is not a directory`, "selfgraph sync", "directory"),
+  ]);
+  const watch = cli(["sync", dir, "--watch", "0"]);
+  expect([watch.code, watch.err]).toEqual([
+    2,
+    cliError("invalid_argument", "--watch expects a positive number of seconds, got '0'", "selfgraph sync", "watch"),
+  ]);
+});
+
+it("watches a folder and syncs a changed file", async () => {
+  const folder = join(dir, "watch");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
+  const lines = watchFolder(open({ extraction: "regex" }), folder, { glob: [], watch: 0.01 });
+  try {
+    expect([(await lines.next()).value, (await lines.next()).value]).toEqual([
+      "added a.md (1 added, 0 kept, 0 retired)",
+      "added b.md (1 added, 0 kept, 0 retired)",
+    ]);
+    writeFileSync(join(folder, "a.md"), "Alice works at Globex.");
+    expect((await lines.next()).value).toBe("updated a.md (1 added, 0 kept, 1 retired)");
+  } finally {
+    await lines.return(undefined);
+  }
+});

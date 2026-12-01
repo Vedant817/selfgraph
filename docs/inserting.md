@@ -135,6 +135,9 @@ Each source gets one status:
 - `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,
   `resolver`, and `contradiction`, passed to each `insert.text`.
 
+From the command line, [`selfgraph sync`](cli.md#sync) syncs a folder of `.md`
+and `.txt` files once, or keeps watching it.
+
 ### With an LLM
 
 ```python

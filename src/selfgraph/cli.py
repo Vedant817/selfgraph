@@ -5,10 +5,11 @@ import asyncio
 import dataclasses
 import errno
 import logging
+import math
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Collection, Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn, get_args
@@ -24,7 +25,8 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
-from .models import Stance, Status, TimelineEvent
+from .ids import _unstorable
+from .models import InsertWarning, Stance, Status, SyncedSource, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
@@ -76,6 +78,7 @@ _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges w
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
+_SYNC_GLOBS = ("**/*.md", "**/*.txt")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology"""
@@ -411,6 +414,158 @@ async def _export_obsidian(graph, args):
             f"cannot write the vault to {str(folder)!r}: {kind or exc.strerror or exc}", field="directory"
         ) from exc
     return {"directory": str(folder), "notes": len(notes)}
+
+
+def _seconds(value: str) -> float:
+    """An argparse type for a positive number of seconds.
+
+    @param value (str): the flag value.
+    @return (float): the seconds.
+    """
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = math.nan
+    if not seconds > 0 or math.isinf(seconds):
+        raise argparse.ArgumentTypeError(f"--watch expects a positive number of seconds, got {value!r}")
+    return seconds
+
+
+def _glob(pattern: str) -> re.Pattern[str]:
+    """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
+
+    @param pattern (str): the glob, such as notes/?.txt.
+    @return (re.Pattern[str]): the pattern, for fullmatch.
+    """
+    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
+    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
+
+
+def _scan(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
+    """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
+
+    @param folder (Path): the folder.
+    @param globs (list[re.Pattern[str]]): the compiled globs.
+    @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
+    """
+    found: dict[str, tuple[int, int]] = {}
+    pending = [(folder, "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = prefix + entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if not entry.name.startswith("."):
+                        pending.append((Path(entry.path), f"{path}/"))
+                elif entry.is_file() and any(glob.fullmatch(path) for glob in globs):
+                    try:
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    found[path] = (stat.st_mtime_ns, stat.st_size)
+    return found
+
+
+def _source_text(folder: Path, path: str) -> tuple[str | None, str | None]:
+    """Read a file as UTF-8 text for sync.
+
+    @param folder (Path): the synced folder.
+    @param path (str): the file's relative path.
+    @return (tuple[str | None, str | None]): the text, or None with the reason the file is skipped.
+    """
+    try:
+        data = (folder / path).read_bytes()
+    except OSError:
+        return None, "it cannot be read"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "it is not valid UTF-8 text"
+    if not text.strip():
+        return None, "it is empty"
+    if _unstorable(text):
+        return None, "it holds a NUL character"
+    return text, None
+
+
+async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: Collection[str]) -> SyncResult:
+    """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed sync command.
+    @param folder (Path): the synced folder.
+    @param paths (Iterable[str]): every file found, by relative path.
+    @param changed (Collection[str]): the files to read and sync.
+    @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+    """
+    sources: dict[str, str | None] = {}
+    skipped: list[InsertWarning] = []
+    for path in sorted(paths):
+        text, reason = _source_text(folder, path) if path in changed else (None, None)
+        sources[path] = text
+        if reason is not None:
+            message = f"{path} was skipped: {reason}"
+            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
+    result = await graph.insert.sync(
+        sources,
+        remove_missing=args.remove_missing,
+        resolver=args.call_resolver,
+        contradiction=args.call_contradiction,
+    )
+    result.warnings[:0] = skipped
+    return _inserted(result)
+
+
+def _synced_line(source: SyncedSource) -> str:
+    """One line for a source a sync changed: its status, id, and relation counts.
+
+    @param source (SyncedSource): the synced source.
+    @return (str): the line.
+    """
+    diff = source.source_diff
+    counts = "" if diff is None else f" ({len(diff.added)} added, {len(diff.kept)} kept, {len(diff.retired)} retired)"
+    return f"{source.status} {source.source_id}{counts}"
+
+
+async def _watch(graph, args) -> AsyncIterator[str]:
+    """Sync a folder, then poll it and sync each file whose mtime or size changed, yielding a line per change.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed sync command; watch holds the seconds between polls.
+    @return (AsyncIterator[str]): one line per source each sync added, updated, or removed.
+    """
+    folder = Path(args.directory)
+    globs = [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS]
+    seen: dict[str, tuple[int, int]] | None = None
+    while True:
+        found = _scan(folder, globs)
+        changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
+        gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
+        if seen is None or changed or gone:
+            for source in (await _sync_files(graph, args, folder, found, changed)).sources:
+                if source.status != "unchanged":
+                    yield _synced_line(source)
+        seen = found
+        await asyncio.sleep(args.watch)
+
+
+async def _sync(graph, args):
+    """Sync a folder once and return the result, or with --watch print a line per change until interrupted.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed sync command.
+    @return (SyncResult | None): the sync result, or None with --watch.
+    """
+    folder = Path(args.directory)
+    if not folder.is_dir():
+        raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
+    if args.watch is None:
+        found = _scan(folder, [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS])
+        return await _sync_files(graph, args, folder, found, found.keys())
+    async for line in _watch(graph, args):
+        print(line, flush=True)
 
 
 def _add_list_paging(p: argparse.ArgumentParser) -> None:
@@ -785,6 +940,32 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     io.set_defaults(func=insert_facts)
+
+    sy = sub.add_parser(
+        "sync", help="sync a folder of text files into the graph, extracting only the files that changed"
+    )
+    sy.add_argument("directory")
+    sy.add_argument(
+        "--glob",
+        action="append",
+        metavar="PATTERN",
+        help="files to sync, relative to DIRECTORY (repeatable; default **/*.md and **/*.txt)",
+    )
+    sy.add_argument(
+        "--remove-missing",
+        action="store_true",
+        help="retire every other source in the namespace: relations only it stated are invalidated",
+    )
+    sy.add_argument(
+        "--watch",
+        nargs="?",
+        const=2.0,
+        type=_seconds,
+        metavar="SECONDS",
+        help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
+    )
+    _add_call_overrides(sy)
+    sy.set_defaults(func=_sync)
 
     ent = sub.add_parser(
         "entity", help="create/get/list/find/evidence/merges/unmerge/update/delete entities"

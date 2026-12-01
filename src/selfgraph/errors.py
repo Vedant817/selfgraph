@@ -275,6 +275,10 @@ WARNING_HINTS: dict[str, str] = {
     "ner_extraction": (
         "Text was extracted with spaCy NER, without an LLM (Python only). Configure an LLM when the graph matters."
     ),
+    "source_skipped": (
+        "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and "
+        "left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out."
+    ),
 }
 DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/v{version}/docs/errors.md"
 AGENT_GUIDE = "site-packages/selfgraph/errors.md"

@@ -48,6 +48,7 @@ from .models import (
     LLMConfig,
     PruneResult,
     Relation,
+    SyncResult,
     as_input,
     check_options,
     conflicting_prefix,
@@ -89,7 +90,7 @@ _IGNORED_BY_STORE = {"kuzu": ("auth", "database")}
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
 _FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL"
 _PARAM_REF = re.compile(r"\$(\w+)")
-_Hinted = TypeVar("_Hinted", InsertResult, PruneResult)
+_Hinted = TypeVar("_Hinted", InsertResult, SyncResult, PruneResult)
 
 
 @dataclass
@@ -344,13 +345,13 @@ def bind_params(query: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def surfaced(result: _Hinted) -> _Hinted:
-    """Reword an insert result's warnings, or a prune result's note, for the CLI and MCP server, which take settings
-    from flags or the environment.
+    """Reword an insert or sync result's warnings, or a prune result's note, for the CLI and MCP server, which take
+    settings from flags or the environment.
 
-    @param result (InsertResult | PruneResult): the insert or prune result.
-    @return (InsertResult | PruneResult): the same result.
+    @param result (InsertResult | SyncResult | PruneResult): the insert, sync, or prune result.
+    @return (InsertResult | SyncResult | PruneResult): the same result.
     """
-    if isinstance(result, InsertResult):
+    if isinstance(result, (InsertResult, SyncResult)):
         for warning in result.warnings:
             warning.message = surface_hint(warning.message)
     elif result.note is not None:

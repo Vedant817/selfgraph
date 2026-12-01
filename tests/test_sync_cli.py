@@ -1,0 +1,64 @@
+import asyncio
+import json
+
+import pytest
+from helpers import cli, fresh_graph, run
+
+from selfgraph import ValidationError
+from selfgraph.cli import _glob, _watch, build_parser, dispatch
+
+
+def test_globs_span_directories_only_with_double_star():
+    deep, top = _glob("**/*.md"), _glob("*.md")
+    assert [bool(deep.fullmatch(p)) for p in ("a.md", "x/y/a.md", "a.mdx", "a.txt")] == [True, True, False, False]
+    assert [bool(top.fullmatch(p)) for p in ("a.md", "x/a.md")] == [True, False]
+    assert _glob("notes/?.txt").fullmatch("notes/a.txt") and not _glob("notes/?.txt").fullmatch("notes/ab.txt")
+
+
+def test_cli_sync_reads_text_files_and_skips_what_is_not_utf8(capsys, caplog, tmp_path):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    (tmp_path / "notes" / "b.txt").write_text("Bob knows Carol.", encoding="utf-8")
+    (tmp_path / ".hidden" / "c.md").write_text("Dan met Erin.", encoding="utf-8")
+    (tmp_path / "d.json").write_text("Dan met Erin.", encoding="utf-8")
+    (tmp_path / "bad.md").write_bytes(b"Caf\xe9 au lait")
+    (tmp_path / "empty.md").write_text(" \n", encoding="utf-8")
+    g = fresh_graph("sync-cli", extraction="regex")
+    run(dispatch(g, build_parser().parse_args(["sync", str(tmp_path)])))
+    printed = capsys.readouterr()
+    out = json.loads(printed.out)
+    assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("a.md", "added"), ("notes/b.txt", "added")]
+    assert [(w["code"], w["source_id"], w["message"]) for w in out["warnings"][:2]] == [
+        ("source_skipped", "bad.md", "bad.md was skipped: it is not valid UTF-8 text"),
+        ("source_skipped", "empty.md", "empty.md was skipped: it is empty"),
+    ]
+    assert "source_skipped: bad.md was skipped: it is not valid UTF-8 text" in caplog.messages
+    (tmp_path / "a.md").unlink()
+    out = cli(g, ["sync", str(tmp_path), "--glob", "*.md", "--remove-missing"], capsys)
+    assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("a.md", "removed"), ("notes/b.txt", "removed")]
+
+
+def test_cli_sync_rejects_a_missing_directory_and_a_bad_interval(tmp_path):
+    g = fresh_graph("sync-cli-bad", extraction="regex")
+    with pytest.raises(ValidationError, match="is not a directory$") as missing:
+        cli(g, ["sync", str(tmp_path / "nope")], None)
+    assert missing.value.field == "directory"
+    with pytest.raises(ValidationError, match=r"^--watch expects a positive number of seconds, got '0'$") as bad:
+        build_parser().parse_args(["sync", str(tmp_path), "--watch", "0"])
+    assert bad.value.field == "watch"
+
+
+def test_watch_syncs_a_changed_file(tmp_path):
+    (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    (tmp_path / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
+    g = fresh_graph("sync-watch", extraction="regex")
+    args = build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01"])
+    lines = _watch(g, args)
+    assert [run(anext(lines)) for _ in range(2)] == [
+        "added a.md (1 added, 0 kept, 0 retired)",
+        "added b.md (1 added, 0 kept, 0 retired)",
+    ]
+    (tmp_path / "a.md").write_text("Alice works at Globex.", encoding="utf-8")
+    assert run(asyncio.wait_for(anext(lines), 10)) == "updated a.md (1 added, 0 kept, 1 retired)"
+    run(lines.aclose())
