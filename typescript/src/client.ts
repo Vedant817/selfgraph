@@ -28,6 +28,7 @@ import {
   type NeighborsResult,
   type PathResult,
   type Readiness,
+  type ReadinessCounts,
   type RetrievalResult,
 } from "./models.js";
 import * as ops from "./ops.js";
@@ -388,7 +389,7 @@ export class SelfGraph {
   async readiness(): Promise<Readiness> {
     const base = { store: this.store.constructor.name, namespace: this.namespace };
     const hasSchema = this.schema !== null;
-    let counts: Record<string, number>;
+    let counts: ReadinessCounts;
     let lint: LintIssue[];
     try {
       [counts, lint] = await this.graph.read((store, ns) => inspect(store, ns, this.schema));
@@ -405,7 +406,7 @@ export class SelfGraph {
       };
     }
     return {
-      ready: (counts.entities ?? 0) > 0,
+      ready: counts.entities > 0,
       ...base,
       reachable: true,
       error: null,

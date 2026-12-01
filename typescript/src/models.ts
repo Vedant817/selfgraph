@@ -756,8 +756,18 @@ export interface Readiness {
   reachable: boolean;
   error: string | null;
   has_schema: boolean;
-  counts: Record<string, number>;
+  counts: Partial<ReadinessCounts>;
   lint: LintIssue[];
+}
+
+export interface ReadinessCounts {
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+  sources: number;
+  entity_types: Record<string, number>;
+  relation_types: Record<string, number>;
 }
 
 export interface NamespaceInfo {

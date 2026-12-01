@@ -94,6 +94,7 @@ export {
   PromptTemplate,
   type PruneResult,
   type Readiness,
+  type ReadinessCounts,
   type Relation,
   RelationInput,
   type RetrievalResult,
