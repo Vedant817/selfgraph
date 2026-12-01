@@ -32,7 +32,7 @@ const TOOL_NAMES = `certify_relation check_answerable check_readiness create_dec
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations
-  maintenance_prune neighbors preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
+  maintenance_prune merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -303,6 +303,22 @@ describe("MCP hints per session", () => {
 });
 
 describe("MCP tools over Kuzu", () => {
+  it("merges two stored entities with merge_entities and lists the manual record", async () => {
+    await configure({ namespace: "mcp_merge" });
+    const entities = [
+      { type: "Company", name: "Acme" },
+      { type: "Company", name: "Acme Widgets" },
+    ];
+    await mcpOk("insert_facts", { facts: { entities }, resolver: "exact" });
+    const res = await mcpOk<{ merges: Array<{ id: string; reason: string }> }>("merge_entities", {
+      survivor_id: "company:acme",
+      absorbed_id: "company:acme-widgets",
+    });
+    expect(res.merges.map((m) => m.reason)).toEqual(["manual"]);
+    const merges = await mcpOk<{ items: Array<{ id: string }> }>("entity_merges", { id: "company:acme" });
+    expect(merges.items.map((m) => m.id)).toEqual([res.merges[0]!.id]);
+  });
+
   it("maps event_time on every write tool, dates facts inserts, and clears decision and preference fields", async () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
@@ -532,7 +548,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 44 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 45 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");

@@ -253,6 +253,35 @@ a record with `reverted_at` set is no longer live. Unmerging it twice raises
 Deleting the survivor, or an entity whose id a merge absorbed, deletes those merge
 records. A later merge of the same pair starts fresh.
 
+### Merging stored entities by hand
+
+```python
+res = await graph.entities.merge("company:acme", "company:acme-widgets")
+```
+
+`entities.merge(survivor_id, absorbed_id)` merges two entities already in the
+graph exactly as a resolver merge does. The survivor keeps its id, name, type,
+and values. The absorbed entity adds its name and aliases as aliases, fills
+missing external ids and properties, and its current relations, preferences,
+decisions, and evidence move to the survivor. It returns an `InsertResult` with
+the survivor, the moved objects, the record, and the `entity_merged` and
+`merge_self_loop` warnings.
+
+The record has reason `manual` and confidence 1.0, so `entities.merges` lists it
+and `unmerge` reverses it. Moved relations are written with contradiction checks
+off, as `unmerge` writes them back.
+
+- Both entities must exist (`NotFoundError`) and differ (`ValidationError`).
+- Their types must be compatible as for a resolver merge: the same, or related
+  through the schema's `parent` or aliases (`ValidationError`).
+- The survivor cannot be a [placeholder](inserting.md#references-to-entities-not-yet-inserted),
+  since writing into it would fill it. A placeholder can be absorbed.
+- A certified relation of the absorbed entity is refused, as `unmerge` refuses one.
+- Older relation and preference versions of the absorbed entity go with it, as
+  on delete, so `unmerge` restores its current facts.
+- Merge records that rewrote onto the absorbed entity are not updated. Unmerge
+  them first if you may want to undo them later.
+
 ## Looking up entities
 
 `entities.find(name, type=None, fuzzy=False, limit=10)` turns a name into the
@@ -292,6 +321,7 @@ and the other stores, read every entity.
 | Look up entities by name | `selfgraph entity find NAME [--type T] [--fuzzy] [--limit N]` | `find_entities` |
 | Look up entities by external id | `selfgraph entity find --external-id SYSTEM=ID` | `find_entities` `external_id` |
 | List merge records | `selfgraph entity merges ID` | `entity_merges` |
+| Merge two stored entities | `selfgraph entity merge SURVIVOR ABSORBED` | `merge_entities` |
 | Reverse a merge | `selfgraph entity unmerge MERGE_ID` | `unmerge_entity` |
 
 ## TypeScript

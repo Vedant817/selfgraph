@@ -61,6 +61,22 @@ describe("built CLI against Kuzu", () => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
 
+  it("merges two stored entities with entity merge", () => {
+    const ns = ["--namespace", "cli_merge"];
+    const facts = JSON.stringify({
+      entities: [
+        { type: "Company", name: "Acme" },
+        { type: "Company", name: "Acme Widgets" },
+      ],
+    });
+    expect(cli([...kuzu, ...ns, "insert", "facts", "-", "--resolver", "exact"], { input: facts }).code).toBe(0);
+    const out = cli([...kuzu, ...ns, "entity", "merge", "company:acme", "company:acme-widgets"]).out as {
+      merges: Array<{ reason: string }>;
+      entities: Array<{ id: string }>;
+    };
+    expect([out.merges[0]!.reason, out.entities[0]!.id]).toEqual(["manual", "company:acme"]);
+  });
+
   it("lists the namespaces that hold data, with counts and the active one", () => {
     seed(["--namespace", "cli_ns_a"], "Ann", "Bob");
     seed(["--namespace", "cli_ns_b"], "Cy");

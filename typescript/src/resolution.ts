@@ -8,7 +8,17 @@ import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { fromIso, jsonIso, toIso } from "./internal/time.js";
 import { DECIMAL_CLASS } from "./internal/unicode.js";
-import { L_ENTITY, L_EVIDENCE, L_MERGE, L_MERGE_ENTRY, L_SOURCE_VERSION, L_TRACE } from "./labels.js";
+import {
+  L_ENTITY,
+  L_EVIDENCE,
+  L_MERGE,
+  L_MERGE_ENTRY,
+  L_PROFILE,
+  L_SOURCE_VERSION,
+  L_TRACE,
+  PREFERENCE_EDGE_TYPES,
+  R_CONSIDERED,
+} from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
 import { scanLiveMerges } from "./maintenance.js";
 import {
@@ -19,6 +29,7 @@ import {
   EntityInput,
   type EntityMatch,
   type Evidence,
+  type InsertResult,
   type InsertWarning,
   insertWarning,
   type JsonObject,
@@ -1437,6 +1448,224 @@ export function mergeWarnings(records: readonly MergeRecord[]): InsertWarning[] 
     chunk_id: null,
     merge_id: rec.id,
   }));
+}
+
+const ownId = (oid: string, derived: string): string | null => (oid === derived ? null : oid);
+const pick = <T, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> =>
+  Object.fromEntries(keys.map((k) => [k, obj[k]])) as Pick<T, K>;
+
+/**
+ * Merge one stored entity into another as a resolver merge would, with reason manual, so unmerge reverses it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param survivorId (string): the entity that keeps its id, name, type, and values.
+ * @param absorbedId (string): the entity folded into it.
+ * @param schema (ParsedSchema | null): the active schema, for type compatibility.
+ * @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
+ */
+export async function mergeEntities(
+  runner: Runner,
+  ns: string,
+  survivorId: string,
+  absorbedId: string,
+  schema: ParsedSchema | null,
+): Promise<InsertResult> {
+  const pair = [ids.canonicalEntityId(survivorId), ids.canonicalEntityId(absorbedId)] as const;
+  [survivorId, absorbedId] = pair;
+  if (survivorId === absorbedId) {
+    throw new ValidationError(`cannot merge entity ${pyRepr(absorbedId)} into itself`, { field: "absorbed_id" });
+  }
+  for (const eid of [...pair].sort(comparePy)) await runner.lockNode(ns, L_ENTITY, eid);
+  const found = await ops.nodesById(runner, ns, L_ENTITY, [...pair]);
+  for (const eid of pair) if (!found.has(eid)) throw await ops.missingEntity(runner, ns, eid);
+  const survivor = decodeEntity(found.get(survivorId)!);
+  const absorbed = decodeEntity(found.get(absorbedId)!);
+  if (survivor.placeholder) {
+    throw new ValidationError(`entity ${pyRepr(survivorId)} is a placeholder; merge it into a stored entity instead`, {
+      field: "survivor_id",
+    });
+  }
+  if (!compatibleTypes(absorbed.type, schema).has(ops.entityTypeKey(survivor.type))) {
+    throw new ValidationError(
+      `cannot merge ${absorbed.type} ${pyRepr(absorbedId)} into ${survivor.type} ${pyRepr(survivorId)}: ` +
+        "the types are not compatible",
+      { field: "absorbed_id" },
+    );
+  }
+  const edges: EdgeRow[] = [];
+  for (const side of ["from_in", "to_in"] as const) {
+    const rows = await ops.edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, [absorbedId]);
+    edges.push(...rows.filter((e) => ops.isRelationType(e.type)));
+  }
+  const byId = new Map(edges.map(ops.relationOf).flatMap((r) => (r.is_current ? [[r.id, r] as const] : [])));
+  const current = [...byId.values()].sort((a, b) => comparePy(a.id, b.id));
+  for (const rel of current) {
+    if (rel.certified_at !== null) {
+      throw new ValidationError(
+        `relation ${rel.id} is certified, and merging ${pyRepr(absorbedId)} into ${pyRepr(survivorId)} would change it`,
+        { code: "relation_certified" },
+      );
+    }
+  }
+  const profile = ids.profileId(absorbedId);
+  const prefEdges = [
+    ...(await ops.edgesAt(runner, ns, { from_label: L_PROFILE, current_only: true }, "from_in", [profile])),
+    ...(await ops.edgesAt(runner, ns, { from_label: L_PROFILE, to_label: L_ENTITY, current_only: true }, "to_in", [
+      absorbedId,
+    ])),
+    ...(await ops.preferencesAbout(runner, ns, new Set([absorbedId]))),
+  ];
+  const prefs = new Map(
+    prefEdges
+      .filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type))
+      .map((e) => [e.props.id as string, ops.preferenceOf(e)]),
+  );
+  const tids = new Set((await ops.tracesTouchingEntities(runner, ns, [absorbedId])).keys());
+  const considered = { from_label: L_TRACE, to_label: L_ENTITY, type: R_CONSIDERED };
+  for (const e of await ops.edgesAt(runner, ns, considered, "to_in", [absorbedId])) tids.add(e.from_id);
+  const traces = await ops.getTraces(runner, ns, [...tids].sort(comparePy));
+  const moving = new Set(current.map((r) => r.id));
+  const facts: ParsedExtraction = {
+    entities: [],
+    relations: current.map((r) =>
+      parseOrThrow(
+        RelationInput,
+        {
+          ...pick(r, ["from_entity", "type", "to_entity", "properties", "event_time"]),
+          id: ownId(r.id, ids.relationId(r.from_entity, r.type, r.to_entity)),
+        },
+        "relation",
+      ),
+    ),
+    preferences: [...prefs.keys()].sort(comparePy).map((pid) => {
+      const p = prefs.get(pid)!;
+      const id = ownId(p.id, ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity));
+      const fields = [
+        "subject_entity",
+        "stance",
+        "key",
+        "value_entity",
+        "about_entity",
+        "strength",
+        "properties",
+        "event_time",
+      ] as const;
+      return parseOrThrow(PreferenceInput, { ...pick(p, fields), id }, "preference");
+    }),
+    decisions: traces.map((d) => {
+      const steps = d.steps.filter(
+        (s) => moving.has(s.relation_id) || ![s.from_entity, s.to_entity].includes(absorbedId),
+      );
+      const fields = [
+        "title",
+        "actor_entity",
+        "summary",
+        "rationale",
+        "outcome_entity",
+        "alternative_entities",
+        "status",
+        "event_time",
+      ] as const;
+      const id = ownId(d.id, ids.decisionId(d.actor_entity, d.title));
+      return parseOrThrow(
+        DecisionTraceInput,
+        { ...pick(d, fields), id, steps: steps.map((s) => s.relation_id) },
+        "decision",
+      );
+    }),
+  };
+  const rowsOf = async (target: string): Promise<Evidence[]> =>
+    (await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [target])).map(decodeEvidence);
+  const evidence = new Map<string, Evidence[]>();
+  for (const r of current) evidence.set(r.id, await rowsOf(r.id));
+  const own = await rowsOf(absorbedId);
+  for (const rid of ops.dedupList(edges.map((e) => e.props.id as string))) {
+    await runner.deleteEdges(ns, rid);
+    await ops.deleteEvidence(runner, ns, rid);
+  }
+  for (const pid of [...prefs.keys()].sort(comparePy)) await runner.deleteEdges(ns, pid);
+  for (const tid of [...tids].sort(comparePy)) await ops.deleteTraceQuietly(runner, ns, tid);
+  await runner.deleteNodes(ns, L_PROFILE, [profile]);
+  await ops.deleteEvidence(runner, ns, absorbedId);
+  await runner.deleteNodes(ns, L_ENTITY, [absorbedId]);
+
+  const at = new Date();
+  const candidate = parseOrThrow(
+    EntityInput,
+    pick(absorbed, ["type", "name", "aliases", "external_ids", "properties"]),
+    "entity",
+  );
+  const merge: PendingMerge = {
+    absorbed_id: absorbedId,
+    survivor_id: survivorId,
+    candidate,
+    decision: { confidence: 1.0, reason: "manual" },
+    added_aliases: [],
+    added_external_ids: [],
+    added_properties: [],
+    rewrites: [],
+  };
+  noteAdded(merge, absorbInto(survivor, candidate, absorbed.name));
+  const resolution: Resolution = { facts, merges: [merge], warnings: [], via: new Map() };
+  const held: Array<[MergeRewrite, ParsedRelationInput["evidence"]]> = [];
+  const mapping = new Map([[absorbedId, survivorId]]);
+  const rewritten = await rewriteRefs(
+    runner,
+    ns,
+    facts,
+    mapping,
+    new Map([[absorbedId, merge]]),
+    resolution.warnings,
+    resolution.via!,
+    held,
+  );
+  for (const [rw] of held) {
+    const rid = ridOf(parseOrThrow(RelationInput, rw.original, "relation"));
+    rw.evidence = evidence.get(rid)!;
+    evidence.delete(rid);
+  }
+  const [entity] = await ops.upsertEntities(
+    runner,
+    ns,
+    [redirect(candidate, survivor)],
+    own,
+    at,
+    new Set(),
+    new Map([[survivorId, [ids.entityMergeId(survivorId, absorbedId)]]]),
+  );
+  const items = [...evidence.values()].map((ev, i) => [rewritten.relations[i]!, ev] as const);
+  const relations = await ops.upsertRelations(runner, ns, items, null, at, {
+    via: items.map(([rel, ev]) => ev.map(() => statementsOf(resolution, rel))),
+  });
+  const preferences = await ops.upsertPreferences(runner, ns, rewritten.preferences, null, at);
+  const decisions: DecisionTrace[] = [];
+  for (const d of rewritten.decisions) {
+    decisions.push(
+      await ops.upsertTrace(runner, ns, {
+        ...pick(d, ["title", "actor_entity", "summary", "rationale", "outcome_entity", "event_time"]),
+        tid: d.id || ids.decisionId(d.actor_entity, d.title),
+        step_rel_ids: [...d.steps],
+        alternative_entities: [...d.alternative_entities],
+        status: d.status ?? DEFAULT_STATUS,
+        created_at: at,
+      }),
+    );
+  }
+  const merges = await saveMerges(runner, ns, resolution, null, null, [], at);
+  return {
+    source_id: null,
+    source_version: null,
+    created_at: at,
+    entities: [entity!],
+    relations: ops.uniqueById(relations),
+    preferences: ops.uniqueById(preferences),
+    decisions,
+    warnings: [...mergeWarnings(merges), ...resolution.warnings],
+    merges,
+    tiers: {},
+    source_diff: null,
+  };
 }
 
 /**

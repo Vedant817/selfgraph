@@ -499,6 +499,14 @@ async def entity_merges(id: str, limit: Integer = DEFAULT_PAGE_LIMIT, cursor: st
     return to_jsonable(await g.entities.merges(id, limit=limit, cursor=cursor))
 
 
+async def merge_entities(survivor_id: str, absorbed_id: str) -> dict[str, Any]:
+    """Merge a stored entity into another as entity resolution would: the survivor keeps its id, name, type, and
+    values; the absorbed entity's names become aliases and its relations, preferences, decisions, and evidence move
+    over. Recorded with reason manual, so unmerge_entity reverses it."""
+    g = await _graph_handle()
+    return to_jsonable(await g.entities.merge(survivor_id, absorbed_id))
+
+
 async def unmerge_entity(merge_id: str) -> dict[str, Any]:
     """Reverse one merge by merge id: recreate the absorbed entity, drop the aliases it added to the survivor,
     and move its relations, preferences, and decisions back."""
@@ -1025,6 +1033,7 @@ TOOLS = [
     find_entities,
     entity_evidence,
     entity_merges,
+    merge_entities,
     unmerge_entity,
     update_entity,
     delete_entity,
