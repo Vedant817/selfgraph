@@ -2220,6 +2220,12 @@ async def write(graph):
         await quoted(as_of="2099-01-01T00:00:00Z"),
     ]
     assert out["restore_source"] == [[berlin], [paris], [paris], [paris], [berlin]], out["restore_source"]
+    synced = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_sync", extraction="regex")
+    folder = {"a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin."}
+    sync_first = await synced.insert.sync(folder)
+    sync_again = await synced.insert.sync(folder)
+    sync_edit = await synced.insert.sync({"a.md": "Alice works at Acme.", "c.md": None}, remove_missing=True)
+    out["sync"] = to_jsonable({"first": sync_first, "again": sync_again, "edit": sync_edit})
     await graph.insert.facts(
         {"entities": [{"type": "Database", "name": "HydraDB"}, {"type": "Company", "name": "Acme, Inc."}]},
         source_id="follow-up",

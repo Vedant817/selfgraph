@@ -1,0 +1,132 @@
+import { expect, it } from "vitest";
+
+import { type Extractor, type SyncResult, ValidationError } from "../src/index.js";
+import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+
+/**
+ * An extractor that counts its calls and reads one "from TYPE to" relation per line, between Thing entities.
+ *
+ * @return (Extractor & { calls: number }): the extractor.
+ */
+function countingExtractor(): Extractor & { calls: number } {
+  const extractor = {
+    calls: 0,
+    extract: async (document: { text: string }) => {
+      extractor.calls += 1;
+      const entities = new Map<string, { type: string; name: string }>();
+      const relations: Array<{ from_entity: string; type: string; to_entity: string }> = [];
+      for (const line of document.text.split("\n")) {
+        const [a, rtype, b] = line.split(" ") as [string, string, string];
+        for (const name of [a, b]) entities.set(name, { type: "Thing", name });
+        relations.push({ from_entity: `thing:${a}`, type: rtype, to_entity: `thing:${b}` });
+      }
+      return { entities: [...entities.values()], relations };
+    },
+  };
+  return extractor;
+}
+
+const statuses = (result: SyncResult) => Object.fromEntries(result.sources.map((s) => [s.source_id, s.status]));
+
+function suite(spec: StoreSpec): void {
+  const open = freshGraphs(spec, "sync");
+
+  it("extracts and writes nothing on a second sync of the same text", async () => {
+    const counter = countingExtractor();
+    const g = open({ extractor: counter });
+    const sources = { "a.md": "ann KNOWS bob", "b.md": "bob WORKS_AT acme" };
+    const first = await g.insert.sync(sources);
+    expect(statuses(first)).toEqual({ "a.md": "added", "b.md": "added" });
+    expect(counter.calls).toBe(2);
+    const added = first.sources[0]!;
+    expect(added.source_version).toBe(added.result!.source_version);
+    expect(added.source_diff).toEqual(added.result!.source_diff);
+    const second = await g.insert.sync(sources);
+    expect(statuses(second)).toEqual({ "a.md": "unchanged", "b.md": "unchanged" });
+    expect(counter.calls).toBe(2);
+    expect(second.sources.map((s) => [s.source_version, s.source_diff, s.result])).toEqual(
+      first.sources.map((s) => [s.source_version, null, null]),
+    );
+    expect(second.warnings).toEqual([]);
+    const diff = await g.diff(first.sources[1]!.result!.created_at);
+    expect([diff.entities_created, diff.relations_added, diff.relations_revised, diff.relations_retired]).toEqual([
+      [],
+      [],
+      [],
+      [],
+    ]);
+  });
+
+  it("updates an edited source and retires what it no longer says", async () => {
+    const counter = countingExtractor();
+    const g = open({ extractor: counter });
+    const first = await g.insert.sync({ "a.md": "ann KNOWS bob\nann WORKS_AT acme", "b.md": "bob LIKES tea" });
+    const [knows, works] = first.sources[0]!.result!.relations.map((r) => r.id);
+    const edited = await g.insert.sync({ "a.md": "ann KNOWS bob\nann READS news", "b.md": "bob LIKES tea" });
+    expect(statuses(edited)).toEqual({ "a.md": "updated", "b.md": "unchanged" });
+    expect(counter.calls).toBe(3);
+    const diff = edited.sources[0]!.source_diff!;
+    expect([diff.kept, diff.retired, diff.added.length]).toEqual([[knows], [works], 1]);
+    expect(edited.warnings.map((w) => [w.code, w.source_id])).toEqual([["fact_retired_by_source", "a.md"]]);
+    const [retired] = await g.relations.versions(works!);
+    expect([retired!.is_current, retired!.invalidated_by]).toEqual([false, edited.sources[0]!.source_version]);
+  });
+
+  it("retires a missing source only with remove_missing", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const first = await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "bob LIKES tea\nann KNOWS bob" });
+    const likes = first.sources[1]!.result!.relations[0]!.id;
+    const knows = first.sources[0]!.result!.relations[0]!.id;
+    expect(statuses(await g.insert.sync({ "a.md": "ann KNOWS bob" }))).toEqual({ "a.md": "unchanged" });
+    expect((await g.relations.get(likes))!.is_current).toBe(true);
+    const removed = await g.insert.sync({ "a.md": "ann KNOWS bob" }, { remove_missing: true });
+    expect(statuses(removed)).toEqual({ "a.md": "unchanged", "b.md": "removed" });
+    const entry = removed.sources[1]!;
+    expect([entry.source_version, entry.result, entry.source_diff]).toEqual([
+      null,
+      null,
+      { kept: [], added: [], retired: [likes] },
+    ]);
+    expect(removed.warnings.map((w) => [w.code, w.source_id])).toEqual([["fact_retired_by_source", "b.md"]]);
+    const [retired] = await g.relations.versions(likes);
+    expect([retired!.is_current, retired!.invalidated_by]).toEqual([false, first.sources[1]!.source_version]);
+    expect((await g.relations.get(knows))!.is_current).toBe(true);
+    expect((await g.retrieve("bob tea")).context).not.toContain("bob -[LIKES]-> tea");
+    const then = await g.retrieve("bob tea", { as_of: first.sources[1]!.result!.created_at });
+    expect(then.context).toContain("bob -[LIKES]-> tea");
+    expect(statuses(await g.insert.sync({ "a.md": "ann KNOWS bob" }, { remove_missing: true }))).toEqual({
+      "a.md": "unchanged",
+    });
+    const back = await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "bob LIKES tea" });
+    expect(statuses(back)).toEqual({ "a.md": "unchanged", "b.md": "added" });
+    expect(back.sources[1]!.source_diff!.added).toEqual([likes]);
+    expect((await g.relations.get(likes))!.is_current).toBe(true);
+  });
+
+  it("leaves a source with null text as it is", async () => {
+    const counter = countingExtractor();
+    const g = open({ extractor: counter });
+    await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    const result = await g.insert.sync({ "a.md": null, "b.md": "bob LIKES tea" }, { remove_missing: true });
+    expect(statuses(result)).toEqual({ "b.md": "added" });
+    expect(counter.calls).toBe(2);
+  });
+
+  it("rejects bad sources before any write", async () => {
+    const counter = countingExtractor();
+    const g = open({ extractor: counter });
+    const cases: Array<[unknown, string]> = [
+      [["a.md"], "sources must be a mapping of source id to text, got array"],
+      [{ " ": "x" }, "source_id cannot be empty"],
+      [{ "a.md": " " }, "sources['a.md'] must be non-empty text without NUL characters"],
+      [{ "a.md": 3 }, "sources['a.md'] must be non-empty text without NUL characters"],
+    ];
+    for (const [sources, message] of cases) {
+      const given = Array.isArray(sources) ? sources : { "z.md": "ann KNOWS bob", ...(sources as object) };
+      await expect(g.insert.sync(given as Record<string, string>)).rejects.toThrow(new ValidationError(message));
+    }
+    expect(counter.calls).toBe(0);
+  });
+}
+
+await forEachStore("sync", suite);

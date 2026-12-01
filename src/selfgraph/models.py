@@ -74,6 +74,9 @@ __all__ = [
     "MergeRecord",
     "UnmergeResult",
     "SourceDiff",
+    "SyncedSource",
+    "SyncResult",
+    "SyncStatus",
     "SourceVersion",
     "TermCoverage",
     "AnswerabilityReport",
@@ -605,6 +608,22 @@ class InsertResult(BaseModel):
     merges: list[MergeRecord] = Field(default_factory=list)
     tiers: dict[str, str] = Field(default_factory=dict)
     source_diff: SourceDiff | None = None
+
+
+SyncStatus = Literal["unchanged", "added", "updated", "removed"]
+
+
+class SyncedSource(BaseModel):
+    source_id: str
+    status: SyncStatus
+    source_version: str | None = None
+    source_diff: SourceDiff | None = None
+    result: InsertResult | None = None
+
+
+class SyncResult(BaseModel):
+    sources: list[SyncedSource] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(default_factory=list)
 
 
 class UnmergeResult(BaseModel):

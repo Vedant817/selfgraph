@@ -4,7 +4,7 @@ import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "
 import { NERExtractor } from "./extraction/basic.js";
 import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
-import { comparePy, pyStrip } from "./internal/py.js";
+import { comparePy, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { L_TRACE } from "./labels.js";
 import {
   asInput,
@@ -25,6 +25,8 @@ import {
   parseOrThrow,
   type SourceDiff,
   type Status,
+  type SyncedSource,
+  type SyncResult,
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { Extractor, LLMClient } from "./protocols.js";
@@ -59,6 +61,7 @@ import {
   requireBool,
   requireJsonMapping,
   requireOptionalText,
+  requireStr,
   typeName,
 } from "./validate.js";
 
@@ -105,6 +108,26 @@ const TEXT_KEYS = keysOf<InsertTextOptions>({
   resolver: true,
   contradiction: true,
   replace_source: true,
+});
+
+export interface SyncOptions {
+  remove_missing?: boolean;
+  instructions?: ExtractionInstructions | null;
+  prompts?: ExtractionPrompts | null;
+  schema?: Schema | ParsedSchema | null;
+  schema_mode?: SchemaMode | null;
+  resolver?: EntityResolver | ResolverMode | null;
+  contradiction?: ContradictionMode | null;
+}
+
+const SYNC_KEYS = keysOf<SyncOptions>({
+  remove_missing: true,
+  instructions: true,
+  prompts: true,
+  schema: true,
+  schema_mode: true,
+  resolver: true,
+  contradiction: true,
 });
 
 /**
@@ -479,6 +502,78 @@ export class Insert {
       true,
       extractor instanceof LLMExtractor ? "llm" : (extractor.tier ?? "custom"),
     );
+  }
+
+  /**
+   * Sync a set of text sources into the graph, extracting only the sources whose text changed.
+   *
+   * A source whose only current version already has this exact text is unchanged and costs no extraction and no
+   * write. Any other source goes through insert.text with replace_source. With remove_missing, every other source in
+   * the namespace is retired as replace_source would retire it (invalidated_at set, nothing deleted).
+   *
+   * @param sources (Record<string, string | null>): each source id with its full text; null leaves that source as it is.
+   * @param options (SyncOptions): remove_missing, and the extraction, schema, resolver, and contradiction options of insert.text.
+   * @return (SyncResult): each source's status with its insert result or source diff, and every warning.
+   */
+  async sync(sources: Record<string, string | null>, options: SyncOptions = {}): Promise<SyncResult> {
+    checkOptions("insert.sync", options, SYNC_KEYS);
+    if (!isPlainObject(sources)) {
+      throw new ValidationError(`sources must be a mapping of source id to text, got ${typeName(sources)}`);
+    }
+    const { remove_missing: removeMissing = false, ...textOptions } = options;
+    requireBool("remove_missing", removeMissing);
+    for (const [sourceId, text] of Object.entries(sources)) {
+      requireStr("source_id", sourceId);
+      if (text != null && (typeof text !== "string" || isUnstorable(text) || !pyStrip(text))) {
+        throw new ValidationError(`sources[${pyRepr(sourceId)}] must be non-empty text without NUL characters`);
+      }
+    }
+    const synced: SyncedSource[] = [];
+    const warnings: InsertWarning[] = [];
+    for (const sourceId of Object.keys(sources).sort(comparePy)) {
+      const text = sources[sourceId];
+      if (text == null) continue;
+      const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
+      const current = await this.graph.read((store, ns) => ops.currentVersions(store, ns, sourceId));
+      if (current.length === 1 && current[0] === version) {
+        synced.push({
+          source_id: sourceId,
+          status: "unchanged",
+          source_version: version,
+          source_diff: null,
+          result: null,
+        });
+        continue;
+      }
+      const result = await this.text(text, { ...textOptions, source_id: sourceId, replace_source: true });
+      synced.push({
+        source_id: sourceId,
+        status: current.length ? "updated" : "added",
+        source_version: result.source_version,
+        source_diff: result.source_diff,
+        result,
+      });
+      warnings.push(...result.warnings);
+    }
+    if (removeMissing) {
+      for (const sourceId of await this.graph.read((store, ns) => ops.sourceIds(store, ns))) {
+        if (Object.hasOwn(sources, sourceId)) continue;
+        const at = new Date();
+        const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at));
+        if (removed === null) continue;
+        const [retired, notes] = removed;
+        const sourceDiff = { kept: [], added: [], retired };
+        synced.push({
+          source_id: sourceId,
+          status: "removed",
+          source_version: null,
+          source_diff: sourceDiff,
+          result: null,
+        });
+        warnings.push(...notes.map((w) => ({ ...w, source_id: sourceId })));
+      }
+    }
+    return { sources: synced.sort((a, b) => comparePy(a.source_id, b.source_id)), warnings };
   }
 
   /**

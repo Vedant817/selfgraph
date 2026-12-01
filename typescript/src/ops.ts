@@ -4077,6 +4077,9 @@ export async function certifyRelation(
   return rel;
 }
 
+const versionsOf = (runner: Runner, ns: string, sourceId: string): Promise<Props[]> =>
+  runner.childNodes(ns, L_SOURCE, ids.sourceNodeId(sourceId), R_HAS_VERSION, L_SOURCE_VERSION);
+
 /**
  * List the entities and relations that have evidence from any unreplaced version of a source.
  *
@@ -4086,12 +4089,44 @@ export async function certifyRelation(
  * @return (Set<string>): the evidence target ids.
  */
 export async function sourceTargets(runner: Runner, ns: string, sourceId: string): Promise<Set<string>> {
-  const versions = await runner.childNodes(ns, L_SOURCE, ids.sourceNodeId(sourceId), R_HAS_VERSION, L_SOURCE_VERSION);
+  const versions = await versionsOf(runner, ns, sourceId);
   const replaced = new Set(versions.filter((row) => (row.replaced_by ?? null) !== null).map((row) => row.id as string));
   const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), Infinity, BATCH);
   return new Set(
     rows.filter((row) => !replaced.has(row.source_version as string)).map((row) => row.target_id as string),
   );
+}
+
+/**
+ * List the versions of a source that no other version replaced, oldest first.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @return (string[]): the version ids, by creation time and then id.
+ */
+export async function currentVersions(runner: Runner, ns: string, sourceId: string): Promise<string[]> {
+  return (await versionsOf(runner, ns, sourceId))
+    .filter((row) => (row.replaced_by ?? null) === null)
+    .sort(
+      (a, b) => comparePy(a.created_at as string, b.created_at as string) || comparePy(a.id as string, b.id as string),
+    )
+    .map((row) => row.id as string);
+}
+
+/**
+ * List every source id recorded in a namespace.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @return (string[]): the source ids, sorted.
+ */
+export async function sourceIds(runner: Runner, ns: string): Promise<string[]> {
+  const out: string[] = [];
+  for await (const page of keyset((after, limit) => runner.matchNodes(ns, L_SOURCE, { id_gt: after, limit }))) {
+    out.push(...page.map((row) => row.source_id as string));
+  }
+  return out.sort(comparePy);
 }
 
 /**
@@ -4130,6 +4165,58 @@ export async function replaceSource(
   if (stored !== null && (stored.replaced_by ?? null) === null) {
     at = fromIso((stored.event_time ?? stored.created_at) as string)!;
   }
+  return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated);
+}
+
+/**
+ * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version
+ * is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param at (Date): when the source stopped stating its facts.
+ * @param known (Date): the timestamp of the write.
+ * @return ([string[], InsertWarning[]] | null): the retired relation ids and one warning per decision, or null when no version of the source is current.
+ */
+export async function removeSource(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  at: Date,
+  known: Date,
+): Promise<[string[], InsertWarning[]] | null> {
+  const current = await currentVersions(runner, ns, sourceId);
+  if (!current.length) return null;
+  const stale = await sourceTargets(runner, ns, sourceId);
+  return supersedeSource(runner, ns, sourceId, null, current.at(-1)!, stale, at, known);
+}
+
+/**
+ * Retire the candidates no current evidence supports, and mark every version of the source but one replaced.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param keep (string | null): the version that stays current, or null when the source is removed.
+ * @param by (string): the version stored as invalidated_by and replaced_by.
+ * @param stale (Iterable<string>): the candidate ids.
+ * @param at (Date): the effective time of the retirements and replacements.
+ * @param known (Date): the timestamp of the write.
+ * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
+ * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
+ */
+async function supersedeSource(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  keep: string | null,
+  by: string,
+  stale: Iterable<string>,
+  at: Date,
+  known: Date,
+  restated = false,
+): Promise<[string[], InsertWarning[]]> {
   const candidates = [...new Set(stale)].sort(comparePy);
   const support = new Map<string, Props[]>();
   for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", candidates)) {
@@ -4147,10 +4234,13 @@ export async function replaceSource(
   );
   const active = (r: Props): boolean =>
     r.source_version === `${r.source_id}:manual` ||
-    (r.source_id === sourceId ? !restated && r.source_version === version : !replaced.has(r.source_version as string));
-  const reason = restated
-    ? `source ${sourceId} no longer states it`
-    : `only older versions of source ${sourceId} stated it`;
+    (r.source_id === sourceId ? !restated && r.source_version === keep : !replaced.has(r.source_version as string));
+  const reason =
+    keep === null
+      ? `source ${sourceId} was removed`
+      : restated
+        ? `source ${sourceId} no longer states it`
+        : `only older versions of source ${sourceId} stated it`;
   const retired: string[] = [];
   const retirements: Array<readonly [EdgeRow, string, Date]> = [];
   const warnings: InsertWarning[] = [];
@@ -4163,32 +4253,26 @@ export async function replaceSource(
       warnings.push(insertWarning("certified_kept", message));
       continue;
     }
-    retirements.push([edge, version, at]);
+    retirements.push([edge, by, at]);
     retired.push(rid);
     warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
   }
   await retireRelations(runner, ns, retirements, known);
   const knownAt = toIso(known);
   const marks: NodeRow[] = [];
-  for (const row of await runner.childNodes(
-    ns,
-    L_SOURCE,
-    ids.sourceNodeId(sourceId),
-    R_HAS_VERSION,
-    L_SOURCE_VERSION,
-  )) {
+  for (const row of await versionsOf(runner, ns, sourceId)) {
     const replacedBy = row.replaced_by ?? null;
     const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
-    if (row.id === version && replacedBy !== null) {
+    if (row.id === keep && replacedBy !== null) {
       history.at(-1)!.until = knownAt;
       history.at(-1)!.valid_until = toIso(at);
       marks.push([
         row.id as string,
         { ...row, replaced_at: null, replaced_by: null, replacements_json: dumps(history) },
       ]);
-    } else if (row.id !== version && replacedBy === null) {
-      history.push({ at: toIso(at), by: version, known_at: knownAt, until: null });
-      const mark = { replaced_at: toIso(at), replaced_by: version, replacements_json: dumps(history) };
+    } else if (row.id !== keep && replacedBy === null) {
+      history.push({ at: toIso(at), by, known_at: knownAt, until: null });
+      const mark = { replaced_at: toIso(at), replaced_by: by, replacements_json: dumps(history) };
       marks.push([row.id as string, { ...row, ...mark }]);
     }
   }

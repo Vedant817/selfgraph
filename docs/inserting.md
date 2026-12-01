@@ -5,6 +5,9 @@ There are two ways to write to the graph:
 - `insert.text` extracts entities and relations from text.
 - `insert.facts` writes a graph you already have.
 
+`insert.sync` keeps a set of texts, such as a folder of notes, in the graph and
+re-extracts only what changed. See [Keeping a folder in sync](#keeping-a-folder-in-sync).
+
 Both return an `InsertResult` with the written entities and relations and any
 warnings. Every insert is an upsert keyed on deterministic ids, so inserting the
 same input twice gives the same graph. If a later insert names a stored entity
@@ -80,6 +83,57 @@ print(result.source_diff)  # kept, added, and retired relation ids
 
 `replace_source` needs a `source_id`. Preferences carry no evidence, so they are
 not retired.
+
+### Keeping a folder in sync
+
+`insert.sync` takes a mapping of source id to text, such as the notes or
+transcripts you keep as files, and makes the graph follow it. Only the sources
+whose text changed are extracted.
+
+```python
+result = await graph.insert.sync(
+    {"notes/acme.md": acme_text, "notes/globex.md": globex_text},
+    remove_missing=True,
+)
+for source in result.sources:
+    print(source.source_id, source.status)
+```
+
+In TypeScript, options go in a trailing object:
+`graph.insert.sync(sources, { remove_missing: true })`.
+
+Each source gets one status:
+
+| Status | When | Cost |
+|--------|------|------|
+| `unchanged` | The source's only current version has exactly this text. Versions are content-addressed, so this takes a hash and one read. | No extraction and no writes. |
+| `added` | The source has no current version. | One `insert.text` with `replace_source`. |
+| `updated` | The source has a current version with other text. | One `insert.text` with `replace_source`, which retires what the new text no longer says. |
+| `removed` | `remove_missing` is set, and the mapping does not name a source the namespace holds. | Its relations are retired. Nothing is extracted. |
+
+- Every entry has `source_id`, `status`, and `source_version`. An `added` or
+  `updated` entry also has the `InsertResult` as `result` and its
+  `source_diff`. A `removed` entry has a `source_diff` whose `retired` lists the
+  retired relations, and no `source_version`.
+- `warnings` collects the warnings of every source, each with its `source_id`.
+- A removed source is retired the way [`replace_source`](#replacing-a-source)
+  retires an old version, as if the new text said nothing: relations only it
+  stated get `invalidated_at` and, as `invalidated_by`, the source's last
+  version id. Nothing is deleted, so `as_of` before the removal still reads them,
+  and retrieval stops quoting the source's passages. A relation that another
+  source, hand-added evidence, or a certification keeps current stays current.
+  Syncing the source again adds it back.
+- `remove_missing` looks at every source in the namespace, including those
+  written by `insert.text` or `insert.facts` with a `source_id`. Keep a synced
+  folder in its own namespace when the graph holds other sources.
+- A `None` (`null` in TypeScript) text leaves its source as it is: it is not
+  extracted, and `remove_missing` does not retire it.
+- Sources run one at a time in source id order, each in its own transaction. If
+  a sync stops partway, run it again: the sources it finished are unchanged.
+- The mapping is checked before any write. Each key must be a non-empty source
+  id, and each text non-empty, without NUL characters, or `None`.
+- `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,
+  `resolver`, and `contradiction`, passed to each `insert.text`.
 
 ### With an LLM
 
