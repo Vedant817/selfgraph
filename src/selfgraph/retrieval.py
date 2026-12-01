@@ -32,6 +32,7 @@ from .extraction.chunking import count_tokens
 from .ids import _word_runs, normalize_rel_type, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
+    ContextEvidence,
     DecisionTrace,
     Entity,
     Neighbor,
@@ -856,23 +857,23 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
     )
 
 
-async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[str, list[str]]:
+async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[str, list[tuple[str, str]]]:
     """Read the stripped, non-empty chunk texts of source versions in chunk order, a batch per query.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param versions (list[str]): the source version ids.
-    @return (dict[str, list[str]]): each source version's chunk texts, in chunk order.
+    @return (dict[str, list[tuple[str, str]]]): each source version's chunk texts with their chunk ids, in chunk order.
     """
     edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
     chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [e["to_id"] for e in edges])
-    ordered: dict[str, list[tuple[int, str]]] = {sv: [] for sv in versions}
+    ordered: dict[str, list[tuple[int, str, str]]] = {sv: [] for sv in versions}
     for e in edges:
         chunk = chunks[e["to_id"]]
         text = (chunk.get("text") or "").strip()
         if text:
-            ordered[e["from_id"]].append((int(chunk["index"]), text))
-    return {sv: [text for _, text in sorted(found)] for sv, found in ordered.items()}
+            ordered[e["from_id"]].append((int(chunk["index"]), text, e["to_id"]))
+    return {sv: [(text, cid) for _, text, cid in sorted(found)] for sv, found in ordered.items()}
 
 
 async def _collect_passages(
@@ -882,7 +883,7 @@ async def _collect_passages(
     dist: dict[str, int],
     query_tokens: set[str],
     as_of: AsOf | None = None,
-) -> list[str]:
+) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
     Every usable source version of every entity is scored, so a passage is never cut before it is ranked. Chunk
@@ -897,8 +898,8 @@ async def _collect_passages(
     @param query_tokens (set[str]): the content tokens from the query.
     @param as_of (AsOf | None): skip source versions that took effect after its valid time or were written after its
         known time.
-    @return (list[str]): passage texts, most query-relevant first; a version replaced by a newer one of its source
-        (insert.text with replace_source) by then is skipped.
+    @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
+        newer one of its source (insert.text with replace_source) by then is skipped.
     """
     far = len(dist) + 1
     terms = _stems(query_tokens)
@@ -934,18 +935,18 @@ async def _collect_passages(
             skip += len(rows)
     sv_dist: dict[str, int] = {sv: rank[o] for sv, (o, _) in sorted(earliest.items(), key=lambda kv: kv[1])}
 
-    best: dict[str, tuple[int, int, int]] = {}
+    best: dict[str, tuple[int, int, int, str]] = {}
     order = 0
     for batch in _ops._batches(list(sv_dist)):
         for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
-            for text in texts:
+            for text, cid in texts:
                 score = len(terms & _stems(_tokens(text)))
                 if score > 0 and text not in best:
-                    best[text] = (-score, sv_dist[sv], order)
+                    best[text] = (-score, sv_dist[sv], order, cid)
                     order += 1
         if len(best) > _MAX_PASSAGES:
             best = dict(heapq.nsmallest(_MAX_PASSAGES, best.items(), key=lambda item: item[1]))
-    return sorted(best, key=best.__getitem__)
+    return {text: best[text][3] for text in sorted(best, key=best.__getitem__)}
 
 
 async def _collect_preferences(
@@ -989,10 +990,12 @@ def _assemble(
     dist: dict[str, int],
     budget_tokens: int,
     hubs: Collection[str] = (),
+    evidence: list[ContextEvidence] | None = None,
+    start: int = 1,
 ) -> str:
     """Serialise passages and the subgraph into text for an LLM, under a token budget, nearest first.
 
-    @param passages (list[str]): source passages to ground the answer, most relevant first.
+    @param passages (Iterable[str]): source passages to ground the answer, most relevant first.
     @param entities (list[Entity]): the collected entities.
     @param relations (list[Relation]): the collected relations.
     @param preferences (list[Preference]): the collected preferences.
@@ -1002,6 +1005,9 @@ def _assemble(
     @param budget_tokens (int): the maximum estimated tokens to emit; the first line that does not fit ends the
         context, and a first line that does not fit is cut to the budget.
     @param hubs (Collection[str]): hub entity ids; a relation line through one is marked "(via hub)".
+    @param evidence (list[ContextEvidence] | None): when given, number each record that fits in its header ("#n")
+        and append it here; a passage's id is left empty for the caller to fill.
+    @param start (int): the number of the first record.
     @return (str): the assembled context text. Certified relations come first among equally close ones and are
         marked "[certified]". A placeholder gets no line of its own.
     """
@@ -1012,9 +1018,14 @@ def _assemble(
     boundary = 0
     full = False
 
-    def add(payload: str, cap: int, header: str = "GRAPH") -> bool:
+    def add(payload: str, cap: int, kind: str, rid: str = "", header: str = "GRAPH") -> bool:
         nonlocal used, full, rounding, boundary
-        line = context_payload(payload, source=True) if header == "SOURCE" else f"{header} | {context_payload(payload)}"
+        n = start + len(evidence) if evidence is not None else None
+        if n is not None:
+            header += f" #{n}"
+        line = (
+            context_payload(payload, header=header) if kind == "passage" else f"{header} | {context_payload(payload)}"
+        )
         if not first:
             first.append(line)
             rounding = count_tokens("")
@@ -1026,6 +1037,8 @@ def _assemble(
             full = cap >= budget_tokens
             return False
         lines.append(line)
+        if evidence is not None and n is not None:
+            evidence.append(ContextEvidence(n=n, kind=kind, id=rid, text=payload))
         used += cost
         delta = count_tokens(line + "\n") - plain
         boundary = max(rounding, delta) if rounding else delta
@@ -1033,7 +1046,7 @@ def _assemble(
 
     passage_cap = budget_tokens * _PASSAGE_BUDGET_PERCENT // 100
     for p in passages:
-        if not add(p, passage_cap, "SOURCE"):
+        if not add(p, passage_cap, "passage", header="SOURCE"):
             break
 
     far = len(dist) + 1
@@ -1053,7 +1066,7 @@ def _assemble(
             header += " [certified]"
         if r.from_entity in hubs or r.to_entity in hubs:
             header += " (via hub)"
-        if not add(line, budget_tokens, header):
+        if not add(line, budget_tokens, "relation", r.id, header):
             break
 
     for p in sorted(preferences, key=lambda p: dist.get(p.subject_entity, far)):
@@ -1063,7 +1076,7 @@ def _assemble(
         line = f"{subject} {verb} {value} ({p.key})"
         if p.strength is not None:
             line += f" [strength {p.strength}]"
-        if not add(line, budget_tokens):
+        if not add(line, budget_tokens, "preference", p.id):
             break
 
     for d in decisions:
@@ -1074,10 +1087,10 @@ def _assemble(
             parts.append("alternatives " + ", ".join(names.get(a, a) for a in d.alternative_entities))
         if d.rationale:
             parts.append(f"rationale {d.rationale}")
-        add("; ".join(parts), budget_tokens)
+        add("; ".join(parts), budget_tokens, "decision", d.id)
 
     for e in sorted(entities, key=lambda e: dist.get(e.id, far)):
-        if not e.placeholder and not add(f"{e.name} [{e.type}]", budget_tokens):
+        if not e.placeholder and not add(f"{e.name} [{e.type}]", budget_tokens, "entity", e.id):
             break
 
     return "\n".join(lines) if lines or not first else _truncate(first[0], budget_tokens)
@@ -1098,6 +1111,21 @@ def _truncate(text: str, budget: int) -> str:
         else:
             hi = mid - 1
     return text[:lo]
+
+
+def first_number(numbered: bool | float) -> int:
+    """Read retrieve's numbered option as the number of the first context record.
+
+    @param numbered (bool | float): True to number from 1, False for no numbers, or a whole number to start from.
+    @return (int): the first number, or 0 for no numbering.
+    """
+    if isinstance(numbered, bool):
+        return int(numbered)
+    _ops._require_int("numbered", numbered)
+    first = int(numbered)
+    if first < 1:
+        raise ValidationError(f"numbered must be >= 1, got {first}", field="numbered")
+    return first
 
 
 async def _id_seeds(graph: SelfGraph, ns: str, entity_ids: list[str]) -> list[tuple[Entity, float]]:
@@ -1129,6 +1157,7 @@ async def retrieve(
     as_of: AsOf | None = None,
     seeds: str = "bm25",
     skip_hubs: bool = False,
+    numbered: int = 0,
 ) -> RetrievalResult:
     """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
 
@@ -1158,6 +1187,8 @@ async def retrieve(
     @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
     @param seeds (str): the seeding tier: "bm25", "synonyms", or "embeddings".
     @param skip_hubs (bool): do not walk through hubs other than the seeds.
+    @param numbered (int): the number of the first context record, numbering each one and listing it in evidence,
+        or 0 to leave the context unnumbered.
     @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
     """
     strategy = strategy.lower()
@@ -1237,7 +1268,13 @@ async def retrieve(
         preferences = [p for p in preferences if p.subject_entity in names and p.value_entity in names]
     hubs = {h for h in hubs if h in dist}
     marked = hubs - set(seed_ids)
-    context = _assemble(passages, entities, relations, preferences, decisions, names, dist, budget_tokens, marked)
+    evidence: list[ContextEvidence] | None = [] if numbered else None
+    context = _assemble(
+        passages, entities, relations, preferences, decisions, names, dist, budget_tokens, marked, evidence, numbered
+    )
+    for record in evidence or ():
+        if record.kind == "passage":
+            record.id = passages[record.text]
 
     _log.debug(
         "retrieve %r: %d seeds, %d entities, %d relations, %d passages",
@@ -1255,6 +1292,7 @@ async def retrieve(
         context=context,
         tiers={"seeds": seed_tier, "traversal": strategy},
         hubs=sorted(hubs),
+        evidence=evidence,
     )
 
 

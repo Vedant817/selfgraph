@@ -684,6 +684,13 @@ export interface Subgraph {
   decisions: DecisionTrace[];
 }
 
+export interface ContextEvidence {
+  n: number;
+  kind: "passage" | "relation" | "preference" | "decision" | "entity";
+  id: string;
+  text: string;
+}
+
 export interface RetrievalResult {
   query: string;
   strategy: string;
@@ -692,6 +699,20 @@ export interface RetrievalResult {
   context: string;
   tiers: Record<string, string>;
   hubs: string[];
+  evidence?: ContextEvidence[];
+}
+
+export interface UnsupportedSentence {
+  sentence: string;
+  cited: number[];
+  missing: string[];
+}
+
+export interface CitationReport {
+  ok: boolean;
+  unknown: number[];
+  uncited: string[];
+  unsupported: UnsupportedSentence[];
 }
 
 export interface EntityMatch {

@@ -1,4 +1,5 @@
 import { contradictionTier, GraphAccess, seedTier } from "./access.js";
+import { checkCitations } from "./citations.js";
 import { Code } from "./code/index.js";
 import { aboutEntity, decodeDiffCursor, graphDiff, pageDiff } from "./diff.js";
 import { needsLlm, StoreError, ValidationError } from "./errors.js";
@@ -15,6 +16,7 @@ import { inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
   asInput,
+  type CitationReport,
   type CypherResult,
   type DateTimeInput,
   type Evidence,
@@ -316,11 +318,22 @@ export class SelfGraph {
    * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    *
    * @param query (string | null): the natural-language query to seed from; null to start from options.entity_ids.
-   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), and skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds).
+   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds), and numbered (true to number each context record in its header ("#n") and list it in evidence, or a whole number to start the numbering from).
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
   async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
     return retrieve(this.graph, query, options);
+  }
+
+  /**
+   * Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
+   *
+   * @param answer (string): the answer, citing context records as [n] or [n, m].
+   * @param evidence (RetrievalResult | unknown): the RetrievalResult of retrieve with numbered, its JSON, or its evidence list.
+   * @return (CitationReport): ok, unknown numbers, uncited sentences, and unsupported cited sentences.
+   */
+  async checkCitations(answer: string, evidence: RetrievalResult | unknown): Promise<CitationReport> {
+    return checkCitations(answer, evidence);
   }
 
   /**

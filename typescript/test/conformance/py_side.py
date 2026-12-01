@@ -25,6 +25,7 @@ from selfgraph import (
     SelfGraph,
     ValidationError,
     _serde,
+    check_citations,
     ids,
     neighbors_dot,
     neighbors_mermaid,
@@ -2621,6 +2622,7 @@ async def write(graph):
     out["navigation"] = await navigation(graph)
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
+    out["citations"] = await citations(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
@@ -3677,6 +3679,37 @@ async def diagrams(graph):
     path = await g.find_path("thing:bob", astral)
     path.start.name += chr(10) + chr(13) + chr(0x2028)
     return [[neighbors_mermaid(r), neighbors_dot(r)] for r in (near, path, lost)]
+
+
+async def citations(graph):
+    """Number a retrieve's context from 1 and from 4, then check answers with markers, Unicode, and bad input.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): both numbered contexts and evidence, each report, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_cite")
+    await g.insert.facts({"entities": [{"type": "Person", "name": "Zoë"}, {"type": "City", "name": "Århus"}]})
+    await g.insert.facts({"relations": [{"from_entity": "person:zoë", "type": "LIVES_IN", "to_entity": "city:århus"}]})
+    await g.insert.text("Zoë moved to Århus in 2021.\nShe teaches 3 classes.", source_id="bio")
+    first = await g.retrieve("Zoë Århus", numbered=True)
+    later = await g.retrieve("Zoë", numbered=4, budget_tokens=40)
+    answers = [
+        "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
+        "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
+        "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+    ]
+    return to_jsonable(
+        {
+            "numbered": [[r.context, r.evidence] for r in (first, later)],
+            "reports": [check_citations(a, first) for a in answers],
+            "errors": [
+                await error_of(g.retrieve("Zoë", numbered=0)),
+                await error_of(g.retrieve("Zoë", numbered="1")),
+                await error_of(g.check_citations("x", [{"n": 1}])),
+                await error_of(g.check_citations(None, [])),
+            ],
+        }
+    )
 
 
 async def retrieval_entity_ids(graph):

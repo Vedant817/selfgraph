@@ -17,6 +17,7 @@ from . import _ops
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
 from ._install import AGENTS, apply_changes, plan_install, server_command
+from .citations import check_citations
 from .code._files import SKIPPED_NAMES
 from .errors import (
     WARNING_HINTS,
@@ -229,6 +230,10 @@ async def _version(graph, args):
     return {"selfgraph": _installed_version()}
 
 
+async def _check_citations(graph, args):
+    return check_citations(read_text(args.answer), read_json(args.evidence))
+
+
 async def _schema(graph, args):
     if graph.schema is None:
         print(f"note: {_NO_SCHEMA}", file=sys.stderr)
@@ -248,6 +253,7 @@ async def _retrieve(graph, args):
         known_at=args.known_at,
         seeds=args.seeds,
         skip_hubs=args.skip_hubs,
+        numbered=args.numbered,
     )
     return _Text(result.context) if args.context_only else result
 
@@ -945,7 +951,12 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
     rt.add_argument("--skip-hubs", action="store_true", help="do not walk through entities with 50 or more relations")
     rt.add_argument("--context-only", action="store_true", help="print only the context text, not the JSON result")
+    rt.add_argument("--numbered", action="store_true", help="number each context record and list them in evidence")
     rt.set_defaults(func=_retrieve)
+    cc = sub.add_parser("check-citations", help="check an answer's [n] citations against retrieve --numbered evidence")
+    cc.add_argument("answer", metavar="ANSWER_FILE", help="the answer text file, or - for stdin")
+    cc.add_argument("--evidence", required=True, metavar="FILE", help="the JSON that retrieve --numbered printed")
+    cc.set_defaults(func=_check_citations)
 
     nb = sub.add_parser("neighbors", help="list the entities within --depth hops of an entity, nearest first")
     nb.add_argument("id")
@@ -1537,7 +1548,7 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        if args.command == "version":
+        if args.command in ("version", "check-citations"):
             return await dispatch(None, args)
         graph = build_graph(settings)
         try:

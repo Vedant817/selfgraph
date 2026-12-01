@@ -2,10 +2,10 @@
  * Contain stored content before admitting it to an LLM prompt's SDK-owned structure.
  *
  * @param text (string): a source passage or assembled graph record, never its trust header.
- * @param source (boolean): preserve passage lines and label each as source data.
+ * @param header (string | null): preserve passage lines and label each with this source header, such as "SOURCE".
  * @return (string): display-safe content with no unlabelled physical lines.
  */
-export function contextPayload(text: string, source = false): string {
+export function contextPayload(text: string, header: string | null = null): string {
   const normalized = text.replaceAll("\r\n", "\n");
   const rows: string[] = [""];
   for (const c of normalized) {
@@ -22,5 +22,5 @@ export function contextPayload(text: string, source = false): string {
       rows[rows.length - 1] += control ? `\\u${n.toString(16).padStart(4, "0")}` : c;
     }
   }
-  return source ? rows.map((row) => `SOURCE | ${row}`).join("\n") : rows.join("\\n");
+  return header ? rows.map((row) => `${header} | ${row}`).join("\n") : rows.join("\\n");
 }

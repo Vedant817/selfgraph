@@ -16,10 +16,11 @@ from pydantic_core import core_schema
 
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
+from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
-from ..models import Stance, Status, check_options, validation_error
+from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT
 from ..runtime import (
@@ -49,6 +50,7 @@ __all__ = ["configure", "close", "build_server", "run_stdio", "TOOLS"]
 _settings: GraphSettings | None = None
 _graph: SelfGraph | None = None
 _opening: asyncio.Future[SelfGraph] | None = None
+_evidence: list[ContextEvidence] = []
 
 _WRITE_CLAUSE = re.compile(
     r"\b(CREATE|INSERT|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|RENAME|TRUNCATE|FOREACH|COPY|LOAD|IMPORT|"
@@ -203,6 +205,7 @@ async def configure(settings: GraphSettings | None = None) -> None:
     """
     global _settings
     _settings = settings or settings_from_env()
+    _evidence.clear()
     await close()
 
 
@@ -292,13 +295,15 @@ async def list_namespaces() -> dict[str, Any]:
 async def use_namespace(namespace: str) -> dict[str, Any]:
     """Switch the namespace every other tool reads and writes for the rest of the session, on the same store
     connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns the
-    namespace, the previous one, and its entity and current relation counts."""
+    namespace, the previous one, and its entity and current relation counts. It clears the evidence check_citations
+    checks against."""
     global _graph, _settings
     _require_namespace(namespace)
     g = await _graph_handle()
     settings = replace(_settings or settings_from_env(), namespace=namespace)
     switched = build_graph(settings, store=g.store)
     _graph, _settings = switched, settings
+    _evidence.clear()
     held = {n.namespace: n for n in await switched.namespaces()}.get(namespace)
     return {
         "namespace": namespace,
@@ -893,29 +898,40 @@ async def retrieve(
     known_at: str | None = None,
     seeds: str | None = None,
     skip_hubs: StrictBool = False,
+    numbered: StrictBool = False,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
     as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at
     reads only what the graph held at that time, leaving out facts and corrections written later; alone it also sets
     as_of. strategy and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or
     more relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the
-    walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds."""
+    walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.
+    numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
+    text}, continuing from the last number of this session, so cite records as [n] and check with check_citations."""
     g = await _graph_handle()
-    return to_jsonable(
-        await g.retrieve(
-            query,
-            entity_ids=entity_ids,
-            strategy=strategy,
-            depth=depth,
-            k=k,
-            max_nodes=max_nodes,
-            budget_tokens=budget_tokens,
-            as_of=as_of,
-            known_at=known_at,
-            seeds=seeds,
-            skip_hubs=skip_hubs,
-        )
+    result = await g.retrieve(
+        query,
+        entity_ids=entity_ids,
+        strategy=strategy,
+        depth=depth,
+        k=k,
+        max_nodes=max_nodes,
+        budget_tokens=budget_tokens,
+        as_of=as_of,
+        known_at=known_at,
+        seeds=seeds,
+        skip_hubs=skip_hubs,
+        numbered=len(_evidence) + 1 if numbered else False,
     )
+    _evidence.extend(result.evidence or ())
+    return to_jsonable(result)
+
+
+async def check_citations(answer: str) -> dict[str, Any]:
+    """Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok,
+    unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences
+    with numbers or capitalized names none of their cited records hold, with the missing terms)."""
+    return to_jsonable(_check_citations(answer, _evidence))
 
 
 async def neighbors(
@@ -1100,6 +1116,7 @@ TOOLS = [
     run_cypher,
     graph_diff,
     retrieve,
+    check_citations,
     neighbors,
     find_path,
     maintenance_decay,
@@ -1123,6 +1140,7 @@ _READ_ONLY = frozenset(
         "relation_evidence",
         "check_readiness",
         "check_answerable",
+        "check_citations",
         "maintenance_duplicate_entities",
     }
 )
