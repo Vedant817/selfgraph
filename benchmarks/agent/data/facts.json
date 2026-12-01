@@ -1,0 +1,36 @@
+{
+  "entities": [
+    {"id": "person:lena-hartwig", "type": "Person", "name": "Lena Hartwig"},
+    {"id": "person:tomasz-wierzba", "type": "Person", "name": "Tomasz Wierzba", "aliases": ["Tomek"]},
+    {"id": "person:ruth-abernethy", "type": "Person", "name": "Ruth Abernethy"},
+    {"id": "person:ines-duarte", "type": "Person", "name": "Ines Duarte"},
+    {"id": "person:ade-bankole", "type": "Person", "name": "Ade Bankole"},
+    {"id": "person:priya-castellanos", "type": "Person", "name": "Priya Castellanos"},
+    {"id": "team:platform", "type": "Team", "name": "Platform"},
+    {"id": "team:payments", "type": "Team", "name": "Payments"},
+    {"id": "team:data", "type": "Team", "name": "Data"},
+    {"id": "team:infrastructure", "type": "Team", "name": "Infrastructure"},
+    {"id": "team:security", "type": "Team", "name": "Security"},
+    {"id": "team:customer-success", "type": "Team", "name": "Customer Success"},
+    {"id": "system:atlas-gateway", "type": "System", "name": "Atlas Gateway", "aliases": ["AGW"]},
+    {"id": "system:routekeeper", "type": "System", "name": "Routekeeper", "aliases": ["RK"]},
+    {"id": "system:harbor", "type": "System", "name": "Harbor", "aliases": ["the bus"]},
+    {"id": "system:quartz", "type": "System", "name": "Quartz", "aliases": ["the warehouse"]},
+    {"id": "system:ledgerline", "type": "System", "name": "Ledgerline"},
+    {"id": "system:keyring", "type": "System", "name": "Keyring"}
+  ],
+  "relations": [
+    {"from_entity": "person:lena-hartwig", "type": "LEADS", "to_entity": "team:platform", "event_time": "2025-01-06", "evidence": [{"source_id": "01-org-chart-january"}]},
+    {"from_entity": "person:tomasz-wierzba", "type": "LEADS", "to_entity": "team:payments", "event_time": "2025-01-06", "evidence": [{"source_id": "01-org-chart-january"}]},
+    {"from_entity": "person:ruth-abernethy", "type": "LEADS", "to_entity": "team:data", "event_time": "2025-01-06", "evidence": [{"source_id": "01-org-chart-january"}]},
+    {"from_entity": "person:ines-duarte", "type": "LEADS", "to_entity": "team:infrastructure", "event_time": "2025-01-06", "evidence": [{"source_id": "01-org-chart-january"}]},
+    {"from_entity": "person:ade-bankole", "type": "LEADS", "to_entity": "team:security", "event_time": "2025-01-06", "evidence": [{"source_id": "01-org-chart-january"}]},
+    {"from_entity": "person:priya-castellanos", "type": "LEADS", "to_entity": "team:customer-success", "event_time": "2025-01-06", "evidence": [{"source_id": "01-org-chart-january"}]},
+    {"from_entity": "team:platform", "type": "OWNS", "to_entity": "system:atlas-gateway", "event_time": "2025-01-20", "evidence": [{"source_id": "02-service-catalog"}]},
+    {"from_entity": "team:platform", "type": "OWNS", "to_entity": "system:routekeeper", "event_time": "2025-01-20", "evidence": [{"source_id": "02-service-catalog"}]},
+    {"from_entity": "team:infrastructure", "type": "OWNS", "to_entity": "system:harbor", "event_time": "2025-01-20", "evidence": [{"source_id": "02-service-catalog"}]},
+    {"from_entity": "team:data", "type": "OWNS", "to_entity": "system:quartz", "event_time": "2025-01-20", "evidence": [{"source_id": "02-service-catalog"}]},
+    {"from_entity": "team:payments", "type": "OWNS", "to_entity": "system:ledgerline", "event_time": "2025-01-20", "evidence": [{"source_id": "02-service-catalog"}]},
+    {"from_entity": "team:security", "type": "OWNS", "to_entity": "system:keyring", "event_time": "2025-01-20", "evidence": [{"source_id": "02-service-catalog"}]}
+  ]
+}
