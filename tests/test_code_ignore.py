@@ -111,7 +111,7 @@ def test_tables_follow_a_shared_entry():
 
 def test_language_table_pins_grammars_and_leaves_some_without_one():
     assert DATA["version"] == 1
-    assert len(LANGUAGES) == 22
+    assert len(LANGUAGES) == 23
     assert "css" not in LANGUAGES
     assert [lang for lang, spec in LANGUAGES.items() if spec["grammar"] is None] == ["swift", "dart", "r", "sql"]
     assert LANGUAGES["python"]["grammar"]["version"] == "0.25.0"

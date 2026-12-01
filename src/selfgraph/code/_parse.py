@@ -243,12 +243,35 @@ def _owner_type(language: str, node: Any, text: _Text) -> str | None:
     return found or None
 
 
-def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
-    """Decide whether a node declares something, returning its kind and the node that names it.
+def _definition_head(t: dict[str, Any], rule: dict[str, Any], node: Any) -> tuple[Any, Any] | None:
+    """Follow a definition's head, such as Julia's f(x) in f(x) = x, through its wrappers to the node that names it.
+
+    @param t (dict[str, Any]): the language tables.
+    @param rule (dict[str, Any]): the head rule: the wrapper types to go "through", the name types it accepts as
+        "names", and whether a "call" must hold the name.
+    @param node (Any): the declaration node.
+    @return (tuple[Any, Any] | None): the name node (None when the head names nothing) and the call that holds it (None
+        when there is none), or None when the node declares nothing.
+    """
+    current = node.named_child(0)
+    while current is not None and current.type in rule["through"]:
+        current = current.named_child(0)
+    call = current if current is not None and current.type in t["calls"] else None
+    if call is not None:
+        current = call.named_child(0)
+    elif rule.get("call"):
+        return None
+    return (current if current is not None and current.type in rule["names"] else None), call
+
+
+def _declaration(t: dict[str, Any], node: Any, text: _Text) -> tuple[str, str, Any] | None:
+    """Decide whether a node declares something, returning its kind, its name, and the call that names it.
 
     @param t (dict[str, Any]): the language tables.
     @param node (Any): a captured node.
-    @return (tuple[str, Any] | None): the kind and the name node, or None when the node declares nothing.
+    @param text (_Text): the file text.
+    @return (tuple[str, str, Any] | None): the kind, the name as written ("" when nothing names it), and the head call
+        that is part of the declaration rather than a call (or None), or None when the node declares nothing.
     """
     elixir = t.get("elixir")
     if elixir is not None:
@@ -261,15 +284,15 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
         if head is None:
             return None
         if word in elixir["modules"]:
-            return "namespace", head
+            return "namespace", text.node(head), None
         if word in elixir["functions"]:
-            return "function", head.child_by_field_name("target") or head
+            return "function", text.node(head.child_by_field_name("target") or head), head
         return None
     spec = t["declarations"].get(node.type)
     if spec is None:
         return None
     if isinstance(spec, str):
-        return spec, _identifier(node)
+        spec = {"kind": spec}
     if "requires" in spec and node.child_by_field_name(spec["requires"]) is None:
         return None
     kind = spec.get("kind")
@@ -282,30 +305,19 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
             break
     if kind is None:
         return None
-    if "name" in spec:
+    call = None
+    if "head" in spec:
+        found = _definition_head(t, spec["head"], node)
+        if found is None:
+            return None
+        name, call = found
+    elif "name" in spec:
         name = node.child_by_field_name(spec["name"])
     elif "name_types" in spec:
         name = _first_of(node, spec["name_types"])
     else:
         name = _identifier(node)
-    return kind, name
-
-
-def _elixir_head(t: dict[str, Any], node: Any) -> bool:
-    """Report whether a node is the head of an Elixir def, which names the function rather than calling it.
-
-    @param t (dict[str, Any]): the language tables.
-    @param node (Any): a call node.
-    @return (bool): True for the first argument of a def, defp, or defmacro call.
-    """
-    elixir = t.get("elixir")
-    if elixir is None or node.parent is None or node.parent.type != "arguments":
-        return False
-    call = node.parent.parent
-    target = call.child_by_field_name("target") if call is not None else None
-    if target is None or target.text.decode("utf-8") not in elixir["functions"]:
-        return False
-    return node.parent.named_children[0].id == node.id
+    return kind, spec.get("prefix", "") + text.node(name) if name is not None else "", call
 
 
 def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
@@ -322,6 +334,9 @@ def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
             return ""
         name = text.node(target)
         return "" if spec.get("capitalized") and not re.match(r"[A-Z]", _last_segment(name)) else name
+    if spec is not None and "until" in spec:
+        mark = _first_of(node, (spec["until"],))
+        return text.data[node.start_byte : mark.end_byte].decode("utf-8") if mark is not None else ""
     target = None
     for field in ("function", "method", "target", "name"):
         target = node.child_by_field_name(field)
@@ -422,7 +437,13 @@ def _import_nodes(rule: dict[str, Any], node: Any) -> list[Any]:
                         pending.extend(reversed(child.named_children))
         current = found
     unwrap = rule.get("unwrap", {})
-    return [(n.child_by_field_name(unwrap[n.type]) or n) if n.type in unwrap else n for n in current]
+    out = []
+    for n in current:
+        if n.type in unwrap:
+            field = unwrap[n.type]
+            n = (n.child_by_field_name(field) if field is not None else n.named_child(0)) or n
+        out.append(n)
+    return out
 
 
 def _errors(root: Any, path: str) -> list[CodeNotice]:
@@ -598,14 +619,17 @@ def parse_file(source: SourceFile) -> FileModel:
         return bool(spec)
 
     stack: list[tuple[int, int]] = []
+    heads: set[int] = set()
     for node, kinds in ordered:
         while stack and stack[-1][1] <= node.start_byte:
             stack.pop()
         parent = stack[-1][0] if stack else None
-        declared = _declaration(t, node) if "decl" in kinds or "call" in kinds else None
-        if declared is not None and declared[1] is not None:
-            kind, name_node = declared
-            name = _clean(text.node(name_node), _LIMITS["callee"])
+        declared = _declaration(t, node, text) if "decl" in kinds or "call" in kinds else None
+        if declared is not None:
+            kind, raw, head = declared
+            if head is not None:
+                heads.add(head.id)
+            name = _clean(raw, _LIMITS["callee"])
             if name:
                 owner = model.declarations[parent] if parent is not None else None
                 owner_type = _owner_type(source.language, node, text) if kind in ("function", "method") else None
@@ -629,7 +653,7 @@ def parse_file(source: SourceFile) -> FileModel:
                 continue
         if declared is not None and "elixir" in t:
             continue
-        if "call" in kinds and not _elixir_head(t, node):
+        if "call" in kinds and node.id not in heads:
             callee = called(node)
             if not callee:
                 continue

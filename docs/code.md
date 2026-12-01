@@ -62,6 +62,7 @@ namespace.
 | Scala | `scala` | `.scala` `.sc` | classes, objects, traits, enums, types, functions | `import` | calls |
 | Elixir | `elixir` | `.ex` `.exs` | `defmodule`, `def`, `defp`, `defmacro` | `alias`, `import`, `require`, `use` | calls |
 | Solidity | `solidity` | `.sol` | contracts, libraries, interfaces, structs, enums, user types, functions, modifiers | `import` | calls |
+| Julia | `julia` | `.jl` | modules, functions in long and short form (`f(x) = ...`), macros, structs, mutable structs, abstract types | `using`, `import`, `include("file.jl")` | calls, broadcast calls, macro calls |
 
 Swift (`.swift`), Dart (`.dart`), R (`.r`), and SQL (`.sql`) are recognized but
 not parsed yet: no grammar for them is published at one version on both PyPI and
@@ -94,8 +95,10 @@ what the parser recovered, and each error line is reported as a notice.
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
-that type: `func (s *Store) Read()` is `Store.Read`. Lines and columns count
-from 1, and columns count characters. JavaScript and TypeScript share the module
+that type: `func (s *Store) Read()` is `Store.Read`. A Julia method of another
+module's function keeps its qualifier, so `Base.show(io, c) = ...` is named
+`Base.show`, and a Julia macro is named as it is called, `@twice`. Lines and
+columns count from 1, and columns count characters. JavaScript and TypeScript share the module
 language `javascript`, and C and C++ share `c`.
 
 ## Resolution
@@ -150,23 +153,27 @@ Other languages find imported files their own way. Go reads the module path in
 `crate::`, `self::`, and `super::` from the crate root and `mod.rs` files, and
 the package name in `Cargo.toml`. Java, Kotlin, and PHP map a package or
 namespace to folders, and C, C++, Ruby, Shell, Lua, and Solidity look next to
-the file and at each root. In TypeScript and JavaScript, `paths` and `baseUrl` in
-a `tsconfig.json` or `jsconfig.json` map aliases such as `@lib/*`, and the `name`
-in a `package.json` maps that package to its `source`, `module`, or `main` file,
-so roots indexed together resolve across each other. These project files are
+the file and at each root. A Julia `include("file.jl")` names the file next to
+the including file, while `using` and `import` name modules, not files. In
+TypeScript and JavaScript, `paths` and `baseUrl` in a `tsconfig.json` or
+`jsconfig.json` map aliases such as `@lib/*`, and the `name` in a
+`package.json` maps that package to its `source`, `module`, or `main` file, so
+roots indexed together resolve across each other. These project files are
 read only at the top of each root, and never run.
 
 A plain name that no enclosing scope or import binds is looked up in the
 language's package, with `resolution` `scope`:
 
 - Go, Java, C#, Kotlin, and Scala: the files in the same directory.
-- C, C++, Ruby, Shell, and Solidity: first the files a file includes or requires,
-  directly or through others, nearest first.
-- C, C++, Ruby, and PHP: then the whole root. The name resolves only when exactly
-  one file of the same language in the same root declares it at its top level;
-  two definitions leave the call a call site. A C or C++ `static` function is
-  never visible from another file, and a definition in another root is never
-  used. C and C++ do not see each other this way, and `.h` headers count as C.
+- C, C++, Ruby, Shell, Solidity, and Julia: first the files a file includes or
+  requires, directly or through others, nearest first.
+- C, C++, Ruby, PHP, and Julia: then the whole root. The name resolves only
+  when exactly one file of the same language in the same root declares it at its
+  top level; two definitions leave the call a call site. A Julia `module` block
+  does not open a scope, so the functions in it count as top level. A C or C++
+  `static` function is never visible from another file, and a definition in
+  another root is never used. C and C++ do not see each other this way, and `.h`
+  headers count as C.
 
 A call on another call's result, such as `make().render()` or
 `super().__init__()`, resolves through the type the inner call returns, with
@@ -313,6 +320,7 @@ graph, which a conformance test checks on `tests/fixtures/code`.
 | Scala | `tree-sitter-scala` | `tree-sitter-scala` | 0.24.0 |
 | Elixir | `tree-sitter-elixir` | `tree-sitter-elixir` | 0.3.5 |
 | Solidity | `tree-sitter-solidity` | `tree-sitter-solidity` | 1.2.13 |
+| Julia | `tree-sitter-julia` | `tree-sitter-julia` | 0.23.1 |
 
 `tree-sitter-php` publishes wheels only, with no source distribution, so
 `selfgraph[code]` installs only where a wheel exists for the platform.
