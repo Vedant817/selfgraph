@@ -31,6 +31,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._install import hook_block, merge_hook
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
@@ -999,6 +1000,28 @@ CODE_IGNORE_CASES = [
     ],
 ]
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
+
+
+HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's", "level": ""}
+HOOK_TEXTS = [None, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"]
+
+
+def code_hooks():
+    """Render code hook blocks and merge them into and out of hook scripts.
+
+    @return (dict): the blocks per argument set, and each script merged with a block, a new block, and none.
+    """
+    blocks = [
+        hook_block(["selfgraph"], {}, [], ""),
+        hook_block(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
+        hook_block(["/opt/my python/bin/python", "-m", "selfgraph"], {"namespace": "x"}, ["."], "it's"),
+    ]
+    merged = []
+    for text in HOOK_TEXTS:
+        first = merge_hook(text, blocks[0])
+        second = merge_hook(first, blocks[1])
+        merged.append([first, second, merge_hook(second, blocks[1]), merge_hook(second, None), merge_hook(text, None)])
+    return {"blocks": blocks, "merged": merged}
 
 
 def code_ignore():
@@ -4649,6 +4672,9 @@ async def main():
         return
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
+        return
+    if cmd == "code_hooks":
+        json.dump(code_hooks(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "code_ignore":
         json.dump(code_ignore(), sys.stdout, ensure_ascii=False)

@@ -18,7 +18,16 @@ import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } f
 import { diffTimeline, diffTimelineView } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
-import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "./install.js";
+import {
+  AGENTS,
+  applyChanges,
+  applyHooks,
+  HOOK_COMMAND,
+  planHooks,
+  planInstall,
+  SERVER_ARGS,
+  SERVER_COMMAND,
+} from "./install.js";
 import { log, setLogger } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
@@ -385,6 +394,21 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
       process.stderr.write(`warning: --${key} is ignored by store ${storeKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
+}
+
+/**
+ * The settings given as flags that the store does not ignore, as the strings typed.
+ *
+ * @param cmd (Command): the command being run.
+ * @return (Record<string, string>): each setting key and its flag value.
+ */
+function givenSettings(cmd: { optsWithGlobals(): GlobalOptions }): Record<string, string> {
+  const given: Record<string, unknown> = cmd.optsWithGlobals();
+  const settings = connectSettings(cmd);
+  const keys = SETTING_KEYS.filter(
+    (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
+  );
+  return Object.fromEntries(keys.map((key) => [key, given[flag(key)] as string]));
 }
 
 /**
@@ -1164,17 +1188,12 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--remove", "remove the selfgraph server, and the Claude Code skill")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
-      const given: Record<string, unknown> = cmd.optsWithGlobals();
-      const settings = connectSettings(cmd);
-      const flags = SETTING_KEYS.filter(
-        (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
-      );
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
         command: SERVER_COMMAND,
         args: SERVER_ARGS,
-        settings: Object.fromEntries(flags.map((key) => [key, given[flag(key)] as string])),
+        settings: givenSettings(cmd),
         cwd: process.cwd(),
         home: homedir(),
       });
@@ -1564,9 +1583,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
 
-  const code = program
-    .command("code")
-    .description("index source code into the graph")
+  const codeGroup = program.command("code").description("index source code into the graph");
+  const code = codeGroup
     .command("index <directories...>")
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
@@ -1585,6 +1603,27 @@ export function buildParser(): Command<[], GlobalOptions> {
       secondsArg,
     )
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
+  codeGroup
+    .command("hook")
+    .description("keep the code graph fresh on commit, merge, and checkout")
+    .command("install")
+    .summary("add or remove the git hooks")
+    .description(
+      "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the " +
+        "background with the global options given here",
+    )
+    .argument("[DIRECTORY...]", "roots to index (default: this folder)")
+    .option("--remove", "remove the selfgraph lines, and each hook left empty")
+    .configureHelp({ showGlobalOptions: true })
+    .action(async (directories: string[], o, cmd) => {
+      const changes = planHooks(directories, {
+        remove: o.remove === true,
+        command: HOOK_COMMAND,
+        settings: givenSettings(cmd),
+      });
+      const lines = applyHooks(changes);
+      if (lines.length) await writeOut(`${lines.join("\n")}\n`);
+    });
 
   entityCommands(program);
   relationCommands(program);

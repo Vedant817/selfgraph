@@ -16,7 +16,7 @@ from typing import Any, NoReturn, get_args
 from . import _ops
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
-from ._install import AGENTS, apply_changes, plan_install, server_command
+from ._install import AGENTS, apply_changes, apply_hooks, plan_hooks, plan_install, server_command
 from .citations import check_citations
 from .code._files import SKIPPED_NAMES
 from .errors import (
@@ -1106,6 +1106,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
     )
     ci.set_defaults(func=_code_index)
+    hook_help = (
+        "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the "
+        "background with the global options given here"
+    )
+    hook = code.add_parser("hook", help="keep the code graph fresh on commit, merge, and checkout")
+    hi = hook.add_subparsers(dest="hook_action", required=True).add_parser(
+        "install", help="add or remove the git hooks", description=hook_help
+    )
+    hi.add_argument("directories", nargs="*", metavar="DIRECTORY", help="roots to index (default: this folder)")
+    hi.add_argument("--remove", action="store_true", help="remove the selfgraph lines, and each hook left empty")
+    _add_globals(hi, nested=True, listed=True)
+    hi.set_defaults(func=None)
 
     ent = sub.add_parser(
         "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
@@ -1495,6 +1507,21 @@ def _install(args: argparse.Namespace, settings: dict[str, str]) -> int:
     return 0
 
 
+def _code_hook(args: argparse.Namespace, settings: dict[str, str]) -> int:
+    """Add or remove the git hooks that index code on commit, merge, and checkout, and print one line per hook.
+
+    @param args (argparse.Namespace): the parsed code hook install command.
+    @param settings (dict[str, str]): the settings given as flags that the store does not ignore.
+    @return (int): the process exit code.
+    """
+    command, server_args = server_command()
+    changes = plan_hooks(args.directories, remove=args.remove, command=[command, *server_args[:-1]], settings=settings)
+    lines = apply_hooks(changes)
+    if lines:
+        print("\n".join(lines), flush=True)
+    return 0
+
+
 async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSettings) -> int:
     """Run a command showing the library's warnings and progress (such as 'extracting chunk 3/12') on stderr.
 
@@ -1555,8 +1582,11 @@ def main(argv: list[str] | None = None) -> int:
 
             run_stdio(settings)
             return 0
+        given = {key: v for key, v in flags.items() if v is not None and key not in ignored}
         if args.command == "install":
-            return _install(args, {key: v for key, v in flags.items() if v is not None and key not in ignored})
+            return _install(args, given)
+        if args.command == "code" and args.action == "hook":
+            return _code_hook(args, given)
         return asyncio.run(_run_with_diagnostics(args, settings))
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

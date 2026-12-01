@@ -52,6 +52,7 @@ import {
   toOssie,
   ValidationError,
 } from "../../src/index.js";
+import { hookBlock, mergeHook } from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
@@ -1127,6 +1128,28 @@ const CODE_LANGUAGE_NAMES = [
   "Makefile",
   "s.css",
 ];
+
+const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's", level: "" };
+const HOOK_TEXTS = [null, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"];
+
+/**
+ * Render code hook blocks and merge them into and out of hook scripts.
+ *
+ * @return ({ blocks: string[]; merged: Array<Array<string | null>> }): the blocks per argument set, and each script merged with a block, a new block, and none.
+ */
+export function codeHooks(): { blocks: string[]; merged: Array<Array<string | null>> } {
+  const blocks = [
+    hookBlock(["selfgraph"], {}, [], ""),
+    hookBlock(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
+    hookBlock(["/opt/my python/bin/python", "-m", "selfgraph"], { namespace: "x" }, ["."], "it's"),
+  ];
+  const merged = HOOK_TEXTS.map((text) => {
+    const first = mergeHook(text, blocks[0]!);
+    const second = mergeHook(first, blocks[1]!);
+    return [first, second, mergeHook(second, blocks[1]!), mergeHook(second, null), mergeHook(text, null)];
+  });
+  return { blocks, merged };
+}
 
 /**
  * Decide each ignore case's paths, a trailing slash marking a directory, and look up each file name's language.
