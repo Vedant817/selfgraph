@@ -1876,6 +1876,35 @@ async def error_of(call):
     return "accepted"
 
 
+HTTP_OPTIONS = [
+    ("0.0.0.0", 8765),
+    ("::", "8765"),
+    ("127.0.0.2", " +8080 "),
+    ("[::1]", 1),
+    ("LocalHost", 65535),
+    ("localhost", "0"),
+    ("localhost", "65536"),
+    ("localhost", "80x"),
+    ("localhost", 1.5),
+    (" ", 8765),
+]
+HTTP_REQUESTS = [
+    ({"host": "127.0.0.1:8765"}, True, None),
+    ({"host": "[::1]:8765"}, True, None),
+    ({"host": "localhost"}, True, None),
+    ({"host": "127.9.9.9:1", "origin": "http://localhost:3000"}, True, None),
+    ({"host": "evil.example:8765"}, True, None),
+    ({"host": "127.0.0.1.evil.example"}, True, None),
+    ({}, True, None),
+    ({"host": "localhost:1", "origin": "null"}, True, None),
+    ({"host": "localhost:1", "origin": "http://[::1]:1"}, True, None),
+    ({"host": "localhost:1", "origin": "https://evil.example"}, True, None),
+    ({"host": "evil.example", "authorization": "Bearer t"}, False, "t"),
+    ({"host": "evil.example", "authorization": "bearer t"}, False, "t"),
+    ({"host": "localhost:1"}, True, "t"),
+]
+
+
 async def choice_errors(graph):
     """Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
 
@@ -1889,6 +1918,10 @@ async def choice_errors(graph):
     return {
         "cypher_query_length": await error_of(graph.run_cypher("RETURN 1 // " + "é" * 32_768)),
         "cypher_keyword_boundary": {"blocked": mcp_server._is_blocked_query("RETURN 42SET")},
+        "mcp_http_options": [
+            await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
+        ],
+        "mcp_http_refusals": [mcp_server._http_refusal(*case) for case in HTTP_REQUESTS],
         "proto_value_type": await error_of(
             graph.insert.facts({"entities": [{"type": "Person", "name": "Proto", "external_ids": {"__proto__": 1}}]})
         ),
