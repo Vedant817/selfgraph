@@ -1140,11 +1140,16 @@ CODE_PARSE_FILES = [
     ),
     ("m.lua", 'local json = require("json")\nlocal M = {}\nreturn M\n'),
     ("c/T.sol", "contract T is Base {\n  function f(uint a) public returns (uint) { uint b = a; return b; }\n}\n"),
+    (
+        "src/m.jl",
+        'module M\nimport .A: b as c, d\nusing ..E\ninclude("x/y.jl")\nf(x::T; k=1) where {T} = g(x, k)\n'
+        "function +(a, b)::Int\n  map(a) do z\n    h(z)\n  end\nend\n(o::O)(x) = o.n(x)\nBase.@kwdef struct P <: Q{Int} end\nend\n",
+    ),
 ]
 
 
 def code_parse():
-    """Parse inline sources in sixteen languages and report what each file holds, and which grammars load.
+    """Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
         bindings, scopes, and notices.

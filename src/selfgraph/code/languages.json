@@ -313,6 +313,27 @@
       "imports": {"import_directive": {"steps": [{"field": "source"}]}},
       "relative": "^['\"]\\.\\.?/"
     },
+    {
+      "id": "julia",
+      "name": "Julia",
+      "extensions": [".jl"],
+      "grammar": {"pypi": "tree-sitter-julia", "module": "tree_sitter_julia", "function": "language", "npm": "tree-sitter-julia", "wasm": "tree-sitter-julia.wasm", "version": "0.23.1"},
+      "resolve": {"queries": ["julia"], "split": "\\.", "package": "global", "modules": {"transitive": true}},
+      "declarations": {
+        "module_definition": "namespace",
+        "function_definition": {"kind": "function", "head": {"through": ["signature", "where_expression", "typed_expression"], "names": ["identifier", "field_expression", "operator"]}},
+        "assignment": {"kind": "function", "head": {"through": ["where_expression", "typed_expression"], "names": ["identifier", "field_expression", "operator"], "call": true}},
+        "macro_definition": {"kind": "function", "prefix": "@", "head": {"through": ["signature"], "names": ["identifier", "operator"]}},
+        "struct_definition": {"kind": "struct", "head": {"through": ["type_head", "binary_expression", "parametrized_type_expression"], "names": ["identifier"]}},
+        "abstract_definition": {"kind": "type", "head": {"through": ["type_head", "binary_expression", "parametrized_type_expression"], "names": ["identifier"]}}
+      },
+      "calls": {"call_expression": null, "broadcast_call_expression": null, "macrocall_expression": {"until": "macro_identifier"}},
+      "imports": {
+        "using_statement": {"steps": [{"types": ["identifier", "scoped_identifier", "import_path", "selected_import", "import_alias"]}], "unwrap": {"selected_import": null, "import_alias": null}},
+        "import_statement": {"steps": [{"types": ["identifier", "scoped_identifier", "import_path", "selected_import", "import_alias"]}], "unwrap": {"selected_import": null, "import_alias": null}}
+      },
+      "require": {"callees": {"include": true}, "argument": "argument_list", "types": ["string_literal"]}
+    },
     {"id": "swift", "name": "Swift", "extensions": [".swift"], "grammar": null},
     {"id": "dart", "name": "Dart", "extensions": [".dart"], "grammar": null},
     {"id": "r", "name": "R", "extensions": [".r"], "grammar": null},
