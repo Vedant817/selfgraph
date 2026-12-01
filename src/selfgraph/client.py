@@ -11,9 +11,9 @@ from typing import Any
 from . import _ops, tiers
 from ._cypher_guard import check_cypher_limits
 from ._diff import about_entity, graph_diff
-from ._export import obsidian_vault
+from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
-from ._serde import L_TRACE, aware, now
+from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
 from .extraction.extractor import LLMExtractor
@@ -628,6 +628,29 @@ class SelfGraph:
         )
         decisions = await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None))
         return obsidian_vault(entities, relations, preferences, decisions)
+
+    async def export_facts(self) -> dict[str, Any]:
+        """Export the namespace's current state as facts that insert.facts reads back, each list ordered by id.
+
+        Entities come with aliases, external ids, and properties; current relations with properties, evidence, and
+        certifications; then current preferences, and decisions with their steps. Ids are kept, and retired versions
+        and source history are left out, so inserting the export into an empty namespace and exporting again gives
+        the same JSON.
+
+        @return (dict[str, Any]): the facts, as JSON-ready data.
+        """
+        reader = await self._reader()
+        ns = self.namespace
+        evidence: dict[str, list] = {}
+        for row in await _ops._paged(partial(reader.match_nodes, ns, L_EVIDENCE, order_by="id")):
+            evidence.setdefault(row["target_id"], []).append(decode_evidence(row))
+        return facts_document(
+            await scan_entities(reader, ns),
+            await scan_relations(reader, ns),
+            evidence,
+            await _ops._paged(partial(_ops.list_preferences, reader, ns, subject_entity=None, key=None, stance=None)),
+            await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None)),
+        )
 
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()

@@ -393,6 +393,34 @@ async def _schema_export(graph, args):
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
 
 
+_WRITE_ERRORS = {
+    errno.EEXIST: "file exists",
+    errno.ENOTDIR: "not a directory",
+    errno.EISDIR: "is a directory",
+    errno.EACCES: "permission denied",
+    errno.EPERM: "permission denied",
+    errno.ENOENT: "no such directory",
+}
+
+
+async def _export_facts(graph, args):
+    """Export the namespace as insert facts JSON, printed or written to the file argument.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with file or None.
+    @return (Any): the facts without a file, else the file and the count of each list.
+    """
+    facts = await graph.export_facts()
+    if args.file is None:
+        return facts
+    try:
+        Path(args.file).write_text(f"{dumps(facts)}\n", encoding="utf-8")
+    except OSError as exc:
+        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
+        raise ValidationError(f"cannot write the facts to {args.file!r}: {kind}", field="file") from exc
+    return {"file": args.file, **{key: len(items) for key, items in facts.items()}}
+
+
 async def _export_obsidian(graph, args):
     folder = Path(args.directory)
     notes = await graph.export_obsidian()
@@ -405,13 +433,7 @@ async def _export_obsidian(graph, args):
         code = exc.errno
         if code == errno.EEXIST and exc.filename is not None and Path(exc.filename) != folder:
             code = errno.ENOTDIR
-        kind = {
-            errno.EEXIST: "file exists",
-            errno.ENOTDIR: "not a directory",
-            errno.EACCES: "permission denied",
-            errno.EPERM: "permission denied",
-            errno.ENOENT: "no such directory",
-        }.get(code)
+        kind = _WRITE_ERRORS.get(code)
         raise ValidationError(
             f"cannot write the vault to {str(folder)!r}: {kind or exc.strerror or exc}", field="directory"
         ) from exc
@@ -789,6 +811,9 @@ def build_parser() -> argparse.ArgumentParser:
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
     eo.set_defaults(func=_export_obsidian)
+    ef = ex.add_parser("facts", help="write the namespace's current state as insert facts JSON to FILE, or stdout")
+    ef.add_argument("file", nargs="?")
+    ef.set_defaults(func=_export_facts)
 
     query_help = "run one raw Cypher statement; it can write and is not scoped to the namespace"
     q = sub.add_parser(

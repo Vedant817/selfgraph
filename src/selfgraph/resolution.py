@@ -708,6 +708,9 @@ def _absorb_into(
     return aliases, external, props
 
 
+_UNRECORDED = {"evidence", "certifications"}
+
+
 def _dump(model: BaseModel, **kwargs: Any) -> dict[str, Any]:
     return model.model_dump(mode="json", **kwargs)
 
@@ -969,7 +972,7 @@ async def _rewrite_refs(
         refs = {rel.from_entity, rel.to_entity}
         rel_refs[old_id] = refs
         existed = new_id in kept_rids or await _ops.relation_exists(runner, ns, new_id)
-        original, rewritten = _dump(rel, exclude={"evidence"}), _dump(new, exclude={"evidence"})
+        original, rewritten = _dump(rel, exclude=_UNRECORDED), _dump(new, exclude=_UNRECORDED)
         loop = new.from_entity == new.to_entity and rel.from_entity != rel.to_entity
         rewrite = MergeRewrite(
             kind="relation", id=new_id, original=original, rewritten=rewritten, existed=existed, dropped=loop
@@ -1940,7 +1943,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         restored[rw.id] = rel.id
         orig_restored[_rid_of(original)] = rel.id
         relations.append(rel)
-        moved.append((rw, _moved_to(rw, rel.id, _dump(back, exclude={"evidence"}), existed)))
+        moved.append((rw, _moved_to(rw, rel.id, _dump(back, exclude=_UNRECORDED), existed)))
         await _ops._repoint_steps(runner, ns, touching, deleted)
 
     def slots(rel: Relation) -> set[Any]:

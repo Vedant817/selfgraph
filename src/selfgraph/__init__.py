@@ -20,6 +20,7 @@ from .llm import build_llm_client
 from .models import (
     AnswerabilityReport,
     Certification,
+    CertificationInput,
     CypherResult,
     DecayResult,
     DecisionStep,
@@ -138,6 +139,7 @@ __all__ = [
     "EntityInput",
     "EntityMatch",
     "EvidenceInput",
+    "CertificationInput",
     "RelationInput",
     "PreferenceInput",
     "DecisionTraceInput",

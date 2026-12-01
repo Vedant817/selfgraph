@@ -1140,6 +1140,51 @@ SUPERSEDE_SCHEMA = {
     ],
 }
 
+EXPORT_FACTS = {
+    "entities": [
+        {"type": "Person", "name": "Ann", "aliases": ["Annie"], "external_ids": {"hr": "7"}, "properties": {"age": 40}},
+        *({"type": t, "name": n} for t, n in (("Company", "Acme"), ("Company", "Globex"), ("Person", "Bo"))),
+    ],
+    "relations": [
+        {
+            "from_entity": "person:ann",
+            "type": "WORKS_AT",
+            "to_entity": "company:acme",
+            "properties": {"role": "cto"},
+            "event_time": "2020-01-01T00:00:00Z",
+            "evidence": [{"source_id": "cv", "quote": "Ann ran Acme", "start_offset": 0, "end_offset": 12}],
+            "certifications": [
+                {"by": "ann", "at": "2024-01-01T00:00:00Z", "until": "2024-02-01T00:00:00.5Z"},
+                {"by": "bo", "at": "2024-02-01T00:00:00.5Z"},
+            ],
+        },
+        {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:zed", "properties": {"since": 2001}},
+        {"from_entity": "person:bo", "type": "WORKS_AT", "to_entity": "company:globex", "event_time": "2019-01-01"},
+    ],
+    "preferences": [
+        {"subject_entity": "person:ann", "key": "tool", "value_entity": "company:globex", "about_entity": "person:zed"}
+    ],
+    "decisions": [
+        {
+            "title": "Hire",
+            "actor_entity": "person:ann",
+            "steps": [
+                ids.relation_id("person:ann", "WORKS_AT", "company:acme"),
+                ids.relation_id("person:bo", "WORKS_AT", "company:globex"),
+            ],
+            "status": "active",
+            "event_time": "2021-06-01T00:00:00Z",
+        }
+    ],
+}
+EXPORT_LATER = {
+    "entities": [{"type": "Person", "name": "Cy"}, {"type": "Person", "name": "Dee"}],
+    "relations": [
+        {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "company:globex", "event_time": "2021-01-01"},
+        {"from_entity": "person:dee", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"},
+    ],
+}
+
 ZOE = ids.entity_id("Person", "Zoë Ångström")
 
 FACTS = {
@@ -2398,6 +2443,7 @@ async def write(graph):
     )
     out["retrieval_property_order"] = (await property_order.retrieve("Ada")).context
     out["vault_names"] = await vault_names(graph)
+    out["export_facts"] = await export_round_trip(graph)
     try:
         await graph.insert.facts(
             {
@@ -3492,6 +3538,24 @@ async def restated_source(graph):
     )
 
 
+async def export_round_trip(graph):
+    """Export facts with certifications, evidence, a placeholder, and a retired relation, insert them, and export again.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): both exports.
+    """
+    ns = graph.namespace
+    g = SelfGraph(store=graph.store, namespace=f"{ns}_export", schema=SUPERSEDE_SCHEMA, contradiction="supersede")
+    back = SelfGraph(
+        store=graph.store, namespace=f"{ns}_export_back", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await g.insert.facts(EXPORT_FACTS, source_id="hr", placeholders=True)
+    await g.insert.facts(EXPORT_LATER)
+    first = await g.export_facts()
+    await back.insert.facts(first, placeholders=True)
+    return {"first": first, "second": await back.export_facts()}
+
+
 async def vault_names(graph):
     """Export a vault whose names outrun a file name, so each is cut on a character boundary and numbered.
 
@@ -3852,6 +3916,7 @@ async def dump(graph, ns):
             },
             "raw_steps": sorted(await store.match_nodes(ns, "DecisionStep"), key=lambda row: row["id"]),
             "raw_entities": raw_entities,
+            "export_facts": await graph.export_facts(),
             "filters": filters,
             "evidence": evidence,
             "raw_evidence": sorted(raw_evidence, key=lambda r: r["id"]),
