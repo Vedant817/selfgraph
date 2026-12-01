@@ -1139,6 +1139,32 @@ def code_facts():
     return [file_facts(f, edges if f is first else []) for f in files]
 
 
+CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
+
+
+async def code_graph(graph):
+    """Index the code fixture and read back the result, every entity, and every current relation with its evidence.
+
+    @param graph (SelfGraph): the graph, in a fresh namespace.
+    @return (dict): the index result and the stored graph.
+    """
+    result = await graph.code.index(CODE_FIXTURE)
+    entities = sorted([e async for e in graph.entities.iterate()], key=lambda e: e.id)
+    rows = []
+    for r in sorted([r async for r in graph.relations.iterate()], key=lambda r: r.id):
+        found = await all_evidence(graph.relations.evidence, r.id)
+        evidence = sorted(
+            ([ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset] for ev in found),
+            key=lambda row: (row[4] is not None, row[4] or 0, row[3] or ""),
+        )
+        rows.append([r.id, r.from_entity, r.type, r.to_entity, r.properties, evidence])
+    return {
+        "result": to_jsonable(result),
+        "entities": [[e.id, e.type, e.name, e.aliases, e.properties] for e in entities],
+        "relations": rows,
+    }
+
+
 PINNED_UNICODE_TEXTS = [
     "王\U0002ebf0",
     "王\U0002ebf1",
@@ -4481,6 +4507,8 @@ async def main():
             result = await supersede(graph)
         elif cmd == "unmerge":
             result = await unmerge(graph)
+        elif cmd == "code":
+            result = await code_graph(graph)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:

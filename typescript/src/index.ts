@@ -14,6 +14,7 @@ export {
   SelfGraph,
   type SelfGraphOptions,
 } from "./client.js";
+export type { Code, CodeIndexOptions } from "./code/index.js";
 export { neighborsDot, neighborsMermaid } from "./diagram.js";
 export { diffTimeline } from "./diff.js";
 export {
@@ -40,6 +41,12 @@ export {
   type AnswerabilityReport,
   type Certification,
   CertificationInput,
+  CODE_LIMITS,
+  type CodeFile,
+  type CodeIndexResult,
+  type CodeLimits,
+  type CodeNotice,
+  type CodeSkip,
   type CypherResult,
   type CypherRow,
   DateTimeInput,

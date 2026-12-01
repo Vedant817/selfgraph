@@ -1,4 +1,5 @@
 import { contradictionTier, GraphAccess, seedTier } from "./access.js";
+import { Code } from "./code/index.js";
 import { aboutEntity, decodeDiffCursor, graphDiff, pageDiff } from "./diff.js";
 import { needsLlm, StoreError, ValidationError } from "./errors.js";
 import { factsDocument, obsidianVault } from "./export.js";
@@ -138,6 +139,7 @@ export class SelfGraph {
   readonly decisions: Decisions;
   readonly maintenance: Maintenance;
   readonly insert: Insert;
+  readonly code: Code;
   readonly schema: ParsedSchema | null;
   private readonly graph: GraphAccess;
   private readonly level: Level;
@@ -209,6 +211,7 @@ export class SelfGraph {
       prompts,
       extractor,
     });
+    this.code = new Code(this.graph, this.insert);
   }
 
   /**

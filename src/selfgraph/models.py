@@ -80,8 +80,10 @@ __all__ = [
     "SyncResult",
     "SyncStatus",
     "CodeLimits",
+    "CodeFile",
     "CodeSkip",
     "CodeNotice",
+    "CodeIndexResult",
     "SourceVersion",
     "TermCoverage",
     "AnswerabilityReport",
@@ -653,6 +655,25 @@ class CodeNotice(BaseModel):
     line: int | None = None
     code: str
     message: str
+
+
+class CodeFile(BaseModel):
+    path: str
+    status: SyncStatus
+    language: str | None = None
+    source_version: str | None = None
+    entities: int = 0
+    relations: int = 0
+    source_diff: SourceDiff | None = None
+
+
+class CodeIndexResult(BaseModel):
+    roots: list[str] = Field(default_factory=list)
+    files: list[CodeFile] = Field(default_factory=list)
+    skipped: list[CodeSkip] = Field(default_factory=list)
+    notices: list[CodeNotice] = Field(default_factory=list)
+    ignored: int = 0
+    warnings: list[InsertWarning] = Field(default_factory=list)
 
 
 class UnmergeResult(BaseModel):
