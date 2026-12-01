@@ -17,6 +17,7 @@ export interface Declaration {
   span: Span;
   signature: string;
   excerpt: string;
+  id: string;
 }
 
 export interface ModuleRef {
@@ -25,6 +26,7 @@ export interface ModuleRef {
   relative: boolean;
   span: Span;
   excerpt: string;
+  id: string;
 }
 
 export interface CallSite {
@@ -32,6 +34,7 @@ export interface CallSite {
   caller: number | null;
   span: Span;
   excerpt: string;
+  id: string;
 }
 
 export interface SourceFile {
@@ -49,4 +52,21 @@ export interface FileModel {
   modules: ModuleRef[];
   calls: CallSite[];
   notices: CodeNotice[];
+  id: string;
+}
+
+export interface ProjectModel {
+  roots: string[];
+  names: string[];
+  files: FileModel[];
+}
+
+export interface ResolvedEdge {
+  source_id: string;
+  from_id: string;
+  type: string;
+  to_id: string;
+  span: Span;
+  excerpt: string;
+  resolution: string;
 }

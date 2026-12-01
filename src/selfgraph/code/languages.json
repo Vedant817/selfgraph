@@ -39,7 +39,8 @@
       "calls": {"call_expression": null, "new_expression": {"field": "constructor"}},
       "imports": {"import_statement": {"steps": [{"field": "source"}]}, "export_statement": {"steps": [{"field": "source"}]}},
       "require": {"callees": {"require": false, "import": false}, "argument": "arguments", "types": ["string"]},
-      "relative": "^['\"`]\\.\\.?/"
+      "relative": "^['\"`]\\.\\.?/",
+      "modules": "javascript"
     },
     {
       "id": "tsx",
@@ -64,7 +65,8 @@
       "calls": {"call_expression": null, "new_expression": {"field": "constructor"}},
       "imports": {"import_statement": {"steps": [{"field": "source"}]}, "export_statement": {"steps": [{"field": "source"}]}},
       "require": {"callees": {"require": false, "import": false}, "argument": "arguments", "types": ["string"]},
-      "relative": "^['\"`]\\.\\.?/"
+      "relative": "^['\"`]\\.\\.?/",
+      "modules": "javascript"
     },
     {
       "id": "python",

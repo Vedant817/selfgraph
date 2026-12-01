@@ -427,6 +427,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       modules: [],
       calls: [],
       notices: [],
+      id: "",
     };
     const root = tree.rootNode;
     if (root.hasError) model.notices.push(...syntaxErrors(root, source.source_id));
@@ -454,6 +455,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
           relative: rel,
           span: text.span(node),
           excerpt: head(text.node(node), LIMITS.import),
+          id: "",
         });
       }
       return spec !== "";
@@ -478,6 +480,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
             span: text.span(node),
             signature: head(body.split("\n", 1)[0]!.replace(TRAILING_WS, ""), LIMITS.signature),
             excerpt: head(body, LIMITS.declaration),
+            id: "",
           });
           stack.push([model.declarations.length - 1, node.endIndex]);
           continue;
@@ -500,6 +503,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
           caller: parent,
           span: text.span(node),
           excerpt: head(text.node(node), LIMITS.call),
+          id: "",
         });
       }
       if (kinds.has("import")) {

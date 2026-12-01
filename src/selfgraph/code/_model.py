@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from ..models import CodeNotice
 
-__all__ = ["Span", "Declaration", "ModuleRef", "CallSite", "SourceFile", "FileModel"]
+__all__ = ["Span", "Declaration", "ModuleRef", "CallSite", "SourceFile", "FileModel", "ProjectModel", "ResolvedEdge"]
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,7 @@ class Declaration:
     span: Span
     signature: str
     excerpt: str
+    id: str = ""
 
 
 @dataclass
@@ -35,6 +36,7 @@ class ModuleRef:
     relative: bool
     span: Span
     excerpt: str
+    id: str = ""
 
 
 @dataclass
@@ -43,6 +45,7 @@ class CallSite:
     caller: int | None
     span: Span
     excerpt: str
+    id: str = ""
 
 
 @dataclass
@@ -62,3 +65,22 @@ class FileModel:
     modules: list[ModuleRef] = field(default_factory=list)
     calls: list[CallSite] = field(default_factory=list)
     notices: list[CodeNotice] = field(default_factory=list)
+    id: str = ""
+
+
+@dataclass
+class ProjectModel:
+    roots: list[str]
+    names: list[str]
+    files: list[FileModel] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ResolvedEdge:
+    source_id: str
+    from_id: str
+    type: str
+    to_id: str
+    span: Span
+    excerpt: str
+    resolution: str

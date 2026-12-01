@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
+import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
 import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
@@ -1236,6 +1237,41 @@ export async function codeParse(): Promise<Record<string, unknown>> {
     available: ["python", "typescript", "tsx", "javascript", "swift", "dart"].map(available),
     files,
   };
+}
+
+const CODE_FACTS_FILES: [string, string][] = [
+  [
+    "app/A.py",
+    "import os\nfrom . import b\nclass Run:\n    def go(self):\n        b.go(); b.go()\ndef run():\n    go()\n",
+  ],
+  ["app/a.py", "s = '\u{1f600}'\ndef Go(): pass\ndef go(): pass\n"],
+  ["web/m.ts", 'import x from "lib";\nimport { y } from "./y";\nexport function f() { x(); y(); x(); }\n'],
+  ["web/n.js", 'const lib = require("lib");\nclass C { m = () => lib.go(); }\n'],
+  [`${"\u00e9".repeat(600)}.py`, "def f(): pass\n"],
+];
+
+/**
+ * Assign ids across an inline project and build each file's facts, with resolved edges on the first file.
+ *
+ * @return (Promise<FileFacts[]>): each file's facts, in project order.
+ */
+export async function codeFacts(): Promise<FileFacts[]> {
+  const files = [];
+  for (const [path, text] of CODE_FACTS_FILES) {
+    files.push(await parseFile({ root: 0, path, source_id: path, language: languageFor(path)!.id, text }));
+  }
+  assignIds({ roots: ["/r"], names: ["r"], files });
+  const first = files[0]!;
+  const edges = first.calls.map((c) => ({
+    source_id: first.source.source_id,
+    from_id: first.id,
+    type: "CALLS",
+    to_id: "function:x",
+    span: c.span,
+    excerpt: c.excerpt,
+    resolution: "scope",
+  }));
+  return files.map((f) => fileFacts(f, f === first ? edges : []));
 }
 
 const PINNED_UNICODE_TEXTS = [
