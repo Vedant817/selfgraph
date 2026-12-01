@@ -334,6 +334,37 @@ export interface SyncResult {
   warnings: InsertWarning[];
 }
 
+export interface CodeLimits {
+  files: number;
+  file_bytes: number;
+  total_bytes: number;
+  entries: number;
+  entities: number;
+  relations: number;
+}
+
+export const CODE_LIMITS: Readonly<CodeLimits> = Object.freeze({
+  files: 5000,
+  file_bytes: 1_048_576,
+  total_bytes: 52_428_800,
+  entries: 200_000,
+  entities: 200_000,
+  relations: 500_000,
+});
+
+export interface CodeSkip {
+  path: string;
+  reason: string;
+  message: string;
+}
+
+export interface CodeNotice {
+  path: string;
+  line: number | null;
+  code: string;
+  message: string;
+}
+
 export interface UnmergeResult {
   merge: MergeRecord;
   entity: Entity;

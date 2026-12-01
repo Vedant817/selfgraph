@@ -1,0 +1,86 @@
+import os
+
+import pytest
+
+from selfgraph import ValidationError
+from selfgraph.code._files import MAX_ROOTS, check_limits, check_roots, walk
+from selfgraph.models import CodeLimits
+
+
+def scan(root, files, limits=None, **options):
+    """Write files under a root, then walk it.
+
+    @param root (Path): the root directory.
+    @param files (dict[str, str | bytes]): file content by path relative to the root.
+    @param limits (dict | None): the bounds to change.
+    @param options (dict): languages, patterns and available, each optional.
+    @return (Walk): the walk.
+    """
+    for path, content in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(content if isinstance(content, bytes) else content.encode())
+    real, prefixes = check_roots([str(root)])
+    return walk(
+        real,
+        prefixes,
+        languages=options.get("languages"),
+        patterns=options.get("patterns", []),
+        limits=check_limits(limits),
+        available=options.get("available", lambda language: True),
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="permissions do not bind root")
+def test_unreadable_files_and_directories_are_reported(tmp_path):
+    scan(tmp_path, {"a.py": "", "locked.py": "", "shut/c.py": ""})
+    (tmp_path / "locked.py").chmod(0)
+    (tmp_path / "shut").chmod(0)
+    try:
+        out = scan(tmp_path, {})
+    finally:
+        (tmp_path / "locked.py").chmod(0o644)
+        (tmp_path / "shut").chmod(0o755)
+    assert [f.path for f in out.files] == ["a.py"]
+    assert [(s.path, s.reason) for s in out.skipped] == [("locked.py", "unreadable")]
+    assert [(n.path, n.code) for n in out.notices] == [("shut", "unreadable_directory")]
+
+
+def test_limits_raise_and_reject_bad_values(tmp_path):
+    files = {f"m{i}.py": "x = 1\n" for i in range(4)}
+    assert len(scan(tmp_path, files, {"files": 4, "entries": 4, "total_bytes": 24}).files) == 4
+    for limits, message in (
+        ({"files": 3}, "code index exceeds 3 source files; index a narrower folder"),
+        ({"entries": 3}, "code index exceeds 3 directory entries"),
+        ({"total_bytes": 23}, "code index exceeds 23 bytes of source"),
+        ({"files": True}, "limits.files must be an integer, got boolean"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            scan(tmp_path, {}, limits)
+    assert check_limits(None) == CodeLimits() and check_limits({"files": 3.0}) == CodeLimits(files=3)
+    assert check_limits(CodeLimits(entries=9)) == CodeLimits(entries=9)
+
+
+def test_roots_are_checked_and_prefixed(tmp_path):
+    one, two, twin = tmp_path / "one", tmp_path / "x" / "two", tmp_path / "y" / "one"
+    for path in (one / "a.py", two / "b.py", twin / "c.py"):
+        path.parent.mkdir(parents=True)
+        path.write_text("", "utf-8")
+    real, prefixes = check_roots([str(one), str(two)])
+    assert real == [os.path.realpath(one), os.path.realpath(two)] and prefixes == ["one/", "two/"]
+    out = walk(real, prefixes, languages=None, patterns=[], limits=CodeLimits(), available=lambda language: True)
+    assert [(f.root, f.source_id) for f in out.files] == [(0, "one/a.py"), (1, "two/b.py")]
+    assert check_roots([str(one)])[1] == [""]
+    (tmp_path / "ln").symlink_to(one, target_is_directory=True)
+    for roots, message in (
+        ([], "between 1 and 8 root directories, got 0"),
+        ([str(one)] * (MAX_ROOTS + 1), "between 1 and 8 root directories, got 9"),
+        ([""], "each code root must be a non-empty path"),
+        ([str(tmp_path / "missing")], "does not exist"),
+        ([str(one / "a.py")], "must be a directory, not a file or a symbolic link"),
+        ([str(tmp_path / "ln")], "must be a directory, not a file or a symbolic link"),
+        ([str(one), str(one)], "code roots must not overlap"),
+        ([str(tmp_path), str(one)], "code roots must not overlap"),
+        ([str(one), str(twin)], "code roots must have different directory names"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            check_roots(roots)

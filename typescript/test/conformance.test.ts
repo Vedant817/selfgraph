@@ -10,6 +10,7 @@ import { ids, KuzuStore, SelfGraph } from "../src/index.js";
 import type { Schema } from "../src/schema.js";
 import {
   codeIgnore,
+  codeWalk,
   conformanceStore,
   cutDecisionDeletes,
   cutDecisionUpdates,
@@ -45,6 +46,7 @@ function py(
     | "kuzu_isolation"
     | "exit_codes"
     | "code_ignore"
+    | "code_walk"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -251,6 +253,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = codeIgnore();
     expect(result.languages.slice(0, 3)).toEqual(["python", "typescript", "tsx"]);
     expect(result).toEqual(py("code_ignore", "-", "-"));
+  });
+
+  it("walks a code tree into the same files, skips, notices and errors in both languages", async () => {
+    const result = await codeWalk();
+    expect(result.files).toHaveLength(5);
+    expect(result).toEqual(py("code_walk", "-", "-"));
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {

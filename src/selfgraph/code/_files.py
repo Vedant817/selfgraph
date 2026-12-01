@@ -1,0 +1,288 @@
+from __future__ import annotations
+
+import os
+import re
+import stat
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from .._ops import _require_int
+from ..errors import ValidationError
+from ..ids import type_name
+from ..models import CodeLimits, CodeNotice, CodeSkip, check_options
+from ._ignore import Rule, ignored, parse_rules
+from ._languages import language_for
+from ._model import SourceFile
+
+__all__ = ["MAX_ROOTS", "SKIPPED_NAMES", "IGNORE_FILES", "Walk", "check_roots", "check_limits", "walk"]
+
+MAX_ROOTS = 8
+SKIPPED_NAMES = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "vendor",
+        "dist",
+        "build",
+        "coverage",
+        ".next",
+        ".nuxt",
+        ".cache",
+        ".venv",
+        "venv",
+        "target",
+        "release",
+        ".turbo",
+        "__pycache__",
+    }
+)
+IGNORE_FILES = (".gitignore", ".selfgraphignore")
+_GENERATED = re.compile(r"(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$", re.IGNORECASE)
+_IGNORE_FILE_BYTES = 65_536
+_LIMIT_KEYS = tuple(CodeLimits.model_fields)
+
+
+@dataclass
+class Walk:
+    files: list[SourceFile] = field(default_factory=list)
+    skipped: list[CodeSkip] = field(default_factory=list)
+    notices: list[CodeNotice] = field(default_factory=list)
+    ignored: int = 0
+    entries: int = 0
+    bytes: int = 0
+
+
+def check_roots(roots: list[str]) -> tuple[list[str], list[str]]:
+    """Validate the roots of one code graph and return their real paths and the prefix of each root's paths.
+
+    @param roots (list[str]): one to eight directories.
+    @return (tuple[list[str], list[str]]): the real paths, and per root the prefix its source ids take: "" for a
+        single root, else the root's directory name. Raises ValidationError for a missing, linked, overlapping, or
+        duplicate root.
+    """
+    if not roots or len(roots) > MAX_ROOTS:
+        raise ValidationError(f"code index takes between 1 and {MAX_ROOTS} root directories, got {len(roots)}")
+    real: list[str] = []
+    for root in roots:
+        if not isinstance(root, str) or not root:
+            raise ValidationError("each code root must be a non-empty path")
+        try:
+            info = os.lstat(root)
+        except OSError:
+            raise ValidationError(f"code root {root!r} does not exist") from None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ValidationError(f"code root {root!r} must be a directory, not a file or a symbolic link")
+        real.append(os.path.realpath(root))
+    for i, a in enumerate(real):
+        for j, b in enumerate(real):
+            if i != j and (a == b or a.startswith(b.rstrip(os.sep) + os.sep)):
+                raise ValidationError(f"code roots must not overlap: {roots[i]!r} and {roots[j]!r}")
+    names = [os.path.basename(path) for path in real]
+    if len(real) > 1 and len(set(names)) < len(names):
+        raise ValidationError("code roots must have different directory names, since each one prefixes its paths")
+    return real, [name + "/" if len(real) > 1 else "" for name in names]
+
+
+def check_limits(value: CodeLimits | Mapping[str, Any] | None) -> CodeLimits:
+    """Validate code index bounds, filling the ones not given with their defaults.
+
+    @param value (CodeLimits | Mapping[str, Any] | None): the bounds to change, or None for the defaults.
+    @return (CodeLimits): the bounds; raises ValidationError for an unknown name or a value that is not a positive
+        integer.
+    """
+    if value is None:
+        return CodeLimits()
+    if isinstance(value, CodeLimits):
+        value = value.model_dump()
+    if not isinstance(value, Mapping):
+        raise ValidationError(f"limits must be a mapping of limit name to count, got {type_name(value)}")
+    check_options("code.index limits", value.keys(), _LIMIT_KEYS)
+    counts: dict[str, int] = {}
+    for key, count in value.items():
+        _require_int(f"limits.{key}", count)
+        counts[key] = int(count)
+        if counts[key] < 1:
+            raise ValidationError(f"limits.{key} must be at least 1, got {counts[key]}")
+    return CodeLimits(**counts)
+
+
+def _read(path: str, limit: int) -> bytes | None:
+    """Read a regular file without following a link, or None when it is larger than the limit.
+
+    @param path (str): the file path.
+    @param limit (int): the most bytes to read.
+    @return (bytes | None): the content, or None when the file holds more than limit bytes.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a regular file")
+        if info.st_size > limit:
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return None if size > limit else b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _skip(out: Walk, path: str, reason: str, message: str) -> None:
+    """Record a file that is not indexed.
+
+    @param out (Walk): the walk.
+    @param path (str): the file's source id.
+    @param reason (str): the reason code.
+    @param message (str): what happened, for people.
+    """
+    out.skipped.append(CodeSkip(path=path, reason=reason, message=message))
+
+
+def walk(
+    roots: list[str],
+    prefixes: list[str],
+    *,
+    languages: Collection[str] | None,
+    patterns: list[str],
+    limits: CodeLimits,
+    available: Callable[[str], bool],
+) -> Walk:
+    """Find and read the source files under each root, skipping what the ignore rules, bounds, and languages exclude.
+
+    @param roots (list[str]): the real root paths.
+    @param prefixes (list[str]): the source id prefix of each root.
+    @param languages (Collection[str] | None): the language ids to index, or None for all.
+    @param patterns (list[str]): extra ignore patterns, applied at each root after its ignore files.
+    @param limits (CodeLimits): the bounds; exceeding files, entries, or total bytes raises ValidationError.
+    @param available (Callable[[str], bool]): reports whether a language's grammar is installed.
+    @return (Walk): the files in path order, the skipped files with reasons, the notices, and the ignored count.
+    """
+    out = Walk()
+    extra = parse_rules("\n".join(patterns), "")
+
+    def visit(index: int, directory: str, rel: str, rules: list[Rule]) -> None:
+        """Walk one directory of a root, applying its ignore files before the extra patterns.
+
+        @param index (int): the root's position.
+        @param directory (str): the directory path.
+        @param rel (str): the directory's path relative to the root.
+        @param rules (list[Rule]): the ignore rules in force, the extra patterns last.
+        @return (None): nothing; adds to the walk.
+        """
+        prefix = prefixes[index]
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            out.notices.append(
+                CodeNotice(path=prefix + rel, code="unreadable_directory", message="the directory cannot be read")
+            )
+            return
+        local = list(rules)
+        for name in IGNORE_FILES:
+            if name not in names:
+                continue
+            path = os.path.join(directory, name)
+            try:
+                data = _read(path, _IGNORE_FILE_BYTES)
+                if data is None:
+                    raise OSError("too large")
+                local[len(local) - len(extra) :] = [*parse_rules(data.decode("utf-8", "replace"), rel), *extra]
+            except OSError:
+                out.notices.append(
+                    CodeNotice(
+                        path=prefix + (rel + "/" if rel else "") + name,
+                        code="unreadable_ignore_file",
+                        message="the ignore file cannot be read; its rules are not applied",
+                    )
+                )
+        for name in names:
+            out.entries += 1
+            if out.entries > limits.entries:
+                raise ValidationError(
+                    f"code index exceeds {limits.entries} directory entries; index a narrower folder, "
+                    "add .selfgraphignore rules, or raise the entries limit"
+                )
+            path = os.path.join(directory, name)
+            child = rel + "/" + name if rel else name
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or name.startswith(".")
+                or name in SKIPPED_NAMES
+                or ignored(local, child, is_dir)
+            ):
+                out.ignored += 1
+                continue
+            if is_dir:
+                visit(index, path, child, local)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            source_id = prefix + child
+            lang = language_for(name)
+            if lang is None:
+                _skip(out, source_id, "unsupported", "no language is indexed for this file type")
+                continue
+            if _GENERATED.search(name):
+                _skip(out, source_id, "generated", "minified, generated, or declaration file")
+                continue
+            if languages is not None and lang["id"] not in languages:
+                _skip(out, source_id, "not_selected", f"{lang['name']} is not among the selected languages")
+                continue
+            if lang["grammar"] is None:
+                _skip(
+                    out,
+                    source_id,
+                    "no_grammar",
+                    f"{lang['name']} is recognized but not parsed: no grammar is published at one version "
+                    "for both SDKs",
+                )
+                continue
+            if not available(lang["id"]):
+                _skip(out, source_id, "grammar_missing", f"the {lang['name']} grammar is not installed")
+                continue
+            if len(out.files) >= limits.files:
+                raise ValidationError(
+                    f"code index exceeds {limits.files} source files; index a narrower folder, "
+                    "add .selfgraphignore rules, or raise the files limit"
+                )
+            try:
+                data = _read(path, limits.file_bytes)
+            except OSError:
+                _skip(out, source_id, "unreadable", "the file cannot be read")
+                continue
+            if data is None:
+                _skip(out, source_id, "too_large", f"the file is larger than {limits.file_bytes} bytes")
+                continue
+            if b"\x00" in data:
+                _skip(out, source_id, "binary", "binary file")
+                continue
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                _skip(out, source_id, "not_utf8", "the file is not valid UTF-8 text")
+                continue
+            out.bytes += len(data)
+            if out.bytes > limits.total_bytes:
+                raise ValidationError(
+                    f"code index exceeds {limits.total_bytes} bytes of source; index a narrower folder, "
+                    "add .selfgraphignore rules, or raise the total_bytes limit"
+                )
+            out.files.append(SourceFile(root=index, path=child, source_id=source_id, language=lang["id"], text=text))
+
+    for index, root in enumerate(roots):
+        visit(index, root, "", list(extra))
+    return out
