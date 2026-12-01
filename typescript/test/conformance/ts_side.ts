@@ -3161,6 +3161,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
+  out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
@@ -3593,6 +3594,58 @@ async function passageRanking(graph: SelfGraph): Promise<{ tied: string; ranked:
   const ranked: Record<string, string> = {};
   for (const word of ["word3", "word4", "word9"]) ranked[word] = (await g.retrieve(`Ann ${word}`)).context;
   return { tied: (await g.retrieve("Ann")).context, ranked };
+}
+
+/**
+ * Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each tier's reported tiers and contexts, and the errors.
+ */
+async function rerankTiers(graph: SelfGraph): Promise<unknown> {
+  const people = {
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "City", name: "Paris" },
+    ],
+  };
+  const links = [
+    ["WORKS_AT", "company:acme"],
+    ["LIVES_IN", "city:paris"],
+    ["LIKES", "fruit:mango"],
+  ];
+  const namespace = `${graph.namespace}_rerank`;
+  const g = new SelfGraph(graph.store, {
+    namespace,
+    extractor: { extract: async () => people },
+    embedder: { embed: async (texts) => texts.map((t) => [t.toLowerCase().split("paris").length - 1, 1]) },
+  });
+  const companies = [
+    { type: "Company", name: "Acme" },
+    { type: "Fruit", name: "Mango" },
+  ];
+  await g.insert.text("Ann works at Acme.", { source_id: "work" });
+  await g.insert.text("Ann lives in Paris.", { source_id: "home" });
+  await g.insert.facts({ entities: companies });
+  await g.insert.facts({ relations: links.map(([t, e]) => ({ from_entity: "person:ann", type: t!, to_entity: e! })) });
+  const out: Record<string, unknown> = {};
+  for (const tier of ["off", "lexical", "embeddings"] as const) {
+    const full = await g.retrieve("Ann Paris", { rerank: tier, budget_tokens: 3000 });
+    const tight = await g.retrieve("Ann Paris", { rerank: tier, budget_tokens: 40 });
+    out[tier] = { tiers: full.tiers, context: full.context, tight: tight.context };
+  }
+  const custom = new SelfGraph(graph.store, {
+    namespace,
+    reranker: { score: async (_query, texts) => texts.map((t) => t.length) },
+  });
+  out.custom = (await custom.retrieve("Ann Paris")).context;
+  const cited = await g.retrieve("Ann Paris", { rerank: "lexical", numbered: 3 });
+  out.numbered = { context: cited.context, evidence: cited.evidence };
+  out.errors = [
+    await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
+    await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
+  ];
+  return out;
 }
 
 /**

@@ -62,6 +62,7 @@ def test_inserts_and_reads_emit_spans_with_counts_and_tiers(spans):
         "selfgraph.hubs": 0,
         "selfgraph.tier.seeds": "bm25",
         "selfgraph.tier.traversal": "bfs",
+        "selfgraph.tier.rerank": "off",
     }
     assert near == {
         "selfgraph.namespace": ns,

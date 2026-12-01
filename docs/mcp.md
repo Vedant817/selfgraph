@@ -157,7 +157,7 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]` |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |

@@ -77,7 +77,7 @@ import {
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES } from "./schema.js";
-import { LEVELS, SEED_TIERS } from "./tiers.js";
+import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { parseTime } from "./validate.js";
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
@@ -1417,6 +1417,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(SEED_TIERS)
         .argParser(choiceArg("--seeds", SEED_TIERS)),
     )
+    .addOption(
+      new Option("--rerank <tier>", "reranking tier (default: the level's)")
+        .choices(RERANK_TIERS)
+        .argParser(choiceArg("--rerank", RERANK_TIERS)),
+    )
     .option("--depth <n>", "traversal hops", intArg("--depth"), RETRIEVE_DEFAULTS.depth)
     .option("--k <n>", "seed count", intArg("--k"), RETRIEVE_DEFAULTS.k)
     .option("--max-nodes <n>", "entity cap", intArg("--max-nodes"), RETRIEVE_DEFAULTS.max_nodes)
@@ -1440,6 +1445,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           seeds: o.seeds,
           skip_hubs: o.skipHubs === true,
           numbered: o.numbered === true,
+          rerank: o.rerank,
         });
         return o.contextOnly ? new Text(result.context) : result;
       }),

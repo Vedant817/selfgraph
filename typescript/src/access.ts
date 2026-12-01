@@ -1,8 +1,15 @@
-import { EMBEDDER_HINT, needsLlm, StoreError, TransientError, ValidationError } from "./errors.js";
+import {
+  EMBEDDER_HINT,
+  needsLlm,
+  RERANK_EMBEDDER_HINT,
+  StoreError,
+  TransientError,
+  ValidationError,
+} from "./errors.js";
 import { Lazy } from "./internal/lazy.js";
 import { sleep } from "./internal/time.js";
 import { type RelationCap, type SchemaCheck, withClaims } from "./ops.js";
-import type { Embedder, GraphPrimitives, GraphStore, LLMClient } from "./protocols.js";
+import type { Embedder, GraphPrimitives, GraphStore, LLMClient, Reranker } from "./protocols.js";
 import {
   type ContradictionMode,
   contradictionCaps,
@@ -12,7 +19,7 @@ import {
   type SchemaMode,
   warnSchema,
 } from "./schema.js";
-import { clamp, type Level, requireTier, type SeedTier } from "./tiers.js";
+import { clamp, type Level, type RerankTier, requireTier, type SeedTier } from "./tiers.js";
 
 const MAX_TX_RETRIES = 12;
 const TX_RETRY_BASE_DELAY_MS = 20;
@@ -26,6 +33,8 @@ export interface TierSetup {
   strategy: string;
   embedder: Embedder | null;
   embeddings: Map<string, readonly [string, number[]]>;
+  rerank: RerankTier | "custom";
+  reranker: Reranker | null;
 }
 
 /**
@@ -62,6 +71,25 @@ export function seedTier(seeds: unknown, embedder: Embedder | null, maxTier: Lev
   return tier;
 }
 
+/**
+ * Validate a reranking tier and lower it to the cost cap.
+ *
+ * @param rerank (unknown): "off", "lexical", or "embeddings".
+ * @param embedder (Embedder | null): the graph's embedder, needed for "embeddings".
+ * @param maxTier (Level): the cost cap.
+ * @return (RerankTier): the tier to rerank with; throws ValidationError for embeddings without an embedder.
+ */
+export function rerankTier(rerank: unknown, embedder: Embedder | null, maxTier: Level): RerankTier {
+  requireTier("rerank", rerank);
+  const tier = clamp("rerank", rerank, maxTier) as RerankTier;
+  if (tier === "embeddings" && embedder === null) {
+    throw new ValidationError(`rerank 'embeddings' needs an embedder: ${RERANK_EMBEDDER_HINT}`, {
+      code: "embedder_required",
+    });
+  }
+  return tier;
+}
+
 export type GraphOp<T> = (store: GraphPrimitives, ns: string) => Promise<T>;
 
 export class GraphAccess {
@@ -91,6 +119,8 @@ export class GraphAccess {
       strategy: "bfs",
       embedder: null,
       embeddings: new Map(),
+      rerank: "off",
+      reranker: null,
     },
   ) {
     this.ready = new Lazy(() => store.initialize());

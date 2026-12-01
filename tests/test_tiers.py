@@ -53,6 +53,7 @@ def test_levels_set_every_default_and_reject_unknown_names():
         "contradiction": "warn",
         "seeds": "synonyms",
         "traversal": "bfs",
+        "rerank": "off",
     }
     light = fresh_graph("tier", level="light").tiers
     assert (light["extraction"], light["resolution"], light["seeds"]) == ("regex", "exact", "bm25")
@@ -102,7 +103,7 @@ def test_balanced_merges_by_alias_and_results_name_their_tiers():
     text = run(light.insert.text("Ann works at Acme."))
     assert text.tiers == {"extraction": "regex", "resolution": "exact", "contradiction": "warn"}
     found = run(light.retrieve("Ann"))
-    assert found.tiers == {"seeds": "bm25", "traversal": "bfs"}
+    assert found.tiers == {"seeds": "bm25", "traversal": "bfs", "rerank": "off"}
     assert run(light.retrieve("Ann", strategy="ppr")).tiers["traversal"] == "ppr"
 
 
@@ -698,7 +699,8 @@ def test_from_tables_maps_only_integer_sql_types_to_integer():
 def test_cli_mcp_and_settings_carry_the_level(capsys):
     g = fresh_graph("tier")
     run(g.insert.facts({"entities": [{"type": "Company", "name": "Acme"}]}))
-    assert cli(g, ["retrieve", "Acme", "--seeds", "bm25"], capsys)["tiers"] == {"seeds": "bm25", "traversal": "bfs"}
+    found = cli(g, ["retrieve", "Acme", "--seeds", "bm25", "--rerank", "lexical"], capsys)
+    assert found["tiers"] == {"seeds": "bm25", "traversal": "bfs", "rerank": "lexical"}
     light = build_graph(store_settings(level="light"))
     assert light.tiers["resolution"] == "exact"
     run(light.close())
@@ -709,4 +711,5 @@ def test_cli_mcp_and_settings_carry_the_level(capsys):
         build_graph(store_settings(level="huge"))
     with mcp_session("tier", level="light") as srv:
         run(srv.create_entity("Acme", "Company"))
-        assert run(srv.retrieve("Acme"))["tiers"] == {"seeds": "bm25", "traversal": "bfs"}
+        found = run(srv.retrieve("Acme", rerank="lexical"))
+        assert found["tiers"] == {"seeds": "bm25", "traversal": "bfs", "rerank": "lexical"}

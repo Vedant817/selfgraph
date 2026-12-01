@@ -99,6 +99,7 @@ function suite(spec: StoreSpec): void {
           "selfgraph.hubs": 0,
           "selfgraph.tier.seeds": "bm25",
           "selfgraph.tier.traversal": "bfs",
+          "selfgraph.tier.rerank": "off",
         },
       ],
       [

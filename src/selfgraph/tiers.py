@@ -11,6 +11,7 @@ __all__ = [
     "PRESETS",
     "ExtractionTier",
     "Level",
+    "RerankTier",
     "SeedTier",
     "clamp",
     "require_level",
@@ -20,6 +21,7 @@ __all__ = [
 Level = Literal["light", "balanced", "max"]
 ExtractionTier = Literal["regex", "spacy", "llm"]
 SeedTier = Literal["bm25", "synonyms", "embeddings"]
+RerankTier = Literal["off", "lexical", "embeddings"]
 
 LEVELS: tuple[str, ...] = get_args(Level)
 
@@ -29,6 +31,7 @@ LADDERS: dict[str, tuple[str, ...]] = {
     "contradiction": ("off", "warn", "supersede", "llm"),
     "seeds": get_args(SeedTier),
     "traversal": ("bfs", "dfs", "ppr"),
+    "rerank": get_args(RerankTier),
 }
 
 PRESETS: dict[str, dict[str, str]] = {
@@ -38,6 +41,7 @@ PRESETS: dict[str, dict[str, str]] = {
         "contradiction": "warn",
         "seeds": "bm25",
         "traversal": "bfs",
+        "rerank": "off",
     },
     "balanced": {
         "extraction": "spacy",
@@ -45,6 +49,7 @@ PRESETS: dict[str, dict[str, str]] = {
         "contradiction": "warn",
         "seeds": "synonyms",
         "traversal": "bfs",
+        "rerank": "off",
     },
     "max": {
         "extraction": "llm",
@@ -52,6 +57,7 @@ PRESETS: dict[str, dict[str, str]] = {
         "contradiction": "llm",
         "seeds": "embeddings",
         "traversal": "ppr",
+        "rerank": "embeddings",
     },
 }
 
@@ -62,6 +68,7 @@ CEILINGS: dict[str, dict[str, str]] = {
         "contradiction": "supersede",
         "seeds": "bm25",
         "traversal": "ppr",
+        "rerank": "lexical",
     },
     "balanced": {
         "extraction": "spacy",
@@ -69,6 +76,7 @@ CEILINGS: dict[str, dict[str, str]] = {
         "contradiction": "supersede",
         "seeds": "synonyms",
         "traversal": "ppr",
+        "rerank": "lexical",
     },
     "max": {name: ladder[-1] for name, ladder in LADDERS.items()},
 }

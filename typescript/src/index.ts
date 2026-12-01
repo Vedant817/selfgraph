@@ -135,6 +135,7 @@ export type {
   MatchNodesOptions,
   NodeRow,
   Props,
+  Reranker,
   UpsertNodeOptions,
 } from "./protocols.js";
 export {
@@ -186,4 +187,4 @@ export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } 
 export { HydraDBStore, type HydraDBStoreOptions } from "./stores/hydradb.js";
 export { KuzuStore, type KuzuStoreOptions } from "./stores/kuzu.js";
 export { type FromTablesOptions, fromTables } from "./tables.js";
-export type { ExtractionTier, Level, SeedTier } from "./tiers.js";
+export type { ExtractionTier, Level, RerankTier, SeedTier } from "./tiers.js";

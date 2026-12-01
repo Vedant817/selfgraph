@@ -30,7 +30,7 @@ def test_entity_ids_are_the_seeds_at_full_score_with_their_context():
     run(g.insert.text("Auth keeps sessions short.", source_id="note"))
     result = run(g.retrieve(entity_ids=["Service:Auth", "service:auth"], depth=1))
     assert result.seeds == [RetrievalSeed(id="service:auth", score=1.0)]
-    assert (result.query, result.tiers) == ("", {"seeds": "entity_ids", "traversal": "bfs"})
+    assert (result.query, result.tiers) == ("", {"seeds": "entity_ids", "traversal": "bfs", "rerank": "off"})
     assert {e.id for e in result.subgraph.entities} == {"service:auth", "service:db", "team:core"}
     assert "GRAPH [certified] | Core -[OWNS]-> Auth" in result.context
     assert "GRAPH | Auth -[DEPENDS_ON]-> DB" in result.context

@@ -46,7 +46,7 @@ import {
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
-import type { SeedTier } from "./tiers.js";
+import type { RerankTier, SeedTier } from "./tiers.js";
 import { checkOptions, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
@@ -852,8 +852,9 @@ export const TOOLS: Tool[] = [
     description:
       'Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking. ' +
       "as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at reads only what the " +
-      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy " +
-      "and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or more " +
+      "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy, " +
+      "seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph " +
+      "records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
@@ -871,6 +872,7 @@ export const TOOLS: Tool[] = [
       seeds: optStr,
       skip_hubs: z.boolean().default(false),
       numbered: z.boolean().default(false),
+      rerank: optStr,
     },
     run: async (g, a) => {
       const result = await g.retrieve(a.query ?? null, {
@@ -885,6 +887,7 @@ export const TOOLS: Tool[] = [
         known_at: a.known_at,
         seeds: a.seeds as SeedTier | null | undefined,
         numbered: a.numbered ? sessionEvidence.length + 1 : false,
+        rerank: a.rerank as RerankTier | null | undefined,
       });
       sessionEvidence.push(...(result.evidence ?? []));
       return result;
