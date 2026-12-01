@@ -43,6 +43,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 | `--max-tier` | A cost cap no capability climbs past: `light`, `balanced`, or `max` (default). |
 | `--resolver` | [Entity resolution](resolution.md) on insert: `exact`, `default`, `fuzzy`, or `llm`. Default: by level. |
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
+| `--read-only` | After `mcp` only: serve only the read tools ([read-only mode](mcp.md#read-only-mode)). `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on`, and `0`, `false`, `no`, or `off`, in any letter case. |
 
 ### Validation
 
@@ -58,7 +59,7 @@ A bad setting fails with exit code 2 even when the command needs no graph.
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
 | `--schema-mode strict` without a schema | `schema_mode 'strict' needs a schema` |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
-| Unknown store, mode, timeout, or concurrency | An error. |
+| Unknown store, mode, timeout, concurrency, or `SELFGRAPH_READ_ONLY` value | An error. |
 
 `kuzu` ignores `--auth` and `--database`. Passing either flag prints a warning
 such as `warning: --database is ignored by store kuzu` on stderr. The same
@@ -70,7 +71,7 @@ settings from the environment are ignored silently.
 |---------|------|
 | `init` | Checks the connection, creates the store's indexes or constraints where the backend has them, and prints the store and namespace in use. |
 | `version` | Prints the installed version as JSON. `--version` or `-V` prints it bare. |
-| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags. |
+| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags. `--read-only` serves only the read tools. |
 | `install` | Adds the MCP server to an agent's config. See [`install`](#install). |
 | `schema` | Prints the active schema, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). `schema suggest` [suggests a schema](schema.md#suggesting-a-schema-from-the-graph) from the stored types, with `--extend`, `--min-count N`, and `--format selfgraph` or `neo4j`. Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
 | `readiness` | Prints whether the store is reachable and the namespace holds data, with counts (also by entity and relation type) and lint ([readiness](trust.md#readiness)). |

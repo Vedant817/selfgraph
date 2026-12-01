@@ -1150,6 +1150,10 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("mcp")
     .description("run the MCP server over stdio; it honours the global options listed below")
+    .option(
+      "--read-only",
+      "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",
+    )
     .configureHelp({ showGlobalOptions: true })
     .action((_o, cmd) => runStdio(connectSettings(cmd)));
   program

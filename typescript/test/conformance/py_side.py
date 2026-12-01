@@ -72,6 +72,7 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
+    _read_only,
     namespace_listing,
     parse_json,
     scan_folder,
@@ -482,6 +483,20 @@ def llm_setting_errors():
         except ValidationError as exc:
             out.append([exc.code, exc.field, surface_hint(str(exc))])
     return out
+
+
+def mcp_read_only():
+    """Parse the read_only setting and list the tools a read-only MCP server serves.
+
+    @return (dict): each value's parsed flag or error, and the sorted read-only tool names.
+    """
+    settings = []
+    for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"):
+        try:
+            settings.append(_read_only(value))
+        except ValidationError as exc:
+            settings.append([exc.code, exc.field, surface_hint(str(exc))])
+    return {"settings": settings, "tools": sorted(fn.__name__ for fn in mcp_server._served_tools(True))}
 
 
 TOKEN_CHUNK_TEXTS = [
@@ -917,6 +932,7 @@ def schema_warnings():
         "llm_prefix_errors": llm_prefix_errors(),
         "deep_property_errors": deep_property_errors(),
         "llm_setting_errors": llm_setting_errors(),
+        "mcp_read_only": mcp_read_only(),
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "terms_subtypes": [

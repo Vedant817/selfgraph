@@ -85,6 +85,7 @@ export interface GraphSettings {
   contradiction: string | null;
   level: string | null;
   max_tier: string | null;
+  read_only: boolean | string | null;
 }
 
 export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
@@ -107,6 +108,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   contradiction: null,
   level: null,
   max_tier: null,
+  read_only: null,
 });
 
 const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = { kuzu: ["auth", "database"] };
@@ -742,6 +744,29 @@ export function llmTimeout(value: number | string | null): number {
   return seconds;
 }
 
+const READ_ONLY_WORDS = new Map<string, boolean>([
+  ...["1", "true", "yes", "on"].map((word) => [word, true] as const),
+  ...["", "0", "false", "no", "off"].map((word) => [word, false] as const),
+]);
+
+/**
+ * Parse the MCP read-only setting: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
+ *
+ * @param value (boolean | string | null): the setting, or null or empty for off.
+ * @return (boolean): whether the MCP server serves only the read tools.
+ */
+export function readOnlySetting(value: boolean | string | null): boolean {
+  if (value == null || typeof value === "boolean") return value === true;
+  const parsed = typeof value === "string" ? READ_ONLY_WORDS.get(pyStrip(value).toLowerCase()) : undefined;
+  if (parsed === undefined) {
+    throw new ValidationError(
+      `read_only must be true or false (1, true, yes, on, 0, false, no, off), got ${pyRepr(value)}`,
+      { code: "invalid_setting", field: "read_only" },
+    );
+  }
+  return parsed;
+}
+
 /**
  * Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
  *
@@ -832,6 +857,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (settings.resolver != null) requireResolver(settings.resolver);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
+  const read_only = readOnlySetting(settings.read_only);
   const llm = buildLlm(settings);
   if (llm !== null) checkLlmConfig(llm);
   else {
@@ -855,5 +881,5 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   );
   const prompts = asInput(ExtractionPrompts, jsonSetting(settings.prompts, "prompts"), "prompts");
   checkPrompts(prompts);
-  return { ...settings, schema, instructions, prompts };
+  return { ...settings, schema, instructions, prompts, read_only };
 }

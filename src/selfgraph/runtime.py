@@ -93,6 +93,10 @@ _IGNORED_BY_STORE = {"kuzu": ("auth", "database")}
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
 _FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL"
 _PARAM_REF = re.compile(r"\$(\w+)")
+_READ_ONLY_WORDS = {
+    **dict.fromkeys(("1", "true", "yes", "on"), True),
+    **dict.fromkeys(("", "0", "false", "no", "off"), False),
+}
 _Hinted = TypeVar("_Hinted", InsertResult, SyncResult, CodeIndexResult, PruneResult)
 
 
@@ -117,6 +121,7 @@ class GraphSettings:
     contradiction: str | None = None
     level: str | None = None
     max_tier: str | None = None
+    read_only: bool | str | None = None
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
@@ -573,6 +578,24 @@ def _llm_concurrency(value: int | str | None) -> int:
     return text
 
 
+def _read_only(value: bool | str | None) -> bool:
+    """Parse the MCP read-only setting: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
+
+    @param value (bool | str | None): the setting, or None or empty for off.
+    @return (bool): whether the MCP server serves only the read tools.
+    """
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    text = value.strip().lower() if isinstance(value, str) else None
+    if text not in _READ_ONLY_WORDS:
+        raise ValidationError(
+            f"read_only must be true or false (1, true, yes, on, 0, false, no, off), got {value!r}",
+            code="invalid_setting",
+            field="read_only",
+        )
+    return _READ_ONLY_WORDS[text]
+
+
 def _build_llm(settings: GraphSettings) -> LLMConfig | None:
     if not settings.llm_provider and not settings.llm_model:
         return None
@@ -651,6 +674,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         require_resolver(settings.resolver)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
+    read_only = _read_only(settings.read_only)
     llm = _build_llm(settings)
     if llm is not None:
         check_llm_config(llm)
@@ -671,7 +695,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     )
     prompts = as_input(ExtractionPrompts, _json_setting(settings.prompts, "prompts"), "prompts")
     check_prompts(prompts)
-    return replace(settings, schema=schema, instructions=instructions, prompts=prompts)
+    return replace(settings, schema=schema, instructions=instructions, prompts=prompts, read_only=read_only)
 
 
 def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> SelfGraph:

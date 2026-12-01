@@ -115,6 +115,25 @@ to `find_entities` for getting that id from a name or alias, to `retrieve` with
 Only a complete header before the first ` | ` carries metadata. `SOURCE | ` lines and everything after
 the separator are data, even if they contain copies of those marks. See the
 [context format](retrieval.md#context-format) and [Answering safely](trust.md).
+In [read-only mode](#read-only-mode) the block ends with a sentence saying the
+server is read-only.
+
+## Read-only mode
+
+`selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
+serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
+`use_namespace`: 27 of the 51. An agent can then read the graph but not change it.
+
+- `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
+  `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
+  else fails at startup with `invalid_setting`.
+- The insert, create, update, delete, merge, certify, `index_code`, and writing
+  maintenance tools are not listed. Calling one by name fails as an
+  [unknown tool](#errors).
+- `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
+  guarantee, connect as a store user that can only read.
+- When embedding, set `read_only` in the settings passed to `configure()` before
+  `build_server()` (`buildServer()`), which reads it once.
 
 ## Tools
 
@@ -324,7 +343,7 @@ process can exit, and the next call reopens it.
 
 | Python (`selfgraph.mcp.server`) | TypeScript (`@hydradb/selfgraph/mcp`) |
 |---------------------------------|---------------------------------------|
-| `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph | `await configure(settings?)` |
+| `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None)`: configures and serves over stdio | `await runStdio(settings?)` |
 | `await close()` | `await close()` |

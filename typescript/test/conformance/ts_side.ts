@@ -57,7 +57,7 @@ import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
-import { callTool, isBlockedQuery } from "../../src/mcp.js";
+import { callTool, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -76,6 +76,7 @@ import {
   llmTimeout,
   namespaceListing,
   parseJson,
+  readOnlySetting,
   SYNC_GLOBS,
   scanFolder,
   syncFiles,
@@ -540,6 +541,28 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
+ * Parse the read_only setting and list the tools a read-only MCP server serves.
+ *
+ * @return ({ settings: unknown[]; tools: string[] }): each value's parsed flag or error, and the sorted read-only tool names.
+ */
+function mcpReadOnly(): { settings: unknown[]; tools: string[] } {
+  const settings = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].map((value) => {
+    try {
+      return readOnlySetting(value);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field, surfaceHint(exc.message)];
+    }
+  });
+  return {
+    settings,
+    tools: servedTools(true)
+      .map((t) => t.name)
+      .sort(),
+  };
+}
+
+/**
  * Parse a value with an unknown key and return the error message.
  *
  * @param kind ("facts" | "schema"): which input it is.
@@ -797,6 +820,7 @@ export function schemaWarnings(): {
   llm_prefix_errors: unknown[];
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
+  mcp_read_only: { settings: unknown[]; tools: string[] };
   iso_times: string[];
   relative_times: string[];
   terms_subtypes: unknown[];
@@ -1029,6 +1053,7 @@ export function schemaWarnings(): {
     llm_prefix_errors: llmPrefixErrors(),
     deep_property_errors: deepPropertyErrors(),
     llm_setting_errors: llmSettingErrors(),
+    mcp_read_only: mcpReadOnly(),
     datetime_errors: ["0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-02:00"].map((text) => {
       try {
         parseTime(text, "event_time");
