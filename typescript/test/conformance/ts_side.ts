@@ -77,7 +77,7 @@ import { kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
-import { diffWindows } from "./diff.js";
+import { diffPages, diffWindows } from "./diff.js";
 
 const LENIENT_EVENT_TIMES = [
   "9999-12-31T23:59:59-14:00",
@@ -3909,6 +3909,7 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
       await graph.diff("1900-01-01", "2100-01-01", { entity: "thing:nobody" }),
     ],
     diff_windows: await diffWindows(graph),
+    diff_pages: await diffPages(graph, errorOf),
     canonical_fact_ids: await canonicalFactIds(graph),
     symbol_entity_ids: await symbolEntityIds(graph),
     answerable,

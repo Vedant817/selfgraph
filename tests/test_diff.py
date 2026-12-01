@@ -402,8 +402,10 @@ def test_diff_lists_preference_decision_merge_unmerge_and_source_history():
     late = run(g.diff(middle, end))
     assert late.entities_merged == late.preferences_added == late.decisions_created == []
     assert [m.id for m in late.entities_unmerged] == [record.id]
-    assert run(g.diff(end)).model_dump(exclude={"since", "until", "limitations"}) == {
-        name: [] for name in d.model_dump(exclude={"since", "until", "limitations"})
+    after = run(g.diff(end))
+    assert after.next_cursor is d.next_cursor is None
+    assert after.model_dump(exclude={"since", "until", "limitations", "next_cursor"}) == {
+        name: [] for name in d.model_dump(exclude={"since", "until", "limitations", "next_cursor"})
     }
 
 
@@ -525,8 +527,9 @@ def test_diff_for_one_entity_keeps_only_the_changes_that_name_it():
     assert ann.limitations == full.limitations
     assert [p.id for p in run(g.diff(start, end, entity="tool:anvil")).preferences_added] == [anvil.id]
     nobody = run(g.diff(start, end, entity="thing:nobody"))
-    assert nobody.model_dump(exclude={"since", "until", "limitations"}) == {
-        name: [] for name in full.model_dump(exclude={"since", "until", "limitations"})
+    assert nobody.next_cursor is full.next_cursor is None
+    assert nobody.model_dump(exclude={"since", "until", "limitations", "next_cursor"}) == {
+        name: [] for name in full.model_dump(exclude={"since", "until", "limitations", "next_cursor"})
     }
     with pytest.raises(ValidationError, match="entity id must be 'type:name'"):
         run(g.diff(start, end, entity="nobody"))
@@ -593,7 +596,8 @@ def test_timeline_lists_every_change_once_in_time_order():
     end = instant()
     d = run(g.diff(start, end))
     events = d.timeline()
-    lists = d.model_dump(exclude={"since", "until", "limitations"})
+    assert d.next_cursor is None
+    lists = d.model_dump(exclude={"since", "until", "limitations", "next_cursor"})
     assert len(events) == sum(len(items) for items in lists.values())
     assert [e.at for e in events] == sorted(e.at for e in events)
     assert all(start < e.at <= end for e in events)
@@ -641,6 +645,12 @@ def test_timeline_on_the_cli_and_mcp(capsys):
         ]
         shown = run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil", timeline=True))
         assert shown == to_jsonable(
-            {"since": d.since, "until": d.until, "events": d.timeline(), "limitations": d.limitations}
+            {
+                "since": d.since,
+                "until": d.until,
+                "events": d.timeline(),
+                "limitations": d.limitations,
+                "next_cursor": None,
+            }
         )
         assert run(server.graph_diff(start.isoformat(), end.isoformat(), entity="tool:anvil")) == to_jsonable(d)

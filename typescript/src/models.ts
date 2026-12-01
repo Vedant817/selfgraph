@@ -303,6 +303,7 @@ export interface GraphDiff {
   entities_unmerged: MergeRecord[];
   source_versions_added: SourceVersion[];
   limitations: string[];
+  next_cursor: string | null;
 }
 
 export interface InsertResult {

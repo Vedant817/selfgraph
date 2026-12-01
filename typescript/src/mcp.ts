@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { buildGraph, SelfGraph } from "./client.js";
-import { diffTimeline } from "./diff.js";
+import { diffTimelineView } from "./diff.js";
 import { internalError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
 import { BLANK, blankLexicalTokens, checkCypherLimits } from "./internal/cypherGuard.js";
@@ -738,17 +738,20 @@ export const TOOLS: Tool[] = [
     description:
       "List the history stored in the known-time window (since, until]; deletes and entity edits are not visible. " +
       "entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since, " +
-      "until, events (each {at, change, record}, oldest first) and limitations instead of the lists.",
-    input: { since: str, until: optStr, entity: optStr, timeline: z.boolean().default(false) },
+      "until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists. " +
+      "limit pages the changes in timeline order; pass next_cursor back as cursor, with the same since and entity, " +
+      "for the next page.",
+    input: {
+      since: str,
+      until: optStr,
+      entity: optStr,
+      timeline: z.boolean().default(false),
+      limit: z.number().int().nullish(),
+      cursor,
+    },
     run: async (g, a) => {
-      const result = await g.diff(a.since, a.until, { entity: a.entity });
-      if (!a.timeline) return result;
-      return {
-        since: result.since,
-        until: result.until,
-        events: diffTimeline(result),
-        limitations: result.limitations,
-      };
+      const result = await g.diff(a.since, a.until, { entity: a.entity, cursor: a.cursor, limit: a.limit });
+      return a.timeline ? diffTimelineView(result) : result;
     },
   }),
   tool({

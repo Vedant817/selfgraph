@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from bisect import bisect_right
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from typing import Any
@@ -15,9 +17,13 @@ from ._serde import (
     decode_entity,
     decode_source_version,
     from_iso,
+    to_iso,
 )
 from .models import TIMELINE_CHANGES, Certification, DecisionTrace, GraphDiff, Relation, TimelineEvent
 from .resolution import decode_merges
+from .resources._common import cursor_text, encode_cursor
+
+_RANK = {change: i for i, change in enumerate(TIMELINE_CHANGES)}
 
 
 def _nodes(runner: Any, ns: str, label: str) -> AsyncIterator[list[dict[str, Any]]]:
@@ -189,9 +195,129 @@ def timeline(diff: GraphDiff) -> list[TimelineEvent]:
         "entity_unmerged": timed(diff.entities_unmerged, lambda m: m.reverted_at),
         "source_version_added": timed(diff.source_versions_added, lambda v: v.created_at),
     }
-    rank = {change: i for i, change in enumerate(TIMELINE_CHANGES)}
     events = [
         TimelineEvent(at=at, change=change, record=record) for change in TIMELINE_CHANGES for at, record in when[change]
     ]
-    events.sort(key=lambda e: (aware(e.at), rank[e.change], e.record.id, getattr(e.record, "revision", 0)))
+    events.sort(key=_key)
     return events
+
+
+def timeline_view(diff: GraphDiff) -> dict[str, Any]:
+    """A diff as one time-ordered list of events, the shape graph_diff returns with timeline.
+
+    @param diff (GraphDiff): the diff or one page of it.
+    @return (dict[str, Any]): since, until, events, limitations, and next_cursor.
+    """
+    return {
+        "since": diff.since,
+        "until": diff.until,
+        "events": timeline(diff),
+        "limitations": diff.limitations,
+        "next_cursor": diff.next_cursor,
+    }
+
+
+def _key(event: TimelineEvent) -> tuple[datetime, int, str, int]:
+    """The timeline order of one event: its time, then its change kind, record id, and revision.
+
+    @param event (TimelineEvent): the event.
+    @return (tuple[datetime, int, str, int]): the sort key.
+    """
+    return aware(event.at), _RANK[event.change], event.record.id, getattr(event.record, "revision", 0)
+
+
+def _field(change: str) -> str:
+    """The GraphDiff list that holds one change kind, e.g. entities_created for entity_created.
+
+    @param change (str): the change kind.
+    @return (str): the list's field name.
+    """
+    noun, _, verb = change.rpartition("_")
+    return f"{noun[:-1]}ies_{verb}" if noun.endswith("y") else f"{noun}s_{verb}"
+
+
+def _dumps(value: list[Any]) -> str:
+    """Write a cursor position as compact JSON, the same text in both SDKs.
+
+    @param value (list[Any]): the position.
+    @return (str): the JSON text.
+    """
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _is_iso(value: Any) -> bool:
+    """Whether a cursor field is a UTC time in the exact form the cursor writes.
+
+    @param value (Any): the field.
+    @return (bool): True for canonical ISO text.
+    """
+    try:
+        return isinstance(value, str) and to_iso(from_iso(value)) == value
+    except ValueError:
+        return False
+
+
+def decode_diff_cursor(
+    cursor: str | None, since: datetime, until: datetime | None, entity: str | None
+) -> tuple[datetime, tuple[datetime, int, str, int]] | None:
+    """Decode a diff cursor, requiring the same since and entity, and the same until when one is given.
+
+    @param cursor (str | None): the next_cursor of a previous page, or None to start.
+    @param since (datetime): the window's exclusive lower bound.
+    @param until (datetime | None): the window's inclusive upper bound, or None to take the cursor's.
+    @param entity (str | None): the canonical entity id the diff is scoped to, or None.
+    @return (tuple[datetime, tuple[datetime, int, str, int]] | None): the cursor's until and the timeline key of
+        the last change it covered, or None to start.
+    """
+
+    def valid(text: str) -> bool:
+        try:
+            value = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(value, list) or len(value) != 7 or _dumps(value) != text:
+            return False
+        start, end, eid, at, change, rid, revision = value
+        return (
+            start == to_iso(since)
+            and eid == entity
+            and _is_iso(end)
+            and (until is None or end == to_iso(until))
+            and _is_iso(at)
+            and change in _RANK
+            and isinstance(rid, str)
+            and type(revision) is int
+            and 0 <= revision < 2**53
+        )
+
+    text = cursor_text(cursor, valid)
+    if text is None:
+        return None
+    _, end, _, at, change, rid, revision = json.loads(text)
+    return aware(from_iso(end)), (aware(from_iso(at)), _RANK[change], rid, revision)
+
+
+def page(
+    diff: GraphDiff, entity: str | None, after: tuple[datetime, int, str, int] | None, limit: int | None
+) -> GraphDiff:
+    """Keep one page of a diff: up to limit changes in timeline order after the cursor's last one.
+
+    @param diff (GraphDiff): the whole diff, filtered in place.
+    @param entity (str | None): the canonical entity id the diff is scoped to, which the next cursor carries.
+    @param after (tuple[datetime, int, str, int] | None): the timeline key of the last change already read, or None.
+    @param limit (int | None): the page size, or None for every remaining change.
+    @return (GraphDiff): the same diff holding only the page's changes, with next_cursor set when more follow.
+    """
+    events = timeline(diff)
+    start = 0 if after is None else bisect_right(events, after, key=_key)
+    end = len(events) if limit is None else min(start + limit, len(events))
+    kept = {(e.change, id(e.record)) for e in events[start:end]}
+    for change in TIMELINE_CHANGES:
+        name = _field(change)
+        setattr(diff, name, [r for r in getattr(diff, name) if (change, id(r)) in kept])
+    diff.next_cursor = None
+    if end < len(events):
+        at, _, rid, revision = _key(events[end - 1])
+        window = [to_iso(diff.since), to_iso(diff.until), entity]
+        diff.next_cursor = encode_cursor(_dumps([*window, to_iso(at), events[end - 1].change, rid, revision]))
+    return diff
