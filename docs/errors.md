@@ -518,6 +518,9 @@ LLM when the graph matters.
 or cannot be read, and left its source as it is. Save the file as UTF-8 text, or
 narrow `--glob` to leave it out.
 
+The MCP `sync_folder` tool also skips a linked file that leads outside the
+server's working directory.
+
 ## Warnings and logging
 
 Warnings that are not errors go to a logger, never straight to stdout or stderr.

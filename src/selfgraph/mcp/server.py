@@ -5,9 +5,11 @@ import functools
 import inspect
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, StrictBool, create_model
@@ -26,6 +28,7 @@ from ..runtime import (
     _PARAM_REF,
     DECISION_CLEARABLE,
     PREFERENCE_CLEARABLE,
+    SYNC_GLOBS,
     GraphSettings,
     bind_params,
     build_graph,
@@ -38,8 +41,11 @@ from ..runtime import (
     parse_time,
     present,
     require_changes,
+    scan_folder,
     settings_from_env,
     surfaced,
+    sync_files,
+    sync_glob,
     to_jsonable,
 )
 from ..schema import ContradictionMode, SchemaMode
@@ -454,6 +460,32 @@ async def index_code(
     roots = code_roots(paths)
     g = await _graph_handle()
     return code_summary(surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing)))
+
+
+async def sync_folder(
+    directory: str,
+    globs: list[str] | None = None,
+    remove_missing: StrictBool = False,
+    resolver: ResolverMode | None = None,
+    contradiction: ContradictionMode | None = None,
+) -> dict[str, Any]:
+    """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
+    its path relative to directory, and only the files whose text changed are extracted again. directory is inside the
+    server's working directory; nothing outside it is read, and a linked file that leads outside it is skipped. globs
+    picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories are skipped). remove_missing
+    retires every other source in the namespace, so relations only it stated are invalidated. resolver and
+    contradiction override the server's for this call. Returns each source's status (added, updated, unchanged,
+    removed) with its insert result or source diff, and every warning, with a source_skipped warning per file that
+    could not be read as text.
+    """
+    folder = Path(code_roots([directory], "sync_folder")[0])
+    if not folder.is_dir():
+        raise ValidationError(f"{directory!r} is not a directory", field="directory")
+    found = scan_folder(folder, [sync_glob(pattern) for pattern in globs or SYNC_GLOBS])
+    g = await _graph_handle()
+    options = {"remove_missing": remove_missing, "resolver": resolver, "contradiction": contradiction}
+    result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
+    return to_jsonable(surfaced(result))
 
 
 async def create_entity(
@@ -1067,6 +1099,7 @@ TOOLS = [
     insert_text,
     insert_facts,
     index_code,
+    sync_folder,
     create_entity,
     get_entity,
     list_entities,
@@ -1131,6 +1164,7 @@ _IDEMPOTENT = frozenset(
     {
         "insert_facts",
         "index_code",
+        "sync_folder",
         "maintenance_prune",
         "maintenance_dedupe_relations",
         "certify_relation",

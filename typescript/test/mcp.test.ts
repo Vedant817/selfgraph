@@ -32,7 +32,7 @@ const TOOL_NAMES = `certify_relation check_answerable check_readiness create_dec
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
-  maintenance_prune merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher uncertify_relation unmerge_entity
+  maintenance_prune merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -548,7 +548,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 47 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 48 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -576,6 +576,7 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.find_path).toMatchObject({ readOnlyHint: true });
       expect(hints.create_entity).toMatchObject({ destructiveHint: false, idempotentHint: false });
       expect(hints.insert_facts).toMatchObject({ idempotentHint: true });
+      expect(hints.sync_folder).toMatchObject({ destructiveHint: false, idempotentHint: true });
       expect(hints.list_namespaces).toMatchObject({ readOnlyHint: true });
       expect(hints.use_namespace).toMatchObject({ destructiveHint: false, idempotentHint: true });
       for (const [tool, args, message, field, links] of [

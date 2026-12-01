@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 
@@ -17,6 +17,7 @@ import {
   ValidationError,
 } from "./errors.js";
 import { checkPrompts } from "./extraction/prompts.js";
+import type { SyncOptions } from "./insert.js";
 import { casefold } from "./internal/casefold.js";
 import { blankLexicalTokens } from "./internal/cypherGuard.js";
 import { log } from "./internal/log.js";
@@ -32,6 +33,8 @@ import {
   ExtractionInstructions,
   ExtractionPrompts,
   type InsertResult,
+  type InsertWarning,
+  insertWarning,
   type JsonValue,
   LLM_DEFAULTS,
   type LLMConfig,
@@ -57,7 +60,7 @@ import { FalkorDBStore } from "./stores/falkordb.js";
 import { HydraDBStore } from "./stores/hydradb.js";
 import { KuzuStore } from "./stores/kuzu.js";
 import { clamp, type Level, PRESETS, requireLevel } from "./tiers.js";
-import { checkOptions, MAX_JSON_DEPTH, requireCleanJson, requireNamespace } from "./validate.js";
+import { checkOptions, isUnstorable, MAX_JSON_DEPTH, requireCleanJson, requireNamespace } from "./validate.js";
 
 export { version } from "../package.json";
 export { parseTime } from "./validate.js";
@@ -146,16 +149,17 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
 }
 
 /**
- * Resolve the directories an MCP index_code call names, keeping them inside the server's working directory.
+ * Resolve the directories an MCP index_code or sync_folder call names, keeping them inside the working directory.
  *
  * @param paths (readonly string[] | null | undefined): directories relative to the working directory, or null for the directory itself.
+ * @param tool (string): the tool name the error messages start with.
  * @return (string[]): the real paths; throws ValidationError when the working directory is the home or filesystem root, or a path leads outside it.
  */
-export function codeRoots(paths: readonly string[] | null | undefined): string[] {
+export function codeRoots(paths: readonly string[] | null | undefined, tool = "index_code"): string[] {
   const base = realpathSync(process.cwd());
   if (base === realpathSync(homedir()) || dirname(base) === base) {
     throw new ValidationError(
-      "index_code reads only directories inside the server's working directory, which is the home or " +
+      `${tool} reads only directories inside the server's working directory, which is the home or ` +
         "filesystem root here; start the server in the project directory",
     );
   }
@@ -166,7 +170,7 @@ export function codeRoots(paths: readonly string[] | null | undefined): string[]
     } catch {}
     if (real !== base && !real.startsWith(base + sep)) {
       throw new ValidationError(
-        `index_code reads only directories inside the server's working directory; ${pyRepr(path)} is outside it`,
+        `${tool} reads only directories inside the server's working directory; ${pyRepr(path)} is outside it`,
       );
     }
     return real;
@@ -193,6 +197,121 @@ export function codeSummary(result: CodeIndexResult): Record<string, unknown> {
     ignored: result.ignored,
     warnings: result.warnings,
   };
+}
+
+export const SYNC_GLOBS = ["**/*.md", "**/*.txt"];
+
+/**
+ * Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
+ *
+ * @param pattern (string): the glob, such as notes/?.txt.
+ * @return (RegExp): the pattern, anchored at both ends.
+ */
+export function globPattern(pattern: string): RegExp {
+  const tokens = new Map([
+    ["**/", "(?:.*/)?"],
+    ["**", ".*"],
+    ["*", "[^/]*"],
+    ["?", "[^/]"],
+  ]);
+  const parts = pattern.split(/(\*\*\/|\*\*|\*|\?)/);
+  const body = parts.map((part) => tokens.get(part) ?? part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("");
+  return new RegExp(`^(?:${body})$`, "su");
+}
+
+/**
+ * Find the files under a folder whose relative path matches a glob, skipping hidden directories.
+ *
+ * @param folder (string): the folder.
+ * @param globs (RegExp[]): the compiled globs.
+ * @return (Map<string, string>): each relative path, with forward slashes, and its mtime and size.
+ */
+export function scanFolder(folder: string, globs: RegExp[]): Map<string, string> {
+  const found = new Map<string, string>();
+  const pending: Array<[string, string]> = [[folder, ""]];
+  while (pending.length) {
+    const [directory, prefix] = pending.pop()!;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = prefix + entry.name;
+      const full = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`]);
+        continue;
+      }
+      if (!globs.some((glob) => glob.test(path))) continue;
+      try {
+        const stat = statSync(full, { bigint: true });
+        if (stat.isFile()) found.set(path, `${stat.mtimeNs}:${stat.size}`);
+      } catch {}
+    }
+  }
+  return found;
+}
+
+/**
+ * Read a file as UTF-8 text for sync.
+ *
+ * @param folder (string): the synced folder.
+ * @param path (string): the file's relative path.
+ * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
+ * @return ([string | null, string | null]): the text, or null with the reason the file is skipped.
+ */
+function sourceText(folder: string, path: string, inside: string | null): [string | null, string | null] {
+  if (inside !== null) {
+    let real = "";
+    try {
+      real = realpathSync(join(folder, path));
+    } catch {}
+    if (!real.startsWith(inside + sep)) return [null, "it leads outside the server's working directory"];
+  }
+  let data: Buffer;
+  try {
+    data = readFileSync(join(folder, path));
+  } catch {
+    return [null, "it cannot be read"];
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return [null, "it is not valid UTF-8 text"];
+  }
+  if (!pyStrip(text)) return [null, "it is empty"];
+  if (isUnstorable(text)) return [null, "it holds a NUL character"];
+  return [text, null];
+}
+
+/**
+ * Sync the changed files of a folder, leaving the others as they are.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param folder (string): the synced folder.
+ * @param paths (Iterable<string>): every file found, by relative path.
+ * @param changed (ReadonlySet<string>): the files to read and sync.
+ * @param options (SyncOptions): remove_missing, resolver, and contradiction for insert.sync.
+ * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
+ * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+ */
+export async function syncFiles(
+  graph: SelfGraph,
+  folder: string,
+  paths: Iterable<string>,
+  changed: ReadonlySet<string>,
+  options: SyncOptions,
+  inside: string | null = null,
+): Promise<SyncResult> {
+  const sources: Record<string, string | null> = Object.create(null);
+  const skipped: InsertWarning[] = [];
+  for (const path of [...paths].sort(comparePy)) {
+    const [text, reason] = changed.has(path) ? sourceText(folder, path, inside) : [null, null];
+    sources[path] = text;
+    if (reason !== null) {
+      skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
+    }
+  }
+  const result = await graph.insert.sync(sources, options);
+  result.warnings.unshift(...skipped);
+  return result;
 }
 
 /**

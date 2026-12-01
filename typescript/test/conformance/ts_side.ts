@@ -1,6 +1,6 @@
 import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -70,10 +70,14 @@ import {
   buildLlm,
   DEFAULT_SETTINGS,
   falkorCredentials,
+  globPattern,
   llmConcurrency,
   llmTimeout,
   namespaceListing,
   parseJson,
+  SYNC_GLOBS,
+  scanFolder,
+  syncFiles,
 } from "../../src/runtime.js";
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
@@ -1984,7 +1988,17 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["list_entities", { limit: -9007199254740992 }],
   ["insert_facts", { facts: {}, resolver: "bogus" }],
   ["insert_text", { text: "x", resolver: "bogus" }],
+  ["sync_folder", { directory: "x", remove_missing: "yes" }],
+  ["sync_folder", { directory: "x", globs: "*.md" }],
 ];
+
+const SYNC_TREE: Record<string, string> = {
+  "a.md": "Alice works at Acme.",
+  "notes/b.txt": "Bob knows Carol.",
+  ".hidden/c.md": "Dan met Erin.",
+  "d.json": "Dan met Erin.",
+  "empty.md": " \n",
+};
 
 const TOKEN_CHUNK_TEXTS = [
   "Line one \x85Line two",
@@ -2134,6 +2148,37 @@ export async function kuzuOpenErrors(): Promise<object> {
     return { locked, read_only_empty: await opened(join(root, "none.kuzu"), { read_only: true }) };
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Sync the same folder as the Python side, with files to skip and a link that leads out of it.
+ *
+ * @param graph (SelfGraph): the graph.
+ * @return (Promise<object>): each source's id and status, and each skipped file with its message.
+ */
+async function syncedFolder(graph: SelfGraph): Promise<object> {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "sg-conf-sync-")));
+  try {
+    const root = join(base, "root");
+    for (const [path, text] of Object.entries(SYNC_TREE)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    writeFileSync(
+      join(root, "bad.md"),
+      Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x20, 0x61, 0x75, 0x20, 0x6c, 0x61, 0x69, 0x74]),
+    );
+    writeFileSync(join(base, "secret.md"), "Dan met Erin.");
+    symlinkSync(join(base, "secret.md"), join(root, "link.md"));
+    const found = scanFolder(root, SYNC_GLOBS.map(globPattern));
+    const result = await syncFiles(graph, root, found.keys(), new Set(found.keys()), {}, root);
+    return {
+      sources: result.sources.map((s) => [s.source_id, s.status]),
+      skipped: result.warnings.filter((w) => w.code === "source_skipped").map((w) => [w.source_id, w.message]),
+    };
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 }
 
@@ -2593,6 +2638,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     out.facts_none = exc.message;
   }
   out.mcp_arguments = await mcpArgumentErrors();
+  out.synced_folder = await syncedFolder(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];
   for (const bad of [{ crm: "" }, { crm: " \t" }]) {
