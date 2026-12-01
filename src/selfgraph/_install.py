@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import sysconfig
 from collections.abc import Mapping, Sequence
@@ -14,13 +16,27 @@ from typing import Any
 from .errors import ValidationError, mask_uri
 from .runtime import parse_json
 
-__all__ = ["AGENTS", "Change", "apply_changes", "plan_install", "server_command"]
+__all__ = [
+    "AGENTS",
+    "Change",
+    "apply_changes",
+    "apply_hooks",
+    "hook_block",
+    "merge_hook",
+    "plan_hooks",
+    "plan_install",
+    "server_command",
+]
 
 _SERVER = "selfgraph"
 _SKILL = ".claude/skills/selfgraph/SKILL.md"
 _SECRETS = ("auth", "llm_api_key")
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_HOOKS = ("post-commit", "post-merge", "post-checkout")
+_HOOK_START = "# >>> selfgraph code hook >>>"
+_HOOK_END = "# <<< selfgraph code hook <<<"
+_HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\n.*?^{re.escape(_HOOK_END)}\n?", re.M | re.S)
 
 
 @dataclass(frozen=True)
@@ -62,6 +78,15 @@ def server_command() -> tuple[str, list[str]]:
         if script.exists() and Path(found).resolve() == script.resolve():
             return _SERVER, ["mcp"]
     return sys.executable, ["-m", "selfgraph", "mcp"]
+
+
+def _secret(settings: Mapping[str, str]) -> str | None:
+    """Find the first setting that holds a credential.
+
+    @param settings (Mapping[str, str]): the settings given as flags.
+    @return (str | None): its key, or None when none does.
+    """
+    return next((key for key, value in settings.items() if key in _SECRETS or mask_uri(value) != value), None)
 
 
 def _skill_text() -> str:
@@ -372,7 +397,7 @@ def plan_install(
     @param home (Path): the user's home folder.
     @return (list[Change]): one change per file, in output order.
     """
-    secret = next((key for key, value in settings.items() if key in _SECRETS or mask_uri(value) != value), None)
+    secret = _secret(settings)
     roots = {"project": cwd, "user": home}
     changes: list[Change] = []
     for name in _agents(names, user, roots):
@@ -433,4 +458,116 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
         lines.append("Dry run: nothing was written.")
     elif any(c.changed for c in changes):
         lines.append("Restart or reload the agent to pick up the change.")
+    return lines
+
+
+def hook_block(command: Sequence[str], settings: Mapping[str, str], directories: Sequence[str], prefix: str) -> str:
+    """The marked lines a git hook runs to index the code again in the background, never failing the git command.
+
+    @param command (Sequence[str]): the command that runs the CLI.
+    @param settings (Mapping[str, str]): the settings given as flags, passed on as the same flags.
+    @param directories (Sequence[str]): the roots to index; none means the current folder.
+    @param prefix (str): the folder install ran in, relative to the working tree root, or empty for the root.
+    @return (str): the block, from its start marker to its end marker and newline.
+    """
+    flags = [part for key, value in settings.items() for part in (f"--{key.replace('_', '-')}", value)]
+    run = " ".join(shlex.quote(part) for part in [*command, *flags, "code", "index", *(directories or ["."])])
+    if prefix:
+        run = f"cd {shlex.quote(prefix)} && {run}"
+    return f"{_HOOK_START}\n({run}) </dev/null >/dev/null 2>&1 &\n{_HOOK_END}\n"
+
+
+def merge_hook(text: str | None, block: str | None) -> str | None:
+    """Put the selfgraph block into a hook script, replacing an earlier one, or take it out.
+
+    @param text (str | None): the hook's text, or None when it does not exist.
+    @param block (str | None): the block, or None to remove it.
+    @return (str | None): the new text, or None when nothing but a shebang would be left.
+    """
+    found = _HOOK_BLOCK.search(text or "")
+    if block is None:
+        if found is None or text is None:
+            return text
+        rest = text[: found.start()] + text[found.end() :]
+        left = rest.strip()
+        return None if not left or (left.startswith("#!") and "\n" not in left) else rest
+    if found is not None and text is not None:
+        return text[: found.start()] + block + text[found.end() :]
+    if text is None or not text.strip():
+        return "#!/bin/sh\n" + block
+    return text + ("" if text.endswith("\n") else "\n") + block
+
+
+def _git_hooks() -> tuple[str, str]:
+    """Find the hooks folder of the git working tree holding the current folder, honouring core.hooksPath.
+
+    @return (tuple[str, str]): the current folder relative to the working tree root, and the hooks folder.
+    """
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel", "--show-prefix", "--git-path", "hooks"],
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except OSError:
+        done = None
+    if done is None or done.returncode:
+        raise ValidationError("the current folder is not in a git working tree; run code hook install inside one")
+    _, prefix, hooks = done.stdout.splitlines()[:3]
+    return prefix.rstrip("/"), hooks
+
+
+def plan_hooks(
+    directories: Sequence[str], *, remove: bool, command: Sequence[str], settings: Mapping[str, str]
+) -> list[Change]:
+    """Work out each git hook code hook install would write or remove, reading them all before anything is written.
+
+    @param directories (Sequence[str]): the roots the hooks index; none means the current folder.
+    @param remove (bool): take the selfgraph block out instead of adding it.
+    @param command (Sequence[str]): the command that runs the CLI.
+    @param settings (Mapping[str, str]): the settings given as flags, passed on as the same flags.
+    @return (list[Change]): one change per hook that exists or will.
+    """
+    secret = _secret(settings)
+    if secret and not remove:
+        raise ValidationError(
+            f"--{secret.replace('_', '-')} holds a credential and the hook would store it; set "
+            f"SELFGRAPH_{secret.upper()} in the environment git runs in instead",
+            field=secret,
+        )
+    prefix, hooks = _git_hooks()
+    if not remove:
+        for directory in directories:
+            if not Path(directory).is_dir():
+                raise ValidationError(f"{directory!r} is not a directory", field="directories")
+    block = None if remove else hook_block(command, settings, directories, prefix)
+    changes = []
+    for name in _HOOKS:
+        shown = f"{hooks}/{name}"
+        old = _read(Path(shown), shown)
+        new = merge_hook(old, block)
+        if old is not None or new is not None:
+            changes.append(Change(name, Path(shown), shown, new, new != old))
+    return changes
+
+
+def apply_hooks(changes: Sequence[Change]) -> list[str]:
+    """Write, make executable, or remove each changed hook, and describe every hook in one line.
+
+    @param changes (Sequence[Change]): the planned changes.
+    @return (list[str]): the output lines.
+    """
+    lines = []
+    for c in changes:
+        verb = "unchanged" if not c.changed else "removed" if c.text is None else "wrote"
+        lines.append(f"{c.agent}: {verb} {c.shown}")
+        if not c.changed:
+            continue
+        if c.text is None:
+            c.path.unlink()
+            continue
+        c.path.parent.mkdir(parents=True, exist_ok=True)
+        c.path.write_bytes(c.text.encode("utf-8"))
+        c.path.chmod(c.path.stat().st_mode | 0o111)
     return lines

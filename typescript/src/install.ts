@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -19,6 +21,10 @@ const SKILL = ".claude/skills/selfgraph/SKILL.md";
 const SECRETS = ["auth", "llm_api_key"];
 const TOML_TABLE = "mcp_servers.selfgraph";
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
+const HOOKS = ["post-commit", "post-merge", "post-checkout"];
+const HOOK_START = "# >>> selfgraph code hook >>>";
+const HOOK_END = "# <<< selfgraph code hook <<<";
+const HOOK_BLOCK = /^# >>> selfgraph code hook >>>\n[\s\S]*?^# <<< selfgraph code hook <<<\n?/m;
 
 type Scope = "project" | "user";
 type Agent = { folder: string; files: Partial<Record<Scope, string>>; key: string | null; stdio?: boolean };
@@ -44,9 +50,20 @@ const AGENT_SPECS: Record<string, Agent> = {
 export const AGENTS = Object.keys(AGENT_SPECS);
 export const SERVER_COMMAND = "npx";
 export const SERVER_ARGS = ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"];
+export const HOOK_COMMAND = ["npx", "--no", "@hydradb/selfgraph"];
 
 type ServerEntry = { command: string; args: string[]; env?: Record<string, string> };
 export type Change = { agent: string; path: string; shown: string; text: string | null; changed: boolean };
+
+/**
+ * Find the first setting that holds a credential.
+ *
+ * @param settings (Record<string, string>): the settings given as flags.
+ * @return (string | undefined): its key, or undefined when none does.
+ */
+function secretOf(settings: Record<string, string>): string | undefined {
+  return Object.entries(settings).find(([key, value]) => SECRETS.includes(key) || maskUri(value) !== value)?.[0];
+}
 
 /**
  * Read the SKILL.md shipped with the package, or the repository copy in a source checkout.
@@ -361,7 +378,7 @@ export function planInstall(
   },
 ): Change[] {
   const settings = Object.entries(options.settings);
-  const secret = settings.find(([key, value]) => SECRETS.includes(key) || maskUri(value) !== value)?.[0];
+  const secret = secretOf(options.settings);
   const roots: Record<Scope, string> = { project: options.cwd, user: options.home };
   const changes: Change[] = [];
   for (const name of pickAgents(names, options.user, roots)) {
@@ -423,5 +440,129 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
   }
   if (dryRun) lines.push("Dry run: nothing was written.");
   else if (changes.some((c) => c.changed)) lines.push("Restart or reload the agent to pick up the change.");
+  return lines;
+}
+
+const shellQuote = (part: string): string =>
+  !part ? "''" : /[^\w@%+=:,./-]/.test(part) ? `'${part.replaceAll("'", `'"'"'`)}'` : part;
+
+/**
+ * The marked lines a git hook runs to index the code again in the background, never failing the git command.
+ *
+ * @param command (string[]): the command that runs the CLI.
+ * @param settings (Record<string, string>): the settings given as flags, passed on as the same flags.
+ * @param directories (string[]): the roots to index; none means the current folder.
+ * @param prefix (string): the folder install ran in, relative to the working tree root, or empty for the root.
+ * @return (string): the block, from its start marker to its end marker and newline.
+ */
+export function hookBlock(
+  command: string[],
+  settings: Record<string, string>,
+  directories: string[],
+  prefix: string,
+): string {
+  const flags = Object.entries(settings).flatMap(([key, value]) => [`--${key.replaceAll("_", "-")}`, value]);
+  let run = [...command, ...flags, "code", "index", ...(directories.length ? directories : ["."])]
+    .map(shellQuote)
+    .join(" ");
+  if (prefix) run = `cd ${shellQuote(prefix)} && ${run}`;
+  return `${HOOK_START}\n(${run}) </dev/null >/dev/null 2>&1 &\n${HOOK_END}\n`;
+}
+
+/**
+ * Put the selfgraph block into a hook script, replacing an earlier one, or take it out.
+ *
+ * @param text (string | null): the hook's text, or null when it does not exist.
+ * @param block (string | null): the block, or null to remove it.
+ * @return (string | null): the new text, or null when nothing but a shebang would be left.
+ */
+export function mergeHook(text: string | null, block: string | null): string | null {
+  const found = HOOK_BLOCK.exec(text ?? "");
+  if (block === null) {
+    if (found === null || text === null) return text;
+    const rest = text.slice(0, found.index) + text.slice(found.index + found[0].length);
+    const left = rest.trim();
+    return !left || (left.startsWith("#!") && !left.includes("\n")) ? null : rest;
+  }
+  if (found !== null && text !== null)
+    return text.slice(0, found.index) + block + text.slice(found.index + found[0].length);
+  if (text === null || !text.trim()) return `#!/bin/sh\n${block}`;
+  return text + (text.endsWith("\n") ? "" : "\n") + block;
+}
+
+/**
+ * Find the hooks folder of the git working tree holding the current folder, honouring core.hooksPath.
+ *
+ * @return ([string, string]): the current folder relative to the working tree root, and the hooks folder.
+ */
+function gitHooks(): [string, string] {
+  let out: string;
+  try {
+    out = execFileSync("git", ["rev-parse", "--show-toplevel", "--show-prefix", "--git-path", "hooks"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    throw new ValidationError("the current folder is not in a git working tree; run code hook install inside one");
+  }
+  const [, prefix = "", hooks = ""] = out.split(/\r?\n/);
+  return [prefix.replace(/\/+$/, ""), hooks];
+}
+
+/**
+ * Work out each git hook code hook install would write or remove, reading them all before anything is written.
+ *
+ * @param directories (string[]): the roots the hooks index; none means the current folder.
+ * @param options ({ remove: boolean; command: string[]; settings: Record<string, string> }): whether to take the selfgraph block out, the command that runs the CLI, and the settings given as flags.
+ * @return (Change[]): one change per hook that exists or will.
+ */
+export function planHooks(
+  directories: string[],
+  options: { remove: boolean; command: string[]; settings: Record<string, string> },
+): Change[] {
+  const secret = secretOf(options.settings);
+  if (secret && !options.remove)
+    throw new ValidationError(
+      `--${secret.replaceAll("_", "-")} holds a credential and the hook would store it; set ` +
+        `SELFGRAPH_${secret.toUpperCase()} in the environment git runs in instead`,
+      { field: secret },
+    );
+  const [prefix, hooks] = gitHooks();
+  if (!options.remove) {
+    for (const directory of directories) {
+      if (!existsSync(directory) || !statSync(directory).isDirectory())
+        throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directories" });
+    }
+  }
+  const block = options.remove ? null : hookBlock(options.command, options.settings, directories, prefix);
+  const changes: Change[] = [];
+  for (const name of HOOKS) {
+    const shown = `${hooks}/${name}`;
+    const old = read(shown, shown);
+    const text = mergeHook(old, block);
+    if (old !== null || text !== null) changes.push({ agent: name, path: shown, shown, text, changed: text !== old });
+  }
+  return changes;
+}
+
+/**
+ * Write, make executable, or remove each changed hook, and describe every hook in one line.
+ *
+ * @param changes (Change[]): the planned changes.
+ * @return (string[]): the output lines.
+ */
+export function applyHooks(changes: Change[]): string[] {
+  const lines: string[] = [];
+  for (const c of changes) {
+    lines.push(`${c.agent}: ${!c.changed ? "unchanged" : c.text === null ? "removed" : "wrote"} ${c.shown}`);
+    if (!c.changed) continue;
+    if (c.text === null) {
+      unlinkSync(c.path);
+      continue;
+    }
+    mkdirSync(dirname(c.path), { recursive: true });
+    writeFileSync(c.path, c.text, "utf8");
+    chmodSync(c.path, statSync(c.path).mode | 0o111);
+  }
   return lines;
 }
