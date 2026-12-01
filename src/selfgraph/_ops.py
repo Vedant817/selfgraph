@@ -3063,26 +3063,25 @@ async def resettle_endpoints(
     return restored
 
 
-async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], survivor: str) -> None:
-    """Re-point the relations some deleted duplicates had retired to the survivor they were folded into, in place.
+async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: Mapping[str, str]) -> None:
+    """Re-point the relations some deleted relations had retired to the ids those relations moved to, in place.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
-    @param deleted (Iterable[dict]): the edge rows of the deleted duplicates, each with its id, type, and endpoints.
-    @param survivor (str): the relation id the duplicates were folded into.
+    @param deleted (Iterable[dict]): the edge rows of the deleted relations, each with its id, type, and endpoints.
+    @param moved (Mapping[str, str]): each deleted relation id to the id it moved to.
     @return (None): nothing.
     """
     deleted = list(deleted)
-    ids = {edge["props"]["id"] for edge in deleted}
     found: dict[str, dict] = {}
     for side, end in (("from_in", "from_id"), ("to_in", "to_id")):
         for edge in await _edges_into(runner, ns, L_ENTITY, L_ENTITY, side, _dedup_list(e[end] for e in deleted)):
             if _is_relation_type(edge["type"]):
                 _keep_newest(found, edge)
     rows = [
-        (edge["type"], edge["from_id"], edge["to_id"], {**edge["props"], "invalidated_by": survivor})
+        (edge["type"], edge["from_id"], edge["to_id"], {**edge["props"], "invalidated_by": moved[by]})
         for rid, edge in sorted(found.items())
-        if rid not in ids and not edge["props"]["is_current"] and edge["props"].get("invalidated_by") in ids
+        if rid not in moved and not edge["props"]["is_current"] and (by := edge["props"].get("invalidated_by")) in moved
     ]
     await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     if rows:
@@ -4764,6 +4763,7 @@ async def upsert_trace(
     event_time: datetime | None,
     created_at: datetime,
     create: bool = False,
+    updated_at: datetime | None = None,
 ) -> DecisionTrace:
     """Insert-semantics upsert of a decision trace and its structure.
 
@@ -4781,6 +4781,7 @@ async def upsert_trace(
     @param event_time (datetime | None): valid time.
     @param created_at (datetime): timestamp.
     @param create (bool): raise ConflictError, after every input is checked, when the trace already exists.
+    @param updated_at (datetime | None): the update time to store, or None for created_at.
     @return (DecisionTrace): the stored trace.
     """
     _require_choice("decision status", status, _STATUSES)
@@ -4829,7 +4830,7 @@ async def upsert_trace(
         alternative_entities=alternative_entities,
         event_time=event_time,
         created_at=made_at,
-        updated_at=created_at,
+        updated_at=updated_at or created_at,
     )
     await _precheck_nodes(runner, ns, L_TRACE, [(tid, props)])
     keep_steps = (

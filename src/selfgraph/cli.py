@@ -28,6 +28,7 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
+from .extraction.chunking import CHUNKINGS
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
@@ -87,7 +88,8 @@ _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "n
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
-schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology"""
+schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology
+schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types"""
 _USAGE_CODES = frozenset(
     {
         "invalid_argument",
@@ -421,6 +423,17 @@ async def _schema_export(graph, args):
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
 
 
+async def _schema_suggest(graph, args):
+    """Suggest a schema from the stored types, as SelfGraph or Neo4j graph schema JSON.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): extend, min_count, and format.
+    @return (Schema | dict): the suggested schema, or its Neo4j rendering.
+    """
+    schema = await graph.suggest_schema(extend=args.extend, min_count=args.min_count)
+    return schema.to_neo4j_ontology() if args.format == "neo4j" else schema
+
+
 _WRITE_ERRORS = {
     errno.EEXIST: "file exists",
     errno.ENOTDIR: "not a directory",
@@ -501,6 +514,7 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
         remove_missing=args.remove_missing,
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
+        chunking=args.chunking,
     )
     return _inserted(result)
 
@@ -708,6 +722,20 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
     _add_contradiction(p)
 
 
+def _add_chunking(p: argparse.ArgumentParser) -> None:
+    """Add the --chunking flag of the commands that store source text.
+
+    @param p (argparse.ArgumentParser): the parser to add it to.
+    @return (None): nothing.
+    """
+    p.add_argument(
+        "--chunking",
+        default="tokens",
+        choices=CHUNKINGS,
+        help="how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+    )
+
+
 def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bool = False) -> None:
     """Add the connection flags; a subcommand gets them too, unlisted and without defaults, so they work after it.
 
@@ -824,6 +852,11 @@ def build_parser() -> argparse.ArgumentParser:
     se = sca.add_parser("export", help="print the active schema (--schema) as a Neo4j graph schema or Ossie ontology")
     se.add_argument("--to", dest="target", choices=["neo4j", "ossie"], default="neo4j", help="the target format")
     se.set_defaults(func=_schema_export)
+    ss = sca.add_parser("suggest", help="suggest a schema from the types, properties, and endpoints stored")
+    ss.add_argument("--extend", action="store_true", help="print only what the active schema (--schema) lacks")
+    ss.add_argument("--min-count", type=int, default=1, help="fewest items a type or property needs (default 1)")
+    ss.add_argument("--format", choices=["selfgraph", "neo4j"], default="selfgraph", help="the output format")
+    ss.set_defaults(func=_schema_suggest)
 
     sub.add_parser(
         "readiness", help="check the store is reachable and the namespace holds data, with counts and lint"
@@ -962,6 +995,11 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
+    mr = mta.add_parser("rename-type", help="rename an entity type and move its ids; prints the plan unless --apply")
+    mr.add_argument("old", help="the entity type to rename")
+    mr.add_argument("new", help="the new entity type")
+    mr.add_argument("--apply", action="store_true", help="rename what the plan lists")
+    mr.set_defaults(func=lambda g, a: g.maintenance.rename_type(a.old, a.new, dry_run=not a.apply))
     mu = mta.add_parser("duplicate-entities", help="list groups of entities the default resolver would merge")
     mu.add_argument("--type", help="only entities of this type and the types it may merge with")
     mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
@@ -986,6 +1024,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the text replaces --source-id's earlier versions: retire relations only they stated",
     )
+    _add_chunking(it)
     _add_call_overrides(it)
 
     async def insert_text(g, a):
@@ -998,6 +1037,7 @@ def build_parser() -> argparse.ArgumentParser:
                 resolver=a.call_resolver,
                 contradiction=a.call_contradiction,
                 replace_source=a.replace_source,
+                chunking=a.chunking,
             )
         )
 
@@ -1055,6 +1095,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
     )
+    _add_chunking(sy)
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
 

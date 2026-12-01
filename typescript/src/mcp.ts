@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 
 import { z } from "zod";
+import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
 import { diffTimelineView } from "./diff.js";
@@ -231,6 +232,23 @@ export const TOOLS: Tool[] = [
     },
   }),
   tool({
+    name: "suggest_schema",
+    description:
+      "Suggest a schema from what the namespace stores: each entity type with its property names, inferred types, " +
+      "and required flags, and each relation type with the from and to types seen. Placeholders are left out. extend " +
+      "returns only what the active schema does not declare yet (new types, relation types, endpoint types, properties). " +
+      'min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema.',
+    input: {
+      extend: z.boolean().default(false),
+      min_count: z.number().int().min(1).default(1),
+      format: z.enum(["selfgraph", "neo4j"]).default("selfgraph"),
+    },
+    run: async (g, a) => {
+      const suggested = await g.suggestSchema({ extend: a.extend, min_count: a.min_count });
+      return a.format === "neo4j" ? toNeo4jOntology(suggested) : suggested;
+    },
+  }),
+  tool({
     name: "list_namespaces",
     description:
       "List the namespaces in the store that hold data, each a separate graph, with its entity and current relation " +
@@ -276,7 +294,9 @@ export const TOOLS: Tool[] = [
       SCHEMA_ARGS +
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
       " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
-      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids.",
+      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
+      " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
+      " above its passages.",
     input: {
       text: str,
       source_id: optStr,
@@ -289,11 +309,13 @@ export const TOOLS: Tool[] = [
       instructions: optObj,
       prompts: optObj,
       replace_source: z.boolean().default(false),
+      chunking: z.enum(CHUNKINGS).default("tokens"),
     },
     run: async (g, a) =>
       surfaced(
         await g.insert.text(a.text, {
           replace_source: a.replace_source,
+          chunking: a.chunking,
           source_id: a.source_id,
           event_time: time(a.event_time, "event_time"),
           metadata: a.metadata,
@@ -375,10 +397,18 @@ export const TOOLS: Tool[] = [
       "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
       "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
       "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
-      "invalidated. resolver and contradiction override the server's for this call. Returns each source's status " +
+      "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
+      "changed file on headings, as insert_text does. Returns each source's status " +
       "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text.",
-    input: { directory: str, globs: optList, remove_missing: z.boolean().default(false), resolver, contradiction },
+    input: {
+      directory: str,
+      globs: optList,
+      remove_missing: z.boolean().default(false),
+      resolver,
+      contradiction,
+      chunking: z.enum(CHUNKINGS).default("tokens"),
+    },
     run: async (g, a) => {
       const folder = codeRoots([a.directory], "sync_folder")[0]!;
       let isDirectory = false;
@@ -387,7 +417,12 @@ export const TOOLS: Tool[] = [
       } catch {}
       if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
       const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
-      const options = { remove_missing: a.remove_missing, resolver: a.resolver, contradiction: a.contradiction };
+      const options = {
+        remove_missing: a.remove_missing,
+        resolver: a.resolver,
+        contradiction: a.contradiction,
+        chunking: a.chunking,
+      };
       return surfaced(
         await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
@@ -968,6 +1003,16 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.maintenance.dedupeRelations({ dry_run: a.dry_run }),
   }),
   tool({
+    name: "maintenance_rename_type",
+    description:
+      "Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its " +
+      "relations (every version), preferences, decisions, evidence, and merge records move to the new id. A new id " +
+      "that is already stored is listed in conflicts and fails the apply before anything is written. Dry run by " +
+      "default: returns the counts; pass dry_run false to rename.",
+    input: { old: str, new: str, dry_run: z.boolean().default(true) },
+    run: (g, a) => g.maintenance.renameType(a.old, a.new, { dry_run: a.dry_run }),
+  }),
+  tool({
     name: "maintenance_duplicate_entities",
     description:
       "List groups of stored entities the default resolver would merge: a shared external id, a name or alias match " +
@@ -1088,6 +1133,7 @@ type ToolAnnotations = { readOnlyHint: true } | { destructiveHint: boolean; idem
 
 const READ_ONLY = [
   "get_schema",
+  "suggest_schema",
   "graph_diff",
   "retrieve",
   "find_entities",
@@ -1102,7 +1148,7 @@ const READ_ONLY = [
   "check_citations",
   "maintenance_duplicate_entities",
 ];
-const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations"];
+const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type"];
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
 const IDEMPOTENT = [
   "insert_facts",
@@ -1110,6 +1156,7 @@ const IDEMPOTENT = [
   "sync_folder",
   "maintenance_prune",
   "maintenance_dedupe_relations",
+  "maintenance_rename_type",
   "certify_relation",
   "uncertify_relation",
   "use_namespace",

@@ -10,6 +10,7 @@ import { Insert } from "./insert.js";
 import { checkCypherLimits } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
 import { epochMicros } from "./internal/time.js";
+import { neighborsAttributes, pathAttributes, retrieveAttributes, traced } from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
 import { inspect, scanEntities, scanRelations } from "./maintenance.js";
@@ -64,6 +65,7 @@ import {
   requireSchemaMode,
   type Schema,
   type SchemaMode,
+  suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
 import {
@@ -81,6 +83,7 @@ import {
   isRelativeTime,
   keysOf,
   parseTime,
+  requireBool,
   requireInt,
   requireJsonMapping,
   requireList,
@@ -104,6 +107,13 @@ export interface DiffOptions {
 
 const DIFF_KEYS = keysOf<DiffOptions>({ entity: true, cursor: true, limit: true });
 const ANSWERABLE_KEYS = keysOf<CheckAnswerableOptions>({ terms: true, as_of: true, known_at: true, depth: true });
+
+export interface SuggestSchemaOptions {
+  extend?: boolean;
+  min_count?: number;
+}
+
+const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true });
 
 export interface SelfGraphOptions {
   llm?: LLMArg;
@@ -350,7 +360,12 @@ export class SelfGraph {
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
   async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
-    return retrieve(this.graph, query, options);
+    return traced(
+      "selfgraph.retrieve",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => retrieve(this.graph, query, options),
+      retrieveAttributes,
+    );
   }
 
   /**
@@ -405,7 +420,8 @@ export class SelfGraph {
    * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
-    return listNeighbors(this.graph, entityId, options);
+    const run = () => listNeighbors(this.graph, entityId, options);
+    return traced("selfgraph.neighbors", { "selfgraph.namespace": this.graph.namespace }, run, neighborsAttributes);
   }
 
   /**
@@ -417,7 +433,12 @@ export class SelfGraph {
    * @return (PathResult): the ends, found, and the steps, each a relation, the way it was walked, and the entity it reaches; found is false with no steps when no path fits. Throws NotFoundError when an end does not exist.
    */
   async findPath(fromId: string, toId: string, options: FindPathOptions = {}): Promise<PathResult> {
-    return findPath(this.graph, fromId, toId, options);
+    return traced(
+      "selfgraph.find_path",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => findPath(this.graph, fromId, toId, options),
+      pathAttributes,
+    );
   }
 
   /**
@@ -455,6 +476,29 @@ export class SelfGraph {
       counts,
       lint,
     };
+  }
+
+  /**
+   * Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+   *
+   * Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as its values need, and required when every entity of the type holds it. Each relation type gets the from and to types seen. Placeholders are left out. Nothing is written.
+   *
+   * @param options (SuggestSchemaOptions): extend returns only what the graph schema does not declare yet (new types, relation types, endpoint types, and properties) and needs a graph schema; min_count, at least 1, is the fewest entities, relations, or values a type or property needs.
+   * @return (ParsedSchema): the suggested schema, every list in name order.
+   */
+  async suggestSchema(options: SuggestSchemaOptions = {}): Promise<ParsedSchema> {
+    checkOptions("suggest_schema", options, SUGGEST_KEYS);
+    const extend = options.extend ?? false;
+    const minCount = options.min_count ?? 1;
+    requireBool("extend", extend);
+    requireInt("min_count", minCount);
+    if (minCount < 1) throw new ValidationError(`min_count must be >= 1, got ${minCount}`, { field: "min_count" });
+    if (extend && this.schema === null) {
+      throw new ValidationError("extend needs a graph schema to compare against", { code: "schema_required" });
+    }
+    return this.graph.read(async (store, ns) =>
+      suggestFromGraph(await scanEntities(store, ns), await scanRelations(store, ns), this.schema, extend, minCount),
+    );
   }
 
   /**

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _ops
 from .._serde import L_ENTITY, decode_entity, now
+from .._tracing import code_index_attributes, traced_method
 from ..errors import ValidationError
 from ..ids import content_hash, source_version_id, type_name
 from ..models import (
@@ -101,6 +102,7 @@ class Code:
     def __init__(self, client: SelfGraph) -> None:
         self._c = client
 
+    @traced_method("selfgraph.code.index", code_index_attributes)
     async def index(
         self,
         roots: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],

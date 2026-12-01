@@ -4,16 +4,18 @@ import { ValidationError } from "./errors.js";
 import { canonicalId, entityId, normalizeRelType, relationId, slug } from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { log } from "./internal/log.js";
-import { pyRepr, pyStrip } from "./internal/py.js";
+import { comparePy, pyRepr, pyStrip } from "./internal/py.js";
 import { L_ENTITY } from "./labels.js";
 import {
   asInput,
+  type Entity,
   type InsertWarning,
   insertWarning,
   type JsonObject,
   optInt,
   optString,
   type ParsedExtraction,
+  type Relation,
 } from "./models.js";
 import {
   cleanText,
@@ -864,4 +866,185 @@ export function renderSchemaCatalog(schema: ParsedSchema): [string, string] {
     : "";
   const relationBlock = relationLines.length ? `Known relationship types:\n${relationLines.join("\n")}` : "";
   return [entityBlock, relationBlock];
+}
+
+type SuggestedProperty = { name: string; type: PropertyType; required: boolean };
+type SuggestedEntity = { name: string; properties: SuggestedProperty[] };
+type SuggestedRelation = {
+  type: string;
+  from: { types: string[] };
+  to: { types: string[] };
+  properties: SuggestedProperty[];
+};
+
+const WIDER = new Map<string, PropertyType>([
+  ["float,integer", "float"],
+  ["datetime,string", "string"],
+]);
+
+/**
+ * Name the narrowest property type a stored value checks against.
+ *
+ * @param value (unknown): the stored property value.
+ * @return (PropertyType | null): the property type, or null for a null value.
+ */
+function valueType(value: unknown): PropertyType | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return Number.isSafeInteger(value) ? "integer" : "float";
+  if (typeof value === "string") return typeOk(value, "datetime") ? "datetime" : "string";
+  return "json";
+}
+
+/**
+ * Suggest property specs from the stored properties of one type's items.
+ *
+ * @param items (readonly JsonObject[]): the properties of every item of the type.
+ * @param minCount (number): the fewest items that must hold a non-null value for a property to be suggested.
+ * @return (SuggestedProperty[]): the specs in name order, each with the widest type its values need, required when every item holds a value.
+ */
+function suggestProperties(items: readonly JsonObject[], minCount: number): SuggestedProperty[] {
+  const kinds = new Map<string, Set<PropertyType>>();
+  const held = new Map<string, number>();
+  for (const props of items) {
+    for (const [key, value] of Object.entries(props)) {
+      const kind = valueType(value);
+      if (kind === null) continue;
+      kinds.set(key, (kinds.get(key) ?? new Set()).add(kind));
+      held.set(key, (held.get(key) ?? 0) + 1);
+    }
+  }
+  return [...kinds.keys()]
+    .sort(comparePy)
+    .filter((key) => held.get(key)! >= minCount)
+    .map((key) => {
+      const found = [...kinds.get(key)!].sort();
+      const type = found.length === 1 ? found[0]! : (WIDER.get(found.join(",")) ?? "json");
+      return { name: key, type, required: held.get(key) === items.length };
+    });
+}
+
+/**
+ * Keep only what a schema does not declare: new types, relation types, endpoint types, and properties.
+ *
+ * @param schema (ParsedSchema): the graph schema.
+ * @param entities (Map<string, SuggestedEntity>): the suggested entity types by schema name.
+ * @param relations (Map<string, SuggestedRelation>): the suggested relation types by schema type.
+ * @return ([SuggestedEntity[], SuggestedRelation[]]): the entity and relation types left, in name order; a declared type keeps only its new properties, and appears bare when a new endpoint names it.
+ */
+function undeclared(
+  schema: ParsedSchema,
+  entities: Map<string, SuggestedEntity>,
+  relations: Map<string, SuggestedRelation>,
+): [SuggestedEntity[], SuggestedRelation[]] {
+  const index = entityIndex(schema);
+  const declaredRelations = relationIndex(schema);
+  const kept = new Map<string, SuggestedEntity>();
+  for (const [name, ent] of entities) {
+    const declared = index.get(name);
+    const known = new Set(declared ? propertySpecs(declared, index).map((s) => s.name) : []);
+    const properties = ent.properties.filter((p) => !known.has(p.name));
+    if (declared === undefined || properties.length) kept.set(name, { name, properties });
+  }
+  const newRelations: SuggestedRelation[] = [];
+  for (const rtype of [...relations.keys()].sort(comparePy)) {
+    const rel = relations.get(rtype)!;
+    const declared = declaredRelations.get(normalizeRelType(rtype));
+    if (declared === undefined) {
+      newRelations.push(rel);
+      continue;
+    }
+    const sideTypes = (end: ParsedEndpoint, seen: string[]): { types: string[] } => {
+      const allowed = new Set(end.types.map((t) => canonicalEntityType(t, schema)));
+      const covered = (t: string): boolean =>
+        index.has(t) && [...lineage(index.get(t)!, index)].some((x) => allowed.has(x.name));
+      return { types: end.types.length ? seen.filter((t) => !covered(t)) : [] };
+    };
+    const known = new Set(declared.properties.map((s) => s.name));
+    const next: SuggestedRelation = {
+      type: declared.type,
+      from: sideTypes(declared.from, rel.from.types),
+      to: sideTypes(declared.to, rel.to.types),
+      properties: rel.properties.filter((p) => !known.has(p.name)),
+    };
+    if (next.from.types.length || next.to.types.length || next.properties.length) newRelations.push(next);
+  }
+  for (const rel of newRelations) {
+    for (const t of [...rel.from.types, ...rel.to.types]) if (!kept.has(t)) kept.set(t, { name: t, properties: [] });
+  }
+  return [[...kept.keys()].sort(comparePy).map((k) => kept.get(k)!), newRelations];
+}
+
+/**
+ * Suggest a schema from stored entities and current relations, or with extend only what the schema lacks.
+ *
+ * Entity types that differ only in letter case are one type, named by the spelling most entities use.
+ *
+ * @param entities (readonly Entity[]): every stored entity; placeholders are left out.
+ * @param relations (readonly Relation[]): every current relation.
+ * @param schema (ParsedSchema | null): the graph schema; with extend, stored types are first renamed as it names them.
+ * @param extend (boolean): return only the types, endpoint types, and properties the schema does not declare.
+ * @param minCount (number): the fewest items a type or property needs to be suggested.
+ * @return (ParsedSchema): the suggested schema, every list in name order.
+ */
+export function suggestFromGraph(
+  entities: readonly Entity[],
+  relations: readonly Relation[],
+  schema: ParsedSchema | null,
+  extend: boolean,
+  minCount: number,
+): ParsedSchema {
+  const rename = extend ? schema : null;
+  const groups = new Map<string, Array<[string, Entity]>>();
+  for (const ent of entities) {
+    if (ent.placeholder) continue;
+    const etype = canonicalEntityType(ent.type, rename);
+    const key = casefold(etype);
+    const group = groups.get(key) ?? [];
+    group.push([etype, ent]);
+    groups.set(key, group);
+  }
+  const typeOf = new Map<string, string>();
+  const found = new Map<string, SuggestedEntity>();
+  for (const members of groups.values()) {
+    if (members.length < minCount) continue;
+    const spellings = new Map<string, number>();
+    for (const [etype] of members) spellings.set(etype, (spellings.get(etype) ?? 0) + 1);
+    const name = [...spellings.keys()].sort((a, b) => spellings.get(b)! - spellings.get(a)! || comparePy(a, b))[0]!;
+    for (const [, ent] of members) typeOf.set(ent.id, name);
+    found.set(name, {
+      name,
+      properties: suggestProperties(
+        members.map(([, e]) => e.properties),
+        minCount,
+      ),
+    });
+  }
+  const byType = new Map<string, Relation[]>();
+  for (const rel of relations) {
+    const rtype = canonicalRelationType(rel.type, rename);
+    const group = byType.get(rtype) ?? [];
+    group.push(rel);
+    byType.set(rtype, group);
+  }
+  const ends = (ids: string[]): { types: string[] } => ({
+    types: [...new Set(ids.filter((id) => typeOf.has(id)).map((id) => typeOf.get(id)!))].sort(comparePy),
+  });
+  const foundRelations = new Map<string, SuggestedRelation>();
+  for (const [rtype, members] of byType) {
+    if (members.length < minCount) continue;
+    foundRelations.set(rtype, {
+      type: rtype,
+      from: ends(members.map((r) => r.from_entity)),
+      to: ends(members.map((r) => r.to_entity)),
+      properties: suggestProperties(
+        members.map((r) => r.properties),
+        minCount,
+      ),
+    });
+  }
+  const sorted = <T>(map: Map<string, T>): T[] => [...map.keys()].sort(comparePy).map((k) => map.get(k)!);
+  const [ents, rels] =
+    schema !== null && extend ? undeclared(schema, found, foundRelations) : [sorted(found), sorted(foundRelations)];
+  return asSchema({ entities: ents, relations: rels })!;
 }

@@ -1,5 +1,6 @@
 import logging
 import math
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Literal, get_args
 
@@ -12,7 +13,7 @@ from ._serde import L_ENTITY, decode_entity
 from ._unicode import casefold
 from .errors import ValidationError
 from .ids import MAX_SAFE_INTEGER, _canonical_id, entity_id, normalize_rel_type, relation_id, slug
-from .models import Extraction, InputModel, InsertWarning, TopInputModel, as_input
+from .models import Entity, Extraction, InputModel, InsertWarning, Relation, TopInputModel, as_input
 
 __all__ = [
     "PropertyType",
@@ -35,6 +36,7 @@ __all__ = [
     "drop_off_schema",
     "log_schema_warnings",
     "render_schema_catalog",
+    "suggest_from_graph",
 ]
 
 PropertyType = Literal["string", "integer", "float", "boolean", "datetime", "json"]
@@ -999,3 +1001,147 @@ def render_schema_catalog(schema: Schema) -> tuple[str, str]:
     if relation_lines:
         relation_block = "Known relationship types:\n" + "\n".join(relation_lines)
     return entity_block, relation_block
+
+
+_WIDER = {frozenset({"integer", "float"}): "float", frozenset({"datetime", "string"}): "string"}
+
+
+def _value_type(value: object) -> str | None:
+    """Name the narrowest property type a stored value checks against.
+
+    @param value (object): the stored property value.
+    @return (str | None): the property type, or None for a null value.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int | float):
+        whole = isinstance(value, int) or value.is_integer()
+        return "integer" if whole and abs(value) <= MAX_SAFE_INTEGER else "float"
+    if isinstance(value, str):
+        return "datetime" if _is_iso_time(value) else "string"
+    return "json"
+
+
+def _suggest_properties(items: list[dict[str, Any]], min_count: int) -> list[dict[str, Any]]:
+    """Suggest property specs from the stored properties of one type's items.
+
+    @param items (list[dict[str, Any]]): the properties of every item of the type.
+    @param min_count (int): the fewest items that must hold a non-null value for a property to be suggested.
+    @return (list[dict[str, Any]]): the specs in name order, each with the widest type its values need, required
+        when every item holds a value.
+    """
+    kinds: dict[str, set[str]] = {}
+    held: Counter[str] = Counter()
+    for props in items:
+        for key, value in props.items():
+            kind = _value_type(value)
+            if kind is not None:
+                kinds.setdefault(key, set()).add(kind)
+                held[key] += 1
+    return [
+        {
+            "name": key,
+            "type": next(iter(kinds[key])) if len(kinds[key]) == 1 else _WIDER.get(frozenset(kinds[key]), "json"),
+            "required": held[key] == len(items),
+        }
+        for key in sorted(kinds)
+        if held[key] >= min_count
+    ]
+
+
+def _undeclared(
+    schema: Schema, entities: dict[str, dict[str, Any]], relations: dict[str, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep only what a schema does not declare: new types, relation types, endpoint types, and properties.
+
+    @param schema (Schema): the graph schema.
+    @param entities (dict[str, dict[str, Any]]): the suggested entity types by schema name.
+    @param relations (dict[str, dict[str, Any]]): the suggested relation types by schema type.
+    @return (tuple[list[dict[str, Any]], list[dict[str, Any]]]): the entity and relation types left, in name
+        order; a declared type keeps only its new properties, and appears bare when a new endpoint names it.
+    """
+    index = _entity_index(schema)
+    declared_relations = _relation_index(schema)
+    kept: dict[str, dict[str, Any]] = {}
+    for name, ent in entities.items():
+        declared = index.get(name)
+        known = {s.name for s in _property_specs(declared, index)} if declared is not None else set()
+        props = [p for p in ent["properties"] if p["name"] not in known]
+        if declared is None or props:
+            kept[name] = {"name": name, "properties": props}
+    new_relations = []
+    for rtype in sorted(relations):
+        rel = relations[rtype]
+        declared_rel = declared_relations.get(normalize_rel_type(rtype))
+        if declared_rel is None:
+            new_relations.append(rel)
+            continue
+        new: dict[str, Any] = {"type": declared_rel.type}
+        for side, end in (("from", declared_rel.from_), ("to", declared_rel.to)):
+            allowed = {canonical_entity_type(t, schema) for t in end.types}
+            new[side] = {
+                "types": [
+                    t
+                    for t in rel[side]["types"]
+                    if end.types and (t not in index or not any(x.name in allowed for x in _lineage(index[t], index)))
+                ]
+            }
+        known = {s.name for s in declared_rel.properties}
+        new["properties"] = [p for p in rel["properties"] if p["name"] not in known]
+        if new["from"]["types"] or new["to"]["types"] or new["properties"]:
+            new_relations.append(new)
+    for rel in new_relations:
+        for t in (*rel["from"]["types"], *rel["to"]["types"]):
+            kept.setdefault(t, {"name": t})
+    return [kept[k] for k in sorted(kept)], new_relations
+
+
+def suggest_from_graph(
+    entities: list[Entity], relations: list[Relation], schema: Schema | None, *, extend: bool, min_count: int
+) -> Schema:
+    """Suggest a schema from stored entities and current relations, or with extend only what the schema lacks.
+
+    Entity types that differ only in letter case are one type, named by the spelling most entities use.
+
+    @param entities (list[Entity]): every stored entity; placeholders are left out.
+    @param relations (list[Relation]): every current relation.
+    @param schema (Schema | None): the graph schema; with extend, stored types are first renamed as it names them.
+    @param extend (bool): return only the types, endpoint types, and properties the schema does not declare.
+    @param min_count (int): the fewest items a type or property needs to be suggested.
+    @return (Schema): the suggested schema, every list in name order.
+    """
+    rename = schema if extend else None
+    groups: dict[str, list[tuple[str, Entity]]] = {}
+    for ent in entities:
+        if not ent.placeholder:
+            etype = canonical_entity_type(ent.type, rename)
+            groups.setdefault(casefold(etype), []).append((etype, ent))
+    type_of: dict[str, str] = {}
+    found: dict[str, dict[str, Any]] = {}
+    for members in groups.values():
+        if len(members) < min_count:
+            continue
+        spellings = Counter(etype for etype, _ in members)
+        name = min(spellings, key=lambda t: (-spellings[t], t))
+        type_of.update((ent.id, name) for _, ent in members)
+        found[name] = {"name": name, "properties": _suggest_properties([e.properties for _, e in members], min_count)}
+    by_type: dict[str, list[Relation]] = {}
+    for rel in relations:
+        by_type.setdefault(canonical_relation_type(rel.type, rename), []).append(rel)
+    found_relations = {
+        rtype: {
+            "type": rtype,
+            "from": {"types": sorted({type_of[r.from_entity] for r in members if r.from_entity in type_of})},
+            "to": {"types": sorted({type_of[r.to_entity] for r in members if r.to_entity in type_of})},
+            "properties": _suggest_properties([r.properties for r in members], min_count),
+        }
+        for rtype, members in by_type.items()
+        if len(members) >= min_count
+    }
+    if schema is not None and extend:
+        ents, rels = _undeclared(schema, found, found_relations)
+    else:
+        ents, rels = [found[k] for k in sorted(found)], [found_relations[k] for k in sorted(found_relations)]
+    return as_input(Schema, {"entities": ents, "relations": rels}, "schema")

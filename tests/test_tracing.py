@@ -1,0 +1,137 @@
+import sys
+
+import pytest
+from helpers import fresh_graph, run
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from selfgraph import NotFoundError, _tracing
+
+FACTS = {
+    "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}],
+    "relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}],
+}
+
+
+class EmptyLLM:
+    async def generate(self, *, system, user, output):
+        return output()
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    return exporter
+
+
+def finished(exporter):
+    return [(s.name, dict(s.attributes)) for s in exporter.get_finished_spans()]
+
+
+def test_inserts_and_reads_emit_spans_with_counts_and_tiers(spans):
+    g = fresh_graph("trace")
+    ns = g.namespace
+    run(g.insert.facts(FACTS))
+    run(g.retrieve("Ann"))
+    run(g.neighbors("person:ann"))
+    run(g.find_path("person:ann", "company:acme"))
+    names = [name for name, _ in finished(spans)]
+    assert names == ["selfgraph.insert.facts", "selfgraph.retrieve", "selfgraph.neighbors", "selfgraph.find_path"]
+    (_, facts), (_, found), (_, near), (_, path) = finished(spans)
+    assert facts == {
+        "selfgraph.namespace": ns,
+        "selfgraph.entities": 2,
+        "selfgraph.relations": 1,
+        "selfgraph.preferences": 0,
+        "selfgraph.decisions": 0,
+        "selfgraph.merges": 0,
+        "selfgraph.warnings": 0,
+        "selfgraph.tier.resolution": "default",
+        "selfgraph.tier.contradiction": "warn",
+    }
+    assert found == {
+        "selfgraph.namespace": ns,
+        "selfgraph.seeds": 1,
+        "selfgraph.entities": 2,
+        "selfgraph.relations": 1,
+        "selfgraph.hubs": 0,
+        "selfgraph.tier.seeds": "bm25",
+        "selfgraph.tier.traversal": "bfs",
+    }
+    assert near == {
+        "selfgraph.namespace": ns,
+        "selfgraph.entities": 1,
+        "selfgraph.relations": 1,
+        "selfgraph.truncated": False,
+    }
+    assert path == {"selfgraph.namespace": ns, "selfgraph.found": True, "selfgraph.steps": 1}
+    assert {s.instrumentation_scope.name for s in spans.get_finished_spans()} == {"selfgraph"}
+
+
+def test_text_sync_and_llm_calls_nest_without_text_in_attributes(spans):
+    g = fresh_graph("trace", llm=EmptyLLM())
+    run(g.insert.sync({"doc": "Ann works at Acme in Paris."}))
+    by_name = {s.name: s for s in spans.get_finished_spans()}
+    assert by_name["selfgraph.insert.text"].parent.span_id == by_name["selfgraph.insert.sync"].context.span_id
+    llm = [s for s in spans.get_finished_spans() if s.name == "selfgraph.llm"]
+    assert llm and {dict(s.attributes)["selfgraph.llm.task"] for s in llm} == {"extraction"}
+    assert all(s.parent.span_id == by_name["selfgraph.insert.text"].context.span_id for s in llm)
+    assert dict(by_name["selfgraph.insert.sync"].attributes) == {
+        "selfgraph.namespace": g.namespace,
+        "selfgraph.sources": 1,
+        "selfgraph.sources.added": 1,
+        "selfgraph.sources.updated": 0,
+        "selfgraph.sources.unchanged": 0,
+        "selfgraph.sources.removed": 0,
+        "selfgraph.warnings": 0,
+    }
+    assert dict(by_name["selfgraph.insert.text"].attributes)["selfgraph.tier.extraction"] == "llm"
+    values = [v for s in spans.get_finished_spans() for v in s.attributes.values()]
+    assert not any(isinstance(v, str) and ("Ann" in v or "Paris" in v) for v in values)
+
+
+def test_an_error_sets_the_status_and_code(spans):
+    g = fresh_graph("trace")
+    with pytest.raises(NotFoundError):
+        run(g.neighbors("person:nobody"))
+    (span,) = spans.get_finished_spans()
+    assert span.status.status_code == trace.StatusCode.ERROR
+    assert span.status.description == "not_found"
+    assert span.attributes["selfgraph.error.code"] == "not_found"
+    assert span.attributes["error.type"] == "not_found"
+    assert not span.events
+
+
+def test_code_index_emits_a_span(spans, tmp_path):
+    pytest.importorskip("tree_sitter_python")
+    (tmp_path / "app.py").write_text("def main():\n    return 1\n")
+    g = fresh_graph("trace")
+    run(g.code.index(str(tmp_path)))
+    (span,) = [s for s in spans.get_finished_spans() if s.name == "selfgraph.code.index"]
+    assert dict(span.attributes) == {
+        "selfgraph.namespace": g.namespace,
+        "selfgraph.files": 1,
+        "selfgraph.files.added": 1,
+        "selfgraph.files.updated": 0,
+        "selfgraph.files.unchanged": 0,
+        "selfgraph.files.removed": 0,
+        "selfgraph.skipped": 0,
+        "selfgraph.warnings": 0,
+    }
+
+
+def test_nothing_is_traced_or_fails_without_the_api(spans, monkeypatch):
+    monkeypatch.setitem(sys.modules, "opentelemetry", None)
+    _tracing._api.cache_clear()
+    try:
+        g = fresh_graph("trace")
+        run(g.insert.facts(FACTS))
+        assert run(g.neighbors("person:ann")).neighbors
+    finally:
+        _tracing._api.cache_clear()
+    assert spans.get_finished_spans() == ()

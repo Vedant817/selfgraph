@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { loadTokenizer } from "../../src/chunking.js";
+import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
@@ -56,6 +56,13 @@ import { casefold } from "../../src/internal/casefold.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
 import { jsonIso } from "../../src/internal/time.js";
+import {
+  insertAttributes,
+  neighborsAttributes,
+  pathAttributes,
+  retrieveAttributes,
+  syncAttributes,
+} from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
 import { callTool, isBlockedQuery } from "../../src/mcp.js";
 import {
@@ -1462,6 +1469,32 @@ const EXPORT_FACTS: Extraction = {
       status: "active",
       event_time: "2021-06-01T00:00:00Z",
     },
+  ],
+};
+const SUGGEST_FACTS: Extraction = {
+  entities: [
+    { type: "person", name: "Ann", properties: { age: 30, born: "1990-01-02", tags: ["a"], é: 1 } },
+    { type: "Person", name: "Bob", properties: { age: 30.5, born: "long ago", tags: { k: true } } },
+    { type: "Person", name: "Cy", properties: { age: 41, born: "1985-03-04", active: true, nick: null } },
+    { type: "org", name: "Acme", properties: { founded: "2001-02-03T04:05:06Z" } },
+    { type: "Widget", name: "W" },
+  ],
+  relations: [
+    { from_entity: "person:ann", type: "WORKS_AT", to_entity: "org:acme", properties: { since: 2020 } },
+    { from_entity: "person:cy", type: "WORKS_AT", to_entity: "org:acme", properties: { since: 2021.5 } },
+    { from_entity: "person:bob", type: "KNOWS", to_entity: "ghost:x" },
+    { from_entity: "widget:w", type: "PART_OF", to_entity: "org:acme" },
+  ],
+};
+const SUGGEST_SCHEMA: Schema = {
+  entities: [
+    { name: "Agent", properties: [{ name: "born", type: "datetime" }] },
+    { name: "Person", parent: "Agent", aliases: ["human"], properties: [{ name: "age", type: "float" }] },
+    { name: "Company", aliases: ["org"] },
+  ],
+  relations: [
+    { type: "WORKS_AT", from: { types: ["Agent"] }, to: { types: ["org"] }, properties: [{ name: "since" }] },
+    { type: "part of", from: { types: ["human"] } },
   ],
 };
 const EXPORT_LATER: Extraction = {
@@ -3100,6 +3133,14 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const syncAgain = await synced.insert.sync(folder);
   const syncEdit = await synced.insert.sync({ "a.md": "Alice works at Acme.", "c.md": null }, { remove_missing: true });
   out.sync = toJsonable({ first: syncFirst, again: syncAgain, edit: syncEdit });
+  const synced1 = syncFirst.sources[0]!.result!;
+  out.span_attributes = [
+    syncAttributes(syncEdit),
+    insertAttributes(synced1),
+    retrieveAttributes(await synced.retrieve("Alice")),
+    neighborsAttributes(await synced.neighbors(synced1.entities[0]!.id)),
+    pathAttributes(await synced.findPath(synced1.entities[0]!.id, synced1.entities.at(-1)!.id)),
+  ];
   await graph.insert.facts(
     {
       entities: [
@@ -3116,6 +3157,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
   out.entity_lookup = await entityLookup(graph);
+  out.rename_type = await renamedTypes(graph);
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
@@ -3139,6 +3181,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_property_order = (await propertyOrder.retrieve("Ada")).context;
   out.vault_names = await vaultNames(graph);
   out.export_facts = await exportRoundTrip(graph);
+  out.suggest_schema = await suggestedSchemas(graph);
   try {
     await graph.insert.facts(
       {
@@ -3359,6 +3402,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.placeholders = await placeholders(graph);
+  out.markdown_chunking = await markdownChunking(graph);
   out.namespaces = await namespaceList(graph);
   return out;
 }
@@ -3388,6 +3432,32 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
       .filter((n) => n.namespace.startsWith(prefix))
       .map((n) => ({ ...n, namespace: n.namespace.replace(graph.namespace, "<ns>") })),
   };
+}
+
+const MARKDOWN_DOC =
+  "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n" +
+  "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \u{1f680} text\n# Other\nlast";
+
+/**
+ * Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the chunks, the stored chunk nodes, the plain and numbered context, and the error for an unknown chunking.
+ */
+async function markdownChunking(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_markdown` });
+  const sv = (await g.insert.text(MARKDOWN_DOC, { source_id: "guide", chunking: "markdown" })).source_version!;
+  await loadTokenizer();
+  const chunks = chunkMarkdown(MARKDOWN_DOC, { max_tokens: 8, overlap_tokens: 2 });
+  const stored = await g.store.childNodes(g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk");
+  const numbered = await g.retrieve("Ann widget install", { numbered: true });
+  return toJsonable({
+    chunks: chunks.map((c) => [c.index, c.text, c.start_offset, c.end_offset, c.section]),
+    stored: stored.sort((a, b) => Number(a.index) - Number(b.index)),
+    context: (await g.retrieve("Ann widget install")).context,
+    numbered: [numbered.context, numbered.evidence],
+    unknown: await errorOf(() => g.insert.sync({ guide: MARKDOWN_DOC }, { chunking: "words" as Chunking })),
+  });
 }
 
 const PLACEHOLDER_FACTS: Extraction = {
@@ -3860,6 +3930,55 @@ async function restatedSource(graph: SelfGraph): Promise<unknown> {
   });
 }
 
+async function renamedTypes(graph: SelfGraph): Promise<unknown> {
+  const ns = `${graph.namespace}_rename`;
+  const schema = {
+    entities: [{ name: "Person" }, { name: "Company" }],
+    relations: [{ type: "WORKS_AT", from: { max_count: 1 } }],
+  };
+  const g = new SelfGraph(graph.store, { namespace: ns, schema, contradiction: "supersede" });
+  const named = [
+    ["Person", "Ann"],
+    ["Company", "Acme"],
+    ["Company", "Globex"],
+  ];
+  await g.insert.facts({ entities: named.map(([type, name]) => ({ type, name })) });
+  const first = await g.relations.create("person:ann", "WORKS_AT", "company:acme", {
+    evidence: [{ source_id: "s1", quote: "Ann" }],
+    event_time: "2020-01-01T00:00:00Z",
+  });
+  await g.relations.update(first.id, { set_properties: { role: "dev" } });
+  await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2024-01-01T00:00:00Z" });
+  await g.preferences.create("person:ann", "employer", "company:globex", { about_entity: "company:acme" });
+  await g.decisions.create("Join", {
+    steps: [first.id],
+    actor_entity: "company:acme",
+    alternative_entities: ["company:globex"],
+  });
+  await g.entities.create("Acme Corp", "Company", { id: "company:acme-corp" });
+  await g.entities.merge("company:acme", "company:acme-corp");
+  await g.entities.create("Ann", "Employer");
+  const plan = await g.maintenance.renameType("company", "Employer");
+  const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const edges = [];
+  for (const label of ["Entity", "Profile", "DecisionTrace"])
+    edges.push(await graph.store.matchEdges(ns, { from_label: label }));
+  const nodes = [];
+  for (const label of ["Entity", "Evidence", "EntityMerge", "DecisionStep"])
+    nodes.push(await graph.store.matchNodes(ns, label));
+  return toJsonable({
+    plan,
+    done,
+    edges,
+    nodes,
+    errors: [
+      await errorOf(() => g.maintenance.renameType("Person", "Employer", { dry_run: false })),
+      await errorOf(() => g.maintenance.renameType("Person", "Relation")),
+      await errorOf(() => g.maintenance.renameType("Person", " ")),
+    ],
+  });
+}
+
 async function duplicateGroups(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_dupes`, resolver: "exact" });
   const entities = [
@@ -3974,6 +4093,30 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
   const first = await g.exportFacts();
   await back.insert.facts(first, { placeholders: true });
   return { first, second: await back.exportFacts() };
+}
+
+/**
+ * Suggest schemas from case-split types, mixed values, a placeholder, and a schema to extend, and bad options.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, unknown>>): each suggestion and each error's fields.
+ */
+async function suggestedSchemas(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_suggest` });
+  await g.insert.facts(SUGGEST_FACTS, { placeholders: true });
+  const extended = new SelfGraph(graph.store, { namespace: g.namespace, schema: SUGGEST_SCHEMA });
+  return {
+    plain: await g.suggestSchema(),
+    min_count: await g.suggestSchema({ min_count: 2 }),
+    extend: await extended.suggestSchema({ extend: true }),
+    neo4j: toNeo4jOntology(await extended.suggestSchema()),
+    errors: [
+      await errorOf(() => g.suggestSchema({ extend: true })),
+      await errorOf(() => g.suggestSchema({ min_count: 0 })),
+      await errorOf(() => g.suggestSchema({ min_count: "2" as never })),
+      await errorOf(() => g.suggestSchema({ extend: "yes" as never })),
+    ],
+  };
 }
 
 async function vaultNames(graph: SelfGraph): Promise<string[]> {

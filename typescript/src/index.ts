@@ -1,5 +1,7 @@
 export {
   type Chunk,
+  type Chunking,
+  chunkMarkdown,
   chunkText,
   countTokens,
   type Encoder,
@@ -14,6 +16,7 @@ export {
   type DiffOptions,
   SelfGraph,
   type SelfGraphOptions,
+  type SuggestSchemaOptions,
 } from "./client.js";
 export type { Code, CodeIndexOptions } from "./code/index.js";
 export { neighborsDot, neighborsMermaid } from "./diagram.js";
@@ -100,6 +103,7 @@ export {
   type ReadinessCounts,
   type Relation,
   RelationInput,
+  type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
   type SourceDiff,

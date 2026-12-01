@@ -7,6 +7,7 @@ import { dumps, loads } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
 import { fromIso, jsonIso, toIso } from "./internal/time.js";
+import { traced } from "./internal/tracing.js";
 import { DECIMAL_CLASS } from "./internal/unicode.js";
 import {
   L_ENTITY,
@@ -632,11 +633,9 @@ export class LLMResolver implements EntityResolver {
       .filter(([s]) => low <= s && s < high)
       .sort((p, q) => q[0] - p[0] || comparePy(p[1].id, q[1].id));
     for (const [similarity, ent] of band.slice(0, this.max_questions)) {
-      const answer = await this.llm.generate({
-        system: LLM_SYSTEM,
-        user: question(candidate, ent),
-        output: SameEntity,
-      });
+      const answer = await traced("selfgraph.llm", { "selfgraph.llm.task": "resolution" }, () =>
+        this.llm.generate({ system: LLM_SYSTEM, user: question(candidate, ent), output: SameEntity }),
+      );
       const parsed = SameEntity.safeParse(answer);
       if (!parsed.success) {
         throw new ExtractionError("LLM client returned an invalid result for the resolver: same must be a boolean", {

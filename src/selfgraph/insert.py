@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any
 from . import _ops
 from ._ops import _require_bool, _require_json_mapping, _require_optional_text, parse_time
 from ._serde import now
+from ._tracing import insert_attributes, sync_attributes, traced_method
 from .errors import ExtractionError, SelfGraphError, ValidationError
+from .extraction.chunking import Chunking, require_chunking
 from .extraction.extractor import LLMExtractor
 from .ids import _require_str, _unstorable, content_hash, source_version_id, type_name
 from .models import (
@@ -46,6 +48,7 @@ class Insert:
         except Exception as exc:  # noqa: BLE001
             raise ExtractionError(f"extraction failed: {exc}") from exc
 
+    @traced_method("selfgraph.insert.text", insert_attributes)
     async def text(
         self,
         text: str,
@@ -60,6 +63,7 @@ class Insert:
         resolver: EntityResolver | ResolverMode | None = None,
         contradiction: ContradictionMode | None = None,
         replace_source: bool = False,
+        chunking: Chunking = "tokens",
         **options: Any,
     ) -> InsertResult:
         """Extract an ontology from text and merge it into the graph, recording the text as a source version.
@@ -71,6 +75,7 @@ class Insert:
         @param text (str): the text.
         @param source_id (str | None): the stable id of the source the text comes from.
         @param replace_source (bool): treat the text as a replacement of source_id's earlier versions.
+        @param chunking (Chunking): "tokens", or "markdown" to split on headings and keep each chunk's section.
         @return (InsertResult): what was inserted, with source_diff when replace_source is set.
         """
         check_options(
@@ -87,6 +92,7 @@ class Insert:
                 "resolver",
                 "contradiction",
                 "replace_source",
+                "chunking",
             ],
         )
         if resolver is not None:
@@ -97,6 +103,7 @@ class Insert:
             raise ValidationError("text cannot contain NUL or unpaired surrogate characters")
         _require_optional_text("source_id", source_id)
         _require_bool("replace_source", replace_source)
+        require_chunking(chunking)
         if replace_source and source_id is None:
             raise ValidationError("replace_source needs a source_id: it replaces that source's earlier versions")
         metadata = _require_json_mapping("metadata", metadata)
@@ -110,7 +117,9 @@ class Insert:
         )
         instructions = as_input(ExtractionInstructions, instructions, "instructions")
         prompts = as_input(ExtractionPrompts, prompts, "prompts")
-        extractor = self._c._build_extractor(instructions, prompts, schema=active_schema, source_id=source_id)
+        extractor = self._c._build_extractor(
+            instructions, prompts, schema=active_schema, source_id=source_id, chunking=chunking
+        )
         document = ParsedDocument(text=text, media_type="text/plain", metadata=dict(metadata or {}))
         facts = await self._extract(extractor, document)
         drain = getattr(extractor, "pop_warnings", None)
@@ -138,8 +147,10 @@ class Insert:
             extracted=True,
             extraction="llm" if isinstance(extractor, LLMExtractor) else getattr(extractor, "tier", "custom"),
             replace_source=replace_source,
+            chunking=chunking,
         )
 
+    @traced_method("selfgraph.insert.sync", sync_attributes)
     async def sync(
         self,
         sources: Mapping[str, str | None],
@@ -151,6 +162,7 @@ class Insert:
         schema_mode: SchemaMode | None = None,
         resolver: EntityResolver | ResolverMode | None = None,
         contradiction: ContradictionMode | None = None,
+        chunking: Chunking = "tokens",
         **options: Any,
     ) -> SyncResult:
         """Sync a set of text sources into the graph, extracting only the sources whose text changed.
@@ -161,16 +173,27 @@ class Insert:
 
         @param sources (Mapping[str, str | None]): each source id with its full text; None leaves that source as it is.
         @param remove_missing (bool): retire the namespace's sources that sources does not name.
+        @param chunking (Chunking): how a changed source is chunked, as insert.text takes it.
         @return (SyncResult): each source's status with its insert result or source diff, and every warning.
         """
         check_options(
             "insert.sync",
             options,
-            ["remove_missing", "instructions", "prompts", "schema", "schema_mode", "resolver", "contradiction"],
+            [
+                "remove_missing",
+                "instructions",
+                "prompts",
+                "schema",
+                "schema_mode",
+                "resolver",
+                "contradiction",
+                "chunking",
+            ],
         )
         if not isinstance(sources, Mapping):
             raise ValidationError(f"sources must be a mapping of source id to text, got {type_name(sources)}")
         _require_bool("remove_missing", remove_missing)
+        require_chunking(chunking)
         for source_id, text in sources.items():
             _require_str("source_id", source_id)
             if text is not None and (not isinstance(text, str) or _unstorable(text) or not text.strip()):
@@ -197,6 +220,7 @@ class Insert:
                 resolver=resolver,
                 contradiction=contradiction,
                 replace_source=True,
+                chunking=chunking,
             )
             status = "updated" if current else "added"
             synced.append(
@@ -223,6 +247,7 @@ class Insert:
                 warnings.extend(w.model_copy(update={"source_id": source_id}) for w in notes)
         return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
 
+    @traced_method("selfgraph.insert.facts", insert_attributes)
     async def facts(
         self,
         facts: Extraction | Mapping[str, Any],

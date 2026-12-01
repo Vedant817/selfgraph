@@ -1,7 +1,7 @@
 import { DECAY_HINT, ValidationError } from "../errors.js";
-import { normalizeRelType } from "../ids.js";
+import { entityId, normalizeRelType } from "../ids.js";
 import { log } from "../internal/log.js";
-import { comparePy } from "../internal/py.js";
+import { comparePy, pyRepr } from "../internal/py.js";
 import { jsonIso, toIso } from "../internal/time.js";
 import * as m from "../maintenance.js";
 import type {
@@ -11,9 +11,12 @@ import type {
   DedupeResult,
   DuplicateEntityGroup,
   Entity,
+  InsertWarning,
   PruneResult,
   Relation,
+  RenameTypeResult,
 } from "../models.js";
+import { insertWarning } from "../models.js";
 import * as ops from "../ops.js";
 import { DefaultResolver, duplicateEntities } from "../resolution.js";
 import { canonicalEntityType, canonicalRelationType } from "../schema.js";
@@ -25,6 +28,7 @@ import {
   requireInt,
   requireList,
   requireOptionalText,
+  requireStr,
 } from "../validate.js";
 import { Resource } from "./common.js";
 
@@ -47,6 +51,10 @@ export interface DedupeRelationsOptions {
   dry_run?: boolean;
 }
 
+export interface RenameTypeOptions {
+  dry_run?: boolean;
+}
+
 const DECAY_KEYS = keysOf<DecayOptions>({ half_life_days: true, now: true, dry_run: true });
 const PRUNE_KEYS = keysOf<PruneOptions>({
   min_relevance: true,
@@ -63,6 +71,7 @@ export interface DuplicateEntitiesOptions {
 }
 
 const DEDUPE_RELATIONS_KEYS = keysOf<DedupeRelationsOptions>({ dry_run: true });
+const RENAME_TYPE_KEYS = keysOf<RenameTypeOptions>({ dry_run: true });
 const DUPLICATE_ENTITIES_KEYS = keysOf<DuplicateEntitiesOptions>({ type: true, threshold: true, limit: true });
 const SKEW_MS = 60_000;
 const UNSCORED = `no items have a relevance score yet; ${DECAY_HINT}`;
@@ -354,5 +363,43 @@ export class Maintenance extends Resource {
     return this.graph.read((store, ns) =>
       duplicateEntities(store, ns, resolver, { type: type === null ? null : ops.cleanText(type), limit, schema }),
     );
+  }
+
+  /**
+   * Rename an entity type across stored data, moving each entity to the new type and id.
+   *
+   * Every entity of type old, ignoring letter case and placeholders included, takes type new and the id new:<name part>. Its relations move with every version, relation, preference, and decision ids derived from it are derived again, and its evidence, profile, decision links, and the merge records it survived follow. A new id that is already stored is a conflict: a dry run lists it, and an apply throws ConflictError before writing. With a schema, a type it does not declare gives an unknown_entity_type warning, or fails in strict mode.
+   *
+   * @param old (string): the entity type to rename.
+   * @param type (string): the new entity type; with a schema, an alias becomes its type name.
+   * @param options (RenameTypeOptions): dry_run, count what would move without moving it, default true.
+   * @return (RenameTypeResult): the entities, relations, preferences, and decisions that move, the conflicting ids, and schema warnings.
+   */
+  async renameType(old: string, type: string, options: RenameTypeOptions = {}): Promise<RenameTypeResult> {
+    checkOptions("maintenance.renameType", options, RENAME_TYPE_KEYS);
+    requireStr("old type", old);
+    requireStr("new type", type);
+    const dryRun = options.dry_run ?? true;
+    requireBool("dry_run", dryRun);
+    const { schema, schemaMode } = this.graph;
+    const renamed = canonicalEntityType(ops.cleanText(type), schema);
+    ops.validateEntityIdentity(entityId(renamed, renamed), renamed, renamed);
+    const warnings: InsertWarning[] = [];
+    if (schema !== null && schemaMode !== "off" && !schema.entities.some((t) => t.name === renamed)) {
+      const message = `entity type ${pyRepr(renamed)} is not in the schema`;
+      if (schemaMode === "strict") throw new ValidationError(message, { code: "schema_violation", field: "new" });
+      warnings.push(insertWarning("unknown_entity_type", message));
+    }
+    const result = dryRun
+      ? await this.graph.read((store, ns) => m.renameEntityType(store, ns, old, renamed, false))
+      : await this.graph.write((tx, ns) => m.renameEntityType(tx, ns, old, renamed, true));
+    if (!dryRun) {
+      const ns = this.graph.namespace;
+      log(
+        `renamed ${result.entities} entities of type ${pyRepr(old)} to ${pyRepr(renamed)} in namespace ${pyRepr(ns)}`,
+        "info",
+      );
+    }
+    return { ...result, warnings };
   }
 }

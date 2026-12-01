@@ -10,7 +10,7 @@ import {
   type OptionValues,
   Command as Program,
 } from "@commander-js/extra-typings";
-
+import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
@@ -119,6 +119,14 @@ const contradictionOption = () =>
   )
     .choices(CONTRADICTION_MODES)
     .argParser(choiceArg("--contradiction", CONTRADICTION_MODES));
+const chunkingOption = () =>
+  new Option(
+    "--chunking <mode>",
+    "how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+  )
+    .choices(CHUNKINGS)
+    .argParser(choiceArg("--chunking", CHUNKINGS))
+    .default("tokens" as const);
 const directionOption = () =>
   new Option("--direction <d>", "out follows relations the way they point, in against it, both either way")
     .choices(DIRECTIONS)
@@ -440,6 +448,7 @@ type SyncFlags = {
   watch?: number | true;
   resolver?: string;
   contradiction?: string;
+  chunking?: Chunking;
 };
 
 /**
@@ -477,6 +486,7 @@ async function syncCliFiles(
     remove_missing: o.removeMissing === true,
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
+    chunking: o.chunking,
   });
   return inserted(result);
 }
@@ -1054,6 +1064,12 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .description("merge duplicate parallel relations; prints the plan unless --apply")
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
+  mt.command("rename-type")
+    .description("rename an entity type and move its ids; prints the plan unless --apply")
+    .argument("<old>", "the entity type to rename")
+    .argument("<new>", "the new entity type")
+    .option("--apply", "rename what the plan lists", false)
+    .action((old, type, o, cmd) => emit(cmd, (g) => g.maintenance.renameType(old, type, { dry_run: !o.apply })));
   mt.command("duplicate-entities")
     .description("list groups of entities the default resolver would merge")
     .option("--type <type>", "only entities of this type and the types it may merge with")
@@ -1180,7 +1196,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description(
       "schema: print the active schema (--schema FILE), or null\n" +
         "schema import [--from neo4j] FILE: convert a Neo4j graph schema\n" +
-        "schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology",
+        "schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology\n" +
+        "schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types",
     )
     .action((_o, cmd) =>
       emit(cmd, async (g) => {
@@ -1226,6 +1243,23 @@ export function buildParser(): Command<[], GlobalOptions> {
         if (g.schema === null)
           throw new ValidationError(`no schema to export; ${NO_SCHEMA}`, { code: "schema_required" });
         return o.to === "ossie" ? toOssie(g.schema) : toNeo4jOntology(g.schema);
+      }),
+    );
+  schema
+    .command("suggest")
+    .description("suggest a schema from the types, properties, and endpoints stored")
+    .option("--extend", "print only what the active schema (--schema) lacks")
+    .option("--min-count <n>", "fewest items a type or property needs (default 1)", intArg("--min-count"), 1)
+    .addOption(
+      new Option("--format <format>", "the output format")
+        .choices(["selfgraph", "neo4j"])
+        .argParser(choiceArg("--format", ["selfgraph", "neo4j"]))
+        .default("selfgraph"),
+    )
+    .action((o, cmd) =>
+      emit(cmd, async (g) => {
+        const suggested = await g.suggestSchema({ extend: o.extend === true, min_count: o.minCount });
+        return o.format === "neo4j" ? toNeo4jOntology(suggested) : suggested;
       }),
     );
   program
@@ -1484,6 +1518,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       [],
     )
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -1496,6 +1531,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             resolver: (o.resolver as ResolverMode | undefined) ?? null,
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
+            chunking: o.chunking,
           })
           .then(inserted),
       ),
@@ -1542,6 +1578,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
       secondsArg,
     )
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));

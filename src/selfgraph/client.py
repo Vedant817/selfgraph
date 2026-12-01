@@ -14,6 +14,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, traced_method
 from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
@@ -26,6 +27,7 @@ from .errors import (
     ValidationError,
     needs_llm,
 )
+from .extraction.chunking import Chunking
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
 from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
@@ -86,6 +88,7 @@ from .schema import (
     require_contradiction_mode,
     require_schema_for_mode,
     require_schema_mode,
+    suggest_from_graph,
 )
 
 __all__ = ["SelfGraph"]
@@ -394,6 +397,7 @@ class SelfGraph:
         await self._ensure_ready()
         return await self.store.run_cypher(query, params)
 
+    @traced_method("selfgraph.retrieve", retrieve_attributes)
     async def retrieve(
         self,
         query: str | None = None,
@@ -554,6 +558,7 @@ class SelfGraph:
             report.note = _LEXICAL_NOTE
         return report
 
+    @traced_method("selfgraph.neighbors", neighbors_attributes)
     async def neighbors(
         self,
         entity_id: str,
@@ -589,6 +594,7 @@ class SelfGraph:
         await self._ensure_ready()
         return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
 
+    @traced_method("selfgraph.find_path", path_attributes)
     async def find_path(
         self,
         from_id: str,
@@ -680,6 +686,29 @@ class SelfGraph:
         except StoreError as exc:
             return Readiness(ready=False, reachable=False, error=str(exc), **fields)
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
+
+    async def suggest_schema(self, *, extend: bool = False, min_count: int = 1) -> Schema:
+        """Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+
+        Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as
+        its values need, and required when every entity of the type holds it. Each relation type gets the from and
+        to types seen. Placeholders are left out. Nothing is written.
+
+        @param extend (bool): return only what the graph schema does not declare yet: new types, relation types,
+            endpoint types, and properties. Needs a graph schema.
+        @param min_count (int): the fewest entities, relations, or values a type or property needs, at least 1.
+        @return (Schema): the suggested schema, every list in name order.
+        """
+        _ops._require_bool("extend", extend)
+        _ops._require_int("min_count", min_count)
+        if min_count < 1:
+            raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
+        if extend and self._schema is None:
+            raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
+        reader = await self._reader()
+        entities = await scan_entities(reader, self.namespace)
+        relations = await scan_relations(reader, self.namespace)
+        return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
 
     async def namespaces(self) -> list[NamespaceInfo]:
         """List every namespace in the store that holds entities, sources, or decisions, not only this graph's.
@@ -830,7 +859,17 @@ class SelfGraph:
         call_prompts: ExtractionPrompts | None,
         schema: Schema | None = None,
         source_id: str | None = None,
+        chunking: Chunking = "tokens",
     ) -> Extractor:
+        """Choose the extractor for one insert: custom, then LLM when the extraction tier is llm, then the fallback.
+
+        @param call_instructions (ExtractionInstructions | None): per-call extraction instructions.
+        @param call_prompts (ExtractionPrompts | None): per-call prompt overrides.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param source_id (str | None): the source id the warnings belong to.
+        @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
+        @return (Extractor): the extractor.
+        """
         if self._extractor is not None:
             return self._extractor
         if self._extraction != "llm" or self._llm is None:
@@ -845,6 +884,7 @@ class SelfGraph:
             call_instructions=call_instructions,
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
+            chunking=chunking,
         )
 
     async def _apply_facts(
@@ -866,6 +906,7 @@ class SelfGraph:
         replace_source: bool = False,
         placeholders: bool = False,
         restated: bool = False,
+        chunking: Chunking = "tokens",
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -886,6 +927,7 @@ class SelfGraph:
         @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
         @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
             what it no longer yields even when the text is unchanged.
+        @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @return (InsertResult): the insert result.
         """
         created_at = now()
@@ -968,6 +1010,7 @@ class SelfGraph:
                     metadata=metadata,
                     created_at=created_at,
                     event_time=default_event_time,
+                    chunking=chunking,
                 )
 
             await _ops.preserve_entity_writes(

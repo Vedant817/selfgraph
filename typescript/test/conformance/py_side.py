@@ -33,6 +33,13 @@ from selfgraph import (
 )
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
+from selfgraph._tracing import (
+    insert_attributes,
+    neighbors_attributes,
+    path_attributes,
+    retrieve_attributes,
+    sync_attributes,
+)
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
 from selfgraph.code._facts import assign_ids, file_facts
@@ -51,7 +58,7 @@ from selfgraph.errors import (
     redact_uris,
     surface_hint,
 )
-from selfgraph.extraction.chunking import chunk_text, count_tokens
+from selfgraph.extraction.chunking import chunk_markdown, chunk_text, count_tokens
 from selfgraph.extraction.extractor import (
     LLMExtractor,
     _DecOut,
@@ -1387,6 +1394,32 @@ EXPORT_LATER = {
         {"from_entity": "person:dee", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"},
     ],
 }
+SUGGEST_FACTS = {
+    "entities": [
+        {"type": "person", "name": "Ann", "properties": {"age": 30, "born": "1990-01-02", "tags": ["a"], "é": 1}},
+        {"type": "Person", "name": "Bob", "properties": {"age": 30.5, "born": "long ago", "tags": {"k": True}}},
+        {"type": "Person", "name": "Cy", "properties": {"age": 41, "born": "1985-03-04", "active": True, "nick": None}},
+        {"type": "org", "name": "Acme", "properties": {"founded": "2001-02-03T04:05:06Z"}},
+        {"type": "Widget", "name": "W"},
+    ],
+    "relations": [
+        {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "org:acme", "properties": {"since": 2020}},
+        {"from_entity": "person:cy", "type": "WORKS_AT", "to_entity": "org:acme", "properties": {"since": 2021.5}},
+        {"from_entity": "person:bob", "type": "KNOWS", "to_entity": "ghost:x"},
+        {"from_entity": "widget:w", "type": "PART_OF", "to_entity": "org:acme"},
+    ],
+}
+SUGGEST_SCHEMA = {
+    "entities": [
+        {"name": "Agent", "properties": [{"name": "born", "type": "datetime"}]},
+        {"name": "Person", "parent": "Agent", "aliases": ["human"], "properties": [{"name": "age", "type": "float"}]},
+        {"name": "Company", "aliases": ["org"]},
+    ],
+    "relations": [
+        {"type": "WORKS_AT", "from": {"types": ["Agent"]}, "to": {"types": ["org"]}, "properties": [{"name": "since"}]},
+        {"type": "part of", "from": {"types": ["human"]}},
+    ],
+}
 
 ZOE = ids.entity_id("Person", "Zoë Ångström")
 
@@ -2660,6 +2693,14 @@ async def write(graph):
     sync_again = await synced.insert.sync(folder)
     sync_edit = await synced.insert.sync({"a.md": "Alice works at Acme.", "c.md": None}, remove_missing=True)
     out["sync"] = to_jsonable({"first": sync_first, "again": sync_again, "edit": sync_edit})
+    synced1 = sync_first.sources[0].result
+    out["span_attributes"] = [
+        sync_attributes(sync_edit),
+        insert_attributes(synced1),
+        retrieve_attributes(await synced.retrieve("Alice")),
+        neighbors_attributes(await synced.neighbors(synced1.entities[0].id)),
+        path_attributes(await synced.find_path(synced1.entities[0].id, synced1.entities[-1].id)),
+    ]
     await graph.insert.facts(
         {"entities": [{"type": "Database", "name": "HydraDB"}, {"type": "Company", "name": "Acme, Inc."}]},
         source_id="follow-up",
@@ -2671,6 +2712,7 @@ async def write(graph):
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
     out["entity_lookup"] = await entity_lookup(graph)
+    out["rename_type"] = await renamed_types(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
@@ -2693,6 +2735,7 @@ async def write(graph):
     out["retrieval_property_order"] = (await property_order.retrieve("Ada")).context
     out["vault_names"] = await vault_names(graph)
     out["export_facts"] = await export_round_trip(graph)
+    out["suggest_schema"] = await suggested_schemas(graph)
     try:
         await graph.insert.facts(
             {
@@ -2902,6 +2945,7 @@ async def write(graph):
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["placeholders"] = await placeholders(graph)
+    out["markdown_chunking"] = await markdown_chunking(graph)
     out["namespaces"] = await namespace_list(graph)
     return out
 
@@ -2940,6 +2984,36 @@ PLACEHOLDER_FACTS = {
     "preferences": [{"subject_entity": "person:jane-doe", "key": "editor", "value_entity": "tool:vim--9"}],
     "decisions": [{"title": "Pick", "actor_entity": "person:jane-doe", "alternative_entities": ["tool:emacs"]}],
 }
+
+
+MARKDOWN_DOC = (
+    "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n"
+    "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \U0001f680 text\n# Other\nlast"
+)
+
+
+async def markdown_chunking(graph):
+    """Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the chunks, the stored chunk nodes, the plain and numbered context, and the error for an unknown
+        chunking.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_markdown")
+    sv = (await g.insert.text(MARKDOWN_DOC, source_id="guide", chunking="markdown")).source_version
+    chunks = chunk_markdown(MARKDOWN_DOC, max_tokens=8, overlap_tokens=2)
+    numbered = await g.retrieve("Ann widget install", numbered=True)
+    return to_jsonable(
+        {
+            "chunks": [[c.index, c.text, c.start_offset, c.end_offset, c.section] for c in chunks],
+            "stored": await g.store.child_nodes(
+                g.namespace, "SourceVersion", sv, "HAS_CHUNK", "Chunk", order_by="index"
+            ),
+            "context": (await g.retrieve("Ann widget install")).context,
+            "numbered": [numbered.context, numbered.evidence],
+            "unknown": await error_of(g.insert.sync({"guide": MARKDOWN_DOC}, chunking="words")),
+        }
+    )
 
 
 async def placeholders(graph):
@@ -3687,6 +3761,63 @@ async def navigation(graph):
     )
 
 
+async def renamed_types(graph):
+    """Rename an entity type that relation versions, a preference, a decision, evidence, and a merge reference.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): the plan, the result, the stored records after it, and the errors.
+    """
+    ns = f"{graph.namespace}_rename"
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}],
+    }
+    g = SelfGraph(store=graph.store, namespace=ns, schema=schema, contradiction="supersede")
+    await g.insert.facts(
+        {
+            "entities": [
+                {"type": t, "name": n} for t, n in (("Person", "Ann"), ("Company", "Acme"), ("Company", "Globex"))
+            ]
+        }
+    )
+    first = await g.relations.create(
+        "person:ann",
+        "WORKS_AT",
+        "company:acme",
+        evidence=[EvidenceInput(source_id="s1", quote="Ann")],
+        event_time="2020-01-01T00:00:00Z",
+    )
+    await g.relations.update(first.id, set_properties={"role": "dev"})
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2024-01-01T00:00:00Z")
+    await g.preferences.create("person:ann", "employer", "company:globex", about_entity="company:acme")
+    await g.decisions.create(
+        "Join", steps=[first.id], actor_entity="company:acme", alternative_entities=["company:globex"]
+    )
+    await g.entities.create("Acme Corp", "Company", id="company:acme-corp")
+    await g.entities.merge("company:acme", "company:acme-corp")
+    await g.entities.create("Ann", "Employer")
+    plan = await g.maintenance.rename_type("company", "Employer")
+    done = await g.maintenance.rename_type("company", "Employer", dry_run=False)
+    return to_jsonable(
+        {
+            "plan": plan,
+            "done": done,
+            "edges": [
+                await graph.store.match_edges(ns, from_label=label) for label in ("Entity", "Profile", "DecisionTrace")
+            ],
+            "nodes": [
+                await graph.store.match_nodes(ns, label)
+                for label in ("Entity", "Evidence", "EntityMerge", "DecisionStep")
+            ],
+            "errors": [
+                await error_of(g.maintenance.rename_type("Person", "Employer", dry_run=False)),
+                await error_of(g.maintenance.rename_type("Person", "Relation")),
+                await error_of(g.maintenance.rename_type("Person", " ")),
+            ],
+        }
+    )
+
+
 async def duplicate_groups(graph):
     """Find duplicate entities by external id, alias, and similarity, with type, schema, threshold, and limit.
 
@@ -3961,6 +4092,31 @@ async def export_round_trip(graph):
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
     return {"first": first, "second": await back.export_facts()}
+
+
+async def suggested_schemas(graph):
+    """Suggest schemas from case-split types, mixed values, a placeholder, and a schema to extend, and bad options.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each suggestion and each error's fields.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_suggest")
+    await g.insert.facts(SUGGEST_FACTS, placeholders=True)
+    extended = SelfGraph(store=graph.store, namespace=g.namespace, schema=SUGGEST_SCHEMA)
+    return to_jsonable(
+        {
+            "plain": await g.suggest_schema(),
+            "min_count": await g.suggest_schema(min_count=2),
+            "extend": await extended.suggest_schema(extend=True),
+            "neo4j": (await extended.suggest_schema()).to_neo4j_ontology(),
+            "errors": [
+                await error_of(g.suggest_schema(extend=True)),
+                await error_of(g.suggest_schema(min_count=0)),
+                await error_of(g.suggest_schema(min_count="2")),
+                await error_of(g.suggest_schema(extend="yes")),
+            ],
+        }
+    )
 
 
 async def vault_names(graph):

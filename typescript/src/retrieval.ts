@@ -919,13 +919,13 @@ export function quotable(version: Props | undefined, asOf: ops.AsOf | null): boo
  * @param store (GraphPrimitives): the graph store.
  * @param ns (string): the namespace.
  * @param versions (string[]): the source version ids.
- * @return (Map<string, Array<[string, string]>>): each source version's chunk texts with their chunk ids, in chunk order.
+ * @return (Map<string, Array<[string, string, string]>>): each source version's chunk sections, texts, and chunk ids, in chunk order.
  */
 async function chunkTexts(
   store: GraphPrimitives,
   ns: string,
   versions: string[],
-): Promise<Map<string, Array<[string, string]>>> {
+): Promise<Map<string, Array<[string, string, string]>>> {
   const edges = await ops.edgesAt(
     store,
     ns,
@@ -939,20 +939,22 @@ async function chunkTexts(
     L_CHUNK,
     edges.map((edge) => edge.to_id),
   );
-  const ordered = new Map<string, Array<[number, string, string]>>(versions.map((sv) => [sv, []]));
+  const ordered = new Map<string, Array<[number, string, string, string]>>(versions.map((sv) => [sv, []]));
   for (const edge of edges) {
     const chunk = chunks.get(edge.to_id)!;
     const text = typeof chunk.text === "string" ? pyStrip(chunk.text) : "";
-    if (text) ordered.get(edge.from_id)!.push([Math.trunc(Number(chunk.index)), text, edge.to_id]);
+    const section = typeof chunk.section === "string" ? chunk.section : "";
+    if (text) ordered.get(edge.from_id)!.push([Math.trunc(Number(chunk.index)), section, text, edge.to_id]);
   }
-  const pairs = (found: Array<[number, string, string]>) => found.sort((a, b) => a[0] - b[0]).map(([, ...p]) => p);
-  return new Map([...ordered].map(([sv, found]) => [sv, pairs(found)]));
+  const triples = (found: Array<[number, string, string, string]>) =>
+    found.sort((a, b) => a[0] - b[0]).map(([, ...p]) => p);
+  return new Map([...ordered].map(([sv, found]) => [sv, triples(found)]));
 }
 
 /**
  * Gather the most query-relevant source passages behind the retrieved entities.
  *
- * Every usable source version of every entity is scored, so a passage is never cut before it is ranked. Chunk texts are read a batch of versions at a time, and only the best MAX_PASSAGES distinct ones are kept between batches. A passage ranks by the query tokens it holds, then by the closeness of the nearest entity that cites its version, then by first read.
+ * Every usable source version of every entity is scored, so a passage is never cut before it is ranked. Chunk texts are read a batch of versions at a time, and only the best MAX_PASSAGES distinct ones are kept between batches. A passage ranks by the query tokens it and its section hold, then by the closeness of the nearest entity that cites its version, then by first read. A passage with a section starts with a "[section: ...]" line.
  *
  * @param store (GraphPrimitives): the open graph store to read.
  * @param ns (string): the namespace to read.
@@ -1009,10 +1011,11 @@ export async function collectPassages(
   let order = 0;
   for (const batch of ops.batches([...svDist.keys()])) {
     for (const [sv, texts] of await chunkTexts(store, ns, batch)) {
-      for (const [text, cid] of texts) {
+      for (const [section, text, cid] of texts) {
         let score = 0;
-        for (const t of stemSet(tokens(text))) if (terms.has(t)) score++;
-        if (score > 0 && !best.has(text)) best.set(text, [-score, svDist.get(sv)!, order++, cid]);
+        for (const t of stemSet(tokens(`${section}\n${text}`))) if (terms.has(t)) score++;
+        const passage = section ? `[section: ${section}]\n${text}` : text;
+        if (score > 0 && !best.has(passage)) best.set(passage, [-score, svDist.get(sv)!, order++, cid]);
       }
     }
     if (best.size > MAX_PASSAGES) best = new Map([...best].sort(byRank).slice(0, MAX_PASSAGES));
