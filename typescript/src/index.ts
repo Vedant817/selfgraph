@@ -100,6 +100,7 @@ export {
   type ReadinessCounts,
   type Relation,
   RelationInput,
+  type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
   type SourceDiff,

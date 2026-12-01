@@ -1,8 +1,18 @@
-import { ValidationError } from "./errors.js";
-import { normalizeRelType } from "./ids.js";
+import { ConflictError, ValidationError } from "./errors.js";
+import { decisionId, evidenceId, normalizeRelType, preferenceId, profileId, relationId, slug } from "./ids.js";
 import { comparePy, deepEqual, pyRepr } from "./internal/py.js";
-import { epochMicros, toIso } from "./internal/time.js";
-import { EDGE_TYPES, L_ENTITY, L_EVIDENCE, L_MERGE, L_SOURCE } from "./labels.js";
+import { epochMicros, fromIso, toIso } from "./internal/time.js";
+import {
+  EDGE_TYPES,
+  L_ENTITY,
+  L_EVIDENCE,
+  L_MERGE,
+  L_PROFILE,
+  L_SOURCE,
+  L_TRACE,
+  preferenceStanceOf,
+  R_CONSIDERED,
+} from "./labels.js";
 import type {
   DecisionTrace,
   DedupeGroup,
@@ -14,9 +24,10 @@ import type {
   Preference,
   ReadinessCounts,
   Relation,
+  RenameTypeResult,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type { EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
+import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { canonicalEntityType, canonicalRelationType, type ParsedSchema, relationIndex } from "./schema.js";
 import { decodeEntity, decodeEvidence, encodeEntityProps, relevanceProps } from "./serde.js";
 
@@ -280,7 +291,7 @@ export async function mergeRelations(
     counts.deleted_relation_versions += versionsLost[rid];
     await ops.deleteEvidence(runner, ns, rid);
   }
-  await ops.repointRetired(runner, ns, gone, survivor);
+  await ops.repointRetired(runner, ns, gone, new Map(rids.map((rid) => [rid, survivor])));
   const group: DedupeGroup = {
     from_entity: ends[0],
     type: ends[1],
@@ -414,6 +425,189 @@ export async function pruneRelations(
   }
   const counts = await ops.deleteRelations(runner, ns, doomed, caps);
   return { counts, entity_ids: [], relation_ids: doomed, certified, merge_ids: [] };
+}
+
+/**
+ * Move the evidence of entities or relations that changed id onto their new ids, rederiving each evidence id.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param moved (ReadonlyMap<string, string>): each old target id to its new id.
+ */
+async function moveEvidence(runner: GraphPrimitives, ns: string, moved: ReadonlyMap<string, string>): Promise<void> {
+  const changed = [...moved].filter(([k, v]) => k !== v).map(([k]) => k);
+  const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", changed);
+  const fresh: NodeRow[] = rows.map((row) => {
+    const target = moved.get(row.target_id as string)!;
+    const evid = evidenceId(target, decodeEvidence(row));
+    return [evid, { ...row, id: evid, target_id: target }];
+  });
+  await runner.upsertNodes(ns, L_EVIDENCE, fresh);
+  const old = rows.map((row) => row.id as string);
+  await runner.deleteNodes(ns, L_EVIDENCE, old);
+}
+
+/**
+ * The id each relation takes when its endpoints or type change: derived again when it was derived, else kept.
+ *
+ * @param edges (readonly EdgeRow[]): the relation versions that move.
+ * @param ends (ReadonlyMap<string, string>): each entity id that changes to its new id.
+ * @param rtype (string | null): the new relation type, or null to keep each one's type.
+ * @return (Map<string, string>): each relation id to its new id.
+ */
+function relationIds(edges: readonly EdgeRow[], ends: ReadonlyMap<string, string>, rtype: string | null) {
+  const moved = new Map<string, string>();
+  for (const e of edges) {
+    const [rid, f, t] = [e.props.id as string, e.from_id, e.to_id];
+    const derived = rid === relationId(f, e.type, t);
+    moved.set(rid, derived ? relationId(ends.get(f) ?? f, rtype ?? e.type, ends.get(t) ?? t) : rid);
+  }
+  return moved;
+}
+
+/**
+ * Rewrite every version of some relations onto new endpoints or a new type, keeping their history and evidence.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param edges (readonly EdgeRow[]): every version of the relations that move.
+ * @param ends (ReadonlyMap<string, string>): each entity id that changes to its new id.
+ * @param rtype (string | null): the new relation type, or null to keep each one's type.
+ * @return (Map<string, string>): each moved relation id to its new id.
+ */
+export async function moveRelations(
+  runner: GraphPrimitives,
+  ns: string,
+  edges: readonly EdgeRow[],
+  ends: ReadonlyMap<string, string>,
+  rtype: string | null = null,
+): Promise<Map<string, string>> {
+  const moved = relationIds(edges, ends, rtype);
+  const rows: EdgeWrite[] = edges.map((e) => {
+    const by = (e.props.invalidated_by ?? null) as string | null;
+    const props = { ...e.props, id: moved.get(e.props.id as string)!, invalidated_by: moved.get(by!) ?? by };
+    return [rtype ?? e.type, ends.get(e.from_id) ?? e.from_id, ends.get(e.to_id) ?? e.to_id, props];
+  });
+  ops.precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
+  for (const rid of moved.keys()) await runner.deleteEdges(ns, rid);
+  await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
+  await ops.repointRetired(runner, ns, edges, moved);
+  await moveEvidence(runner, ns, moved);
+  return moved;
+}
+
+/**
+ * Give every entity of one type a new type and id, and move everything that references it to the new id.
+ *
+ * An entity keeps the name part of its id under the new type's prefix. Its relations keep every version, and a relation, preference, or decision id derived from it is derived again. Evidence, profiles, decision steps, and the survivor of merge records follow. Nothing is written when a new id is already stored.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param old (string): the type to rename, ignoring letter case.
+ * @param type (string): the new type, already validated.
+ * @param apply (boolean): write the rename; false only plans it.
+ * @return (RenameTypeResult): what moves, and the new ids already stored; throws ConflictError on apply when any is.
+ */
+export async function renameEntityType(
+  runner: GraphPrimitives,
+  ns: string,
+  old: string,
+  type: string,
+  apply: boolean,
+): Promise<RenameTypeResult> {
+  const key = ops.entityTypeKey(old);
+  const entities = (await scanEntities(runner, ns)).filter((e) => ops.entityTypeKey(e.type) === key);
+  await ops.lockNodes(runner, ns, L_ENTITY, apply ? entities.map((e) => e.id) : []);
+  const renamed = entities.map((e) => [e.id, `${slug(type)}:${e.id.slice(e.id.indexOf(":") + 1)}`] as const);
+  for (const [, nid] of renamed) ops.requireIdSize("entity", nid);
+  const moved = new Map(renamed.filter(([eid, nid]) => eid !== nid));
+  const eids = [...moved.keys()];
+  const swap = <T extends string | null>(eid: T): T => (moved.get(eid as string) as T) ?? eid;
+  const found = new Map<string, EdgeRow>();
+  for (const side of ["from_in", "to_in"] as const) {
+    for (const e of await ops.edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, eids)) {
+      if (ops.isRelationType(e.type)) found.set(`${e.props.id}\u0000${e.props.revision}`, e);
+    }
+  }
+  const edges = [...found.values()];
+  const profiles = eids.map(profileId);
+  const touched = new Set([...profiles, ...eids]);
+  const prefs = (await ops.allEdges(runner, ns, { from_label: L_PROFILE, to_label: L_ENTITY })).filter((e) =>
+    [e.from_id, e.to_id, e.props.about_entity].some((id) => touched.has(id as string)),
+  );
+  let rids = relationIds(edges, moved, null);
+  const considered = await ops.edgesAt(
+    runner,
+    ns,
+    { from_label: L_TRACE, to_label: L_ENTITY, type: R_CONSIDERED },
+    "to_in",
+    eids,
+  );
+  const tids = new Set([
+    ...(await ops.tracesTouchingEntities(runner, ns, eids)).keys(),
+    ...(
+      await ops.tracesTouchingRelations(
+        runner,
+        ns,
+        [...rids].filter(([r, n]) => r !== n).map(([r]) => r),
+      )
+    ).keys(),
+    ...considered.map((e) => e.from_id),
+  ]);
+  const result: RenameTypeResult = {
+    dry_run: !apply,
+    old: ops.cleanText(old),
+    new: type,
+    entities: entities.length,
+    relations: rids.size,
+    preferences: new Set(prefs.map((e) => e.props.id)).size,
+    decisions: tids.size,
+    conflicts: [...(await ops.nodesById(runner, ns, L_ENTITY, [...moved.values()])).keys()].sort(comparePy),
+    warnings: [],
+  };
+  if (!apply) return result;
+  if (result.conflicts.length) throw new ConflictError("Entity", result.conflicts[0]!);
+  for (const e of entities) if (!moved.has(e.id)) await runner.removeNodeLabel(ns, L_ENTITY, e.id, e.type);
+  const rows: NodeRow[] = entities.map((e) => [swap(e.id), encodeEntityProps({ ...e, ns, id: swap(e.id), type })]);
+  ops.precheckNodes(runner, ns, L_ENTITY, rows);
+  await runner.upsertNodes(ns, L_ENTITY, rows, { extra_label: type });
+  rids = await moveRelations(runner, ns, edges, moved);
+  await moveEvidence(runner, ns, moved);
+  for (const row of (await ops.nodesById(runner, ns, L_PROFILE, profiles)).values()) {
+    await ops.ensureProfile(runner, ns, swap(row.subject_entity as string), fromIso(row.created_at)!);
+  }
+  const pids = new Map<string, string>();
+  const links: EdgeWrite[] = prefs.map((e) => {
+    const p = e.props as { id: string; subject_entity: string; key: string; about_entity?: string | null };
+    const [stance, subject, value] = [preferenceStanceOf(e.type)!, swap(p.subject_entity), swap(e.to_id)];
+    const derived = p.id === preferenceId(p.subject_entity, stance, p.key, e.to_id);
+    pids.set(p.id, derived ? preferenceId(subject, stance, p.key, value) : p.id);
+    const props = { ...p, id: pids.get(p.id)!, subject_entity: subject, about_entity: swap(p.about_entity ?? null) };
+    return [e.type, profileId(subject), value, props];
+  });
+  for (const pid of pids.keys()) await runner.deleteEdges(ns, pid);
+  await runner.createEdges(ns, L_PROFILE, L_ENTITY, links);
+  for (const d of await ops.getTraces(runner, ns, [...tids].sort(comparePy))) {
+    const derived = d.id === decisionId(d.actor_entity, d.title);
+    await ops.deleteTraceQuietly(runner, ns, d.id);
+    await ops.upsertTrace(runner, ns, {
+      ...d,
+      tid: derived ? decisionId(swap(d.actor_entity), d.title) : d.id,
+      step_rel_ids: d.steps.map((s) => rids.get(s.relation_id) ?? s.relation_id),
+      actor_entity: swap(d.actor_entity),
+      outcome_entity: swap(d.outcome_entity),
+      alternative_entities: d.alternative_entities.map(swap),
+    });
+  }
+  const merges = await ops.nodesWhere(runner, ns, L_MERGE, "survivor_id", eids);
+  await runner.upsertNodes(
+    ns,
+    L_MERGE,
+    merges.map((m) => [m.id as string, { ...m, survivor_id: swap(m.survivor_id as string) }]),
+  );
+  await runner.deleteNodes(ns, L_PROFILE, profiles);
+  await runner.deleteNodes(ns, L_ENTITY, eids);
+  return result;
 }
 
 /**

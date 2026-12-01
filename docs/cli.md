@@ -90,7 +90,7 @@ settings from the environment are ignored silently.
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
-| `maintenance` | `decay`, `prune`, `dedupe-relations`, `duplicate-entities`. The first three print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
+| `maintenance` | `decay`, `prune`, `dedupe-relations`, `rename-type OLD NEW`, `duplicate-entities`. The first four print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
 
 An unknown command fails with exit code 2.
 
@@ -387,7 +387,7 @@ methods (`runCypher`) and options in a trailing object
 | `actor_entity=`, `outcome_entity=`, `alternative_entities=[...]` | `--actor`, `--outcome`, `--alternative` (repeatable) | same names |
 | `event_time=` | `--event-time` | `event_time` |
 | `run_cypher(query, params)` | `query CYPHER --param KEY=VALUE` | `run_cypher` `query`, `params` (read-only) |
-| `maintenance.decay`, `prune`, `dedupe_relations(dry_run=True)` | `maintenance decay`, `prune`, `dedupe-relations`, `--apply` to write | `maintenance_*` with `dry_run: false` to write |
+| `maintenance.decay`, `prune`, `dedupe_relations`, `rename_type(dry_run=True)` | `maintenance decay`, `prune`, `dedupe-relations`, `rename-type`, `--apply` to write | `maintenance_*` with `dry_run: false` to write |
 | `maintenance.duplicate_entities(type=, threshold=, limit=)` | `maintenance duplicate-entities --type T --threshold X --limit N` | `maintenance_duplicate_entities` same names |
 
 Watch the property argument: `entities.update` and `preferences.update` take

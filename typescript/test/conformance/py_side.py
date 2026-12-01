@@ -2671,6 +2671,7 @@ async def write(graph):
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
     out["entity_lookup"] = await entity_lookup(graph)
+    out["rename_type"] = await renamed_types(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
@@ -3639,6 +3640,63 @@ async def navigation(graph):
                 await error_of(g.neighbors("thing:a", types=[])),
                 await error_of(g.neighbors("thing:a", limit=0)),
                 await error_of(g.neighbors("nocolon")),
+            ],
+        }
+    )
+
+
+async def renamed_types(graph):
+    """Rename an entity type that relation versions, a preference, a decision, evidence, and a merge reference.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds separate namespaces for this case.
+    @return (dict): the plan, the result, the stored records after it, and the errors.
+    """
+    ns = f"{graph.namespace}_rename"
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}],
+    }
+    g = SelfGraph(store=graph.store, namespace=ns, schema=schema, contradiction="supersede")
+    await g.insert.facts(
+        {
+            "entities": [
+                {"type": t, "name": n} for t, n in (("Person", "Ann"), ("Company", "Acme"), ("Company", "Globex"))
+            ]
+        }
+    )
+    first = await g.relations.create(
+        "person:ann",
+        "WORKS_AT",
+        "company:acme",
+        evidence=[EvidenceInput(source_id="s1", quote="Ann")],
+        event_time="2020-01-01T00:00:00Z",
+    )
+    await g.relations.update(first.id, set_properties={"role": "dev"})
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2024-01-01T00:00:00Z")
+    await g.preferences.create("person:ann", "employer", "company:globex", about_entity="company:acme")
+    await g.decisions.create(
+        "Join", steps=[first.id], actor_entity="company:acme", alternative_entities=["company:globex"]
+    )
+    await g.entities.create("Acme Corp", "Company", id="company:acme-corp")
+    await g.entities.merge("company:acme", "company:acme-corp")
+    await g.entities.create("Ann", "Employer")
+    plan = await g.maintenance.rename_type("company", "Employer")
+    done = await g.maintenance.rename_type("company", "Employer", dry_run=False)
+    return to_jsonable(
+        {
+            "plan": plan,
+            "done": done,
+            "edges": [
+                await graph.store.match_edges(ns, from_label=label) for label in ("Entity", "Profile", "DecisionTrace")
+            ],
+            "nodes": [
+                await graph.store.match_nodes(ns, label)
+                for label in ("Entity", "Evidence", "EntityMerge", "DecisionStep")
+            ],
+            "errors": [
+                await error_of(g.maintenance.rename_type("Person", "Employer", dry_run=False)),
+                await error_of(g.maintenance.rename_type("Person", "Relation")),
+                await error_of(g.maintenance.rename_type("Person", " ")),
             ],
         }
     )

@@ -7,6 +7,7 @@ from typing import Any
 
 from .. import _maintenance as _m
 from .. import _ops, resolution
+from .. import ids as _ids
 from .._serde import aware, json_iso, to_iso
 from .._serde import now as _now
 from ..errors import DECAY_HINT, ValidationError
@@ -18,8 +19,10 @@ from ..models import (
     DeleteResult,
     DuplicateEntityGroup,
     Entity,
+    InsertWarning,
     PruneResult,
     Relation,
+    RenameTypeResult,
     check_options,
 )
 from ..schema import canonical_entity_type, canonical_relation_type
@@ -343,3 +346,41 @@ class Maintenance(Resource):
             limit=int(limit),
             schema=self._c.schema,
         )
+
+    async def rename_type(self, old: str, new: str, *, dry_run: bool = True, **options: Any) -> RenameTypeResult:
+        """Rename an entity type across stored data, moving each entity to the new type and id.
+
+        Every entity of type old, ignoring letter case and placeholders included, takes type new and the id
+        new:<name part>. Its relations move with every version, relation, preference, and decision ids derived from it
+        are derived again, and its evidence, profile, decision links, and the merge records it survived follow. A new
+        id that is already stored is a conflict: a dry run lists it, and an apply raises ConflictError before writing.
+        With a schema, a type it does not declare gives an unknown_entity_type warning, or fails in strict mode.
+
+        @param old (str): the entity type to rename.
+        @param new (str): the new entity type; with a schema, an alias becomes its type name.
+        @param dry_run (bool): count what would move without moving it; True by default.
+        @return (RenameTypeResult): the entities, relations, preferences, and decisions that move, the conflicting
+            ids, and schema warnings.
+        """
+        check_options("maintenance.renameType", options, ["dry_run"])
+        _ops._require_text("old type", old)
+        _ops._require_text("new type", new)
+        _ops._require_bool("dry_run", dry_run)
+        schema = self._c.schema
+        new = canonical_entity_type(_ops._clean_text(new), schema)
+        _ops._validate_entity_identity(_ids.entity_id(new, new), new, new)
+        warnings = []
+        if schema is not None and self._c._schema_mode != "off" and new not in {t.name for t in schema.entities}:
+            message = f"entity type {new!r} is not in the schema"
+            if self._c._schema_mode == "strict":
+                raise ValidationError(message, code="schema_violation", field="new")
+            warnings.append(InsertWarning(code="unknown_entity_type", message=message))
+        if dry_run:
+            result = await _m.rename_entity_type(await self._c._reader(), self._c.namespace, old, new, False)
+        else:
+            result = await self._c._write(_m.rename_entity_type, old, new, True)
+            _log.info(
+                "renamed %d entities of type %r to %r in namespace %r", result.entities, old, new, self._c.namespace
+            )
+        result.warnings = warnings
+        return result
