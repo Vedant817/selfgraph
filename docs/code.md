@@ -84,12 +84,21 @@ what the parser recovered, and each error line is reported as a notice.
 | `CONTAINS` | a file, or the declaration a declaration is nested in | the declaration | `line` |
 | `USES_MODULE` | a file | a module it imports | `lines` |
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
+| `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
+| `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
 that type: `func (s *Store) Read()` is `Store.Read`. Lines and columns count
 from 1, and columns count characters. JavaScript and TypeScript share the module
 language `javascript`, and C and C++ share `c`.
+
+A call is linked to a declaration only when the scopes around it determine the
+target: a plain name such as `helper()` resolves to the nearest declaration of
+that name in an enclosing scope, and `resolution` is `scope`. A name bound to a
+variable or parameter in a nearer scope, a name declared nowhere in the file, and
+a call through a receiver such as `service.save()` stay call sites only. Every
+call keeps its `CALL_SITE` either way.
 
 ## Ids
 

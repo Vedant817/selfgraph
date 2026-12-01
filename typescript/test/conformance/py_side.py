@@ -1173,17 +1173,19 @@ def code_facts():
 
 
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
+RESOLVE_FIXTURE = CODE_FIXTURE + "-resolve"
 
 
-async def code_graph(graph):
-    """Index the code fixture twice and read back both results, the languages, every entity, and every relation with
+async def code_graph(graph, fixture=CODE_FIXTURE):
+    """Index a code fixture twice and read back both results, the languages, every entity, and every relation with
     evidence.
 
     @param graph (SelfGraph): the graph, in a fresh namespace.
+    @param fixture (str): the fixture folder.
     @return (dict): the index result, the second run's result, the languages it parsed, and the stored graph.
     """
-    result = await graph.code.index(CODE_FIXTURE)
-    second = await graph.code.index(CODE_FIXTURE)
+    result = await graph.code.index(fixture)
+    second = await graph.code.index(fixture)
     entities = sorted([e async for e in graph.entities.iterate()], key=lambda e: e.id)
     rows = []
     for r in sorted([r async for r in graph.relations.iterate()], key=lambda r: r.id):
@@ -4546,6 +4548,8 @@ async def main():
             result = await unmerge(graph)
         elif cmd == "code":
             result = await code_graph(graph)
+        elif cmd == "code_resolve":
+            result = await code_graph(graph, RESOLVE_FIXTURE)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:

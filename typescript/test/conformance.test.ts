@@ -26,6 +26,7 @@ import {
   kuzuStatements,
   kuzuValues,
   pinnedUnicode,
+  RESOLVE_FIXTURE,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
   supersede,
@@ -53,6 +54,7 @@ function py(
     | "code_parse"
     | "code_facts"
     | "code"
+    | "code_resolve"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -292,6 +294,17 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
     expect([fromTs.entities.length, fromTs.languages.length]).toEqual([178, 18]);
     expect([...new Set(fromTs.second.files.map((f) => f.status))]).toEqual(["unchanged"]);
+  });
+
+  it.skipIf(!live.get("kuzu"))("kuzu: both languages resolve scoped calls into the same graph", async () => {
+    const fromTs = (await ts("kuzu", uniqueNs("conf_resolve_ts"), (g) => codeGraph(g, RESOLVE_FIXTURE))) as {
+      relations: [string, string, string, string, { resolution?: string }][];
+    };
+    expect(fromTs).toEqual(py("code_resolve", "kuzu", uniqueNs("conf_resolve_py")));
+    expect(fromTs.relations.filter((r) => r[4].resolution).map((r) => [r[2], r[4].resolution])).toEqual([
+      ["CALLS", "scope"],
+      ["CONSTRUCTS", "scope"],
+    ]);
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {
