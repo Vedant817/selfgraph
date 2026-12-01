@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ._diagram import neighbors_dot, neighbors_mermaid
+from .citations import check_citations
 from .client import SelfGraph
 from .errors import (
     ConflictError,
@@ -22,11 +23,13 @@ from .models import (
     AnswerabilityReport,
     Certification,
     CertificationInput,
+    CitationReport,
     CodeFile,
     CodeIndexResult,
     CodeLimits,
     CodeNotice,
     CodeSkip,
+    ContextEvidence,
     CypherResult,
     DecayResult,
     DecisionStep,
@@ -75,6 +78,7 @@ from .models import (
     TermCoverage,
     TimelineEvent,
     UnmergeResult,
+    UnsupportedSentence,
 )
 from .protocols import Embedder, Extractor, GraphStore, LLMClient
 from .resolution import DefaultResolver, EntityResolver, LLMResolver, ResolutionDecision, ResolverMode
@@ -175,6 +179,10 @@ __all__ = [
     "neighbors_dot",
     "AnswerabilityReport",
     "TermCoverage",
+    "ContextEvidence",
+    "CitationReport",
+    "UnsupportedSentence",
+    "check_citations",
     "Readiness",
     "LintIssue",
     "NamespaceInfo",

@@ -11,6 +11,7 @@ import {
   Command as Program,
 } from "@commander-js/extra-typings";
 
+import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
@@ -1471,6 +1472,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .option("--skip-hubs", "do not walk through entities with 50 or more relations")
     .option("--context-only", "print only the context text, not the JSON result")
+    .option("--numbered", "number each context record and list them in evidence")
     .action((words, o, cmd) =>
       emit(cmd, async (g) => {
         const result = await g.retrieve(words.length ? words.join(" ") : null, {
@@ -1484,10 +1486,17 @@ export function buildParser(): Command<[], GlobalOptions> {
           known_at: o.knownAt,
           seeds: o.seeds,
           skip_hubs: o.skipHubs === true,
+          numbered: o.numbered === true,
         });
         return o.contextOnly ? new Text(result.context) : result;
       }),
     );
+  program
+    .command("check-citations")
+    .description("check an answer's [n] citations against retrieve --numbered evidence")
+    .argument("<ANSWER_FILE>", "the answer text file, or - for stdin")
+    .requiredOption("--evidence <file>", "the JSON that retrieve --numbered printed")
+    .action((file, o) => writeOut(`${dumps(checkCitations(readText(file), readJson(o.evidence)))}\n`));
   program
     .command("neighbors <id>")
     .description("list the entities within --depth hops of an entity, nearest first")
