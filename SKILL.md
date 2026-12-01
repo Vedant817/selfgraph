@@ -219,6 +219,8 @@ path = await graph.find_path("person:ann", "company:globex")  # one shortest pat
 
 Use these instead of `retrieve` when you already hold an entity id (from `entities.find`, a `retrieve` seed, or a previous result) and need its surroundings or a connection, not context for a question. `neighbors` takes `depth` (1 to 4), `direction` (`"out"`: what it points at, `"in"`: what points at it, `"both"`), `types`, and `limit`; the result has `start`, `neighbors` (`{entity, distance}`, ordered by distance then id), the `relations` walked, and `truncated`. `find_path` takes `max_depth` (1 to 4), `direction` (default `"both"`, since extracted relations point either way), and `types`; its `steps` are `{relation, direction, entity}`, and ties go to the lowest ids. Both walk current relations, take `as_of` and `known_at` like `retrieve`, skip deleted entities, and raise `NotFoundError` for a missing start or end. CLI: `selfgraph neighbors ID`, `selfgraph path FROM TO`; MCP: `neighbors`, `find_path`.
 
+To show a walk to a person, `neighbors_mermaid(result)` or `neighbors_dot(result)` (TypeScript `neighborsMermaid`, `neighborsDot`) renders a neighbors or path result as a Mermaid or DOT diagram; CLI: `--format mermaid|dot` on `neighbors` and `path`.
+
 ## Maintenance (explicit, never automatic)
 
 ```python

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ._diagram import neighbors_dot, neighbors_mermaid
 from .client import SelfGraph
 from .errors import (
     ConflictError,
@@ -165,6 +166,8 @@ __all__ = [
     "Neighbor",
     "PathResult",
     "PathStep",
+    "neighbors_mermaid",
+    "neighbors_dot",
     "AnswerabilityReport",
     "TermCoverage",
     "Readiness",

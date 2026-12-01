@@ -39,6 +39,8 @@ import {
   KuzuStore,
   Neo4jStore,
   NotFoundError,
+  neighborsDot,
+  neighborsMermaid,
   SelfGraph,
   SelfGraphError,
   toJsonable,
@@ -2870,6 +2872,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
+  out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.entity_lookup = await entityLookup(graph);
   out.duplicate_entities = await duplicateGroups(graph);
@@ -3437,6 +3440,36 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.neighbors("nocolon")),
     ],
   });
+}
+
+/**
+ * Render neighbors and paths with special characters, astral and private-use ids, and a newline as Mermaid and DOT.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<string[][]>): each walk's Mermaid and DOT text.
+ */
+async function diagrams(graph: SelfGraph): Promise<string[][]> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_diagram` });
+  const bmp = `thing:${String.fromCodePoint(0xe000)}`;
+  const astral = `thing:${String.fromCodePoint(0x10000)}`;
+  await g.insert.facts({
+    entities: [
+      { id: "thing:ada", type: "Thing", name: 'Ada "the" [Countess]' },
+      { id: bmp, type: "Thing", name: "Engine #1 <b> & {x}|(y)`\\" },
+      { id: astral, type: "Thing", name: `Zo${String.fromCodePoint(0xeb, 32, 0x6771, 0x10000)}` },
+      { id: "thing:bob", type: "Thing", name: "Bob" },
+    ],
+    relations: [
+      { id: "relation:1", from_entity: "thing:bob", type: "KNOWS", to_entity: "thing:ada" },
+      { id: "relation:2", from_entity: "thing:ada", type: "BUILT", to_entity: bmp },
+      { id: "relation:3", from_entity: astral, type: "USES", to_entity: bmp },
+    ],
+  });
+  const near = await g.neighbors("thing:ada", { depth: 2 });
+  const lost = await g.findPath(bmp, "thing:bob", { direction: "out" });
+  const path = await g.findPath("thing:bob", astral);
+  path.start.name += String.fromCodePoint(10, 13, 0x2028);
+  return [near, path, lost].map((r) => [neighborsMermaid(r), neighborsDot(r)]);
 }
 
 /**

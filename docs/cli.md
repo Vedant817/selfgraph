@@ -140,12 +140,23 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 
 `selfgraph neighbors ID` prints the entities within `--depth` hops of an entity.
 `selfgraph path FROM TO` prints one shortest path between two entities. Both
-print JSON. See [Navigating the graph](retrieval.md#navigating-the-graph).
+print JSON, or with `--format mermaid` or `--format dot` a diagram as plain text.
+See [Navigating the graph](retrieval.md#navigating-the-graph).
 
 ```bash
 selfgraph neighbors service:auth --direction in --depth 2
 selfgraph path person:ann company:globex --type WORKS_AT --type KNOWS
+selfgraph neighbors company:acme --depth 2 --format dot | dot -Tsvg > acme.svg
 ```
+
+A diagram has one node per entity, labelled `name (type)`, and one edge per
+relation walked, labelled with its type and pointing from `from_entity` to
+`to_entity` as stored. Nodes are `n0`, `n1`, and so on in entity id order, and
+edges follow in relation id order, so both SDKs print the same text. The start
+is marked (Mermaid class `start`, DOT `style=bold`), and on `path` so is the end
+(class `finish`, `peripheries=2`). Mermaid labels write `"`, `#`, `&`, `<`, `>`,
+brackets, `|`, backticks, and control characters as `#code;` entities. DOT labels
+escape `\`, `"`, and line breaks with a backslash.
 
 | Flag | Command | Default | Meaning |
 |------|---------|---------|---------|
@@ -156,6 +167,7 @@ selfgraph path person:ann company:globex --type WORKS_AT --type KNOWS
 | `--type` | both | | Follow only relations of this type (repeatable). |
 | `--as-of` | both | | Walk the graph at this time. |
 | `--known-at` | both | | Walk only what the graph held at this time. |
+| `--format` | both | `json` | `json`, `mermaid`, or `dot`. |
 
 An entity that does not exist exits 1 with `error[not_found]: Entity 'ID' does not exist`.
 
