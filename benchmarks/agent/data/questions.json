@@ -1,0 +1,5 @@
+[
+  {"id": "q01", "kind": "lookup", "question": "Which team owns Ledgerline?", "answer": "The Payments team."},
+  {"id": "q02", "kind": "lookup", "question": "Who leads the Infrastructure team?", "answer": "Ines Duarte."},
+  {"id": "q34", "kind": "unanswerable", "question": "What is Velloran's annual revenue?", "answer": "Not in the documents."}
+]
