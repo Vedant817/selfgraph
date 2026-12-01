@@ -18,7 +18,7 @@ Relations and preferences keep their version history.
 | [Ontology](ontology.md) | Terms, synonyms, definitions, grounding a question, and drafts from table metadata. |
 | [Entity resolution](resolution.md) | Merging duplicate entities on insert, and undoing a merge. |
 | [Resources](resources.md) | Typed CRUD over entities, relations, preferences, and decisions. |
-| [Code](code.md) | Indexing source code into files, declarations, imports, and call sites. |
+| [Code](code.md) | Indexing source code into files, declarations, imports, and call sites, and resolving which declaration a call reaches. |
 | [Retrieval](retrieval.md) | `retrieve`, how it seeds and traverses, `neighbors` and `find_path`, raw Cypher, and Obsidian and facts export. |
 | [Answering safely](trust.md) | Readiness, answerability, hubs, and certified facts, for agents. |
 | [Maintenance](maintenance.md) | Relevance decay, pruning, and merging duplicate relations. |
