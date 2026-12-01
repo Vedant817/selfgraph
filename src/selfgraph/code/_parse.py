@@ -10,7 +10,7 @@ from typing import Any
 
 from ..models import CodeNotice
 from ._languages import DATA, LANGUAGES, tables
-from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, SourceFile, Span
+from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, Route, SourceFile, Span
 from ._resolve import clean_type
 
 __all__ = ["available", "parse_file"]
@@ -26,6 +26,9 @@ _FILE_NOTICES = 20
 _NAME = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*$")
 _PATH = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$")
 _BASES = ("reference.class", "reference.implementation", "reference.interface")
+_HTTP = DATA["http"]
+_PARAM = re.compile(r"(?a):(\w+)|<(?:\w+:)?(\w+)>")
+_VERB_PATH = re.compile(r"([A-Z]+) +(/.*)", re.S)
 
 
 @cache
@@ -466,6 +469,115 @@ def _describe(t: dict[str, Any], node: Any, text: _Text, called: Any) -> str:
     return "path:" + value if _PATH.match(value) else ""
 
 
+def _literal(raw: str) -> str | None:
+    """The value of a plain string literal, or None for anything else, such as interpolation, escapes, or prefixes.
+
+    @param raw (str): the literal as written.
+    @return (str | None): the text between its quotes, or None.
+    """
+    if len(raw) < 2 or raw[0] not in "\"'`" or raw[-1] != raw[0] or "\\" in raw or "${" in raw:
+        return None
+    inner = raw[1:-1]
+    return None if raw[0] in inner else inner
+
+
+def _methods(raw: str) -> list[str] | None:
+    """Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+
+    @param raw (str): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+    @return (list[str] | None): the methods in upper case, or None when one of them is not a literal method.
+    """
+    inner = raw.strip()
+    if inner[:1] in "[({" and inner[-1:] in "])}":
+        inner = inner[1:-1]
+    out: list[str] = []
+    for item in (part.strip() for part in inner.split(",")):
+        value = _literal(item) if item else ""
+        if value is None and item.startswith("RequestMethod."):
+            value = item[len("RequestMethod.") :]
+        if value is None or (value and value.upper() not in _HTTP["methods"]):
+            return None
+        if value and value.upper() not in out:
+            out.append(value.upper())
+    return out or None
+
+
+def _template(path: str) -> str:
+    """Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+
+    @param path (str): the route path.
+    @return (str): the path template.
+    """
+    return "/".join(
+        "{" + (found[1] or found[2]) + "}" if (found := _PARAM.fullmatch(seg)) else seg for seg in path.split("/")
+    )
+
+
+def _line(text: _Text, node: Any) -> tuple[Span, str]:
+    """The line a node starts on, without its indentation and trailing spaces, as a span and its bounded quote.
+
+    @param text (_Text): the file text.
+    @param node (Any): the node.
+    @return (tuple[Span, str]): the span and the quote.
+    """
+    row = node.start_point[0]
+    start = text.line_starts[row]
+    end = text.line_starts[row + 1] - 1 if row + 1 < len(text.line_starts) else len(text.text)
+    line = text.text[start:end]
+    lead = len(line) - len(line.lstrip(" \t"))
+    quote = line[lead:].rstrip(" \t\r")[: _LIMITS["call"]]
+    begin = start + lead
+    return Span(begin, begin + len(quote), row + 1, lead + 1, row + 1, lead + len(quote) + 1), quote
+
+
+def _routes(
+    language: str,
+    found: dict[int, dict[str, Any]],
+    owners: list[dict[str, Any]],
+    text: _Text,
+    decls: dict[tuple[int, int], int],
+) -> list[Route]:
+    """Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not
+    literal.
+
+    @param language (str): the language id.
+    @param found (dict[int, dict[str, Any]]): the route captures, by the start of their verb.
+    @param owners (list[dict[str, Any]]): the captures of the classes whose mapping prefixes the routes inside them.
+    @param text (_Text): the file text.
+    @param decls (dict[tuple[int, int], int]): the declarations, by span.
+    @return (list[Route]): the routes, in document order.
+    """
+    out: list[Route] = []
+    for _, caps in sorted(found.items()):
+        handler = caps.get("route.handler")
+        if handler is None:
+            continue
+        path = _literal(text.node(caps["route.path"])) if "route.path" in caps else ""
+        verb = _HTTP["verbs"][text.node(caps["route.verb"])]
+        methods = _methods(text.node(caps["route.methods"])) if "route.methods" in caps else [verb]
+        explicit = _VERB_PATH.fullmatch(path or "")
+        if explicit and explicit[1] in _HTTP["methods"] and verb == "ANY":
+            methods, path = [explicit[1]], explicit[2]
+        held = [o for o in owners if o["route.owner"].start_byte <= handler.start_byte < o["route.owner"].end_byte]
+        if held:
+            prefix = _literal(text.node(held[-1]["route.prefix"])) if "route.prefix" in held[-1] else None
+            if prefix is None or path is None:
+                continue
+            path = prefix.rstrip("/") + "/" + path.lstrip("/") if path else prefix
+        if path is None or methods is None:
+            continue
+        if language in _HTTP["slash"] and not path.startswith("/"):
+            path = "/" + path
+        if not path.startswith("/"):
+            continue
+        span = text.span(handler)
+        target = text.node(handler)
+        handled = "" if (span.start, span.end) in decls or not _PATH.match(target) else target
+        line, quote = _line(text, caps["route.verb"])
+        out.extend(Route(method, _template(path), handled, span.start, line, quote) for method in methods)
+    return out
+
+
 def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model: FileModel, called: Any) -> None:
     """Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
 
@@ -485,6 +597,8 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
     decls = {(d.span.start, d.span.end): i for i, d in enumerate(model.declarations)}
     scopes: set[tuple[int, int]] = set()
     out: list[Binding] = []
+    routes: dict[int, dict[str, Any]] = {}
+    owners: dict[int, dict[str, Any]] = {}
     for _, caps in tree_sitter.QueryCursor(query).matches(root):
 
         def one(name: str, caps: dict[str, list[Any]] = caps) -> Any:
@@ -500,6 +614,13 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         for node in caps.get("local.scope", []):
             span = text.span(node)
             scopes.add((span.start, span.end))
+        anchor = one("route.owner") or one("route.verb")
+        if anchor is not None:
+            bucket = owners if "route.owner" in caps else routes
+            bucket.setdefault(anchor.start_byte, {}).update(
+                {k: v[0] for k, v in caps.items() if k.startswith("route.")}
+            )
+            continue
         module = one("import.module")
         if module is not None:
             local = one("local.definition.import") or one("import.default")
@@ -549,6 +670,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             if node is not None:
                 out.append(Binding(key[7:], text.node(node), "", text.span(node)))
     model.scopes = sorted(scopes)
+    model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls)
     model.bindings = sorted(out, key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
 
 

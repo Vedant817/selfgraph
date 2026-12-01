@@ -12,3 +12,26 @@
 
 (import_declaration (scoped_identifier scope: (_) @import.module name: (identifier) @import.name))
 (import_declaration (scoped_identifier) @import.module @import.star (asterisk))
+
+((method_declaration (modifiers (marker_annotation name: (identifier) @route.verb))) @route.handler
+  (#any-of? @route.verb "GetMapping" "PostMapping" "PutMapping" "PatchMapping" "DeleteMapping" "RequestMapping"))
+((method_declaration (modifiers (annotation name: (identifier) @route.verb
+  arguments: (annotation_argument_list . (string_literal) @route.path)))) @route.handler
+  (#any-of? @route.verb "GetMapping" "PostMapping" "PutMapping" "PatchMapping" "DeleteMapping" "RequestMapping"))
+((method_declaration (modifiers (annotation name: (identifier) @route.verb
+  arguments: (annotation_argument_list (element_value_pair key: (identifier) @_key value: (string_literal) @route.path))))) @route.handler
+  (#any-of? @route.verb "GetMapping" "PostMapping" "PutMapping" "PatchMapping" "DeleteMapping" "RequestMapping")
+  (#any-of? @_key "value" "path"))
+((annotation name: (identifier) @route.verb
+  arguments: (annotation_argument_list (element_value_pair key: (identifier) @_key value: (_) @route.methods)))
+  (#eq? @route.verb "RequestMapping")
+  (#eq? @_key "method"))
+((class_declaration (modifiers (annotation name: (identifier) @_name))) @route.owner
+  (#eq? @_name "RequestMapping"))
+((class_declaration (modifiers (annotation name: (identifier) @_name
+  arguments: (annotation_argument_list . (string_literal) @route.prefix)))) @route.owner
+  (#eq? @_name "RequestMapping"))
+((class_declaration (modifiers (annotation name: (identifier) @_name
+  arguments: (annotation_argument_list (element_value_pair key: (identifier) @_key value: (string_literal) @route.prefix))))) @route.owner
+  (#eq? @_name "RequestMapping")
+  (#any-of? @_key "value" "path"))

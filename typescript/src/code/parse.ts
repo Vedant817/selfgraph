@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { Language, Node, Parser, Query } from "web-tree-sitter";
-import { comparePy, PY_WS_CLASS, pyCollapseWs, pyStrip } from "../internal/py.js";
+import { comparePy, cpLen, PY_WS_CLASS, pyCollapseWs, pyStrip } from "../internal/py.js";
 import type { CodeNotice } from "../models.js";
 import {
   type CallSpec,
@@ -12,7 +12,7 @@ import {
   type LanguageSpec,
   tables,
 } from "./languages.js";
-import type { Binding, FileModel, SourceFile, Span } from "./model.js";
+import type { Binding, FileModel, Route, SourceFile, Span } from "./model.js";
 import { QUERIES } from "./queries.js";
 import { cleanType } from "./resolve.js";
 
@@ -30,6 +30,9 @@ const RUNTIME = DATA.runtime.npm;
 const NAME = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*$/;
 const PATH = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$/;
 const BASES = ["reference.class", "reference.implementation", "reference.interface"];
+const HTTP = DATA.http;
+const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>)$/;
+const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
 
 const requireFrom = createRequire(import.meta.url);
 let runtime: Promise<TreeSitter> | null = null;
@@ -610,6 +613,134 @@ function describe(t: LanguageSpec, node: Node, text: Text): string {
 }
 
 /**
+ * The value of a plain string literal, or null for anything else, such as interpolation, escapes, or prefixes.
+ *
+ * @param raw (string): the literal as written.
+ * @return (string | null): the text between its quotes, or null.
+ */
+function literal(raw: string): string | null {
+  if (
+    raw.length < 2 ||
+    !"\"'`".includes(raw[0]!) ||
+    raw.at(-1) !== raw[0] ||
+    raw.includes("\\") ||
+    raw.includes("${")
+  ) {
+    return null;
+  }
+  const inner = raw.slice(1, -1);
+  return inner.includes(raw[0]!) ? null : inner;
+}
+
+/**
+ * Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+ *
+ * @param raw (string): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+ * @return (string[] | null): the methods in upper case, or null when one of them is not a literal method.
+ */
+function methods(raw: string): string[] | null {
+  let inner = pyStrip(raw);
+  if ("[({".includes(inner.slice(0, 1) || "-") && "])}".includes(inner.slice(-1) || "-")) inner = inner.slice(1, -1);
+  const out: string[] = [];
+  for (const item of inner.split(",").map((part) => pyStrip(part))) {
+    let value = item ? literal(item) : "";
+    if (value === null && item.startsWith("RequestMethod.")) value = item.slice("RequestMethod.".length);
+    if (value === null || (value && !HTTP.methods.includes(value.toUpperCase()))) return null;
+    if (value && !out.includes(value.toUpperCase())) out.push(value.toUpperCase());
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+ *
+ * @param path (string): the route path.
+ * @return (string): the path template.
+ */
+function template(path: string): string {
+  return path
+    .split("/")
+    .map((seg) => {
+      const found = PARAM.exec(seg);
+      return found ? `{${found[1] ?? found[2]}}` : seg;
+    })
+    .join("/");
+}
+
+/**
+ * The line a node starts on, without its indentation and trailing spaces, as a span and its bounded quote.
+ *
+ * @param text (Text): the file text.
+ * @param node (Node): the node.
+ * @return ([Span, string]): the span and the quote.
+ */
+function lineOf(text: Text, node: Node): [Span, string] {
+  const from = text.text.lastIndexOf("\n", node.startIndex - 1) + 1;
+  const to = text.text.indexOf("\n", node.startIndex);
+  const line = text.text.slice(from, to < 0 ? text.text.length : to);
+  const lead = line.length - line.replace(/^[ \t]+/, "").length;
+  const quote = head(line.slice(lead).replace(/[ \t\r]+$/, ""), LIMITS.call);
+  const begin = text.offset(from) + lead;
+  const row = node.startPosition.row + 1;
+  const size = cpLen(quote);
+  return [
+    { start: begin, end: begin + size, line: row, column: lead + 1, end_line: row, end_column: lead + size + 1 },
+    quote,
+  ];
+}
+
+/**
+ * Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not literal.
+ *
+ * @param language (string): the language id.
+ * @param found (Map<number, Map<string, Node>>): the route captures, by the start of their verb.
+ * @param owners (Map<string, Node>[]): the captures of the classes whose mapping prefixes the routes inside them.
+ * @param text (Text): the file text.
+ * @param decls (Map<string, number>): the declarations, by span.
+ * @return (Route[]): the routes, in document order.
+ */
+function routesOf(
+  language: string,
+  found: Map<number, Map<string, Node>>,
+  owners: Map<string, Node>[],
+  text: Text,
+  decls: Map<string, number>,
+): Route[] {
+  const out: Route[] = [];
+  for (const [, caps] of [...found.entries()].sort(([a], [b]) => a - b)) {
+    const handler = caps.get("route.handler");
+    if (handler === undefined) continue;
+    let path: string | null = caps.has("route.path") ? literal(text.node(caps.get("route.path")!)) : "";
+    const verb = HTTP.verbs[text.node(caps.get("route.verb")!)]!;
+    let listed = caps.has("route.methods") ? methods(text.node(caps.get("route.methods")!)) : [verb];
+    const explicit = VERB_PATH.exec(path ?? "");
+    if (explicit && HTTP.methods.includes(explicit[1]!) && verb === "ANY")
+      [listed, path] = [[explicit[1]!], explicit[2]!];
+    const held = owners.filter(
+      (o) =>
+        o.get("route.owner")!.startIndex <= handler.startIndex && handler.startIndex < o.get("route.owner")!.endIndex,
+    );
+    if (held.length) {
+      const owner = held[held.length - 1]!;
+      const prefix = owner.has("route.prefix") ? literal(text.node(owner.get("route.prefix")!)) : null;
+      if (prefix === null || path === null) continue;
+      path = path ? `${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}` : prefix;
+    }
+    if (path === null || listed === null) continue;
+    if (HTTP.slash.includes(language) && !path.startsWith("/")) path = `/${path}`;
+    if (!path.startsWith("/")) continue;
+    const span = text.span(handler);
+    const target = text.node(handler);
+    const handled = decls.has(`${span.start}:${span.end}`) || !PATH.test(target) ? "" : target;
+    const [line, quote] = lineOf(text, caps.get("route.verb")!);
+    for (const method of listed) {
+      out.push({ method, path: template(path), handler: handled, at: span.start, span: line, excerpt: quote, id: "" });
+    }
+  }
+  return out;
+}
+
+/**
  * Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
  *
  * @param language (string): the language id.
@@ -625,6 +756,8 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   const decls = new Map(model.declarations.map((d, i) => [`${d.span.start}:${d.span.end}`, i]));
   const scopes = new Map<string, [number, number]>();
   const out: Binding[] = [];
+  const routes = new Map<number, Map<string, Node>>();
+  const owners = new Map<number, Map<string, Node>>();
   const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
     out.push({ kind, name, value, span, owner });
   for (const match of query.matches(root)) {
@@ -634,6 +767,14 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     for (const node of caps.get("local.scope") ?? []) {
       const span = text.span(node);
       scopes.set(`${span.start}:${span.end}`, [span.start, span.end]);
+    }
+    const anchor = one("route.owner") ?? one("route.verb");
+    if (anchor !== null) {
+      const bucket = caps.has("route.owner") ? owners : routes;
+      const entry = bucket.get(anchor.startIndex) ?? new Map<string, Node>();
+      for (const [key, nodes] of caps) if (key.startsWith("route.")) entry.set(key, nodes[0]!);
+      bucket.set(anchor.startIndex, entry);
+      continue;
     }
     const module = one("import.module");
     if (module !== null) {
@@ -684,6 +825,13 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     }
   }
   model.scopes = [...scopes.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  model.routes = routesOf(
+    language,
+    routes,
+    [...owners.entries()].sort(([a], [b]) => a - b).map(([, entry]) => entry),
+    text,
+    decls,
+  );
   model.bindings = out.sort(
     (a, b) =>
       a.span.start - b.span.start ||
@@ -718,6 +866,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       calls: [],
       bindings: [],
       scopes: [],
+      routes: [],
       notices: [],
       id: "",
     };
