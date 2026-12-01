@@ -1589,12 +1589,13 @@ async def list_entities(
     limit: int,
     canonical: Callable[[str], str] | None = None,
     after: str | None = None,
+    placeholder: bool | None = None,
 ) -> list[Entity]:
-    """List entities, optionally filtered by type and exact name.
+    """List entities, optionally filtered by type, exact name, and placeholder mark.
 
     The type filter ignores letter case, as entity ids do, and compares both sides after canonical (the schema's
-    alias canonicalization) when given. Stores match properties exactly, so a type filter reads entities in id
-    order and filters them here.
+    alias canonicalization) when given. Stores match properties exactly, so a type or placeholder filter reads
+    entities in id order and filters them here.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -1604,25 +1605,34 @@ async def list_entities(
     @param limit (int): maximum rows.
     @param canonical (Callable[[str], str] | None): maps a type to its schema type name, or None for no schema.
     @param after (str | None): list only entities whose id sorts after this one, for keyset paging.
+    @param placeholder (bool | None): True for placeholders only, False for the rest, None for both.
     @return (list[Entity]): the entities.
     """
     _require_optional_text("type filter", type)
     _require_optional_text("name filter", name)
+    if placeholder is not None:
+        _require_bool("placeholder filter", placeholder)
     equals: dict[str, Any] = {}
     if name is not None:
         equals["name"] = _clean_text(name)
     fetch = partial(runner.match_nodes, ns, L_ENTITY, equals=equals, order_by="id", id_gt=after)
-    if type is None:
+    if type is None and placeholder is None:
         return [decode_entity(r) for r in await fetch(skip=skip, limit=limit)]
 
     key = partial(entity_type_key, canonical=canonical)
-    wanted = key(type)
+    wanted = None if type is None else key(type)
+
+    def keep(row: dict) -> bool:
+        if wanted is not None and key(row["type"]) != wanted:
+            return False
+        return placeholder is None or bool(row.get("placeholder")) == placeholder
+
     found: list[dict] = []
     read = 0
     while len(found) < skip + limit:
         rows = await fetch(skip=read, limit=_BATCH)
         read += len(rows)
-        found.extend(r for r in rows if key(r["type"]) == wanted)
+        found.extend(filter(keep, rows))
         if len(rows) < _BATCH:
             break
     return [decode_entity(r) for r in found[skip : skip + limit]]

@@ -2900,7 +2900,7 @@ const PLACEHOLDER_FACTS: Extraction = {
  * Insert facts whose references are not in the graph yet as placeholders, then fill two of them in.
  *
  * @param graph (SelfGraph): the graph whose store holds the isolated case.
- * @return (Promise<unknown>): the errors, the warnings, the relation and entities written, and the stored nodes before and after the fill.
+ * @return (Promise<unknown>): the errors, warnings, stored nodes, list filters, lint, context, and answerability before and after the fill.
  */
 async function placeholders(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_placeholders` });
@@ -2916,10 +2916,16 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   out.warnings = first.warnings.map((w) => [w.code, w.message]);
   out.again = again.warnings.map((w) => w.code);
   out.stored = await g.store.getNode(g.namespace, "Entity", "tool:vim--9");
+  out.listed = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
+  out.lint = (await g.readiness()).lint;
+  out.context = (await g.retrieve("acme editor")).context;
+  out.answerable = await g.checkAnswerable("jane doe at acme");
   out.relation_create = await g.relations.create("person:jane-doe", "KNOWS", "person:max", { placeholders: true });
   out.created = await g.entities.create("Vim", "Tool", { id: "tool:vim--9", properties: { major: 9 } });
   out.filled = await g.insert.facts({ entities: [{ type: "Person", name: "Jane Doe", aliases: ["JD"] }] });
   out.stored_filled = await g.store.getNode(g.namespace, "Entity", "person:jane-doe");
+  out.listed_after = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
+  out.context_after = (await g.retrieve("acme editor")).context;
   return toJsonable(out);
 }
 
@@ -3461,6 +3467,7 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
   return toJsonable({
     placeholders: {
       entities: await collect(held.entities.iterate()),
+      real: (await collect(held.entities.iterate({ placeholder: false }))).map((e) => e.id),
     },
     explicit_alias_refs: await explicitAliasRefs(graph),
     diff: await graph.diff("1900-01-01", "2100-01-01"),

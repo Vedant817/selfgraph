@@ -424,9 +424,18 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
       .command("list")
       .description("list entities, filtered by type or name")
       .option("--type <type>")
-      .option("--name <name>", "exact, case-sensitive match on the current name"),
+      .option("--name <name>", "exact, case-sensitive match on the current name")
+      .option("--placeholder", "list only placeholders still waiting for their entity"),
   ).action((o, cmd) =>
-    emit(cmd, (g) => g.entities.list({ type: o.type, name: o.name, cursor: o.cursor, limit: o.limit })),
+    emit(cmd, (g) =>
+      g.entities.list({
+        type: o.type,
+        name: o.name,
+        cursor: o.cursor,
+        limit: o.limit,
+        placeholder: o.placeholder ? true : null,
+      }),
+    ),
   );
   ent
     .command("find [name]")
@@ -1183,6 +1192,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       `default event time for relations, preferences, and decisions without their own (${ISO})`,
       timeArg("event_time"),
     )
+    .option("--placeholders", "store a placeholder for an entity reference not yet in the graph instead of failing")
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((path, o, cmd) =>
@@ -1193,6 +1203,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             event_time: o.eventTime,
             resolver: (o.resolver as ResolverMode | undefined) ?? null,
             contradiction: o.contradiction as ContradictionMode | undefined,
+            placeholders: Boolean(o.placeholders),
           })
           .then(inserted),
       ),

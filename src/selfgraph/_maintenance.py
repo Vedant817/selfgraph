@@ -399,7 +399,8 @@ def lint(
     orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge
     survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current
     relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer
-    current. type_off_schema: with a schema, an entity or relation whose type it does not declare.
+    current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not
+    declare. unresolved_placeholder: a placeholder entity that no insert has filled in yet.
 
     @param entities (list[Entity]): every entity.
     @param relations (list[Relation]): every current relation.
@@ -426,9 +427,10 @@ def lint(
         names = {t.name for t in schema.entities}
         declared = _relation_index(schema)
         found["type_off_schema"] = [
-            *(e.id for e in entities if canonical_entity_type(e.type, schema) not in names),
+            *(e.id for e in entities if not e.placeholder and canonical_entity_type(e.type, schema) not in names),
             *(r.id for r in relations if normalize_rel_type(canonical_relation_type(r.type, schema)) not in declared),
         ]
+    found["unresolved_placeholder"] = [e.id for e in entities if e.placeholder]
     return [
         LintIssue(code=code, count=len(ids), sample=sorted(ids)[:_LINT_SAMPLE]) for code, ids in found.items() if ids
     ]

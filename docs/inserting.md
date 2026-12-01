@@ -252,9 +252,10 @@ Every entity a relation, preference, or decision names must be in the facts or
 already in the graph. Otherwise the whole batch fails with `relation endpoint not
 found` (or `references unknown entity`) and nothing is written. When facts arrive
 from several sources, one source often names an entity that another describes
-later. Pass `placeholders=True` (TypeScript `{ placeholders: true }`) to store a
-placeholder for each such reference instead. It applies to that call only; there
-is no graph-level default.
+later. Pass `placeholders=True` (TypeScript `{ placeholders: true }`, CLI
+`insert facts --placeholders`, MCP `insert_facts` with `placeholders: true`) to
+store a placeholder for each such reference instead. It applies to that call
+only; there is no graph-level default.
 
 ```python
 result = await graph.insert.facts(
@@ -291,6 +292,12 @@ entity and the placeholder stays unresolved. `entities.update` keeps the mark.
 `relations.create(..., placeholders=True)` does the same for its two endpoints and
 logs `placeholder_created` on the `selfgraph` logger. Use `insert.facts` for
 preferences and decisions.
+
+To see what is still unresolved, list placeholders with
+`entities.list(placeholder=True)` (CLI `entity list --placeholder`), or read the
+`unresolved_placeholder` issue in [`graph.readiness()`](trust.md#readiness).
+Retrieval names a placeholder by its id in context lines and gives it no entity
+line of its own, and `check_answerable` does not match question terms against it.
 
 ## Property values
 

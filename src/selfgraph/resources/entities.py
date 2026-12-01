@@ -75,20 +75,29 @@ class Entities(Resource):
         name: str | None = None,
         cursor: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
+        placeholder: bool | None = None,
         **options: Any,
     ) -> Page[Entity]:
-        """List entities, optionally filtered by type and exact name.
+        """List entities, optionally filtered by type, exact name, and placeholder mark.
 
         @param type (str | None): filter by type, ignoring letter case; with a schema, an alias matches its type.
         @param name (str | None): filter by exact name.
         @param cursor (str | None): the cursor from a previous page, or None to start.
         @param limit (int): page size.
+        @param placeholder (bool | None): True for placeholders still waiting for their entity, False for the rest.
         @return (Page[Entity]): entities ordered by id.
         """
-        check_options("entities.list", options, ["type", "name", "cursor", "limit"])
+        check_options("entities.list", options, ["type", "name", "cursor", "limit", "placeholder"])
         canonical = partial(canonical_entity_type, schema=self._c.schema)
         return await self._page(
-            _ops.list_entities, type=type, name=name, cursor=cursor, limit=limit, by_id="entity", canonical=canonical
+            _ops.list_entities,
+            type=type,
+            name=name,
+            cursor=cursor,
+            limit=limit,
+            by_id="entity",
+            canonical=canonical,
+            placeholder=placeholder,
         )
 
     async def find(
@@ -180,17 +189,24 @@ class Entities(Resource):
         return await self._c._write(resolution.unmerge, merge_id, self._c._caps())
 
     def iterate(
-        self, *, type: str | None = None, name: str | None = None, limit: int = DEFAULT_PAGE_LIMIT, **options: Any
+        self,
+        *,
+        type: str | None = None,
+        name: str | None = None,
+        limit: int = DEFAULT_PAGE_LIMIT,
+        placeholder: bool | None = None,
+        **options: Any,
     ) -> AsyncIterator[Entity]:
         """Yield every entity across pages, following the list cursor.
 
         @param type (str | None): filter by type, ignoring letter case; with a schema, an alias matches its type.
         @param name (str | None): filter by exact name.
         @param limit (int): the page size per fetch, not a cap; iteration yields every match.
+        @param placeholder (bool | None): True for placeholders still waiting for their entity, False for the rest.
         @return (AsyncIterator[Entity]): every matching entity.
         """
-        check_options("entities.iterate", options, ["type", "name", "limit"])
-        return paginate(self.list, type=type, name=name, limit=limit)
+        check_options("entities.iterate", options, ["type", "name", "limit", "placeholder"])
+        return paginate(self.list, type=type, name=name, limit=limit, placeholder=placeholder)
 
     async def update(self, id: str, **fields: Any) -> Entity:
         """Update an entity's fields; scalars replace, collections merge.

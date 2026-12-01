@@ -418,7 +418,7 @@ export async function pruneRelations(
 /**
  * Find what makes a graph a weak source of answers, without changing it.
  *
- * orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer current. type_off_schema: with a schema, an entity or relation whose type it does not declare.
+ * orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not declare. unresolved_placeholder: a placeholder entity that no insert has filled in yet.
  *
  * @param entities (Entity[]): every entity.
  * @param relations (Relation[]): every current relation.
@@ -457,12 +457,13 @@ export function lint(
     const names = new Set(schema.entities.map((t) => t.name));
     const declared = relationIndex(schema);
     found[3]![1] = [
-      ...entities.filter((e) => !names.has(canonicalEntityType(e.type, schema))).map((e) => e.id),
+      ...entities.filter((e) => !e.placeholder && !names.has(canonicalEntityType(e.type, schema))).map((e) => e.id),
       ...relations
         .filter((r) => !declared.has(normalizeRelType(canonicalRelationType(r.type, schema))))
         .map((r) => r.id),
     ];
   }
+  found.push(["unresolved_placeholder", entities.filter((e) => e.placeholder).map((e) => e.id)]);
   return found
     .filter(([, ids]) => ids.length)
     .map(([code, ids]) => ({ code, count: ids.length, sample: [...ids].sort(comparePy).slice(0, LINT_SAMPLE) }));

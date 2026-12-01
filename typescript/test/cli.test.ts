@@ -61,6 +61,27 @@ describe("built CLI against Kuzu", () => {
     for (const name of names) cli([...kuzu, ...ns, "entity", "create", "--name", name, "--type", "T"]);
   };
 
+  it("inserts facts with placeholders and lists them", () => {
+    const ns = ["--namespace", "cli_placeholders"];
+    const path = join(dir, "placeholders.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        entities: [{ type: "Company", name: "Acme" }],
+        relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
+      }),
+    );
+    expect(cli([...kuzu, ...ns, "insert", "facts", path]).code).not.toBe(0);
+    const inserted = cli([...kuzu, ...ns, "insert", "facts", path, "--placeholders"]);
+    expect(inserted.code).toBe(0);
+    expect(inserted.err).toContain("selfgraph: placeholder_created: entity 'person:jane-doe' is not in the graph yet");
+    const listed = cli([...kuzu, ...ns, "entity", "list", "--placeholder"]);
+    expect((listed.out as { items: { id: string; placeholder: boolean }[] }).items).toMatchObject([
+      { id: "person:jane-doe", placeholder: true },
+    ]);
+    expect((cli([...kuzu, ...ns, "entity", "list"]).out as { items: unknown[] }).items).toHaveLength(2);
+  });
+
   it("reports a non-UTF-8 input file with a coded error", () => {
     const bad = join(dir, "bad-schema.json");
     writeFileSync(bad, Buffer.from([0xff, 0xfe, 0x7b]));

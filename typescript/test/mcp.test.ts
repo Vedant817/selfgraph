@@ -84,6 +84,21 @@ async function mcpError(name: string, args: Record<string, unknown>): Promise<{ 
   return result as { error: string; error_type: string };
 }
 
+it("insert_facts takes placeholders and list_entities filters on them", async () => {
+  await configure({ namespace: "mcp_placeholders" });
+  const facts = {
+    entities: [{ type: "Company", name: "Acme" }],
+    relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
+  };
+  expect((await mcpError("insert_facts", { facts })).error).toContain("relation endpoint not found");
+  const out = await mcpOk<{ warnings: { code: string }[] }>("insert_facts", { facts, placeholders: true });
+  expect(out.warnings.map((w) => w.code)).toEqual(["placeholder_created"]);
+  const listed = (placeholder: boolean) =>
+    mcpOk<{ items: { id: string }[] }>("list_entities", { placeholder }).then((p) => p.items.map((e) => e.id));
+  expect(await listed(true)).toEqual(["person:jane-doe"]);
+  expect(await listed(false)).toEqual(["company:acme"]);
+});
+
 it("graph_diff keeps proto and nested source metadata keys", async () => {
   const namespace = "mcp_diff_proto";
   const text = '{"__proto__":"literal","nested":[{"__proto__":{"kept":true},"sibling":"kept"}]}';
