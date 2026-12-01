@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { ids, KuzuStore, SelfGraph } from "../src/index.js";
 import type { Schema } from "../src/schema.js";
 import {
+  codeIgnore,
   conformanceStore,
   cutDecisionDeletes,
   cutDecisionUpdates,
@@ -43,6 +44,7 @@ function py(
     | "unmerge"
     | "kuzu_isolation"
     | "exit_codes"
+    | "code_ignore"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -243,6 +245,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = await tokenChunks();
     expect(result).toEqual(py("token_chunks", "-", "-"));
     expect(result[2]).toEqual({ tokens: 2, chunks: [[0, 3]] });
+  });
+
+  it("decides ignore patterns and file languages the same in both languages", () => {
+    const result = codeIgnore();
+    expect(result.languages.slice(0, 3)).toEqual(["python", "typescript", "tsx"]);
+    expect(result).toEqual(py("code_ignore", "-", "-"));
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {
