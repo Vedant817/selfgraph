@@ -45,6 +45,23 @@ MEMBERS = [
     ("CALLS", "function:ts/app.ts:main", "function:ts/lib/helpers.ts:helper", "import"),
     ("CALLS", "method:ts/lib/widget.ts:widget.run", "method:ts/lib/widget.ts:widget.render", "member"),
 ]
+FLOWS = [
+    ("method:py/basic/a.py:service.go", "method:py/basic/a.py:widget.run"),
+    ("function:py/basic/main.py:main", "method:py/basic/a.py:widget.run"),
+    ("function:py/basic/main.py:handle", "method:py/basic/a.py:widget.render"),
+    ("function:py/flow/app.py:run", "method:py/flow/factory.py:engine.start"),
+    ("method:py/flow/app.py:service.go", "method:py/flow/factory.py:engine.start"),
+    ("function:py/flow/typed.py:narrow", "method:py/flow/typed.py:item.run"),
+    ("method:ts/app.ts:service.run", "method:ts/lib/widget.ts:widget.run"),
+    ("method:ts/app.ts:service.run", "method:ts/lib/widget.ts:widget.render"),
+    ("function:ts/app.ts:main", "method:ts/lib/widget.ts:widget.run"),
+    ("function:ts/app.ts:main", "method:ts/app.ts:service.run"),
+]
+AMBIGUOUS = (
+    "class A:\n    def go(self):\n        return 1\n\n\nclass B:\n    def go(self):\n        return 2\n\n\n"
+    "def pick(flag):\n    x = A()\n    if flag:\n        x = B()\n    return x.go()\n\n\n"
+    "def alias():\n    f = pick\n    return f(True)\n"
+)
 JAVA = "class Base {\n  void ping() {}\n}\n\nclass Box extends Base {\n  void a() {\n    b();\n    ping();\n  }\n\n  void b() {}\n}\n"
 SUPER = (
     "class A {\n  hi(): number {\n    return 1;\n  }\n}\n\nclass B extends A {\n  constructor() {\n    super();\n  }\n\n"
@@ -75,6 +92,23 @@ def relations(g) -> list:
         return [r async for r in g.relations.iterate()]
 
     return run(collect())
+
+
+def test_receivers_resolve_through_the_types_variables_fields_and_returns_hold():
+    g = fresh_graph("code-flow")
+    run(g.code.index(str(RESOLVE)))
+    by_key = {(r.from_entity, r.to_entity): r.properties for r in relations(g) if r.type == "CALLS"}
+    assert [e for e in FLOWS if by_key.get(e, {}).get("resolution") != "member"] == []
+    loop = by_key["function:py/flow/typed.py:process", "method:py/flow/typed.py:item.run"]
+    assert loop == {"lines": [11, 14, 15], "resolution": "member"}
+
+
+def test_a_variable_whose_bindings_disagree_stays_a_call_site(tmp_path):
+    (tmp_path / "m.py").write_text(AMBIGUOUS, encoding="utf-8")
+    g = fresh_graph("code-flow-ambiguous")
+    run(g.code.index(str(tmp_path)))
+    calls = {(r.from_entity, r.to_entity, r.properties["resolution"]) for r in relations(g) if r.type == "CALLS"}
+    assert calls == {("function:m.py:alias", "function:m.py:pick", "scope")}
 
 
 def test_super_calls_follow_class_bases_and_never_the_interfaces_a_class_implements(tmp_path):

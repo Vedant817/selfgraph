@@ -109,9 +109,10 @@ that name in an enclosing scope, and `resolution` is `scope`. When the nearest
 binding is an import, such as `from a import helper` or
 `import make, { Widget } from "./widget"`, the call follows it to the
 declaration that file binds at its top level, through re-exports and
-`export *`, and `resolution` is `import`. A name bound to a variable or
-parameter in a nearer scope and a name neither declared nor imported stay call
-sites only. Every call keeps its `CALL_SITE` either way.
+`export *`, and `resolution` is `import`. A name bound to a variable in a
+nearer scope resolves only when every assignment to it there names the same
+declaration, as in `f = helper`. A parameter and a name neither declared nor
+imported stay call sites only. Every call keeps its `CALL_SITE` either way.
 
 A call through a receiver resolves when the receiver names a type. `self.render()`
 or `this.render()` finds `render` on the enclosing class, `super.render()` on its
@@ -120,8 +121,16 @@ Scala, C++, Ruby, and Solidity a bare `render()` inside a class finds it the sam
 way; `resolution` is then `member`. A module or
 type qualifier, such as `util.tweak()` or `Widget.create()`, follows the import
 or declaration that binds it, and `resolution` says which (`import` or `scope`).
-A member the type does not declare is looked up through its bases. A call
-through a variable or parameter, such as `service.save()`, stays a call site.
+A member the type does not declare is looked up through its bases.
+
+A receiver held in a variable, parameter, or field resolves through the type it
+holds, and `resolution` is `member`. The type comes from a declared type such as
+`store: Widget` or `items: list[Item]` (a `for` loop over it binds an `Item`), a
+constructor call such as `w = Widget()`, an `isinstance` check, or a call to a
+function whose declared return type, or the one type all its `return`
+statements agree on, is a class. When the bindings of a variable in its scope
+disagree, or nothing names its type, as for `service.save()` on an untyped
+parameter, the call stays a call site.
 
 A type that names a base declared inside the roots links to it with
 `IMPLEMENTS` when the base is an interface and the type is not, and with
