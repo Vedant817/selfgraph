@@ -298,7 +298,18 @@ function requireClear(
   return new Set(clear);
 }
 
-function requireChoice<T extends string>(field: string, value: unknown, choices: readonly T[]): asserts value is T {
+/**
+ * Validate a value is one of the allowed strings.
+ *
+ * @param field (string): the field name for the error message.
+ * @param value (unknown): the value to check.
+ * @param choices (readonly T[]): the allowed values, sorted.
+ */
+export function requireChoice<T extends string>(
+  field: string,
+  value: unknown,
+  choices: readonly T[],
+): asserts value is T {
   if (typeof value !== "string" || !(choices as readonly string[]).includes(value)) {
     throw new ValidationError(`${field} must be one of ${pyRepr(choices)}, got ${pyRepr(value)}`);
   }

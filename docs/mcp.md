@@ -219,7 +219,7 @@ default 50) and `[cursor]`.
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
-| `maintenance_rename_type` | `old`, `new`, `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
+| `maintenance_rename_type` | `old`, `new`, `[kind]` (`entity` or `relation`), `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
 | `maintenance_duplicate_entities` | `[type]`, `[threshold]` (default 0.92), `[limit]` (default 100) ([finding duplicates](maintenance.md#duplicate_entities)) |
 
 ### Citations

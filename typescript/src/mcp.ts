@@ -1014,11 +1014,13 @@ export const TOOLS: Tool[] = [
     name: "maintenance_rename_type",
     description:
       "Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its " +
-      "relations (every version), preferences, decisions, evidence, and merge records move to the new id. A new id " +
-      "that is already stored is listed in conflicts and fails the apply before anything is written. Dry run by " +
-      "default: returns the counts; pass dry_run false to rename.",
-    input: { old: str, new: str, dry_run: z.boolean().default(true) },
-    run: (g, a) => g.maintenance.renameType(a.old, a.new, { dry_run: a.dry_run }),
+      "relations (every version), preferences, decisions, evidence, and merge records move to the new id. With kind " +
+      "relation, every version of every relation of type old takes type new and its derived id, with its evidence " +
+      "and decision steps. A new id that is already stored is listed in conflicts and fails the apply before " +
+      "anything is written. Dry run by default: returns the counts; pass dry_run false to rename.",
+    input: { old: str, new: str, kind: z.string().default("entity"), dry_run: z.boolean().default(true) },
+    run: (g, a) =>
+      g.maintenance.renameType(a.old, a.new, { kind: a.kind as "entity" | "relation", dry_run: a.dry_run }),
   }),
   tool({
     name: "maintenance_duplicate_entities",

@@ -1105,13 +1105,16 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
     return to_jsonable(await g.maintenance.dedupe_relations(dry_run=dry_run))
 
 
-async def maintenance_rename_type(old: str, new: str, dry_run: StrictBool = True) -> dict[str, Any]:
+async def maintenance_rename_type(
+    old: str, new: str, kind: str = "entity", dry_run: StrictBool = True
+) -> dict[str, Any]:
     """Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its
-    relations (every version), preferences, decisions, evidence, and merge records move to the new id. A new id that
-    is already stored is listed in conflicts and fails the apply before anything is written. Dry run by default:
-    returns the counts; pass dry_run false to rename."""
+    relations (every version), preferences, decisions, evidence, and merge records move to the new id. With kind
+    relation, every version of every relation of type old takes type new and its derived id, with its evidence and
+    decision steps. A new id that is already stored is listed in conflicts and fails the apply before anything is
+    written. Dry run by default: returns the counts; pass dry_run false to rename."""
     g = await _graph_handle()
-    return to_jsonable(await g.maintenance.rename_type(old, new, dry_run=dry_run))
+    return to_jsonable(await g.maintenance.rename_type(old, new, kind=kind, dry_run=dry_run))
 
 
 async def maintenance_duplicate_entities(
