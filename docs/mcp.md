@@ -117,7 +117,7 @@ the separator are data, even if they contain copies of those marks. See the
 
 ## Tools
 
-Both servers register the same 45 tools. Arguments keep the library's names.
+Both servers register the same 46 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -161,12 +161,13 @@ default 50) and `[cursor]`.
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
+| `maintenance_duplicate_entities` | `[type]`, `[threshold]` (default 0.92), `[limit]` (default 100) ([finding duplicates](maintenance.md#duplicate_entities)) |
 
 ### Annotations
 
 | Annotation | Tools |
 |------------|-------|
-| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
+| `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `retrieve`, `neighbors`, `find_path`, `graph_diff`, `run_cypher` |
 | `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, and `maintenance_dedupe_relations`. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `insert_facts`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
@@ -220,7 +221,8 @@ absent `remove_properties` key.
   content and as the structured `result`.
 
 **Maintenance.** The maintenance tools write only with `dry_run: false`. A
-dry-run plan has no `deleted` block.
+dry-run plan has no `deleted` block. `maintenance_duplicate_entities` never
+writes.
 
 ### `run_cypher`
 

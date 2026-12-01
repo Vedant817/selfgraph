@@ -430,6 +430,12 @@ export interface DedupeResult {
   note: string | null;
 }
 
+export interface DuplicateEntityGroup {
+  entities: string[];
+  reason: "external_id" | "alias" | "similarity";
+  confidence: number;
+}
+
 export type CypherRow = Record<string, JsonValue | bigint>;
 
 export interface CypherResult {

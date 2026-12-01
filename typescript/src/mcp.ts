@@ -884,6 +884,17 @@ export const TOOLS: Tool[] = [
     input: { dry_run: z.boolean().default(true) },
     run: (g, a) => g.maintenance.dedupeRelations({ dry_run: a.dry_run }),
   }),
+  tool({
+    name: "maintenance_duplicate_entities",
+    description:
+      "List groups of stored entities the default resolver would merge: a shared external id, a name or alias match " +
+      "ignoring case, or a similar name at or above threshold (names with different numbers, such as Project 12 and " +
+      "Project 13, never pair). Only compatible types pair; type keeps that type and the types it may merge with. " +
+      "Returns {entities, reason, confidence} groups, highest confidence first, then by id. Read only: pass two ids " +
+      "of a group to merge_entities to merge them.",
+    input: { type: optStr, threshold: z.number().default(0.92), limit: z.number().int().min(1).default(100) },
+    run: (g, a) => g.maintenance.duplicateEntities({ type: a.type, threshold: a.threshold, limit: a.limit }),
+  }),
 ];
 
 let settings: GraphSettings | null = null;
@@ -1003,6 +1014,7 @@ const READ_ONLY = [
   "relation_evidence",
   "check_readiness",
   "check_answerable",
+  "maintenance_duplicate_entities",
 ];
 const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations"];
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];

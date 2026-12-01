@@ -21,6 +21,7 @@ import {
 } from "../../src/errors.js";
 import { assembleExtraction, lenientTime, type RawPreference } from "../../src/extraction/extractor.js";
 import type {
+  DuplicateEntitiesOptions,
   EntityMatch,
   Evidence,
   GraphStore,
@@ -2817,6 +2818,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
   out.entity_lookup = await entityLookup(graph);
+  out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
@@ -3392,6 +3394,56 @@ async function restatedSource(graph: SelfGraph): Promise<unknown> {
     current: await Promise.all([bob, cy, dan, eve].map(async (rid) => (await g.relations.get(rid))!.is_current)),
     now: (await g.retrieve("ann fay")).context,
     as_of: (await g.retrieve("ann fay", { as_of: "2024-06-01T00:00:00Z" })).context,
+  });
+}
+
+async function duplicateGroups(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_dupes`, resolver: "exact" });
+  const entities = [
+    { type: "Person", name: "Ada Lovelace", external_ids: { crm: "1" } },
+    { type: "Person", name: "Augusta King", external_ids: { crm: "1" } },
+    { type: "Person", name: "Jonathan Smithers" },
+    { type: "Person", name: "Jonathon Smithers" },
+    { type: "Company", name: "Initech", external_ids: { crm: "7" } },
+    { type: "Company", name: "Initech Systems", aliases: ["INITECH"] },
+    { type: "Company", name: "Initrode", external_ids: { crm: "7" } },
+    { type: "Product", name: "Initech" },
+    { type: "Place", name: "\u00c9cole", aliases: ["NYC"] },
+    { type: "Place", name: "Ecole Normale", aliases: ["nyc"] },
+    { type: "Project", name: "Project 12" },
+    { type: "Project", name: "Project 13" },
+  ];
+  const visit = { from_entity: "person:ada-lovelace", type: "VISITED", to_entity: "place:nyc" };
+  await g.insert.facts({ entities, relations: [visit] }, { placeholders: true });
+  const schema = {
+    entities: [
+      { name: "Org", aliases: ["Firm"] },
+      { name: "Company", parent: "Org" },
+    ],
+  };
+  const typed = new SelfGraph(graph.store, { namespace: `${graph.namespace}_dupes_schema`, schema, resolver: "exact" });
+  await typed.insert.facts({
+    entities: [
+      { type: "Org", name: "Acme", aliases: ["AC"] },
+      { type: "Company", name: "Acme Widgets", aliases: ["ac"] },
+    ],
+  });
+  const finder = (options: DuplicateEntitiesOptions = {}) => g.maintenance.duplicateEntities(options);
+  return toJsonable({
+    groups: [
+      await finder(),
+      await finder({ limit: 2 }),
+      await finder({ type: "person", threshold: 1 }),
+      await finder({ threshold: 0.5, type: "Project" }),
+      await finder({ threshold: 0.97 }),
+      await typed.maintenance.duplicateEntities({ type: "firm" }),
+    ],
+    errors: [
+      await errorOf(() => finder({ threshold: 0 })),
+      await errorOf(() => finder({ threshold: 1.5 })),
+      await errorOf(() => finder({ limit: 0 })),
+      await errorOf(() => finder({ bogus: 1 } as DuplicateEntitiesOptions)),
+    ],
   });
 }
 

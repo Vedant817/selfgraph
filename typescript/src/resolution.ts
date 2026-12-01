@@ -25,6 +25,7 @@ import {
   DEFAULT_STATUS,
   type DecisionTrace,
   DecisionTraceInput,
+  type DuplicateEntityGroup,
   type Entity,
   EntityInput,
   type EntityMatch,
@@ -67,6 +68,7 @@ const MAX_QUESTIONS = 3;
 const ALIAS_CONFIDENCE = 0.95;
 const PREFIX_LIMIT = 4;
 const PREFIX_SCALE = 0.1;
+const DUPLICATE_REASONS = ["external_id", "alias", "similarity"];
 const GENERATIONAL = new Set(["jr", "sr", "ii", "iii", "iv"]);
 const LLM_SYSTEM =
   "You decide whether two mentions name the same real-world entity. Answer same=true only when you are " +
@@ -478,6 +480,100 @@ export async function findEntities(
   }
   found.sort((a, b) => b.score - a.score || comparePy(a.entity.id, b.entity.id));
   return found.slice(0, args.limit);
+}
+
+/**
+ * Compare two pair scores for picking a group's strongest pair: higher confidence, then external id, alias, similarity.
+ *
+ * @param a ([number, string]): the first confidence and reason.
+ * @param b ([number, string]): the second confidence and reason.
+ * @return (boolean): true when a is stronger than b.
+ */
+function stronger(a: [number, string], b: [number, string]): boolean {
+  return a[0] > b[0] || (a[0] === b[0] && DUPLICATE_REASONS.indexOf(a[1]) < DUPLICATE_REASONS.indexOf(b[1]));
+}
+
+/**
+ * Follow a union-find parent map to the root of an entity's group.
+ *
+ * @param parent (Map<string, string>): each joined id's parent.
+ * @param eid (string): the entity id.
+ * @return (string): the root id.
+ */
+function root(parent: Map<string, string>, eid: string): string {
+  let at = eid;
+  while ((parent.get(at) ?? at) !== at) at = parent.get(at)!;
+  return at;
+}
+
+/**
+ * Group the stored entities a fuzzy default resolver would merge, reading every entity in id order. Two entities pair when their types are compatible and the resolver scores one against the other; a group is a connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
+ * @param args ({ type, limit, schema }): only entities whose type may merge with this cleaned type (null for every type), the most groups to return, and the active schema for type compatibility.
+ * @return (DuplicateEntityGroup[]): the groups, highest confidence first, then by id.
+ */
+export async function duplicateEntities(
+  runner: Runner,
+  ns: string,
+  resolver: DefaultResolver,
+  args: { type: string | null; limit: number; schema: ParsedSchema | null },
+): Promise<DuplicateEntityGroup[]> {
+  const wanted = args.type === null ? null : compatibleTypes(args.type, args.schema);
+  const buckets = new Map<string, Entity[]>();
+  const pages = ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+  for await (const rows of pages) {
+    for (const ent of rows.map(decodeEntity)) {
+      const tkey = ops.entityTypeKey(ent.type);
+      if (ent.placeholder || (wanted !== null && !wanted.has(tkey))) continue;
+      for (const key of [`type:${tkey}`, ...matchKeys(ent.name, ent.aliases, ent.external_ids)]) {
+        const bucket = buckets.get(key);
+        if (bucket === undefined) buckets.set(key, [ent]);
+        else bucket.push(ent);
+      }
+    }
+  }
+  const compatible = new Map<string, Set<string>>();
+  const seen = new Set<string>();
+  const parent = new Map<string, string>();
+  const links: Array<[string, string, [number, string]]> = [];
+  for (const [key, bucket] of buckets) {
+    const typed = key.startsWith("type:");
+    bucket.forEach((a, i) => {
+      if (!typed && !compatible.has(a.type)) compatible.set(a.type, compatibleTypes(a.type, args.schema));
+      for (const b of bucket.slice(i + 1)) {
+        if (!typed) {
+          const bkey = ops.entityTypeKey(b.type);
+          const pair = JSON.stringify([a.id, b.id]);
+          if (bkey === ops.entityTypeKey(a.type) || !compatible.get(a.type)!.has(bkey) || seen.has(pair)) continue;
+          seen.add(pair);
+        }
+        const hit = resolver.score(a, b);
+        if (hit === null) continue;
+        links.push([a.id, b.id, hit]);
+        const [ra, rb] = [root(parent, a.id), root(parent, b.id)].sort(comparePy) as [string, string];
+        parent.set(rb, ra);
+      }
+    });
+  }
+  const members = new Map<string, Set<string>>();
+  const best = new Map<string, [number, string]>();
+  for (const [aId, bId, hit] of links) {
+    const top = root(parent, aId);
+    const ids = members.get(top) ?? new Set<string>();
+    members.set(top, ids.add(aId).add(bId));
+    const held = best.get(top);
+    if (held === undefined || stronger(hit, held)) best.set(top, hit);
+  }
+  const groups = [...members].map(([top, ids]) => ({
+    entities: [...ids].sort(comparePy),
+    reason: best.get(top)![1] as DuplicateEntityGroup["reason"],
+    confidence: best.get(top)![0],
+  }));
+  groups.sort((a, b) => b.confidence - a.confidence || comparePy(a.entities[0]!, b.entities[0]!));
+  return groups.slice(0, args.limit);
 }
 
 export class LLMResolver implements EntityResolver {

@@ -9,13 +9,23 @@ import type {
   DecayResult,
   DedupeGroup,
   DedupeResult,
+  DuplicateEntityGroup,
   Entity,
   PruneResult,
   Relation,
 } from "../models.js";
 import * as ops from "../ops.js";
+import { DefaultResolver, duplicateEntities } from "../resolution.js";
 import { canonicalEntityType, canonicalRelationType } from "../schema.js";
-import { checkOptions, keysOf, parseTime, requireBool, requireList } from "../validate.js";
+import {
+  checkOptions,
+  keysOf,
+  parseTime,
+  requireBool,
+  requireInt,
+  requireList,
+  requireOptionalText,
+} from "../validate.js";
 import { Resource } from "./common.js";
 
 export interface DecayOptions {
@@ -46,7 +56,14 @@ const PRUNE_KEYS = keysOf<PruneOptions>({
   include_certified: true,
   dry_run: true,
 });
+export interface DuplicateEntitiesOptions {
+  type?: string | null;
+  threshold?: number;
+  limit?: number;
+}
+
 const DEDUPE_RELATIONS_KEYS = keysOf<DedupeRelationsOptions>({ dry_run: true });
+const DUPLICATE_ENTITIES_KEYS = keysOf<DuplicateEntitiesOptions>({ type: true, threshold: true, limit: true });
 const SKEW_MS = 60_000;
 const UNSCORED = `no items have a relevance score yet; ${DECAY_HINT}`;
 const SURVIVOR_RULE =
@@ -315,5 +332,27 @@ export class Maintenance extends Resource {
     const removed = merged.reduce((n, g) => n + g.duplicates.length, 0);
     log(`deduplicated ${merged.length} relation groups in namespace '${ns}', removing ${removed} duplicates`, "info");
     return { dry_run: dryRun, groups: merged, certified: held, deleted, note: merged.length ? SURVIVOR_RULE : null };
+  }
+
+  /**
+   * List groups of stored entities the default resolver would merge, without changing anything.
+   *
+   * A pair is reported when its types are compatible and a fuzzy DefaultResolver with this threshold would merge them: a shared external id, a folded name or alias match, or a similar name that distinctNames keeps together. A group is a connected set of pairs with the confidence and reason of its strongest pair.
+   *
+   * @param options (DuplicateEntitiesOptions): type, only entities of this type and the types it may merge with, ignoring letter case; threshold, the name similarity a similarity pair needs, in (0, 1], default 0.92; limit, the most groups to return, default 100.
+   * @return (DuplicateEntityGroup[]): each group's entity ids in id order, reason, and confidence; highest confidence first, then by id.
+   */
+  async duplicateEntities(options: DuplicateEntitiesOptions = {}): Promise<DuplicateEntityGroup[]> {
+    checkOptions("maintenance.duplicateEntities", options, DUPLICATE_ENTITIES_KEYS);
+    const type = options.type ?? null;
+    requireOptionalText("type filter", type);
+    const resolver = new DefaultResolver({ fuzzy: true, threshold: options.threshold ?? 0.92 });
+    const limit: unknown = options.limit ?? 100;
+    requireInt("limit", limit);
+    if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
+    const schema = this.graph.schema;
+    return this.graph.read((store, ns) =>
+      duplicateEntities(store, ns, resolver, { type: type === null ? null : ops.cleanText(type), limit, schema }),
+    );
   }
 }

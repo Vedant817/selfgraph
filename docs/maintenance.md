@@ -1,15 +1,16 @@
 # Maintenance
 
-`graph.maintenance` has three operations:
+`graph.maintenance` has four operations:
 
 | Operation | Does |
 |-----------|------|
 | [`decay`](#decay) | Scores how relevant each entity and relation still is. |
 | [`prune`](#prune) | Removes what falls below a bar. |
 | [`dedupe_relations`](#dedupe_relations) | Merges duplicate relations. |
+| [`duplicate_entities`](#duplicate_entities) | Lists entities that name the same thing. Read only. |
 
-Nothing runs on its own. All three are dry runs by default. Pass `dry_run=False`
-to write.
+Nothing runs on its own. The first three are dry runs by default. Pass
+`dry_run=False` to write. `duplicate_entities` never writes.
 
 ```python
 scores = await graph.maintenance.decay(half_life_days=30)
@@ -17,6 +18,7 @@ stored = await graph.maintenance.decay(half_life_days=30, dry_run=False)
 plan = await graph.maintenance.prune(min_relevance=0.05)
 done = await graph.maintenance.prune(min_relevance=0.05, dry_run=False)
 merged = await graph.maintenance.dedupe_relations(dry_run=False)
+groups = await graph.maintenance.duplicate_entities(type="Company")
 ```
 
 ## decay
@@ -146,6 +148,56 @@ and `versions_lost` (each duplicate's version count, all deleted). It also has a
 `note` stating the survivor rule. Once applied, it adds `deleted` counts and logs
 one INFO line. Review `versions_lost` in the dry run before applying.
 
+## duplicate_entities
+
+`duplicate_entities(type=None, threshold=0.92, limit=100)` finds entities
+already in the graph that came in under different ids but name the same thing.
+It uses the rules of the [default resolver](resolution.md#defaultresolver):
+it reports a pair only when `DefaultResolver(fuzzy=True, threshold=threshold)`
+would merge one into the other.
+
+| `reason` | When | `confidence` |
+|----------|------|--------------|
+| `external_id` | They share an external id. | 1.0 |
+| `alias` | A name or alias of one equals a name or alias of the other, ignoring case. | 0.95 |
+| `similarity` | Same type, the name similarity reaches `threshold`, and `distinct_names` keeps them together. | the similarity |
+
+- Only entities whose types may merge pair: the same type ignoring case, or
+  types related through the schema's `parent` or aliases, as in resolution.
+- `distinct_names` keeps names with different numbers, generational suffixes, or
+  single letters apart, so `Project 12` and `Project 13` never pair at any
+  threshold.
+- [Placeholders](inserting.md#references-to-entities-not-yet-inserted) are
+  skipped, since the resolver never offers them.
+- `type` keeps entities of that type and of the types it may merge with,
+  ignoring case; with a schema, an alias matches its type.
+- `threshold` is in `(0, 1]` and applies only to `similarity`. `limit` is the
+  most groups to return, at least 1.
+
+It returns a list of groups, each `{entities, reason, confidence}`. A group is a
+connected set of pairs: when A pairs with B and B with C, the group holds all
+three, even if A and C would not pair directly. `entities` lists the ids in id
+order. `reason` and `confidence` come from the group's strongest pair: the
+highest confidence, then `external_id` before `alias` before `similarity`.
+Groups come highest confidence first, then by their first id.
+
+Nothing is merged. Review a group, then pass two of its ids to
+[`entities.merge`](resolution.md#merging-stored-entities-by-hand), once per
+entity to fold in:
+
+```python
+for group in await graph.maintenance.duplicate_entities():
+    survivor, *rest = group.entities
+    for absorbed in rest:
+        await graph.entities.merge(survivor, absorbed)
+```
+
+The finder reads every entity in the namespace once, in id order, and keeps the
+ones it considers in memory. It finds shared external ids and names through an
+index of each entity's keys, and compares every pair of entities of the same
+type for similarity, so that part grows with the square of the largest type's
+size. Narrow it with `type` on large graphs.
+
 ## Scale
 
 Each operation reads a page at a time and writes in batches of up to 1000 ids.
@@ -161,16 +213,19 @@ selfgraph maintenance prune --older-than 2025-01-01 --type Session
 selfgraph maintenance prune --older-than 2025-01-01 --relation-type VISITED
 selfgraph maintenance prune --min-relevance 0.05 --apply
 selfgraph maintenance dedupe-relations --apply
+selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit 20
 ```
 
 - The CLI writes only with `--apply`. `decay` also takes `--now`.
 - The MCP tools `maintenance_decay`, `maintenance_prune`, and
   `maintenance_dedupe_relations` take the same arguments, with `dry_run` defaulting to
-  true.
+  true. The read-only `maintenance_duplicate_entities` takes `type`, `threshold`,
+  and `limit`.
 - In TypeScript the options keep their Python names:
 
 ```ts
 await graph.maintenance.decay({ half_life_days: 30, dry_run: false });
 await graph.maintenance.prune({ older_than: "2025-01-01", dry_run: false });
 await graph.maintenance.dedupeRelations({ dry_run: false });
+await graph.maintenance.duplicateEntities({ type: "Company", threshold: 0.95 });
 ```

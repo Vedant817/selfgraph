@@ -282,6 +282,10 @@ off, as `unmerge` writes them back.
 - Merge records that rewrote onto the absorbed entity are not updated. Unmerge
   them first if you may want to undo them later.
 
+To find candidates, [`maintenance.duplicate_entities`](maintenance.md#duplicate_entities)
+lists stored entities the default resolver would merge, each group ready to pass
+here a pair at a time.
+
 ## Looking up entities
 
 `entities.find(name, type=None, fuzzy=False, limit=10)` turns a name into the
@@ -322,6 +326,7 @@ and the other stores, read every entity.
 | Look up entities by external id | `selfgraph entity find --external-id SYSTEM=ID` | `find_entities` `external_id` |
 | List merge records | `selfgraph entity merges ID` | `entity_merges` |
 | Merge two stored entities | `selfgraph entity merge SURVIVOR ABSORBED` | `merge_entities` |
+| Find stored duplicates | `selfgraph maintenance duplicate-entities [--type T] [--threshold X] [--limit N]` | `maintenance_duplicate_entities` |
 | Reverse a merge | `selfgraph entity unmerge MERGE_ID` | `unmerge_entity` |
 
 ## TypeScript
