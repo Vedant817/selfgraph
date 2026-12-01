@@ -18,11 +18,20 @@ import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } f
 import { diffTimeline, diffTimelineView } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
-import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "./install.js";
+import {
+  AGENTS,
+  applyChanges,
+  applyHooks,
+  HOOK_COMMAND,
+  planHooks,
+  planInstall,
+  SERVER_ARGS,
+  SERVER_COMMAND,
+} from "./install.js";
 import { log, setLogger } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
-import { runStdio } from "./mcp.js";
+import { runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -78,7 +87,7 @@ import {
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES } from "./schema.js";
-import { LEVELS, SEED_TIERS } from "./tiers.js";
+import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { parseTime } from "./validate.js";
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
@@ -225,6 +234,8 @@ const choiceArg =
     }
     return value as T;
   };
+
+const MCP_TRANSPORTS = ["stdio", "http"] as const;
 
 const SETTING_CHOICES = new Set(["--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"]);
 
@@ -394,6 +405,21 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
       process.stderr.write(`warning: --${key} is ignored by store ${storeKind(settings)}\n`);
   }
   return { ...settings, ...Object.fromEntries(ignored.map((key) => [key, null])) };
+}
+
+/**
+ * The settings given as flags that the store does not ignore, as the strings typed.
+ *
+ * @param cmd (Command): the command being run.
+ * @return (Record<string, string>): each setting key and its flag value.
+ */
+function givenSettings(cmd: { optsWithGlobals(): GlobalOptions }): Record<string, string> {
+  const given: Record<string, unknown> = cmd.optsWithGlobals();
+  const settings = connectSettings(cmd);
+  const keys = SETTING_KEYS.filter(
+    (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
+  );
+  return Object.fromEntries(keys.map((key) => [key, given[flag(key)] as string]));
 }
 
 /**
@@ -1066,11 +1092,16 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
   mt.command("rename-type")
-    .description("rename an entity type and move its ids; prints the plan unless --apply")
-    .argument("<old>", "the entity type to rename")
-    .argument("<new>", "the new entity type")
+    .description("rename an entity or relation type; prints the plan unless --apply")
+    .argument("<old>", "the type to rename")
+    .argument("<new>", "the new type")
+    .option("--relation", "rename a relation type instead of an entity type", false)
     .option("--apply", "rename what the plan lists", false)
-    .action((old, type, o, cmd) => emit(cmd, (g) => g.maintenance.renameType(old, type, { dry_run: !o.apply })));
+    .action((old, type, o, cmd) =>
+      emit(cmd, (g) =>
+        g.maintenance.renameType(old, type, { kind: o.relation ? "relation" : "entity", dry_run: !o.apply }),
+      ),
+    );
   mt.command("duplicate-entities")
     .description("list groups of entities the default resolver would merge")
     .option("--type <type>", "only entities of this type and the types it may merge with")
@@ -1160,9 +1191,24 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action(() => writeOut(`${dumps({ selfgraph: version })}\n`));
   program
     .command("mcp")
-    .description("run the MCP server over stdio; it honours the global options listed below")
+    .description("run the MCP server over stdio or streamable HTTP; it honours the global options listed below")
+    .addOption(
+      new Option("--transport <transport>", "default stdio")
+        .choices(MCP_TRANSPORTS)
+        .argParser(choiceArg("--transport", MCP_TRANSPORTS)),
+    )
+    .option("--host <host>", "HTTP address to bind (default 127.0.0.1)")
+    .option("--port <port>", "HTTP port (default 8765)")
+    .option("--token <token>", "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    .option(
+      "--read-only",
+      "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",
+    )
     .configureHelp({ showGlobalOptions: true })
-    .action((_o, cmd) => runStdio(connectSettings(cmd)));
+    .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
+      if (o.transport === "http") await runHttp(connectSettings(cmd), o);
+      else await runStdio(connectSettings(cmd));
+    });
   program
     .command("install")
     .summary("add the MCP server to an agent's config")
@@ -1175,17 +1221,12 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--remove", "remove the selfgraph server, and the Claude Code skill")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
-      const given: Record<string, unknown> = cmd.optsWithGlobals();
-      const settings = connectSettings(cmd);
-      const flags = SETTING_KEYS.filter(
-        (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
-      );
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
         command: SERVER_COMMAND,
         args: SERVER_ARGS,
-        settings: Object.fromEntries(flags.map((key) => [key, given[flag(key)] as string])),
+        settings: givenSettings(cmd),
         cwd: process.cwd(),
         home: homedir(),
       });
@@ -1418,6 +1459,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(SEED_TIERS)
         .argParser(choiceArg("--seeds", SEED_TIERS)),
     )
+    .addOption(
+      new Option("--rerank <tier>", "reranking tier (default: the level's)")
+        .choices(RERANK_TIERS)
+        .argParser(choiceArg("--rerank", RERANK_TIERS)),
+    )
     .option("--depth <n>", "traversal hops", intArg("--depth"), RETRIEVE_DEFAULTS.depth)
     .option("--k <n>", "seed count", intArg("--k"), RETRIEVE_DEFAULTS.k)
     .option("--max-nodes <n>", "entity cap", intArg("--max-nodes"), RETRIEVE_DEFAULTS.max_nodes)
@@ -1441,6 +1487,7 @@ export function buildParser(): Command<[], GlobalOptions> {
           seeds: o.seeds,
           skip_hubs: o.skipHubs === true,
           numbered: o.numbered === true,
+          rerank: o.rerank,
         });
         return o.contextOnly ? new Text(result.context) : result;
       }),
@@ -1578,8 +1625,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
 
-  const codeCommands = program.command("code").description("index source code into the graph, or follow its calls");
-  const code = codeCommands
+  const codeGroup = program.command("code").description("index source code into the graph, or follow its calls");
+  const code = codeGroup
     .command("index <directories...>")
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
@@ -1598,7 +1645,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       secondsArg,
     )
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
-  codeCommands
+  codeGroup
     .command("impact <id>")
     .description("follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
     .option("--out", "follow what it reaches instead of what reaches it")
@@ -1619,6 +1666,28 @@ export function buildParser(): Command<[], GlobalOptions> {
         }),
       ),
     );
+
+  codeGroup
+    .command("hook")
+    .description("keep the code graph fresh on commit, merge, and checkout")
+    .command("install")
+    .summary("add or remove the git hooks")
+    .description(
+      "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the " +
+        "background with the global options given here",
+    )
+    .argument("[DIRECTORY...]", "roots to index (default: this folder)")
+    .option("--remove", "remove the selfgraph lines, and each hook left empty")
+    .configureHelp({ showGlobalOptions: true })
+    .action(async (directories: string[], o, cmd) => {
+      const changes = planHooks(directories, {
+        remove: o.remove === true,
+        command: HOOK_COMMAND,
+        settings: givenSettings(cmd),
+      });
+      const lines = applyHooks(changes);
+      if (lines.length) await writeOut(`${lines.join("\n")}\n`);
+    });
 
   entityCommands(program);
   relationCommands(program);

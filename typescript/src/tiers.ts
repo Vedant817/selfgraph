@@ -7,8 +7,10 @@ export const EXTRACTION_TIERS = ["regex", "spacy", "llm"] as const;
 export type ExtractionTier = (typeof EXTRACTION_TIERS)[number];
 export const SEED_TIERS = ["bm25", "synonyms", "embeddings"] as const;
 export type SeedTier = (typeof SEED_TIERS)[number];
+export const RERANK_TIERS = ["off", "lexical", "embeddings"] as const;
+export type RerankTier = (typeof RERANK_TIERS)[number];
 
-export const CAPABILITIES = ["extraction", "resolution", "contradiction", "seeds", "traversal"] as const;
+export const CAPABILITIES = ["extraction", "resolution", "contradiction", "seeds", "traversal", "rerank"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 export const LADDERS: Readonly<Record<Capability, readonly string[]>> = {
@@ -17,30 +19,61 @@ export const LADDERS: Readonly<Record<Capability, readonly string[]>> = {
   contradiction: ["off", "warn", "supersede", "llm"],
   seeds: SEED_TIERS,
   traversal: ["bfs", "dfs", "ppr"],
+  rerank: RERANK_TIERS,
 };
 
 export const PRESETS: Readonly<Record<Level, Readonly<Record<Capability, string>>>> = {
-  light: { extraction: "regex", resolution: "exact", contradiction: "warn", seeds: "bm25", traversal: "bfs" },
+  light: {
+    extraction: "regex",
+    resolution: "exact",
+    contradiction: "warn",
+    seeds: "bm25",
+    traversal: "bfs",
+    rerank: "off",
+  },
   balanced: {
     extraction: "spacy",
     resolution: "default",
     contradiction: "warn",
     seeds: "synonyms",
     traversal: "bfs",
+    rerank: "off",
   },
-  max: { extraction: "llm", resolution: "llm", contradiction: "llm", seeds: "embeddings", traversal: "ppr" },
+  max: {
+    extraction: "llm",
+    resolution: "llm",
+    contradiction: "llm",
+    seeds: "embeddings",
+    traversal: "ppr",
+    rerank: "embeddings",
+  },
 };
 
 export const CEILINGS: Readonly<Record<Level, Readonly<Record<Capability, string>>>> = {
-  light: { extraction: "regex", resolution: "exact", contradiction: "supersede", seeds: "bm25", traversal: "ppr" },
+  light: {
+    extraction: "regex",
+    resolution: "exact",
+    contradiction: "supersede",
+    seeds: "bm25",
+    traversal: "ppr",
+    rerank: "lexical",
+  },
   balanced: {
     extraction: "spacy",
     resolution: "fuzzy",
     contradiction: "supersede",
     seeds: "synonyms",
     traversal: "ppr",
+    rerank: "lexical",
   },
-  max: { extraction: "llm", resolution: "llm", contradiction: "llm", seeds: "embeddings", traversal: "ppr" },
+  max: {
+    extraction: "llm",
+    resolution: "llm",
+    contradiction: "llm",
+    seeds: "embeddings",
+    traversal: "ppr",
+    rerank: "embeddings",
+  },
 };
 
 /**

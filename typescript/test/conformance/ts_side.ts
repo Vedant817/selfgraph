@@ -53,6 +53,7 @@ import {
   toOssie,
   ValidationError,
 } from "../../src/index.js";
+import { hookBlock, mergeHook } from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
@@ -65,7 +66,7 @@ import {
   syncAttributes,
 } from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
-import { callTool, isBlockedQuery } from "../../src/mcp.js";
+import { callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -84,6 +85,7 @@ import {
   llmTimeout,
   namespaceListing,
   parseJson,
+  readOnlySetting,
   SYNC_GLOBS,
   scanFolder,
   syncFiles,
@@ -548,6 +550,28 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
+ * Parse the read_only setting and list the tools a read-only MCP server serves.
+ *
+ * @return ({ settings: unknown[]; tools: string[] }): each value's parsed flag or error, and the sorted read-only tool names.
+ */
+function mcpReadOnly(): { settings: unknown[]; tools: string[] } {
+  const settings = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].map((value) => {
+    try {
+      return readOnlySetting(value);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field, surfaceHint(exc.message)];
+    }
+  });
+  return {
+    settings,
+    tools: servedTools(true)
+      .map((t) => t.name)
+      .sort(),
+  };
+}
+
+/**
  * Parse a value with an unknown key and return the error message.
  *
  * @param kind ("facts" | "schema"): which input it is.
@@ -805,6 +829,7 @@ export function schemaWarnings(): {
   llm_prefix_errors: unknown[];
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
+  mcp_read_only: { settings: unknown[]; tools: string[] };
   iso_times: string[];
   relative_times: string[];
   terms_subtypes: unknown[];
@@ -1037,6 +1062,7 @@ export function schemaWarnings(): {
     llm_prefix_errors: llmPrefixErrors(),
     deep_property_errors: deepPropertyErrors(),
     llm_setting_errors: llmSettingErrors(),
+    mcp_read_only: mcpReadOnly(),
     datetime_errors: ["0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-02:00"].map((text) => {
       try {
         parseTime(text, "event_time");
@@ -1135,6 +1161,28 @@ const CODE_LANGUAGE_NAMES = [
   "Makefile",
   "s.css",
 ];
+
+const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's", level: "" };
+const HOOK_TEXTS = [null, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"];
+
+/**
+ * Render code hook blocks and merge them into and out of hook scripts.
+ *
+ * @return ({ blocks: string[]; merged: Array<Array<string | null>> }): the blocks per argument set, and each script merged with a block, a new block, and none.
+ */
+export function codeHooks(): { blocks: string[]; merged: Array<Array<string | null>> } {
+  const blocks = [
+    hookBlock(["selfgraph"], {}, [], ""),
+    hookBlock(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
+    hookBlock(["/opt/my python/bin/python", "-m", "selfgraph"], { namespace: "x" }, ["."], "it's"),
+  ];
+  const merged = HOOK_TEXTS.map((text) => {
+    const first = mergeHook(text, blocks[0]!);
+    const second = mergeHook(first, blocks[1]!);
+    return [first, second, mergeHook(second, blocks[1]!), mergeHook(second, null), mergeHook(text, null)];
+  });
+  return { blocks, merged };
+}
 
 /**
  * Decide each ignore case's paths, a trailing slash marking a directory, and look up each file name's language.
@@ -2260,6 +2308,34 @@ async function errorOf(call: () => Promise<unknown>): Promise<object | string> {
   return "accepted";
 }
 
+const HTTP_OPTIONS: [string, number | string][] = [
+  ["0.0.0.0", 8765],
+  ["::", "8765"],
+  ["127.0.0.2", " +8080 "],
+  ["[::1]", 1],
+  ["LocalHost", 65535],
+  ["localhost", "0"],
+  ["localhost", "65536"],
+  ["localhost", "80x"],
+  ["localhost", 1.5],
+  [" ", 8765],
+];
+const HTTP_REQUESTS: [Record<string, string>, boolean, string | null][] = [
+  [{ host: "127.0.0.1:8765" }, true, null],
+  [{ host: "[::1]:8765" }, true, null],
+  [{ host: "localhost" }, true, null],
+  [{ host: "127.9.9.9:1", origin: "http://localhost:3000" }, true, null],
+  [{ host: "evil.example:8765" }, true, null],
+  [{ host: "127.0.0.1.evil.example" }, true, null],
+  [{}, true, null],
+  [{ host: "localhost:1", origin: "null" }, true, null],
+  [{ host: "localhost:1", origin: "http://[::1]:1" }, true, null],
+  [{ host: "localhost:1", origin: "https://evil.example" }, true, null],
+  [{ host: "evil.example", authorization: "Bearer t" }, false, "t"],
+  [{ host: "evil.example", authorization: "bearer t" }, false, "t"],
+  [{ host: "localhost:1" }, true, "t"],
+];
+
 /**
  * Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
  *
@@ -2275,6 +2351,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
   return {
     cypher_query_length: await errorOf(() => graph.runCypher(`RETURN 1 // ${"é".repeat(32_768)}`)),
     cypher_keyword_boundary: { blocked: isBlockedQuery("RETURN 42SET") },
+    mcp_http_options: await Promise.all(
+      HTTP_OPTIONS.map(([host, port]) => errorOf(async () => httpOptions({ host, port, token: "" }))),
+    ),
+    mcp_http_refusals: HTTP_REQUESTS.map(([headers, loopback, token]) => httpRefusal(headers, loopback, token)),
     proto_value_type: await errorOf(() =>
       graph.insert.facts({
         entities: [{ type: "Person", name: "Proto", external_ids: JSON.parse('{"__proto__":1}') }],
@@ -3163,6 +3243,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
+  out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
@@ -3598,6 +3679,58 @@ async function passageRanking(graph: SelfGraph): Promise<{ tied: string; ranked:
 }
 
 /**
+ * Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each tier's reported tiers and contexts, and the errors.
+ */
+async function rerankTiers(graph: SelfGraph): Promise<unknown> {
+  const people = {
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "City", name: "Paris" },
+    ],
+  };
+  const links = [
+    ["WORKS_AT", "company:acme"],
+    ["LIVES_IN", "city:paris"],
+    ["LIKES", "fruit:mango"],
+  ];
+  const namespace = `${graph.namespace}_rerank`;
+  const g = new SelfGraph(graph.store, {
+    namespace,
+    extractor: { extract: async () => people },
+    embedder: { embed: async (texts) => texts.map((t) => [t.toLowerCase().split("paris").length - 1, 1]) },
+  });
+  const companies = [
+    { type: "Company", name: "Acme" },
+    { type: "Fruit", name: "Mango" },
+  ];
+  await g.insert.text("Ann works at Acme.", { source_id: "work" });
+  await g.insert.text("Ann lives in Paris.", { source_id: "home" });
+  await g.insert.facts({ entities: companies });
+  await g.insert.facts({ relations: links.map(([t, e]) => ({ from_entity: "person:ann", type: t!, to_entity: e! })) });
+  const out: Record<string, unknown> = {};
+  for (const tier of ["off", "lexical", "embeddings"] as const) {
+    const full = await g.retrieve("Ann Paris", { rerank: tier, budget_tokens: 3000 });
+    const tight = await g.retrieve("Ann Paris", { rerank: tier, budget_tokens: 40 });
+    out[tier] = { tiers: full.tiers, context: full.context, tight: tight.context };
+  }
+  const custom = new SelfGraph(graph.store, {
+    namespace,
+    reranker: { score: async (_query, texts) => texts.map((t) => t.length) },
+  });
+  out.custom = (await custom.retrieve("Ann Paris")).context;
+  const cited = await g.retrieve("Ann Paris", { rerank: "lexical", numbered: 3 });
+  out.numbered = { context: cited.context, evidence: cited.evidence };
+  out.errors = [
+    await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
+    await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
+  ];
+  return out;
+}
+
+/**
  * Retrieve by plural and singular words that name an entity's type, name, or a non-Latin word.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -3961,6 +4094,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   await g.entities.create("Ann", "Employer");
   const plan = await g.maintenance.renameType("company", "Employer");
   const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const relation = await g.maintenance.renameType("works at", "employed_by", { kind: "relation", dry_run: false });
   const edges = [];
   for (const label of ["Entity", "Profile", "DecisionTrace"])
     edges.push(await graph.store.matchEdges(ns, { from_label: label }));
@@ -3970,12 +4104,14 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   return toJsonable({
     plan,
     done,
+    relation,
     edges,
     nodes,
     errors: [
       await errorOf(() => g.maintenance.renameType("Person", "Employer", { dry_run: false })),
       await errorOf(() => g.maintenance.renameType("Person", "Relation")),
       await errorOf(() => g.maintenance.renameType("Person", " ")),
+      await errorOf(() => g.maintenance.renameType("LIKES", "X", { kind: "edge" as never })),
     ],
   });
 }

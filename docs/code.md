@@ -293,7 +293,9 @@ and `as_of` still show the old code. Pass `remove_missing=False` to index part o
 a codebase, such as one language, without retiring the rest.
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
-a file changes ([CLI](cli.md#code-index)). The MCP `index_code` tool runs the same
+a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
+writes git hooks that index again after each commit, merge, and checkout
+([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
 index on directories inside the server's working directory ([MCP](mcp.md#indexing-code)).
 
 ## Several roots

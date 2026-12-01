@@ -83,7 +83,7 @@ from .models import (
     UnmergeResult,
     UnsupportedSentence,
 )
-from .protocols import Embedder, Extractor, GraphStore, LLMClient
+from .protocols import Embedder, Extractor, GraphStore, LLMClient, Reranker
 from .resolution import DefaultResolver, EntityResolver, LLMResolver, ResolutionDecision, ResolverMode
 from .schema import Definition, EntityType, PropertySpec, RelationEndpoint, RelationType, Schema, TermMapping
 from .sync import SyncSelfGraph
@@ -133,6 +133,7 @@ __all__ = [
     "LLMClient",
     "Extractor",
     "Embedder",
+    "Reranker",
     "Level",
     "Entity",
     "Certification",

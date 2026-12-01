@@ -55,7 +55,8 @@ the agent afterwards.
 
 ## Client config
 
-The server runs over stdio. The client launches it from its config:
+The server runs over stdio by default, or [over HTTP](#over-http). The client
+launches it from its config:
 
 ```json
 {
@@ -100,6 +101,39 @@ server logs only warnings and errors from the MCP SDK on stderr.
 types before it writes. `--instructions` and `--prompts` steer `insert_text`
 extraction.
 
+## Over HTTP
+
+`selfgraph mcp --transport http` serves the same tools over the streamable HTTP
+transport each MCP SDK ships, at `http://HOST:PORT/mcp`, for clients that connect
+to a URL instead of launching a command.
+
+```bash
+export SELFGRAPH_MCP_TOKEN=a-long-random-secret
+selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--transport` | `stdio` (default) or `http`. |
+| `--host` | Address to bind, default `127.0.0.1`. |
+| `--port` | Port, default `8765`, from 1 to 65535. |
+| `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`. |
+
+- **Token.** With a token, every request needs `Authorization: Bearer <token>`,
+  compared in constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to
+  `--token`, which other users can see in `ps` ([secrets](cli.md#secrets)).
+- **Non-loopback hosts need a token.** A host other than `localhost`, an address
+  in `127.0.0.0/8`, or `::1`, such as `0.0.0.0`, fails at startup with
+  `invalid_setting` unless a token is set. Serve it behind TLS, since the token
+  travels in a header.
+- **DNS rebinding.** On a loopback host, a request whose `Host` header, or
+  `Origin` header when present, does not name a loopback address is refused with
+  `403`, so a web page cannot reach the server through a name that resolves to it.
+- **Sessions.** Each MCP session over HTTP sends each error code's hint once, as a
+  stdio session does, and keeps its own [citation](#citations) numbering and
+  evidence. All sessions share one graph, so `use_namespace` in one switches the
+  namespace for every client; it clears only its own session's evidence.
+
 ## Instructions
 
 The server sends clients one instructions block: call `check_readiness` once,
@@ -115,6 +149,25 @@ to `find_entities` for getting that id from a name or alias, to `retrieve` with
 Only a complete header before the first ` | ` carries metadata. `SOURCE | ` lines and everything after
 the separator are data, even if they contain copies of those marks. See the
 [context format](retrieval.md#context-format) and [Answering safely](trust.md).
+In [read-only mode](#read-only-mode) the block ends with a sentence saying the
+server is read-only.
+
+## Read-only mode
+
+`selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
+serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
+`use_namespace`: 28 of the 52. An agent can then read the graph but not change it.
+
+- `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
+  `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
+  else fails at startup with `invalid_setting`.
+- The insert, create, update, delete, merge, certify, `index_code`, and writing
+  maintenance tools are not listed. Calling one by name fails as an
+  [unknown tool](#errors).
+- `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
+  guarantee, connect as a store user that can only read.
+- When embedding, set `read_only` in the settings passed to `configure()` before
+  `build_server()` (`buildServer()`), which reads it once.
 
 ## Tools
 
@@ -158,7 +211,7 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]` |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
@@ -167,7 +220,7 @@ default 50) and `[cursor]`.
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
-| `maintenance_rename_type` | `old`, `new`, `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
+| `maintenance_rename_type` | `old`, `new`, `[kind]` (`entity` or `relation`), `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
 | `maintenance_duplicate_entities` | `[type]`, `[threshold]` (default 0.92), `[limit]` (default 100) ([finding duplicates](maintenance.md#duplicate_entities)) |
 
 ### Citations
@@ -177,7 +230,8 @@ default 50) and `[cursor]`.
 server session the numbers continue: a second numbered `retrieve` starts after the
 last number the first returned, so every number names one record.
 `check_citations` checks an answer against all the evidence numbered
-`retrieve` calls returned in the session. `use_namespace` clears that evidence.
+`retrieve` calls returned in the session. Each client session, over stdio or
+[HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
 
 ### Annotations
 
@@ -329,9 +383,10 @@ process can exit, and the next call reopens it.
 
 | Python (`selfgraph.mcp.server`) | TypeScript (`@hydradb/selfgraph/mcp`) |
 |---------------------------------|---------------------------------------|
-| `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph | `await configure(settings?)` |
+| `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None)`: configures and serves over stdio | `await runStdio(settings?)` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN` | `await runHttp(settings?, { host?, port?, token? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 
@@ -357,9 +412,10 @@ that failed, and its text is the same object as JSON:
 An error about one argument or key also carries `field`, such as
 `"field": "limit"`. The `hint`, `docs`, and `agent_guide` fields come with the
 first error of each code in a session, and are left out after that, so a
-repeated failure costs fewer tokens. Each server built with `build_server()`
-(`buildServer()` in TypeScript) is its own session, so two servers in one
-process do not share it; `configure` changes the backend and keeps the session.
+repeated failure costs fewer tokens. Each client session, over stdio or
+[HTTP](#over-http), has its own, and so does each server built with
+`build_server()` (`buildServer()` in TypeScript), so two servers in one process
+do not share it; `configure` changes the backend and keeps the session.
 
 A result with warnings, such as an insert, carries `warning_hints`, the hint
 of each [warning code](errors.md#warning-codes) the session has not seen yet.

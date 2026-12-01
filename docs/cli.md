@@ -43,6 +43,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 | `--max-tier` | A cost cap no capability climbs past: `light`, `balanced`, or `max` (default). |
 | `--resolver` | [Entity resolution](resolution.md) on insert: `exact`, `default`, `fuzzy`, or `llm`. Default: by level. |
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
+| `--read-only` | After `mcp` only: serve only the read tools ([read-only mode](mcp.md#read-only-mode)). `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on`, and `0`, `false`, `no`, or `off`, in any letter case. |
 
 ### Validation
 
@@ -58,7 +59,7 @@ A bad setting fails with exit code 2 even when the command needs no graph.
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
 | `--schema-mode strict` without a schema | `schema_mode 'strict' needs a schema` |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
-| Unknown store, mode, timeout, or concurrency | An error. |
+| Unknown store, mode, timeout, concurrency, or `SELFGRAPH_READ_ONLY` value | An error. |
 
 `kuzu` ignores `--auth` and `--database`. Passing either flag prints a warning
 such as `warning: --database is ignored by store kuzu` on stderr. The same
@@ -70,7 +71,7 @@ settings from the environment are ignored silently.
 |---------|------|
 | `init` | Checks the connection, creates the store's indexes or constraints where the backend has them, and prints the store and namespace in use. |
 | `version` | Prints the installed version as JSON. `--version` or `-V` prints it bare. |
-| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags. |
+| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags, or over streamable HTTP with `--transport http`, `--host`, `--port`, and `--token` ([over HTTP](mcp.md#over-http)). `--read-only` serves only the read tools. |
 | `install` | Adds the MCP server to an agent's config. See [`install`](#install). |
 | `schema` | Prints the active schema, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). `schema suggest` [suggests a schema](schema.md#suggesting-a-schema-from-the-graph) from the stored types, with `--extend`, `--min-count N`, and `--format selfgraph` or `neo4j`. Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
 | `readiness` | Prints whether the store is reachable and the namespace holds data, with counts (also by entity and relation type) and lint ([readiness](trust.md#readiness)). |
@@ -86,12 +87,13 @@ settings from the environment are ignored silently.
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. |
 | `sync DIR` | Syncs the text files under `DIR`, extracting only those that changed, once or with `--watch` until interrupted. See [`sync`](#sync). |
 | `code index DIR...` | Indexes source code into the graph, writing only the files that changed, once or with `--watch` until interrupted. See [`code index`](#code-index). |
+| `code hook install [DIR...]` | Writes git hooks that index the code again after each commit, merge, and checkout. See [`code hook install`](#code-hook-install). |
 | `code impact ID` | Follows calls from a code entity transitively. See [`code impact`](#code-impact). |
 | `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. `list --placeholder` lists only placeholders. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
-| `maintenance` | `decay`, `prune`, `dedupe-relations`, `rename-type OLD NEW`, `duplicate-entities`. The first four print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
+| `maintenance` | `decay`, `prune`, `dedupe-relations`, `rename-type OLD NEW [--relation]`, `duplicate-entities`. The first four print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
 
 An unknown command fails with exit code 2.
 
@@ -130,6 +132,7 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--entity` | | An entity id to start from instead of a query (repeatable). |
 | `--strategy` | by level | `bfs`, `dfs`, or `ppr`. |
 | `--seeds` | by level | `bm25` or `synonyms`. See [seeding tiers](retrieval.md#seeding-tiers). |
+| `--rerank` | by level | `off` or `lexical`. See [reranking](retrieval.md#reranking). |
 | `--depth` | 3 | Hops from each seed. |
 | `--k` | 20 | Seed entities. |
 | `--max-nodes` | 200 | Entity cap. |
@@ -262,6 +265,38 @@ first reached it, and `truncated`.
 | `--limit N` | 500 | Most entities to print. `truncated` is true when more were reachable. |
 | `--as-of`, `--known-at` | now | Walk the graph as of a time, or only what it held then. |
 
+### `code hook install`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code hook install
+selfgraph code hook install --remove
+```
+
+Writes `post-commit`, `post-merge`, and `post-checkout` hooks in the git
+repository of the current folder, in the folder that `core.hooksPath` names when
+it is set, else `.git/hooks`. Each hook runs `code index` on the `DIR` roots, or
+on the current folder when none is given, from the folder you ran install in and
+with the connection flags you passed, so a relative `--uri` or `DIR` means the
+same thing. It runs in the background with no output, so a commit never waits
+for it and never fails because of it; run `code index` by hand to see a failure.
+It prints one line per hook, such as `post-commit: wrote .git/hooks/post-commit`.
+
+- The SelfGraph lines sit between `# >>> selfgraph code hook >>>` and
+  `# <<< selfgraph code hook <<<`. A hook that already exists keeps its other
+  lines and gets the block at its end; a hook that does not gets `#!/bin/sh`
+  and the block. Each hook is made executable.
+- Installing again replaces the block, so the latest flags and roots win, and
+  prints `unchanged` when nothing differs.
+- `--remove` takes the block out, and deletes a hook only when nothing but a
+  shebang is left.
+- Outside a git working tree, with a `DIR` that is not a directory, or with a
+  credential (`--auth`, `--llm-api-key`, or a URI with a user or password), it
+  fails with exit code 2 before writing anything. Set the credential as a
+  `SELFGRAPH_*` variable where git runs instead; the hook inherits it.
+- Python writes the `selfgraph` command that [`install`](#install) uses.
+  TypeScript writes `npx --no @hydradb/selfgraph`, which runs the copy installed
+  in the project with its grammars and never downloads one.
+
 ### `query`
 
 `query CYPHER --param KEY=VALUE` runs one statement.
@@ -365,6 +400,7 @@ history. Pass credentials through the environment:
 ```bash
 export SELFGRAPH_AUTH=neo4j:password       # instead of --auth
 export SELFGRAPH_LLM_API_KEY=sk-...        # instead of --llm-api-key
+export SELFGRAPH_MCP_TOKEN=...             # instead of mcp --token
 selfgraph --store neo4j --uri bolt://localhost:7687 \
   --llm-provider openai --llm-model gpt-4o-mini \
   insert text "Acme acquired Beta Corp." --source-id notes

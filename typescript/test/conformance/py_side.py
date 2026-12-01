@@ -31,6 +31,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._install import hook_block, merge_hook
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._tracing import (
@@ -79,6 +80,7 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
+    _read_only,
     namespace_listing,
     parse_json,
     scan_folder,
@@ -489,6 +491,20 @@ def llm_setting_errors():
         except ValidationError as exc:
             out.append([exc.code, exc.field, surface_hint(str(exc))])
     return out
+
+
+def mcp_read_only():
+    """Parse the read_only setting and list the tools a read-only MCP server serves.
+
+    @return (dict): each value's parsed flag or error, and the sorted read-only tool names.
+    """
+    settings = []
+    for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"):
+        try:
+            settings.append(_read_only(value))
+        except ValidationError as exc:
+            settings.append([exc.code, exc.field, surface_hint(str(exc))])
+    return {"settings": settings, "tools": sorted(fn.__name__ for fn in mcp_server._served_tools(True))}
 
 
 TOKEN_CHUNK_TEXTS = [
@@ -924,6 +940,7 @@ def schema_warnings():
         "llm_prefix_errors": llm_prefix_errors(),
         "deep_property_errors": deep_property_errors(),
         "llm_setting_errors": llm_setting_errors(),
+        "mcp_read_only": mcp_read_only(),
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "terms_subtypes": [
@@ -1006,6 +1023,28 @@ CODE_IGNORE_CASES = [
     ],
 ]
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
+
+
+HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's", "level": ""}
+HOOK_TEXTS = [None, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"]
+
+
+def code_hooks():
+    """Render code hook blocks and merge them into and out of hook scripts.
+
+    @return (dict): the blocks per argument set, and each script merged with a block, a new block, and none.
+    """
+    blocks = [
+        hook_block(["selfgraph"], {}, [], ""),
+        hook_block(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
+        hook_block(["/opt/my python/bin/python", "-m", "selfgraph"], {"namespace": "x"}, ["."], "it's"),
+    ]
+    merged = []
+    for text in HOOK_TEXTS:
+        first = merge_hook(text, blocks[0])
+        second = merge_hook(first, blocks[1])
+        merged.append([first, second, merge_hook(second, blocks[1]), merge_hook(second, None), merge_hook(text, None)])
+    return {"blocks": blocks, "merged": merged}
 
 
 def code_ignore():
@@ -1876,6 +1915,35 @@ async def error_of(call):
     return "accepted"
 
 
+HTTP_OPTIONS = [
+    ("0.0.0.0", 8765),
+    ("::", "8765"),
+    ("127.0.0.2", " +8080 "),
+    ("[::1]", 1),
+    ("LocalHost", 65535),
+    ("localhost", "0"),
+    ("localhost", "65536"),
+    ("localhost", "80x"),
+    ("localhost", 1.5),
+    (" ", 8765),
+]
+HTTP_REQUESTS = [
+    ({"host": "127.0.0.1:8765"}, True, None),
+    ({"host": "[::1]:8765"}, True, None),
+    ({"host": "localhost"}, True, None),
+    ({"host": "127.9.9.9:1", "origin": "http://localhost:3000"}, True, None),
+    ({"host": "evil.example:8765"}, True, None),
+    ({"host": "127.0.0.1.evil.example"}, True, None),
+    ({}, True, None),
+    ({"host": "localhost:1", "origin": "null"}, True, None),
+    ({"host": "localhost:1", "origin": "http://[::1]:1"}, True, None),
+    ({"host": "localhost:1", "origin": "https://evil.example"}, True, None),
+    ({"host": "evil.example", "authorization": "Bearer t"}, False, "t"),
+    ({"host": "evil.example", "authorization": "bearer t"}, False, "t"),
+    ({"host": "localhost:1"}, True, "t"),
+]
+
+
 async def choice_errors(graph):
     """Pass bad input (a stance, status, evidence shape, key, type, reference, or cursor) to resource methods.
 
@@ -1889,6 +1957,10 @@ async def choice_errors(graph):
     return {
         "cypher_query_length": await error_of(graph.run_cypher("RETURN 1 // " + "é" * 32_768)),
         "cypher_keyword_boundary": {"blocked": mcp_server._is_blocked_query("RETURN 42SET")},
+        "mcp_http_options": [
+            await error_of(asyncio.to_thread(mcp_server._http_options, host, port, "")) for host, port in HTTP_OPTIONS
+        ],
+        "mcp_http_refusals": [mcp_server._http_refusal(*case) for case in HTTP_REQUESTS],
         "proto_value_type": await error_of(
             graph.insert.facts({"entities": [{"type": "Person", "name": "Proto", "external_ids": {"__proto__": 1}}]})
         ),
@@ -2717,6 +2789,7 @@ async def write(graph):
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
+    out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
     await property_order.insert.facts(
@@ -3601,6 +3674,48 @@ async def passage_ranking(graph):
     }
 
 
+async def rerank_tiers(graph):
+    """Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each tier's reported tiers and contexts, and the errors.
+    """
+    people = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "City", "name": "Paris"}]}
+    links = [("WORKS_AT", "company:acme"), ("LIVES_IN", "city:paris"), ("LIKES", "fruit:mango")]
+
+    class Extractor:
+        async def extract(self, document):
+            return Extraction.model_validate(people)
+
+    class Embedder:
+        async def embed(self, texts):
+            return [[t.lower().count("paris"), 1.0] for t in texts]
+
+    class Reranker:
+        async def score(self, query, texts):
+            return [len(t) for t in texts]
+
+    ns = f"{graph.namespace}_rerank"
+    g = SelfGraph(store=graph.store, namespace=ns, extractor=Extractor(), embedder=Embedder())
+    await g.insert.text("Ann works at Acme.", source_id="work")
+    await g.insert.text("Ann lives in Paris.", source_id="home")
+    await g.insert.facts({"entities": [{"type": "Company", "name": "Acme"}, {"type": "Fruit", "name": "Mango"}]})
+    await g.insert.facts({"relations": [{"from_entity": "person:ann", "type": t, "to_entity": e} for t, e in links]})
+    out = {}
+    for tier in ("off", "lexical", "embeddings"):
+        full, tight = [await g.retrieve("Ann Paris", rerank=tier, budget_tokens=b) for b in (3000, 40)]
+        out[tier] = {"tiers": full.tiers, "context": full.context, "tight": tight.context}
+    custom = SelfGraph(store=graph.store, namespace=ns, reranker=Reranker())
+    out["custom"] = (await custom.retrieve("Ann Paris")).context
+    cited = await g.retrieve("Ann Paris", rerank="lexical", numbered=3)
+    out["numbered"] = {"context": cited.context, "evidence": cited.evidence}
+    out["errors"] = [
+        await error_of(custom.retrieve("Ann", rerank="embeddings")),
+        await error_of(custom.retrieve("Ann", rerank="best")),
+    ]
+    return to_jsonable(out)
+
+
 async def plural_seeds(graph):
     """Retrieve by plural and singular words that name an entity's type, name, or a non-Latin word.
 
@@ -3756,10 +3871,12 @@ async def renamed_types(graph):
     await g.entities.create("Ann", "Employer")
     plan = await g.maintenance.rename_type("company", "Employer")
     done = await g.maintenance.rename_type("company", "Employer", dry_run=False)
+    relation = await g.maintenance.rename_type("works at", "employed_by", kind="relation", dry_run=False)
     return to_jsonable(
         {
             "plan": plan,
             "done": done,
+            "relation": relation,
             "edges": [
                 await graph.store.match_edges(ns, from_label=label) for label in ("Entity", "Profile", "DecisionTrace")
             ],
@@ -3771,6 +3888,7 @@ async def renamed_types(graph):
                 await error_of(g.maintenance.rename_type("Person", "Employer", dry_run=False)),
                 await error_of(g.maintenance.rename_type("Person", "Relation")),
                 await error_of(g.maintenance.rename_type("Person", " ")),
+                await error_of(g.maintenance.rename_type("LIKES", "X", kind="edge")),
             ],
         }
     )
@@ -4752,6 +4870,9 @@ async def main():
         return
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
+        return
+    if cmd == "code_hooks":
+        json.dump(code_hooks(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "code_ignore":
         json.dump(code_ignore(), sys.stdout, ensure_ascii=False)
