@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -436,14 +437,23 @@ def lint(
     ]
 
 
-async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str, int], list[LintIssue]]:
+def _by_type(items: Iterable[Entity | Relation]) -> dict[str, int]:
+    """Count items by type, keys sorted.
+
+    @param items (Iterable[Entity | Relation]): the entities or relations.
+    @return (dict[str, int]): each type with its count, in type order.
+    """
+    return dict(sorted(Counter(item.type for item in items).items()))
+
+
+async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str, Any], list[LintIssue]]:
     """Count what a namespace holds and lint it, reading every item a page at a time.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param schema (Schema | None): the schema to check types against, or None.
-    @return (tuple[dict[str, int], list[LintIssue]]): the counts of entities, current relations, current
-        preferences, decisions, and sources, and the lint issues.
+    @return (tuple[dict[str, Any], list[LintIssue]]): the counts of entities, current relations, current
+        preferences, decisions, and sources, entities and current relations by type, and the lint issues.
     """
     entities = await scan_entities(runner, ns)
     relations = await scan_relations(runner, ns)
@@ -459,6 +469,8 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
         "preferences": len(preferences),
         "decisions": len(decisions),
         "sources": len(sources),
+        "entity_types": _by_type(entities),
+        "relation_types": _by_type(relations),
     }
     supported = {row["target_id"] for row in evidence}
     merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}

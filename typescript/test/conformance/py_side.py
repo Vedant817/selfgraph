@@ -2912,7 +2912,8 @@ async def placeholders(graph):
     out["again"] = [w.code for w in again.warnings]
     out["stored"] = await g.store.get_node(g.namespace, "Entity", "tool:vim--9")
     out["listed"] = [e.id for e in (await g.entities.list(placeholder=True)).items]
-    out["lint"] = (await g.readiness()).lint
+    ready = await g.readiness()
+    out["lint"], out["counts"] = ready.lint, ready.counts
     out["context"] = (await g.retrieve("acme editor")).context
     out["answerable"] = await g.check_answerable("jane doe at acme")
     out["relation_create"] = await g.relations.create("person:jane-doe", "KNOWS", "person:max", placeholders=True)

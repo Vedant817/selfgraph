@@ -311,9 +311,9 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
 
 async def check_readiness() -> dict[str, Any]:
     """Check the graph can answer before relying on it: whether the store is reachable and the namespace holds
-    entities, the counts of entities, relations, preferences, decisions, and sources, and lint (orphan entities,
-    relations with no evidence, decisions with a retired step, types the schema does not declare, unresolved
-    placeholders)."""
+    entities, the counts of entities, relations, preferences, decisions, and sources, entities and relations by
+    type, and lint (orphan entities, relations with no evidence, decisions with a retired step, types the schema
+    does not declare, unresolved placeholders)."""
     g = await _graph_handle()
     return to_jsonable(await g.readiness())
 

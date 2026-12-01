@@ -3369,7 +3369,8 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   out.again = again.warnings.map((w) => w.code);
   out.stored = await g.store.getNode(g.namespace, "Entity", "tool:vim--9");
   out.listed = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
-  out.lint = (await g.readiness()).lint;
+  const ready = await g.readiness();
+  [out.lint, out.counts] = [ready.lint, ready.counts];
   out.context = (await g.retrieve("acme editor")).context;
   out.answerable = await g.checkAnswerable("jane doe at acme");
   out.relation_create = await g.relations.create("person:jane-doe", "KNOWS", "person:max", { placeholders: true });

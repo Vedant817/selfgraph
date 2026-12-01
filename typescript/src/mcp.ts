@@ -178,9 +178,9 @@ export const TOOLS: Tool[] = [
     name: "check_readiness",
     description:
       "Check the graph can answer before relying on it: whether the store is reachable and the namespace holds " +
-      "entities, the counts of entities, relations, preferences, decisions, and sources, and lint (orphan entities, " +
-      "relations with no evidence, decisions with a retired step, types the schema does not declare, unresolved " +
-      "placeholders).",
+      "entities, the counts of entities, relations, preferences, decisions, and sources, entities and relations by " +
+      "type, and lint (orphan entities, relations with no evidence, decisions with a retired step, types the schema " +
+      "does not declare, unresolved placeholders).",
     input: {},
     run: (g) => g.readiness(),
   }),
