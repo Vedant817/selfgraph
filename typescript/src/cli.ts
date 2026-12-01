@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,8 +17,8 @@ import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationEr
 import { toOssie } from "./export.js";
 import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
-import { isPlainObject, pyRepr } from "./internal/py.js";
-import { toIso } from "./internal/time.js";
+import { comparePy, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
+import { sleep, toIso } from "./internal/time.js";
 import { runStdio } from "./mcp.js";
 import {
   DEFAULT_STANCE,
@@ -26,9 +26,13 @@ import {
   type EvidenceInput,
   type Extraction,
   type InsertResult,
+  type InsertWarning,
+  insertWarning,
   type JsonObject,
   Stance,
   Status,
+  type SyncedSource,
+  type SyncResult,
   type TimelineEvent,
 } from "./models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
@@ -64,8 +68,9 @@ import {
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES } from "./schema.js";
 import { LEVELS, SEED_TIERS } from "./tiers.js";
-import { parseTime } from "./validate.js";
+import { isUnstorable, parseTime } from "./validate.js";
 
+const SYNC_GLOBS = ["**/*.md", "**/*.txt"];
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
 const ISO = "ISO 8601; no offset means UTC";
 const NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA";
@@ -366,14 +371,210 @@ async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: Sel
 /**
  * Print each insert warning to stderr as one "code: message" line, except those the library already logged.
  *
- * @param result (InsertResult): the insert result.
- * @return (InsertResult): the same result, its warnings worded for the CLI.
+ * @param result (T): the insert or sync result.
+ * @return (T): the same result, its warnings worded for the CLI.
  */
-function inserted(result: InsertResult): InsertResult {
+function inserted<T extends InsertResult | SyncResult>(result: T): T {
   for (const w of surfaced(result).warnings) {
     if (!LOGGED_WARNINGS.includes(w.code)) log(`${w.code}: ${w.message}`);
   }
   return result;
+}
+
+type SyncFlags = {
+  glob: string[];
+  removeMissing?: true;
+  watch?: number | true;
+  resolver?: string;
+  contradiction?: string;
+};
+
+/**
+ * A commander parser for a positive number of seconds.
+ *
+ * @param value (string): the flag value.
+ * @return (number): the seconds.
+ */
+const secondsArg = (value: string) => {
+  const n = Number(value);
+  if (value.trim() === "" || !(n > 0) || !Number.isFinite(n)) {
+    throw new ValidationError(`--watch expects a positive number of seconds, got ${pyRepr(value)}`, { field: "watch" });
+  }
+  return n;
+};
+
+/**
+ * Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
+ *
+ * @param pattern (string): the glob, such as notes/?.txt.
+ * @return (RegExp): the pattern, anchored at both ends.
+ */
+export function globPattern(pattern: string): RegExp {
+  const tokens = new Map([
+    ["**/", "(?:.*/)?"],
+    ["**", ".*"],
+    ["*", "[^/]*"],
+    ["?", "[^/]"],
+  ]);
+  const parts = pattern.split(/(\*\*\/|\*\*|\*|\?)/);
+  const body = parts.map((part) => tokens.get(part) ?? part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("");
+  return new RegExp(`^(?:${body})$`, "su");
+}
+
+/**
+ * Find the files under a folder whose relative path matches a glob, skipping hidden directories.
+ *
+ * @param folder (string): the folder.
+ * @param globs (RegExp[]): the compiled globs.
+ * @return (Map<string, string>): each relative path, with forward slashes, and its mtime and size.
+ */
+function scanFolder(folder: string, globs: RegExp[]): Map<string, string> {
+  const found = new Map<string, string>();
+  const pending: Array<[string, string]> = [[folder, ""]];
+  while (pending.length) {
+    const [directory, prefix] = pending.pop()!;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = prefix + entry.name;
+      const full = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`]);
+        continue;
+      }
+      if (!globs.some((glob) => glob.test(path))) continue;
+      try {
+        const stat = statSync(full, { bigint: true });
+        if (stat.isFile()) found.set(path, `${stat.mtimeNs}:${stat.size}`);
+      } catch {}
+    }
+  }
+  return found;
+}
+
+/**
+ * Read a file as UTF-8 text for sync.
+ *
+ * @param folder (string): the synced folder.
+ * @param path (string): the file's relative path.
+ * @return ([string | null, string | null]): the text, or null with the reason the file is skipped.
+ */
+function sourceText(folder: string, path: string): [string | null, string | null] {
+  let data: Buffer;
+  try {
+    data = readFileSync(join(folder, path));
+  } catch {
+    return [null, "it cannot be read"];
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
+  } catch {
+    return [null, "it is not valid UTF-8 text"];
+  }
+  if (!pyStrip(text)) return [null, "it is empty"];
+  if (isUnstorable(text)) return [null, "it holds a NUL character"];
+  return [text, null];
+}
+
+/**
+ * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param folder (string): the synced folder.
+ * @param o (SyncFlags): the sync command's flags.
+ * @param paths (Iterable<string>): every file found, by relative path.
+ * @param changed (ReadonlySet<string>): the files to read and sync.
+ * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+ */
+async function syncFiles(
+  graph: SelfGraph,
+  folder: string,
+  o: SyncFlags,
+  paths: Iterable<string>,
+  changed: ReadonlySet<string>,
+): Promise<SyncResult> {
+  const sources: Record<string, string | null> = Object.create(null);
+  const skipped: InsertWarning[] = [];
+  for (const path of [...paths].sort(comparePy)) {
+    const [text, reason] = changed.has(path) ? sourceText(folder, path) : [null, null];
+    sources[path] = text;
+    if (reason !== null) {
+      skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
+    }
+  }
+  const result = await graph.insert.sync(sources, {
+    remove_missing: o.removeMissing === true,
+    resolver: (o.resolver as ResolverMode | undefined) ?? null,
+    contradiction: o.contradiction as ContradictionMode | undefined,
+  });
+  result.warnings.unshift(...skipped);
+  return inserted(result);
+}
+
+/**
+ * One line for a source a sync changed: its status, id, and relation counts.
+ *
+ * @param source (SyncedSource): the synced source.
+ * @return (string): the line.
+ */
+function syncedLine(source: SyncedSource): string {
+  const diff = source.source_diff;
+  const counts =
+    diff === null ? "" : ` (${diff.added.length} added, ${diff.kept.length} kept, ${diff.retired.length} retired)`;
+  return `${source.status} ${source.source_id}${counts}`;
+}
+
+/**
+ * Sync a folder, then poll it and sync each file whose mtime or size changed, yielding a line per change.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param folder (string): the synced folder.
+ * @param o (SyncFlags): the sync command's flags; watch holds the seconds between polls, or true for 2.
+ * @return (AsyncGenerator<string>): one line per source each sync added, updated, or removed.
+ */
+export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlags): AsyncGenerator<string> {
+  const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
+  const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
+  let seen: Map<string, string> | null = null;
+  for (;;) {
+    const found = scanFolder(folder, globs);
+    const changed = new Set([...found].filter(([path, stamp]) => seen?.get(path) !== stamp).map(([path]) => path));
+    const gone = seen !== null && o.removeMissing === true && [...seen.keys()].some((path) => !found.has(path));
+    if (seen === null || changed.size || gone) {
+      for (const source of (await syncFiles(graph, folder, o, found.keys(), changed)).sources) {
+        if (source.status !== "unchanged") yield syncedLine(source);
+      }
+    }
+    seen = found;
+    await sleep(seconds * 1000);
+  }
+}
+
+/**
+ * Run the sync command: once, printing the result, or with --watch until interrupted, printing a line per change.
+ *
+ * @param cmd (Command): the command being run.
+ * @param directory (string): the folder to sync.
+ * @param o (SyncFlags): the sync command's flags.
+ */
+async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory: string, o: SyncFlags): Promise<void> {
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(directory).isDirectory();
+  } catch {}
+  if (!isDirectory) throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directory" });
+  if (o.watch === undefined) {
+    const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
+    return emit(cmd, (g) => {
+      const found = scanFolder(directory, globs);
+      return syncFiles(g, directory, o, found.keys(), new Set(found.keys()));
+    });
+  }
+  const graph = SelfGraph.connect(connectSettings(cmd));
+  try {
+    for await (const line of watchFolder(graph, directory, o)) await writeOut(`${line}\n`);
+  } finally {
+    await graph.close();
+  }
 }
 
 function paging<A extends unknown[], O extends OptionValues, G extends OptionValues>(cmd: Command<A, O, G>) {
@@ -1208,6 +1409,25 @@ export function buildParser(): Command<[], GlobalOptions> {
           .then(inserted),
       ),
     );
+
+  program
+    .command("sync <directory>")
+    .description("sync a folder of text files into the graph, extracting only the files that changed")
+    .option(
+      "--glob <PATTERN>",
+      "files to sync, relative to DIRECTORY (repeatable; default **/*.md and **/*.txt)",
+      collect,
+      [],
+    )
+    .option("--remove-missing", "retire every other source in the namespace: relations only it stated are invalidated")
+    .option(
+      "--watch [SECONDS]",
+      "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
+      secondsArg,
+    )
+    .addOption(callResolver())
+    .addOption(contradictionOption())
+    .action((directory, o, cmd) => syncCommand(cmd, directory, o));
 
   entityCommands(program);
   relationCommands(program);

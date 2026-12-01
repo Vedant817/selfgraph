@@ -113,6 +113,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "Text was extracted with the built-in regex extractor, without an LLM. Configure an LLM when the graph matters.",
   ner_extraction:
     "Text was extracted with spaCy NER, without an LLM (Python only). Configure an LLM when the graph matters.",
+  source_skipped:
+    "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out.",
 };
 const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md`;
 const AGENT_GUIDE = "node_modules/@hydradb/selfgraph/errors.md";

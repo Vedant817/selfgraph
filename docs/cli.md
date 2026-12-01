@@ -81,6 +81,7 @@ settings from the environment are ignored silently.
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
 | `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. |
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. |
+| `sync DIR` | Syncs the text files under `DIR`, extracting only those that changed, once or with `--watch` until interrupted. See [`sync`](#sync). |
 | `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. `list --placeholder` lists only placeholders. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
@@ -153,6 +154,44 @@ selfgraph path person:ann company:globex --type WORKS_AT --type KNOWS
 
 An entity that does not exist exits 1 with `error[not_found]: Entity 'ID' does not exist`.
 
+### `sync`
+
+```bash
+selfgraph --store kuzu --uri graph.kuzu sync notes
+selfgraph --store kuzu --uri graph.kuzu sync notes --remove-missing --watch 5
+```
+
+Syncs the files under `DIR` with
+[`insert.sync`](inserting.md#keeping-a-folder-in-sync). A file's source id is
+its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. |
+| `--remove-missing` | | Retire every other source in the namespace, such as a deleted file. |
+| `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
+| `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
+
+- Hidden directories, whose names start with `.`, are skipped. A link to a file
+  is followed, a link to a directory is not.
+- Files are read as UTF-8 text; other formats are not parsed. A file that is not
+  valid UTF-8, is empty, holds a NUL character, or cannot be read is skipped with
+  a [`source_skipped`](errors.md#source_skipped) warning, and its source is left
+  as it is, even with `--remove-missing`.
+- Without `--watch`, it prints the sync result as JSON and each warning on
+  stderr as `selfgraph: CODE: message`, like the inserts.
+- With `--watch`, it syncs once, then checks each file's modification time and
+  size every `SECONDS` and syncs only the files that changed or appeared. With
+  `--remove-missing`, a deleted file's source is retired. It prints one line per
+  source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
+  and runs until interrupted.
+- A `DIR` that is not a directory, or a `SECONDS` that is not a positive number,
+  fails with exit code 2.
+
+`--remove-missing` retires every source in the namespace that is not a file
+under `DIR`, including ones written by `insert text` or `insert facts`. Give a
+synced folder its own `--namespace` when the graph holds other sources.
+
 ### `query`
 
 `query CYPHER --param KEY=VALUE` runs one statement.
@@ -209,9 +248,9 @@ preference is about. Its `VALUE` must be an existing entity id.
 "start_offset": ..., "end_offset": ..., "confidence": ...}` or an array of them,
 with `confidence` from 0 to 1. `update` adds to the existing evidence.
 
-**Per-call overrides.** Both inserts take `--resolver` and `--contradiction`, and
-`relation create` takes `--contradiction`, to override the global flag for one
-call.
+**Per-call overrides.** Both inserts and `sync` take `--resolver` and
+`--contradiction`, and `relation create` takes `--contradiction`, to override the
+global flag for one call.
 
 **Retired relations.** `relation list --include-invalidated` adds relations a
 [contradiction](schema.md#contradictions) retired.
@@ -286,6 +325,7 @@ methods (`runCypher`) and options in a trailing object
 | `relations.certify(id, by=)`, `uncertify(id)` | `relation certify ID --by NAME`, `relation uncertify ID` | `certify_relation` `id`, `by`; `uncertify_relation` |
 | `readiness()`, `check_answerable(question, terms=)` | `readiness`, `check-answerable QUESTION --term T` | `check_readiness`, `check_answerable` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
+| `insert.sync(sources, remove_missing=)` | `sync DIR --remove-missing` (reads the files) | none |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |
 | `preferences.list(subject_entity)` (first positional) | `preference list [SUBJECT]` | `list_preferences` `subject_entity` |
