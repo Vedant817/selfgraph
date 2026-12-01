@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from . import _ops
 from ._ops import _require_bool, _require_json_mapping, _require_optional_text, parse_time
+from ._serde import now
 from .errors import ExtractionError, SelfGraphError, ValidationError
 from .extraction.extractor import LLMExtractor
-from .ids import _unstorable, type_name
+from .ids import _require_str, _unstorable, content_hash, source_version_id, type_name
 from .models import (
     Extraction,
     ExtractionInstructions,
@@ -16,6 +19,9 @@ from .models import (
     InsertWarning,
     JsonValue,
     ParsedDocument,
+    SourceDiff,
+    SyncedSource,
+    SyncResult,
     as_input,
     check_options,
 )
@@ -133,6 +139,89 @@ class Insert:
             extraction="llm" if isinstance(extractor, LLMExtractor) else getattr(extractor, "tier", "custom"),
             replace_source=replace_source,
         )
+
+    async def sync(
+        self,
+        sources: Mapping[str, str | None],
+        *,
+        remove_missing: bool = False,
+        instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
+        prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
+        schema: Schema | Mapping[str, Any] | None = None,
+        schema_mode: SchemaMode | None = None,
+        resolver: EntityResolver | ResolverMode | None = None,
+        contradiction: ContradictionMode | None = None,
+        **options: Any,
+    ) -> SyncResult:
+        """Sync a set of text sources into the graph, extracting only the sources whose text changed.
+
+        A source whose only current version already has this exact text is unchanged and costs no extraction and no
+        write. Any other source goes through insert.text with replace_source. With remove_missing, every other source
+        in the namespace is retired as replace_source would retire it (invalidated_at set, nothing deleted).
+
+        @param sources (Mapping[str, str | None]): each source id with its full text; None leaves that source as it is.
+        @param remove_missing (bool): retire the namespace's sources that sources does not name.
+        @return (SyncResult): each source's status with its insert result or source diff, and every warning.
+        """
+        check_options(
+            "insert.sync",
+            options,
+            ["remove_missing", "instructions", "prompts", "schema", "schema_mode", "resolver", "contradiction"],
+        )
+        if not isinstance(sources, Mapping):
+            raise ValidationError(f"sources must be a mapping of source id to text, got {type_name(sources)}")
+        _require_bool("remove_missing", remove_missing)
+        for source_id, text in sources.items():
+            _require_str("source_id", source_id)
+            if text is not None and (not isinstance(text, str) or _unstorable(text) or not text.strip()):
+                raise ValidationError(f"sources[{source_id!r}] must be non-empty text without NUL characters")
+        ns = self._c.namespace
+        synced: list[SyncedSource] = []
+        warnings: list[InsertWarning] = []
+        for source_id in sorted(sources):
+            text = sources[source_id]
+            if text is None:
+                continue
+            version = source_version_id(source_id, content_hash(text.encode("utf-8")))
+            current = await _ops.current_versions(await self._c._reader(), ns, source_id)
+            if current == [version]:
+                synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
+                continue
+            result = await self.text(
+                text,
+                source_id=source_id,
+                instructions=instructions,
+                prompts=prompts,
+                schema=schema,
+                schema_mode=schema_mode,
+                resolver=resolver,
+                contradiction=contradiction,
+                replace_source=True,
+            )
+            status = "updated" if current else "added"
+            synced.append(
+                SyncedSource(
+                    source_id=source_id,
+                    status=status,
+                    source_version=result.source_version,
+                    source_diff=result.source_diff,
+                    result=result,
+                )
+            )
+            warnings.extend(result.warnings)
+        if remove_missing:
+            for source_id in await _ops.source_ids(await self._c._reader(), ns):
+                if source_id in sources:
+                    continue
+                at = now()
+                removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at))
+                if removed is None:
+                    continue
+                retired, notes = removed
+                diff = SourceDiff(retired=retired)
+                synced.append(SyncedSource(source_id=source_id, status="removed", source_diff=diff))
+                warnings.extend(w.model_copy(update={"source_id": source_id}) for w in notes)
+        return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
 
     async def facts(
         self,

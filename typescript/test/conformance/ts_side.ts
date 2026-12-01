@@ -2634,6 +2634,12 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   if (JSON.stringify(out.restore_source) !== JSON.stringify([[berlin], [paris], [paris], [paris], [berlin]])) {
     throw new Error(`restored source quoted wrongly: ${JSON.stringify(out.restore_source)}`);
   }
+  const synced = new SelfGraph(graph.store, { namespace: `${graph.namespace}_sync`, extraction: "regex" });
+  const folder = { "a.md": "Alice works at Acme. Bob knows Carol.", "notes/b.md": "Dan met Erin." };
+  const syncFirst = await synced.insert.sync(folder);
+  const syncAgain = await synced.insert.sync(folder);
+  const syncEdit = await synced.insert.sync({ "a.md": "Alice works at Acme.", "c.md": null }, { remove_missing: true });
+  out.sync = toJsonable({ first: syncFirst, again: syncAgain, edit: syncEdit });
   await graph.insert.facts(
     {
       entities: [

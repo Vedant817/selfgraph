@@ -319,6 +319,21 @@ export interface InsertResult {
   source_diff: SourceDiff | null;
 }
 
+export type SyncStatus = "unchanged" | "added" | "updated" | "removed";
+
+export interface SyncedSource {
+  source_id: string;
+  status: SyncStatus;
+  source_version: string | null;
+  source_diff: SourceDiff | null;
+  result: InsertResult | null;
+}
+
+export interface SyncResult {
+  sources: SyncedSource[];
+  warnings: InsertWarning[];
+}
+
 export interface UnmergeResult {
   merge: MergeRecord;
   entity: Entity;

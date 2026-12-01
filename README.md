@@ -192,7 +192,7 @@ selfgraph --store neo4j --uri bolt://localhost:7687 retrieve "who runs Acme" --c
 ## Documentation
 
 - [Install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md) and [quickstart](https://github.com/hydra-db/selfgraph/blob/main/docs/quickstart.md)
-- [Inserting](https://github.com/hydra-db/selfgraph/blob/main/docs/inserting.md): text, facts, LLM setup, custom prompts
+- [Inserting](https://github.com/hydra-db/selfgraph/blob/main/docs/inserting.md): text, facts, keeping a folder in sync, LLM setup, custom prompts
 - [Tiers](https://github.com/hydra-db/selfgraph/blob/main/docs/tiers.md): the `level` preset and the cost cap
 - [Schema](https://github.com/hydra-db/selfgraph/blob/main/docs/schema.md): types, validation, contradictions, Neo4j interop, Ossie export
 - [Ontology](https://github.com/hydra-db/selfgraph/blob/main/docs/ontology.md): terms, synonyms, grounding a question, drafts from table metadata

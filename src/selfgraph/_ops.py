@@ -3885,6 +3885,10 @@ async def certify_relation(
     return rel
 
 
+async def _versions(runner: Any, ns: str, source_id: str) -> list[dict]:
+    return await runner.child_nodes(ns, L_SOURCE, _ids.source_node_id(source_id), R_HAS_VERSION, L_SOURCE_VERSION)
+
+
 async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
     """List the entities and relations that have evidence from any unreplaced version of a source.
 
@@ -3893,10 +3897,34 @@ async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
     @param source_id (str): the source id.
     @return (set[str]): the evidence target ids.
     """
-    versions = await runner.child_nodes(ns, L_SOURCE, _ids.source_node_id(source_id), R_HAS_VERSION, L_SOURCE_VERSION)
-    replaced = {row["id"] for row in versions if row.get("replaced_by") is not None}
+    replaced = {row["id"] for row in await _versions(runner, ns, source_id) if row.get("replaced_by") is not None}
     fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals={"source_id": source_id}, order_by="id")
     return {row["target_id"] for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced}
+
+
+async def current_versions(runner: Any, ns: str, source_id: str) -> list[str]:
+    """List the versions of a source that no other version replaced, oldest first.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @return (list[str]): the version ids, by creation time and then id.
+    """
+    rows = [row for row in await _versions(runner, ns, source_id) if row.get("replaced_by") is None]
+    return [row["id"] for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]
+
+
+async def source_ids(runner: Any, ns: str) -> list[str]:
+    """List every source id recorded in a namespace.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @return (list[str]): the source ids, sorted.
+    """
+    out: list[str] = []
+    async for page in _keyset(lambda after, limit: runner.match_nodes(ns, L_SOURCE, id_gt=after, limit=limit)):
+        out.extend(row["source_id"] for row in page)
+    return sorted(out)
 
 
 async def replace_source(
@@ -3933,6 +3961,54 @@ async def replace_source(
     stored = None if restated else await runner.get_node(ns, L_SOURCE_VERSION, version)
     if stored is not None and stored.get("replaced_by") is None:
         at = aware(from_iso(stored.get("event_time") or stored["created_at"]))
+    return await _supersede_source(runner, ns, source_id, version, version, stale, at, known, restated)
+
+
+async def remove_source(
+    runner: Any, ns: str, source_id: str, at: datetime, known: datetime
+) -> tuple[list[str], list[InsertWarning]] | None:
+    """Retire a source that is gone, as replace_source retires what a new version no longer states: every current
+    version is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param at (datetime): when the source stopped stating its facts.
+    @param known (datetime): the timestamp of the write.
+    @return (tuple[list[str], list[InsertWarning]] | None): the retired relation ids and one warning per decision, or
+        None when no version of the source is current.
+    """
+    current = await current_versions(runner, ns, source_id)
+    if not current:
+        return None
+    stale = await source_targets(runner, ns, source_id)
+    return await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+
+
+async def _supersede_source(
+    runner: Any,
+    ns: str,
+    source_id: str,
+    keep: str | None,
+    by: str,
+    stale: Iterable[str],
+    at: datetime,
+    known: datetime,
+    restated: bool = False,
+) -> tuple[list[str], list[InsertWarning]]:
+    """Retire the candidates no current evidence supports, and mark every version of the source but one replaced.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param keep (str | None): the version that stays current, or None when the source is removed.
+    @param by (str): the version stored as invalidated_by and replaced_by.
+    @param stale (Iterable[str]): the candidate ids.
+    @param at (datetime): the effective time of the retirements and replacements.
+    @param known (datetime): the timestamp of the write.
+    @param restated (bool): evidence from this source no longer supports a candidate, whatever its version.
+    @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
+    """
     candidates = sorted(set(stale))
     support: dict[str, list[dict]] = {}
     for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", candidates):
@@ -3946,14 +4022,15 @@ async def replace_source(
         if r["source_version"] == f"{r['source_id']}:manual":
             return True
         if r["source_id"] == source_id:
-            return not restated and r["source_version"] == version
+            return not restated and r["source_version"] == keep
         return r["source_version"] not in replaced
 
-    reason = (
-        f"source {source_id} no longer states it"
-        if restated
-        else f"only older versions of source {source_id} stated it"
-    )
+    if keep is None:
+        reason = f"source {source_id} was removed"
+    elif restated:
+        reason = f"source {source_id} no longer states it"
+    else:
+        reason = f"only older versions of source {source_id} stated it"
     retired: list[str] = []
     retirements: list[tuple[dict, str, datetime]] = []
     warnings: list[InsertWarning] = []
@@ -3967,23 +4044,23 @@ async def replace_source(
             message = f"relation {rid} is certified, so it stays current though source {source_id} no longer states it"
             warnings.append(InsertWarning(code="certified_kept", message=message))
             continue
-        retirements.append((edge, version, at))
+        retirements.append((edge, by, at))
         retired.append(rid)
         warnings.append(InsertWarning(code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}"))
     await retire_relations(runner, ns, retirements, known)
     known_at = to_iso(known)
     marks = []
-    for row in await runner.child_nodes(ns, L_SOURCE, _ids.source_node_id(source_id), R_HAS_VERSION, L_SOURCE_VERSION):
+    for row in await _versions(runner, ns, source_id):
         history = _loads(row.get("replacements_json"), [])
-        if row["id"] == version and row.get("replaced_by") is not None:
+        if row["id"] == keep and row.get("replaced_by") is not None:
             history[-1]["until"] = known_at
             history[-1]["valid_until"] = to_iso(at)
             marks.append(
                 (row["id"], {**row, "replaced_at": None, "replaced_by": None, "replacements_json": _dumps(history)})
             )
-        elif row["id"] != version and row.get("replaced_by") is None:
-            history.append({"at": to_iso(at), "by": version, "known_at": known_at, "until": None})
-            mark = {"replaced_at": to_iso(at), "replaced_by": version, "replacements_json": _dumps(history)}
+        elif row["id"] != keep and row.get("replaced_by") is None:
+            history.append({"at": to_iso(at), "by": by, "known_at": known_at, "until": None})
+            mark = {"replaced_at": to_iso(at), "replaced_by": by, "replacements_json": _dumps(history)}
             marks.append((row["id"], {**row, **mark}))
     if marks:
         await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)

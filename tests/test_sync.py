@@ -1,0 +1,127 @@
+import pytest
+from helpers import fresh_graph, run
+
+from selfgraph import EntityInput, Extraction, RelationInput, ValidationError
+
+
+class CountingExtractor:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def extract(self, document):
+        """Count the call and read one "from TYPE to" relation per line, between Thing entities.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        self.calls += 1
+        entities, relations = {}, []
+        for line in document.text.splitlines():
+            a, rtype, b = line.split()
+            for name in (a, b):
+                entities[name] = EntityInput(type="Thing", name=name)
+            relations.append(RelationInput(from_entity=f"thing:{a}", type=rtype, to_entity=f"thing:{b}"))
+        return Extraction(entities=list(entities.values()), relations=relations)
+
+
+def statuses(result):
+    return {s.source_id: s.status for s in result.sources}
+
+
+def test_second_sync_of_the_same_text_extracts_and_writes_nothing():
+    counter = CountingExtractor()
+    g = fresh_graph("sync", extractor=counter)
+    sources = {"a.md": "ann KNOWS bob", "b.md": "bob WORKS_AT acme"}
+    first = run(g.insert.sync(sources))
+    assert statuses(first) == {"a.md": "added", "b.md": "added"}
+    assert counter.calls == 2
+    added = first.sources[0]
+    assert added.source_version == added.result.source_version
+    assert added.source_diff == added.result.source_diff and len(added.source_diff.added) == 1
+    second = run(g.insert.sync(sources))
+    assert statuses(second) == {"a.md": "unchanged", "b.md": "unchanged"}
+    assert counter.calls == 2
+    assert [(s.source_version, s.source_diff, s.result) for s in second.sources] == [
+        (s.source_version, None, None) for s in first.sources
+    ]
+    assert second.warnings == []
+    diff = run(g.diff(first.sources[1].result.created_at))
+    assert (diff.entities_created, diff.relations_added, diff.relations_revised, diff.relations_retired) == (
+        [],
+        [],
+        [],
+        [],
+    )
+
+
+def test_an_edited_source_updates_and_retires_what_it_no_longer_says():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-edit", extractor=counter)
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob\nann WORKS_AT acme", "b.md": "bob LIKES tea"}))
+    knows, works = (r.id for r in first.sources[0].result.relations)
+    edited = run(g.insert.sync({"a.md": "ann KNOWS bob\nann READS news", "b.md": "bob LIKES tea"}))
+    assert statuses(edited) == {"a.md": "updated", "b.md": "unchanged"}
+    assert counter.calls == 3
+    diff = edited.sources[0].source_diff
+    assert (diff.kept, diff.retired, len(diff.added)) == ([knows], [works], 1)
+    assert [w.code for w in edited.warnings] == ["fact_retired_by_source"]
+    assert edited.warnings[0].source_id == "a.md"
+    retired = run(g.relations.versions(works))[0]
+    assert (retired.is_current, retired.invalidated_by) == (False, edited.sources[0].source_version)
+
+
+def test_a_missing_source_is_retired_only_with_remove_missing():
+    g = fresh_graph("sync-remove", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "bob LIKES tea\nann KNOWS bob"}))
+    likes = first.sources[1].result.relations[0].id
+    knows = first.sources[0].result.relations[0].id
+    kept = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert statuses(kept) == {"a.md": "unchanged"}
+    assert run(g.relations.get(likes)).is_current
+    removed = run(g.insert.sync({"a.md": "ann KNOWS bob"}, remove_missing=True))
+    assert statuses(removed) == {"a.md": "unchanged", "b.md": "removed"}
+    entry = removed.sources[1]
+    assert (entry.source_version, entry.result, entry.source_diff.model_dump()) == (
+        None,
+        None,
+        {"kept": [], "added": [], "retired": [likes]},
+    )
+    assert [(w.code, w.source_id) for w in removed.warnings] == [("fact_retired_by_source", "b.md")]
+    retired = run(g.relations.versions(likes))[0]
+    assert (retired.is_current, retired.invalidated_by) == (False, first.sources[1].source_version)
+    assert run(g.relations.get(knows)).is_current
+    assert "bob -[LIKES]-> tea" not in run(g.retrieve("bob tea")).context
+    assert "bob -[LIKES]-> tea" in run(g.retrieve("bob tea", as_of=first.sources[1].result.created_at)).context
+    again = run(g.insert.sync({"a.md": "ann KNOWS bob"}, remove_missing=True))
+    assert statuses(again) == {"a.md": "unchanged"}
+    back = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "bob LIKES tea"}))
+    assert statuses(back) == {"a.md": "unchanged", "b.md": "added"}
+    assert back.sources[1].source_diff.added == [likes]
+    assert run(g.relations.get(likes)).is_current
+
+
+def test_a_none_text_leaves_its_source_as_it_is():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-none", extractor=counter)
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    result = run(g.insert.sync({"a.md": None, "b.md": "bob LIKES tea"}, remove_missing=True))
+    assert statuses(result) == {"b.md": "added"}
+    assert counter.calls == 2
+
+
+@pytest.mark.parametrize(
+    ("sources", "message"),
+    [
+        (["a.md"], "^sources must be a mapping of source id to text, got array$"),
+        ({1: "x"}, "^source_id must be a string, got number$"),
+        ({" ": "x"}, "^source_id cannot be empty$"),
+        ({"a.md": " "}, r"^sources\['a.md'\] must be non-empty text without NUL characters$"),
+        ({"a.md": 3}, r"^sources\['a.md'\] must be non-empty text without NUL characters$"),
+    ],
+)
+def test_sync_rejects_bad_sources_before_any_write(sources, message):
+    counter = CountingExtractor()
+    g = fresh_graph("sync-bad", extractor=counter)
+    with pytest.raises(ValidationError, match=message):
+        run(g.insert.sync({"z.md": "ann KNOWS bob", **sources} if isinstance(sources, dict) else sources))
+    assert counter.calls == 0
