@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-__all__ = ["Span", "Declaration", "SourceFile", "FileModel"]
+from ..models import CodeNotice
+
+__all__ = ["Span", "Declaration", "ModuleRef", "CallSite", "SourceFile", "FileModel"]
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,23 @@ class Declaration:
 
 
 @dataclass
+class ModuleRef:
+    specifier: str
+    module: str
+    relative: bool
+    span: Span
+    excerpt: str
+
+
+@dataclass
+class CallSite:
+    callee: str
+    caller: int | None
+    span: Span
+    excerpt: str
+
+
+@dataclass
 class SourceFile:
     root: int
     path: str
@@ -40,3 +59,6 @@ class FileModel:
     source: SourceFile
     lines: int
     declarations: list[Declaration] = field(default_factory=list)
+    modules: list[ModuleRef] = field(default_factory=list)
+    calls: list[CallSite] = field(default_factory=list)
+    notices: list[CodeNotice] = field(default_factory=list)

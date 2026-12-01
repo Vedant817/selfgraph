@@ -1224,20 +1224,51 @@ const CODE_PARSE_SOURCES = [
   `def long(a='${"\u{1f600}".repeat(600)}'):\n    return '${"\u00e9".repeat(2500)}'\n`,
   "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
 ];
+const CODE_PARSE_FILES: [string, string][] = [
+  [
+    "pkg/sub/m.py",
+    "import os, a.b as c\nfrom ..up import x\nfrom . import y\nclass K:\n    def m(self):\n        self.n(f(g(1)))\nh()\n",
+  ],
+  ["m.py", "f(1 2)\n".repeat(22)],
+  [
+    "src/a/m.ts",
+    'import a, { b } from "./b";\nimport type { T } from "../../t";\nexport * from "@lib/x";\n' +
+      "export { y as z } from './y';\ninterface I { m(): void }\nenum E { A }\ntype U = string;\n" +
+      "namespace N { export function f() { return g(); } }\n" +
+      "abstract class K implements I { abstract q(): void; m() { this.q(); new Map<string, number>(); } }\n" +
+      'const h = function () { return import("./lazy"); };\nlet broken = ;\n',
+  ],
+  [
+    "ui/a.tsx",
+    "import R from 'react';\nconst A = () => <p>{f('\u{1f600}')}</p>;\nexport default function B() { return <A />; }\n",
+  ],
+  [
+    "lib/m.js",
+    'const x = require("./x");\nconst y = require(name);\nimport("../z").then((r) => r.go());\n' +
+      "class C { f = () => g(); static h() { new C(); } }\nmodule.exports = { x };\n",
+  ],
+];
 
 /**
- * Parse inline Python sources and report each file's line count and declarations, and which grammars load.
+ * Parse inline sources in four languages and report what each file holds, and which grammars load.
  *
- * @return (Promise<Record<string, unknown>>): the availability of three languages and each source's lines and declarations.
+ * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, and notices.
  */
 export async function codeParse(): Promise<Record<string, unknown>> {
   const files = [];
-  for (const text of CODE_PARSE_SOURCES) {
-    files.push(await parseFile({ root: 0, path: "m.py", source_id: "m.py", language: "python", text }));
+  for (const [path, text] of [...CODE_PARSE_SOURCES.map((text) => ["m.py", text] as const), ...CODE_PARSE_FILES]) {
+    const { source, ...parsed } = await parseFile({
+      root: 0,
+      path,
+      source_id: path,
+      language: languageFor(path)!.id,
+      text,
+    });
+    files.push(parsed);
   }
   return {
-    available: ["python", "swift", "dart"].map(available),
-    files: files.map((f) => ({ lines: f.lines, declarations: f.declarations })),
+    available: ["python", "typescript", "tsx", "javascript", "swift", "dart"].map(available),
+    files,
   };
 }
 

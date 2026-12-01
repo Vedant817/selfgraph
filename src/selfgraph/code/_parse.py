@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import importlib
+import posixpath
 import re
 from bisect import bisect_left
 from functools import cache
 from typing import Any
 
+from ..models import CodeNotice
 from ._languages import DATA, LANGUAGES, tables
-from ._model import Declaration, FileModel, SourceFile, Span
+from ._model import CallSite, Declaration, FileModel, ModuleRef, SourceFile, Span
 
 __all__ = ["available", "parse_file"]
 
@@ -16,11 +18,13 @@ _METHOD_OWNERS = frozenset(DATA["method_owners"])
 _NAME_TYPES = ("identifier", "simple_identifier", "type_identifier", "word", "object_reference")
 _DECLARATOR_NAMES = ("identifier", "field_identifier", "operator_name")
 _WS = re.compile(r"\s+")
+_QUOTES = {'"': '"', "'": "'", "`": "`", "<": ">"}
+_FILE_NOTICES = 20
 
 
 @cache
 def _grammar(language: str) -> Any:
-    """Load a language's tree-sitter grammar and its declaration query, or None when the grammar is not installed.
+    """Load a language's tree-sitter grammar and its capture query, or None when the grammar is not installed.
 
     @param language (str): the language id.
     @return (Any): a (Language, Query) pair, or None.
@@ -33,9 +37,12 @@ def _grammar(language: str) -> Any:
     except ImportError:
         return None
     lang = tree_sitter.Language(getattr(module, spec["function"])())
-    types = tables(language).get("declarations", {})
-    query = "[" + " ".join(f"({node})" for node in types) + "] @decl" if types else ""
-    return lang, tree_sitter.Query(lang, query)
+    t = tables(language)
+    parts = []
+    for name, key in (("decl", "declarations"), ("call", "calls"), ("import", "imports")):
+        if t.get(key):
+            parts.append("[" + " ".join(f"({node})" for node in t[key]) + "] @" + name)
+    return lang, tree_sitter.Query(lang, "\n".join(parts))
 
 
 def available(language: str) -> bool:
@@ -170,8 +177,114 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
     return kind, name
 
 
+def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
+    """The callee expression of a call node as written, or "" when the node is not a call to report.
+
+    @param spec (dict[str, Any] | None): the call table entry, None for the general rule.
+    @param node (Any): the call node.
+    @param text (_Text): the file text.
+    @return (str): the callee text.
+    """
+    if spec is not None and "field" in spec:
+        target = node.child_by_field_name(spec["field"])
+        if target is None or ("types" in spec and target.type not in spec["types"]):
+            return ""
+        return text.node(target)
+    for field in ("function", "method", "target", "name"):
+        target = node.child_by_field_name(field)
+        if target is not None:
+            return text.node(target)
+    named = node.named_children
+    return text.node(named[0]) if named else ""
+
+
+def _specifier(raw: str) -> str:
+    """Read a module specifier out of its source text, dropping matching quotes or angle brackets.
+
+    @param raw (str): the specifier as written.
+    @return (str): the specifier.
+    """
+    spec = _clean(raw, 10_000)
+    if len(spec) >= 2 and spec[0] in _QUOTES and spec[-1] == _QUOTES[spec[0]]:
+        spec = spec[1:-1].strip()
+    return spec
+
+
+def _normpath(path: str) -> str:
+    """Collapse "." and ".." segments of a relative slash-separated path.
+
+    @param path (str): the path.
+    @return (str): the normalized path, "." when nothing is left.
+    """
+    parts: list[str] = []
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == ".." and parts and parts[-1] != "..":
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts) or "."
+
+
+def _module_name(directory: str, spec: str, relative: bool) -> str:
+    """Name the module an import refers to: the specifier, or for a relative one the path it leads to from the file.
+
+    @param directory (str): the importing file's directory, relative to its root.
+    @param spec (str): the module specifier as written.
+    @param relative (bool): whether the specifier is relative to the importing file.
+    @return (str): the module name.
+    """
+    if not relative:
+        return spec
+    if spec.startswith(("./", "../")):
+        return _normpath(directory + "/" + spec)
+    if spec.startswith("."):
+        dots = len(spec) - len(spec.lstrip("."))
+        rest = spec[dots:].replace(".", "/")
+        return _normpath(directory + "/" + "../" * (dots - 1) + rest)
+    return _normpath(directory + "/" + spec)
+
+
+def _import_nodes(rule: dict[str, Any], node: Any) -> list[Any]:
+    """Follow an import rule's field steps from an import node to the nodes that hold its module specifiers.
+
+    @param rule (dict[str, Any]): the import table entry.
+    @param node (Any): the import node.
+    @return (list[Any]): the specifier nodes, in order.
+    """
+    current = [node]
+    for step in rule.get("steps", []):
+        current = [child for cur in current for child in cur.children_by_field_name(step["field"])]
+    unwrap = rule.get("unwrap", {})
+    return [(n.child_by_field_name(unwrap[n.type]) or n) if n.type in unwrap else n for n in current]
+
+
+def _errors(root: Any, path: str) -> list[CodeNotice]:
+    """List the lines that hold a syntax error or a missing node, at most twenty per file.
+
+    @param root (Any): the root node of a tree that has errors.
+    @param path (str): the file's source id.
+    @return (list[CodeNotice]): one notice per line, in line order.
+    """
+    notices: list[CodeNotice] = []
+    lines: set[int] = set()
+    pending = [root]
+    while pending and len(notices) < _FILE_NOTICES:
+        node = pending.pop()
+        if node.is_error or node.is_missing:
+            line = node.start_point[0] + 1
+            if line not in lines:
+                lines.add(line)
+                what = "a syntax error" if node.is_error else f"a missing {node.type}"
+                notices.append(CodeNotice(path=path, line=line, code="syntax_error", message=f"line {line} has {what}"))
+            continue
+        pending.extend(child for child in reversed(node.children) if child.has_error or child.is_missing)
+    return sorted(notices, key=lambda n: n.line or 0)
+
+
 def parse_file(source: SourceFile) -> FileModel:
-    """Parse one source file into its declarations, each with its qualified name, parent, span, and excerpts.
+    """Parse one source file into its declarations, module references, call sites, and syntax notices.
 
     @param source (SourceFile): the file, with its language and text.
     @return (FileModel): the parsed file; raises RuntimeError when the parser returns no tree.
@@ -186,33 +299,78 @@ def parse_file(source: SourceFile) -> FileModel:
     if tree is None:
         raise RuntimeError("the parser returned no tree")
     model = FileModel(source=source, lines=len(text.line_starts))
-    nodes = tree_sitter.QueryCursor(query).captures(tree.root_node).get("decl", [])
+    root = tree.root_node
+    if root.has_error:
+        model.notices.extend(_errors(root, source.source_id))
+    roles: dict[int, tuple[Any, set[str]]] = {}
+    for role, nodes in tree_sitter.QueryCursor(query).captures(root).items():
+        for node in nodes:
+            roles.setdefault(node.id, (node, set()))[1].add(role)
+    ordered = sorted(roles.values(), key=lambda item: (item[0].start_byte, -item[0].end_byte, item[0].type))
+    directory = posixpath.dirname(source.path)
+    relative = re.compile(t["relative"]) if "relative" in t else None
+    require = t.get("require")
+
+    def module(raw: str, rel: bool, node: Any) -> bool:
+        spec = _specifier(raw)
+        if spec:
+            model.modules.append(
+                ModuleRef(
+                    specifier=spec,
+                    module=_module_name(directory, spec, rel),
+                    relative=rel,
+                    span=text.span(node),
+                    excerpt=text.node(node)[: _LIMITS["import"]],
+                )
+            )
+        return bool(spec)
+
     stack: list[tuple[int, int]] = []
-    for node in sorted(nodes, key=lambda n: (n.start_byte, -n.end_byte, n.type)):
+    for node, kinds in ordered:
         while stack and stack[-1][1] <= node.start_byte:
             stack.pop()
         parent = stack[-1][0] if stack else None
-        declared = _declaration(t, node)
-        if declared is None or declared[1] is None:
-            continue
-        kind, name_node = declared
-        name = _clean(text.node(name_node), _LIMITS["callee"])
-        if not name:
-            continue
-        owner = model.declarations[parent] if parent is not None else None
-        if kind == "function" and owner is not None and owner.kind in _METHOD_OWNERS:
-            kind = "method"
-        body = text.node(node)
-        model.declarations.append(
-            Declaration(
-                kind=kind,
-                name=name,
-                qualified=owner.qualified + "." + name if owner is not None else name,
-                parent=parent,
-                span=text.span(node),
-                signature=body.split("\n", 1)[0].rstrip()[: _LIMITS["signature"]],
-                excerpt=body[: _LIMITS["declaration"]],
+        declared = _declaration(t, node) if "decl" in kinds else None
+        if declared is not None and declared[1] is not None:
+            kind, name_node = declared
+            name = _clean(text.node(name_node), _LIMITS["callee"])
+            if name:
+                owner = model.declarations[parent] if parent is not None else None
+                if kind == "function" and owner is not None and owner.kind in _METHOD_OWNERS:
+                    kind = "method"
+                body = text.node(node)
+                model.declarations.append(
+                    Declaration(
+                        kind=kind,
+                        name=name,
+                        qualified=owner.qualified + "." + name if owner is not None else name,
+                        parent=parent,
+                        span=text.span(node),
+                        signature=body.split("\n", 1)[0].rstrip()[: _LIMITS["signature"]],
+                        excerpt=body[: _LIMITS["declaration"]],
+                    )
+                )
+                stack.append((len(model.declarations) - 1, node.end_byte))
+                continue
+        if "call" in kinds:
+            callee = _clean(_callee(t["calls"][node.type], node, text), _LIMITS["callee"])
+            if not callee:
+                continue
+            if require is not None and callee in require["callees"]:
+                arg = node.child_by_field_name(require["argument"]) or _first_of(node, (require["argument"],))
+                if arg is not None and arg.type not in require["types"]:
+                    named = arg.named_children
+                    arg = named[0] if named else None
+                if arg is not None and arg.type in require["types"]:
+                    raw = text.node(arg)
+                    rel = require["callees"][callee] or bool(relative and relative.search(raw))
+                    if module(raw, rel, node):
+                        continue
+            model.calls.append(
+                CallSite(callee=callee, caller=parent, span=text.span(node), excerpt=text.node(node)[: _LIMITS["call"]])
             )
-        )
-        stack.append((len(model.declarations) - 1, node.end_byte))
+        if "import" in kinds:
+            for name_node in _import_nodes(t["imports"][node.type], node):
+                raw = text.node(name_node)
+                module(raw, bool(relative and relative.search(raw.strip())), node)
     return model
