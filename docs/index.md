@@ -18,6 +18,7 @@ Relations and preferences keep their version history.
 | [Ontology](ontology.md) | Terms, synonyms, definitions, grounding a question, and drafts from table metadata. |
 | [Entity resolution](resolution.md) | Merging duplicate entities on insert, and undoing a merge. |
 | [Resources](resources.md) | Typed CRUD over entities, relations, preferences, and decisions. |
+| [Code](code.md) | Indexing source code into files, declarations, imports, and call sites. |
 | [Retrieval](retrieval.md) | `retrieve`, how it seeds and traverses, `neighbors` and `find_path`, raw Cypher, and Obsidian and facts export. |
 | [Answering safely](trust.md) | Readiness, answerability, hubs, and certified facts, for agents. |
 | [Maintenance](maintenance.md) | Relevance decay, pruning, and merging duplicate relations. |
@@ -27,6 +28,7 @@ Relations and preferences keep their version history.
 | [Errors](errors.md) | Exceptions, messages, and logging. |
 | [TypeScript](typescript.md) | The npm package and how it differs from Python. |
 
-Out of scope for the core: a vector store, GraphRAG, text-to-Cypher, file
-parsing, and row-level database ingestion. Embeddings are an optional
+Out of scope for the core: a vector store, GraphRAG, text-to-Cypher, document
+parsing, and row-level database ingestion. Source code parsing is the optional
+`code` extra ([Code](code.md)). Embeddings are an optional
 [seeding tier](retrieval.md#seeding-tiers) you supply the embedder for.

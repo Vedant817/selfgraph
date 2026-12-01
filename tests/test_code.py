@@ -1,0 +1,156 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from helpers import fresh_graph, run
+
+from selfgraph import CodeLimits, ValidationError
+
+pytest.importorskip("tree_sitter_python")
+pytest.importorskip("tree_sitter_typescript")
+pytest.importorskip("tree_sitter_javascript")
+
+FIXTURE = Path(__file__).parent / "fixtures" / "code"
+EXPECTED = {
+    "class:app/main.py:service.config",
+    "method:app/main.py:service.run",
+    "function:app/models.py:format_name",
+    "interface:web/index.ts:greeter",
+    "method:web/index.ts:console.greet",
+    "function:web/index.ts:shout",
+    "function:web/view.tsx:render",
+    "class:web/util.js:loader",
+    "method:web/util.js:loader.read",
+    "function:web/util.js:load",
+}
+
+
+def entity_ids(g) -> set[str]:
+    """List the ids of every entity in a graph.
+
+    @param g (SelfGraph): the graph.
+    @return (set[str]): the entity ids.
+    """
+
+    async def collect():
+        return {e.id async for e in g.entities.iterate()}
+
+    return run(collect())
+
+
+def relations(g, **filters) -> list:
+    """List a graph's current relations.
+
+    @param g (SelfGraph): the graph.
+    @param filters (Any): the relations.iterate filters.
+    @return (list[Relation]): the relations.
+    """
+
+    async def collect():
+        return [r async for r in g.relations.iterate(**filters)]
+
+    return run(collect())
+
+
+def test_the_core_imports_without_the_code_extra():
+    code = "import sys, selfgraph; selfgraph.CodeIndexResult; sys.exit('tree_sitter' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_python_typescript_tsx_and_javascript_yield_their_declarations():
+    g = fresh_graph("code")
+    result = run(g.code.index(str(FIXTURE)))
+    assert entity_ids(g) >= EXPECTED
+    assert {f.language for f in result.files} == {"python", "typescript", "tsx", "javascript"}
+    assert {f.status for f in result.files} == {"added"}
+    main = run(g.entities.get("method:app/main.py:service.run"))
+    assert main.type == "Method" and main.name == "Service.run" and main.aliases == ["run"]
+    assert main.properties["line"] == 9 and main.properties["signature"] == "def run(self, user: User) -> str:"
+    again = run(g.code.index(FIXTURE))
+    assert {f.status for f in again.files} == {"updated"}
+    assert all(f.source_diff is not None and not f.source_diff.retired for f in again.files)
+
+
+def test_ids_are_the_same_in_two_namespaces():
+    first, second = fresh_graph("code-a"), fresh_graph("code-b")
+    run(first.code.index(str(FIXTURE)))
+    run(second.code.index(str(FIXTURE)))
+    assert entity_ids(first) == entity_ids(second)
+    assert {r.id for r in relations(first)} == {r.id for r in relations(second)}
+
+
+def test_evidence_quotes_the_lines_it_cites():
+    g = fresh_graph("code-evidence")
+    run(g.code.index(str(FIXTURE)))
+    for path, target in (
+        ("app/main.py", "function:app/main.py:service.run.helper"),
+        ("app/unicode.py", "function:app/unicode.py:after"),
+        ("web/index.ts", "function:web/index.ts:start"),
+    ):
+        text = (FIXTURE / path).read_text("utf-8")
+        entity = run(g.entities.get(target))
+        (rel,) = relations(g, to_entity=target, type="CONTAINS")
+        (ev,) = [e for e in run(g.relations.evidence(rel.id)).items if e.quote]
+        assert ev.source_id == path
+        assert text[ev.start_offset : ev.end_offset] == ev.quote
+        assert text.count("\n", 0, ev.start_offset) + 1 == entity.properties["line"] == rel.properties["line"]
+    (call,) = relations(g, to_entity="callsite:app/unicode.py:café", type="CALL_SITE")
+    assert call.from_entity == "function:app/unicode.py:after" and call.properties["lines"] == [7]
+
+
+def test_bad_files_are_skipped_or_noticed_with_reasons():
+    g = fresh_graph("code-notices")
+    result = run(g.code.index(str(FIXTURE)))
+    assert {s.path: s.reason for s in result.skipped} == {
+        "README.md": "unsupported",
+        "data/blob.c": "grammar_missing",
+        "data/latin1.py": "not_utf8",
+        "swift/Sample.swift": "no_grammar",
+        "web/app.min.js": "generated",
+    }
+    assert [(n.path, n.line, n.code) for n in result.notices] == [("broken/bad.py", 5, "syntax_error")]
+    assert {"function:broken/bad.py:ok", "function:broken/bad.py:broken"} <= entity_ids(g)
+    assert "app/keep.tmp.py" in {f.path for f in result.files} and result.ignored == 4
+
+
+def test_bounds_are_enforced_before_any_write():
+    g = fresh_graph("code-bounds")
+    for limits, message in (
+        ({"files": 3}, "exceeds 3 source files"),
+        ({"entities": 10}, "exceeds 10 entities"),
+        (CodeLimits(relations=10), "exceeds 10 relations"),
+    ):
+        with pytest.raises(ValidationError, match=message):
+            run(g.code.index(str(FIXTURE), limits=limits))
+    assert entity_ids(g) == set()
+
+
+def test_several_roots_form_one_graph_with_prefixed_paths(tmp_path):
+    first, second = tmp_path / "a" / "app", tmp_path / "b" / "tools"
+    for root, name in ((first, "main"), (second, "cli")):
+        root.mkdir(parents=True)
+        (root / f"{name}.py").write_text(f"def {name}():\n    return 1\n", "utf-8")
+    g = fresh_graph("code-roots")
+    result = run(g.code.index([first, str(second)]))
+    assert result.roots == [os.path.realpath(first), os.path.realpath(second)]
+    assert [f.path for f in result.files] == ["app/main.py", "tools/cli.py"]
+    assert {"function:app/main.py:main", "function:tools/cli.py:cli"} <= entity_ids(g)
+    with pytest.raises(ValidationError, match="unknown language 'pyton'; did you mean 'python'"):
+        run(g.code.index(first, languages=["pyton"]))
+    with pytest.raises(ValidationError, match="languages must be a list of strings, got str"):
+        run(g.code.index(first, languages="python"))
+
+
+def test_neighbors_and_find_path_walk_the_code_graph():
+    g = fresh_graph("code-walk")
+    run(g.code.index(str(FIXTURE)))
+    near = run(g.neighbors("file:app/main.py", direction="out", depth=2))
+    reached = {n.entity.id for n in near.neighbors}
+    assert {"class:app/main.py:service", "method:app/main.py:service.run", "module:python:os"} <= reached
+    path = run(g.find_path("file:app/main.py", "callsite:app/main.py:user.greet", direction="out"))
+    assert path.found
+    assert [step.relation.type for step in path.steps] == ["CONTAINS", "CONTAINS", "CALL_SITE"]
+    modules = run(g.neighbors("file:web/index.ts", direction="out", types=["USES_MODULE"]))
+    assert {n.entity.id for n in modules.neighbors} == {"module:javascript:web/view", "module:javascript:node:path"}

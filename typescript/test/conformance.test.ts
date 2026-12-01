@@ -10,6 +10,7 @@ import { ids, KuzuStore, SelfGraph } from "../src/index.js";
 import type { Schema } from "../src/schema.js";
 import {
   codeFacts,
+  codeGraph,
   codeIgnore,
   codeParse,
   codeWalk,
@@ -51,6 +52,7 @@ function py(
     | "code_walk"
     | "code_parse"
     | "code_facts"
+    | "code"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -279,6 +281,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       "function:app/a.py:go#2",
     ]);
     expect(result).toEqual(py("code_facts", "-", "-"));
+  });
+
+  it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {
+    const fromTs = (await ts("kuzu", uniqueNs("conf_code_ts"), codeGraph)) as { entities: unknown[] };
+    expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
+    expect(fromTs.entities).toHaveLength(56);
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {

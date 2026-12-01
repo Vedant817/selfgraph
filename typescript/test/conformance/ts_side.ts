@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
@@ -1306,6 +1307,38 @@ export async function codeFacts(): Promise<FileFacts[]> {
     resolution: "scope",
   }));
   return files.map((f) => fileFacts(f, f === first ? edges : []));
+}
+
+const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));
+
+/**
+ * Index the code fixture and read back the result, every entity, and every current relation with its evidence.
+ *
+ * @param graph (SelfGraph): the graph, in a fresh namespace.
+ * @return (Promise<unknown>): the index result and the stored graph.
+ */
+export async function codeGraph(graph: SelfGraph): Promise<unknown> {
+  const result = await graph.code.index(CODE_FIXTURE);
+  const byId = (a: { id: string }, b: { id: string }) => comparePy(a.id, b.id);
+  const entities = (await collect(graph.entities.iterate())).sort(byId);
+  const rows: unknown[] = [];
+  for (const r of (await collect(graph.relations.iterate())).sort(byId)) {
+    const found = await allEvidence((cursor) => graph.relations.evidence(r.id, { cursor, limit: 2 }));
+    const evidence = found
+      .map((ev) => [ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset] as const)
+      .sort(
+        (a, b) =>
+          Number(a[4] !== null) - Number(b[4] !== null) ||
+          (a[4] ?? 0) - (b[4] ?? 0) ||
+          comparePy(a[3] ?? "", b[3] ?? ""),
+      );
+    rows.push([r.id, r.from_entity, r.type, r.to_entity, r.properties, evidence]);
+  }
+  return {
+    result: toJsonable(result),
+    entities: entities.map((e) => [e.id, e.type, e.name, e.aliases, e.properties]),
+    relations: rows,
+  };
 }
 
 const PINNED_UNICODE_TEXTS = [

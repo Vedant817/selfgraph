@@ -366,6 +366,25 @@ export interface CodeNotice {
   message: string;
 }
 
+export interface CodeFile {
+  path: string;
+  status: SyncStatus;
+  language: string | null;
+  source_version: string | null;
+  entities: number;
+  relations: number;
+  source_diff: SourceDiff | null;
+}
+
+export interface CodeIndexResult {
+  roots: string[];
+  files: CodeFile[];
+  skipped: CodeSkip[];
+  notices: CodeNotice[];
+  ignored: number;
+  warnings: InsertWarning[];
+}
+
 export interface UnmergeResult {
   merge: MergeRecord;
   entity: Entity;

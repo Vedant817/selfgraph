@@ -14,6 +14,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from .code import Code
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
 from .extraction.extractor import LLMExtractor
@@ -201,6 +202,7 @@ class SelfGraph:
         self.decisions = Decisions(self)
         self.maintenance = Maintenance(self)
         self.insert = Insert(self)
+        self.code = Code(self)
 
     @property
     def schema(self) -> Schema | None:

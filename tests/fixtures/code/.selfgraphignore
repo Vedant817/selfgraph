@@ -1,0 +1,3 @@
+generated/
+*.tmp.py
+!keep.tmp.py
