@@ -5,7 +5,8 @@ import pytest
 from helpers import cli, fresh_graph, run
 
 from selfgraph import ValidationError
-from selfgraph.cli import _glob, _watch, build_parser, dispatch
+from selfgraph.cli import _watch, build_parser, dispatch
+from selfgraph.runtime import sync_glob as _glob
 
 
 def test_globs_span_directories_only_with_double_star():

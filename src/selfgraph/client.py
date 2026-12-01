@@ -15,6 +15,7 @@ from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, traced_method
+from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
 from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
@@ -25,6 +26,7 @@ from .insert import Insert
 from .llm.base import resolve_llm
 from .models import (
     AnswerabilityReport,
+    CitationReport,
     CypherResult,
     DecisionTrace,
     DecisionTraceInput,
@@ -61,7 +63,7 @@ from .resources import Decisions, Entities, Maintenance, Preferences, Relations
 from .resources._common import page_limit
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
-from .retrieval import followed, require_hops
+from .retrieval import first_number, followed, require_hops
 from .retrieval import neighbors as _neighbors
 from .retrieval import retrieve as _retrieve
 from .schema import (
@@ -77,6 +79,7 @@ from .schema import (
     require_contradiction_mode,
     require_schema_for_mode,
     require_schema_mode,
+    suggest_from_graph,
 )
 
 __all__ = ["SelfGraph"]
@@ -372,6 +375,7 @@ class SelfGraph:
         known_at: datetime | str | None = None,
         seeds: tiers.SeedTier | None = None,
         skip_hubs: bool = False,
+        numbered: bool | int = False,
         **options: Any,
     ) -> RetrievalResult:
         """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
@@ -392,6 +396,8 @@ class SelfGraph:
         @param seeds (SeedTier | None): how to seed: "bm25", "synonyms" to also expand schema synonyms, "embeddings"
             to fuse embedder similarity with BM25, or None for the graph's tier.
         @param skip_hubs (bool): do not walk through hubs, entities with at least 50 relations, other than seeds.
+        @param numbered (bool | int): True to number each context record in its header ("#n") and list it in
+            evidence, or a whole number to start the numbering from.
         @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
         """
         check_options(
@@ -408,6 +414,7 @@ class SelfGraph:
                 "known_at",
                 "seeds",
                 "skip_hubs",
+                "numbered",
             ],
         )
         if query is None and entity_ids is None:
@@ -435,6 +442,7 @@ class SelfGraph:
         max_nodes = int(max_nodes)
         budget_tokens = int(budget_tokens)
         _ops._require_bool("skip_hubs", skip_hubs)
+        first = first_number(numbered)
         as_of = _ops.parse_as_of(as_of, known_at)
         await self._ensure_ready()
         return await _retrieve(
@@ -449,7 +457,17 @@ class SelfGraph:
             as_of=as_of,
             seeds=seed_tier,
             skip_hubs=skip_hubs,
+            numbered=first,
         )
+
+    async def check_citations(self, answer: str, evidence: Any) -> CitationReport:
+        """Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
+
+        @param answer (str): the answer, citing context records as [n] or [n, m].
+        @param evidence (Any): the RetrievalResult of retrieve(numbered=True), its JSON, or its evidence list.
+        @return (CitationReport): ok, unknown numbers, uncited sentences, and unsupported cited sentences.
+        """
+        return check_citations(answer, evidence)
 
     async def check_answerable(
         self,
@@ -625,6 +643,29 @@ class SelfGraph:
         except StoreError as exc:
             return Readiness(ready=False, reachable=False, error=str(exc), **fields)
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
+
+    async def suggest_schema(self, *, extend: bool = False, min_count: int = 1) -> Schema:
+        """Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+
+        Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as
+        its values need, and required when every entity of the type holds it. Each relation type gets the from and
+        to types seen. Placeholders are left out. Nothing is written.
+
+        @param extend (bool): return only what the graph schema does not declare yet: new types, relation types,
+            endpoint types, and properties. Needs a graph schema.
+        @param min_count (int): the fewest entities, relations, or values a type or property needs, at least 1.
+        @return (Schema): the suggested schema, every list in name order.
+        """
+        _ops._require_bool("extend", extend)
+        _ops._require_int("min_count", min_count)
+        if min_count < 1:
+            raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
+        if extend and self._schema is None:
+            raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
+        reader = await self._reader()
+        entities = await scan_entities(reader, self.namespace)
+        relations = await scan_relations(reader, self.namespace)
+        return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
 
     async def namespaces(self) -> list[NamespaceInfo]:
         """List every namespace in the store that holds entities, sources, or decisions, not only this graph's.

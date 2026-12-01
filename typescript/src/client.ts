@@ -1,4 +1,5 @@
 import { contradictionTier, GraphAccess, seedTier } from "./access.js";
+import { checkCitations } from "./citations.js";
 import { Code } from "./code/index.js";
 import { aboutEntity, decodeDiffCursor, graphDiff, pageDiff } from "./diff.js";
 import { needsLlm, StoreError, ValidationError } from "./errors.js";
@@ -16,6 +17,7 @@ import { inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
   asInput,
+  type CitationReport,
   type CypherResult,
   type DateTimeInput,
   type Evidence,
@@ -29,6 +31,7 @@ import {
   type NeighborsResult,
   type PathResult,
   type Readiness,
+  type ReadinessCounts,
   type RetrievalResult,
 } from "./models.js";
 import * as ops from "./ops.js";
@@ -62,6 +65,7 @@ import {
   requireSchemaMode,
   type Schema,
   type SchemaMode,
+  suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
 import { clamp, type ExtractionTier, type Level, PRESETS, requireLevel, requireTier, type SeedTier } from "./tiers.js";
@@ -70,6 +74,7 @@ import {
   isRelativeTime,
   keysOf,
   parseTime,
+  requireBool,
   requireInt,
   requireJsonMapping,
   requireList,
@@ -93,6 +98,13 @@ export interface DiffOptions {
 
 const DIFF_KEYS = keysOf<DiffOptions>({ entity: true, cursor: true, limit: true });
 const ANSWERABLE_KEYS = keysOf<CheckAnswerableOptions>({ terms: true, as_of: true, known_at: true, depth: true });
+
+export interface SuggestSchemaOptions {
+  extend?: boolean;
+  min_count?: number;
+}
+
+const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true });
 
 export interface SelfGraphOptions {
   llm?: LLMArg;
@@ -316,7 +328,7 @@ export class SelfGraph {
    * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    *
    * @param query (string | null): the natural-language query to seed from; null to start from options.entity_ids.
-   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), and skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds).
+   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds), and numbered (true to number each context record in its header ("#n") and list it in evidence, or a whole number to start the numbering from).
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
   async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {
@@ -326,6 +338,17 @@ export class SelfGraph {
       () => retrieve(this.graph, query, options),
       retrieveAttributes,
     );
+  }
+
+  /**
+   * Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
+   *
+   * @param answer (string): the answer, citing context records as [n] or [n, m].
+   * @param evidence (RetrievalResult | unknown): the RetrievalResult of retrieve with numbered, its JSON, or its evidence list.
+   * @return (CitationReport): ok, unknown numbers, uncited sentences, and unsupported cited sentences.
+   */
+  async checkCitations(answer: string, evidence: RetrievalResult | unknown): Promise<CitationReport> {
+    return checkCitations(answer, evidence);
   }
 
   /**
@@ -400,7 +423,7 @@ export class SelfGraph {
   async readiness(): Promise<Readiness> {
     const base = { store: this.store.constructor.name, namespace: this.namespace };
     const hasSchema = this.schema !== null;
-    let counts: Record<string, number>;
+    let counts: ReadinessCounts;
     let lint: LintIssue[];
     try {
       [counts, lint] = await this.graph.read((store, ns) => inspect(store, ns, this.schema));
@@ -417,7 +440,7 @@ export class SelfGraph {
       };
     }
     return {
-      ready: (counts.entities ?? 0) > 0,
+      ready: counts.entities > 0,
       ...base,
       reachable: true,
       error: null,
@@ -425,6 +448,29 @@ export class SelfGraph {
       counts,
       lint,
     };
+  }
+
+  /**
+   * Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+   *
+   * Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as its values need, and required when every entity of the type holds it. Each relation type gets the from and to types seen. Placeholders are left out. Nothing is written.
+   *
+   * @param options (SuggestSchemaOptions): extend returns only what the graph schema does not declare yet (new types, relation types, endpoint types, and properties) and needs a graph schema; min_count, at least 1, is the fewest entities, relations, or values a type or property needs.
+   * @return (ParsedSchema): the suggested schema, every list in name order.
+   */
+  async suggestSchema(options: SuggestSchemaOptions = {}): Promise<ParsedSchema> {
+    checkOptions("suggest_schema", options, SUGGEST_KEYS);
+    const extend = options.extend ?? false;
+    const minCount = options.min_count ?? 1;
+    requireBool("extend", extend);
+    requireInt("min_count", minCount);
+    if (minCount < 1) throw new ValidationError(`min_count must be >= 1, got ${minCount}`, { field: "min_count" });
+    if (extend && this.schema === null) {
+      throw new ValidationError("extend needs a graph schema to compare against", { code: "schema_required" });
+    }
+    return this.graph.read(async (store, ns) =>
+      suggestFromGraph(await scanEntities(store, ns), await scanRelations(store, ns), this.schema, extend, minCount),
+    );
   }
 
   /**

@@ -98,9 +98,9 @@ The `embeddings` seeds tier needs an embedder. Pass one with the SDK's
 
 #### `schema_required`
 
-Strict schema mode, or exporting the schema, needs a schema. Pass one: the
-`schema` option, or `--schema`. Do not switch to schema mode `warn` unless the
-user asks.
+Strict schema mode, exporting the schema, or suggesting what it lacks needs a
+schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema
+mode `warn` unless the user asks.
 
 #### `schema_violation`
 
@@ -517,6 +517,9 @@ LLM when the graph matters.
 `sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character,
 or cannot be read, and left its source as it is. Save the file as UTF-8 text, or
 narrow `--glob` to leave it out.
+
+The MCP `sync_folder` tool also skips a linked file that leads outside the
+server's working directory.
 
 ## Warnings and logging
 

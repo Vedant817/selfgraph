@@ -5,9 +5,11 @@ import functools
 import inspect
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, StrictBool, create_model
@@ -16,16 +18,18 @@ from pydantic_core import core_schema
 
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
+from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
-from ..models import Stance, Status, check_options, validation_error
+from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT
 from ..runtime import (
     _PARAM_REF,
     DECISION_CLEARABLE,
     PREFERENCE_CLEARABLE,
+    SYNC_GLOBS,
     GraphSettings,
     bind_params,
     build_graph,
@@ -38,8 +42,11 @@ from ..runtime import (
     parse_time,
     present,
     require_changes,
+    scan_folder,
     settings_from_env,
     surfaced,
+    sync_files,
+    sync_glob,
     to_jsonable,
 )
 from ..schema import ContradictionMode, SchemaMode
@@ -49,6 +56,7 @@ __all__ = ["configure", "close", "build_server", "run_stdio", "TOOLS"]
 _settings: GraphSettings | None = None
 _graph: SelfGraph | None = None
 _opening: asyncio.Future[SelfGraph] | None = None
+_evidence: list[ContextEvidence] = []
 
 _WRITE_CLAUSE = re.compile(
     r"\b(CREATE|INSERT|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|RENAME|TRUNCATE|FOREACH|COPY|LOAD|IMPORT|"
@@ -203,6 +211,7 @@ async def configure(settings: GraphSettings | None = None) -> None:
     """
     global _settings
     _settings = settings or settings_from_env()
+    _evidence.clear()
     await close()
 
 
@@ -283,6 +292,18 @@ async def get_schema(format: Literal["selfgraph", "neo4j", "ossie"] = "selfgraph
     return to_jsonable(g.schema)
 
 
+async def suggest_schema(
+    extend: bool = False, min_count: PositiveInteger = 1, format: Literal["selfgraph", "neo4j"] = "selfgraph"
+) -> dict[str, Any]:
+    """Suggest a schema from what the namespace stores: each entity type with its property names, inferred types,
+    and required flags, and each relation type with the from and to types seen. Placeholders are left out. extend
+    returns only what the active schema does not declare yet (new types, relation types, endpoint types, properties).
+    min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema."""
+    g = await _graph_handle()
+    schema = await g.suggest_schema(extend=extend, min_count=min_count)
+    return schema.to_neo4j_ontology() if format == "neo4j" else to_jsonable(schema)
+
+
 async def list_namespaces() -> dict[str, Any]:
     """List the namespaces in the store that hold data, each a separate graph, with its entity and current relation
     counts. active is the namespace the other tools read and write; use_namespace switches it."""
@@ -292,13 +313,15 @@ async def list_namespaces() -> dict[str, Any]:
 async def use_namespace(namespace: str) -> dict[str, Any]:
     """Switch the namespace every other tool reads and writes for the rest of the session, on the same store
     connection. A namespace with no data is allowed, which is how a new graph starts; empty is then true. Returns the
-    namespace, the previous one, and its entity and current relation counts."""
+    namespace, the previous one, and its entity and current relation counts. It clears the evidence check_citations
+    checks against."""
     global _graph, _settings
     _require_namespace(namespace)
     g = await _graph_handle()
     settings = replace(_settings or settings_from_env(), namespace=namespace)
     switched = build_graph(settings, store=g.store)
     _graph, _settings = switched, settings
+    _evidence.clear()
     held = {n.namespace: n for n in await switched.namespaces()}.get(namespace)
     return {
         "namespace": namespace,
@@ -311,9 +334,9 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
 
 async def check_readiness() -> dict[str, Any]:
     """Check the graph can answer before relying on it: whether the store is reachable and the namespace holds
-    entities, the counts of entities, relations, preferences, decisions, and sources, and lint (orphan entities,
-    relations with no evidence, decisions with a retired step, types the schema does not declare, unresolved
-    placeholders)."""
+    entities, the counts of entities, relations, preferences, decisions, and sources, entities and relations by
+    type, and lint (orphan entities, relations with no evidence, decisions with a retired step, types the schema
+    does not declare, unresolved placeholders)."""
     g = await _graph_handle()
     return to_jsonable(await g.readiness())
 
@@ -454,6 +477,32 @@ async def index_code(
     roots = code_roots(paths)
     g = await _graph_handle()
     return code_summary(surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing)))
+
+
+async def sync_folder(
+    directory: str,
+    globs: list[str] | None = None,
+    remove_missing: StrictBool = False,
+    resolver: ResolverMode | None = None,
+    contradiction: ContradictionMode | None = None,
+) -> dict[str, Any]:
+    """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
+    its path relative to directory, and only the files whose text changed are extracted again. directory is inside the
+    server's working directory; nothing outside it is read, and a linked file that leads outside it is skipped. globs
+    picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories are skipped). remove_missing
+    retires every other source in the namespace, so relations only it stated are invalidated. resolver and
+    contradiction override the server's for this call. Returns each source's status (added, updated, unchanged,
+    removed) with its insert result or source diff, and every warning, with a source_skipped warning per file that
+    could not be read as text.
+    """
+    folder = Path(code_roots([directory], "sync_folder")[0])
+    if not folder.is_dir():
+        raise ValidationError(f"{directory!r} is not a directory", field="directory")
+    found = scan_folder(folder, [sync_glob(pattern) for pattern in globs or SYNC_GLOBS])
+    g = await _graph_handle()
+    options = {"remove_missing": remove_missing, "resolver": resolver, "contradiction": contradiction}
+    result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
+    return to_jsonable(surfaced(result))
 
 
 async def create_entity(
@@ -893,29 +942,40 @@ async def retrieve(
     known_at: str | None = None,
     seeds: str | None = None,
     skip_hubs: StrictBool = False,
+    numbered: StrictBool = False,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
     as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at
     reads only what the graph held at that time, leaving out facts and corrections written later; alone it also sets
     as_of. strategy and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or
     more relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the
-    walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds."""
+    walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.
+    numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
+    text}, continuing from the last number of this session, so cite records as [n] and check with check_citations."""
     g = await _graph_handle()
-    return to_jsonable(
-        await g.retrieve(
-            query,
-            entity_ids=entity_ids,
-            strategy=strategy,
-            depth=depth,
-            k=k,
-            max_nodes=max_nodes,
-            budget_tokens=budget_tokens,
-            as_of=as_of,
-            known_at=known_at,
-            seeds=seeds,
-            skip_hubs=skip_hubs,
-        )
+    result = await g.retrieve(
+        query,
+        entity_ids=entity_ids,
+        strategy=strategy,
+        depth=depth,
+        k=k,
+        max_nodes=max_nodes,
+        budget_tokens=budget_tokens,
+        as_of=as_of,
+        known_at=known_at,
+        seeds=seeds,
+        skip_hubs=skip_hubs,
+        numbered=len(_evidence) + 1 if numbered else False,
     )
+    _evidence.extend(result.evidence or ())
+    return to_jsonable(result)
+
+
+async def check_citations(answer: str) -> dict[str, Any]:
+    """Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok,
+    unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences
+    with numbers or capitalized names none of their cited records hold, with the missing terms)."""
+    return to_jsonable(_check_citations(answer, _evidence))
 
 
 async def neighbors(
@@ -1019,6 +1079,15 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
     return to_jsonable(await g.maintenance.dedupe_relations(dry_run=dry_run))
 
 
+async def maintenance_rename_type(old: str, new: str, dry_run: StrictBool = True) -> dict[str, Any]:
+    """Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its
+    relations (every version), preferences, decisions, evidence, and merge records move to the new id. A new id that
+    is already stored is listed in conflicts and fails the apply before anything is written. Dry run by default:
+    returns the counts; pass dry_run false to rename."""
+    g = await _graph_handle()
+    return to_jsonable(await g.maintenance.rename_type(old, new, dry_run=dry_run))
+
+
 async def maintenance_duplicate_entities(
     type: str | None = None, threshold: Number = 0.92, limit: PositiveInteger = 100
 ) -> list[dict[str, Any]]:
@@ -1062,11 +1131,13 @@ TOOLS = [
     check_readiness,
     check_answerable,
     get_schema,
+    suggest_schema,
     list_namespaces,
     use_namespace,
     insert_text,
     insert_facts,
     index_code,
+    sync_folder,
     create_entity,
     get_entity,
     list_entities,
@@ -1100,11 +1171,13 @@ TOOLS = [
     run_cypher,
     graph_diff,
     retrieve,
+    check_citations,
     neighbors,
     find_path,
     maintenance_decay,
     maintenance_prune,
     maintenance_dedupe_relations,
+    maintenance_rename_type,
     maintenance_duplicate_entities,
 ]
 
@@ -1113,6 +1186,7 @@ _READ_ONLY = frozenset(
     {
         "graph_diff",
         "get_schema",
+        "suggest_schema",
         "retrieve",
         "find_entities",
         "neighbors",
@@ -1123,16 +1197,19 @@ _READ_ONLY = frozenset(
         "relation_evidence",
         "check_readiness",
         "check_answerable",
+        "check_citations",
         "maintenance_duplicate_entities",
     }
 )
-_DESTRUCTIVE = frozenset({"maintenance_prune", "maintenance_dedupe_relations"})
+_DESTRUCTIVE = frozenset({"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type"})
 _IDEMPOTENT = frozenset(
     {
         "insert_facts",
         "index_code",
+        "sync_folder",
         "maintenance_prune",
         "maintenance_dedupe_relations",
+        "maintenance_rename_type",
         "certify_relation",
         "uncertify_relation",
         "use_namespace",

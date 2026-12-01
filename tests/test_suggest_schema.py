@@ -1,0 +1,128 @@
+import importlib.util
+
+import pytest
+from helpers import cli, fresh_graph, mcp_session, run
+
+from selfgraph import SelfGraph, ValidationError
+
+FACTS = {
+    "entities": [
+        {"type": "person", "name": "Ann", "properties": {"age": 30, "born": "1990-01-02", "tags": ["a"]}},
+        {"type": "Person", "name": "Bob", "properties": {"age": 30.5, "born": "long ago", "nick": None}},
+        {"type": "Person", "name": "Cy", "properties": {"age": 41, "born": "1985-03-04", "active": True}},
+        {"type": "Company", "name": "Acme", "properties": {"founded": "2001-02-03"}},
+    ],
+    "relations": [
+        {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme", "properties": {"since": 2020}},
+        {"from_entity": "person:bob", "type": "KNOWS", "to_entity": "ghost:x"},
+    ],
+}
+SCHEMA = {
+    "entities": [
+        {"name": "Agent", "properties": [{"name": "born", "type": "string"}]},
+        {"name": "Person", "parent": "Agent", "properties": [{"name": "age", "type": "float"}]},
+        {"name": "Org"},
+    ],
+    "relations": [{"type": "WORKS_AT", "from": {"types": ["Agent"]}, "to": {"types": ["Org"]}}],
+}
+
+
+def spec(name, type, required=False):
+    """Build a suggested property spec as the schema dumps it.
+
+    @param name (str): the property name.
+    @param type (str): the property type.
+    @param required (bool): whether every item holds it.
+    @return (dict): the property spec.
+    """
+    return {"name": name, "type": type, "required": required, "description": None}
+
+
+def brief(schema):
+    """Reduce a dumped schema to entity properties and relation endpoints.
+
+    @param schema (dict): the dumped schema.
+    @return (dict): each entity type's properties and each relation type's endpoints and properties.
+    """
+    return {
+        "entities": {e["name"]: e["properties"] for e in schema["entities"]},
+        "relations": {r["type"]: (r["from"]["types"], r["to"]["types"], r["properties"]) for r in schema["relations"]},
+    }
+
+
+def stored(prefix, **kwargs):
+    """Insert the facts, with a placeholder for ghost:x, into a fresh namespace.
+
+    @param prefix (str): the namespace prefix.
+    @param kwargs (Any): graph options.
+    @return (SelfGraph): the graph.
+    """
+    g = fresh_graph(prefix, **kwargs)
+    run(g.insert.facts(FACTS, placeholders=True))
+    return g
+
+
+def test_suggests_types_properties_and_endpoints_from_stored_data():
+    g = stored("suggest")
+    schema = run(g.suggest_schema())
+    assert brief(schema.model_dump(by_alias=True)) == {
+        "entities": {
+            "Company": [spec("founded", "datetime", True)],
+            "Person": [
+                spec("active", "boolean"),
+                spec("age", "float", True),
+                spec("born", "string", True),
+                spec("tags", "json"),
+            ],
+        },
+        "relations": {
+            "KNOWS": (["Person"], [], []),
+            "WORKS_AT": (["Person"], ["Company"], [spec("since", "integer", True)]),
+        },
+    }
+    assert brief(run(g.suggest_schema(min_count=2)).model_dump(by_alias=True)) == {
+        "entities": {"Person": [spec("age", "float", True), spec("born", "string", True)]},
+        "relations": {},
+    }
+    checked = SelfGraph(store=g.store, namespace=g.namespace, schema=schema, schema_mode="strict")
+    assert run(checked.insert.facts(FACTS)).warnings == []
+
+
+def test_extend_returns_only_what_the_schema_does_not_declare():
+    g = stored("suggest-extend", schema=SCHEMA)
+    assert brief(run(g.suggest_schema(extend=True)).model_dump(by_alias=True)) == {
+        "entities": {
+            "Company": [spec("founded", "datetime", True)],
+            "Person": [spec("active", "boolean"), spec("tags", "json")],
+        },
+        "relations": {
+            "KNOWS": (["Person"], [], []),
+            "WORKS_AT": ([], ["Company"], [spec("since", "integer", True)]),
+        },
+    }
+    bare = fresh_graph("suggest-none")
+    with pytest.raises(ValidationError, match="extend needs a graph schema") as caught:
+        run(bare.suggest_schema(extend=True))
+    assert caught.value.code == "schema_required"
+    with pytest.raises(ValidationError, match="min_count must be >= 1, got 0"):
+        run(bare.suggest_schema(min_count=0))
+
+
+def test_cli_prints_the_suggestion_or_a_neo4j_graph_schema(capsys):
+    g = stored("suggest-cli", schema=SCHEMA)
+    out = cli(g, ["schema", "suggest", "--extend", "--min-count", "1"], capsys)
+    assert [e["name"] for e in out["entities"]] == ["Company", "Person"]
+    neo = cli(g, ["schema", "suggest", "--format", "neo4j"], capsys)
+    assert [t["label"] for t in neo["node_types"]] == ["Company", "Person"]
+    assert ["Person", "WORKS_AT", "Company"] in neo["patterns"]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
+def test_mcp_suggest_schema_is_a_read_only_tool():
+    with mcp_session(prefix="suggest-mcp") as srv:
+        run(srv.insert_facts(FACTS, placeholders=True))
+        out = run(srv.suggest_schema(min_count=2))
+        assert [e["name"] for e in out["entities"]] == ["Person"]
+        assert run(srv.suggest_schema(format="neo4j"))["node_types"][0]["label"] == "Company"
+        listed = {t.name: t for t in run(srv.build_server().list_tools())}
+        assert listed["suggest_schema"].annotations.model_dump(by_alias=True)["readOnlyHint"] is True
