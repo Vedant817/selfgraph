@@ -60,7 +60,7 @@ export class Code {
   /**
    * Index source code into the graph: files, declarations, module references, and call sites, with evidence.
    *
-   * A call whose target its scopes determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type.
+   * A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A call whose target its scopes and imports determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type.
    *
    * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots). A file whose facts and text are unchanged since the last run costs no write. A changed file replaces its source, so what it no longer states is retired. The project is never run, built, or installed.
    *
@@ -176,11 +176,15 @@ export class Code {
           default_event_time: null,
           warnings: [],
           replace_source: true,
+          restated: true,
         },
         null,
         null,
         null,
         null,
+        false,
+        null,
+        true,
       );
       files.push({
         path,
@@ -190,7 +194,7 @@ export class Code {
         ...counts,
         source_diff: result.source_diff,
       });
-      warnings.push(...result.warnings);
+      warnings.push(...result.warnings.filter((w) => w.code !== "placeholder_created"));
     }
     return [files, warnings];
   }

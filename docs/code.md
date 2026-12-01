@@ -83,6 +83,8 @@ what the parser recovered, and each error line is reported as a notice.
 |----------|------|----|------------|
 | `CONTAINS` | a file, or the declaration a declaration is nested in | the declaration | `line` |
 | `USES_MODULE` | a file | a module it imports | `lines` |
+| `IMPORTS` | a file | an indexed file one of its imports names | `lines`, `resolution` |
+| `REEXPORTS` | a file | an indexed file it re-exports from, as in `export * from "./helpers"` | `lines`, `resolution` |
 | `CALL_SITE` | the innermost declaration around the call, or the file for top-level code | the call site | `lines` |
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
@@ -93,12 +95,22 @@ that type: `func (s *Store) Read()` is `Store.Read`. Lines and columns count
 from 1, and columns count characters. JavaScript and TypeScript share the module
 language `javascript`, and C and C++ share `c`.
 
+An import that names a file inside the roots links the two files with `IMPORTS`,
+or `REEXPORTS` for a re-export, and `resolution` is `path`. The file is found the
+way the language finds it: Python reads leading dots and packages with their
+`__init__.py`, JavaScript and TypeScript try the usual extensions and `index`
+files.
+
 A call is linked to a declaration only when the scopes around it determine the
 target: a plain name such as `helper()` resolves to the nearest declaration of
-that name in an enclosing scope, and `resolution` is `scope`. A name bound to a
-variable or parameter in a nearer scope, a name declared nowhere in the file, and
-a call through a receiver such as `service.save()` stay call sites only. Every
-call keeps its `CALL_SITE` either way.
+that name in an enclosing scope, and `resolution` is `scope`. When the nearest
+binding is an import, such as `from a import helper` or
+`import make, { Widget } from "./widget"`, the call follows it to the
+declaration that file binds at its top level, through re-exports and
+`export *`, and `resolution` is `import`. A name bound to a variable or
+parameter in a nearer scope, a name neither declared nor imported, and a call
+through a receiver such as `service.save()` stay call sites only. Every call
+keeps its `CALL_SITE` either way.
 
 ## Ids
 
@@ -146,6 +158,9 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - A changed file is `updated`: its source is replaced, so a declaration, import,
   or call it no longer holds is retired, and `source_diff` lists the relations
   added, kept, and retired.
+- A file whose text is unchanged but whose resolved calls or imports changed,
+  because a file it uses changed or was deleted, is `updated` too, and the edges
+  it no longer states are retired.
 - A new file is `added`.
 - With `remove_missing` (the default), a file indexed before that this run did
   not index, because it was deleted, renamed, or is now ignored or skipped, is
