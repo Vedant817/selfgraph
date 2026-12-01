@@ -306,7 +306,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 48
+    assert len(names) == len(TOOL_NAMES) == 49
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -327,6 +327,7 @@ def test_server_metadata_tools_and_annotations(server):
         assert tools[name]["destructiveHint"] is True and tools[name]["idempotentHint"] is True
     assert tools["create_entity"]["destructiveHint"] is False and tools["create_entity"]["idempotentHint"] is False
     assert tools["insert_facts"]["idempotentHint"] is True
+    assert tools["sync_folder"]["destructiveHint"] is False and tools["sync_folder"]["idempotentHint"] is True
     assert tools["list_namespaces"]["readOnlyHint"] is True
     assert tools["use_namespace"]["destructiveHint"] is False and tools["use_namespace"]["idempotentHint"] is True
     assert "case or spacing" in srv.update_entity.__doc__

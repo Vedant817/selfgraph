@@ -1,3 +1,5 @@
+import { realpathSync, statSync } from "node:fs";
+
 import { z } from "zod";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
@@ -33,9 +35,13 @@ import {
   codeSummary,
   currentRelation,
   type GraphSettings,
+  globPattern,
   namespaceListing,
+  SYNC_GLOBS,
+  scanFolder,
   settingsFromEnv,
   surfaced,
+  syncFiles,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
@@ -358,6 +364,32 @@ export const TOOLS: Tool[] = [
       const roots = codeRoots(a.paths);
       return codeSummary(
         surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing })),
+      );
+    },
+  }),
+  tool({
+    name: "sync_folder",
+    description:
+      "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
+      "is its path relative to directory, and only the files whose text changed are extracted again. directory is " +
+      "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
+      "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
+      "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
+      "invalidated. resolver and contradiction override the server's for this call. Returns each source's status " +
+      "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
+      "source_skipped warning per file that could not be read as text.",
+    input: { directory: str, globs: optList, remove_missing: z.boolean().default(false), resolver, contradiction },
+    run: async (g, a) => {
+      const folder = codeRoots([a.directory], "sync_folder")[0]!;
+      let isDirectory = false;
+      try {
+        isDirectory = statSync(folder).isDirectory();
+      } catch {}
+      if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
+      const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
+      const options = { remove_missing: a.remove_missing, resolver: a.resolver, contradiction: a.contradiction };
+      return surfaced(
+        await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
       );
     },
   }),
@@ -1072,6 +1104,7 @@ const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", 
 const IDEMPOTENT = [
   "insert_facts",
   "index_code",
+  "sync_folder",
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "certify_relation",

@@ -28,8 +28,7 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
-from .ids import _unstorable
-from .models import CodeLimits, InsertWarning, SourceDiff, Stance, Status, SyncResult, TimelineEvent
+from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
@@ -38,6 +37,7 @@ from .runtime import (
     PREFERENCE_CLEARABLE,
     SETTING_KEYS,
     STORES,
+    SYNC_GLOBS,
     GraphSettings,
     bind_params,
     build_graph,
@@ -53,9 +53,12 @@ from .runtime import (
     read_json,
     read_text,
     require_changes,
+    scan_folder,
     settings_from_env,
     store_kind,
     surfaced,
+    sync_files,
+    sync_glob,
 )
 from .schema import ContradictionMode, Schema, SchemaMode
 from .tiers import LADDERS, LEVELS
@@ -82,7 +85,6 @@ _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges w
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
-_SYNC_GLOBS = ("**/*.md", "**/*.txt")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology"""
@@ -480,65 +482,6 @@ def _seconds(value: str) -> float:
     return seconds
 
 
-def _glob(pattern: str) -> re.Pattern[str]:
-    """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
-
-    @param pattern (str): the glob, such as notes/?.txt.
-    @return (re.Pattern[str]): the pattern, for fullmatch.
-    """
-    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
-    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
-
-
-def _scan(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
-    """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
-
-    @param folder (Path): the folder.
-    @param globs (list[re.Pattern[str]]): the compiled globs.
-    @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
-    """
-    found: dict[str, tuple[int, int]] = {}
-    pending = [(folder, "")]
-    while pending:
-        directory, prefix = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                path = prefix + entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.startswith("."):
-                        pending.append((Path(entry.path), f"{path}/"))
-                elif entry.is_file() and any(glob.fullmatch(path) for glob in globs):
-                    try:
-                        stat = entry.stat()
-                    except OSError:
-                        continue
-                    found[path] = (stat.st_mtime_ns, stat.st_size)
-    return found
-
-
-def _source_text(folder: Path, path: str) -> tuple[str | None, str | None]:
-    """Read a file as UTF-8 text for sync.
-
-    @param folder (Path): the synced folder.
-    @param path (str): the file's relative path.
-    @return (tuple[str | None, str | None]): the text, or None with the reason the file is skipped.
-    """
-    try:
-        data = (folder / path).read_bytes()
-    except OSError:
-        return None, "it cannot be read"
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, "it is not valid UTF-8 text"
-    if not text.strip():
-        return None, "it is empty"
-    if _unstorable(text):
-        return None, "it holds a NUL character"
-    return text, None
-
-
 async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: Collection[str]) -> SyncResult:
     """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
 
@@ -549,21 +492,15 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
     @param changed (Collection[str]): the files to read and sync.
     @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
     """
-    sources: dict[str, str | None] = {}
-    skipped: list[InsertWarning] = []
-    for path in sorted(paths):
-        text, reason = _source_text(folder, path) if path in changed else (None, None)
-        sources[path] = text
-        if reason is not None:
-            message = f"{path} was skipped: {reason}"
-            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
-    result = await graph.insert.sync(
-        sources,
+    result = await sync_files(
+        graph,
+        folder,
+        paths,
+        changed,
         remove_missing=args.remove_missing,
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
     )
-    result.warnings[:0] = skipped
     return _inserted(result)
 
 
@@ -587,10 +524,10 @@ async def _watch(graph, args) -> AsyncIterator[str]:
     @return (AsyncIterator[str]): one line per source each sync added, updated, or removed.
     """
     folder = Path(args.directory)
-    globs = [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS]
+    globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
     seen: dict[str, tuple[int, int]] | None = None
     while True:
-        found = _scan(folder, globs)
+        found = scan_folder(folder, globs)
         changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
         gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
         if seen is None or changed or gone:
@@ -612,7 +549,7 @@ async def _sync(graph, args):
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
     if args.watch is None:
-        found = _scan(folder, [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS])
+        found = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
         return await _sync_files(graph, args, folder, found, found.keys())
     async for line in _watch(graph, args):
         print(line, flush=True)

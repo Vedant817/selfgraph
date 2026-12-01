@@ -212,6 +212,9 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 under `DIR`, including ones written by `insert text` or `insert facts`. Give a
 synced folder its own `--namespace` when the graph holds other sources.
 
+The MCP [`sync_folder`](mcp.md#syncing-a-folder) tool runs the same sync without
+`--watch`, on a directory inside the server's working directory.
+
 ### `code index`
 
 ```bash
@@ -375,7 +378,7 @@ methods (`runCypher`) and options in a trailing object
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=)` | `sync DIR --remove-missing` (reads the files) | none |
+| `insert.sync(sources, remove_missing=)` | `sync DIR --remove-missing` (reads the files) | `sync_folder` `directory`, `[remove_missing]` (reads the files) |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |
 | `preferences.list(subject_entity)` (first positional) | `preference list [SUBJECT]` | `list_preferences` `subject_entity` |
