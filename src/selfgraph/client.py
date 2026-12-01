@@ -725,7 +725,28 @@ class SelfGraph:
         extracted: bool = False,
         extraction: str | None = None,
         replace_source: bool = False,
+        restated: bool = False,
     ) -> InsertResult:
+        """Validate and write facts, with optional source provenance, in one store transaction.
+
+        @param facts (Extraction): the parsed facts.
+        @param source_id (str | None): the source id to record provenance under, or None.
+        @param parsed_text (str | None): the source text, recorded as a source version.
+        @param media_type (str | None): the source media type.
+        @param metadata (dict[str, JsonValue] | None): the source metadata.
+        @param default_event_time (datetime | None): the event time for items that carry none of their own.
+        @param warnings (list[InsertWarning] | None): warnings from earlier steps, reported with the result.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param schema_mode (SchemaMode | None): the per-call schema mode, or None for the graph's.
+        @param resolver (EntityResolver | ResolverMode | None): the per-call entity resolver, or None for the graph's.
+        @param contradiction (ContradictionMode | None): the per-call contradiction mode, or None for the graph's.
+        @param extracted (bool): the facts came from extraction, so strict mode drops what is off schema.
+        @param extraction (str | None): the extraction tier that ran, or None when nothing was extracted.
+        @param replace_source (bool): the write replaces source_id's earlier versions.
+        @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
+            what it no longer yields even when the text is unchanged.
+        @return (InsertResult): the insert result.
+        """
         created_at = now()
         ns = self.namespace
         warnings = list(warnings or [])
@@ -860,7 +881,9 @@ class SelfGraph:
                 retired, notes = (
                     ([], [])
                     if incomplete
-                    else await _ops.replace_source(tx, ns, source_id, source_version, prior - produced, at, created_at)
+                    else await _ops.replace_source(
+                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
+                    )
                 )
                 found.extend(notes)
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)

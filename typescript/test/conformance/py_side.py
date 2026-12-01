@@ -2228,6 +2228,7 @@ async def write(graph):
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
     out["entity_lookup"] = await entity_lookup(graph)
+    out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
@@ -3181,6 +3182,53 @@ async def entity_lookup(graph):
                 await error_of(g.entities.find(external_id={"crm": "42"}, fuzzy=True)),
                 await error_of(g.entities.find(external_id={"crm": ""})),
             ],
+        }
+    )
+
+
+async def restated_source(graph):
+    """Restate a source with unchanged text and fewer relations, where another source, manual evidence, or a
+    certification keeps some of the dropped relations current.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each write's diff and warnings, the retired relation's versions, and what reads now and as_of.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restated")
+
+    async def write(names, restated, event_time):
+        facts = {
+            "entities": [{"type": "Thing", "name": name} for name in ["ann", *names]],
+            "relations": [{"from_entity": "thing:ann", "type": "CALLS", "to_entity": f"thing:{n}"} for n in names],
+        }
+        return await g._apply_facts(
+            Extraction.model_validate(facts),
+            source_id="file",
+            parsed_text="ann's file",
+            media_type="text/plain",
+            metadata=None,
+            default_event_time=parse_time(event_time, "event_time"),
+            replace_source=True,
+            restated=restated,
+        )
+
+    first = await write(["bob", "cy", "dan", "eve", "fay"], True, "2024-01-01T00:00:00Z")
+    bob, cy, dan, eve, fay = (r.id for r in first.relations)
+    await g.insert.facts(
+        {"relations": [{"from_entity": "thing:ann", "type": "CALLS", "to_entity": "thing:cy"}]}, source_id="other"
+    )
+    await g.relations.update(dan, evidence=[{"source_id": "file"}])
+    await g.relations.certify(eve, by="lead")
+    steps = [await write(["bob"], restated, "2025-01-01T00:00:00Z") for restated in (False, True)]
+    return to_jsonable(
+        {
+            "steps": [[s.source_version, s.source_diff, [[w.code, w.message] for w in s.warnings]] for s in steps],
+            "retired": [
+                [v.revision, v.is_current, json_iso(v.invalidated_at), v.invalidated_by]
+                for v in await g.relations.versions(fay)
+            ],
+            "current": [(await g.relations.get(rid)).is_current for rid in (bob, cy, dan, eve)],
+            "now": (await g.retrieve("ann fay")).context,
+            "as_of": (await g.retrieve("ann fay", as_of="2024-06-01T00:00:00Z")).context,
         }
     )
 

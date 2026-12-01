@@ -3719,7 +3719,14 @@ async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
 
 
 async def replace_source(
-    runner: Any, ns: str, source_id: str, version: str, stale: Iterable[str], at: datetime, known: datetime
+    runner: Any,
+    ns: str,
+    source_id: str,
+    version: str,
+    stale: Iterable[str],
+    at: datetime,
+    known: datetime,
+    restated: bool = False,
 ) -> tuple[list[str], list[InsertWarning]]:
     """Make one version of a source replace its others: mark them replaced_at and replaced_by, so retrieval stops
     quoting them, and retire the current relations among some candidates whose every evidence record is from one of
@@ -3737,9 +3744,12 @@ async def replace_source(
     @param stale (Iterable[str]): the ids the source supported before and the new version did not produce again.
     @param at (datetime): the insert's effective time, for a version it stores or restores.
     @param known (datetime): the timestamp of the insert that recorded the new version.
+    @param restated (bool): the write restated the whole source, so a candidate it did not produce again is retired
+        at the insert's effective time even when its evidence is from the version just recorded, as when the text is
+        unchanged but what it yields is not.
     @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
     """
-    stored = await runner.get_node(ns, L_SOURCE_VERSION, version)
+    stored = None if restated else await runner.get_node(ns, L_SOURCE_VERSION, version)
     if stored is not None and stored.get("replaced_by") is None:
         at = aware(from_iso(stored.get("event_time") or stored["created_at"]))
     candidates = sorted(set(stale))
@@ -3754,8 +3764,15 @@ async def replace_source(
     def active(r: dict) -> bool:
         if r["source_version"] == f"{r['source_id']}:manual":
             return True
-        return r["source_version"] == version if r["source_id"] == source_id else r["source_version"] not in replaced
+        if r["source_id"] == source_id:
+            return not restated and r["source_version"] == version
+        return r["source_version"] not in replaced
 
+    reason = (
+        f"source {source_id} no longer states it"
+        if restated
+        else f"only older versions of source {source_id} stated it"
+    )
     retired: list[str] = []
     retirements: list[tuple[dict, str, datetime]] = []
     warnings: list[InsertWarning] = []
@@ -3771,8 +3788,7 @@ async def replace_source(
             continue
         retirements.append((edge, version, at))
         retired.append(rid)
-        message = f"relation {rid} was retired: only older versions of source {source_id} stated it"
-        warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
+        warnings.append(InsertWarning(code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}"))
     await retire_relations(runner, ns, retirements, known)
     known_at = to_iso(known)
     marks = []

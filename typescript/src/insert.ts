@@ -147,7 +147,7 @@ export interface ExtractionSetup {
   extraction: string | null;
 }
 
-interface Provenance {
+export interface Provenance {
   source_id: string | null;
   parsed_text: string;
   media_type: string;
@@ -155,6 +155,7 @@ interface Provenance {
   default_event_time: Date | null;
   warnings: InsertWarning[];
   replace_source: boolean;
+  restated?: boolean;
 }
 
 export class Insert {
@@ -195,7 +196,7 @@ export class Insert {
    * Validate and write facts, with optional source provenance, in one store transaction.
    *
    * @param facts (ParsedExtraction): the parsed facts.
-   * @param source (Provenance): the source and provenance fields, and the warnings to report.
+   * @param source (Provenance): the source and provenance fields, the warnings to report, and restated, set by an internal writer that restates the whole source so replace_source retires what it no longer yields.
    * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
    * @param schemaMode (SchemaMode | null): the per-call schema mode, or null for the graph's.
    * @param resolver (EntityResolver | ResolverMode | null): the per-call entity resolver, or null for the graph's.
@@ -204,7 +205,7 @@ export class Insert {
    * @param extraction (string | null): the extraction tier that ran, named in the result's tiers, or null when nothing was extracted.
    * @return (InsertResult): the insert result.
    */
-  private async apply(
+  async apply(
     facts: ParsedExtraction,
     source: Provenance,
     schema: ParsedSchema | null,
@@ -332,6 +333,7 @@ export class Insert {
               [...prior].filter((id) => !produced.has(id)),
               at,
               createdAt,
+              source.restated,
             );
         found.push(...notes);
         const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);

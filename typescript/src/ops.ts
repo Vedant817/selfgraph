@@ -3970,6 +3970,9 @@ export async function sourceTargets(runner: Runner, ns: string, sourceId: string
  * @param stale (Iterable<string>): the ids the source supported before and the new version did not produce again.
  * @param at (Date): the insert's effective time, for a version it stores or restores.
  * @param known (Date): the timestamp of the insert that recorded the new version.
+ * @param restated (boolean): the write restated the whole source, so a candidate it did not produce again is retired
+ *   at the insert's effective time even when its evidence is from the version just recorded, as when the text is
+ *   unchanged but what it yields is not.
  * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
  */
 export async function replaceSource(
@@ -3980,8 +3983,9 @@ export async function replaceSource(
   stale: Iterable<string>,
   at: Date,
   known: Date,
+  restated = false,
 ): Promise<[string[], InsertWarning[]]> {
-  const stored = await runner.getNode(ns, L_SOURCE_VERSION, version);
+  const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
     at = fromIso((stored.event_time ?? stored.created_at) as string)!;
   }
@@ -4002,7 +4006,10 @@ export async function replaceSource(
   );
   const active = (r: Props): boolean =>
     r.source_version === `${r.source_id}:manual` ||
-    (r.source_id === sourceId ? r.source_version === version : !replaced.has(r.source_version as string));
+    (r.source_id === sourceId ? !restated && r.source_version === version : !replaced.has(r.source_version as string));
+  const reason = restated
+    ? `source ${sourceId} no longer states it`
+    : `only older versions of source ${sourceId} stated it`;
   const retired: string[] = [];
   const retirements: Array<readonly [EdgeRow, string, Date]> = [];
   const warnings: InsertWarning[] = [];
@@ -4017,8 +4024,7 @@ export async function replaceSource(
     }
     retirements.push([edge, version, at]);
     retired.push(rid);
-    const message = `relation ${rid} was retired: only older versions of source ${sourceId} stated it`;
-    warnings.push(insertWarning("fact_retired_by_source", message));
+    warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
   }
   await retireRelations(runner, ns, retirements, known);
   const knownAt = toIso(known);
