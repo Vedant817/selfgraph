@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from typing import Any
+
+from ..ids import canonical_entity_id, content_hash
+from ._languages import DATA, tables
+from ._model import FileModel, ProjectModel, ResolvedEdge, Span
+
+__all__ = ["MAX_ID_BYTES", "assign_ids", "file_facts"]
+
+MAX_ID_BYTES = 1000
+_TYPES: dict[str, str] = DATA["types"]
+
+
+def _fit(eid: str) -> str:
+    """Shorten an id that would pass the store's id size limit, keeping it unique with a digest of the full id.
+
+    @param eid (str): the id.
+    @return (str): the id, or its leading part followed by "~" and a digest of the whole.
+    """
+    data = eid.encode("utf-8")
+    if len(data) <= MAX_ID_BYTES:
+        return eid
+    head = data[: MAX_ID_BYTES - 26].decode("utf-8", "ignore")
+    return f"{head}~{content_hash(data)}"
+
+
+def _unique(raw: Iterable[str]) -> list[str]:
+    """Give each raw id its canonical form, numbering later ones that collide with an earlier one: "#2", "#3".
+
+    @param raw (Iterable[str]): the ids, in the order that decides which one keeps the plain form.
+    @return (list[str]): the unique ids, in the same order.
+    """
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for eid in raw:
+        key = canonical_entity_id(_fit(eid))
+        count = seen.get(key, 0) + 1
+        seen[key] = count
+        out.append(key if count == 1 else canonical_entity_id(_fit(f"{eid}#{count}")))
+    return out
+
+
+def _module_scope(language: str) -> str:
+    """The language a module name belongs to: JavaScript for JS and TS, else the file's own.
+
+    @param language (str): the file's language id.
+    @return (str): the module language.
+    """
+    return tables(language).get("modules", language)
+
+
+def assign_ids(project: ProjectModel) -> None:
+    """Give every file, declaration, module reference, and call site of a project its "<type>:<path>[:<name>]" id.
+
+    @param project (ProjectModel): the parsed project; ids are set in place, and a later name that collides by case
+        or spacing, in document or path order, gets a "#2" suffix.
+    @return (None): nothing.
+    """
+    files = sorted(project.files, key=lambda f: f.source.source_id)
+    for model, fid in zip(files, _unique(f"file:{f.source.source_id}" for f in files), strict=True):
+        model.id = fid
+    modules = sorted({(_module_scope(f.source.language), ref.module) for f in project.files for ref in f.modules})
+    module_ids = dict(zip(modules, _unique(f"module:{scope}:{name}" for scope, name in modules), strict=True))
+    for model in project.files:
+        path = model.source.source_id
+        decls = model.declarations
+        for decl, did in zip(
+            decls, _unique(f"{_TYPES[d.kind].lower()}:{path}:{d.qualified}" for d in decls), strict=True
+        ):
+            decl.id = did
+        scope = _module_scope(model.source.language)
+        for ref in model.modules:
+            ref.id = module_ids[(scope, ref.module)]
+        callees = list(dict.fromkeys(call.callee for call in model.calls))
+        call_ids = dict(zip(callees, _unique(f"callsite:{path}:{callee}" for callee in callees), strict=True))
+        for call in model.calls:
+            call.id = call_ids[call.callee]
+
+
+def _evidence(path: str, span: Span, quote: str) -> dict[str, Any]:
+    """Evidence that quotes a span of a file, with character offsets that slice the quote out of its text.
+
+    @param path (str): the file's source id.
+    @param span (Span): the span.
+    @param quote (str): the bounded excerpt that starts the span.
+    @return (dict[str, Any]): the evidence input.
+    """
+    return {"source_id": path, "quote": quote, "start_offset": span.start, "end_offset": span.start + len(quote)}
+
+
+def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
+    """Build the facts one file states, with its File entity carrying a digest of them and of the file text.
+
+    @param model (FileModel): the parsed file, with ids assigned.
+    @param edges (list[ResolvedEdge]): the resolved edges attributed to this file.
+    @return (dict[str, Any]): the facts, as insert.facts takes them.
+    """
+    source = model.source
+    path = source.source_id
+    language = source.language
+    file_entity: dict[str, Any] = {
+        "id": model.id,
+        "type": "File",
+        "name": path,
+        "properties": {"path": path, "language": language, "lines": model.lines},
+    }
+    entities: list[dict[str, Any]] = [file_entity]
+    relations: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def relate(from_id: str, rtype: str, to_id: str, span: Span, quote: str, many: bool, how: str = "") -> None:
+        """Add a relation, or merge new evidence and its line into the one with the same ends and type.
+
+        @param from_id (str): the source entity id.
+        @param rtype (str): the relation type.
+        @param to_id (str): the target entity id.
+        @param span (Span): the span the evidence quotes.
+        @param quote (str): the bounded excerpt that starts the span.
+        @param many (bool): whether the relation keeps every line in "lines" rather than one "line".
+        @param how (str): the resolution kind, or "" for none.
+        @return (None): nothing.
+        """
+        evidence = _evidence(path, span, quote)
+        rel = relations.get((from_id, rtype, to_id))
+        if rel is None:
+            props: dict[str, Any] = {"lines": [span.line]} if many else {"line": span.line}
+            if how:
+                props["resolution"] = how
+            relations[(from_id, rtype, to_id)] = {
+                "from_entity": from_id,
+                "type": rtype,
+                "to_entity": to_id,
+                "properties": props,
+                "evidence": [evidence],
+            }
+        elif evidence not in rel["evidence"]:
+            rel["evidence"].append(evidence)
+            if many and span.line not in rel["properties"]["lines"]:
+                rel["properties"]["lines"].append(span.line)
+
+    for decl in model.declarations:
+        entity: dict[str, Any] = {
+            "id": decl.id,
+            "type": _TYPES[decl.kind],
+            "name": decl.qualified,
+            "properties": {
+                "path": path,
+                "language": language,
+                "line": decl.span.line,
+                "column": decl.span.column,
+                "end_line": decl.span.end_line,
+                "end_column": decl.span.end_column,
+                "signature": decl.signature,
+            },
+        }
+        if decl.name != decl.qualified:
+            entity["aliases"] = [decl.name]
+        entities.append(entity)
+        owner = model.id if decl.parent is None else model.declarations[decl.parent].id
+        relate(owner, "CONTAINS", decl.id, decl.span, decl.excerpt, False)
+    scope = _module_scope(language)
+    seen: set[str] = set()
+    for ref in model.modules:
+        if ref.id not in seen:
+            seen.add(ref.id)
+            props = {"language": scope, "relative": ref.relative}
+            entities.append({"id": ref.id, "type": "Module", "name": ref.module, "properties": props})
+        relate(model.id, "USES_MODULE", ref.id, ref.span, ref.excerpt, True)
+    for call in model.calls:
+        if call.id not in seen:
+            seen.add(call.id)
+            props = {"path": path, "language": language}
+            entities.append({"id": call.id, "type": "CallSite", "name": call.callee, "properties": props})
+        caller = model.id if call.caller is None else model.declarations[call.caller].id
+        relate(caller, "CALL_SITE", call.id, call.span, call.excerpt, True)
+    for edge in edges:
+        relate(edge.from_id, edge.type, edge.to_id, edge.span, edge.excerpt, True, edge.resolution)
+    facts = {"entities": entities, "relations": list(relations.values())}
+    digest = {"text": content_hash(source.text.encode("utf-8")), "facts": facts}
+    file_entity["properties"]["digest"] = content_hash(json.dumps(digest, sort_keys=True).encode("utf-8"))
+    return facts

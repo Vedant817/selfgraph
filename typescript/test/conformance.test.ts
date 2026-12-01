@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { ids, KuzuStore, SelfGraph } from "../src/index.js";
 import type { Schema } from "../src/schema.js";
 import {
+  codeFacts,
   codeIgnore,
   codeParse,
   codeWalk,
@@ -49,6 +50,7 @@ function py(
     | "code_ignore"
     | "code_walk"
     | "code_parse"
+    | "code_facts"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -267,6 +269,16 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = await codeParse();
     expect(result.available).toEqual([true, true, true, true, false, false]);
     expect(result).toEqual(py("code_parse", "-", "-"));
+  });
+
+  it("assigns code ids and builds code facts with the same evidence and digests in both languages", async () => {
+    const result = await codeFacts();
+    expect(result[1]!.entities.map((e) => e.id)).toEqual([
+      "file:app/a.py#2",
+      "function:app/a.py:go",
+      "function:app/a.py:go#2",
+    ]);
+    expect(result).toEqual(py("code_facts", "-", "-"));
   });
 
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {

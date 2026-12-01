@@ -33,11 +33,12 @@ from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
+from selfgraph.code._facts import assign_ids, file_facts
 from selfgraph.code._files import check_limits, check_roots
 from selfgraph.code._files import walk as walk_code
 from selfgraph.code._ignore import ignored, parse_rules
 from selfgraph.code._languages import LANGUAGES, language_for, tables
-from selfgraph.code._model import SourceFile
+from selfgraph.code._model import ProjectModel, ResolvedEdge, SourceFile
 from selfgraph.code._parse import available, parse_file
 from selfgraph.errors import (
     SelfGraphError,
@@ -1130,10 +1131,38 @@ def code_parse():
                 "modules": [asdict(m) for m in f.modules],
                 "calls": [asdict(c) for c in f.calls],
                 "notices": [n.model_dump() for n in f.notices],
+                "id": f.id,
             }
             for f in files
         ],
     }
+
+
+CODE_FACTS_FILES = [
+    (
+        "app/A.py",
+        "import os\nfrom . import b\nclass Run:\n    def go(self):\n        b.go(); b.go()\ndef run():\n    go()\n",
+    ),
+    ("app/a.py", "s = '\U0001f600'\ndef Go(): pass\ndef go(): pass\n"),
+    ("web/m.ts", 'import x from "lib";\nimport { y } from "./y";\nexport function f() { x(); y(); x(); }\n'),
+    ("web/n.js", 'const lib = require("lib");\nclass C { m = () => lib.go(); }\n'),
+    ("\u00e9" * 600 + ".py", "def f(): pass\n"),
+]
+
+
+def code_facts():
+    """Assign ids across an inline project and build each file's facts, with resolved edges on the first file.
+
+    @return (list[dict]): each file's facts, in project order.
+    """
+    files = [parse_file(SourceFile(0, path, path, language_for(path)["id"], text)) for path, text in CODE_FACTS_FILES]
+    assign_ids(ProjectModel(["/r"], ["r"], files))
+    first = files[0]
+    edges = [
+        ResolvedEdge(first.source.source_id, first.id, "CALLS", "function:x", c.span, c.excerpt, "scope")
+        for c in first.calls
+    ]
+    return [file_facts(f, edges if f is first else []) for f in files]
 
 
 PINNED_UNICODE_TEXTS = [
@@ -4373,6 +4402,9 @@ async def main():
         return
     if cmd == "code_parse":
         json.dump(code_parse(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "code_facts":
+        json.dump(code_facts(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
