@@ -913,6 +913,16 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.maintenance.dedupeRelations({ dry_run: a.dry_run }),
   }),
   tool({
+    name: "maintenance_rename_type",
+    description:
+      "Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its " +
+      "relations (every version), preferences, decisions, evidence, and merge records move to the new id. A new id " +
+      "that is already stored is listed in conflicts and fails the apply before anything is written. Dry run by " +
+      "default: returns the counts; pass dry_run false to rename.",
+    input: { old: str, new: str, dry_run: z.boolean().default(true) },
+    run: (g, a) => g.maintenance.renameType(a.old, a.new, { dry_run: a.dry_run }),
+  }),
+  tool({
     name: "maintenance_duplicate_entities",
     description:
       "List groups of stored entities the default resolver would merge: a shared external id, a name or alias match " +
@@ -1044,13 +1054,14 @@ const READ_ONLY = [
   "check_answerable",
   "maintenance_duplicate_entities",
 ];
-const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations"];
+const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type"];
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
 const IDEMPOTENT = [
   "insert_facts",
   "index_code",
   "maintenance_prune",
   "maintenance_dedupe_relations",
+  "maintenance_rename_type",
   "certify_relation",
   "uncertify_relation",
   "use_namespace",

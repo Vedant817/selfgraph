@@ -7,21 +7,27 @@ from functools import partial
 from typing import Any, NamedTuple
 
 from . import _ops
+from . import ids as _ids
 from ._serde import (
     L_ENTITY,
     L_EVIDENCE,
     L_MERGE,
+    L_PROFILE,
     L_SOURCE,
+    L_TRACE,
+    R_CONSIDERED,
     aware,
     decode_entity,
     decode_evidence,
     encode_entity_props,
+    from_iso,
+    preference_stance_of,
     relevance_props,
     to_iso,
 )
-from .errors import ValidationError
+from .errors import ConflictError, ValidationError
 from .ids import normalize_rel_type, number_text
-from .models import DecisionTrace, DedupeGroup, Entity, LintIssue, Preference, Relation
+from .models import DecisionTrace, DedupeGroup, Entity, LintIssue, Preference, Relation, RenameTypeResult
 from .schema import Schema, _relation_index, canonical_entity_type, canonical_relation_type
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -372,7 +378,7 @@ async def merge_relations(
         versions_lost[rid] = await runner.delete_edges(ns, rid)
         counts["deleted_relation_versions"] += versions_lost[rid]
         await _ops._delete_evidence(runner, ns, rid)
-    await _ops.repoint_retired(runner, ns, gone, survivor)
+    await _ops.repoint_retired(runner, ns, gone, dict.fromkeys(found, survivor))
     group = DedupeGroup(
         from_entity=ends[0],
         type=ends[1],
@@ -383,6 +389,179 @@ async def merge_relations(
         versions_lost=versions_lost,
     )
     return counts, False, group
+
+
+async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None:
+    """Move the evidence of entities or relations that changed id onto their new ids, rederiving each evidence id.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param moved (Mapping[str, str]): each old target id to its new id.
+    @return (None): nothing.
+    """
+    rows = await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", [k for k, v in moved.items() if k != v])
+    fresh = []
+    for row in rows:
+        ev, target = decode_evidence(row), moved[row["target_id"]]
+        evid = _ids.evidence_id(
+            target, ev.source_id, ev.source_version, ev.chunk_id, ev.quote, ev.start_offset, ev.end_offset
+        )
+        fresh.append((evid, {**row, "id": evid, "target_id": target}))
+    await runner.upsert_nodes(ns, L_EVIDENCE, fresh)
+    await runner.delete_nodes(ns, L_EVIDENCE, [row["id"] for row in rows])
+
+
+def _relation_ids(edges: list[dict], ends: Mapping[str, str], rtype: str | None) -> dict[str, str]:
+    """The id each relation takes when its endpoints or type change: derived again when it was derived, else kept.
+
+    @param edges (list[dict]): the relation versions that move.
+    @param ends (Mapping[str, str]): each entity id that changes to its new id.
+    @param rtype (str | None): the new relation type, or None to keep each one's type.
+    @return (dict[str, str]): each relation id to its new id.
+    """
+    moved = {}
+    for e in edges:
+        rid, f, t = e["props"]["id"], e["from_id"], e["to_id"]
+        derived = rid == _ids.relation_id(f, e["type"], t)
+        moved[rid] = _ids.relation_id(ends.get(f, f), rtype or e["type"], ends.get(t, t)) if derived else rid
+    return moved
+
+
+async def move_relations(
+    runner: Any, ns: str, edges: list[dict], ends: Mapping[str, str], rtype: str | None = None
+) -> dict[str, str]:
+    """Rewrite every version of some relations onto new endpoints or a new type, keeping their history and evidence.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param edges (list[dict]): every version of the relations that move.
+    @param ends (Mapping[str, str]): each entity id that changes to its new id.
+    @param rtype (str | None): the new relation type, or None to keep each one's type.
+    @return (dict[str, str]): each moved relation id to its new id.
+    """
+    moved = _relation_ids(edges, ends, rtype)
+    rows = []
+    for e in edges:
+        by = e["props"].get("invalidated_by")
+        props = {**e["props"], "id": moved[e["props"]["id"]], "invalidated_by": moved.get(by, by)}
+        rows.append((rtype or e["type"], ends.get(e["from_id"], e["from_id"]), ends.get(e["to_id"], e["to_id"]), props))
+    await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
+    for rid in moved:
+        await runner.delete_edges(ns, rid)
+    await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
+    await _ops.repoint_retired(runner, ns, edges, moved)
+    await _move_evidence(runner, ns, moved)
+    return moved
+
+
+async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bool) -> RenameTypeResult:
+    """Give every entity of one type a new type and id, and move everything that references it to the new id.
+
+    An entity keeps the name part of its id under the new type's prefix. Its relations keep every version, and a
+    relation, preference, or decision id derived from it is derived again. Evidence, profiles, decision steps, and the
+    survivor of merge records follow. Nothing is written when a new id is already stored.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param old (str): the type to rename, ignoring letter case.
+    @param new (str): the new type, already validated.
+    @param apply (bool): write the rename; False only plans it.
+    @return (RenameTypeResult): what moves, and the new ids already stored; raises ConflictError on apply when any is.
+    """
+    key = _ops.entity_type_key(old)
+    entities = [e for e in await scan_entities(runner, ns) if _ops.entity_type_key(e.type) == key]
+    await _ops._lock_nodes(runner, ns, L_ENTITY, [e.id for e in entities] if apply else [])
+    renamed = {e.id: f"{_ids.slug(new)}:{e.id.split(':', 1)[1]}" for e in entities}
+    for nid in renamed.values():
+        _ops._require_id_size("entity", nid)
+    moved = {eid: nid for eid, nid in renamed.items() if eid != nid}
+    eids = list(moved)
+
+    def swap(eid: Any) -> Any:
+        return moved.get(eid, eid)
+
+    edges = [
+        e
+        for side in ("from_in", "to_in")
+        for e in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, side, eids)
+        if _ops._is_relation_type(e["type"])
+    ]
+    edges = list({(e["props"]["id"], _ops._revision(e)): e for e in edges}.values())
+    profiles = [_ids.profile_id(eid) for eid in eids]
+    every = await _ops._paged(
+        partial(runner.match_edges, ns, from_label=L_PROFILE, to_label=L_ENTITY), page=_ops._BATCH
+    )
+    prefs = [e for e in every if {e["from_id"], e["to_id"], e["props"].get("about_entity")} & {*profiles, *eids}]
+    rids = _relation_ids(edges, moved, None)
+    tids = {
+        *await _ops._traces_touching_entities(runner, ns, eids),
+        *await _ops._traces_touching_relations(runner, ns, [r for r, n in rids.items() if r != n]),
+        *(
+            e["from_id"]
+            for e in await _ops._edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", eids, type=R_CONSIDERED)
+        ),
+    }
+    result = RenameTypeResult(
+        dry_run=not apply,
+        old=_ops._clean_text(old),
+        new=new,
+        entities=len(entities),
+        relations=len(rids),
+        preferences=len({e["props"]["id"] for e in prefs}),
+        decisions=len(tids),
+        conflicts=sorted(await _ops._nodes_by_id(runner, ns, L_ENTITY, list(moved.values()))),
+    )
+    if not apply:
+        return result
+    if result.conflicts:
+        raise ConflictError("Entity", result.conflicts[0])
+    for e in entities:
+        if e.id not in moved:
+            await runner.remove_node_label(ns, L_ENTITY, e.id, e.type)
+    rows = [
+        (swap(e.id), encode_entity_props(ns=ns, **{**e.model_dump(), "id": swap(e.id), "type": new})) for e in entities
+    ]
+    await _ops._precheck_nodes(runner, ns, L_ENTITY, rows)
+    await runner.upsert_nodes(ns, L_ENTITY, rows, extra_label=new)
+    rids = await move_relations(runner, ns, edges, moved)
+    await _move_evidence(runner, ns, moved)
+    for row in (await _ops._nodes_by_id(runner, ns, L_PROFILE, profiles)).values():
+        await _ops._ensure_profile(runner, ns, swap(row["subject_entity"]), from_iso(row["created_at"]))
+    pids, rows = {}, []
+    for e in prefs:
+        p, stance, subject, value = (
+            e["props"],
+            preference_stance_of(e["type"]),
+            swap(e["props"]["subject_entity"]),
+            swap(e["to_id"]),
+        )
+        derived = p["id"] == _ids.preference_id(p["subject_entity"], stance, p["key"], e["to_id"])
+        pids[p["id"]] = _ids.preference_id(subject, stance, p["key"], value) if derived else p["id"]
+        props = {**p, "id": pids[p["id"]], "subject_entity": subject, "about_entity": swap(p.get("about_entity"))}
+        rows.append((e["type"], _ids.profile_id(subject), value, props))
+    for pid in pids:
+        await runner.delete_edges(ns, pid)
+    await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
+    for d in await _ops.get_traces(runner, ns, sorted(tids)):
+        derived = d.id == _ids.decision_id(d.actor_entity, d.title)
+        await _ops._delete_trace_quietly(runner, ns, d.id)
+        await _ops.upsert_trace(
+            runner,
+            ns,
+            tid=_ids.decision_id(swap(d.actor_entity), d.title) if derived else d.id,
+            step_rel_ids=[rids.get(s.relation_id, s.relation_id) for s in d.steps],
+            actor_entity=swap(d.actor_entity),
+            outcome_entity=swap(d.outcome_entity),
+            alternative_entities=[swap(a) for a in d.alternative_entities],
+            created_at=d.created_at,
+            updated_at=d.updated_at,
+            **d.model_dump(include={"title", "summary", "rationale", "status", "event_time"}),
+        )
+    merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
+    await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
+    await runner.delete_nodes(ns, L_PROFILE, profiles)
+    await runner.delete_nodes(ns, L_ENTITY, eids)
+    return result
 
 
 def lint(

@@ -49,6 +49,7 @@ __all__ = [
     "PruneResult",
     "DedupeGroup",
     "DedupeResult",
+    "RenameTypeResult",
     "DuplicateEntityGroup",
     "CypherResult",
     "EntityInput",
@@ -748,6 +749,18 @@ class DedupeResult(_PlanResult):
     certified: list[DedupeGroup] = Field(default_factory=list)
     deleted: DeleteResult | None = None
     note: str | None = None
+
+
+class RenameTypeResult(BaseModel):
+    dry_run: bool
+    old: str
+    new: str
+    entities: int = 0
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
+    conflicts: list[str] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(default_factory=list)
 
 
 class DuplicateEntityGroup(BaseModel):

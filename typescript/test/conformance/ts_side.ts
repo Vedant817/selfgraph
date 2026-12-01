@@ -3068,6 +3068,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.entity_lookup = await entityLookup(graph);
+  out.rename_type = await renamedTypes(graph);
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);
   out.retrieval_passage_ranking = await passageRanking(graph);
@@ -3720,6 +3721,55 @@ async function restatedSource(graph: SelfGraph): Promise<unknown> {
     current: await Promise.all([bob, cy, dan, eve].map(async (rid) => (await g.relations.get(rid))!.is_current)),
     now: (await g.retrieve("ann fay")).context,
     as_of: (await g.retrieve("ann fay", { as_of: "2024-06-01T00:00:00Z" })).context,
+  });
+}
+
+async function renamedTypes(graph: SelfGraph): Promise<unknown> {
+  const ns = `${graph.namespace}_rename`;
+  const schema = {
+    entities: [{ name: "Person" }, { name: "Company" }],
+    relations: [{ type: "WORKS_AT", from: { max_count: 1 } }],
+  };
+  const g = new SelfGraph(graph.store, { namespace: ns, schema, contradiction: "supersede" });
+  const named = [
+    ["Person", "Ann"],
+    ["Company", "Acme"],
+    ["Company", "Globex"],
+  ];
+  await g.insert.facts({ entities: named.map(([type, name]) => ({ type, name })) });
+  const first = await g.relations.create("person:ann", "WORKS_AT", "company:acme", {
+    evidence: [{ source_id: "s1", quote: "Ann" }],
+    event_time: "2020-01-01T00:00:00Z",
+  });
+  await g.relations.update(first.id, { set_properties: { role: "dev" } });
+  await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2024-01-01T00:00:00Z" });
+  await g.preferences.create("person:ann", "employer", "company:globex", { about_entity: "company:acme" });
+  await g.decisions.create("Join", {
+    steps: [first.id],
+    actor_entity: "company:acme",
+    alternative_entities: ["company:globex"],
+  });
+  await g.entities.create("Acme Corp", "Company", { id: "company:acme-corp" });
+  await g.entities.merge("company:acme", "company:acme-corp");
+  await g.entities.create("Ann", "Employer");
+  const plan = await g.maintenance.renameType("company", "Employer");
+  const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const edges = [];
+  for (const label of ["Entity", "Profile", "DecisionTrace"])
+    edges.push(await graph.store.matchEdges(ns, { from_label: label }));
+  const nodes = [];
+  for (const label of ["Entity", "Evidence", "EntityMerge", "DecisionStep"])
+    nodes.push(await graph.store.matchNodes(ns, label));
+  return toJsonable({
+    plan,
+    done,
+    edges,
+    nodes,
+    errors: [
+      await errorOf(() => g.maintenance.renameType("Person", "Employer", { dry_run: false })),
+      await errorOf(() => g.maintenance.renameType("Person", "Relation")),
+      await errorOf(() => g.maintenance.renameType("Person", " ")),
+    ],
   });
 }
 

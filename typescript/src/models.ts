@@ -450,6 +450,19 @@ export interface DedupeResult {
   note: string | null;
 }
 
+export interface RenameTypeResult {
+  dry_run: boolean;
+  old: string;
+  new: string;
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+  /** The new ids that are already stored; an apply with any fails before writing. */
+  conflicts: string[];
+  warnings: InsertWarning[];
+}
+
 export interface DuplicateEntityGroup {
   entities: string[];
   reason: "external_id" | "alias" | "similarity";
