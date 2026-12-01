@@ -36,7 +36,8 @@ report = await graph.readiness()
 | `orphan_entity` | No current relation, preference, decision, or live merge record references the entity. A merge survivor is never listed, since deleting it would lose its [unmerge](resolution.md). |
 | `unsupported_fact` | A current relation has no evidence record. |
 | `stale_decision_step` | A decision has a step whose relation is no longer current. |
-| `type_off_schema` | With a schema, an entity or relation type it does not declare. |
+| `type_off_schema` | With a schema, an entity or relation type it does not declare. A placeholder is left out. |
+| `unresolved_placeholder` | A [placeholder](inserting.md#references-to-entities-not-yet-inserted) that no insert has filled in yet. |
 
 `readiness` reads every item in the namespace and writes nothing. Act on what it
 finds with [prune](maintenance.md#prune) or the typed deletes.
@@ -68,7 +69,9 @@ unpopulated schema term matches is `schema_only` and counts as missing, so a
 schema alone never makes a question answerable. Matching is lexical,
 with the [retrieval seeding rules](retrieval.md#how-it-works): a word matches as
 a word, ignoring a plain plural ending, or as a substring when it has three or
-more letters.
+more letters. A [placeholder](inserting.md#references-to-entities-not-yet-inserted)
+never covers a term, since its name and type are read from its id, not given by a
+source. A path through one still connects the entities it links.
 
 | Verdict | When |
 |---------|------|

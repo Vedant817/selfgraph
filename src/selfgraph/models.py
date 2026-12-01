@@ -423,6 +423,7 @@ class Entity(BaseModel):
     updated_at: datetime
     relevance: float | None = None
     relevance_at: datetime | None = None
+    placeholder: bool = False
 
 
 class Certification(BaseModel):
@@ -1035,7 +1036,9 @@ class AnswerabilityReport(BaseModel):
 
 
 class LintIssue(BaseModel):
-    code: Literal["orphan_entity", "unsupported_fact", "stale_decision_step", "type_off_schema"]
+    code: Literal[
+        "orphan_entity", "unsupported_fact", "stale_decision_step", "type_off_schema", "unresolved_placeholder"
+    ]
     count: int
     sample: list[str] = Field(default_factory=list)
 

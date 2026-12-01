@@ -765,6 +765,7 @@ function viewOf(ent: ParsedEntityInput, eid: string, etype: string, ename: strin
     updated_at: at,
     relevance: null,
     relevance_at: null,
+    placeholder: false,
   };
 }
 
@@ -822,6 +823,8 @@ function redirect(ent: ParsedEntityInput, target: Entity): ParsedEntityInput {
 /**
  * Resolve each new entity without an explicit id against compatible stored and batch entities, and rewrite refs.
  *
+ * A stored placeholder is never a candidate, since its name is read from its id: only an entity with that very id fills it.
+ *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param facts (ParsedExtraction): the validated facts.
@@ -856,9 +859,10 @@ export async function planResolution(
   );
   const named = new Set(keyed.map((k) => k.eid));
   const keep = (props: Props): boolean =>
-    wanted.has(ops.entityTypeKey(props.type as string)) ||
     named.has(props.id as string) ||
-    overlaps(formsOf(props.name as string, (props.aliases as string[] | null) ?? []), fallbackForms);
+    (!props.placeholder &&
+      (wanted.has(ops.entityTypeKey(props.type as string)) ||
+        overlaps(formsOf(props.name as string, (props.aliases as string[] | null) ?? []), fallbackForms)));
   async function* candidates(): AsyncGenerator<Props[]> {
     if (
       runner.entitiesMatching &&

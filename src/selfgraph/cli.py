@@ -765,6 +765,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_time("event_time"),
         help=f"default event time for relations, preferences, and decisions without their own ({_ISO})",
     )
+    io.add_argument(
+        "--placeholders",
+        action="store_true",
+        help="store a placeholder for an entity reference not yet in the graph instead of failing",
+    )
     _add_call_overrides(io)
 
     async def insert_facts(g, a):
@@ -775,6 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
                 event_time=a.event_time,
                 resolver=a.call_resolver,
                 contradiction=a.call_contradiction,
+                placeholders=a.placeholders,
             )
         )
 
@@ -804,8 +810,13 @@ def build_parser() -> argparse.ArgumentParser:
     el = ent.add_parser("list", help="list entities, filtered by type or name")
     el.add_argument("--type")
     el.add_argument("--name", help="exact, case-sensitive match on the current name")
+    el.add_argument("--placeholder", action="store_true", help="list only placeholders still waiting for their entity")
     _add_list_paging(el)
-    el.set_defaults(func=lambda g, a: g.entities.list(type=a.type, name=a.name, cursor=a.cursor, limit=a.limit))
+    el.set_defaults(
+        func=lambda g, a: g.entities.list(
+            type=a.type, name=a.name, cursor=a.cursor, limit=a.limit, placeholder=a.placeholder or None
+        )
+    )
     ef = ent.add_parser("find", help="look up the entities a name, an alias, or an external id could mean")
     ef.add_argument("name", nargs="?")
     ef.add_argument("--external-id", action="append", metavar="SYSTEM=ID", help="match this external id instead")

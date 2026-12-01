@@ -44,6 +44,15 @@ await graph.entities.delete("company:acme")
 To find an entity from a variant, use `entities.get(entity_id(type, name))`. The
 `type` filter ignores case and, with a schema, follows aliases.
 
+An entity carries `placeholder`, true when it was stored for a reference before
+any source described it (see
+[References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted)).
+`entities.list(placeholder=True)` and `iterate(placeholder=True)` (TypeScript
+`{ placeholder: true }`, CLI `entity list --placeholder`, MCP `list_entities` with
+`placeholder: true`) return only placeholders, so you can see what is still
+unresolved; `placeholder=False` returns the rest. `entities.create` with a
+placeholder's id fills the placeholder in instead of raising `ConflictError`.
+
 ### Ids
 
 A derived id is `type:name`, both slugged:
@@ -190,7 +199,11 @@ await graph.relations.versions(rel.id)        # newest first
 await graph.relations.evidence(rel.id)        # Page of Evidence, all versions
 ```
 
-- `create` asserts the fact now, with exactly the given properties.
+- `create` asserts the fact now, with exactly the given properties. Both
+  endpoints must exist, unless `placeholders=True` (TypeScript
+  `{ placeholders: true }`), which stores a
+  [placeholder](inserting.md#references-to-entities-not-yet-inserted) for a
+  missing one and logs `placeholder_created` on the `selfgraph` logger.
 - `update` writes a new version and keeps the old ones.
 - A relation type is normalized to UPPER_SNAKE, splitting camelCase. `works at`,
   `worksAt`, and `WORKS_AT` are one type, and `HTTPServer` is `HTTP_SERVER`. A

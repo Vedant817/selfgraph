@@ -2886,7 +2886,48 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   };
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
+  out.placeholders = await placeholders(graph);
   return out;
+}
+
+const PLACEHOLDER_FACTS: Extraction = {
+  entities: [{ type: "Company", name: "Acme" }],
+  relations: [{ from_entity: "Person:Jane Doe", type: "WORKS_AT", to_entity: "company:acme" }],
+  preferences: [{ subject_entity: "person:jane-doe", key: "editor", value_entity: "tool:vim--9" }],
+  decisions: [{ title: "Pick", actor_entity: "person:jane-doe", alternative_entities: ["tool:emacs"] }],
+};
+
+/**
+ * Insert facts whose references are not in the graph yet as placeholders, then fill two of them in.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the errors, warnings, stored nodes, list filters, lint, context, and answerability before and after the fill.
+ */
+async function placeholders(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_placeholders` });
+  const bad: Extraction = { relations: [{ from_entity: "a@b:x", type: "R", to_entity: "company:acme" }] };
+  const refused = (await errorOf(() => g.insert.facts(PLACEHOLDER_FACTS))) as { error: string };
+  const out: Record<string, unknown> = {
+    default: refused.error.split(";")[0],
+    bad_reference: await errorOf(() => g.insert.facts(bad, { placeholders: true })),
+    bad_flag: await errorOf(() => g.insert.facts(PLACEHOLDER_FACTS, { placeholders: "yes" as unknown as boolean })),
+  };
+  const first = await g.insert.facts(PLACEHOLDER_FACTS, { placeholders: true });
+  const again = await g.insert.facts(PLACEHOLDER_FACTS, { placeholders: true });
+  out.warnings = first.warnings.map((w) => [w.code, w.message]);
+  out.again = again.warnings.map((w) => w.code);
+  out.stored = await g.store.getNode(g.namespace, "Entity", "tool:vim--9");
+  out.listed = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
+  out.lint = (await g.readiness()).lint;
+  out.context = (await g.retrieve("acme editor")).context;
+  out.answerable = await g.checkAnswerable("jane doe at acme");
+  out.relation_create = await g.relations.create("person:jane-doe", "KNOWS", "person:max", { placeholders: true });
+  out.created = await g.entities.create("Vim", "Tool", { id: "tool:vim--9", properties: { major: 9 } });
+  out.filled = await g.insert.facts({ entities: [{ type: "Person", name: "Jane Doe", aliases: ["JD"] }] });
+  out.stored_filled = await g.store.getNode(g.namespace, "Entity", "person:jane-doe");
+  out.listed_after = (await g.entities.list({ placeholder: true })).items.map((e) => e.id);
+  out.context_after = (await g.retrieve("acme editor")).context;
+  return toJsonable(out);
 }
 
 /**
@@ -3481,7 +3522,12 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
     if (!(error instanceof ValidationError)) throw error;
     mismatchedDimensions = error.message;
   }
+  const held = new SelfGraph(store, { namespace: `${ns}_placeholders` });
   return toJsonable({
+    placeholders: {
+      entities: await collect(held.entities.iterate()),
+      real: (await collect(held.entities.iterate({ placeholder: false }))).map((e) => e.id),
+    },
     explicit_alias_refs: await explicitAliasRefs(graph),
     diff: await graph.diff("1900-01-01", "2100-01-01"),
     diff_timeline: [

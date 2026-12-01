@@ -35,6 +35,7 @@ export interface EntityListOptions {
   name?: string | null;
   cursor?: string | null;
   limit?: number;
+  placeholder?: boolean | null;
 }
 
 export interface EntityFindOptions {
@@ -47,12 +48,14 @@ export interface EntityFindOptions {
 export type EntityUpdateFields = ops.UpdateEntityFields;
 
 const CREATE_KEYS = keysOf<EntityCreateOptions>({ id: true, aliases: true, external_ids: true, properties: true });
-const LIST_KEYS = keysOf<EntityListOptions>({ type: true, name: true, cursor: true, limit: true });
+const LIST_KEYS = keysOf<EntityListOptions>({ type: true, name: true, cursor: true, limit: true, placeholder: true });
 const FIND_KEYS = keysOf<EntityFindOptions>({ external_id: true, type: true, fuzzy: true, limit: true });
 
 export class Entities extends Resource {
   /**
    * Create one entity, deriving its id as type:name unless options.id is given.
+   *
+   * A placeholder with the same id becomes this entity, keeping its relations.
    *
    * @param name (string): the entity name.
    * @param type (string): the entity type; a schema alias becomes the schema's type name before the id is derived.
@@ -75,9 +78,9 @@ export class Entities extends Resource {
   }
 
   /**
-   * List entities, optionally filtered by type and exact name.
+   * List entities, optionally filtered by type, exact name, and placeholder mark.
    *
-   * @param options (EntityListOptions): the type filter, which ignores letter case and, with a schema, matches an alias's type; the exact name filter; the cursor and page size.
+   * @param options (EntityListOptions): the type filter, which ignores letter case and, with a schema, matches an alias's type; the exact name filter; placeholder, true for placeholders still waiting for their entity and false for the rest; the cursor and page size.
    * @return (Page<Entity>): entities ordered by id.
    */
   async list(options: EntityListOptions = {}): Promise<Page<Entity>> {
@@ -89,6 +92,7 @@ export class Entities extends Resource {
         name: options.name,
         ...window,
         canonical: (type) => canonicalEntityType(type, schema),
+        placeholder: options.placeholder,
       }),
     );
   }

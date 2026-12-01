@@ -82,6 +82,8 @@ await graph.insert.facts(
 
 No passages are created, so retrieval over these facts is relationships-only. Unknown keys in facts, schema, `instructions`, or `prompts` raise `ValidationError` naming the closest valid key (`unknown key 'entites' in facts; did you mean 'entities'?`).
 
+Every entity a relation, preference, or decision names must be in the facts or the graph, or the batch fails with `relation endpoint not found`. When another source will describe it later, pass `placeholders=True` (CLI `--placeholders`, MCP `placeholders`): each missing reference is stored as an entity with `placeholder: true`, typed and named from its id (`person:jane-doe` is `person` / `jane doe`), and reported as a `placeholder_created` warning. Inserting an entity with that id later fills it in and keeps its relations. `entities.list(placeholder=True)` and the `unresolved_placeholder` readiness lint show what is still unresolved.
+
 Id rules:
 
 - An omitted entity id is `type:canonical-name` (`entity_id(type, name)` computes it; organization-like types drop `The` and suffixes like `Inc`). Relation ids are hashes (`relation_id(from, type, to)`).

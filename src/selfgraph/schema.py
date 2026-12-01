@@ -809,7 +809,8 @@ async def _merged_facts(runner: Any, ns: str, facts: Extraction, schema: Schema)
     entity_state: dict[str, tuple[str, dict[str, Any] | None]] = {}
     for eid, props in (await _ops._nodes_by_id(runner, ns, L_ENTITY, eids)).items():
         stored = decode_entity(props)
-        entity_state[eid] = (stored.type, stored.properties)
+        if not stored.placeholder:
+            entity_state[eid] = (stored.type, stored.properties)
     for eid, etype, ent in entity_keys:
         prev_type, prev_props = entity_state.get(eid, (etype, None))
         next_type = etype if etype in schema_types else prev_type

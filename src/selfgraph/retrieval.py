@@ -970,6 +970,15 @@ async def _collect_preferences(
     return sorted((p for p in preferences if p.subject_entity in order), key=lambda p: order[p.subject_entity])
 
 
+def _display_name(e: Entity) -> str:
+    """Name an entity in the context: by its name, or by its id when it is a placeholder, whose name no source gave.
+
+    @param e (Entity): the entity.
+    @return (str): the text the context shows for it.
+    """
+    return e.id if e.placeholder else e.name
+
+
 def _assemble(
     passages,
     entities,
@@ -994,7 +1003,7 @@ def _assemble(
         context, and a first line that does not fit is cut to the budget.
     @param hubs (Collection[str]): hub entity ids; a relation line through one is marked "(via hub)".
     @return (str): the assembled context text. Certified relations come first among equally close ones and are
-        marked "[certified]".
+        marked "[certified]". A placeholder gets no line of its own.
     """
     lines: list[str] = []
     first: list[str] = []
@@ -1068,7 +1077,7 @@ def _assemble(
         add("; ".join(parts), budget_tokens)
 
     for e in sorted(entities, key=lambda e: dist.get(e.id, far)):
-        if not add(f"{e.name} [{e.type}]", budget_tokens):
+        if not e.placeholder and not add(f"{e.name} [{e.type}]", budget_tokens):
             break
 
     return "\n".join(lines) if lines or not first else _truncate(first[0], budget_tokens)
@@ -1192,14 +1201,14 @@ async def retrieve(
         visible = await _visible_at(graph, ns, found, as_of, valid)
         decisions = [d for d in decisions if all(r in visible for r in refs_of(d))]
     passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of)
-    names = {e.id: e.name for e in entities}
+    names = {e.id: _display_name(e) for e in entities}
     mentioned = {p.subject_entity for p in preferences} | {p.value_entity for p in preferences}
     for d in decisions:
         mentioned.update(x for x in (d.outcome_entity, *d.alternative_entities) if x)
     await _load(graph, ns, known, sorted(mentioned - names.keys()))
     for eid in mentioned - names.keys():
         if eid in known:
-            names[eid] = known[eid].name
+            names[eid] = _display_name(known[eid])
     if as_of is not None:
         preferences = [p for p in preferences if p.subject_entity in names and p.value_entity in names]
     hubs = {h for h in hubs if h in dist}
@@ -1593,13 +1602,15 @@ def answerability(
 
     @param question (str): the question.
     @param terms (list[str] | None): the terms to check, or None to take them from the question.
-    @param entities (list[Entity]): the entities to match.
+    @param entities (list[Entity]): the entities to match; a placeholder never matches, since no source gave its
+        name or type.
     @param relations (list[Relation]): the relations to match and walk.
     @param keys (Iterable[str]): the property and preference keys to match.
     @param schema (Schema | None): its entity types, definitions, and relation types match too.
     @param depth (int): the most hops between matched entities.
     @return (AnswerabilityReport): the coverage of each term, the connectivity, and the verdict.
     """
+    entities = [e for e in entities if not e.placeholder]
     definitions = definition_index(schema)
     forms = schema_forms(schema, definitions)
     explicit = terms is not None

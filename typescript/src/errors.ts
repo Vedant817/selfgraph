@@ -101,6 +101,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A write changed a certified relation, so its new revision is not certified. Ask the user to certify it again if it should be.",
   fact_retired_by_source:
     "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the source changed on purpose.",
+  placeholder_created:
+    "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
   extraction_partial_failure:
     "Some extraction calls or items failed, and the rest was inserted. The message names the failure, the source, and the chunk. Insert that chunk again once the cause is fixed.",
   dropped_reserved_relation:

@@ -89,7 +89,7 @@ def test_376_evidence_rejects_coerced_offsets(offset, value):
         (
             lambda g: g.insert.facts({}, sourse_id="s"),
             "sourse_id",
-            "unknown option 'sourse_id' for insert.facts; did you mean 'source_id'? (valid options: source_id, event_time, schema, schema_mode, resolver, contradiction)",
+            "unknown option 'sourse_id' for insert.facts; did you mean 'source_id'? (valid options: source_id, event_time, schema, schema_mode, resolver, contradiction, placeholders)",
         ),
         (
             lambda g: g.entities.create("A", "T", evidence=[]),
@@ -99,7 +99,7 @@ def test_376_evidence_rejects_coerced_offsets(offset, value):
         (
             lambda g: g.entities.list(limt=5),
             "limt",
-            "unknown option 'limt' for entities.list; did you mean 'limit'? (valid options: type, name, cursor, limit)",
+            "unknown option 'limt' for entities.list; did you mean 'limit'? (valid options: type, name, cursor, limit, placeholder)",
         ),
         (
             lambda g: g.maintenance.prune(apply=True),

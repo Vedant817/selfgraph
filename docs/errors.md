@@ -480,6 +480,12 @@ the user to certify it again if it should be.
 A replaced source no longer states a relation, so the relation was retired.
 Nothing to fix if the source changed on purpose.
 
+#### `placeholder_created`
+
+With `placeholders`, a reference named an entity the graph did not hold, so a
+placeholder was stored under that id. Insert or create the entity with that id
+to fill it in.
+
 #### `extraction_partial_failure`
 
 Some extraction calls or items failed, and the rest was inserted. The message
