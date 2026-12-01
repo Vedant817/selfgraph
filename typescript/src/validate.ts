@@ -363,26 +363,49 @@ export function requireDatetime(field: string, value: unknown): void {
   }
 }
 
+const RELATIVE_TIME = /^(0*[1-9][0-9]*)([mhdw])$/;
+const RELATIVE_MS = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 } as const;
+
 /**
- * Parse a time option: a Date passes through validated, ISO 8601 text honors a trailing Z or an offset and none means UTC.
+ * Report whether a time argument is relative text such as 7d, read against now.
  *
- * @param value (unknown): a Date, ISO text, or null or undefined.
+ * @param value (unknown): the time argument.
+ * @return (boolean): true for relative text.
+ */
+export function isRelativeTime(value: unknown): boolean {
+  return typeof value === "string" && RELATIVE_TIME.test(value);
+}
+
+export function parseTime(value: string, field: string, at?: Date | null, relative?: boolean): Date;
+export function parseTime(value: unknown, field: string, at?: Date | null, relative?: boolean): Date | null;
+/**
+ * Parse a time option: a Date passes through validated, ISO 8601 text honors a trailing Z or an offset and none means UTC, and a relative time is a positive whole number of minutes (m), hours (h), days (d), or weeks (w) before now, such as 7d.
+ *
+ * @param value (unknown): a Date, ISO 8601 or relative text, or null or undefined.
  * @param field (string): the parameter name, for the error.
+ * @param at (Date | null): the now a relative time counts back from, or null for the current time.
+ * @param relative (boolean): accept the relative form; false reads ISO 8601 only.
  * @return (Date | null): the time, or null when absent.
  */
-export function parseTime(value: string, field: string): Date;
-export function parseTime(value: unknown, field: string): Date | null;
-export function parseTime(value: unknown, field: string): Date | null {
+export function parseTime(value: unknown, field: string, at: Date | null = null, relative = true): Date | null {
   if (typeof value !== "string") {
     requireDatetime(field, value);
     return (value as Date | undefined) ?? null;
+  }
+  const match = relative ? RELATIVE_TIME.exec(value) : null;
+  if (match) {
+    const parsed = new Date(
+      (at ?? new Date()).getTime() - Number(match[1]) * RELATIVE_MS[match[2] as keyof typeof RELATIVE_MS],
+    );
+    requireDatetime(field, parsed);
+    return parsed;
   }
   let parsed: Date;
   try {
     parsed = parseIso(value);
   } catch {
     throw new ValidationError(
-      `invalid ${field}: ${pyRepr(value)} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)`,
+      `invalid ${field}: ${pyRepr(value)} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)`,
       { field },
     );
   }

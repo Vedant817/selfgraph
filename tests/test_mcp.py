@@ -453,7 +453,7 @@ MCP_ERROR_CASES = [
     (
         "retrieve",
         {"query": "x", "as_of": "soon"},
-        "invalid as_of: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)",
+        "invalid as_of: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
         "as_of",
     ),
     ("check_answerable", {"question": "x", "depth": 0}, "invalid arguments: depth: must be >= 1", "depth"),
@@ -462,14 +462,14 @@ MCP_ERROR_CASES = [
     (
         "maintenance_decay",
         {"now": "soon"},
-        "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)",
+        "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
         "now",
     ),
     ("maintenance_prune", {"min_relevance": 2}, "min_relevance must be between 0 and 1, got 2", None),
     (
         "maintenance_prune",
         {"older_than": "soon"},
-        "invalid older_than: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)",
+        "invalid older_than: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
         "older_than",
     ),
     (
@@ -499,7 +499,7 @@ MCP_ERROR_CASES = [
     (
         "graph_diff",
         {"since": "soon"},
-        "invalid since: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)",
+        "invalid since: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
         "since",
     ),
 ]

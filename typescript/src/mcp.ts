@@ -191,7 +191,7 @@ export const TOOLS: Tool[] = [
       "with nothing stored for it is schema_only and counts as missing. verdict is answerable, partial (missing lists " +
       "what the graph lacks), uncertain (matched entities are not connected within depth hops, or only through a hub), " +
       "or not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so " +
-      "try retrieve before concluding. as_of (ISO 8601) judges the graph as it stood then; known_at judges only what " +
+      "try retrieve before concluding. as_of (ISO 8601 or relative such as 7d) judges the graph as it stood then; known_at judges only what " +
       "the graph held at that time, leaving out facts and corrections written later.",
     input: {
       question: str,
@@ -203,8 +203,8 @@ export const TOOLS: Tool[] = [
     run: (g, a) =>
       g.checkAnswerable(a.question, {
         terms: a.terms ?? null,
-        as_of: time(a.as_of, "as_of"),
-        known_at: time(a.known_at, "known_at"),
+        as_of: a.as_of,
+        known_at: a.known_at,
         depth: a.depth,
       }),
   }),
@@ -255,7 +255,7 @@ export const TOOLS: Tool[] = [
     name: "insert_text",
     description:
       "Extract facts from text and merge them into the graph. Uses the configured LLM, or with none " +
-      "configured falls back to a built-in LLM-free extractor (coarser). event_time (ISO 8601) is the default " +
+      "configured falls back to a built-in LLM-free extractor (coarser). event_time (ISO 8601 or relative such as 7d) is the default " +
       "valid time for what is extracted; metadata is stored on the source. Idempotent: ids are derived " +
       "deterministically from content, so re-inserting the same text converges on the same graph instead of " +
       "duplicating it. Safe to retry. resolver (exact, default, fuzzy, or llm) overrides the server's entity " +
@@ -303,7 +303,7 @@ export const TOOLS: Tool[] = [
       "create_* tools for bulk writes and for anything you may retry. References are validated before any " +
       "write; the batch is atomic on transactional backends (Neo4j, Memgraph), while auto-commit backends " +
       "(HydraDB, Kuzu, FalkorDB) apply writes incrementally, so a mid-batch failure can leave earlier writes " +
-      "in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601) is the default valid time for " +
+      "in place. Re-sending the same facts reconciles the graph. event_time (ISO 8601 or relative such as 7d) is the default valid time for " +
       "relations, preferences, and decisions that carry none of their own. resolver (exact, default, fuzzy, or llm) overrides the " +
       "server's entity resolution for this call; each merge is in the result's merges. contradiction (off, " +
       "warn, supersede, llm) overrides how a relation that breaks a schema max_count is handled: warn keeps both " +
@@ -448,7 +448,7 @@ export const TOOLS: Tool[] = [
     description:
       "Create a directed, versioned relationship between two entities. from_entity and to_entity are existing " +
       "entity ids ('type:name'); create the entities first. The type normalizes to UPPER_SNAKE, so 'works at' " +
-      "and 'WORKS_AT' are the same relation. event_time (ISO 8601) is when the fact became true. Creating a " +
+      "and 'WORKS_AT' are the same relation. event_time (ISO 8601 or relative such as 7d) is when the fact became true. Creating a " +
       "relation a contradiction invalidated reasserts it. contradiction (off, warn, supersede, llm) overrides how a " +
       "schema max_count conflict is handled." +
       EVIDENCE_ARG,
@@ -506,7 +506,7 @@ export const TOOLS: Tool[] = [
     name: "update_relation",
     description:
       "Create a new version of a relationship with changed properties; remove_properties ignores keys that are " +
-      "absent. event_time (ISO 8601) is when the new version became true; omit it to keep the current one." +
+      "absent. event_time (ISO 8601 or relative such as 7d) is when the new version became true; omit it to keep the current one." +
       EVIDENCE_ARG.replace(" supporting it", " to add; existing evidence is kept"),
     input: { id: str, set_properties: optObj, remove_properties: optList, event_time: optStr, evidence },
     run: (g, a) =>
@@ -557,7 +557,7 @@ export const TOOLS: Tool[] = [
     name: "create_preference",
     description:
       "Record that an entity prefers or avoids a value (stance: preference|disinterest). Omit id to derive one; " +
-      "a manual id must start with 'preference:'. event_time (ISO 8601) is when the preference became true.",
+      "a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d) is when the preference became true.",
     input: {
       subject_entity: str,
       key: str,
@@ -601,7 +601,7 @@ export const TOOLS: Tool[] = [
     name: "update_preference",
     description:
       "Update a preference (new version). properties merge in; remove_properties drop keys. event_time " +
-      "(ISO 8601) is when the new version became true; omit it to keep the current one. clear lists fields to " +
+      "(ISO 8601 or relative such as 7d) is when the new version became true; omit it to keep the current one. clear lists fields to " +
       "clear: strength, about_entity, event_time.",
     input: {
       id: str,
@@ -638,7 +638,7 @@ export const TOOLS: Tool[] = [
     description:
       "Record a decision trace. steps (optional, default empty) are ids of relations that already exist (relation:..., " +
       "from create_relation or list_relations), in order; they are the path that led to the outcome. event_time " +
-      "(ISO 8601) is when the decision was made.",
+      "(ISO 8601 or relative such as 7d) is when the decision was made.",
     input: {
       title: str,
       steps: z.array(z.string()).default([]),
@@ -668,7 +668,7 @@ export const TOOLS: Tool[] = [
     name: "update_decision",
     description:
       "Update fields of a decision trace in place; it keeps no version history. An omitted field keeps its " +
-      "value; an explicit null clears actor_entity, summary, rationale, outcome_entity, or event_time (ISO 8601), " +
+      "value; an explicit null clears actor_entity, summary, rationale, outcome_entity, or event_time (ISO 8601 or relative such as 7d), " +
       "and steps [] empties the steps. clear lists fields to clear the same way, alternative_entities and steps " +
       "to [].",
     input: {
@@ -758,7 +758,7 @@ export const TOOLS: Tool[] = [
     name: "retrieve",
     description:
       'Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking. ' +
-      "as_of (ISO 8601; no offset means UTC) reads the graph as it stood at that time. known_at reads only what the " +
+      "as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at reads only what the " +
       "graph held at that time, leaving out facts and corrections written later; alone it also sets as_of. strategy " +
       "and seeds (bm25, synonyms, embeddings) default to the server's level. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
@@ -785,8 +785,8 @@ export const TOOLS: Tool[] = [
         k: a.k,
         max_nodes: a.max_nodes,
         budget_tokens: a.budget_tokens,
-        as_of: time(a.as_of, "as_of"),
-        known_at: time(a.known_at, "known_at"),
+        as_of: a.as_of,
+        known_at: a.known_at,
         seeds: a.seeds as SeedTier | null | undefined,
       }),
   }),
@@ -812,8 +812,8 @@ export const TOOLS: Tool[] = [
         direction: a.direction as Direction,
         types: a.types,
         limit: a.limit,
-        as_of: time(a.as_of, "as_of"),
-        known_at: time(a.known_at, "known_at"),
+        as_of: a.as_of,
+        known_at: a.known_at,
       }),
   }),
   tool({
@@ -837,8 +837,8 @@ export const TOOLS: Tool[] = [
         max_depth: a.max_depth,
         direction: a.direction as Direction,
         types: a.types,
-        as_of: time(a.as_of, "as_of"),
-        known_at: time(a.known_at, "known_at"),
+        as_of: a.as_of,
+        known_at: a.known_at,
       }),
   }),
   tool({
@@ -846,7 +846,7 @@ export const TOOLS: Tool[] = [
     description:
       "Score every entity and current relation by recency (half-life decay from its latest timestamp) and " +
       "frequency (sources, plus degree for entities) and store it as relevance, without a new version. Never " +
-      "deletes. now (ISO 8601) defaults to the current time. Dry run by default: returns the scores; pass " +
+      "deletes. now (ISO 8601 or relative such as 7d) defaults to the current time. Dry run by default: returns the scores; pass " +
       "dry_run false to write them.",
     input: { half_life_days: z.number().default(30), now: optStr, dry_run: z.boolean().default(true) },
     run: (g, a) =>
@@ -856,7 +856,7 @@ export const TOOLS: Tool[] = [
     name: "maintenance_prune",
     description:
       "Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched " +
-      "before older_than (ISO 8601); types narrows entities and relation_types relations (given only one, the other " +
+      "before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only one, the other " +
       "kind is not matched). Needs min_relevance or older_than. Certified relations and the entities they connect are " +
       "kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a " +
       "removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like " +

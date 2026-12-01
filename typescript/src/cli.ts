@@ -76,7 +76,7 @@ import { isUnstorable, parseTime } from "./validate.js";
 
 const SYNC_GLOBS = ["**/*.md", "**/*.txt"];
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
-const ISO = "ISO 8601; no offset means UTC";
+const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";
 const NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA";
 const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_argument",
@@ -234,7 +234,16 @@ function clearOption(fields: readonly string[]) {
     .default([] as string[]);
 }
 
-const timeArg = (field: string) => (value: string) => parseTime(value, field);
+/**
+ * A commander parser that checks an ISO 8601 or relative time flag with the shared parser and keeps its text.
+ *
+ * @param field (string): the parameter name, for the error.
+ * @return ((value: string) => string): the parser, which leaves parsing to the call so its relative times share one now.
+ */
+const timeArg = (field: string) => (value: string) => {
+  parseTime(value, field);
+  return value;
+};
 
 /**
  * Write to stdout and wait until the text is handed to the OS, so exiting afterwards never truncates a pipe.
@@ -1273,8 +1282,8 @@ export function buildParser(): Command<[], GlobalOptions> {
   program
     .command("diff")
     .description("list stored changes by known time, in (since, until]")
-    .requiredOption("--since <iso>", "exclusive known-time lower bound (ISO 8601)", timeArg("since"))
-    .option("--until <iso>", "inclusive known-time upper bound (ISO 8601; default now)", timeArg("until"))
+    .requiredOption("--since <iso>", `exclusive known-time lower bound (${ISO})`, timeArg("since"))
+    .option("--until <iso>", `inclusive known-time upper bound (${ISO}; default now)`, timeArg("until"))
     .option("--entity <id>", "list only the changes that involve this entity id")
     .option("--timeline", "list the changes as one time-ordered list of events")
     .option("--limit <n>", "most changes per page, in timeline order (default: all of them)", intArg("--limit"))

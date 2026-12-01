@@ -572,21 +572,24 @@ class SelfGraph:
 
         @param since (datetime | str): exclusive lower bound, naive times read as UTC.
         @param until (datetime | str | None): inclusive upper bound, or now; with a cursor, the cursor's.
+            With a cursor, a relative since or until is read as the cursor's, so every page keeps one window.
         @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
         @param cursor (str | None): the next_cursor of a previous page of the same window and entity, or None.
         @param limit (int | None): the most changes in one page, 1 to 1000, in timeline order, or None for all.
         @return (GraphDiff): the change lists per kind: entities, relations, certifications, and history, with
             next_cursor set when a later page holds more.
         """
-        start = _ops.parse_time(since, "since")
-        end = _ops.parse_time(until, "until")
+        at = now()
+        start = _ops.parse_time(since, "since", at)
+        end = _ops.parse_time(until, "until", at)
         if start is None:
             raise ValidationError("since is required")
         start = aware(start)
         eid = None if entity is None else canonical_entity_id(entity)
         size = None if limit is None else page_limit(limit)
-        after = decode_diff_cursor(cursor, start, None if end is None else aware(end), eid)
-        end = (now() if after is None else after[0]) if end is None else aware(end)
+        end = None if end is None or (cursor is not None and _ops.is_relative_time(until)) else aware(end)
+        after = decode_diff_cursor(cursor, None if _ops.is_relative_time(since) else start, end, eid)
+        start, end = (start, at if end is None else end) if after is None else after[:2]
         if end < start:
             raise ValidationError("until must be at or after since")
         result = await graph_diff(await self._reader(), self.namespace, start, end)
@@ -594,7 +597,7 @@ class SelfGraph:
             about_entity(result, eid)
         if size is None and after is None:
             return result
-        return page(result, eid, None if after is None else after[1], size)
+        return page(result, eid, None if after is None else after[2], size)
 
     async def readiness(self) -> Readiness:
         """Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts

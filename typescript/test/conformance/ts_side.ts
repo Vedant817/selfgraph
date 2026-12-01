@@ -97,6 +97,31 @@ const LENIENT_EVENT_TIMES = [
   null,
 ] as const;
 
+const RELATIVE_TIMES = [
+  "90m",
+  "2h",
+  "7d",
+  "1w",
+  "007d",
+  "100000w",
+  "520000w",
+  "99999999999999999999w",
+  "0d",
+  "00m",
+  "-1d",
+  "+1d",
+  "7 d",
+  " 7d",
+  "7D",
+  "7mo",
+  "1y",
+  "1.5d",
+  "7",
+  "d",
+  "7d\n",
+  "\u0667d",
+];
+
 const ISO_TIMES = [
   "2021-03-04T10:15:00Z",
   "2021-03-04 10:15",
@@ -766,6 +791,7 @@ export function schemaWarnings(): {
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
   iso_times: string[];
+  relative_times: string[];
   terms_subtypes: unknown[];
   neo4j_dropped: string;
   ossie: { doc: unknown; warnings: string };
@@ -1008,6 +1034,14 @@ export function schemaWarnings(): {
     iso_times: ISO_TIMES.map((text) => {
       try {
         return jsonIso(parseTime(text, "as_of"));
+      } catch (exc) {
+        if (!(exc instanceof ValidationError)) throw exc;
+        return exc.message;
+      }
+    }),
+    relative_times: RELATIVE_TIMES.map((text) => {
+      try {
+        return jsonIso(parseTime(text, "since", new Date("2026-01-15T12:00:00Z")));
       } catch (exc) {
         if (!(exc instanceof ValidationError)) throw exc;
         return exc.message;

@@ -5,7 +5,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, NamedTuple, TypeVar, get_args
 
@@ -252,21 +252,46 @@ def _require_datetime(field: str, value: Any) -> None:
         raise ValidationError(f"{field} is outside the representable datetime range") from exc
 
 
-def parse_time(value: Any, field: str) -> datetime | None:
-    """Accept a datetime or ISO 8601 text in the grammar of _parse_iso; a Z or an offset is honored, none is UTC.
+_RELATIVE_TIME = re.compile(r"(0*[1-9][0-9]*)([mhdw])")
+_RELATIVE_MINUTES = {"m": 1, "h": 60, "d": 1440, "w": 10080}
 
-    @param value (Any): a datetime, ISO 8601 text, or None.
+
+def is_relative_time(value: Any) -> bool:
+    """Report whether a time argument is relative text such as 7d, read against now.
+
+    @param value (Any): the time argument.
+    @return (bool): True for relative text.
+    """
+    return isinstance(value, str) and _RELATIVE_TIME.fullmatch(value) is not None
+
+
+def parse_time(value: Any, field: str, at: datetime | None = None, *, relative: bool = True) -> datetime | None:
+    """Accept a datetime, ISO 8601 text in the grammar of _parse_iso (a Z or an offset is honored, none is UTC), or a
+    relative time: a positive whole number of minutes (m), hours (h), days (d), or weeks (w) before now, such as 7d.
+
+    @param value (Any): a datetime, ISO 8601 or relative text, or None.
     @param field (str): the parameter name, for the error.
+    @param at (datetime | None): the now a relative time counts back from, or None for the current UTC time.
+    @param relative (bool): accept the relative form; False reads ISO 8601 only.
     @return (datetime | None): the datetime, the parsed timezone-aware time, or None.
     """
     if not isinstance(value, str):
         _require_datetime(field, value)
         return value
+    match = _RELATIVE_TIME.fullmatch(value) if relative else None
+    if match is not None:
+        try:
+            parsed = (now() if at is None else at) - timedelta(minutes=int(match[1]) * _RELATIVE_MINUTES[match[2]])
+        except (OverflowError, ValueError) as exc:
+            raise ValidationError(f"{field} is outside the representable datetime range") from exc
+        _require_datetime(field, parsed)
+        return parsed
     try:
         parsed = _parse_iso(value)
     except ValueError as exc:
         raise ValidationError(
-            f"invalid {field}: {value!r} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)",
+            f"invalid {field}: {value!r} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z)"
+            " or a relative time (e.g. 7d)",
             field=field,
         ) from exc
     _require_datetime(field, parsed)
@@ -3638,11 +3663,12 @@ class AsOf(NamedTuple):
 def parse_as_of(as_of: Any, known_at: Any) -> AsOf | None:
     """Parse the as_of and known_at arguments, reading a naive time as UTC; known_at alone sets both.
 
-    @param as_of (Any): the valid time, as a datetime, ISO 8601 text, or None.
+    @param as_of (Any): the valid time, as a datetime, ISO 8601 or relative text, or None.
     @param known_at (Any): the time the graph knew it by, in the same forms.
     @return (AsOf | None): the times to read at, or None to read the current graph.
     """
-    valid, known = parse_time(as_of, "as_of"), parse_time(known_at, "known_at")
+    at = now()
+    valid, known = parse_time(as_of, "as_of", at), parse_time(known_at, "known_at", at)
     if valid is None and known is None:
         return None
     known = None if known is None else aware(known)
