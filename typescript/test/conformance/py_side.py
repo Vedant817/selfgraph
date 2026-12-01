@@ -37,6 +37,8 @@ from selfgraph.code._files import check_limits, check_roots
 from selfgraph.code._files import walk as walk_code
 from selfgraph.code._ignore import ignored, parse_rules
 from selfgraph.code._languages import LANGUAGES, language_for, tables
+from selfgraph.code._model import SourceFile
+from selfgraph.code._parse import available, parse_file
 from selfgraph.errors import (
     SelfGraphError,
     connection_reason,
@@ -1050,6 +1052,28 @@ def code_walk():
         }
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+CODE_PARSE_SOURCES = [
+    "@dec\nclass A(Base):\n    def f(self):\n        def g():\n            pass\n    class B:\n        async def h(self): ...\n",
+    "s = '\U0001f600'\ndef caf\u00e9(x='\U0001f600'):\t\x0c\r\n    return '\u738b'\r\nclass \U0001d453: '\U0001f600\U0001f600'\n",
+    "def long(a='" + "\U0001f600" * 600 + "'):\n    return '" + "\u00e9" * 2500 + "'\n",
+    "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
+]
+
+
+def code_parse():
+    """Parse inline Python sources and report each file's line count and declarations, and which grammars load.
+
+    @return (dict): the availability of three languages and each source's lines and declarations.
+    """
+    from dataclasses import asdict
+
+    files = [parse_file(SourceFile(0, "m.py", "m.py", "python", text)) for text in CODE_PARSE_SOURCES]
+    return {
+        "available": [available(language) for language in ("python", "swift", "dart")],
+        "files": [{"lines": f.lines, "declarations": [asdict(d) for d in f.declarations]} for f in files],
+    }
 
 
 PINNED_UNICODE_TEXTS = [
@@ -4271,6 +4295,9 @@ async def main():
         return
     if cmd == "code_walk":
         json.dump(code_walk(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "code_parse":
+        json.dump(code_parse(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
