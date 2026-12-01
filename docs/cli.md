@@ -129,6 +129,7 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--entity` | | An entity id to start from instead of a query (repeatable). |
 | `--strategy` | by level | `bfs`, `dfs`, or `ppr`. |
 | `--seeds` | by level | `bm25` or `synonyms`. See [seeding tiers](retrieval.md#seeding-tiers). |
+| `--rerank` | by level | `off` or `lexical`. See [reranking](retrieval.md#reranking). |
 | `--depth` | 3 | Hops from each seed. |
 | `--k` | 20 | Seed entities. |
 | `--max-nodes` | 200 | Entity cap. |

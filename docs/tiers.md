@@ -26,6 +26,7 @@ Tiers run light to powerful.
 | [Contradictions](schema.md#contradictions) | `off`, `warn`, `supersede`, `llm` | `contradiction=` on the graph or a write |
 | [Retrieval seeds](retrieval.md#seeding-tiers) | `bm25`, `synonyms`, `embeddings` | `seeds=` on the graph or a `retrieve` |
 | [Traversal](retrieval.md) | `bfs`, `dfs`, `ppr` | `strategy=` on a `retrieve` |
+| [Reranking](retrieval.md#reranking) | `off`, `lexical`, `embeddings` | `rerank=` on the graph or a `retrieve` |
 
 ## What each level picks
 
@@ -36,10 +37,11 @@ Tiers run light to powerful.
 | Contradictions | `warn` | `warn` | `llm` |
 | Retrieval seeds | `bm25` | `synonyms` | `embeddings` with an `embedder=`, else `synonyms` |
 | Traversal | `bfs` | `bfs` | `ppr` |
+| Reranking | `off` | `off` | `embeddings` with an `embedder=`, else `lexical` |
 
 `level="max"` needs an LLM and raises `ValidationError` without one. So do
 `resolver="llm"`, `contradiction="llm"`, and `extraction="llm"`.
-`seeds="embeddings"` needs an `embedder=`.
+`seeds="embeddings"` and `rerank="embeddings"` need an `embedder=`.
 These checks run after the [cost cap](#cost-cap), so a tier the cap lowers
 never raises. The CLI and the MCP server run them at startup and exit with code 2.
 
@@ -71,14 +73,14 @@ rejected.
 graph = SelfGraph(store=store, llm=llm, level="max", max_tier="balanced")
 ```
 
-| `max_tier` | Extraction | Resolution | Contradictions | Seeds |
-|------------|------------|------------|----------------|-------|
-| `light` | `regex` | `exact` | `supersede` | `bm25` |
-| `balanced` | `spacy` | `fuzzy` | `supersede` | `synonyms` |
-| `max` (default) | `llm` | `llm` | `llm` | `embeddings` |
+| `max_tier` | Extraction | Resolution | Contradictions | Seeds | Reranking |
+|------------|------------|------------|----------------|-------|-----------|
+| `light` | `regex` | `exact` | `supersede` | `bm25` | `lexical` |
+| `balanced` | `spacy` | `fuzzy` | `supersede` | `synonyms` | `lexical` |
+| `max` (default) | `llm` | `llm` | `llm` | `embeddings` | `embeddings` |
 
 `max_tier="balanced"` guarantees no LLM or embedder call from the built-in
-tiers. A custom `extractor=` or resolver object is yours and is not capped.
+tiers. A custom `extractor=`, resolver, or `reranker=` object is yours and is not capped.
 
 ## Which tier ran
 
@@ -89,12 +91,12 @@ Every result names the tiers that produced it:
 result = await graph.insert.text("Ann works at Acme.")
 result.tiers   # {"extraction": "regex", "resolution": "default", "contradiction": "warn"}
 found = await graph.retrieve("Ann")
-found.tiers    # {"seeds": "bm25", "traversal": "bfs"}
+found.tiers    # {"seeds": "bm25", "traversal": "bfs", "rerank": "off"}
 ```
 
 `extraction` reports the engine that ran, so it is `regex` when spaCy is not
 installed. `seeds` is `bm25` when the graph has no schema to take synonyms
-from. A custom extractor or resolver reports `custom`. A merge also records its
+from. A custom extractor, resolver, or reranker reports `custom`. A merge also records its
 own signal in `MergeRecord.reason`, and a retired relation records what retired
 it in `invalidated_by`.
 
@@ -106,11 +108,11 @@ it in `invalidated_by`.
 | Cost cap | `--max-tier` | `SELFGRAPH_MAX_TIER` |
 
 The MCP server reads the same settings. The CLI and MCP server take no
-`embedder`, so `embeddings` seeding is SDK-only.
+`embedder`, so `embeddings` seeding and reranking are SDK-only.
 
 ## Not built yet
 
-These rungs are planned and do not exist: ontology-guided extraction, a
-reranking tier, community traversal, evolving entity summaries, text-to-Cypher
+These rungs are planned and do not exist: ontology-guided extraction,
+community traversal, evolving entity summaries, text-to-Cypher
 and text-to-SQL modules, OWL and RDF interop, and resolving text mentions to
 database records.

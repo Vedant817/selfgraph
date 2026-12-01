@@ -209,7 +209,7 @@ Holding entity ids already (from `entities.find`)? Pass `graph.retrieve(entity_i
 
 To cite, pass `numbered=True`: each context record gets `#n` in its header (`GRAPH #3 | ...`) and `result.evidence` lists `{n, kind, id, text}`. Have the model cite `[n]`, then `await graph.check_citations(answer, result)` returns `ok`, `unknown` numbers, `uncited` sentences, and `unsupported` cited sentences with the numbers or capitalized names their records lack. No LLM. CLI: `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE`; MCP: `retrieve` `numbered`, `check_citations`.
 
-`strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a datetime, ISO 8601 text, or a relative time such as `7d`; no offset means UTC) reads the graph as it was at that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its cost grows linearly with the graph. See `docs/retrieval.md`.
+`strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a datetime, ISO 8601 text, or a relative time such as `7d`; no offset means UTC) reads the graph as it was at that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its cost grows linearly with the graph. `rerank="lexical"` (or `"embeddings"` with an `embedder=`) reorders the context records by relevance to the query before the budget cuts them; it is `off` by default. See `docs/retrieval.md`.
 
 ## Navigating from a known entity
 

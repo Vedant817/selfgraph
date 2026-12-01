@@ -17,7 +17,15 @@ from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
 from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
-from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
+from .errors import (
+    CLOSED_MESSAGE,
+    EMBEDDER_HINT,
+    RERANK_EMBEDDER_HINT,
+    StoreError,
+    TransientError,
+    ValidationError,
+    needs_llm,
+)
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
 from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
@@ -46,7 +54,7 @@ from .models import (
     as_input,
     check_options,
 )
-from .protocols import Embedder, Extractor, GraphStore, LLMClient
+from .protocols import Embedder, Extractor, GraphStore, LLMClient, Reranker
 from .provenance import record_source
 from .resolution import (
     EntityResolver,
@@ -135,6 +143,8 @@ class SelfGraph:
         extraction: tiers.ExtractionTier | None = None,
         seeds: tiers.SeedTier | None = None,
         embedder: Embedder | None = None,
+        rerank: tiers.RerankTier | None = None,
+        reranker: Reranker | None = None,
         **options: Any,
     ) -> None:
         check_options(
@@ -155,6 +165,8 @@ class SelfGraph:
                 "extraction",
                 "seeds",
                 "embedder",
+                "rerank",
+                "reranker",
             ],
         )
         _require_namespace(namespace)
@@ -168,9 +180,12 @@ class SelfGraph:
             raise needs_llm("level 'max'")
         if embedder is not None and not callable(getattr(embedder, "embed", None)):
             raise ValidationError(f"embedder must have an embed method, got {type_name(embedder)}")
+        if reranker is not None and not callable(getattr(reranker, "score", None)):
+            raise ValidationError(f"reranker must have a score method, got {type_name(reranker)}")
         self._level: tiers.Level = level
         self._max_tier: tiers.Level = max_tier
         self._embedder = embedder
+        self._reranker = reranker
         self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -184,6 +199,12 @@ class SelfGraph:
             seeds = preset["seeds"] if embedder is not None or preset["seeds"] != "embeddings" else "synonyms"
         self._seeds = self._seed_tier(seeds)
         self._strategy = preset["traversal"]
+        if rerank is None and reranker is not None:
+            self._rerank = "custom"
+        else:
+            if rerank is None:
+                rerank = preset["rerank"] if embedder is not None or preset["rerank"] != "embeddings" else "lexical"
+            self._rerank = self._rerank_tier(rerank)
         self._resolver_tier, self._resolver = self._resolver_for(preset["resolution"] if resolver is None else resolver)
         self._contradiction: ContradictionMode = self._contradiction_tier(
             preset["contradiction"] if contradiction is None else contradiction
@@ -228,6 +249,7 @@ class SelfGraph:
             "contradiction": self._contradiction,
             "seeds": self._seeds,
             "traversal": self._strategy,
+            "rerank": self._rerank,
         }
 
     def _seed_tier(self, seeds: object) -> str:
@@ -240,6 +262,20 @@ class SelfGraph:
         tier = tiers.clamp("seeds", str(seeds), self._max_tier)
         if tier == "embeddings" and self._embedder is None:
             raise ValidationError(f"seeds 'embeddings' needs an embedder: {EMBEDDER_HINT}", code="embedder_required")
+        return tier
+
+    def _rerank_tier(self, rerank: object) -> str:
+        """Validate a reranking tier and lower it to the cost cap.
+
+        @param rerank (object): "off", "lexical", or "embeddings".
+        @return (str): the tier to rerank with; raises ValidationError for embeddings without an embedder.
+        """
+        tiers.require_tier("rerank", rerank)
+        tier = tiers.clamp("rerank", str(rerank), self._max_tier)
+        if tier == "embeddings" and self._embedder is None:
+            raise ValidationError(
+                f"rerank 'embeddings' needs an embedder: {RERANK_EMBEDDER_HINT}", code="embedder_required"
+            )
         return tier
 
     def _resolver_for(self, resolver: EntityResolver | ResolverMode) -> tuple[str, EntityResolver | None]:
@@ -373,6 +409,7 @@ class SelfGraph:
         seeds: tiers.SeedTier | None = None,
         skip_hubs: bool = False,
         numbered: bool | int = False,
+        rerank: tiers.RerankTier | None = None,
         **options: Any,
     ) -> RetrievalResult:
         """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
@@ -395,6 +432,8 @@ class SelfGraph:
         @param skip_hubs (bool): do not walk through hubs, entities with at least 50 relations, other than seeds.
         @param numbered (bool | int): True to number each context record in its header ("#n") and list it in
             evidence, or a whole number to start the numbering from.
+        @param rerank (RerankTier | None): reorder the context records before the budget: "off", "lexical" for BM25,
+            "embeddings" for embedder similarity, or None for the graph's tier.
         @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
         """
         check_options(
@@ -412,6 +451,7 @@ class SelfGraph:
                 "seeds",
                 "skip_hubs",
                 "numbered",
+                "rerank",
             ],
         )
         if query is None and entity_ids is None:
@@ -430,6 +470,7 @@ class SelfGraph:
         if strategy is None:
             strategy = self._strategy
         seed_tier = self._seeds if seeds is None else self._seed_tier(seeds)
+        rerank_tier = self._rerank if rerank is None else self._rerank_tier(rerank)
         if not isinstance(strategy, str):
             raise ValidationError(f"strategy must be a string, got {type_name(strategy)}")
         for name, value in (("depth", depth), ("k", k), ("max_nodes", max_nodes), ("budget_tokens", budget_tokens)):
@@ -455,6 +496,7 @@ class SelfGraph:
             seeds=seed_tier,
             skip_hubs=skip_hubs,
             numbered=first,
+            rerank=rerank_tier,
         )
 
     async def check_citations(self, answer: str, evidence: Any) -> CitationReport:

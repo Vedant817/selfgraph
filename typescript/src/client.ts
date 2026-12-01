@@ -1,4 +1,4 @@
-import { contradictionTier, GraphAccess, seedTier } from "./access.js";
+import { contradictionTier, GraphAccess, rerankTier, seedTier } from "./access.js";
 import { checkCitations } from "./citations.js";
 import { Code } from "./code/index.js";
 import { aboutEntity, decodeDiffCursor, graphDiff, pageDiff } from "./diff.js";
@@ -34,7 +34,7 @@ import {
   type RetrievalResult,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type { Embedder, Extractor, GraphStore } from "./protocols.js";
+import type { Embedder, Extractor, GraphStore, Reranker } from "./protocols.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
 import { pageLimit } from "./resources/common.js";
 import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
@@ -66,7 +66,16 @@ import {
   type SchemaMode,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
-import { clamp, type ExtractionTier, type Level, PRESETS, requireLevel, requireTier, type SeedTier } from "./tiers.js";
+import {
+  clamp,
+  type ExtractionTier,
+  type Level,
+  PRESETS,
+  type RerankTier,
+  requireLevel,
+  requireTier,
+  type SeedTier,
+} from "./tiers.js";
 import {
   checkOptions,
   isRelativeTime,
@@ -111,6 +120,8 @@ export interface SelfGraphOptions {
   extraction?: ExtractionTier | null;
   seeds?: SeedTier | null;
   embedder?: Embedder | null;
+  rerank?: RerankTier | null;
+  reranker?: Reranker | null;
 }
 
 const OPTION_KEYS = keysOf<SelfGraphOptions>({
@@ -128,6 +139,8 @@ const OPTION_KEYS = keysOf<SelfGraphOptions>({
   extraction: true,
   seeds: true,
   embedder: true,
+  rerank: true,
+  reranker: true,
 });
 
 const asyncDispose: typeof Symbol.asyncDispose =
@@ -154,7 +167,7 @@ export class SelfGraph {
    * A knowledge graph over any GraphStore, initialized lazily on first use.
    *
    * @param store (GraphStore): the graph store.
-   * @param options (SelfGraphOptions): the LLM, extraction instructions and prompts, a custom extractor, the namespace, an optional schema, the schema mode, the level that sets every capability's default tier, the max_tier cost cap, per-capability overrides (resolver, contradiction, extraction, seeds), and an embedder for embedding seeds.
+   * @param options (SelfGraphOptions): the LLM, extraction instructions and prompts, a custom extractor, the namespace, an optional schema, the schema mode, the level that sets every capability's default tier, the max_tier cost cap, per-capability overrides (resolver, contradiction, extraction, seeds, rerank), an embedder for embedding seeds and reranking, and a reranker object that scores context records.
    */
   constructor(store: GraphStore, options: SelfGraphOptions = {}) {
     checkOptions("SelfGraph", options, OPTION_KEYS);
@@ -172,6 +185,10 @@ export class SelfGraph {
     if (embedder !== null && typeof (embedder as { embed?: unknown }).embed !== "function") {
       throw new ValidationError(`embedder must have an embed method, got ${typeName(embedder)}`);
     }
+    const reranker = options.reranker ?? null;
+    if (reranker !== null && typeof (reranker as { score?: unknown }).score !== "function") {
+      throw new ValidationError(`reranker must have a score method, got ${typeName(reranker)}`);
+    }
     const preset = PRESETS[level];
     const extractor = options.extractor ?? null;
     let extraction: string | null = options.extraction ?? null;
@@ -182,6 +199,14 @@ export class SelfGraph {
     this.extraction = extraction === "spacy" ? "regex" : extraction;
     const seeds = options.seeds ?? (embedder !== null || preset.seeds !== "embeddings" ? preset.seeds : "synonyms");
     const seeding = seedTier(seeds, embedder, maxTier);
+    const rerank =
+      options.rerank == null && reranker !== null
+        ? "custom"
+        : rerankTier(
+            options.rerank ?? (embedder !== null || preset.rerank !== "embeddings" ? preset.rerank : "lexical"),
+            embedder,
+            maxTier,
+          );
     const [resolution, resolver] = resolverFor(options.resolver ?? (preset.resolution as ResolverMode), llm, maxTier);
     const contradiction = contradictionTier(options.contradiction ?? preset.contradiction, llm, maxTier);
     const instructions = asInput(ExtractionInstructions, options.instructions, "instructions");
@@ -200,6 +225,8 @@ export class SelfGraph {
       strategy: preset.traversal,
       embedder,
       embeddings: new Map(),
+      rerank,
+      reranker,
     });
     this.entities = new Entities(this.graph);
     this.relations = new Relations(this.graph);
@@ -232,6 +259,7 @@ export class SelfGraph {
       contradiction: this.graph.contradiction,
       seeds: this.graph.tiers.seeds,
       traversal: this.graph.tiers.strategy,
+      rerank: this.graph.tiers.rerank,
     };
   }
 
@@ -318,7 +346,7 @@ export class SelfGraph {
    * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
    *
    * @param query (string | null): the natural-language query to seed from; null to start from options.entity_ids.
-   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds), and numbered (true to number each context record in its header ("#n") and list it in evidence, or a whole number to start the numbering from).
+   * @param options (RetrieveOptions): entity_ids (the entities to start from instead of a query, each a seed at score 1 kept in seeds whatever k is; canonicalized as neighbors does, and a missing one throws NotFoundError), strategy ("bfs", "dfs", or "ppr"; the level's by default), seeds ("bm25", "synonyms" to also expand schema synonyms, or "embeddings" to fuse embedder similarity with BM25; the graph's tier by default), depth, k, max_nodes, budget_tokens, and as_of (read on the valid-time axis: relations and preferences valid then, with their entities), known_at (read only what the graph held at that time; alone, it also sets as_of), skip_hubs (do not walk through hubs, entities with at least 50 relations, other than seeds), numbered (true to number each context record in its header ("#n") and list it in evidence, or a whole number to start the numbering from), and rerank ("off", "lexical" for BM25, or "embeddings" for embedder similarity, reordering the context records before the budget and the numbering; the graph's tier by default).
    * @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
    */
   async retrieve(query: string | null = null, options: RetrieveOptions = {}): Promise<RetrievalResult> {

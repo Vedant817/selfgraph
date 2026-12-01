@@ -2674,6 +2674,7 @@ async def write(graph):
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
+    out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
     await property_order.insert.facts(
@@ -3524,6 +3525,48 @@ async def passage_ranking(graph):
         "tied": (await g.retrieve("Ann")).context,
         "ranked": {word: (await g.retrieve(f"Ann {word}")).context for word in ("word3", "word4", "word9")},
     }
+
+
+async def rerank_tiers(graph):
+    """Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each tier's reported tiers and contexts, and the errors.
+    """
+    people = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "City", "name": "Paris"}]}
+    links = [("WORKS_AT", "company:acme"), ("LIVES_IN", "city:paris"), ("LIKES", "fruit:mango")]
+
+    class Extractor:
+        async def extract(self, document):
+            return Extraction.model_validate(people)
+
+    class Embedder:
+        async def embed(self, texts):
+            return [[t.lower().count("paris"), 1.0] for t in texts]
+
+    class Reranker:
+        async def score(self, query, texts):
+            return [len(t) for t in texts]
+
+    ns = f"{graph.namespace}_rerank"
+    g = SelfGraph(store=graph.store, namespace=ns, extractor=Extractor(), embedder=Embedder())
+    await g.insert.text("Ann works at Acme.", source_id="work")
+    await g.insert.text("Ann lives in Paris.", source_id="home")
+    await g.insert.facts({"entities": [{"type": "Company", "name": "Acme"}, {"type": "Fruit", "name": "Mango"}]})
+    await g.insert.facts({"relations": [{"from_entity": "person:ann", "type": t, "to_entity": e} for t, e in links]})
+    out = {}
+    for tier in ("off", "lexical", "embeddings"):
+        full, tight = [await g.retrieve("Ann Paris", rerank=tier, budget_tokens=b) for b in (3000, 40)]
+        out[tier] = {"tiers": full.tiers, "context": full.context, "tight": tight.context}
+    custom = SelfGraph(store=graph.store, namespace=ns, reranker=Reranker())
+    out["custom"] = (await custom.retrieve("Ann Paris")).context
+    cited = await g.retrieve("Ann Paris", rerank="lexical", numbered=3)
+    out["numbered"] = {"context": cited.context, "evidence": cited.evidence}
+    out["errors"] = [
+        await error_of(custom.retrieve("Ann", rerank="embeddings")),
+        await error_of(custom.retrieve("Ann", rerank="best")),
+    ]
+    return to_jsonable(out)
 
 
 async def plural_seeds(graph):

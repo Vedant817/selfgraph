@@ -11,7 +11,7 @@ export const HINTS = {
   llm_required:
     "The call needs an LLM and none is configured. Configure one: the `llm` option, or `--llm-provider` and `--llm-model` in the CLI and MCP server. Do not lower `level` or turn the feature off to avoid the LLM unless the user asks.",
   embedder_required:
-    "The `embeddings` seeds tier needs an embedder. Pass one with the SDK's `embedder` option. Do not switch to another seeds tier unless the user asks.",
+    "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. Do not switch to another tier unless the user asks.",
   schema_required:
     "Strict schema mode, or exporting the schema, needs a schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema mode `warn` unless the user asks.",
   schema_violation:
@@ -285,6 +285,7 @@ export class InternalError extends SelfGraphError {
 
 export const LLM_HINT = "pass llm in the SelfGraph options (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)";
 export const EMBEDDER_HINT = "pass embedder= to SelfGraph";
+export const RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings";
 export const STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph";
 export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set SELFGRAPH_AUTH)";
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
@@ -314,6 +315,7 @@ export function settingHint(key: string): string {
 
 const SURFACE_HINTS: ReadonlyArray<readonly [string, string]> = [
   [LLM_HINT, "pass --llm-provider and --llm-model (or SELFGRAPH_LLM_*)"],
+  [RERANK_EMBEDDER_HINT, "which only the SDK can take; use --rerank lexical here"],
   [EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"],
   [TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"],
   [STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"],

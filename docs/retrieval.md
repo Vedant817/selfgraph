@@ -87,6 +87,7 @@ await graph.retrieve(
     seeds=None,          # "bm25", "synonyms", or "embeddings"; default by level
     skip_hubs=False,     # do not walk through hubs other than the seeds
     numbered=False,      # True, or the first number, to number the records for citing
+    rerank=None,         # "off", "lexical", or "embeddings"; default by level
 )
 ```
 
@@ -195,6 +196,35 @@ graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 - Every vector must have the same length as the query vector. A mismatch raises
   `ValidationError` (`embedding vectors must have the same dimensions`) and
   caches nothing.
+
+## Reranking
+
+`rerank` reorders the context records by how well each matches the query,
+before `budget_tokens` cuts them, so the best records survive a tight budget.
+
+| Tier | Scores each record by |
+|------|-----------------------|
+| `off` (default) | Nothing. Records keep the nearest first order. |
+| `lexical` | BM25 of the query against the record's text, ignoring a plain plural ending. |
+| `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
+
+```python
+graph = SelfGraph(store=store, reranker=MyReranker())  # tiers["rerank"] is "custom"
+await graph.retrieve("where does Ann live", rerank="lexical")
+```
+
+- Passages stay before graph records and keep their 60% share. Passages are
+  reordered among themselves, and relations, preferences, decisions, and
+  entities among themselves. Ties keep their current order.
+- `subgraph` and `seeds` do not change. `result.tiers["rerank"]` names the tier.
+- With `numbered=True`, records are numbered after reranking, so the numbers
+  and `evidence` follow the reranked order.
+- With `entity_ids`, the names and aliases of those entities are the query.
+- `embeddings` embeds the query and every record, in batches of 64, on each
+  call. Nothing is cached.
+- A `reranker=` object has an async `score(query, texts)` that returns one
+  finite number per text, higher first. The graph then reranks with it unless
+  `rerank=` names a tier.
 
 ## As of a point in time
 
