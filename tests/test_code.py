@@ -7,10 +7,7 @@ import pytest
 from helpers import fresh_graph, run
 
 from selfgraph import CodeLimits, ValidationError
-
-pytest.importorskip("tree_sitter_python")
-pytest.importorskip("tree_sitter_typescript")
-pytest.importorskip("tree_sitter_javascript")
+from selfgraph.code._languages import LANGUAGES
 
 FIXTURE = Path(__file__).parent / "fixtures" / "code"
 EXPECTED = {
@@ -25,6 +22,21 @@ EXPECTED = {
     "method:web/util.js:loader.read",
     "function:web/util.js:load",
 }
+BY_LANGUAGE = {
+    "java": [
+        "class:java/sample.java:sample",
+        "method:java/sample.java:sample.run",
+        "interface:java/sample.java:sample.inner",
+    ],
+    "go": ["struct:go/sample.go:store", "interface:go/sample.go:reader", "method:go/sample.go:store.read"],
+    "rust": ["namespace:rust/lib.rs:store", "method:rust/lib.rs:store.store.new", "interface:rust/lib.rs:named"],
+    "c": ["function:c/sample.c:add", "struct:c/sample.h:point"],
+    "cpp": ["class:cpp/sample.cpp:shapes.circle", "method:cpp/sample.cpp:circle.scale"],
+    "c_sharp": ["namespace:csharp/sample.cs:fixture", "method:csharp/sample.cs:fixture.sample.greet"],
+    "kotlin": ["interface:kotlin/sample.kt:greeter", "method:kotlin/sample.kt:string.shout"],
+}
+for language in ("python", "typescript", "javascript", *BY_LANGUAGE):
+    pytest.importorskip(LANGUAGES[language]["grammar"]["module"])
 
 
 def entity_ids(g) -> set[str]:
@@ -54,6 +66,22 @@ def relations(g, **filters) -> list:
     return run(collect())
 
 
+def test_java_go_rust_c_cpp_csharp_and_kotlin_yield_their_declarations():
+    g = fresh_graph("code-languages")
+    result = run(g.code.index(str(FIXTURE)))
+    ids = entity_ids(g)
+    assert {language: sorted(set(expected) - ids) for language, expected in BY_LANGUAGE.items()} == {
+        language: [] for language in BY_LANGUAGE
+    }
+    assert {f.language for f in result.files} == {"python", "typescript", "tsx", "javascript", *BY_LANGUAGE}
+    go = run(g.entities.get("method:go/sample.go:store.read"))
+    assert go.name == "Store.Read" and go.properties["signature"] == "func (s *Store) Read() string {"
+    calls = {r.to_entity for r in relations(g, type="CALL_SITE")}
+    assert {"callsite:java/sample.java:names.size", "callsite:go/sample.go:store"} <= calls
+    modules = {r.to_entity for r in relations(g, type="USES_MODULE")}
+    assert {"module:go:strings", "module:c_sharp:system.collections.generic", "module:c:c/sample.h"} <= modules
+
+
 def test_the_core_imports_without_the_code_extra():
     code = "import sys, selfgraph; selfgraph.CodeIndexResult; sys.exit('tree_sitter' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
@@ -63,7 +91,6 @@ def test_python_typescript_tsx_and_javascript_yield_their_declarations():
     g = fresh_graph("code")
     result = run(g.code.index(str(FIXTURE)))
     assert entity_ids(g) >= EXPECTED
-    assert {f.language for f in result.files} == {"python", "typescript", "tsx", "javascript"}
     assert {f.status for f in result.files} == {"added"}
     main = run(g.entities.get("method:app/main.py:service.run"))
     assert main.type == "Method" and main.name == "Service.run" and main.aliases == ["run"]
@@ -105,13 +132,13 @@ def test_bad_files_are_skipped_or_noticed_with_reasons():
     result = run(g.code.index(str(FIXTURE)))
     assert {s.path: s.reason for s in result.skipped} == {
         "README.md": "unsupported",
-        "data/blob.c": "grammar_missing",
+        "data/blob.c": "binary",
         "data/latin1.py": "not_utf8",
         "swift/Sample.swift": "no_grammar",
         "web/app.min.js": "generated",
     }
     assert [(n.path, n.line, n.code) for n in result.notices] == [("broken/bad.py", 5, "syntax_error")]
-    assert {"function:broken/bad.py:ok", "function:broken/bad.py:broken"} <= entity_ids(g)
+    assert {"function:broken/bad.py:ok", "function:broken/bad.py:broken", "function:c/sample.c:add"} <= entity_ids(g)
     assert "app/keep.tmp.py" in {f.path for f in result.files} and result.ignored == 4
 
 

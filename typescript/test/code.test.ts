@@ -9,7 +9,6 @@ import type { Relation, SelfGraph } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec, tempDir } from "./helpers.js";
 
 const FIXTURE = fileURLToPath(new URL("../../tests/fixtures/code", import.meta.url));
-const READY = ["python", "typescript", "tsx", "javascript"].every(available);
 const EXPECTED = [
   "class:app/main.py:service.config",
   "method:app/main.py:service.run",
@@ -22,6 +21,20 @@ const EXPECTED = [
   "method:web/util.js:loader.read",
   "function:web/util.js:load",
 ];
+const BY_LANGUAGE: Record<string, string[]> = {
+  java: [
+    "class:java/sample.java:sample",
+    "method:java/sample.java:sample.run",
+    "interface:java/sample.java:sample.inner",
+  ],
+  go: ["struct:go/sample.go:store", "interface:go/sample.go:reader", "method:go/sample.go:store.read"],
+  rust: ["namespace:rust/lib.rs:store", "method:rust/lib.rs:store.store.new", "interface:rust/lib.rs:named"],
+  c: ["function:c/sample.c:add", "struct:c/sample.h:point"],
+  cpp: ["class:cpp/sample.cpp:shapes.circle", "method:cpp/sample.cpp:circle.scale"],
+  c_sharp: ["namespace:csharp/sample.cs:fixture", "method:csharp/sample.cs:fixture.sample.greet"],
+  kotlin: ["interface:kotlin/sample.kt:greeter", "method:kotlin/sample.kt:string.shout"],
+};
+const READY = ["python", "typescript", "tsx", "javascript", ...Object.keys(BY_LANGUAGE)].every(available);
 
 /**
  * List the ids of every entity in a graph.
@@ -52,14 +65,34 @@ function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "code");
   const dir = tempDir(`sg-code-${spec.name}-`);
 
+  it("yields the declarations of Java, Go, Rust, C, C++, C#, and Kotlin", async () => {
+    const g = open();
+    const result = await g.code.index(FIXTURE);
+    const ids = await entityIds(g);
+    const missing = Object.entries(BY_LANGUAGE).map(([language, expected]) => [
+      language,
+      expected.filter((id) => !ids.has(id)),
+    ]);
+    expect(Object.fromEntries(missing)).toEqual(
+      Object.fromEntries(Object.keys(BY_LANGUAGE).map((language) => [language, []])),
+    );
+    const languages = new Set(result.files.map((f) => f.language));
+    expect(languages).toEqual(new Set(["python", "typescript", "tsx", "javascript", ...Object.keys(BY_LANGUAGE)]));
+    const go = await g.entities.get("method:go/sample.go:store.read");
+    expect([go?.name, go?.properties.signature]).toEqual(["Store.Read", "func (s *Store) Read() string {"]);
+    const calls = new Set((await relations(g, { type: "CALL_SITE" })).map((r) => r.to_entity));
+    const called = ["callsite:java/sample.java:names.size", "callsite:go/sample.go:store"];
+    expect(called.filter((id) => !calls.has(id))).toEqual([]);
+    const modules = new Set((await relations(g, { type: "USES_MODULE" })).map((r) => r.to_entity));
+    const used = ["module:go:strings", "module:c_sharp:system.collections.generic", "module:c:c/sample.h"];
+    expect(used.filter((id) => !modules.has(id))).toEqual([]);
+  });
+
   it("yields the declarations of Python, TypeScript, TSX, and JavaScript", async () => {
     const g = open();
     const result = await g.code.index(FIXTURE);
     const ids = await entityIds(g);
     expect(EXPECTED.filter((id) => !ids.has(id))).toEqual([]);
-    expect(new Set(result.files.map((f) => f.language))).toEqual(
-      new Set(["python", "typescript", "tsx", "javascript"]),
-    );
     expect(new Set(result.files.map((f) => f.status))).toEqual(new Set(["added"]));
     const run = await g.entities.get("method:app/main.py:service.run");
     expect([run?.type, run?.name, run?.aliases]).toEqual(["Method", "Service.run", ["run"]]);
@@ -104,14 +137,15 @@ function suite(spec: StoreSpec): void {
     const result = await g.code.index(FIXTURE);
     expect(Object.fromEntries(result.skipped.map((s) => [s.path, s.reason]))).toEqual({
       "README.md": "unsupported",
-      "data/blob.c": "grammar_missing",
+      "data/blob.c": "binary",
       "data/latin1.py": "not_utf8",
       "swift/Sample.swift": "no_grammar",
       "web/app.min.js": "generated",
     });
     expect(result.notices.map((n) => [n.path, n.line, n.code])).toEqual([["broken/bad.py", 5, "syntax_error"]]);
     const ids = await entityIds(g);
-    expect(ids.has("function:broken/bad.py:ok") && ids.has("function:broken/bad.py:broken")).toBe(true);
+    const good = ["function:broken/bad.py:ok", "function:broken/bad.py:broken", "function:c/sample.c:add"];
+    expect(good.every((id) => ids.has(id))).toBe(true);
     expect([result.files.some((f) => f.path === "app/keep.tmp.py"), result.ignored]).toEqual([true, 4]);
   });
 

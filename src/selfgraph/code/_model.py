@@ -23,6 +23,7 @@ class Declaration:
     name: str
     qualified: str
     parent: int | None
+    owner_type: str | None
     span: Span
     signature: str
     excerpt: str

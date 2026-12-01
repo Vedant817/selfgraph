@@ -25,7 +25,7 @@ optional feature is a peer package:
 | `ai` (6 or newer) plus a provider such as `@ai-sdk/anthropic` | LLM text extraction. |
 | `js-tiktoken` | Token-aware chunking and budgets. |
 | `@modelcontextprotocol/sdk` | The MCP server. |
-| `web-tree-sitter` plus `tree-sitter-python`, `tree-sitter-typescript`, `tree-sitter-javascript` | [Code](code.md) indexing, at the versions in `package.json`. |
+| `web-tree-sitter` plus the grammar packages of your languages | [Code](code.md#typescript-install) indexing, at the versions in `package.json`. |
 
 LLM extraction needs `ai` plus the package for your `provider`:
 
