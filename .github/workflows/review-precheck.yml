@@ -4,6 +4,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
+concurrency:
+  group: review-precheck-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   review-precheck:
     runs-on: ubuntu-latest
