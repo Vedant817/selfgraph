@@ -69,7 +69,7 @@
   },
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/typecheck.tsbuildinfo",
     "lint": "biome ci .",
     "format": "biome check --write .",
     "generate:unicode": "node scripts/generateUnicodeData.mjs",

@@ -1,3 +1,5 @@
+import { availableParallelism } from "node:os";
+
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
@@ -13,6 +15,10 @@ export default defineConfig({
     include: ["test/**/*.test.ts"],
     testTimeout: 60_000,
     hookTimeout: 60_000,
-    fileParallelism: false,
+    fileParallelism: true,
+    pool: "forks",
+    maxWorkers: Math.min(4, availableParallelism()),
+    isolate: true,
+    globalSetup: ["./test/globalSetup.ts"],
   },
 });

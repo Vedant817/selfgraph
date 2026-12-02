@@ -5,6 +5,13 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -13,12 +20,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pipx run --spec 'ruff==0.17.3' ruff check .
-      - run: pipx run --spec 'ruff==0.17.3' ruff format --check .
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: lint-ruff-0.17.3
+          cache-dependency-glob: pyproject.toml
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: .ruff_cache
+          key: ruff-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}-${{ github.sha }}
+          restore-keys: ruff-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}-
+      - run: uvx ruff@0.17.3 check .
+      - run: uvx ruff@0.17.3 format --check .
+
+  python-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: python-build
+          cache-dependency-glob: pyproject.toml
+          python-version: "3.12"
+      - run: uv build
+      - run: uvx twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+          retention-days: 7
 
   build:
+    needs: python-build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
@@ -26,15 +69,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install --upgrade pip build twine
-      - run: python -m build
-      - run: twine check dist/*
-      - run: pip install "$(ls dist/*.whl)"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: wheel-${{ matrix.python-version }}
+          cache-dependency-glob: pyproject.toml
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - run: uv pip install --system "$(ls dist/*.whl)"
       - run: python -c "import selfgraph; from selfgraph import SelfGraph; print(selfgraph.__version__)"
 
   pytest:
+    needs: python-build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
@@ -42,17 +95,188 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install ".[dev,tokenizer,kuzu,code]"
-      - run: pytest --cov=selfgraph --cov-report=term
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: pytest-${{ matrix.python-version }}
+          cache-dependency-glob: pyproject.toml
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,kuzu,code]"
+      - name: Run every test on every Python version
+        run: |
+          cov=()
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            cov=(--cov=selfgraph --cov-report=term)
+          fi
+          pytest -n auto "${cov[@]}"
         env:
+          KUZU_PATH: ${{ runner.temp }}/selfgraph-kuzu
           SELFGRAPH_TEST_STORES: kuzu
 
-  backends:
+  typescript-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: bundle
+        with:
+          path: typescript/dist
+          key: tsup-${{ runner.os }}-${{ hashFiles('typescript/src/**', 'typescript/package*.json', 'typescript/ts*.json', 'typescript/tsup.config.ts') }}
+      - if: steps.bundle.outputs.cache-hit != 'true'
+        uses: ./.github/actions/node-deps
+      - if: steps.bundle.outputs.cache-hit != 'true'
+        run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: typescript-dist
+          path: typescript/dist/
+          retention-days: 7
+
+  typescript-tests:
+    needs: typescript-build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22", "24"]
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/node-deps
+        with:
+          node-version: ${{ matrix.node-version }}
+          test-shard: ${{ matrix.shard }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: typescript-dist
+          path: typescript/dist
+      - if: matrix.shard == 1
+        run: node --test ../.github/scripts/pr-gate.test.cjs
+      - if: matrix.shard == 1
+        run: npm run lint
+      - if: matrix.shard == 1
+        run: npm run typecheck
+      - run: npm test -- --shard ${{ matrix.shard }}/2
+        env:
+          SELFGRAPH_TEST_STORES: kuzu
+          SELFGRAPH_TEST_PREBUILT: "1"
+      - if: matrix.shard == 1
+        run: npm pack
+      - if: matrix.shard == 1
+        run: |
+          mkdir /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null
+          npm install "$GITHUB_WORKSPACE"/typescript/hydradb-selfgraph-*.tgz
+          node -e "import('@hydradb/selfgraph').then((m) => console.log('esm', m.version))"
+          node -e "console.log('cjs', require('@hydradb/selfgraph').version)"
+
+  conformance-tests:
+    needs: [python-build, typescript-build]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: conformance
+          cache-dependency-glob: pyproject.toml
+          python-version: "3.12"
+      - uses: ./.github/actions/node-deps
+        with:
+          test-shard: ${{ matrix.shard }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: typescript-dist
+          path: typescript/dist
+      - run: uv pip install --system "$(ls dist/*.whl)[tokenizer,kuzu,code]"
+      - run: npm test -- --shard ${{ matrix.shard }}/2
+        working-directory: typescript
+        env:
+          SELFGRAPH_TEST_STORES: kuzu
+          SELFGRAPH_TEST_PREBUILT: "1"
+          SELFGRAPH_PY: python
+
+  backends-python:
+    needs: [python-build]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        store: [neo4j, memgraph, falkordb]
+        shard: [1, 2, 3, 4]
+    services:
+      neo4j:
+        image: ${{ matrix.store == 'neo4j' && 'neo4j:5.26' || '' }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword123
+        ports: ["7687:7687"]
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword123 'RETURN 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      memgraph:
+        image: ${{ matrix.store == 'memgraph' && 'memgraph/memgraph:latest' || '' }}
+        ports: ["7688:7687"]
+      falkordb:
+        image: ${{ matrix.store == 'falkordb' && 'falkordb/falkordb:latest' || '' }}
+        ports: ["6380:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      SELFGRAPH_TEST_STORES: ${{ matrix.store }}
+      SG_NEO4J_PASSWORD: testpassword123
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: backend
+          cache-dependency-glob: pyproject.toml
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,falkordb,code]"
+      - if: matrix.store == 'memgraph'
+        run: |
+          for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/7688) 2>/dev/null && break; sleep 2; done
+      - run: pytest --test-shard ${{ matrix.shard }}/4
+
+  backends-typescript:
+    needs: [python-build, typescript-build]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         store: [neo4j, memgraph, falkordb]
+        shard: [1, 2]
     services:
       neo4j:
         image: neo4j:5.26
@@ -78,69 +302,65 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
-      - run: pip install ".[dev,tokenizer,falkordb,code]"
+          enable-cache: true
+          prune-cache: false
+          cache-suffix: backend
+          cache-dependency-glob: pyproject.toml
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,falkordb,code]"
       - run: |
           for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/7688) 2>/dev/null && break; sleep 2; done
-      - run: pytest
-      - run: npm ci
-        working-directory: typescript
-      - run: npm test
+      - uses: ./.github/actions/node-deps
+        with:
+          test-shard: ${{ matrix.shard }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: typescript-dist
+          path: typescript/dist
+      - run: npm test -- --shard ${{ matrix.shard }}/2
         working-directory: typescript
         env:
+          SELFGRAPH_TEST_PREBUILT: "1"
           SELFGRAPH_PY: python
+
+  backends:
+    if: always()
+    needs: [backends-python, backends-typescript]
+    runs-on: ubuntu-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [neo4j, memgraph, falkordb]
+    steps:
+      - run: test "$PYTHON_RESULT" = success && test "$TYPESCRIPT_RESULT" = success
+        env:
+          PYTHON_RESULT: ${{ needs.backends-python.result }}
+          TYPESCRIPT_RESULT: ${{ needs.backends-typescript.result }}
 
   typescript:
-    runs-on: ubuntu-latest
+    if: always()
+    needs: typescript-tests
+    runs-on: ubuntu-slim
     strategy:
+      fail-fast: false
       matrix:
         node-version: ["20", "22", "24"]
-    defaults:
-      run:
-        working-directory: typescript
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
-      - run: node --test ../.github/scripts/pr-gate.test.cjs
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
+      - run: test "$RESULT" = success
         env:
-          SELFGRAPH_TEST_STORES: kuzu
-      - run: npm pack
-      - run: |
-          mkdir /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null
-          npm install "$GITHUB_WORKSPACE"/typescript/hydradb-selfgraph-*.tgz
-          node -e "import('@hydradb/selfgraph').then((m) => console.log('esm', m.version))"
-          node -e "console.log('cjs', require('@hydradb/selfgraph').version)"
+          RESULT: ${{ needs.typescript-tests.result }}
 
   conformance:
-    runs-on: ubuntu-latest
+    if: always()
+    needs: conformance-tests
+    runs-on: ubuntu-slim
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
-      - run: pip install ".[tokenizer,kuzu,code]"
-      - run: npm ci
-        working-directory: typescript
-      - run: npm test
-        working-directory: typescript
+      - run: test "$RESULT" = success
         env:
-          SELFGRAPH_TEST_STORES: kuzu
-          SELFGRAPH_PY: python
+          RESULT: ${{ needs.conformance-tests.result }}

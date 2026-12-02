@@ -8,6 +8,9 @@ for _path in (os.path.join(_ROOT, "src"), os.path.join(_ROOT, "tests")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+if worker := os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ["KUZU_PATH"] = f"{os.environ.get('KUZU_PATH') or '/tmp/selfgraph_kuzu_test'}-{worker}"
+
 from helpers import (  # noqa: E402
     CYPHER_URI,
     FALKOR_HOST,
@@ -90,3 +93,24 @@ def _wipe_store():
     else:
         _wipe_bolt(NEO4J_URI, neo4j_auth())
     yield
+
+
+def pytest_addoption(parser):
+    """Register disjoint test shards for jobs with isolated backend services."""
+    parser.addoption("--test-shard", metavar="INDEX/TOTAL")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Assign every collected test to exactly one deterministic shard."""
+    if shard := config.getoption("--test-shard"):
+        try:
+            index, total = map(int, shard.split("/"))
+            if not 1 <= index <= total:
+                raise ValueError
+        except ValueError as error:
+            raise pytest.UsageError("--test-shard must be INDEX/TOTAL with 1 <= INDEX <= TOTAL") from error
+        ordered = sorted(items, key=lambda item: item.nodeid)
+        selected = ordered[index - 1 :: total]
+        deselected = [item for offset, item in enumerate(ordered) if offset % total != index - 1]
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
