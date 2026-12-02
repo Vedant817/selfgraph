@@ -794,7 +794,10 @@ describe("built CLI against Kuzu", () => {
     expect(Number(full.stdout.trim())).toBeGreaterThan(65536);
     const closed = spawnSync(
       "bash",
-      ["-c", `'${process.execPath}' ${args} | head -c 0; echo "status=\${PIPESTATUS[0]}"`],
+      [
+        "-c",
+        `'${process.execPath}' ${args} | '${process.execPath}' -e 'process.stdin.destroy()'; echo "status=\${PIPESTATUS[0]}"`,
+      ],
       {
         encoding: "utf8",
         env,
