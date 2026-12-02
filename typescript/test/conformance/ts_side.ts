@@ -34,6 +34,7 @@ import type {
   PathResult,
   Relation,
   RetrievalResult,
+  SearchOptions,
 } from "../../src/index.js";
 import {
   checkCitations,
@@ -3266,6 +3267,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
+  out.search = await searchHits(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
     entities: [
@@ -3747,6 +3749,48 @@ async function rerankTiers(graph: SelfGraph): Promise<unknown> {
   out.errors = [
     await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
     await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
+  ];
+  return out;
+}
+
+/**
+ * Search code entities and passages by code-aware words, kinds, types, and a rerank tier, and its errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, unknown>>): each case's hits as [kind, id, score, matched, source_id] and tiers, and the errors.
+ */
+async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_search`,
+    extractor: { extract: async () => ({ entities: [] }) },
+  });
+  const code = { signature: "def chargeCard(card)", path: "billing/cards.py" };
+  await g.insert.facts({
+    entities: [
+      { id: "function:billing.chargecard", type: "Function", name: "chargeCard", properties: code },
+      { id: "function:billing.charge_card", type: "Function", name: "charge_card" },
+      { type: "Person", name: "Ann" },
+    ],
+  });
+  for (const source of ["note", "copy"]) {
+    await g.insert.text("Ann charges every card on Monday.", { source_id: source });
+  }
+  await g.insert.text("Billing runs chargeCard nightly.", { source_id: "ops" });
+  const cases: Record<string, [string, SearchOptions]> = {
+    words: ["charge card", {}],
+    camel: ["chargeCard", { kinds: ["entity"], types: ["function"] }],
+    lexical: ["Monday charges", { rerank: "lexical", k: 3 }],
+    passages: ["chargeCard", { kinds: ["passage"] }],
+  };
+  const out: Record<string, unknown> = {};
+  for (const [name, [query, options]] of Object.entries(cases)) {
+    const result = await g.search(query, options);
+    const hits = result.hits.map((h) => [h.kind, h.id, h.score, h.matched, h.passage?.source_id ?? null]);
+    out[name] = { hits, tiers: result.tiers };
+  }
+  out.errors = [
+    await errorOf(() => g.search("a", { kinds: ["edge" as "entity"] })),
+    await errorOf(() => g.search("a", { types: [] })),
   ];
   return out;
 }

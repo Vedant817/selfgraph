@@ -152,6 +152,9 @@ class SyncSelfGraph:
     def check_citations(self, *args: Any, **kwargs: Any):
         return self._run(self._async.check_citations(*args, **kwargs))
 
+    def search(self, *args: Any, **kwargs: Any):
+        return self._run(self._async.search(*args, **kwargs))
+
     def neighbors(self, *args: Any, **kwargs: Any):
         return self._run(self._async.neighbors(*args, **kwargs))
 

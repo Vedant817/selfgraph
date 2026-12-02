@@ -2817,6 +2817,7 @@ async def write(graph):
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
+    out["search"] = await search_hits(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
     await property_order.insert.facts(
         {
@@ -3740,6 +3741,46 @@ async def rerank_tiers(graph):
         await error_of(custom.retrieve("Ann", rerank="best")),
     ]
     return to_jsonable(out)
+
+
+async def search_hits(graph):
+    """Search code entities and passages by code-aware words, kinds, types, and a rerank tier, and its errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each case's hits as [kind, id, score, matched, source_id] and tiers, and the errors.
+    """
+
+    class Extractor:
+        async def extract(self, document):
+            return Extraction.model_validate({"entities": []})
+
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_search", extractor=Extractor())
+    code = {"signature": "def chargeCard(card)", "path": "billing/cards.py"}
+    await g.insert.facts(
+        {
+            "entities": [
+                {"id": "function:billing.chargecard", "type": "Function", "name": "chargeCard", "properties": code},
+                {"id": "function:billing.charge_card", "type": "Function", "name": "charge_card"},
+                {"type": "Person", "name": "Ann"},
+            ]
+        }
+    )
+    for source in ("note", "copy"):
+        await g.insert.text("Ann charges every card on Monday.", source_id=source)
+    await g.insert.text("Billing runs chargeCard nightly.", source_id="ops")
+    cases = {
+        "words": ("charge card", {}),
+        "camel": ("chargeCard", {"kinds": ["entity"], "types": ["function"]}),
+        "lexical": ("Monday charges", {"rerank": "lexical", "k": 3}),
+        "passages": ("chargeCard", {"kinds": ["passage"]}),
+    }
+    out = {}
+    for name, (query, options) in cases.items():
+        result = await g.search(query, **options)
+        hits = [[h.kind, h.id, h.score, h.matched, h.passage and h.passage.source_id] for h in result.hits]
+        out[name] = {"hits": hits, "tiers": result.tiers}
+    out["errors"] = [await error_of(g.search("a", kinds=["edge"])), await error_of(g.search("a", types=[]))]
+    return out
 
 
 async def plural_seeds(graph):

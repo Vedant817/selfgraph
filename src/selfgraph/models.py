@@ -70,6 +70,9 @@ __all__ = [
     "ContextEvidence",
     "CitationReport",
     "UnsupportedSentence",
+    "SearchPassage",
+    "SearchHit",
+    "SearchResult",
     "Neighbor",
     "NeighborsResult",
     "ImpactedEntity",
@@ -1146,6 +1149,28 @@ class CitationReport(BaseModel):
     unknown: list[int] = Field(default_factory=list)
     uncited: list[str] = Field(default_factory=list)
     unsupported: list[UnsupportedSentence] = Field(default_factory=list)
+
+
+class SearchPassage(BaseModel):
+    source_id: str
+    source_version: str
+    section: str = ""
+    text: str
+
+
+class SearchHit(BaseModel):
+    kind: Literal["entity", "passage"]
+    id: str
+    score: float
+    matched: list[str] = Field(default_factory=list)
+    entity: Entity | None = None
+    passage: SearchPassage | None = None
+
+
+class SearchResult(BaseModel):
+    query: str
+    hits: list[SearchHit] = Field(default_factory=list)
+    tiers: dict[str, str] = Field(default_factory=dict)
 
 
 class EntityMatch(BaseModel):
