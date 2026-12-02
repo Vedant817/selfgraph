@@ -1,25 +1,12 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { describe, expect, it } from "vitest";
-
 import { ids, KuzuStore, SelfGraph } from "../src/index.js";
-import type { Schema } from "../src/schema.js";
+import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
 import {
   codeFacts,
-  codeGraph,
   codeHooks,
   codeIgnore,
   codeParse,
   codeWalk,
-  conformanceStore,
-  cutDecisionDeletes,
-  cutDecisionUpdates,
-  dump,
-  ENDPOINTS_FIXTURE,
   exitCodes,
   kuzuOpenErrors,
   kuzuParamErrors,
@@ -28,130 +15,13 @@ import {
   kuzuStatements,
   kuzuValues,
   pinnedUnicode,
-  RESOLVE_FIXTURE,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
   supersede,
   tokenChunks,
   unmerge,
-  write,
 } from "./conformance/ts_side.js";
-import { reachable, selectedStores, tempKuzu, uniqueNs } from "./helpers.js";
-
-const PY = process.env.SELFGRAPH_PY;
-const SCRIPT = fileURLToPath(new URL("./conformance/py_side.py", import.meta.url));
-const KUZU = tempKuzu("selfgraph-conf-");
-
-function py(
-  cmd:
-    | "write"
-    | "dump"
-    | "schema"
-    | "supersede"
-    | "unmerge"
-    | "kuzu_isolation"
-    | "exit_codes"
-    | "code_hooks"
-    | "code_ignore"
-    | "code_walk"
-    | "code_parse"
-    | "code_facts"
-    | "code"
-    | "code_resolve"
-    | "code_endpoints"
-    | "pinned_unicode"
-    | "kuzu_statements"
-    | "kuzu_cut_update"
-    | "kuzu_cut_delete"
-    | "kuzu_values"
-    | "kuzu_scheme_errors"
-    | "kuzu_params"
-    | "kuzu_open_errors"
-    | "kuzu_read_only"
-    | "token_chunks",
-  store: string,
-  ns: string,
-): unknown {
-  const out = execFileSync(PY!, [SCRIPT, cmd, store, ns, KUZU], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  return JSON.parse(out);
-}
-
-async function ts<T>(
-  store: string,
-  ns: string,
-  fn: (g: SelfGraph) => Promise<T>,
-  options: { schema?: Schema; contradiction?: "supersede"; resolver?: "default" } = {},
-): Promise<T> {
-  const graph = new SelfGraph(conformanceStore(store, KUZU), { namespace: ns, ...options });
-  try {
-    await graph.initialize();
-    return await fn(graph);
-  } finally {
-    await graph.close();
-    if (store === "kuzu") await KuzuStore.closeDatabase(KUZU);
-  }
-}
-
-/**
- * Round floats so BM25 scores summed in Python's per-process set order compare equal.
- *
- * @param value (unknown): the JSON value.
- * @return (unknown): the value with rounded floats.
- */
-function roundFloats(value: unknown): unknown {
-  if (typeof value === "number" && !Number.isInteger(value)) return Number(value.toFixed(9));
-  if (Array.isArray(value)) return value.map(roundFloats);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, roundFloats(v)]));
-  }
-  return value;
-}
-
-/**
- * Mask what legitimately differs between two runs: wall-clock timestamps, the namespace, and timestamp-hashed source version ids.
- *
- * @param value (unknown): the JSON value.
- * @return (unknown): the masked value.
- */
-function mask(value: unknown): unknown {
-  if (typeof value === "string") return value.replace(/sv:[0-9a-f]{24}/g, "sv:<sv>");
-  if (Array.isArray(value)) return value.map(mask);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => {
-        if (k === "invalidated_at" && String((value as Record<string, unknown>).invalidated_by).startsWith("sv:"))
-          return [k, "<ts>"];
-        if (["created_at", "updated_at", "invalidated_known_at", "reverted_at", "since", "until"].includes(k))
-          return [k, "<ts>"];
-        if (k === "ns") return [k, "<ns>"];
-        if (k === "message") return [k, "<message>"];
-        if (k === "evidence_json" && typeof v === "string") return [k, mask(v)];
-        return [mask(k) as string, mask(v)];
-      }),
-    );
-  }
-  return value;
-}
-
-/**
- * Key source versions and their chunks by source id, since sv ids hash the insert time and sort differently per run.
- *
- * @param snapshot (unknown): a dump.
- * @return (unknown): the dump with sources keyed by source id.
- */
-function bySource(snapshot: unknown): unknown {
-  const s = snapshot as { source_versions: Array<{ id: string; source_id: string }>; chunks: Record<string, unknown> };
-  const svToSource = new Map(s.source_versions.map((sv) => [sv.id, sv.source_id]));
-  return {
-    ...s,
-    source_versions: Object.fromEntries(s.source_versions.map((sv) => [sv.source_id, sv])),
-    chunks: Object.fromEntries(Object.entries(s.chunks).map(([sv, c]) => [svToSource.get(sv), c])),
-  };
-}
-
-const specs = PY ? selectedStores() : [];
-const live = new Map<string, boolean>();
-for (const spec of specs) live.set(spec.name, await reachable(spec));
+import { tempKuzu, uniqueNs } from "./helpers.js";
 
 describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   it("renders code hook blocks and merges them into hook scripts the same way in both languages", () => {
@@ -296,52 +166,6 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result).toEqual(py("code_facts", "-", "-"));
   });
 
-  it.skipIf(!live.get("kuzu"))(
-    "kuzu: both languages link routes to their handlers and client calls alike",
-    async () => {
-      const fromTs = (await ts("kuzu", uniqueNs("conf_endpoints_ts"), (g) => codeGraph(g, ENDPOINTS_FIXTURE))) as {
-        relations: [string, string, string, string][];
-      };
-      expect(fromTs).toEqual(py("code_endpoints", "kuzu", uniqueNs("conf_endpoints_py")));
-      expect(fromTs.relations.filter((r) => r[2] === "EXPOSES").length).toBe(16);
-      expect(fromTs.relations.filter((r) => r[2] === "REQUESTS").length).toBe(7);
-    },
-  );
-
-  it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {
-    const fromTs = (await ts("kuzu", uniqueNs("conf_code_ts"), codeGraph)) as {
-      second: { files: { status: string }[] };
-      entities: unknown[];
-      languages: unknown[];
-    };
-    expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
-    expect([fromTs.entities.length, fromTs.languages.length]).toEqual([203, 19]);
-    expect([...new Set(fromTs.second.files.map((f) => f.status))]).toEqual(["unchanged"]);
-  });
-
-  it.skipIf(!live.get("kuzu"))("kuzu: both languages resolve calls, imports, and bases alike", async () => {
-    const fromTs = (await ts("kuzu", uniqueNs("conf_resolve_ts"), (g) => codeGraph(g, RESOLVE_FIXTURE))) as {
-      relations: [string, string, string, string, { resolution?: string }][];
-    };
-    expect(fromTs).toEqual(py("code_resolve", "kuzu", uniqueNs("conf_resolve_py")));
-    const counts: Record<string, number> = {};
-    for (const [, , type, , { resolution }] of fromTs.relations) {
-      if (resolution) counts[`${type} ${resolution}`] = (counts[`${type} ${resolution}`] ?? 0) + 1;
-    }
-    expect(counts).toEqual({
-      "CALLS import": 12,
-      "CALLS member": 36,
-      "CALLS scope": 5,
-      "CONSTRUCTS import": 3,
-      "CONSTRUCTS scope": 10,
-      "EXTENDS import": 1,
-      "EXTENDS scope": 2,
-      "IMPLEMENTS scope": 3,
-      "IMPORTS path": 13,
-      "REEXPORTS path": 2,
-    });
-  });
-
   it("derives ids, relation types, and tokens from the pinned Unicode tables in both languages", () => {
     const pinned = pinnedUnicode();
     expect(pinned.entity_ids.slice(0, 4)).toEqual(["person:王", "company:王", "person:王", "company:王"]);
@@ -364,33 +188,6 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     });
     expect(py("kuzu_statements", "-", "-")).toEqual(result);
   });
-
-  it.skipIf(!live.get("kuzu"))(
-    "keeps the steps of a decision update cut off at any write in both languages",
-    async () => {
-      const result = await cutDecisionUpdates(tempKuzu("selfgraph-conf-cut-"));
-      for (const run of Object.values(result)) {
-        expect(run.whole.rationale).toBe("new");
-        expect(run.failed_cuts).toEqual([]);
-      }
-      expect(py("kuzu_cut_update", "-", "-")).toEqual(result);
-    },
-    180_000,
-  );
-
-  it.skipIf(!live.get("kuzu"))(
-    "leaves no decision behind when a delete is cut off at any write in both languages",
-    async () => {
-      const result = await cutDecisionDeletes(tempKuzu("selfgraph-conf-cut-"));
-      for (const run of Object.values(result)) {
-        expect(run.whole.decisions).toEqual([]);
-        expect(run.whole.step_nodes).toEqual([]);
-        expect(run.failed_cuts).toEqual([]);
-      }
-      expect(py("kuzu_cut_delete", "-", "-")).toEqual(result);
-    },
-    180_000,
-  );
 
   it.skipIf(!live.get("kuzu"))("returns the same run_cypher values in both languages", async () => {
     const fromTs = await kuzuValues(tempKuzu("selfgraph-conf-values-"));
@@ -506,7 +303,9 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       expect(reasserted.reasserted_earlier.x![0]).toEqual([3, false, "relation:y", "2020-08-28T00:00:00Z"]);
       expect(reasserted.reasserted_earlier_valid).toEqual(["relation:y"]);
     });
+  }
 
+  for (const { name: store } of specs) {
     it.skipIf(!live.get(store))(`${store}: unmerging a merge with no source agrees in both languages`, async () => {
       const nsPy = uniqueNs("conf_um_py");
       const nsTs = uniqueNs("conf_um_ts");
@@ -518,122 +317,5 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         "person:robert": { source_count: 1, sources: ["s2"] },
       });
     });
-
-    it.skipIf(!live.get(store))(
-      `${store}: Python and TypeScript read, write, and agree on the same graph`,
-      async () => {
-        const nsPy = uniqueNs("conf_py");
-        const nsTs = uniqueNs("conf_ts");
-
-        const pyOps = py("write", store, nsPy);
-        const tsOps = await ts(store, nsTs, write);
-        expect(tsOps.dedupe_conflicts).toEqual({ "relation:touch-b": ["active", "flags"] });
-        expect(tsOps.facts_none).toBe("invalid facts: expected object");
-        for (const ops of [pyOps, tsOps]) {
-          const names = (ops as { unicode_text: { entities: { name: string }[] } }).unicode_text.entities.map(
-            (entity) => entity.name,
-          );
-          expect(names).toEqual(expect.arrayContaining(["Émile Zola", "Łukasz Nowak"]));
-        }
-
-        const pyReadsPy = py("dump", store, nsPy);
-        const tsReadsPy = await ts(store, nsPy, (g) => dump(g, nsPy));
-        expect(pyReadsPy).toMatchObject({
-          known_at_sources: { seeds: ["database:hydradb"], counts: { "database:hydradb": 1, "company:acme": 1 } },
-        });
-
-        const tsReadsTs = await ts(store, nsTs, (g) => dump(g, nsTs));
-        const pyReadsTs = py("dump", store, nsTs);
-        for (const snapshot of [pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs]) {
-          expect((snapshot as { symbol_entity_ids: { ids: string[] } }).symbol_entity_ids.ids).toEqual([
-            "language:c-plus-plus",
-            "language:c-sharp",
-            "language:c",
-            "language:f-sharp",
-            "language:disney-plus",
-            "language:disney",
-            "language:a-plus-b",
-            "language:sharp-1",
-            "language:plus",
-            "language:c-plus-plus",
-          ]);
-        }
-        if (store === "kuzu") {
-          for (const snapshot of [pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs]) {
-            expect(snapshot).toMatchObject({
-              filters: {
-                aliases_equals: [{ id: "person:jane-doe" }],
-                aliases_any_of: [{ id: "person:jane-doe" }],
-                empty_any_of: [],
-              },
-            });
-          }
-        }
-
-        const evidence = mkdtempSync(join(tmpdir(), `selfgraph-conformance-${store}-`));
-        const keep = { pyOps, tsOps, pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs };
-        for (const [name, value] of Object.entries(keep))
-          writeFileSync(join(evidence, `${name}.json`), JSON.stringify(value, null, 2));
-        const where = `(snapshots in ${evidence})`;
-
-        expect(roundFloats(tsReadsPy), `TS decodes Python-written data exactly ${where}`).toEqual(
-          roundFloats(pyReadsPy),
-        );
-        expect(roundFloats(pyReadsTs), `Python decodes TS-written data exactly ${where}`).toEqual(
-          roundFloats(tsReadsTs),
-        );
-        expect(mask(roundFloats(bySource(tsReadsTs))), `both libraries write the same graph ${where}`).toEqual(
-          mask(roundFloats(bySource(pyReadsPy))),
-        );
-        expect(mask(tsOps), `both libraries return the same results ${where}`).toEqual(mask(pyOps));
-        const dec = ids.decisionId("person:jane-doe", "Pick HydraDB");
-        const step = ids.stepId(dec, 0);
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { dec_retry: unknown }).dec_retry).toEqual({
-            links: [
-              ["CONSIDERED", dec, "database:postgres"],
-              ["FROM", step, "company:acme"],
-              ["MADE_DECISION", "person:jane-doe", dec],
-              ["RESULTED_IN", dec, "database:hydradb"],
-              ["TO", step, "database:hydradb"],
-            ],
-            unchanged: true,
-          });
-        }
-        if (store === "hydradb") {
-          for (const ops of [pyOps, tsOps]) {
-            expect((ops as { extra_label: unknown }).extra_label).toEqual({
-              primary: "extra:batch-1",
-              batch_extra: "extra:batch-2",
-              single_extra: "extra:single",
-            });
-          }
-        }
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { large_document: unknown }).large_document).toEqual({ entity: 40_000, relation: 40_000 });
-        }
-        for (const ops of [pyOps, tsOps]) {
-          expect((ops as { namespaces: unknown }).namespaces).toEqual({
-            active: "<ns>:listed:a",
-            namespaces: [
-              { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
-              { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
-            ],
-          });
-        }
-        for (const ops of [pyOps, tsOps]) {
-          const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
-          expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
-        }
-        for (const ops of [pyOps, tsOps]) {
-          const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
-            .retrieval_plural_seeds;
-          expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(
-            Object.keys(plural).map(() => [true, "answerable"]),
-          );
-        }
-        rmSync(evidence, { recursive: true, force: true });
-      },
-    );
   }
 });
