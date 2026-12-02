@@ -3077,7 +3077,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     type: "Person",
     name: "Bob",
     aliases: ["Robbie"],
-    external_ids: { crm: "C2" },
+    external_ids: { ssn: "S2" },
     properties: { two: 2 },
   };
   for (const [mode, batches] of [
@@ -4289,7 +4289,13 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
 
 async function duplicateGroups(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_dupes`, resolver: "exact" });
-  const entities = [
+  const entities: Array<{
+    id?: string;
+    type: string;
+    name: string;
+    aliases?: string[];
+    external_ids?: Record<string, string>;
+  }> = [
     { type: "Person", name: "Ada Lovelace", external_ids: { crm: "1" } },
     { type: "Person", name: "Augusta King", external_ids: { crm: "1" } },
     { type: "Person", name: "Jonathan Smithers" },
@@ -4303,6 +4309,14 @@ async function duplicateGroups(graph: SelfGraph): Promise<unknown> {
     { type: "Project", name: "Project 12" },
     { type: "Project", name: "Project 13" },
   ];
+  entities.push(
+    { id: "contact:a", type: "Contact", name: "Augusta King", aliases: ["ADA\u00a0\u2003Lovelace"] },
+    { id: "contact:b", type: "Contact", name: "Ada Lovelace" },
+    { id: "contact:c", type: "Contact", name: "AdaLovelace" },
+    { id: "contact:d", type: "Contact", name: "Ada Lovelace II" },
+    { id: "contact:e", type: "Contact", name: "Robert", aliases: ["Bob"], external_ids: { crm: "A1", registry: "42" } },
+    { id: "contact:f", type: "Contact", name: "Bob", external_ids: { crm: "a1", registry: "42" } },
+  );
   const visit = { from_entity: "person:ada-lovelace", type: "VISITED", to_entity: "place:nyc" };
   await g.insert.facts({ entities, relations: [visit] }, { placeholders: true });
   const schema = {

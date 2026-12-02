@@ -18,6 +18,8 @@ export const HINTS = {
     "The write contains facts that do not match the strict schema. Correct the types, properties, endpoints, or relation counts identified in the message and retry the write. Ask the user before changing the schema or its mode.",
   immutable_identity:
     "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints and type, or a preference's subject, stance, key, and value. Create a new object instead of updating this one.",
+  external_id_conflict:
+    "Two mentions of one entity id carry different values for an external id key. External ids are an entity's stable handles, so a disagreement means they are not the same entity. Give the mentions separate ids or names, or correct the external id that is wrong. Do not drop the external id to make the write pass.",
   unknown_reference:
     "An entity or relation id in the input does not exist in the active namespace. Correct the referenced id or namespace, or create the referenced object first when supported by the facts.",
   relation_certified:
