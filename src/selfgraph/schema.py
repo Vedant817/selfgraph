@@ -722,10 +722,11 @@ def validate_against_schema(
     type_of_id: dict[str, EntityType] = {}
     raw_type_of_id: dict[str, str] = dict(graph_types or {})
     for eid, etype in raw_type_of_id.items():
-        if etype in entities:
-            type_of_id[eid] = entities[etype]
+        matched = entities.get(canonical_entity_type(etype, schema))
+        if matched is not None:
+            type_of_id[eid] = matched
     for ent in facts.entities:
-        matched = entities.get(ent.type)
+        matched = entities.get(canonical_entity_type(ent.type, schema))
         ref = eid = ent.id or entity_id(ent.type, ent.name)
         raw_type_of_id[eid] = ent.type
         if matched is None:

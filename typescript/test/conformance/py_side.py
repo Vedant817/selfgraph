@@ -293,9 +293,23 @@ SCHEMA_CASES = [
         "entities": [{"id": "person:n", "type": "Person", "name": "N", "properties": {"age": None}}],
         "relations": [],
     },
+    {
+        "entities": [],
+        "relations": [
+            {"from_entity": "manager:stored", "type": "WORKS_AT", "to_entity": "org:o"},
+            {"from_entity": "user:stored", "type": "KNOWS", "to_entity": "manager:stored"},
+            {"from_entity": "company:lower", "type": "WORKS_AT", "to_entity": "org:o"},
+        ],
+    },
 ]
 
-GRAPH_TYPES = {"company:stored": "Company", "org:o": "org"}
+GRAPH_TYPES = {
+    "company:stored": "Company",
+    "org:o": "org",
+    "manager:stored": "manager",
+    "user:stored": "USER",
+    "company:lower": "company",
+}
 
 OWN_KEY_SPEC = {
     "entities": [
