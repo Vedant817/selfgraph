@@ -921,29 +921,35 @@ function tableMapping(language: string, node: Node, text: Text, name: string, ow
   }
   const annotations = namedChildren(node).filter((c) => ["modifiers", "attribute_list"].includes(c.type));
   let fallback = false;
+  let entity: Node | null = null;
   for (const group of annotations) {
     for (const child of namedChildren(group)) {
       const raw = text.node(child);
       if (language === "java") {
         candidates.push([child, `@Table\\s*\\(\\s*name\\s*=\\s*${literal}\\s*\\)`, "mapped"]);
-        fallback ||= ["@Entity", "@Entity()"].includes(raw);
+        if (["@Entity", "@Entity()"].includes(raw)) {
+          fallback = true;
+          entity = child;
+        }
       } else if (language === "c_sharp") {
         candidates.push([child, `Table\\s*\\(\\s*${literal}\\s*\\)`, "mapped"]);
       }
     }
   }
-  const found: [string, string][] = [];
+  const found: [string, string, Node][] = [];
   for (const [c, pattern, mode] of candidates) {
     const match = new RegExp(`^${pattern}$`).exec(text.node(c).trim());
-    if (match !== null) found.push([match[2]!, mode]);
+    if (match !== null) found.push([match[2]!, mode, c]);
   }
   const declared = candidates.filter(([c]) =>
-    /^(?:__tablename__|db_table|static\s+tableName|self\.table_name|@Table|Table)\b/.test(text.node(c).trim()),
+    /^(?:__tablename__|db_table|static\s+tableName|self\.table_name|@Table|Table)(?![\p{L}\p{N}_])/u.test(
+      text.node(c).trim(),
+    ),
   ).length;
   if (found.length === 1 && declared === 1)
-    return { kind: "mapping", name: found[0]![0], value: found[0]![1], span: text.span(node), owner };
-  if (fallback && found.length === 0 && !candidates.some(([c]) => text.node(c).startsWith("@Table"))) {
-    return { kind: "mapping", name, value: "mapped", span: text.span(node), owner };
+    return { kind: "mapping", name: found[0]![0], value: found[0]![1], span: text.span(found[0]![2]), owner };
+  if (fallback && found.length === 0 && !candidates.some(([c]) => /^@(?:\w+\.)*Table\b/.test(text.node(c)))) {
+    return { kind: "mapping", name, value: "mapped", span: text.span(entity ?? node), owner };
   }
   return null;
 }

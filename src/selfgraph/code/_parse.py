@@ -756,30 +756,33 @@ def _table(node: Any, text: _Text, model: FileModel) -> Binding | None:
             candidates.append((child, r"self\.table_name\s*=\s*" + literal, "record"))
     annotations = [c for c in node.named_children if c.type in ("modifiers", "attribute_list")]
     default = False
+    entity = None
     for group in annotations:
         for child in group.named_children:
             raw = text.node(child)
             if language == "java":
                 candidates.append((child, r"@Table\s*\(\s*name\s*=\s*" + literal + r"\s*\)", "mapped"))
-                default |= raw in ("@Entity", "@Entity()")
+                if raw in ("@Entity", "@Entity()"):
+                    default, entity = True, child
             elif language == "c_sharp":
                 candidates.append((child, r"Table\s*\(\s*" + literal + r"\s*\)", "mapped"))
     found = [
-        (m.group(2), mode) for c, pattern, mode in candidates if (m := re.fullmatch(pattern, text.node(c).strip()))
+        (m.group(2), mode, c) for c, pattern, mode in candidates if (m := re.fullmatch(pattern, text.node(c).strip()))
     ]
     declared = sum(
         bool(
             re.match(
-                r"^(?:__tablename__|db_table|static\s+tableName|self\.table_name|@Table|Table)\b", text.node(c).strip()
+                r"^(?:__tablename__|db_table|static\s+tableName|self\.table_name|@Table|Table)(?!\w)",
+                text.node(c).strip(),
             )
         )
         for c, _, _ in candidates
     )
     if len(found) == 1 and declared == 1:
-        table, mode = found[0]
-        return Binding("mapping", table, mode, text.span(node), owner)
-    if default and not found and not any(text.node(c).startswith("@Table") for c, _, _ in candidates):
-        return Binding("mapping", name, "mapped", text.span(node), owner)
+        table, mode, child = found[0]
+        return Binding("mapping", table, mode, text.span(child), owner)
+    if default and not found and not any(re.match(r"@(?:\w+\.)*Table\b", text.node(c)) for c, _, _ in candidates):
+        return Binding("mapping", name, "mapped", text.span(entity) if entity is not None else text.span(node), owner)
     return None
 
 

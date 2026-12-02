@@ -1,9 +1,10 @@
 from models import Account as A
-from models import Entry, Plain
+from models import Entry, Plain, Shadow
 
 
 def read():
     A.query.all()
+    Shadow.objects.all()
     Entry.objects.filter(active=True)
     A.query.update(active=True)
     Entry.objects.create()

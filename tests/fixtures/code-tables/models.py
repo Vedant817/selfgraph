@@ -29,6 +29,13 @@ class Conflicting:
     __tablename__ = choose_name()
 
 
+class Shadow:
+    objects = object()
+
+    class Meta:
+        db_table = "shadows"
+
+
 app = object()
 
 

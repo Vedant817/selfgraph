@@ -970,6 +970,26 @@ class Resolver {
   }
 
   /**
+   * Whether a type or one of its bases assigns the attribute, overriding a declared table access.
+   *
+   * @param cls (Sym): the type.
+   * @param name (string): the attribute name.
+   * @return (boolean): whether the attribute is assigned on the type or a base.
+   */
+  assigned(cls: Sym, name: string): boolean {
+    const seen: Sym[] = [];
+    const pending = [cls];
+    while (pending.length && seen.length < 64) {
+      const current = pending.shift()!;
+      if (seen.includes(current)) continue;
+      seen.push(current);
+      if (current.fields.has(name)) return true;
+      pending.push(...this.basesOf(current).map((base) => base[0]));
+    }
+    return false;
+  }
+
+  /**
    * The type an attribute of a class holds, through its bases.
    *
    * @param cls (Sym): the class.
@@ -1304,7 +1324,7 @@ class Resolver {
         type: "MAPS",
         to_id: `table:${sym.id.slice(sym.id.indexOf(":") + 1)}`,
         span: b.span,
-        excerpt: sym.decl.excerpt,
+        excerpt: sym.file.slice(b.span.start, b.span.end),
         resolution: "declaration",
       });
     for (const f of this.files) {
@@ -1341,7 +1361,8 @@ class Resolver {
           const receiver = this.receiver(f, call.span.start, manager ? segs.slice(0, -2) : segs.slice(0, -1), 0);
           const sym = receiver !== null && ["obj", "type"].includes(receiver[0]) ? (receiver[1] as Sym) : null;
           const mapping = sym === null ? undefined : mappings.get(sym);
-          if (mapping !== undefined && sym !== null && this.find(sym, manager || segs.at(-1)!) === null) {
+          const attr = manager || segs.at(-1)!;
+          if (mapping !== undefined && sym !== null && this.find(sym, attr) === null && !this.assigned(sym, attr)) {
             const mode = mapping.value;
             const reads: Record<string, string[]> = {
               query: ["all", "first", "get", "filter", "filter_by", "count"],

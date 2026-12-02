@@ -57,6 +57,7 @@ import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
 import {
   DIRECTIONS,
   IMPACT_DEFAULTS,
+  KINDS,
   MAX_DEPTH,
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
@@ -1498,6 +1499,41 @@ export function buildParser(): Command<[], GlobalOptions> {
     .argument("<ANSWER_FILE>", "the answer text file, or - for stdin")
     .requiredOption("--evidence <file>", "the JSON that retrieve --numbered printed")
     .action((file, o) => writeOut(`${dumps(checkCitations(readText(file), readJson(o.evidence)))}\n`));
+  program
+    .command("search <query...>")
+    .description("rank the entities and passages matching a query; unquoted words join")
+    .option("--type <type>", "keep only entities of this type (repeatable)", collect, [])
+    .addOption(
+      new Option("--kind <kind>", "return only entities or only passages")
+        .choices(KINDS)
+        .argParser(choiceArg("--kind", KINDS)),
+    )
+    .option("--k <n>", "most hits", intArg("--k"), RETRIEVE_DEFAULTS.k)
+    .addOption(
+      new Option("--seeds <tier>", "seeding tier (default: the level's)")
+        .choices(SEED_TIERS)
+        .argParser(choiceArg("--seeds", SEED_TIERS)),
+    )
+    .addOption(
+      new Option("--rerank <tier>", "reranking tier (default: the level's)")
+        .choices(RERANK_TIERS)
+        .argParser(choiceArg("--rerank", RERANK_TIERS)),
+    )
+    .option("--as-of <iso>", `read the graph as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .action((words, o, cmd) =>
+      emit(cmd, (g) =>
+        g.search(words.join(" "), {
+          types: listOrNull(o.type),
+          kinds: o.kind ? [o.kind] : null,
+          k: o.k,
+          seeds: o.seeds,
+          rerank: o.rerank,
+          as_of: o.asOf,
+          known_at: o.knownAt,
+        }),
+      ),
+    );
   program
     .command("neighbors <id>")
     .description("list the entities within --depth hops of an entity, nearest first")

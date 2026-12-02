@@ -22,11 +22,12 @@ it("maps tables and exact accesses with evidence and retires stale edges", async
     "jobs",
     "notes",
     "records",
+    "shadows",
   ]);
   const maps = (await graph.relations.list({ type: "MAPS" })).items;
   const reads = (await graph.relations.list({ type: "READS" })).items;
   const writes = (await graph.relations.list({ type: "WRITES" })).items;
-  expect([maps.length, reads.length, writes.length]).toEqual([8, 6, 5]);
+  expect([maps.length, reads.length, writes.length]).toEqual([9, 6, 5]);
   expect(
     [...reads, ...writes].every(
       (r) =>

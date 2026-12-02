@@ -294,8 +294,8 @@ A table name change keeps that model's table id stable.
 
 Access edges require a function or method caller, an exact surface name and a
 receiver settled by the existing scope, import and type resolver. Shadowed or
-untyped receivers, unknown methods, chained query results and explicitly
-declared methods that replace a surface remain unlinked. Every access retains its
+untyped receivers, unknown methods, chained query results and a surface replaced
+by a declared method or a reassigned attribute remain unlinked. Every access retains its
 `CALL_SITE`. Mapping and access edges carry evidence and participate in normal
 source replacement and retirement. No database, query text, columns, joins,
 foreign keys or migration files are analyzed.

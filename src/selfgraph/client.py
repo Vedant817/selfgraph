@@ -14,7 +14,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
-from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, traced_method
+from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
@@ -514,6 +514,7 @@ class SelfGraph:
         """
         return check_citations(answer, evidence)
 
+    @traced_method("selfgraph.search", search_attributes)
     async def search(
         self,
         query: str,

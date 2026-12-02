@@ -22,11 +22,12 @@ def test_table_mappings_and_exact_accesses(tmp_path):
         "jobs",
         "notes",
         "records",
+        "shadows",
     ]
     maps = run(graph.relations.list(type="MAPS")).items
     reads = run(graph.relations.list(type="READS")).items
     writes = run(graph.relations.list(type="WRITES")).items
-    assert len(maps) == 8
+    assert len(maps) == 9
     assert len(reads) == 6
     assert len(writes) == 5
     assert all(r.from_entity.endswith((":read", ":use", ":list_accounts")) for r in reads + writes)

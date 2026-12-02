@@ -770,6 +770,25 @@ class _Resolver:
             pending.extend(base[0] for base in self._bases(current))
         return None
 
+    def _assigned(self, cls: _Sym, name: str) -> bool:
+        """Whether a type or one of its bases assigns the attribute, overriding a declared table access.
+
+        @param cls (_Sym): the type.
+        @param name (str): the attribute name.
+        @return (bool): whether the attribute is assigned on the type or a base.
+        """
+        seen: list[_Sym] = []
+        pending = [cls]
+        while pending and len(seen) < 64:
+            current = pending.pop(0)
+            if current in seen:
+                continue
+            seen.append(current)
+            if name in current.fields:
+                return True
+            pending.extend(base[0] for base in self._bases(current))
+        return False
+
     def _field(self, cls: _Sym, name: str, depth: int) -> tuple[str, Any] | None:
         """The type an attribute of a class holds, through its bases.
 
@@ -1072,6 +1091,7 @@ class _Resolver:
         out: list[ResolvedEdge] = []
         endpoints = {(r.id, r.method, tuple(r.path.split("/"))) for f in self.files for r in f.model.routes}
         for sym, b in mappings.items():
+            quote = sym.file.model.source.text[b.span.start : b.span.end]
             out.append(
                 ResolvedEdge(
                     sym.file.sid,
@@ -1079,7 +1099,7 @@ class _Resolver:
                     "MAPS",
                     "table:" + sym.id.split(":", 1)[1],
                     b.span,
-                    sym.decl.excerpt,
+                    quote,
                     "declaration",
                 )
             )
@@ -1106,7 +1126,8 @@ class _Resolver:
                     receiver = self._receiver(f, call.span.start, segs[:-2] if manager else segs[:-1], 0)
                     sym = receiver[1] if receiver is not None and receiver[0] in ("obj", "type") else None
                     mapping = mappings.get(sym)
-                    if mapping is not None and self._find(sym, manager or segs[-1]) is None:
+                    attr = manager or segs[-1]
+                    if mapping is not None and self._find(sym, attr) is None and not self._assigned(sym, attr):
                         mode = mapping.value
                         reads = {
                             "query": {"all", "first", "get", "filter", "filter_by", "count"},

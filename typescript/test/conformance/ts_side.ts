@@ -1308,6 +1308,7 @@ const CODE_PARSE_SOURCES = [
   "s = '\u{1f600}'\ndef caf\u00e9(x='\u{1f600}'):\t\x0c\r\n    return '\u738b'\r\nclass \u{1d453}: '\u{1f600}\u{1f600}'\n",
   `def long(a='${"\u{1f600}".repeat(600)}'):\n    return '${"\u00e9".repeat(2500)}'\n`,
   "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
+  'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
 ];
 const CODE_PARSE_FILES: [string, string][] = [
   [
@@ -2117,6 +2118,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["create_decision", { title: "t", steps: null }],
   ["neighbors", { entity_id: "t:a", depth: "2" }],
   ["find_path", { from_id: "t:a", to_id: "t:b", max_depth: true }],
+  ["search", { query: "x", k: 0 }],
   ["retrieve", { query: "x", k: 0 }],
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],

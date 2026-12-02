@@ -1152,6 +1152,7 @@ CODE_PARSE_SOURCES = [
     "s = '\U0001f600'\ndef caf\u00e9(x='\U0001f600'):\t\x0c\r\n    return '\u738b'\r\nclass \U0001d453: '\U0001f600\U0001f600'\n",
     "def long(a='" + "\U0001f600" * 600 + "'):\n    return '" + "\u00e9" * 2500 + "'\n",
     "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
+    'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
 ]
 CODE_PARSE_FILES = [
     (
@@ -1680,6 +1681,7 @@ MCP_ARGUMENT_CASES = [
     ["create_decision", {"title": "t", "steps": None}],
     ["neighbors", {"entity_id": "t:a", "depth": "2"}],
     ["find_path", {"from_id": "t:a", "to_id": "t:b", "max_depth": True}],
+    ["search", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],
