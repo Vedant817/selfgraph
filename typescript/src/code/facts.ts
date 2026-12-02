@@ -79,7 +79,8 @@ function moduleScope(language: string): string {
 }
 
 /**
- * Give every file, declaration, module reference, and call site of a project its "<type>:<path>[:<name>]" id.
+ * Give every file, declaration, module reference, call site, and endpoint of a project its "<type>:<path>[:<name>]"
+ * or "endpoint:<METHOD> <path>" id.
  *
  * @param project (ProjectModel): the parsed project; ids are set in place, and a later name that collides by case or spacing, in document or path order, gets a "#2" suffix.
  */
@@ -97,6 +98,11 @@ export function assignIds(project: ProjectModel): void {
   const modules = [...pairs.entries()].sort(([, a], [, b]) => comparePy(a[0], b[0]) || comparePy(a[1], b[1]));
   const moduleIds = unique(modules.map(([, [scope, name]]) => `module:${scope}:${name}`));
   const moduleId = new Map(modules.map(([key], i) => [key, moduleIds[i]!]));
+  const routes = new Map<string, [string, string]>();
+  for (const f of project.files) for (const r of f.routes) routes.set(`${r.method}\u0000${r.path}`, [r.method, r.path]);
+  const endpoints = [...routes.entries()].sort(([, a], [, b]) => comparePy(a[0], b[0]) || comparePy(a[1], b[1]));
+  const endpointIds = unique(endpoints.map(([, [method, path]]) => `endpoint:${method} ${path}`));
+  const endpointId = new Map(endpoints.map(([key], i) => [key, endpointIds[i]!]));
   for (const model of project.files) {
     const path = model.source.source_id;
     const declIds = unique(
@@ -111,6 +117,7 @@ export function assignIds(project: ProjectModel): void {
     const ids = unique(callees.map((callee) => `callsite:${path}:${callee}`));
     const callIds = new Map(callees.map((callee, i) => [callee, ids[i]!]));
     for (const call of model.calls) call.id = callIds.get(call.callee)!;
+    for (const route of model.routes) route.id = endpointId.get(`${route.method}\u0000${route.path}`)!;
   }
 }
 
@@ -203,6 +210,17 @@ export function fileFacts(model: FileModel, edges: ResolvedEdge[]): FileFacts {
     }
     const caller = call.caller === null ? model.id : model.declarations[call.caller]!.id;
     relate(caller, "CALL_SITE", call.id, call.span, call.excerpt, true);
+  }
+  for (const route of model.routes) {
+    if (!seen.has(route.id)) {
+      seen.add(route.id);
+      entities.push({
+        id: route.id,
+        type: "Endpoint",
+        name: `${route.method} ${route.path}`,
+        properties: { method: route.method, path: route.path },
+      });
+    }
   }
   for (const edge of edges) relate(edge.from_id, edge.type, edge.to_id, edge.span, edge.excerpt, true, edge.resolution);
   const facts: FileFacts = { entities, relations: [...relations.values()] };

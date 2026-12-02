@@ -1407,6 +1407,7 @@ export async function codeFacts(): Promise<FileFacts[]> {
 
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));
 export const RESOLVE_FIXTURE = `${CODE_FIXTURE}-resolve`;
+export const ENDPOINTS_FIXTURE = `${CODE_FIXTURE}-endpoints`;
 
 /**
  * Index a code fixture twice and read back both results, the languages, every entity, and every relation with evidence.

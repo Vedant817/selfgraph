@@ -1,0 +1,71 @@
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import { assignIds, fileFacts } from "../src/code/facts.js";
+import type { ProjectModel } from "../src/code/model.js";
+import { available, parseFile } from "../src/code/parse.js";
+import { resolve } from "../src/code/resolve.js";
+import { freshGraphs, KUZU_SPEC } from "./helpers.js";
+
+const ENDPOINTS = fileURLToPath(new URL("../../tests/fixtures/code-endpoints", import.meta.url));
+const EXPOSED = [
+  "function:py/users.py:user endpoint:get-/users/{user_id} ",
+  "function:py/users.py:user endpoint:put-/users/{user_id} ",
+  "function:py/users.py:health endpoint:get-/health ",
+  "function:py/items.py:read_item endpoint:get-/items/{item_id} ",
+  "method:py/items.py:admin.remove endpoint:delete-/items/{item_id} ",
+  "function:ts/server.ts:getuser endpoint:get-/users/{id} scope",
+  "function:ts/orders.ts:listorders endpoint:post-/orders import",
+  "file:ts/server.ts endpoint:patch-/users/{id} ",
+  "method:java/accountcontroller.java:accountcontroller.get endpoint:get-/api/accounts/{id} ",
+  "method:java/accountcontroller.java:accountcontroller.create endpoint:post-/api/accounts ",
+  "method:java/accountcontroller.java:accountcontroller.search endpoint:get-/api/accounts/search ",
+  "method:java/accountcontroller.java:accountcontroller.search endpoint:post-/api/accounts/search ",
+  "function:go/main.go:health endpoint:any-/health scope",
+  "method:go/main.go:server.getitem endpoint:get-/items/{id} member",
+  "function:go/main.go:health endpoint:post-/orders/{id} scope",
+  "function:go/main.go:health endpoint:put-/orders/{id} scope",
+];
+
+describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
+  const open = freshGraphs(KUZU_SPEC, "code_endpoints");
+
+  it("exposes route handlers through endpoints with templated paths", async () => {
+    const g = open();
+    await g.code.index(ENDPOINTS);
+    const exposed: string[] = [];
+    for await (const r of g.relations.iterate({ type: "EXPOSES" })) {
+      exposed.push(`${r.from_entity} ${r.to_entity} ${r.properties.resolution ?? ""}`);
+    }
+    expect(exposed.sort()).toEqual([...EXPOSED].sort());
+    const endpoints = new Map<string, unknown[]>();
+    for await (const e of g.entities.iterate({ type: "Endpoint" })) endpoints.set(e.id, [e.name, e.properties]);
+    expect(endpoints.size).toBe(16);
+    expect(endpoints.get("endpoint:get-/users/{user_id}")).toEqual([
+      "GET /users/{user_id}",
+      { method: "GET", path: "/users/{user_id}" },
+    ]);
+    expect(endpoints.get("endpoint:any-/health")).toEqual(["ANY /health", { method: "ANY", path: "/health" }]);
+    const skipped = ["dynamic", "hidden", "cached", "prefix", "/x"];
+    expect([...endpoints.keys()].filter((id) => skipped.some((word) => id.includes(word)))).toEqual([]);
+  });
+
+  it("quotes the registration line as route evidence that slices back out of the text", async () => {
+    const text =
+      "s = '\u{1f600}'\n\nclass Api:\n    @app.route('/café/<name>', methods=('POST',))  \n    def post(self):\n        pass\n";
+    const model = await parseFile({ root: 0, path: "api.py", source_id: "api.py", language: "python", text });
+    const project: ProjectModel = { roots: ["/r"], names: ["r"], files: [model] };
+    assignIds(project);
+    const facts = fileFacts(model, resolve(project));
+    const [exposes] = facts.relations.filter((r) => r.type === "EXPOSES");
+    expect([exposes!.from_entity, exposes!.to_entity]).toEqual([
+      "method:api.py:api.post",
+      "endpoint:post-/café/{name}",
+    ]);
+    const [evidence] = exposes!.evidence;
+    expect(evidence!.quote).toBe("@app.route('/café/<name>', methods=('POST',))");
+    expect([...text].slice(evidence!.start_offset, evidence!.end_offset).join("")).toBe(evidence!.quote);
+    expect(exposes!.properties).toEqual({ lines: [4] });
+  });
+});

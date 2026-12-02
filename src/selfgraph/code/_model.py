@@ -10,6 +10,7 @@ __all__ = [
     "ModuleRef",
     "CallSite",
     "Binding",
+    "Route",
     "SourceFile",
     "FileModel",
     "ProjectModel",
@@ -69,6 +70,17 @@ class Binding:
 
 
 @dataclass
+class Route:
+    method: str
+    path: str
+    handler: str
+    at: int
+    span: Span
+    excerpt: str
+    id: str = ""
+
+
+@dataclass
 class SourceFile:
     root: int
     path: str
@@ -86,6 +98,7 @@ class FileModel:
     calls: list[CallSite] = field(default_factory=list)
     bindings: list[Binding] = field(default_factory=list)
     scopes: list[tuple[int, int]] = field(default_factory=list)
+    routes: list[Route] = field(default_factory=list)
     notices: list[CodeNotice] = field(default_factory=list)
     id: str = ""
 

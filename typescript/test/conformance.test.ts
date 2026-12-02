@@ -19,6 +19,7 @@ import {
   cutDecisionDeletes,
   cutDecisionUpdates,
   dump,
+  ENDPOINTS_FIXTURE,
   exitCodes,
   kuzuOpenErrors,
   kuzuParamErrors,
@@ -57,6 +58,7 @@ function py(
     | "code_facts"
     | "code"
     | "code_resolve"
+    | "code_endpoints"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -292,6 +294,14 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       "function:app/a.py:go#2",
     ]);
     expect(result).toEqual(py("code_facts", "-", "-"));
+  });
+
+  it.skipIf(!live.get("kuzu"))("kuzu: both languages link routes to their handlers alike", async () => {
+    const fromTs = (await ts("kuzu", uniqueNs("conf_endpoints_ts"), (g) => codeGraph(g, ENDPOINTS_FIXTURE))) as {
+      relations: [string, string, string, string][];
+    };
+    expect(fromTs).toEqual(py("code_endpoints", "kuzu", uniqueNs("conf_endpoints_py")));
+    expect(fromTs.relations.filter((r) => r[2] === "EXPOSES").length).toBe(16);
   });
 
   it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {

@@ -28,3 +28,12 @@
 (import_from_statement module_name: (_) @import.module
   name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @local.definition.import))
 (import_from_statement module_name: (_) @import.module (wildcard_import) @import.star)
+
+((decorated_definition
+  (decorator (call function: (attribute attribute: (identifier) @route.verb) arguments: (argument_list . (string) @route.path)))
+  definition: (function_definition) @route.handler)
+  (#any-of? @route.verb "get" "post" "put" "patch" "delete" "route"))
+((decorator (call function: (attribute attribute: (identifier) @route.verb)
+  arguments: (argument_list (keyword_argument name: (identifier) @_methods value: (_) @route.methods))))
+  (#eq? @route.verb "route")
+  (#eq? @_methods "methods"))

@@ -1249,7 +1249,7 @@ class Resolver {
   }
 
   /**
-   * Resolve every import, base, and call of the project.
+   * Resolve every import, base, call, and route handler of the project.
    *
    * @return (ResolvedEdge[]): the edges, file by file in path order, each in document order.
    */
@@ -1311,6 +1311,20 @@ class Resolver {
           to_id: target.id,
           span: call.span,
           excerpt: call.excerpt,
+          resolution: how,
+        });
+      }
+      for (const route of model.routes) {
+        const found = route.handler ? this.resolveCall(f, route.at, route.handler) : null;
+        const how = found !== null && FUNC_KINDS.has(found[0].kind) ? found[1] : "";
+        const handler = found !== null && how ? found[0] : this.declAt(f, route.at);
+        out.push({
+          source_id: f.sid,
+          from_id: handler !== null ? handler.id : model.id,
+          type: "EXPOSES",
+          to_id: route.id,
+          span: route.span,
+          excerpt: route.excerpt,
           resolution: how,
         });
       }

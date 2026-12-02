@@ -13,6 +13,15 @@
   },
   "method_owners": ["class", "interface", "struct", "enum"],
   "excerpts": {"declaration": 2400, "call": 1200, "import": 1200, "signature": 500, "callee": 200},
+  "http": {
+    "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+    "verbs": {
+      "get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE", "route": "GET",
+      "GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT", "PatchMapping": "PATCH", "DeleteMapping": "DELETE",
+      "RequestMapping": "ANY", "HandleFunc": "ANY", "Handle": "ANY"
+    },
+    "slash": ["java"]
+  },
   "languages": [
     {
       "id": "typescript",

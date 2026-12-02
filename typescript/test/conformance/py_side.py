@@ -1204,7 +1204,7 @@ def code_parse():
     """Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
-        bindings, scopes, and notices.
+        bindings, scopes, routes, and notices.
     """
     from dataclasses import asdict
 
@@ -1220,6 +1220,7 @@ def code_parse():
                 "calls": [asdict(c) for c in f.calls],
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
+                "routes": [asdict(r) for r in f.routes],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }
@@ -1257,6 +1258,7 @@ def code_facts():
 
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
 RESOLVE_FIXTURE = CODE_FIXTURE + "-resolve"
+ENDPOINTS_FIXTURE = CODE_FIXTURE + "-endpoints"
 
 
 async def code_graph(graph, fixture=CODE_FIXTURE):
@@ -5011,6 +5013,8 @@ async def main():
             result = await code_graph(graph)
         elif cmd == "code_resolve":
             result = await code_graph(graph, RESOLVE_FIXTURE)
+        elif cmd == "code_endpoints":
+            result = await code_graph(graph, ENDPOINTS_FIXTURE)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:

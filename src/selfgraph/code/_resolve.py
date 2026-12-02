@@ -1034,7 +1034,7 @@ class _Resolver:
         return self._final(f, self._receiver(f, offset, segs[:-1], depth + 1), segs[-1], how)
 
     def edges(self) -> list[ResolvedEdge]:
-        """Resolve every import, base, and call of the project.
+        """Resolve every import, base, call, and route handler of the project.
 
         @return (list[ResolvedEdge]): the edges, file by file in path order, each in document order.
         """
@@ -1072,6 +1072,12 @@ class _Resolver:
                 rtype = "CONSTRUCTS" if target.kind in TYPE_KINDS else "CALLS"
                 caller = model.declarations[call.caller].id if call.caller is not None else model.id
                 out.append(ResolvedEdge(f.sid, caller, rtype, target.id, call.span, call.excerpt, how))
+            for route in model.routes:
+                found = self._resolve(f, route.at, route.handler) if route.handler else None
+                how = found[1] if found is not None and found[0].kind in FUNC_KINDS else ""
+                handler = found[0] if found is not None and how else self._decl_at(f, route.at)
+                source = handler.id if handler is not None else model.id
+                out.append(ResolvedEdge(f.sid, source, "EXPOSES", route.id, route.span, route.excerpt, how))
         return out
 
 

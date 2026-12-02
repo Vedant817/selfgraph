@@ -25,3 +25,7 @@
 ((variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @import.name)
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string (string_fragment) @import.module))))
   (#eq? @_require "require"))
+((call_expression function: (member_expression object: (identifier) @_app property: (property_identifier) @route.verb)
+  arguments: (arguments . (string) @route.path (_) @route.handler .))
+  (#any-of? @_app "app" "router")
+  (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
