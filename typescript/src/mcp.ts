@@ -395,15 +395,16 @@ export const TOOLS: Tool[] = [
       "each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. A route " +
       "registered with a literal path links its handler to an Endpoint with EXPOSES, and a client call to a literal " +
       "URL links its caller to the one Endpoint it matches with REQUESTS. paths are " +
-      "directories inside the server's working directory (default: the working directory itself); nothing outside " +
-      "it is read, and the project is never run or built. Unchanged files cost no write. languages limits the run " +
-      "to these language ids. remove_missing retires the files indexed before that this run did not index. Returns " +
-      "counts by status, the files that changed, and the skipped files and notices.",
-    input: { paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
+      "directories inside the server's working directory (default: the working directory itself) or remote git " +
+      "URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside the working " +
+      "directory is read, and the project is never run or built. Unchanged files cost no write. languages limits " +
+      "the run to these language ids. remove_missing retires the files indexed before that this run did not index. " +
+      "Returns counts by status, the files that changed, and the skipped files and notices.",
+    input: { ref: z.string().nullish(), paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
     run: async (g, a) => {
       const roots = codeRoots(a.paths);
       return codeSummary(
-        surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing })),
+        surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing, ref: a.ref })),
       );
     },
   }),

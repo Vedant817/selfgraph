@@ -770,6 +770,25 @@ class _Resolver:
             pending.extend(base[0] for base in self._bases(current))
         return None
 
+    def _assigned(self, cls: _Sym, name: str) -> bool:
+        """Whether a type or one of its bases assigns the attribute, overriding a declared table access.
+
+        @param cls (_Sym): the type.
+        @param name (str): the attribute name.
+        @return (bool): whether the attribute is assigned on the type or a base.
+        """
+        seen: list[_Sym] = []
+        pending = [cls]
+        while pending and len(seen) < 64:
+            current = pending.pop(0)
+            if current in seen:
+                continue
+            seen.append(current)
+            if name in current.fields:
+                return True
+            pending.extend(base[0] for base in self._bases(current))
+        return False
+
     def _field(self, cls: _Sym, name: str, depth: int) -> tuple[str, Any] | None:
         """The type an attribute of a class holds, through its bases.
 
@@ -1063,8 +1082,27 @@ class _Resolver:
                     heritage.setdefault(f.sid, []).append(
                         ResolvedEdge(f.sid, sym.id, rtype, base.id, b.span, quote, how)
                     )
+        mappings = {
+            f.syms[b.owner]: b
+            for f in self.files
+            for b in f.model.bindings
+            if b.kind == "mapping" and b.owner is not None
+        }
         out: list[ResolvedEdge] = []
         endpoints = {(r.id, r.method, tuple(r.path.split("/"))) for f in self.files for r in f.model.routes}
+        for sym, b in mappings.items():
+            quote = sym.file.model.source.text[b.span.start : b.span.end]
+            out.append(
+                ResolvedEdge(
+                    sym.file.sid,
+                    sym.id,
+                    "MAPS",
+                    "table:" + sym.id.split(":", 1)[1],
+                    b.span,
+                    quote,
+                    "declaration",
+                )
+            )
         for f in self.files:
             model = f.model
             reexports = {b.span.start for b in model.bindings if b.kind == "reexport"}
@@ -1082,6 +1120,59 @@ class _Resolver:
                         out.append(ResolvedEdge(f.sid, model.id, rtype, target.model.id, ref.span, ref.excerpt, "path"))
             out.extend(heritage.get(f.sid, []))
             for call in model.calls:
+                segs = self._segments(f, call.callee) if mappings else []
+                if len(segs) >= 2 and call.caller is not None and model.declarations[call.caller].kind in FUNC_KINDS:
+                    manager = segs[-2] if len(segs) >= 3 and segs[-2] in ("objects", "query") else ""
+                    receiver = self._receiver(f, call.span.start, segs[:-2] if manager else segs[:-1], 0)
+                    sym = receiver[1] if receiver is not None and receiver[0] in ("obj", "type") else None
+                    mapping = mappings.get(sym)
+                    attr = manager or segs[-1]
+                    if mapping is not None and self._find(sym, attr) is None and not self._assigned(sym, attr):
+                        mode = mapping.value
+                        reads = {
+                            "query": {"all", "first", "get", "filter", "filter_by", "count"},
+                            "objects": {"all", "get", "filter", "exclude", "count", "first"},
+                            "static": {"findAll", "findOne", "findByPk", "count"},
+                            "record": {"find", "find_by", "where", "all", "count"},
+                        }
+                        writes = {
+                            "query": {"update", "delete"},
+                            "objects": {"create", "update", "get_or_create", "update_or_create"},
+                            "static": {"create", "update", "destroy"},
+                            "record": {"create", "update", "destroy", "delete"},
+                        }
+                        allowed = (
+                            manager == mode and (mode != "objects" or receiver[0] == "type")
+                            if mode in ("objects", "query")
+                            else not manager and receiver[0] == "type"
+                        )
+                        rtype = (
+                            "READS"
+                            if allowed and segs[-1] in reads.get(mode, set())
+                            else "WRITES"
+                            if allowed and segs[-1] in writes.get(mode, set())
+                            else ""
+                        )
+                        if (
+                            not manager
+                            and receiver[0] == "obj"
+                            and mode in ("objects", "record")
+                            and segs[-1] in ({"save", "delete"} if mode == "objects" else {"save", "delete", "destroy"})
+                        ):
+                            rtype = "WRITES"
+                        if rtype:
+                            caller = model.declarations[call.caller].id
+                            out.append(
+                                ResolvedEdge(
+                                    f.sid,
+                                    caller,
+                                    rtype,
+                                    "table:" + sym.id.split(":", 1)[1],
+                                    call.span,
+                                    call.excerpt,
+                                    "member",
+                                )
+                            )
                 found = self._resolve(f, call.span.start, call.callee)
                 if found is None or found[0].kind == "namespace":
                     continue

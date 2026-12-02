@@ -222,6 +222,17 @@ export function fileFacts(model: FileModel, edges: ResolvedEdge[]): FileFacts {
       });
     }
   }
+  for (const binding of model.bindings) {
+    if (binding.kind === "mapping" && binding.owner !== null) {
+      const decl = model.declarations[binding.owner]!;
+      entities.push({
+        id: `table:${decl.id.slice(decl.id.indexOf(":") + 1)}`,
+        type: "Table",
+        name: binding.name,
+        properties: { path, language },
+      });
+    }
+  }
   for (const edge of edges) relate(edge.from_id, edge.type, edge.to_id, edge.span, edge.excerpt, true, edge.resolution);
   const facts: FileFacts = { entities, relations: [...relations.values()] };
   const digest = { text: contentHash(utf8(source.text)), facts };

@@ -1,0 +1,194 @@
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from helpers import fresh_graph, run
+
+from selfgraph import ValidationError
+from selfgraph.code._remote import prepared_roots
+from selfgraph.runtime import code_roots
+
+
+def git(root, *args):
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.test", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repository(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "sample.git"
+    root.mkdir()
+    git(root, "init", "-b", "main")
+    (root / "app.py").write_text("def first():\n    return 1\n")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "First")
+    sha = git(root, "rev-parse", "HEAD")
+    git(root, "tag", "v1")
+    git(root, "branch", "old")
+    (root / "app.py").write_text("def second():\n    return 2\n")
+    git(root, "commit", "-am", "Second")
+    return root, sha
+
+
+@pytest.mark.parametrize("ref", [None, "old", "v1", "sha"])
+def test_remote_index_uses_requested_ref_and_stable_ids(repository, ref):
+    root, sha = repository
+    graph = fresh_graph("remote-ref")
+    actual = sha if ref == "sha" else ref
+    first = run(graph.code.index(root.as_uri(), ref=actual))
+    second = run(graph.code.index(root.as_uri(), ref=actual))
+    assert first.roots == ["sample"]
+    assert [(f.path, f.status) for f in first.files] == [("sample/app.py", "added")]
+    assert second.files[0].status == "unchanged"
+    name = "second" if ref is None else "first"
+    assert run(graph.entities.get(f"function:sample/app.py:{name}")).name == name
+
+
+def test_remote_checkout_is_shallow_and_cleaned_on_success_and_error(repository):
+    root, _ = repository
+
+    async def exercise():
+        for fail in (False, True):
+            paths = []
+            try:
+                async with prepared_roots([root.as_uri()], "v1") as (paths, names):
+                    assert names[paths[0]] == "sample"
+                    assert git(paths[0], "rev-list", "--count", "HEAD") == "1"
+                    assert git(paths[0], "rev-parse", "--is-shallow-repository") == "true"
+                    if fail:
+                        raise RuntimeError("index failed")
+            except RuntimeError:
+                assert fail
+            assert paths and not Path(paths[0]).exists()
+
+    run(exercise())
+
+
+def test_remote_fetch_failures_are_coded_and_do_not_leak_credentials(repository, monkeypatch):
+    root, _ = repository
+    for url, ref in [(root.as_uri(), "missing"), ("https://user:secret@example.test/repo.git", "main")]:
+        if url.startswith("https"):
+            monkeypatch.setenv("PATH", "")
+        with pytest.raises(ValidationError) as caught:
+            run(fresh_graph("remote-error").code.index(url, ref=ref))
+        assert caught.value.code == "invalid_argument"
+        assert caught.value.field == "roots"
+        assert "install git" in str(caught.value)
+        assert "secret" not in str(caught.value)
+        assert caught.value.__cause__ is None
+
+
+def test_remote_mcp_roots_preserve_urls_and_local_containment(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    url = "https://example.test/org/sample.git"
+    assert code_roots([url]) == [url]
+    assert code_roots(["."]) == [os.path.realpath(tmp_path)]
+    with pytest.raises(ValidationError):
+        code_roots([".."])
+    assert code_roots([url], "sync_folder") != [url]
+
+
+def test_ref_rejects_local_roots_and_invalid_values(repository):
+    root, _ = repository
+    for ref in ["main", "", "-bad", 1]:
+        with pytest.raises(ValidationError) as caught:
+            run(fresh_graph("remote-ref-error").code.index(str(root), ref=ref))
+        assert caught.value.field == "ref"
+
+
+def test_cli_and_mcp_forward_remote_refs_and_reject_remote_watch(repository, capsys):
+    from helpers import mcp_session
+
+    from selfgraph.cli import build_parser, dispatch
+
+    root, _ = repository
+    graph = fresh_graph("remote-cli")
+    args = build_parser().parse_args(["code", "index", root.as_uri(), "--ref", "v1"])
+    run(dispatch(graph, args))
+    assert "sample/app.py" in capsys.readouterr().out
+    assert run(graph.entities.get("function:sample/app.py:first")) is not None
+    args = build_parser().parse_args(["code", "index", root.as_uri(), "--watch"])
+    with pytest.raises(ValidationError, match="watch requires local code roots"):
+        run(dispatch(graph, args))
+    with mcp_session(prefix="remote-mcp") as server:
+        result = run(server.index_code(paths=[root.as_uri()], ref="v1"))
+        assert result["roots"] == ["sample"]
+        assert result["counts"]["added"] == 1
+        assert run(server.get_entity("function:sample/app.py:first"))["name"] == "first"
+
+
+def test_mcp_rejects_local_source_whose_git_points_outside(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside.git"
+    outside.mkdir()
+    git(outside, "init")
+    inside = work / "inside"
+    inside.mkdir()
+    (inside / ".git").write_text(f"gitdir: {outside}/.git\n")
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("git ran before containment"))
+    with pytest.raises(ValidationError, match="local code repository must resolve inside") as caught:
+        code_roots([inside.as_uri()])
+    assert (caught.value.code, caught.value.field) == ("invalid_argument", "roots")
+
+
+def test_remote_git_ignores_external_config_and_template_hooks(repository, tmp_path):
+    root, _ = repository
+    outside = tmp_path / "outside.git"
+    outside.mkdir()
+    git(outside, "init", "-b", "main")
+    (outside / "secret.py").write_text("leaked = 1\n")
+    git(outside, "add", ".")
+    git(outside, "commit", "-m", "Outside")
+    template = tmp_path / "template"
+    (template / "hooks").mkdir(parents=True)
+    sentinel = tmp_path / "hook-ran"
+    hook = template / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch {sentinel}\n")
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig"
+    config.write_text(
+        f'[url "{outside.as_uri()}"]\n\tinsteadOf = {root.as_uri()}\n[init]\n\ttemplateDir = {template}\n'
+    )
+    os.environ["GIT_CONFIG_GLOBAL"] = str(config)
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "0"
+
+    async def exercise():
+        async with prepared_roots([root.as_uri()], "v1") as (paths, _):
+            assert (Path(paths[0]) / "app.py").exists()
+            assert not (Path(paths[0]) / "secret.py").exists()
+            assert not sentinel.exists()
+
+    try:
+        run(exercise())
+    finally:
+        del os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"]
+
+
+def test_mcp_rejects_outside_file_sources_before_any_fetch(repository, monkeypatch):
+    from helpers import mcp_session
+
+    root, _ = repository
+    outside = root.parent / "outside.git"
+    outside.mkdir()
+    (root / "escape.git").symlink_to(outside, target_is_directory=True)
+    monkeypatch.chdir(root)
+    monkeypatch.chdir(outside)
+    assert run(fresh_graph("remote-boundary").code.index(root.as_uri())).files
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("git ran before containment"))
+    urls = [outside.as_uri(), "file:../outside.git", f"file:{root}/../outside.git", (root / "escape.git").as_uri()]
+    with mcp_session(prefix="remote-boundary-mcp") as server:
+        for url in urls:
+            with pytest.raises(ValidationError, match="local code repository must resolve inside") as error:
+                code_roots([root.as_uri(), url])
+            assert (error.value.code, error.value.field) == ("invalid_argument", "roots")
+            with pytest.raises(ValidationError, match="local code repository must resolve inside"):
+                run(server.index_code(paths=[root.as_uri(), url]))

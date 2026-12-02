@@ -8,8 +8,9 @@ file and a line. Read the graph back with the usual tools: `retrieve`,
 `neighbors`, `find_path`, `entities`, `relations`, and raw Cypher, and follow
 calls transitively with [`graph.code.impact`](#impact).
 
-The indexer reads files and nothing else. It never runs the project, installs its
-dependencies, starts a language server, or runs a build.
+The indexer parses source files without executing them. It never runs the
+project, installs its dependencies, starts a language server, or runs a build.
+Only an explicit remote URL root fetches a repository.
 
 ```bash
 pip install "selfgraph[code]"
@@ -37,10 +38,47 @@ namespace.
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `roots` | | One directory, or up to eight that form one graph. With several, each path starts with its root's directory name, so the roots need different names and must not overlap. |
+| `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
 | `remove_missing` | `True` | Retire the files indexed before that this run did not index. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
+
+## Remote repositories
+
+A root may be an `https://`, `http://`, `ssh://`, `git://`, or `file://` git URL,
+or an SSH path such as `git@example.test:team/app.git`.
+
+```python
+result = await graph.code.index("https://example.test/team/app.git", ref="v1")
+```
+
+```ts
+const result = await graph.code.index("https://example.test/team/app.git", { ref: "v1" });
+```
+
+On MCP, local repository URLs are resolved and checked against the server's
+working directory before any checkout or fetch. This includes `file://`,
+`file:/absolute/path`, and `file:relative/path` forms. Percent escapes are decoded
+and symbolic links are resolved on the source, so neither can bypass containment.
+Every source in the call is checked before the first checkout. An outside source
+raises `invalid_argument` with `field="roots"`. True network URLs and SSH paths
+remain remote. SDK and CLI calls may index file URLs outside their working directory.
+
+Only a URL root fetches. Local directories never access the network. Each remote
+run initializes a fresh temporary repository, fetches only the requested ref at
+depth 1, and checks it out without submodules. This works for branch names, tags,
+and commit SHAs. The temporary directory is removed after success or failure.
+The project is never run, built, or installed. Git must be installed; authentication
+uses the user's existing git configuration. There is no checkout cache.
+
+Remote source paths always start with the last URL path segment without `.git`,
+so `app.git` produces `app/src/main.py` even for a single root. Result `roots`
+uses that repository name rather than the temporary path or a credentialed URL.
+Multiple roots still require different directory names. Use a separate namespace
+per codebase, as with local indexing. Fetch and ref failures, including missing
+git, raise `invalid_argument` with `field="roots"` and a message suggesting what
+to check. Git output and URLs are omitted from errors.
 
 ## Languages
 
@@ -80,6 +118,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `File` | `file:<path>` | the path | `path`, `language`, `lines`, `digest` |
 | `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters) |
 | `Module` | `module:<language>:<name>` | the module as imported; a relative import is named by the path it leads to | `language`, `relative` |
+| `Table` | `table:<path>:<model qualified name>` | the mapped table name | `path`, `language` |
 | `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get` | `path`, `language` |
 | `Endpoint` | `endpoint:<METHOD> <path>` | the method and path, such as `GET /users/{id}` | `method`, `path` |
 
@@ -93,6 +132,8 @@ what the parser recovered, and each error line is reported as a notice.
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
+| `MAPS` | a recognized model class | its table | `lines`, `resolution` (`declaration`) |
+| `READS`, `WRITES` | a function or method | a table reached through a recognized model surface | `lines`, `resolution` (`member`) |
 | `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
 | `EXPOSES` | the handler of an HTTP route, see [Endpoints](#endpoints) | the endpoint | `lines`, and `resolution` for a handler passed by name |
 | `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines` |
@@ -269,6 +310,37 @@ when exactly one endpoint in the graph matches, so `GET /users/me` with both
 different methods, stays unlinked. A template literal with `${...}`, a
 concatenation, or a variable is never read as a URL.
 
+## Table mappings
+
+Table detection reads direct syntax declarations and literal names only. Both
+SDKs recognize these conventions:
+
+| Language | Declaration | Access surface |
+|----------|-------------|----------------|
+| Python | `__tablename__ = "accounts"` directly on a class | `Model.query.all`, `first`, `get`, `filter`, `filter_by`, `count` read; `update`, `delete` write |
+| Python | `class Meta` with `db_table = "accounts"` directly inside a class | `Model.objects.all`, `get`, `filter`, `exclude`, `count`, `first` read; `create`, `update`, `get_or_create`, `update_or_create` write; typed instances' `save`, `delete` write |
+| JavaScript, TypeScript, TSX | `static tableName = "accounts"` on a class | class `findAll`, `findOne`, `findByPk`, `count` read; `create`, `update`, `destroy` write |
+| Ruby | `self.table_name = "accounts"` in a class body | class `find`, `find_by`, `where`, `all`, `count` read; `create`, `update`, `destroy`, `delete` write; typed instances' `save`, `delete`, `destroy` write |
+| Java | `@Table(name = "accounts")`, or `@Entity` / `@Entity()` without a table annotation | mapping only; the latter uses the class name unchanged |
+| C# | `[Table("accounts")]` on a class | mapping only |
+
+A literal table name uses ASCII letters, digits, underscores and dots, starting
+with a letter or underscore. Conflicting declarations, dynamic expressions,
+getters and other conventions add nothing. Each model has its own table id,
+so models in different files are not assumed to share a physical database.
+A table name change keeps that model's table id stable.
+
+Access edges require a function or method caller, an exact surface name and a
+receiver settled by the existing scope, import and type resolver. Shadowed or
+untyped receivers, unknown methods, chained query results and a surface replaced
+by a declared method or a reassigned attribute remain unlinked. Every access retains its
+`CALL_SITE`. Mapping and access edges carry evidence and participate in normal
+source replacement and retirement. No database, query text, columns, joins,
+foreign keys or migration files are analyzed.
+
+Precision takes priority over recall. These conventions are separate from the
+call-resolution benchmark below; no table-access accuracy percentage is claimed.
+
 ## Accuracy
 
 [`benchmarks/code`](../benchmarks/code/README.md) compares the `CALLS` and
@@ -354,7 +426,7 @@ From the command line, `selfgraph code index DIR --watch` indexes again each tim
 a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
 writes git hooks that index again after each commit, merge, and checkout
 ([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
-index on directories inside the server's working directory ([MCP](mcp.md#indexing-code)).
+index on local directories inside the server's working directory or remote git URLs ([MCP](mcp.md#indexing-code)).
 
 ## Several roots
 

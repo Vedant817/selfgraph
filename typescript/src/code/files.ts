@@ -1,7 +1,7 @@
 import { constants, type Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, join, sep } from "node:path";
-import { ValidationError } from "../errors.js";
+import { maskUri, ValidationError } from "../errors.js";
 import { comparePy, isPlainObject, pyRepr } from "../internal/py.js";
 import { CODE_LIMITS, type CodeLimits, type CodeNotice, type CodeSkip } from "../models.js";
 import { checkOptions, requireInt, typeName } from "../validate.js";
@@ -62,10 +62,12 @@ export async function checkRoots(roots: string[]): Promise<[string[], string[]]>
     try {
       info = await lstat(root);
     } catch {
-      throw new ValidationError(`code root ${pyRepr(root)} does not exist`);
+      throw new ValidationError(`code root ${pyRepr(maskUri(root))} does not exist`);
     }
     if (info.isSymbolicLink() || !info.isDirectory()) {
-      throw new ValidationError(`code root ${pyRepr(root)} must be a directory, not a file or a symbolic link`);
+      throw new ValidationError(
+        `code root ${pyRepr(maskUri(root))} must be a directory, not a file or a symbolic link`,
+      );
     }
     real.push(await realpath(root));
   }
@@ -74,7 +76,9 @@ export async function checkRoots(roots: string[]): Promise<[string[], string[]]>
       const a = real[i]!;
       const b = real[j]!;
       if (i !== j && (a === b || a.startsWith(b.replace(/[\\/]+$/, "") + sep))) {
-        throw new ValidationError(`code roots must not overlap: ${pyRepr(roots[i])} and ${pyRepr(roots[j])}`);
+        throw new ValidationError(
+          `code roots must not overlap: ${pyRepr(maskUri(roots[i]!))} and ${pyRepr(maskUri(roots[j]!))}`,
+        );
       }
     }
   }

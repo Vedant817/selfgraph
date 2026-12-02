@@ -27,9 +27,11 @@ import { checkRoots, limitsOf, walk } from "./files.js";
 import { LANGUAGES } from "./languages.js";
 import type { FileModel, ResolvedEdge } from "./model.js";
 import { available, parseFile } from "./parse.js";
+import { withRoots } from "./remote.js";
 import { CONFIG_FILES, resolve } from "./resolve.js";
 
 export interface CodeIndexOptions {
+  ref?: string | null;
   languages?: readonly string[] | null;
   ignore?: readonly string[] | null;
   limits?: Partial<CodeLimits> | null;
@@ -37,7 +39,13 @@ export interface CodeIndexOptions {
 }
 
 const CONFIG_BYTES = 262_144;
-const INDEX_KEYS = keysOf<CodeIndexOptions>({ languages: true, ignore: true, limits: true, remove_missing: true });
+const INDEX_KEYS = keysOf<CodeIndexOptions>({
+  ref: true,
+  languages: true,
+  ignore: true,
+  limits: true,
+  remove_missing: true,
+});
 
 /**
  * Validate an optional list of strings.
@@ -105,15 +113,22 @@ export class Code {
    *
    * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots). A file whose facts and text are unchanged since the last run costs no write. A changed file replaces its source, so what it no longer states is retired. The project is never run, built, or installed.
    *
-   * @param roots (string | readonly string[]): one directory, or up to eight that form one graph.
-   * @param options (CodeIndexOptions): the language ids to index (null for every language with an installed grammar), extra ignore patterns in .gitignore syntax applied at each root, bounds on files, bytes, entries, entities, and relations, and remove_missing to retire the files indexed before that this run did not index (default true).
+   * @param roots (string | readonly string[]): up to eight local directories or remote git URLs.
+   * @param options (CodeIndexOptions): ref selects a remote branch, tag or commit; the language ids to index (null for every language with an installed grammar), extra ignore patterns in .gitignore syntax applied at each root, bounds on files, bytes, entries, entities, and relations, and remove_missing to retire the files indexed before that this run did not index (default true).
    * @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
    */
   async index(roots: string | readonly string[], options: CodeIndexOptions = {}): Promise<CodeIndexResult> {
     return traced(
       "selfgraph.code.index",
       { "selfgraph.namespace": this.graph.namespace },
-      () => this.indexRoots(roots, options),
+      () => {
+        checkOptions("code.index", options, INDEX_KEYS);
+        const paths = typeof roots === "string" ? [roots] : roots;
+        if (!Array.isArray(paths)) {
+          throw new ValidationError(`roots must be a path or a list of paths, got ${typeName(roots)}`);
+        }
+        return withRoots([...paths], options.ref, (local, remote) => this.indexRoots(local, options, remote));
+      },
       codeIndexAttributes,
     );
   }
@@ -121,16 +136,16 @@ export class Code {
   /**
    * Walk, parse, resolve, and write the roots, as code.index does inside its span.
    *
-   * @param roots (string | readonly string[]): the directories to index.
+   * @param roots (readonly string[]): the prepared directories to index.
    * @param options (CodeIndexOptions): the code.index options.
+   * @param remote (Map<string, string>): checkout paths and their stable repository names.
    * @return (CodeIndexResult): each file's status, the skipped files, the notices, and the warnings.
    */
-  private async indexRoots(roots: string | readonly string[], options: CodeIndexOptions): Promise<CodeIndexResult> {
-    checkOptions("code.index", options, INDEX_KEYS);
-    const paths = typeof roots === "string" ? [roots] : roots;
-    if (!Array.isArray(paths)) {
-      throw new ValidationError(`roots must be a path or a list of paths, got ${typeName(roots)}`);
-    }
+  private async indexRoots(
+    roots: readonly string[],
+    options: CodeIndexOptions,
+    remote: Map<string, string>,
+  ): Promise<CodeIndexResult> {
     const selected = strings("languages", options.languages);
     for (const language of selected ?? []) {
       if (!LANGUAGES.has(language)) {
@@ -143,7 +158,10 @@ export class Code {
     const bounds = limitsOf(options.limits);
     const removeMissing = options.remove_missing ?? true;
     requireBool("remove_missing", removeMissing);
-    const [real, prefixes] = await checkRoots([...paths]);
+    const [real, prefixes] = await checkRoots([...roots]);
+    for (const [i, path] of real.entries()) {
+      if (remote.has(path)) prefixes[i] = `${remote.get(path)}/`;
+    }
     const found = await walk(real, prefixes, { languages: selected, patterns, limits: bounds, available });
     const skipped: CodeSkip[] = [...found.skipped];
     const notices: CodeNotice[] = [...found.notices];
@@ -179,7 +197,7 @@ export class Code {
       warnings.push(...notes);
     }
     return {
-      roots: real,
+      roots: real.map((path) => remote.get(path) ?? path),
       files: files.sort((a, b) => comparePy(a.path, b.path)),
       skipped: skipped.sort((a, b) => comparePy(a.path, b.path)),
       notices: notices.sort((a, b) => comparePy(a.path, b.path) || (a.line ?? 0) - (b.line ?? 0)),

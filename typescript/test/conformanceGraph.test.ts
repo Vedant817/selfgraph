@@ -1,0 +1,129 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { ids } from "../src/index.js";
+import { bySource, live, mask, PY, py, roundFloats, specs, ts } from "./conformance/helpers.js";
+import { dump, write } from "./conformance/ts_side.js";
+import { uniqueNs } from "./helpers.js";
+
+describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
+  for (const { name: store } of specs) {
+    it.skipIf(!live.get(store))(
+      `${store}: Python and TypeScript read, write, and agree on the same graph`,
+      async () => {
+        const nsPy = uniqueNs("conf_py");
+        const nsTs = uniqueNs("conf_ts");
+
+        const pyOps = py("write", store, nsPy);
+        const tsOps = await ts(store, nsTs, write);
+        expect(tsOps.dedupe_conflicts).toEqual({ "relation:touch-b": ["active", "flags"] });
+        expect(tsOps.facts_none).toBe("invalid facts: expected object");
+        for (const ops of [pyOps, tsOps]) {
+          const names = (ops as { unicode_text: { entities: { name: string }[] } }).unicode_text.entities.map(
+            (entity) => entity.name,
+          );
+          expect(names).toEqual(expect.arrayContaining(["Émile Zola", "Łukasz Nowak"]));
+        }
+
+        const pyReadsPy = py("dump", store, nsPy);
+        const tsReadsPy = await ts(store, nsPy, (g) => dump(g, nsPy));
+        expect(pyReadsPy).toMatchObject({
+          known_at_sources: { seeds: ["database:hydradb"], counts: { "database:hydradb": 1, "company:acme": 1 } },
+        });
+
+        const tsReadsTs = await ts(store, nsTs, (g) => dump(g, nsTs));
+        const pyReadsTs = py("dump", store, nsTs);
+        for (const snapshot of [pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs]) {
+          expect((snapshot as { symbol_entity_ids: { ids: string[] } }).symbol_entity_ids.ids).toEqual([
+            "language:c-plus-plus",
+            "language:c-sharp",
+            "language:c",
+            "language:f-sharp",
+            "language:disney-plus",
+            "language:disney",
+            "language:a-plus-b",
+            "language:sharp-1",
+            "language:plus",
+            "language:c-plus-plus",
+          ]);
+        }
+        if (store === "kuzu") {
+          for (const snapshot of [pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs]) {
+            expect(snapshot).toMatchObject({
+              filters: {
+                aliases_equals: [{ id: "person:jane-doe" }],
+                aliases_any_of: [{ id: "person:jane-doe" }],
+                empty_any_of: [],
+              },
+            });
+          }
+        }
+
+        const evidence = mkdtempSync(join(tmpdir(), `selfgraph-conformance-${store}-`));
+        const keep = { pyOps, tsOps, pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs };
+        for (const [name, value] of Object.entries(keep))
+          writeFileSync(join(evidence, `${name}.json`), JSON.stringify(value, null, 2));
+        const where = `(snapshots in ${evidence})`;
+
+        expect(roundFloats(tsReadsPy), `TS decodes Python-written data exactly ${where}`).toEqual(
+          roundFloats(pyReadsPy),
+        );
+        expect(roundFloats(pyReadsTs), `Python decodes TS-written data exactly ${where}`).toEqual(
+          roundFloats(tsReadsTs),
+        );
+        expect(mask(roundFloats(bySource(tsReadsTs))), `both libraries write the same graph ${where}`).toEqual(
+          mask(roundFloats(bySource(pyReadsPy))),
+        );
+        expect(mask(tsOps), `both libraries return the same results ${where}`).toEqual(mask(pyOps));
+        const dec = ids.decisionId("person:jane-doe", "Pick HydraDB");
+        const step = ids.stepId(dec, 0);
+        for (const ops of [pyOps, tsOps]) {
+          expect((ops as { dec_retry: unknown }).dec_retry).toEqual({
+            links: [
+              ["CONSIDERED", dec, "database:postgres"],
+              ["FROM", step, "company:acme"],
+              ["MADE_DECISION", "person:jane-doe", dec],
+              ["RESULTED_IN", dec, "database:hydradb"],
+              ["TO", step, "database:hydradb"],
+            ],
+            unchanged: true,
+          });
+        }
+        if (store === "hydradb") {
+          for (const ops of [pyOps, tsOps]) {
+            expect((ops as { extra_label: unknown }).extra_label).toEqual({
+              primary: "extra:batch-1",
+              batch_extra: "extra:batch-2",
+              single_extra: "extra:single",
+            });
+          }
+        }
+        for (const ops of [pyOps, tsOps]) {
+          expect((ops as { large_document: unknown }).large_document).toEqual({ entity: 40_000, relation: 40_000 });
+        }
+        for (const ops of [pyOps, tsOps]) {
+          expect((ops as { namespaces: unknown }).namespaces).toEqual({
+            active: "<ns>:listed:a",
+            namespaces: [
+              { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
+              { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
+            ],
+          });
+        }
+        for (const ops of [pyOps, tsOps]) {
+          const exported = (ops as { export_facts: { first: unknown; second: unknown } }).export_facts;
+          expect(exported.second, "an export inserts back to the same facts").toEqual(exported.first);
+        }
+        for (const ops of [pyOps, tsOps]) {
+          const plural = (ops as { retrieval_plural_seeds: Record<string, { seeds: string[]; verdict: string }> })
+            .retrieval_plural_seeds;
+          expect(Object.values(plural).map((row) => [row.seeds.length > 0, row.verdict])).toEqual(
+            Object.keys(plural).map(() => [true, "answerable"]),
+          );
+        }
+        rmSync(evidence, { recursive: true, force: true });
+      },
+    );
+  }
+});
