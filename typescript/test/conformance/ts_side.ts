@@ -28,6 +28,7 @@ import type {
   EntityMatch,
   Evidence,
   GraphStore,
+  ImpactResult,
   NeighborsResult,
   Page,
   PathResult,
@@ -53,6 +54,7 @@ import {
   toOssie,
   ValidationError,
 } from "../../src/index.js";
+import { hookBlock, mergeHook } from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
 import { setLogger } from "../../src/internal/log.js";
 import { comparePy } from "../../src/internal/py.js";
@@ -65,7 +67,7 @@ import {
   syncAttributes,
 } from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
-import { callTool, httpOptions, httpRefusal, isBlockedQuery } from "../../src/mcp.js";
+import { callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -84,6 +86,7 @@ import {
   llmTimeout,
   namespaceListing,
   parseJson,
+  readOnlySetting,
   SYNC_GLOBS,
   scanFolder,
   syncFiles,
@@ -347,11 +350,22 @@ const SCHEMA_CASES = [
     entities: [{ id: "person:n", type: "Person", name: "N", properties: { age: null } }],
     relations: [],
   },
+  {
+    entities: [],
+    relations: [
+      { from_entity: "manager:stored", type: "WORKS_AT", to_entity: "org:o" },
+      { from_entity: "user:stored", type: "KNOWS", to_entity: "manager:stored" },
+      { from_entity: "company:lower", type: "WORKS_AT", to_entity: "org:o" },
+    ],
+  },
 ];
 
 const GRAPH_TYPES = new Map([
   ["company:stored", "Company"],
   ["org:o", "org"],
+  ["manager:stored", "manager"],
+  ["user:stored", "USER"],
+  ["company:lower", "company"],
 ]);
 
 const OWN_KEY_SPEC = {
@@ -545,6 +559,28 @@ function llmSettingErrors(): unknown[] {
       }
     }),
   );
+}
+
+/**
+ * Parse the read_only setting and list the tools a read-only MCP server serves.
+ *
+ * @return ({ settings: unknown[]; tools: string[] }): each value's parsed flag or error, and the sorted read-only tool names.
+ */
+function mcpReadOnly(): { settings: unknown[]; tools: string[] } {
+  const settings = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].map((value) => {
+    try {
+      return readOnlySetting(value);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      return [exc.code, exc.field, surfaceHint(exc.message)];
+    }
+  });
+  return {
+    settings,
+    tools: servedTools(true)
+      .map((t) => t.name)
+      .sort(),
+  };
 }
 
 /**
@@ -805,6 +841,7 @@ export function schemaWarnings(): {
   llm_prefix_errors: unknown[];
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
+  mcp_read_only: { settings: unknown[]; tools: string[] };
   iso_times: string[];
   relative_times: string[];
   terms_subtypes: unknown[];
@@ -1037,6 +1074,7 @@ export function schemaWarnings(): {
     llm_prefix_errors: llmPrefixErrors(),
     deep_property_errors: deepPropertyErrors(),
     llm_setting_errors: llmSettingErrors(),
+    mcp_read_only: mcpReadOnly(),
     datetime_errors: ["0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-02:00"].map((text) => {
       try {
         parseTime(text, "event_time");
@@ -1135,6 +1173,28 @@ const CODE_LANGUAGE_NAMES = [
   "Makefile",
   "s.css",
 ];
+
+const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's", level: "" };
+const HOOK_TEXTS = [null, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"];
+
+/**
+ * Render code hook blocks and merge them into and out of hook scripts.
+ *
+ * @return ({ blocks: string[]; merged: Array<Array<string | null>> }): the blocks per argument set, and each script merged with a block, a new block, and none.
+ */
+export function codeHooks(): { blocks: string[]; merged: Array<Array<string | null>> } {
+  const blocks = [
+    hookBlock(["selfgraph"], {}, [], ""),
+    hookBlock(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
+    hookBlock(["/opt/my python/bin/python", "-m", "selfgraph"], { namespace: "x" }, ["."], "it's"),
+  ];
+  const merged = HOOK_TEXTS.map((text) => {
+    const first = mergeHook(text, blocks[0]!);
+    const second = mergeHook(first, blocks[1]!);
+    return [first, second, mergeHook(second, blocks[1]!), mergeHook(second, null), mergeHook(text, null)];
+  });
+  return { blocks, merged };
+}
 
 /**
  * Decide each ignore case's paths, a trailing slash marking a directory, and look up each file name's language.
@@ -1292,12 +1352,21 @@ const CODE_PARSE_FILES: [string, string][] = [
   ],
   ["m.lua", 'local json = require("json")\nlocal M = {}\nreturn M\n'],
   ["c/T.sol", "contract T is Base {\n  function f(uint a) public returns (uint) { uint b = a; return b; }\n}\n"],
+  [
+    "src/m.jl",
+    'module M\nimport .A: b as c, d\nusing ..E\ninclude("x/y.jl")\nf(x::T; k=1) where {T} = g(x, k)\n' +
+      "function +(a, b)::Int\n  map(a) do z\n    h(z)\n  end\nend\n(o::O)(x) = o.n(x)\nBase.@kwdef struct P <: Q{Int} end\nend\n",
+  ],
+  [
+    "web/api.js",
+    'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
+  ],
 ];
 
 /**
- * Parse inline sources in sixteen languages and report what each file holds, and which grammars load.
+ * Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
  *
- * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, and notices.
+ * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, and notices.
  */
 export async function codeParse(): Promise<Record<string, unknown>> {
   const files = [];
@@ -1354,6 +1423,7 @@ export async function codeFacts(): Promise<FileFacts[]> {
 
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));
 export const RESOLVE_FIXTURE = `${CODE_FIXTURE}-resolve`;
+export const ENDPOINTS_FIXTURE = `${CODE_FIXTURE}-endpoints`;
 
 /**
  * Index a code fixture twice and read back both results, the languages, every entity, and every relation with evidence.
@@ -3186,6 +3256,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.navigation = await navigation(graph);
+  out.code_impact = await codeImpact(graph);
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
@@ -3919,6 +3990,58 @@ async function navigation(graph: SelfGraph): Promise<unknown> {
 }
 
 /**
+ * Follow calls transitively in both directions with ties, types, a depth, a limit, as_of, and a deleted entity.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown>): each walk's entities, distances, and via relations, one full result, and the errors.
+ */
+async function codeImpact(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_impact` });
+  const calls = [
+    ["ab", "CALLS", "2020"],
+    ["bc", "CALLS", "2020"],
+    ["cd", "CALLS", "2020"],
+    ["de", "CALLS", "2020"],
+    ["ef", "CONSTRUCTS", "2020"],
+    ["ac", "CALLS", "2031"],
+    ["ga", "USES", "2020"],
+    ["fx", "CALLS", "2020"],
+  ] as const;
+  const relations = calls.map(([pair, rtype, year]) => ({
+    id: `relation:${pair}`,
+    from_entity: `function:${pair[0]}`,
+    type: rtype,
+    to_entity: `function:${pair[1]}`,
+    event_time: `${year}-01-01`,
+  }));
+  await g.insert.facts({ entities: [..."abcdefgx"].map((name) => ({ type: "Function", name })), relations });
+  await g.entities.delete("function:x");
+  const walk = (result: ImpactResult) => [
+    ...result.reached.map((r) => [r.entity.id, r.distance, r.via.id]),
+    result.truncated,
+  ];
+  return toJsonable({
+    walks: [
+      walk(await g.code.impact("function:f")),
+      walk(await g.code.impact("function:a", { direction: "out" })),
+      walk(await g.code.impact("function:c", { types: ["uses", "Calls"] })),
+      walk(await g.code.impact("function:a", { direction: "out", max_depth: 2 })),
+      walk(await g.code.impact("function:a", { direction: "out", limit: 3 })),
+      walk(await g.code.impact("function:a", { direction: "out", as_of: "2025-01-01" })),
+    ],
+    full: await g.code.impact("Function:E", { max_depth: 1 }),
+    errors: [
+      await errorOf(() => g.code.impact("function:x")),
+      await errorOf(() => g.code.impact("function:a", { direction: "both" as "in" })),
+      await errorOf(() => g.code.impact("function:a", { max_depth: 0 })),
+      await errorOf(() => g.code.impact("function:a", { limit: 0 })),
+      await errorOf(() => g.code.impact("function:a", { types: [] })),
+      await errorOf(() => g.code.impact("nocolon")),
+    ],
+  });
+}
+
+/**
  * Render neighbors and paths with special characters, astral and private-use ids, and a newline as Mermaid and DOT.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -4036,6 +4159,7 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   await g.entities.create("Ann", "Employer");
   const plan = await g.maintenance.renameType("company", "Employer");
   const done = await g.maintenance.renameType("company", "Employer", { dry_run: false });
+  const relation = await g.maintenance.renameType("works at", "employed_by", { kind: "relation", dry_run: false });
   const edges = [];
   for (const label of ["Entity", "Profile", "DecisionTrace"])
     edges.push(await graph.store.matchEdges(ns, { from_label: label }));
@@ -4045,12 +4169,14 @@ async function renamedTypes(graph: SelfGraph): Promise<unknown> {
   return toJsonable({
     plan,
     done,
+    relation,
     edges,
     nodes,
     errors: [
       await errorOf(() => g.maintenance.renameType("Person", "Employer", { dry_run: false })),
       await errorOf(() => g.maintenance.renameType("Person", "Relation")),
       await errorOf(() => g.maintenance.renameType("Person", " ")),
+      await errorOf(() => g.maintenance.renameType("LIKES", "X", { kind: "edge" as never })),
     ],
   });
 }

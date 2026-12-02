@@ -7,7 +7,7 @@ export const HINTS = {
   unknown_key:
     "A key or option name is not one the call accepts. Use the name the message suggests after `did you mean`. Do not drop the value to make the call pass.",
   invalid_setting:
-    "A graph setting is missing or wrong: `uri`, `store`, `llm_provider`, `llm_model`, `llm_timeout`, `llm_concurrency`, or the provider in the LLM config. Fix the setting, flag, or `SELFGRAPH_*` variable the message names.",
+    "A graph setting is missing or wrong: `uri`, `store`, `llm_provider`, `llm_model`, `llm_timeout`, `llm_concurrency`, `read_only`, or the provider in the LLM config. Fix the setting, flag, or `SELFGRAPH_*` variable the message names.",
   llm_required:
     "The call needs an LLM and none is configured. Configure one: the `llm` option, or `--llm-provider` and `--llm-model` in the CLI and MCP server. Do not lower `level` or turn the feature off to avoid the LLM unless the user asks.",
   embedder_required:

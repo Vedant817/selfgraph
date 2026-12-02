@@ -16,3 +16,14 @@
 
 (import_spec name: (package_identifier)? @local.definition.import path: (_) @import.module)
 (import_spec name: (dot) path: (_) @import.module @import.star)
+
+((call_expression function: (selector_expression field: (field_identifier) @route.verb)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @route.path . (_) @route.handler .))
+  (#any-of? @route.verb "HandleFunc" "Handle"))
+((call_expression
+  function: (selector_expression
+    operand: (call_expression function: (selector_expression field: (field_identifier) @route.verb))
+    field: (field_identifier) @_methods)
+  arguments: (argument_list) @route.methods)
+  (#any-of? @route.verb "HandleFunc" "Handle")
+  (#eq? @_methods "Methods"))

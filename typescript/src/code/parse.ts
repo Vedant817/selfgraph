@@ -1,18 +1,19 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { Language, Node, Parser, Query } from "web-tree-sitter";
-import { comparePy, PY_WS_CLASS, pyCollapseWs, pyStrip } from "../internal/py.js";
+import { comparePy, cpLen, PY_WS_CLASS, pyCollapseWs, pyStrip } from "../internal/py.js";
 import type { CodeNotice } from "../models.js";
 import {
   type CallSpec,
   DATA,
   type DeclarationSpec,
+  type HeadRule,
   type ImportRule,
   LANGUAGES,
   type LanguageSpec,
   tables,
 } from "./languages.js";
-import type { Binding, FileModel, SourceFile, Span } from "./model.js";
+import type { Binding, FileModel, Request, Route, SourceFile, Span } from "./model.js";
 import { QUERIES } from "./queries.js";
 import { cleanType } from "./resolve.js";
 
@@ -30,6 +31,11 @@ const RUNTIME = DATA.runtime.npm;
 const NAME = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*$/;
 const PATH = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$/;
 const BASES = ["reference.class", "reference.implementation", "reference.interface"];
+const HTTP = DATA.http;
+const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>)$/;
+const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
+const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
+const UNTIL_QUERY = /^[^?#]*/;
 
 const requireFrom = createRequire(import.meta.url);
 let runtime: Promise<TreeSitter> | null = null;
@@ -359,13 +365,31 @@ function ownerType(language: string, node: Node, text: Text): string | null {
 }
 
 /**
- * Decide whether a node declares something, returning its kind and the node that names it.
+ * Follow a definition's head, such as Julia's f(x) in f(x) = x, through its wrappers to the node that names it.
+ *
+ * @param t (LanguageSpec): the language tables.
+ * @param rule (HeadRule): the head rule: the wrapper types to go "through", the name types it accepts as "names", and whether a "call" must hold the name.
+ * @param node (Node): the declaration node.
+ * @return ([Node | null, Node | null] | null): the name node (null when the head names nothing) and the call that holds it (null when there is none), or null when the node declares nothing.
+ */
+function definitionHead(t: LanguageSpec, rule: HeadRule, node: Node): [Node | null, Node | null] | null {
+  let current = node.namedChild(0);
+  while (current !== null && rule.through.includes(current.type)) current = current.namedChild(0);
+  const call = current !== null && isCall(t, current) ? current : null;
+  if (call !== null) current = call.namedChild(0);
+  else if (rule.call) return null;
+  return [current !== null && rule.names.includes(current.type) ? current : null, call];
+}
+
+/**
+ * Decide whether a node declares something, returning its kind, its name, and the call that names it.
  *
  * @param t (LanguageSpec): the language tables.
  * @param node (Node): a captured node.
- * @return ([string, Node | null] | null): the kind and the name node, or null when the node declares nothing.
+ * @param text (Text): the file text.
+ * @return ([string, string, Node | null] | null): the kind, the name as written ("" when nothing names it), and the head call that is part of the declaration rather than a call (or null), or null when the node declares nothing.
  */
-function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null {
+function declaration(t: LanguageSpec, node: Node, text: Text): [string, string, Node | null] | null {
   const elixir = t.elixir;
   if (elixir !== undefined) {
     if (node.type !== elixir.call) return null;
@@ -374,13 +398,15 @@ function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null 
     const headNode = args !== null ? (namedChildren(args)[0] ?? null) : null;
     const word = target !== null ? target.text : "";
     if (headNode === null) return null;
-    if (elixir.modules.includes(word)) return ["namespace", headNode];
-    if (elixir.functions.includes(word)) return ["function", headNode.childForFieldName("target") ?? headNode];
+    if (elixir.modules.includes(word)) return ["namespace", text.node(headNode), null];
+    if (elixir.functions.includes(word)) {
+      return ["function", text.node(headNode.childForFieldName("target") ?? headNode), headNode];
+    }
     return null;
   }
-  const spec: DeclarationSpec | undefined = own(t.declarations, node.type);
-  if (spec === undefined) return null;
-  if (typeof spec === "string") return [spec, identifier(node)];
+  const found: DeclarationSpec | undefined = own(t.declarations, node.type);
+  if (found === undefined) return null;
+  const spec = typeof found === "string" ? { kind: found } : found;
   if (spec.requires !== undefined && node.childForFieldName(spec.requires) === null) return null;
   let kind: string | undefined = spec.kind;
   if (spec.field !== undefined) {
@@ -396,26 +422,15 @@ function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null 
   }
   if (kind === undefined) return null;
   let name: Node | null;
-  if (spec.name !== undefined) name = node.childForFieldName(spec.name);
+  let call: Node | null = null;
+  if (spec.head !== undefined) {
+    const headed = definitionHead(t, spec.head, node);
+    if (headed === null) return null;
+    [name, call] = headed;
+  } else if (spec.name !== undefined) name = node.childForFieldName(spec.name);
   else if (spec.name_types !== undefined) name = firstOf(node, spec.name_types);
   else name = identifier(node);
-  return [kind, name];
-}
-
-/**
- * Report whether a node is the head of an Elixir def, which names the function rather than calling it.
- *
- * @param t (LanguageSpec): the language tables.
- * @param node (Node): a call node.
- * @return (boolean): true for the first argument of a def, defp, or defmacro call.
- */
-function elixirHead(t: LanguageSpec, node: Node): boolean {
-  const elixir = t.elixir;
-  if (elixir === undefined || node.parent === null || node.parent.type !== "arguments") return false;
-  const call = node.parent.parent;
-  const target = call !== null ? call.childForFieldName("target") : null;
-  if (target === null || !elixir.functions.includes(target.text)) return false;
-  return namedChildren(node.parent)[0]!.id === node.id;
+  return [kind, name !== null ? (spec.prefix ?? "") + text.node(name) : "", call];
 }
 
 /**
@@ -432,6 +447,10 @@ function callee(spec: CallSpec | null, node: Node, text: Text): string {
     if (target === null || (spec.types !== undefined && !spec.types.includes(target.type))) return "";
     const name = text.node(target);
     return spec.capitalized && !/^[A-Z]/.test(lastSegment(name)) ? "" : name;
+  }
+  if (spec !== null && spec.until !== undefined) {
+    const mark = firstOf(node, [spec.until]);
+    return mark !== null ? text.text.slice(node.startIndex, mark.endIndex) : "";
   }
   let target: Node | null = null;
   for (const field of ["function", "method", "target", "name"]) {
@@ -534,7 +553,8 @@ function importNodes(rule: ImportRule, node: Node): Node[] {
   }
   return current.map((n) => {
     const field = own(rule.unwrap, n.type);
-    return field !== undefined ? (n.childForFieldName(field) ?? n) : n;
+    if (field === undefined) return n;
+    return (field !== null ? n.childForFieldName(field) : n.namedChild(0)) ?? n;
   });
 }
 
@@ -610,6 +630,162 @@ function describe(t: LanguageSpec, node: Node, text: Text): string {
 }
 
 /**
+ * The value of a plain string literal, or null for anything else, such as interpolation, escapes, or prefixes.
+ *
+ * @param raw (string): the literal as written.
+ * @return (string | null): the text between its quotes, or null.
+ */
+function literal(raw: string): string | null {
+  if (
+    raw.length < 2 ||
+    !"\"'`".includes(raw[0]!) ||
+    raw.at(-1) !== raw[0] ||
+    raw.includes("\\") ||
+    raw.includes("${")
+  ) {
+    return null;
+  }
+  const inner = raw.slice(1, -1);
+  return inner.includes(raw[0]!) ? null : inner;
+}
+
+/**
+ * Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+ *
+ * @param raw (string): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+ * @return (string[] | null): the methods in upper case, or null when one of them is not a literal method.
+ */
+function methods(raw: string): string[] | null {
+  let inner = pyStrip(raw);
+  if ("[({".includes(inner.slice(0, 1) || "-") && "])}".includes(inner.slice(-1) || "-")) inner = inner.slice(1, -1);
+  const out: string[] = [];
+  for (const item of inner.split(",").map((part) => pyStrip(part))) {
+    let value = item ? literal(item) : "";
+    if (value === null && item.startsWith("RequestMethod.")) value = item.slice("RequestMethod.".length);
+    if (value === null || (value && !HTTP.methods.includes(value.toUpperCase()))) return null;
+    if (value && !out.includes(value.toUpperCase())) out.push(value.toUpperCase());
+  }
+  return out.length ? out : null;
+}
+
+/**
+ * Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+ *
+ * @param path (string): the route path.
+ * @return (string): the path template.
+ */
+function template(path: string): string {
+  return path
+    .split("/")
+    .map((seg) => {
+      const found = PARAM.exec(seg);
+      return found ? `{${found[1] ?? found[2]}}` : seg;
+    })
+    .join("/");
+}
+
+/**
+ * The line a node starts on, without its indentation and trailing spaces, as a span and its bounded quote.
+ *
+ * @param text (Text): the file text.
+ * @param node (Node): the node.
+ * @return ([Span, string]): the span and the quote.
+ */
+function lineOf(text: Text, node: Node): [Span, string] {
+  const from = text.text.lastIndexOf("\n", node.startIndex - 1) + 1;
+  const to = text.text.indexOf("\n", node.startIndex);
+  const line = text.text.slice(from, to < 0 ? text.text.length : to);
+  const lead = line.length - line.replace(/^[ \t]+/, "").length;
+  const quote = head(line.slice(lead).replace(/[ \t\r]+$/, ""), LIMITS.call);
+  const begin = text.offset(from) + lead;
+  const row = node.startPosition.row + 1;
+  const size = cpLen(quote);
+  return [
+    { start: begin, end: begin + size, line: row, column: lead + 1, end_line: row, end_column: lead + size + 1 },
+    quote,
+  ];
+}
+
+/**
+ * Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not literal.
+ *
+ * @param language (string): the language id.
+ * @param found (Map<number, Map<string, Node>>): the route captures, by the start of their verb.
+ * @param owners (Map<string, Node>[]): the captures of the classes whose mapping prefixes the routes inside them.
+ * @param text (Text): the file text.
+ * @param decls (Map<string, number>): the declarations, by span.
+ * @return (Route[]): the routes, in document order.
+ */
+function routesOf(
+  language: string,
+  found: Map<number, Map<string, Node>>,
+  owners: Map<string, Node>[],
+  text: Text,
+  decls: Map<string, number>,
+): Route[] {
+  const out: Route[] = [];
+  for (const [, caps] of [...found.entries()].sort(([a], [b]) => a - b)) {
+    const handler = caps.get("route.handler");
+    if (handler === undefined) continue;
+    let path: string | null = caps.has("route.path") ? literal(text.node(caps.get("route.path")!)) : "";
+    const verb = HTTP.verbs[text.node(caps.get("route.verb")!)]!;
+    let listed = caps.has("route.methods") ? methods(text.node(caps.get("route.methods")!)) : [verb];
+    const explicit = VERB_PATH.exec(path ?? "");
+    if (explicit && HTTP.methods.includes(explicit[1]!) && verb === "ANY")
+      [listed, path] = [[explicit[1]!], explicit[2]!];
+    const held = owners.filter(
+      (o) =>
+        o.get("route.owner")!.startIndex <= handler.startIndex && handler.startIndex < o.get("route.owner")!.endIndex,
+    );
+    if (held.length) {
+      const owner = held[held.length - 1]!;
+      const prefix = owner.has("route.prefix") ? literal(text.node(owner.get("route.prefix")!)) : null;
+      if (prefix === null || path === null) continue;
+      path = path ? `${prefix.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}` : prefix;
+    }
+    if (path === null || listed === null) continue;
+    if (HTTP.slash.includes(language) && !path.startsWith("/")) path = `/${path}`;
+    if (!path.startsWith("/")) continue;
+    const span = text.span(handler);
+    const target = text.node(handler);
+    const handled = decls.has(`${span.start}:${span.end}`) || !PATH.test(target) ? "" : target;
+    const [line, quote] = lineOf(text, caps.get("route.verb")!);
+    for (const method of listed) {
+      out.push({ method, path: template(path), handler: handled, at: span.start, span: line, excerpt: quote, id: "" });
+    }
+  }
+  return out;
+}
+
+/**
+ * Turn the client call captures of a file into requests, keeping those whose URL is a literal with a path.
+ *
+ * @param found (Map<number, Map<string, Node>>): the client call captures, by the start of their verb.
+ * @param text (Text): the file text.
+ * @return (Request[]): the requests, in document order, with the method "" when the call does not fix it.
+ */
+function requestsOf(found: Map<number, Map<string, Node>>, text: Text): Request[] {
+  const out: Request[] = [];
+  for (const [, caps] of [...found.entries()].sort(([a], [b]) => a - b)) {
+    const url = caps.has("request.url") ? literal(text.node(caps.get("request.url")!)) : null;
+    const origin = ORIGIN.exec(url ?? "");
+    let path = UNTIL_QUERY.exec(origin && url !== null ? url.slice(origin[0].length) : (url ?? ""))![0];
+    if (origin && !path) path = "/";
+    if (url === null || !path.startsWith("/")) continue;
+    const verb = caps.get("request.verb")!;
+    let method = HTTP.verbs[text.node(verb)]!;
+    if (caps.has("request.method")) {
+      const listed = methods(text.node(caps.get("request.method")!));
+      method = listed !== null && listed.length === 1 ? listed[0]! : "";
+    }
+    const [line, quote] = lineOf(text, verb);
+    const at = text.span(verb).start;
+    out.push({ method: caps.has("request.unknown") ? "" : method, path, at, span: line, excerpt: quote });
+  }
+  return out;
+}
+
+/**
  * Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
  *
  * @param language (string): the language id.
@@ -625,6 +801,9 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   const decls = new Map(model.declarations.map((d, i) => [`${d.span.start}:${d.span.end}`, i]));
   const scopes = new Map<string, [number, number]>();
   const out: Binding[] = [];
+  const routes = new Map<number, Map<string, Node>>();
+  const owners = new Map<number, Map<string, Node>>();
+  const requests = new Map<number, Map<string, Node>>();
   const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
     out.push({ kind, name, value, span, owner });
   for (const match of query.matches(root)) {
@@ -634,6 +813,21 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     for (const node of caps.get("local.scope") ?? []) {
       const span = text.span(node);
       scopes.set(`${span.start}:${span.end}`, [span.start, span.end]);
+    }
+    const anchor = one("route.owner") ?? one("route.verb");
+    if (anchor !== null) {
+      const bucket = caps.has("route.owner") ? owners : routes;
+      const entry = bucket.get(anchor.startIndex) ?? new Map<string, Node>();
+      for (const [key, nodes] of caps) if (key.startsWith("route.")) entry.set(key, nodes[0]!);
+      bucket.set(anchor.startIndex, entry);
+      continue;
+    }
+    const verb = one("request.verb");
+    if (verb !== null) {
+      const entry = requests.get(verb.startIndex) ?? new Map<string, Node>();
+      for (const [key, nodes] of caps) if (key.startsWith("request.")) entry.set(key, nodes[0]!);
+      requests.set(verb.startIndex, entry);
+      continue;
     }
     const module = one("import.module");
     if (module !== null) {
@@ -684,6 +878,14 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     }
   }
   model.scopes = [...scopes.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  model.routes = routesOf(
+    language,
+    routes,
+    [...owners.entries()].sort(([a], [b]) => a - b).map(([, entry]) => entry),
+    text,
+    decls,
+  );
+  model.requests = requestsOf(requests, text);
   model.bindings = out.sort(
     (a, b) =>
       a.span.start - b.span.start ||
@@ -718,6 +920,8 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       calls: [],
       bindings: [],
       scopes: [],
+      routes: [],
+      requests: [],
       notices: [],
       id: "",
     };
@@ -753,13 +957,15 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       return spec !== "";
     };
     const stack: [number, number][] = [];
+    const heads = new Set<number>();
     for (const [node, kinds] of ordered) {
       while (stack.length && stack[stack.length - 1]![1] <= node.startIndex) stack.pop();
       const parent = stack.length ? stack[stack.length - 1]![0] : null;
-      const declared = kinds.has("decl") || kinds.has("call") ? declaration(t, node) : null;
-      if (declared !== null && declared[1] !== null) {
+      const declared = kinds.has("decl") || kinds.has("call") ? declaration(t, node, text) : null;
+      if (declared !== null) {
         let kind = declared[0];
-        const name = clean(text.node(declared[1]), LIMITS.callee);
+        if (declared[2] !== null) heads.add(declared[2].id);
+        const name = clean(declared[1], LIMITS.callee);
         if (name) {
           const owner = parent !== null ? model.declarations[parent]! : null;
           const owned = kind === "function" || kind === "method" ? ownerType(source.language, node, text) : null;
@@ -782,7 +988,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         }
       }
       if (declared !== null && t.elixir !== undefined) continue;
-      if (kinds.has("call") && !elixirHead(t, node)) {
+      if (kinds.has("call") && !heads.has(node.id)) {
         const called = clean(callee(own(t.calls, node.type) ?? null, node, text), LIMITS.callee);
         if (!called) continue;
         const forced = require !== undefined ? own(require.callees, called) : undefined;

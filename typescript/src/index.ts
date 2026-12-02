@@ -73,6 +73,8 @@ export {
   ExtractionInstructions,
   ExtractionPrompts,
   type GraphDiff,
+  type ImpactedEntity,
+  type ImpactResult,
   type InsertResult,
   type InsertWarning,
   type JsonObject,
@@ -170,6 +172,7 @@ export type {
   RelationUpdateOptions,
 } from "./resources/index.js";
 export type {
+  CodeImpactOptions,
   Direction,
   FindPathOptions,
   NeighborsOptions,

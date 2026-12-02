@@ -24,6 +24,7 @@ import type {
   DateTimeInput,
   DecisionTrace,
   Entity,
+  ImpactResult,
   JsonObject,
   NeighborsResult,
   PathResult,
@@ -1876,6 +1877,68 @@ async function firstStored(
   return stored;
 }
 
+interface Walk {
+  entities: Entity[];
+  dist: Map<string, number>;
+  walked: Map<string, Relation>;
+  via: Map<string, Relation>;
+  truncated: boolean;
+}
+
+/**
+ * Walk breadth first from one entity with one batched adjacency read per hop, keeping the nearest, then by id.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param start (Entity): the entity to start from.
+ * @param depth (number | null): the most hops, or null to walk until nothing new is reached.
+ * @param direction (Direction): "out", "in", or "both".
+ * @param types (Set<string> | null): the relation types to follow, or null for every type.
+ * @param limit (number): the most entities to reach, not counting the start.
+ * @param asOf (AsOf | null): the valid time to read the graph at, and the time it knew it by, or null for now.
+ * @return (Walk): the start and the entities reached in order, each one's distance, every relation walked by id, the lowest id relation that first reached each entity, and whether limit cut the walk.
+ */
+async function walk(
+  store: GraphPrimitives,
+  ns: string,
+  start: Entity,
+  depth: number | null,
+  direction: Direction,
+  types: Set<string> | null,
+  limit: number,
+  asOf: ops.AsOf | null,
+): Promise<Walk> {
+  const known = new Map([[start.id, start]]);
+  const dist = new Map([[start.id, 0]]);
+  const walked = new Map<string, Relation>();
+  const via = new Map<string, Relation>();
+  let level = [start.id];
+  let truncated = false;
+  for (let hop = 1; (depth === null || hop <= depth) && level.length; hop++) {
+    const adjacency = await neighbors(store, ns, level, asOf);
+    const first = new Map<string, Relation>();
+    for (const node of level) {
+      for (const [rel, other] of steps(adjacency.get(node) ?? [], node, direction, types)) {
+        walked.set(rel.id, rel);
+        const seen = first.get(other);
+        if (!dist.has(other) && (seen === undefined || comparePy(rel.id, seen.id) < 0)) first.set(other, rel);
+      }
+    }
+    const room = limit - dist.size + 1;
+    const kept = await firstStored(store, ns, known, [...first.keys()].sort(comparePy), room + 1);
+    truncated = kept.length > room;
+    level = kept.slice(0, room);
+    for (const id of level) {
+      dist.set(id, hop);
+      via.set(id, first.get(id)!);
+    }
+    if (truncated) break;
+  }
+  let entities = [...dist.keys()].map((id) => known.get(id)!);
+  if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+  return { entities, dist, walked, via, truncated };
+}
+
 /**
  * List the entities within depth hops of one entity, with one batched adjacency read per hop. The walk follows current relations, or with as_of the versions valid then, as retrieve does. Entities are ordered by distance, then id; the first limit of them are kept, and the walk stops once more were reached.
  *
@@ -1901,34 +1964,75 @@ export async function listNeighbors(
   const asOf = ops.parseAsOf(options.as_of, options.known_at);
   return graph.read(async (store, ns) => {
     const start = await endpoint(store, ns, eid);
-    const known = new Map([[start.id, start]]);
-    const dist = new Map([[start.id, 0]]);
-    const walked = new Map<string, Relation>();
-    let level = [start.id];
-    let truncated = false;
-    for (let hop = 1; hop <= depth && level.length; hop++) {
-      const adjacency = await neighbors(store, ns, level, asOf);
-      const reached = new Set<string>();
-      for (const node of level) {
-        for (const [rel, other] of steps(adjacency.get(node) ?? [], node, direction, types)) {
-          walked.set(rel.id, rel);
-          if (!dist.has(other)) reached.add(other);
-        }
-      }
-      const room = limit - dist.size + 1;
-      const kept = await firstStored(store, ns, known, [...reached].sort(comparePy), room + 1);
-      truncated = kept.length > room;
-      level = kept.slice(0, room);
-      for (const id of level) dist.set(id, hop);
-      if (truncated) break;
-    }
-    let entities = [...dist.keys()].map((id) => known.get(id)!);
-    if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+    const { entities, dist, walked, truncated } = await walk(store, ns, start, depth, direction, types, limit, asOf);
     const [first, ...rest] = entities;
     return {
       start: first!,
       neighbors: rest.map((entity) => ({ entity, distance: dist.get(entity.id)! })),
       relations: within(walked.values(), dist).sort((a, b) => comparePy(a.id, b.id)),
+      truncated,
+    };
+  });
+}
+
+export const IMPACT_TYPES = ["CALLS", "CONSTRUCTS"] as const;
+
+export const IMPACT_DEFAULTS = { direction: "in", limit: 500 } as const;
+
+export interface CodeImpactOptions {
+  direction?: "in" | "out" | null;
+  types?: readonly string[] | null;
+  max_depth?: number | null;
+  limit?: number;
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
+}
+
+const IMPACT_KEYS = keysOf<CodeImpactOptions>({
+  direction: true,
+  types: true,
+  max_depth: true,
+  limit: true,
+  as_of: true,
+  known_at: true,
+});
+
+/**
+ * Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
+ *
+ * @param graph (GraphAccess): the graph to read.
+ * @param entityId (string): the declaration or file to start from.
+ * @param options (CodeImpactOptions): direction ("in", the default, for the callers that reach it, or "out" for what it reaches), types (the relation types to follow; null follows CALLS and CONSTRUCTS), max_depth (the most hops, or null to follow until nothing new is reached), limit (default 500), as_of, and known_at.
+ * @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it, and whether limit cut the list; throws NotFoundError when the entity does not exist.
+ */
+export async function codeImpact(
+  graph: GraphAccess,
+  entityId: string,
+  options: CodeImpactOptions = {},
+): Promise<ImpactResult> {
+  checkOptions("code.impact", options, IMPACT_KEYS);
+  const eid = canonicalEntityId(entityId);
+  const direction = options.direction ?? IMPACT_DEFAULTS.direction;
+  if (direction !== "in" && direction !== "out") {
+    throw new ValidationError(`direction must be one of in, out, got ${pyRepr(direction)}`, { field: "direction" });
+  }
+  const types = followed(direction, options.types ?? IMPACT_TYPES, graph.schema)!;
+  const maxDepth = options.max_depth ?? null;
+  if (maxDepth !== null) {
+    requireInt("max_depth", maxDepth);
+    if (maxDepth < 1) throw new ValidationError(`max_depth must be >= 1, got ${maxDepth}`, { field: "max_depth" });
+  }
+  const limit = options.limit ?? IMPACT_DEFAULTS.limit;
+  requireInt("limit", limit);
+  if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
+  const asOf = ops.parseAsOf(options.as_of, options.known_at);
+  return graph.read(async (store, ns) => {
+    const start = await endpoint(store, ns, eid);
+    const { entities, dist, via, truncated } = await walk(store, ns, start, maxDepth, direction, types, limit, asOf);
+    const [first, ...rest] = entities;
+    return {
+      start: first!,
+      reached: rest.map((entity) => ({ entity, distance: dist.get(entity.id)!, via: via.get(entity.id)! })),
       truncated,
     };
   });

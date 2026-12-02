@@ -768,6 +768,18 @@ export interface NeighborsResult {
   truncated: boolean;
 }
 
+export interface ImpactedEntity {
+  entity: Entity;
+  distance: number;
+  via: Relation;
+}
+
+export interface ImpactResult {
+  start: Entity;
+  reached: ImpactedEntity[];
+  truncated: boolean;
+}
+
 export interface PathStep {
   relation: Relation;
   direction: "out" | "in";

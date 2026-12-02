@@ -25,3 +25,25 @@
 ((variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @import.name)
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string (string_fragment) @import.module))))
   (#eq? @_require "require"))
+((call_expression function: (member_expression object: (identifier) @_app property: (property_identifier) @route.verb)
+  arguments: (arguments . (string) @route.path (_) @route.handler .))
+  (#any-of? @_app "app" "router")
+  (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
+((call_expression function: (identifier) @request.verb arguments: (arguments . [(string) (template_string)] @request.url))
+  (#eq? @request.verb "fetch"))
+((call_expression function: (identifier) @request.verb
+  arguments: (arguments . [(string) (template_string)]
+    . (object (pair key: (property_identifier) @_key value: (_) @request.method))))
+  (#eq? @request.verb "fetch")
+  (#eq? @_key "method"))
+((call_expression function: (identifier) @request.verb
+  arguments: (arguments . [(string) (template_string)] . (_) @request.unknown))
+  (#eq? @request.verb "fetch")
+  (#not-match? @request.unknown "^[{]"))
+((call_expression function: (identifier) @request.verb
+  arguments: (arguments . [(string) (template_string)] . (object (spread_element) @request.unknown)))
+  (#eq? @request.verb "fetch"))
+((call_expression function: (member_expression object: (identifier) @_axios property: (property_identifier) @request.verb)
+  arguments: (arguments . [(string) (template_string)] @request.url))
+  (#eq? @_axios "axios")
+  (#any-of? @request.verb "get" "post" "put" "patch" "delete"))

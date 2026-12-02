@@ -4,6 +4,7 @@ import ecmascript from "../../../src/selfgraph/code/queries/ecmascript.scm";
 import go from "../../../src/selfgraph/code/queries/go.scm";
 import java from "../../../src/selfgraph/code/queries/java.scm";
 import javascript from "../../../src/selfgraph/code/queries/javascript.scm";
+import julia from "../../../src/selfgraph/code/queries/julia.scm";
 import kotlin from "../../../src/selfgraph/code/queries/kotlin.scm";
 import lua from "../../../src/selfgraph/code/queries/lua.scm";
 import php from "../../../src/selfgraph/code/queries/php.scm";
@@ -20,6 +21,7 @@ export const QUERIES: Readonly<Record<string, string>> = {
   go: go,
   java: java,
   javascript: javascript,
+  julia: julia,
   kotlin: kotlin,
   lua: lua,
   php: php,
