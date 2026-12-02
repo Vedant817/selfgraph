@@ -1024,3 +1024,101 @@ def test_endpoint_types_resolve_like_entity_types_and_are_only_checked_with_enti
     assert as_schema({"relations": [{"type": "R", "to": {"types": ["Anything"]}}]}).entities == []
     with pytest.raises(ValidationError, match="entities\\[2\\].aliases\\[0\\]"):
         as_schema({**schema, "entities": [*schema["entities"], {"name": "Team", "aliases": ["org"]}]})
+
+
+_INHERIT_SPEC = {
+    "entities": [
+        {"name": "Person", "properties": [{"name": "age", "type": "integer"}]},
+        {"name": "Employee", "parent": "Person", "aliases": ["Staff"]},
+        {"name": "Manager", "parent": "Employee"},
+        {"name": "Company"},
+    ],
+    "relations": [
+        {"type": "WORKS_AT", "from": {"types": ["Person"]}, "to": {"types": ["Company"]}},
+        {"type": "MANAGES", "from": {"types": ["Manager"]}, "to": {"types": ["Employee"]}},
+    ],
+}
+
+
+def test_validate_against_schema_case_variant_subtype_inheritance():
+    schema = as_schema(_INHERIT_SPEC)
+    rel = Extraction.model_validate(
+        {"relations": [{"from_entity": "employee:ann", "type": "WORKS_AT", "to_entity": "company:acme"}]}
+    )
+    for stored_type in ("Employee", "employee", "EMPLOYEE", "Staff", "staff"):
+        assert (
+            validate_against_schema(
+                rel, schema, graph_types={"employee:ann": stored_type, "company:acme": "Company"}, cardinality=False
+            )
+            == []
+        )
+    deep = Extraction.model_validate(
+        {"relations": [{"from_entity": "manager:m", "type": "WORKS_AT", "to_entity": "company:acme"}]}
+    )
+    assert (
+        validate_against_schema(
+            deep, schema, graph_types={"manager:m": "manager", "company:acme": "company"}, cardinality=False
+        )
+        == []
+    )
+    for bad_type in ("company", "robot"):
+        found = validate_against_schema(
+            rel, schema, graph_types={"employee:ann": bad_type, "company:acme": "Company"}, cardinality=False
+        )
+        assert [w.code for w in found] == ["endpoint_type_violation"]
+    upward = Extraction.model_validate(
+        {"relations": [{"from_entity": "person:bob", "type": "MANAGES", "to_entity": "employee:ann"}]}
+    )
+    assert [
+        w.code
+        for w in validate_against_schema(
+            upward, schema, graph_types={"person:bob": "person", "employee:ann": "employee"}, cardinality=False
+        )
+    ] == ["endpoint_type_violation"]
+
+    direct = Extraction.model_validate(
+        {
+            "entities": [
+                {"id": "employee:ann", "type": "employee", "name": "Ann", "properties": {"age": "old"}},
+                {"id": "company:acme", "type": "company", "name": "Acme"},
+            ],
+            "relations": [{"from_entity": "employee:ann", "type": "WORKS_AT", "to_entity": "company:acme"}],
+        }
+    )
+    assert [w.code for w in validate_against_schema(direct, schema)] == ["property_type_mismatch"]
+
+
+def test_strict_mode_checks_inheritance_for_stored_case_variant_entities():
+    plain = fresh_graph("stored-case-inherit")
+    run(plain.entities.create("Ann", "employee"))
+    run(plain.entities.create("Pat", "staff"))
+    run(plain.entities.create("Bob", "person"))
+    run(plain.entities.create("Beta", "company"))
+    run(plain.entities.create("Acme", "Company"))
+    run(plain.entities.create("R2", "Robot"))
+
+    strict = new_graph(namespace=plain.namespace, schema=_INHERIT_SPEC, schema_mode="strict")
+    work_rel = run(strict.relations.create("employee:ann", "WORKS_AT", "company:acme"))
+    assert work_rel.type == "WORKS_AT"
+    inserted = run(
+        strict.insert.facts(
+            {"relations": [{"from_entity": "staff:pat", "type": "WORKS_AT", "to_entity": "company:acme"}]}
+        )
+    )
+    assert inserted.warnings == []
+
+    for from_id, rtype, to_id in (
+        ("company:beta", "WORKS_AT", "company:acme"),
+        ("robot:r2", "WORKS_AT", "company:acme"),
+        ("person:bob", "MANAGES", "employee:ann"),
+    ):
+        with pytest.raises(ValidationError) as err:
+            run(strict.relations.create(from_id, rtype, to_id))
+        assert err.value.code == "schema_violation"
+
+    with pytest.raises(ValidationError, match="property 'age' should be integer") as err:
+        run(strict.entities.update("employee:ann", properties={"age": "old"}))
+    assert err.value.code == "schema_violation"
+
+    assert {r.id for r in run(strict.relations.list()).items} == {work_rel.id, *(r.id for r in inserted.relations)}
+    assert run(strict.entities.get("employee:ann")).properties == {}

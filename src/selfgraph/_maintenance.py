@@ -565,6 +565,38 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     return result
 
 
+async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: bool) -> RenameTypeResult:
+    """Give every relation of one type, with every version, a new type, deriving its id again when it was derived.
+
+    Evidence, decision steps, and the relations each one retired follow the new ids. Nothing is written when a new id
+    is already stored.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param old (str): the relation type to rename, in any spelling normalize_rel_type accepts.
+    @param new (str): the new relation type, already normalized and validated.
+    @param apply (bool): write the rename; False only plans it.
+    @return (RenameTypeResult): what moves, and the new ids already stored; raises ConflictError on apply when any is.
+    """
+    rtype = normalize_rel_type(old)
+    fetch = partial(runner.match_edges, ns, from_label=L_ENTITY, to_label=L_ENTITY, type=rtype)
+    edges = await _ops._paged(fetch, page=_ops._BATCH)
+    await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for e in edges}) if apply else [])
+    rids = _relation_ids(edges, {}, new)
+    changed = [rid for rid, nid in rids.items() if rid != nid]
+    tids = await _ops._traces_touching_relations(runner, ns, changed)
+    conflicts = sorted({rids[rid] for rid in changed if await _ops.relation_exists(runner, ns, rids[rid])})
+    result = RenameTypeResult(
+        dry_run=not apply, old=rtype, new=new, relations=len(rids), decisions=len(tids), conflicts=conflicts
+    )
+    if not apply:
+        return result
+    if conflicts:
+        raise ConflictError("Relation", conflicts[0])
+    await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    return result
+
+
 def lint(
     entities: list[Entity],
     relations: list[Relation],

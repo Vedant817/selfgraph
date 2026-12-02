@@ -10,7 +10,7 @@ from typing import Any
 
 from ..models import CodeNotice
 from ._languages import DATA, LANGUAGES, tables
-from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, SourceFile, Span
+from ._model import Binding, CallSite, Declaration, FileModel, ModuleRef, Request, Route, SourceFile, Span
 from ._resolve import clean_type
 
 __all__ = ["available", "parse_file"]
@@ -26,6 +26,11 @@ _FILE_NOTICES = 20
 _NAME = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*$")
 _PATH = re.compile(r"(?a)^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$")
 _BASES = ("reference.class", "reference.implementation", "reference.interface")
+_HTTP = DATA["http"]
+_PARAM = re.compile(r"(?a):(\w+)|<(?:\w+:)?(\w+)>")
+_VERB_PATH = re.compile(r"([A-Z]+) +(/.*)", re.S)
+_ORIGIN = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/?#]*")
+_UNTIL_QUERY = re.compile(r"[^?#]*")
 
 
 @cache
@@ -243,12 +248,35 @@ def _owner_type(language: str, node: Any, text: _Text) -> str | None:
     return found or None
 
 
-def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
-    """Decide whether a node declares something, returning its kind and the node that names it.
+def _definition_head(t: dict[str, Any], rule: dict[str, Any], node: Any) -> tuple[Any, Any] | None:
+    """Follow a definition's head, such as Julia's f(x) in f(x) = x, through its wrappers to the node that names it.
+
+    @param t (dict[str, Any]): the language tables.
+    @param rule (dict[str, Any]): the head rule: the wrapper types to go "through", the name types it accepts as
+        "names", and whether a "call" must hold the name.
+    @param node (Any): the declaration node.
+    @return (tuple[Any, Any] | None): the name node (None when the head names nothing) and the call that holds it (None
+        when there is none), or None when the node declares nothing.
+    """
+    current = node.named_child(0)
+    while current is not None and current.type in rule["through"]:
+        current = current.named_child(0)
+    call = current if current is not None and current.type in t["calls"] else None
+    if call is not None:
+        current = call.named_child(0)
+    elif rule.get("call"):
+        return None
+    return (current if current is not None and current.type in rule["names"] else None), call
+
+
+def _declaration(t: dict[str, Any], node: Any, text: _Text) -> tuple[str, str, Any] | None:
+    """Decide whether a node declares something, returning its kind, its name, and the call that names it.
 
     @param t (dict[str, Any]): the language tables.
     @param node (Any): a captured node.
-    @return (tuple[str, Any] | None): the kind and the name node, or None when the node declares nothing.
+    @param text (_Text): the file text.
+    @return (tuple[str, str, Any] | None): the kind, the name as written ("" when nothing names it), and the head call
+        that is part of the declaration rather than a call (or None), or None when the node declares nothing.
     """
     elixir = t.get("elixir")
     if elixir is not None:
@@ -261,15 +289,15 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
         if head is None:
             return None
         if word in elixir["modules"]:
-            return "namespace", head
+            return "namespace", text.node(head), None
         if word in elixir["functions"]:
-            return "function", head.child_by_field_name("target") or head
+            return "function", text.node(head.child_by_field_name("target") or head), head
         return None
     spec = t["declarations"].get(node.type)
     if spec is None:
         return None
     if isinstance(spec, str):
-        return spec, _identifier(node)
+        spec = {"kind": spec}
     if "requires" in spec and node.child_by_field_name(spec["requires"]) is None:
         return None
     kind = spec.get("kind")
@@ -282,30 +310,19 @@ def _declaration(t: dict[str, Any], node: Any) -> tuple[str, Any] | None:
             break
     if kind is None:
         return None
-    if "name" in spec:
+    call = None
+    if "head" in spec:
+        found = _definition_head(t, spec["head"], node)
+        if found is None:
+            return None
+        name, call = found
+    elif "name" in spec:
         name = node.child_by_field_name(spec["name"])
     elif "name_types" in spec:
         name = _first_of(node, spec["name_types"])
     else:
         name = _identifier(node)
-    return kind, name
-
-
-def _elixir_head(t: dict[str, Any], node: Any) -> bool:
-    """Report whether a node is the head of an Elixir def, which names the function rather than calling it.
-
-    @param t (dict[str, Any]): the language tables.
-    @param node (Any): a call node.
-    @return (bool): True for the first argument of a def, defp, or defmacro call.
-    """
-    elixir = t.get("elixir")
-    if elixir is None or node.parent is None or node.parent.type != "arguments":
-        return False
-    call = node.parent.parent
-    target = call.child_by_field_name("target") if call is not None else None
-    if target is None or target.text.decode("utf-8") not in elixir["functions"]:
-        return False
-    return node.parent.named_children[0].id == node.id
+    return kind, spec.get("prefix", "") + text.node(name) if name is not None else "", call
 
 
 def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
@@ -322,6 +339,9 @@ def _callee(spec: dict[str, Any] | None, node: Any, text: _Text) -> str:
             return ""
         name = text.node(target)
         return "" if spec.get("capitalized") and not re.match(r"[A-Z]", _last_segment(name)) else name
+    if spec is not None and "until" in spec:
+        mark = _first_of(node, (spec["until"],))
+        return text.data[node.start_byte : mark.end_byte].decode("utf-8") if mark is not None else ""
     target = None
     for field in ("function", "method", "target", "name"):
         target = node.child_by_field_name(field)
@@ -422,7 +442,13 @@ def _import_nodes(rule: dict[str, Any], node: Any) -> list[Any]:
                         pending.extend(reversed(child.named_children))
         current = found
     unwrap = rule.get("unwrap", {})
-    return [(n.child_by_field_name(unwrap[n.type]) or n) if n.type in unwrap else n for n in current]
+    out = []
+    for n in current:
+        if n.type in unwrap:
+            field = unwrap[n.type]
+            n = (n.child_by_field_name(field) if field is not None else n.named_child(0)) or n
+        out.append(n)
+    return out
 
 
 def _errors(root: Any, path: str) -> list[CodeNotice]:
@@ -466,6 +492,141 @@ def _describe(t: dict[str, Any], node: Any, text: _Text, called: Any) -> str:
     return "path:" + value if _PATH.match(value) else ""
 
 
+def _literal(raw: str) -> str | None:
+    """The value of a plain string literal, or None for anything else, such as interpolation, escapes, or prefixes.
+
+    @param raw (str): the literal as written.
+    @return (str | None): the text between its quotes, or None.
+    """
+    if len(raw) < 2 or raw[0] not in "\"'`" or raw[-1] != raw[0] or "\\" in raw or "${" in raw:
+        return None
+    inner = raw[1:-1]
+    return None if raw[0] in inner else inner
+
+
+def _methods(raw: str) -> list[str] | None:
+    """Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+
+    @param raw (str): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+    @return (list[str] | None): the methods in upper case, or None when one of them is not a literal method.
+    """
+    inner = raw.strip()
+    if inner[:1] in "[({" and inner[-1:] in "])}":
+        inner = inner[1:-1]
+    out: list[str] = []
+    for item in (part.strip() for part in inner.split(",")):
+        value = _literal(item) if item else ""
+        if value is None and item.startswith("RequestMethod."):
+            value = item[len("RequestMethod.") :]
+        if value is None or (value and value.upper() not in _HTTP["methods"]):
+            return None
+        if value and value.upper() not in out:
+            out.append(value.upper())
+    return out or None
+
+
+def _template(path: str) -> str:
+    """Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+
+    @param path (str): the route path.
+    @return (str): the path template.
+    """
+    return "/".join(
+        "{" + (found[1] or found[2]) + "}" if (found := _PARAM.fullmatch(seg)) else seg for seg in path.split("/")
+    )
+
+
+def _line(text: _Text, node: Any) -> tuple[Span, str]:
+    """The line a node starts on, without its indentation and trailing spaces, as a span and its bounded quote.
+
+    @param text (_Text): the file text.
+    @param node (Any): the node.
+    @return (tuple[Span, str]): the span and the quote.
+    """
+    row = node.start_point[0]
+    start = text.line_starts[row]
+    end = text.line_starts[row + 1] - 1 if row + 1 < len(text.line_starts) else len(text.text)
+    line = text.text[start:end]
+    lead = len(line) - len(line.lstrip(" \t"))
+    quote = line[lead:].rstrip(" \t\r")[: _LIMITS["call"]]
+    begin = start + lead
+    return Span(begin, begin + len(quote), row + 1, lead + 1, row + 1, lead + len(quote) + 1), quote
+
+
+def _routes(
+    language: str,
+    found: dict[int, dict[str, Any]],
+    owners: list[dict[str, Any]],
+    text: _Text,
+    decls: dict[tuple[int, int], int],
+) -> list[Route]:
+    """Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not
+    literal.
+
+    @param language (str): the language id.
+    @param found (dict[int, dict[str, Any]]): the route captures, by the start of their verb.
+    @param owners (list[dict[str, Any]]): the captures of the classes whose mapping prefixes the routes inside them.
+    @param text (_Text): the file text.
+    @param decls (dict[tuple[int, int], int]): the declarations, by span.
+    @return (list[Route]): the routes, in document order.
+    """
+    out: list[Route] = []
+    for _, caps in sorted(found.items()):
+        handler = caps.get("route.handler")
+        if handler is None:
+            continue
+        path = _literal(text.node(caps["route.path"])) if "route.path" in caps else ""
+        verb = _HTTP["verbs"][text.node(caps["route.verb"])]
+        methods = _methods(text.node(caps["route.methods"])) if "route.methods" in caps else [verb]
+        explicit = _VERB_PATH.fullmatch(path or "")
+        if explicit and explicit[1] in _HTTP["methods"] and verb == "ANY":
+            methods, path = [explicit[1]], explicit[2]
+        held = [o for o in owners if o["route.owner"].start_byte <= handler.start_byte < o["route.owner"].end_byte]
+        if held:
+            prefix = _literal(text.node(held[-1]["route.prefix"])) if "route.prefix" in held[-1] else None
+            if prefix is None or path is None:
+                continue
+            path = prefix.rstrip("/") + "/" + path.lstrip("/") if path else prefix
+        if path is None or methods is None:
+            continue
+        if language in _HTTP["slash"] and not path.startswith("/"):
+            path = "/" + path
+        if not path.startswith("/"):
+            continue
+        span = text.span(handler)
+        target = text.node(handler)
+        handled = "" if (span.start, span.end) in decls or not _PATH.match(target) else target
+        line, quote = _line(text, caps["route.verb"])
+        out.extend(Route(method, _template(path), handled, span.start, line, quote) for method in methods)
+    return out
+
+
+def _requests(found: dict[int, dict[str, Any]], text: _Text) -> list[Request]:
+    """Turn the client call captures of a file into requests, keeping those whose URL is a literal with a path.
+
+    @param found (dict[int, dict[str, Any]]): the client call captures, by the start of their verb.
+    @param text (_Text): the file text.
+    @return (list[Request]): the requests, in document order, with the method "" when the call does not fix it.
+    """
+    out: list[Request] = []
+    for _, caps in sorted(found.items()):
+        url = _literal(text.node(caps["request.url"])) if "request.url" in caps else None
+        origin = _ORIGIN.match(url or "")
+        path = _UNTIL_QUERY.match(url[origin.end() :] if origin and url else url or "")[0]
+        if origin and not path:
+            path = "/"
+        if url is None or not path.startswith("/"):
+            continue
+        method = _HTTP["verbs"][text.node(caps["request.verb"])]
+        if "request.method" in caps:
+            listed = _methods(text.node(caps["request.method"]))
+            method = listed[0] if listed is not None and len(listed) == 1 else ""
+        line, quote = _line(text, caps["request.verb"])
+        at = text.span(caps["request.verb"]).start
+        out.append(Request("" if "request.unknown" in caps else method, path, at, line, quote))
+    return out
+
+
 def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model: FileModel, called: Any) -> None:
     """Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
 
@@ -485,6 +646,9 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
     decls = {(d.span.start, d.span.end): i for i, d in enumerate(model.declarations)}
     scopes: set[tuple[int, int]] = set()
     out: list[Binding] = []
+    routes: dict[int, dict[str, Any]] = {}
+    owners: dict[int, dict[str, Any]] = {}
+    requests: dict[int, dict[str, Any]] = {}
     for _, caps in tree_sitter.QueryCursor(query).matches(root):
 
         def one(name: str, caps: dict[str, list[Any]] = caps) -> Any:
@@ -500,6 +664,19 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         for node in caps.get("local.scope", []):
             span = text.span(node)
             scopes.add((span.start, span.end))
+        anchor = one("route.owner") or one("route.verb")
+        if anchor is not None:
+            bucket = owners if "route.owner" in caps else routes
+            bucket.setdefault(anchor.start_byte, {}).update(
+                {k: v[0] for k, v in caps.items() if k.startswith("route.")}
+            )
+            continue
+        verb = one("request.verb")
+        if verb is not None:
+            requests.setdefault(verb.start_byte, {}).update(
+                {k: v[0] for k, v in caps.items() if k.startswith("request.")}
+            )
+            continue
         module = one("import.module")
         if module is not None:
             local = one("local.definition.import") or one("import.default")
@@ -549,6 +726,8 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             if node is not None:
                 out.append(Binding(key[7:], text.node(node), "", text.span(node)))
     model.scopes = sorted(scopes)
+    model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls)
+    model.requests = _requests(requests, text)
     model.bindings = sorted(out, key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
 
 
@@ -598,14 +777,17 @@ def parse_file(source: SourceFile) -> FileModel:
         return bool(spec)
 
     stack: list[tuple[int, int]] = []
+    heads: set[int] = set()
     for node, kinds in ordered:
         while stack and stack[-1][1] <= node.start_byte:
             stack.pop()
         parent = stack[-1][0] if stack else None
-        declared = _declaration(t, node) if "decl" in kinds or "call" in kinds else None
-        if declared is not None and declared[1] is not None:
-            kind, name_node = declared
-            name = _clean(text.node(name_node), _LIMITS["callee"])
+        declared = _declaration(t, node, text) if "decl" in kinds or "call" in kinds else None
+        if declared is not None:
+            kind, raw, head = declared
+            if head is not None:
+                heads.add(head.id)
+            name = _clean(raw, _LIMITS["callee"])
             if name:
                 owner = model.declarations[parent] if parent is not None else None
                 owner_type = _owner_type(source.language, node, text) if kind in ("function", "method") else None
@@ -629,7 +811,7 @@ def parse_file(source: SourceFile) -> FileModel:
                 continue
         if declared is not None and "elixir" in t:
             continue
-        if "call" in kinds and not _elixir_head(t, node):
+        if "call" in kinds and node.id not in heads:
             callee = called(node)
             if not callee:
                 continue

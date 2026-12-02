@@ -16,7 +16,7 @@ from typing import Any, NoReturn, get_args
 from . import _ops
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
-from ._install import AGENTS, apply_changes, plan_install, server_command
+from ._install import AGENTS, apply_changes, apply_hooks, plan_hooks, plan_install, server_command
 from .citations import check_citations
 from .code._files import SKIPPED_NAMES
 from .errors import (
@@ -75,6 +75,7 @@ _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names di
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.sid, n.name LIMIT 5' --param ns=default
   Kuzu (one node table N, the record as JSON in doc):
     selfgraph query "MATCH (n:N {label: 'Entity', ns: \\$ns}) RETURN n.id, n.doc LIMIT 5" --param ns=default"""
+_READ_ONLY_HELP = "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -827,6 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--host", default="127.0.0.1", help="HTTP address to bind (default 127.0.0.1)")
     mcp.add_argument("--port", default="8765", help="HTTP port (default 8765)")
     mcp.add_argument("--token", help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (
@@ -1021,11 +1023,16 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
-    mr = mta.add_parser("rename-type", help="rename an entity type and move its ids; prints the plan unless --apply")
-    mr.add_argument("old", help="the entity type to rename")
-    mr.add_argument("new", help="the new entity type")
+    mr = mta.add_parser("rename-type", help="rename an entity or relation type; prints the plan unless --apply")
+    mr.add_argument("old", help="the type to rename")
+    mr.add_argument("new", help="the new type")
+    mr.add_argument("--relation", action="store_true", help="rename a relation type instead of an entity type")
     mr.add_argument("--apply", action="store_true", help="rename what the plan lists")
-    mr.set_defaults(func=lambda g, a: g.maintenance.rename_type(a.old, a.new, dry_run=not a.apply))
+    mr.set_defaults(
+        func=lambda g, a: g.maintenance.rename_type(
+            a.old, a.new, kind="relation" if a.relation else "entity", dry_run=not a.apply
+        )
+    )
     mu = mta.add_parser("duplicate-entities", help="list groups of entities the default resolver would merge")
     mu.add_argument("--type", help="only entities of this type and the types it may merge with")
     mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
@@ -1125,7 +1132,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
 
-    code = sub.add_parser("code", help="index source code into the graph").add_subparsers(dest="action", required=True)
+    code = sub.add_parser("code", help="index source code into the graph, or follow its calls").add_subparsers(
+        dest="action", required=True
+    )
     ci = code.add_parser(
         "index",
         help="parse source files into files, declarations, module references, and call sites; unchanged "
@@ -1153,6 +1162,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
     )
     ci.set_defaults(func=_code_index)
+    cm = code.add_parser("impact", help="follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    cm.add_argument("id")
+    cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
+    cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")
+    cm.add_argument("--type", action="append", help="follow this relation type instead (repeatable)")
+    cm.add_argument("--limit", type=int, default=500, help="most entities to return (default 500)")
+    cm.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
+    cm.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
+    cm.set_defaults(
+        func=lambda g, a: g.code.impact(
+            a.id,
+            direction="out" if a.out else "in",
+            types=a.type,
+            max_depth=a.depth,
+            limit=a.limit,
+            as_of=a.as_of,
+            known_at=a.known_at,
+        )
+    )
+    hook_help = (
+        "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the "
+        "background with the global options given here"
+    )
+    hook = code.add_parser("hook", help="keep the code graph fresh on commit, merge, and checkout")
+    hi = hook.add_subparsers(dest="hook_action", required=True).add_parser(
+        "install", help="add or remove the git hooks", description=hook_help
+    )
+    hi.add_argument("directories", nargs="*", metavar="DIRECTORY", help="roots to index (default: this folder)")
+    hi.add_argument("--remove", action="store_true", help="remove the selfgraph lines, and each hook left empty")
+    _add_globals(hi, nested=True, listed=True)
+    hi.set_defaults(func=None)
 
     ent = sub.add_parser(
         "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
@@ -1542,6 +1582,21 @@ def _install(args: argparse.Namespace, settings: dict[str, str]) -> int:
     return 0
 
 
+def _code_hook(args: argparse.Namespace, settings: dict[str, str]) -> int:
+    """Add or remove the git hooks that index code on commit, merge, and checkout, and print one line per hook.
+
+    @param args (argparse.Namespace): the parsed code hook install command.
+    @param settings (dict[str, str]): the settings given as flags that the store does not ignore.
+    @return (int): the process exit code.
+    """
+    command, server_args = server_command()
+    changes = plan_hooks(args.directories, remove=args.remove, command=[command, *server_args[:-1]], settings=settings)
+    lines = apply_hooks(changes)
+    if lines:
+        print("\n".join(lines), flush=True)
+    return 0
+
+
 async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSettings) -> int:
     """Run a command showing the library's warnings and progress (such as 'extracting chunk 3/12') on stderr.
 
@@ -1605,8 +1660,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 run_stdio(settings)
             return 0
+        given = {key: v for key, v in flags.items() if v is not None and key not in ignored}
         if args.command == "install":
-            return _install(args, {key: v for key, v in flags.items() if v is not None and key not in ignored})
+            return _install(args, given)
+        if args.command == "code" and args.action == "hook":
+            return _code_hook(args, given)
         return asyncio.run(_run_with_diagnostics(args, settings))
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

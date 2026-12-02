@@ -67,6 +67,19 @@ const WRITE_SPEC = {
   ],
 };
 
+const INHERIT_SPEC = {
+  entities: [
+    { name: "Person", properties: [{ name: "age", type: "integer" as const }] },
+    { name: "Employee", parent: "Person", aliases: ["Staff"] },
+    { name: "Manager", parent: "Employee" },
+    { name: "Company" },
+  ],
+  relations: [
+    { type: "WORKS_AT", from: { types: ["Person"] }, to: { types: ["Company"] } },
+    { type: "MANAGES", from: { types: ["Manager"] }, to: { types: ["Employee"] } },
+  ],
+};
+
 const PERSON = { id: "person:p", type: "Person", name: "P", properties: { age: 1 } };
 const COMPANY = { id: "company:c", type: "Company", name: "C" };
 
@@ -514,6 +527,67 @@ describe("validateAgainstSchema", () => {
     expect(below).toMatchObject([{ code: "cardinality_violation", message: expect.stringContaining("below min 2") }]);
   });
 
+  it("keeps subtype inheritance for case-variant stored types and rejects invalid types", () => {
+    const schema = asSchema(INHERIT_SPEC)!;
+    const rel = Extraction.parse({
+      relations: [{ from_entity: "employee:ann", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    for (const storedType of ["Employee", "employee", "EMPLOYEE", "Staff", "staff"]) {
+      expect(
+        validateAgainstSchema(rel, schema, {
+          graphTypes: new Map([
+            ["employee:ann", storedType],
+            ["company:acme", "Company"],
+          ]),
+          cardinality: false,
+        }),
+      ).toEqual([]);
+    }
+    const deep = Extraction.parse({
+      relations: [{ from_entity: "manager:m", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    expect(
+      validateAgainstSchema(deep, schema, {
+        graphTypes: new Map([
+          ["manager:m", "manager"],
+          ["company:acme", "company"],
+        ]),
+        cardinality: false,
+      }),
+    ).toEqual([]);
+    for (const badType of ["company", "robot"]) {
+      const found = validateAgainstSchema(rel, schema, {
+        graphTypes: new Map([
+          ["employee:ann", badType],
+          ["company:acme", "Company"],
+        ]),
+        cardinality: false,
+      });
+      expect(found.map((w) => w.code)).toEqual(["endpoint_type_violation"]);
+    }
+    const upward = Extraction.parse({
+      relations: [{ from_entity: "person:bob", type: "MANAGES", to_entity: "employee:ann" }],
+    });
+    expect(
+      validateAgainstSchema(upward, schema, {
+        graphTypes: new Map([
+          ["person:bob", "person"],
+          ["employee:ann", "employee"],
+        ]),
+        cardinality: false,
+      }).map((w) => w.code),
+    ).toEqual(["endpoint_type_violation"]);
+
+    const direct = Extraction.parse({
+      entities: [
+        { id: "employee:ann", type: "employee", name: "Ann", properties: { age: "old" } },
+        { id: "company:acme", type: "company", name: "Acme" },
+      ],
+      relations: [{ from_entity: "employee:ann", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    expect(validateAgainstSchema(direct, schema).map((w) => w.code)).toEqual(["property_type_mismatch"]);
+  });
+
   it("checks datetime properties as ISO 8601", () => {
     const spec = { entities: [{ name: "Event", properties: [{ name: "at", type: "datetime" }] }] };
     const codes = (value: unknown) =>
@@ -751,6 +825,44 @@ describe("schema through the client", () => {
     expect(warnings).toEqual([
       "selfgraph: schema warning [property_type_mismatch]: entity person:jane property 'age' should be integer",
     ]);
+  });
+
+  it("checks inheritance in strict mode for stored entities with case-variant types", async () => {
+    const plain = open();
+    await plain.entities.create("Ann", "employee");
+    await plain.entities.create("Pat", "staff");
+    await plain.entities.create("Bob", "person");
+    await plain.entities.create("Beta", "company");
+    await plain.entities.create("Acme", "Company");
+    await plain.entities.create("R2", "Robot");
+
+    const strict = open({ namespace: plain.namespace, schema: INHERIT_SPEC, schema_mode: "strict" });
+    const workRel = await strict.relations.create("employee:ann", "WORKS_AT", "company:acme");
+    expect(workRel.type).toBe("WORKS_AT");
+    const inserted = await strict.insert.facts({
+      relations: [{ from_entity: "staff:pat", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    expect(inserted.warnings).toEqual([]);
+
+    for (const [fromId, rtype, toId] of [
+      ["company:beta", "WORKS_AT", "company:acme"],
+      ["robot:r2", "WORKS_AT", "company:acme"],
+      ["person:bob", "MANAGES", "employee:ann"],
+    ] as const) {
+      await expect(strict.relations.create(fromId, rtype, toId)).rejects.toMatchObject({
+        code: "schema_violation",
+      });
+    }
+    await expect(strict.entities.update("employee:ann", { properties: { age: "old" } })).rejects.toMatchObject({
+      code: "schema_violation",
+      message: expect.stringContaining("property 'age' should be integer"),
+    });
+
+    const storedRels = await strict.relations.list();
+    expect(storedRels.items.map((r) => r.id).sort()).toEqual(
+      [workRel.id, ...inserted.relations.map((r) => r.id)].sort(),
+    );
+    expect((await strict.entities.get("employee:ann"))?.properties).toEqual({});
   });
 
   it("drops off-schema extractions on a strict text insert but rejects them on facts insert", async () => {

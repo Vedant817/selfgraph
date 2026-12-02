@@ -31,6 +31,7 @@ from selfgraph import (
     neighbors_dot,
     neighbors_mermaid,
 )
+from selfgraph._install import hook_block, merge_hook
 from selfgraph._ops import parse_time
 from selfgraph._serde import json_iso
 from selfgraph._tracing import (
@@ -79,6 +80,7 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
+    _read_only,
     namespace_listing,
     parse_json,
     scan_folder,
@@ -300,9 +302,23 @@ SCHEMA_CASES = [
         "entities": [{"id": "person:n", "type": "Person", "name": "N", "properties": {"age": None}}],
         "relations": [],
     },
+    {
+        "entities": [],
+        "relations": [
+            {"from_entity": "manager:stored", "type": "WORKS_AT", "to_entity": "org:o"},
+            {"from_entity": "user:stored", "type": "KNOWS", "to_entity": "manager:stored"},
+            {"from_entity": "company:lower", "type": "WORKS_AT", "to_entity": "org:o"},
+        ],
+    },
 ]
 
-GRAPH_TYPES = {"company:stored": "Company", "org:o": "org"}
+GRAPH_TYPES = {
+    "company:stored": "Company",
+    "org:o": "org",
+    "manager:stored": "manager",
+    "user:stored": "USER",
+    "company:lower": "company",
+}
 
 OWN_KEY_SPEC = {
     "entities": [
@@ -489,6 +505,20 @@ def llm_setting_errors():
         except ValidationError as exc:
             out.append([exc.code, exc.field, surface_hint(str(exc))])
     return out
+
+
+def mcp_read_only():
+    """Parse the read_only setting and list the tools a read-only MCP server serves.
+
+    @return (dict): each value's parsed flag or error, and the sorted read-only tool names.
+    """
+    settings = []
+    for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"):
+        try:
+            settings.append(_read_only(value))
+        except ValidationError as exc:
+            settings.append([exc.code, exc.field, surface_hint(str(exc))])
+    return {"settings": settings, "tools": sorted(fn.__name__ for fn in mcp_server._served_tools(True))}
 
 
 TOKEN_CHUNK_TEXTS = [
@@ -924,6 +954,7 @@ def schema_warnings():
         "llm_prefix_errors": llm_prefix_errors(),
         "deep_property_errors": deep_property_errors(),
         "llm_setting_errors": llm_setting_errors(),
+        "mcp_read_only": mcp_read_only(),
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "terms_subtypes": [
@@ -1006,6 +1037,28 @@ CODE_IGNORE_CASES = [
     ],
 ]
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
+
+
+HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's", "level": ""}
+HOOK_TEXTS = [None, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"]
+
+
+def code_hooks():
+    """Render code hook blocks and merge them into and out of hook scripts.
+
+    @return (dict): the blocks per argument set, and each script merged with a block, a new block, and none.
+    """
+    blocks = [
+        hook_block(["selfgraph"], {}, [], ""),
+        hook_block(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
+        hook_block(["/opt/my python/bin/python", "-m", "selfgraph"], {"namespace": "x"}, ["."], "it's"),
+    ]
+    merged = []
+    for text in HOOK_TEXTS:
+        first = merge_hook(text, blocks[0])
+        second = merge_hook(first, blocks[1])
+        merged.append([first, second, merge_hook(second, blocks[1]), merge_hook(second, None), merge_hook(text, None)])
+    return {"blocks": blocks, "merged": merged}
 
 
 def code_ignore():
@@ -1153,14 +1206,23 @@ CODE_PARSE_FILES = [
     ),
     ("m.lua", 'local json = require("json")\nlocal M = {}\nreturn M\n'),
     ("c/T.sol", "contract T is Base {\n  function f(uint a) public returns (uint) { uint b = a; return b; }\n}\n"),
+    (
+        "src/m.jl",
+        'module M\nimport .A: b as c, d\nusing ..E\ninclude("x/y.jl")\nf(x::T; k=1) where {T} = g(x, k)\n'
+        "function +(a, b)::Int\n  map(a) do z\n    h(z)\n  end\nend\n(o::O)(x) = o.n(x)\nBase.@kwdef struct P <: Q{Int} end\nend\n",
+    ),
+    (
+        "web/api.js",
+        'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
+    ),
 ]
 
 
 def code_parse():
-    """Parse inline sources in sixteen languages and report what each file holds, and which grammars load.
+    """Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
-        bindings, scopes, and notices.
+        bindings, scopes, routes, requests, and notices.
     """
     from dataclasses import asdict
 
@@ -1176,6 +1238,8 @@ def code_parse():
                 "calls": [asdict(c) for c in f.calls],
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
+                "routes": [asdict(r) for r in f.routes],
+                "requests": [asdict(r) for r in f.requests],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }
@@ -1213,6 +1277,7 @@ def code_facts():
 
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
 RESOLVE_FIXTURE = CODE_FIXTURE + "-resolve"
+ENDPOINTS_FIXTURE = CODE_FIXTURE + "-endpoints"
 
 
 async def code_graph(graph, fixture=CODE_FIXTURE):
@@ -2742,6 +2807,7 @@ async def write(graph):
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
+    out["code_impact"] = await code_impact(graph)
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
@@ -3873,10 +3939,12 @@ async def renamed_types(graph):
     await g.entities.create("Ann", "Employer")
     plan = await g.maintenance.rename_type("company", "Employer")
     done = await g.maintenance.rename_type("company", "Employer", dry_run=False)
+    relation = await g.maintenance.rename_type("works at", "employed_by", kind="relation", dry_run=False)
     return to_jsonable(
         {
             "plan": plan,
             "done": done,
+            "relation": relation,
             "edges": [
                 await graph.store.match_edges(ns, from_label=label) for label in ("Entity", "Profile", "DecisionTrace")
             ],
@@ -3888,6 +3956,63 @@ async def renamed_types(graph):
                 await error_of(g.maintenance.rename_type("Person", "Employer", dry_run=False)),
                 await error_of(g.maintenance.rename_type("Person", "Relation")),
                 await error_of(g.maintenance.rename_type("Person", " ")),
+                await error_of(g.maintenance.rename_type("LIKES", "X", kind="edge")),
+            ],
+        }
+    )
+
+
+async def code_impact(graph):
+    """Follow calls transitively in both directions with ties, types, a depth, a limit, as_of, and a deleted entity.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each walk's entities, distances, and via relations, one full result, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_impact")
+    calls = [
+        ("ab", "CALLS", "2020"),
+        ("bc", "CALLS", "2020"),
+        ("cd", "CALLS", "2020"),
+        ("de", "CALLS", "2020"),
+        ("ef", "CONSTRUCTS", "2020"),
+        ("ac", "CALLS", "2031"),
+        ("ga", "USES", "2020"),
+        ("fx", "CALLS", "2020"),
+    ]
+    relations = [
+        {
+            "id": f"relation:{pair}",
+            "from_entity": f"function:{pair[0]}",
+            "type": rtype,
+            "to_entity": f"function:{pair[1]}",
+            "event_time": f"{year}-01-01",
+        }
+        for pair, rtype, year in calls
+    ]
+    await g.insert.facts({"entities": [{"type": "Function", "name": n} for n in "abcdefgx"], "relations": relations})
+    await g.entities.delete("function:x")
+
+    def walk(result):
+        return [[r.entity.id, r.distance, r.via.id] for r in result.reached] + [result.truncated]
+
+    return to_jsonable(
+        {
+            "walks": [
+                walk(await g.code.impact("function:f")),
+                walk(await g.code.impact("function:a", direction="out")),
+                walk(await g.code.impact("function:c", types=["uses", "Calls"])),
+                walk(await g.code.impact("function:a", direction="out", max_depth=2)),
+                walk(await g.code.impact("function:a", direction="out", limit=3)),
+                walk(await g.code.impact("function:a", direction="out", as_of="2025-01-01")),
+            ],
+            "full": await g.code.impact("Function:E", max_depth=1),
+            "errors": [
+                await error_of(g.code.impact("function:x")),
+                await error_of(g.code.impact("function:a", direction="both")),
+                await error_of(g.code.impact("function:a", max_depth=0)),
+                await error_of(g.code.impact("function:a", limit=0)),
+                await error_of(g.code.impact("function:a", types=[])),
+                await error_of(g.code.impact("nocolon")),
             ],
         }
     )
@@ -4814,6 +4939,9 @@ async def main():
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
         return
+    if cmd == "code_hooks":
+        json.dump(code_hooks(), sys.stdout, ensure_ascii=False)
+        return
     if cmd == "code_ignore":
         json.dump(code_ignore(), sys.stdout, ensure_ascii=False)
         return
@@ -4946,6 +5074,8 @@ async def main():
             result = await code_graph(graph)
         elif cmd == "code_resolve":
             result = await code_graph(graph, RESOLVE_FIXTURE)
+        elif cmd == "code_endpoints":
+            result = await code_graph(graph, ENDPOINTS_FIXTURE)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:

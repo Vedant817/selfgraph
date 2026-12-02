@@ -27,6 +27,39 @@ async function staffed(g: SelfGraph): Promise<string> {
 await forEachStore("maintenance.renameType", (spec) => {
   const open = freshGraphs(spec, "rename");
 
+  it("renames a relation type with its versions, evidence, steps, and retirements", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    const first = await g.relations.create("person:ann", "WORKS_AT", "company:acme", {
+      evidence: [{ source_id: "s1" }],
+    });
+    await g.relations.update(first.id, { set_properties: { role: "dev" } });
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex");
+    await g.decisions.create("Join", { steps: [first.id] });
+    const plan = await g.maintenance.renameType("works at", "employed_by", { kind: "relation" });
+    expect(plan).toMatchObject({ old: "WORKS_AT", new: "EMPLOYED_BY", entities: 0, relations: 2, decisions: 1 });
+    expect(plan.warnings.map((w) => w.code)).toEqual(["unknown_relation_type"]);
+    await g.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation", dry_run: false });
+    expect(await g.relations.get(first.id)).toBeNull();
+    const moved = relationId("person:ann", "EMPLOYED_BY", "company:acme");
+    const versions = await g.relations.versions(moved, { newest_first: false });
+    expect(versions.map((v) => [v.type, v.revision, v.properties])).toEqual([
+      ["EMPLOYED_BY", 1, {}],
+      ["EMPLOYED_BY", 2, { role: "dev" }],
+    ]);
+    expect(versions[1]!.invalidated_by).toBe(relationId("person:ann", "EMPLOYED_BY", "company:globex"));
+    expect((await g.relations.evidence(moved)).items.map((e) => e.source_id)).toEqual(["s1"]);
+    expect((await g.decisions.list()).items[0]!.steps.map((s) => s.relation_id)).toEqual([moved]);
+    await g.relations.create("person:ann", "LIKES", "company:acme");
+    await g.relations.create("person:ann", "ENJOYS", "company:acme");
+    const taken = relationId("person:ann", "ENJOYS", "company:acme");
+    expect((await g.maintenance.renameType("likes", "enjoys", { kind: "relation" })).conflicts).toEqual([taken]);
+    const apply = g.maintenance.renameType("LIKES", "ENJOYS", { kind: "relation", dry_run: false });
+    await expect(apply).rejects.toThrow(ConflictError);
+    await expect(g.maintenance.renameType("LIKES", "prefers", { kind: "relation" })).rejects.toThrow(/reserved/);
+    await expect(g.maintenance.renameType("LIKES", "X", { kind: "edge" as never })).rejects.toThrow(/kind must be/);
+  });
+
   it("moves ids, every relation version, and what references them", async () => {
     const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
     const first = await staffed(g);

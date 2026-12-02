@@ -19,7 +19,7 @@ import type {
 import { insertWarning } from "../models.js";
 import * as ops from "../ops.js";
 import { DefaultResolver, duplicateEntities } from "../resolution.js";
-import { canonicalEntityType, canonicalRelationType } from "../schema.js";
+import { canonicalEntityType, canonicalRelationType, relationIndex } from "../schema.js";
 import {
   checkOptions,
   keysOf,
@@ -52,6 +52,7 @@ export interface DedupeRelationsOptions {
 }
 
 export interface RenameTypeOptions {
+  kind?: "entity" | "relation";
   dry_run?: boolean;
 }
 
@@ -71,7 +72,7 @@ export interface DuplicateEntitiesOptions {
 }
 
 const DEDUPE_RELATIONS_KEYS = keysOf<DedupeRelationsOptions>({ dry_run: true });
-const RENAME_TYPE_KEYS = keysOf<RenameTypeOptions>({ dry_run: true });
+const RENAME_TYPE_KEYS = keysOf<RenameTypeOptions>({ kind: true, dry_run: true });
 const DUPLICATE_ENTITIES_KEYS = keysOf<DuplicateEntitiesOptions>({ type: true, threshold: true, limit: true });
 const SKEW_MS = 60_000;
 const UNSCORED = `no items have a relevance score yet; ${DECAY_HINT}`;
@@ -366,39 +367,49 @@ export class Maintenance extends Resource {
   }
 
   /**
-   * Rename an entity type across stored data, moving each entity to the new type and id.
+   * Rename an entity or relation type across stored data, moving what has it to the new type and id.
    *
-   * Every entity of type old, ignoring letter case and placeholders included, takes type new and the id new:<name part>. Its relations move with every version, relation, preference, and decision ids derived from it are derived again, and its evidence, profile, decision links, and the merge records it survived follow. A new id that is already stored is a conflict: a dry run lists it, and an apply throws ConflictError before writing. With a schema, a type it does not declare gives an unknown_entity_type warning, or fails in strict mode.
+   * Every entity of type old, ignoring letter case and placeholders included, takes type new and the id new:<name part>. Its relations move with every version, relation, preference, and decision ids derived from it are derived again, and its evidence, profile, decision links, and the merge records it survived follow. With kind "relation", every version of every relation of type old takes type new, its id derived again when it was derived, with its evidence, decision steps, and retirements. A new id that is already stored is a conflict: a dry run lists it, and an apply throws ConflictError before writing. With a schema, a type it does not declare gives an unknown_entity_type or unknown_relation_type warning, or fails in strict mode.
    *
-   * @param old (string): the entity type to rename.
-   * @param type (string): the new entity type; with a schema, an alias becomes its type name.
-   * @param options (RenameTypeOptions): dry_run, count what would move without moving it, default true.
+   * @param old (string): the type to rename.
+   * @param type (string): the new type; with a schema, an alias becomes its type name.
+   * @param options (RenameTypeOptions): kind, "entity" (default) or "relation"; dry_run, count what would move without moving it, default true.
    * @return (RenameTypeResult): the entities, relations, preferences, and decisions that move, the conflicting ids, and schema warnings.
    */
   async renameType(old: string, type: string, options: RenameTypeOptions = {}): Promise<RenameTypeResult> {
     checkOptions("maintenance.renameType", options, RENAME_TYPE_KEYS);
     requireStr("old type", old);
     requireStr("new type", type);
+    const kind = options.kind ?? "entity";
+    ops.requireChoice("kind", kind, ["entity", "relation"]);
     const dryRun = options.dry_run ?? true;
     requireBool("dry_run", dryRun);
     const { schema, schemaMode } = this.graph;
-    const renamed = canonicalEntityType(ops.cleanText(type), schema);
-    ops.validateEntityIdentity(entityId(renamed, renamed), renamed, renamed);
+    let renamed: string;
+    let declared: boolean;
+    if (kind === "entity") {
+      renamed = canonicalEntityType(ops.cleanText(type), schema);
+      ops.validateEntityIdentity(entityId(renamed, renamed), renamed, renamed);
+      declared = schema === null || schema.entities.some((t) => t.name === renamed);
+    } else {
+      renamed = normalizeRelType(canonicalRelationType(ops.cleanText(type), schema));
+      ops.rejectReservedRelType(renamed, renamed);
+      declared = schema === null || relationIndex(schema).has(renamed);
+    }
+    const rename = kind === "entity" ? m.renameEntityType : m.renameRelationType;
     const warnings: InsertWarning[] = [];
-    if (schema !== null && schemaMode !== "off" && !schema.entities.some((t) => t.name === renamed)) {
-      const message = `entity type ${pyRepr(renamed)} is not in the schema`;
+    if (!declared && schemaMode !== "off") {
+      const message = `${kind} type ${pyRepr(renamed)} is not in the schema`;
       if (schemaMode === "strict") throw new ValidationError(message, { code: "schema_violation", field: "new" });
-      warnings.push(insertWarning("unknown_entity_type", message));
+      warnings.push(insertWarning(`unknown_${kind}_type`, message));
     }
     const result = dryRun
-      ? await this.graph.read((store, ns) => m.renameEntityType(store, ns, old, renamed, false))
-      : await this.graph.write((tx, ns) => m.renameEntityType(tx, ns, old, renamed, true));
+      ? await this.graph.read((store, ns) => rename(store, ns, old, renamed, false))
+      : await this.graph.write((tx, ns) => rename(tx, ns, old, renamed, true));
     if (!dryRun) {
+      const [moved, noun] = kind === "relation" ? [result.relations, "relations"] : [result.entities, "entities"];
       const ns = this.graph.namespace;
-      log(
-        `renamed ${result.entities} entities of type ${pyRepr(old)} to ${pyRepr(renamed)} in namespace ${pyRepr(ns)}`,
-        "info",
-      );
+      log(`renamed ${moved} ${noun} of type ${pyRepr(old)} to ${pyRepr(renamed)} in namespace ${pyRepr(ns)}`, "info");
     }
     return { ...result, warnings };
   }

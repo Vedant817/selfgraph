@@ -5,6 +5,7 @@ import os
 import stat
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -12,18 +13,21 @@ from .. import _ops
 from .._serde import L_ENTITY, decode_entity, now
 from .._tracing import code_index_attributes, traced_method
 from ..errors import ValidationError
-from ..ids import content_hash, source_version_id, type_name
+from ..ids import canonical_entity_id, content_hash, source_version_id, type_name
 from ..models import (
     CodeFile,
     CodeIndexResult,
     CodeLimits,
     CodeSkip,
     Extraction,
+    ImpactResult,
     InsertWarning,
     SourceDiff,
     as_input,
     key_hint,
 )
+from ..retrieval import followed
+from ..retrieval import impact as _impact
 from ._facts import assign_ids, file_facts
 from ._files import check_limits, check_roots, walk
 from ._languages import LANGUAGES
@@ -37,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = ["Code", "PARSE_WORKERS"]
 
 PARSE_WORKERS = max(1, min(4, os.cpu_count() or 1))
+IMPACT_TYPES = ("CALLS", "CONSTRUCTS")
 _CONFIG_BYTES = 262_144
 
 
@@ -117,7 +122,9 @@ class Code:
         A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A
         call whose target its scopes, imports, and receiver types determine also links the caller to that declaration
         with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a base with EXTENDS, or
-        IMPLEMENTS for an interface it implements.
+        IMPLEMENTS for an interface it implements. A route registered with a literal path links its handler to an
+        Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it matches with
+        REQUESTS.
 
         Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when
         there are several roots). A file whose facts and text are unchanged since the last run costs no write. A
@@ -186,6 +193,46 @@ class Code:
             notices=sorted(notices, key=lambda n: (n.path, n.line or 0)),
             ignored=found.ignored,
             warnings=warnings,
+        )
+
+    async def impact(
+        self,
+        entity_id: str,
+        *,
+        direction: str = "in",
+        types: list[str] | None = None,
+        max_depth: int | None = None,
+        limit: int = 500,
+        as_of: datetime | str | None = None,
+        known_at: datetime | str | None = None,
+    ) -> ImpactResult:
+        """Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
+
+        @param entity_id (str): the declaration or file to start from.
+        @param direction (str): "in" for the callers that reach it, "out" for what it reaches.
+        @param types (list[str] | None): the relation types to follow; None follows CALLS and CONSTRUCTS.
+        @param max_depth (int | None): the most hops, or None to follow until nothing new is reached.
+        @param limit (int): the most entities to return, nearest first, then by id.
+        @param as_of (datetime | str | None): walk the relations valid at this time, or None for the current ones.
+        @param known_at (datetime | str | None): walk only what the graph held at this time; alone, it also sets as_of.
+        @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached
+            it, and whether limit cut the list; raises NotFoundError when the entity does not exist.
+        """
+        entity_id = canonical_entity_id(entity_id)
+        if direction not in ("in", "out"):
+            raise ValidationError(f"direction must be one of in, out, got {direction!r}", field="direction")
+        follow = followed(direction, list(IMPACT_TYPES) if types is None else types, self._c.schema)
+        if max_depth is not None:
+            _ops._require_int("max_depth", max_depth)
+            if max_depth < 1:
+                raise ValidationError(f"max_depth must be >= 1, got {max_depth}", field="max_depth")
+        _ops._require_int("limit", limit)
+        if limit < 1:
+            raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        at = _ops.parse_as_of(as_of, known_at)
+        await self._c._ensure_ready()
+        return await _impact(
+            self._c, entity_id, direction=direction, types=follow, max_depth=max_depth, limit=limit, as_of=at
         )
 
     async def _write(self, facts: list[tuple[FileModel, dict[str, Any]]]) -> tuple[list[CodeFile], list[InsertWarning]]:
