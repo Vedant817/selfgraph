@@ -156,7 +156,7 @@ server is read-only.
 
 `selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
 serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
-`use_namespace`: 29 of the 53. An agent can then read the graph but not change it.
+`use_namespace`: 29 of the 54. An agent can then read the graph but not change it.
 
 - `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
@@ -171,7 +171,7 @@ serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
 
 ## Tools
 
-Both servers register the same 53 tools. Arguments keep the library's names.
+Both servers register the same 54 tools. Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -221,6 +221,7 @@ default 50) and `[cursor]`.
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
+| `maintenance_migrate_attributes` | `type`, `action` (`rename`, `drop`, or `default`), `[from_key]`, `[to_key]`, `[key]`, `[value]`, `[dry_run]` ([property migrations](maintenance.md#migrate_attributes)) |
 | `maintenance_rename_type` | `old`, `new`, `[kind]` (`entity` or `relation`), `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
 | `maintenance_duplicate_entities` | `[type]`, `[threshold]` (default 0.92), `[limit]` (default 100) ([finding duplicates](maintenance.md#duplicate_entities)) |
 
@@ -239,8 +240,8 @@ last number the first returned, so every number names one record.
 | Annotation | Tools |
 |------------|-------|
 | `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `suggest_schema`, `retrieve`, `search`, `neighbors`, `find_path`, `code_impact`, `graph_diff`, `run_cypher` |
-| `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, and `maintenance_rename_type`. |
-| `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, `insert_facts`, `index_code`, `sync_folder`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
+| `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`. |
+| `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, `maintenance_migrate_attributes`, `insert_facts`, `index_code`, `sync_folder`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
 ### Argument rules
 

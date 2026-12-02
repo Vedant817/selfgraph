@@ -12,6 +12,8 @@ import type {
   DuplicateEntityGroup,
   Entity,
   InsertWarning,
+  JsonValue,
+  MigrateAttributesResult,
   PruneResult,
   Relation,
   RenameTypeResult,
@@ -26,6 +28,7 @@ import {
   parseTime,
   requireBool,
   requireInt,
+  requireJsonMapping,
   requireList,
   requireOptionalText,
   requireStr,
@@ -48,6 +51,14 @@ export interface PruneOptions {
 }
 
 export interface DedupeRelationsOptions {
+  dry_run?: boolean;
+}
+
+export interface MigrateAttributesOptions {
+  from_key?: string | null;
+  to_key?: string | null;
+  key?: string | null;
+  value?: JsonValue;
   dry_run?: boolean;
 }
 
@@ -412,5 +423,39 @@ export class Maintenance extends Resource {
       log(`renamed ${moved} ${noun} of type ${pyRepr(old)} to ${pyRepr(renamed)} in namespace ${pyRepr(ns)}`, "info");
     }
     return { ...result, warnings };
+  }
+
+  /** Migrate entity properties. @param type (string): entity type. @param action (string): rename, drop, default. @param options (MigrateAttributesOptions): keys, literal default, preview. @return (MigrateAttributesResult): count and clashes. */
+  async migrateAttributes(
+    type: string,
+    action: string,
+    options: MigrateAttributesOptions = {},
+  ): Promise<MigrateAttributesResult> {
+    checkOptions("maintenance.migrateAttributes", options, ["from_key", "to_key", "key", "value", "dry_run"]);
+    requireStr("type", type);
+    ops.requireChoice("action", action, ["default", "drop", "rename"], true);
+    const { from_key = null, to_key = null, key = null, value = null, dry_run = true } = options;
+    requireBool("dry_run", dry_run);
+    if (action === "rename") {
+      requireStr("from_key", from_key);
+      requireStr("to_key", to_key);
+      if (from_key === to_key || key !== null || value !== null)
+        throw new ValidationError("rename needs distinct from_key and to_key and no key or value");
+      requireJsonMapping("properties", { [from_key!]: null, [to_key!]: null });
+    } else {
+      requireStr("key", key);
+      if (from_key !== null || to_key !== null || (action === "drop" && value !== null))
+        throw new ValidationError("drop and default take key, with value only for default");
+      requireJsonMapping("properties", { [key!]: value });
+    }
+    const normalized = ops.entityTypeKey(type, (t) => canonicalEntityType(t, this.graph.schema));
+    if (this.graph.schema !== null && !this.graph.schema.entities.some((t) => ops.entityTypeKey(t.name) === normalized))
+      throw new ValidationError(`entity type ${pyRepr(normalized)} is not in the schema`, {
+        code: "schema_violation",
+        field: "type",
+      });
+    const run = (runner: Parameters<typeof m.migrateAttributes>[0], ns: string) =>
+      m.migrateAttributes(runner, ns, normalized, action, from_key, to_key, key, value, !dry_run);
+    return dry_run ? this.graph.read(run) : this.graph.write(run);
   }
 }

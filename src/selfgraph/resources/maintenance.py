@@ -20,6 +20,7 @@ from ..models import (
     DuplicateEntityGroup,
     Entity,
     InsertWarning,
+    MigrateAttributesResult,
     PruneResult,
     Relation,
     RenameTypeResult,
@@ -397,3 +398,40 @@ class Maintenance(Resource):
             _log.info("renamed %d %s of type %r to %r in namespace %r", *moved, old, new, self._c.namespace)
         result.warnings = warnings
         return result
+
+    async def migrate_attributes(
+        self,
+        type: str,
+        action: str,
+        *,
+        from_key: str | None = None,
+        to_key: str | None = None,
+        key: str | None = None,
+        value: Any = None,
+        dry_run: bool = True,
+        **options: Any,
+    ) -> MigrateAttributesResult:
+        """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan."""
+        check_options("maintenance.migrateAttributes", options, ["from_key", "to_key", "key", "value", "dry_run"])
+        _ops._require_text("type", type)
+        _ops._require_choice("action", action, frozenset({"default", "drop", "rename"}), attach=True)
+        _ops._require_bool("dry_run", dry_run)
+        if action == "rename":
+            _ops._require_text("from_key", from_key)
+            _ops._require_text("to_key", to_key)
+            if from_key == to_key or key is not None or value is not None:
+                raise ValidationError("rename needs distinct from_key and to_key and no key or value")
+            _ops._require_json_mapping("properties", {from_key: None, to_key: None})
+        else:
+            _ops._require_text("key", key)
+            if from_key is not None or to_key is not None or (action == "drop" and value is not None):
+                raise ValidationError("drop and default take key, with value only for default")
+            value = _ops._require_json_mapping("properties", {key: value})[key]
+        canonical = partial(canonical_entity_type, schema=self._c.schema)
+        type = _ops.entity_type_key(type, canonical=canonical)
+        if self._c.schema is not None and type not in {_ops.entity_type_key(t.name) for t in self._c.schema.entities}:
+            raise ValidationError(f"entity type {type!r} is not in the schema", code="schema_violation", field="type")
+        args = (type, action, from_key, to_key, key, value, not dry_run)
+        if dry_run:
+            return await _m.migrate_attributes(await self._c._reader(), self._c.namespace, *args)
+        return await self._c._write(_m.migrate_attributes, *args)

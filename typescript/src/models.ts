@@ -450,6 +450,12 @@ export interface DedupeResult {
   note: string | null;
 }
 
+export interface MigrateAttributesResult {
+  dry_run: boolean;
+  entities: number;
+  conflicts: string[];
+}
+
 export interface RenameTypeResult {
   dry_run: boolean;
   old: string;

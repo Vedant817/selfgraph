@@ -1097,6 +1097,26 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .description("merge duplicate parallel relations; prints the plan unless --apply")
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
+  mt.command("migrate-attributes")
+    .description("migrate entity properties; prints the plan unless --apply")
+    .argument("<type>", "entity type")
+    .argument("<action>", "rename, drop, or default")
+    .option("--from-key <key>")
+    .option("--to-key <key>")
+    .option("--key <key>")
+    .option("--value <literal>", "literal default, parsed as JSON or text", "null")
+    .option("--apply", "apply the migration", false)
+    .action((type, action, o, cmd) =>
+      emit(cmd, (g) =>
+        g.maintenance.migrateAttributes(type, action, {
+          from_key: o.fromKey,
+          to_key: o.toKey,
+          key: o.key,
+          value: kv([`value=${o.value}`], "--value").value,
+          dry_run: !o.apply,
+        }),
+      ),
+    );
   mt.command("rename-type")
     .description("rename an entity or relation type; prints the plan unless --apply")
     .argument("<old>", "the type to rename")

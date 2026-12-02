@@ -3338,6 +3338,23 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
   out.entity_lookup = await entityLookup(graph);
+  const migrated = new SelfGraph(graph.store, { namespace: `${graph.namespace}_attr` });
+  await migrated.entities.create("A", "Person", { properties: { old: [null, false, 0] } });
+  await migrated.entities.create("B", "Person", { properties: { old: 1, new: false } });
+  out.attr_migrate = [
+    await migrated.maintenance.migrateAttributes("person", "rename", { from_key: "old", to_key: "new" }),
+    await errorOf(() =>
+      migrated.maintenance.migrateAttributes("Person", "rename", { from_key: "old", to_key: "new", dry_run: false }),
+    ),
+    await migrated.maintenance.migrateAttributes("Person", "drop", { key: "old", dry_run: false }),
+    await migrated.maintenance.migrateAttributes("Person", "default", {
+      key: "status",
+      value: { ok: false },
+      dry_run: false,
+    }),
+    await Promise.all(["person:a", "person:b"].map(async (id) => (await migrated.entities.get(id))!.properties)),
+    await errorOf(() => migrated.maintenance.migrateAttributes("Person", "rename", { from_key: "x", to_key: "x" })),
+  ];
   out.rename_type = await renamedTypes(graph);
   out.duplicate_entities = await duplicateGroups(graph);
   out.restated_source = await restatedSource(graph);

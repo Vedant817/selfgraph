@@ -2864,6 +2864,23 @@ async def write(graph):
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
     out["entity_lookup"] = await entity_lookup(graph)
+    migrated = SelfGraph(graph.store, namespace=graph.namespace + "_attr")
+    await migrated.entities.create("A", "Person", properties={"old": [None, False, 0]})
+    await migrated.entities.create("B", "Person", properties={"old": 1, "new": False})
+    out["attr_migrate"] = [
+        (await migrated.maintenance.migrate_attributes("person", "rename", from_key="old", to_key="new")).model_dump(),
+        await error_of(
+            migrated.maintenance.migrate_attributes("Person", "rename", from_key="old", to_key="new", dry_run=False)
+        ),
+        (await migrated.maintenance.migrate_attributes("Person", "drop", key="old", dry_run=False)).model_dump(),
+        (
+            await migrated.maintenance.migrate_attributes(
+                "Person", "default", key="status", value={"ok": False}, dry_run=False
+            )
+        ).model_dump(),
+        [(await migrated.entities.get(eid)).properties for eid in ("person:a", "person:b")],
+        await error_of(migrated.maintenance.migrate_attributes("Person", "rename", from_key="x", to_key="x")),
+    ]
     out["rename_type"] = await renamed_types(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)

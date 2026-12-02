@@ -354,16 +354,19 @@ def _require_clear(method: str, clear: Any, allowed: tuple[str, ...], given: Map
     return set(clear)
 
 
-def _require_choice(field: str, value: Any, choices: frozenset[str]) -> None:
+def _require_choice(field: str, value: Any, choices: frozenset[str], *, attach: bool = False) -> None:
     """Validate a value is one of the allowed strings.
 
     @param field (str): the field name for the error message.
     @param value (Any): the value to check.
     @param choices (frozenset[str]): the allowed values.
+    @param attach (bool): name field as the argument at fault on the error.
     @return (None): nothing; raises ValidationError on any other value.
     """
     if not isinstance(value, str) or value not in choices:
-        raise ValidationError(f"{field} must be one of {sorted(choices)}, got {value!r}")
+        raise ValidationError(
+            f"{field} must be one of {sorted(choices)}, got {value!r}", field=field if attach else None
+        )
 
 
 def _require_list(name: str, value: Any) -> None:

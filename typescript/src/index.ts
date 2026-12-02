@@ -83,6 +83,7 @@ export {
   LLMConfig,
   type MergeRecord,
   type MergeRewrite,
+  type MigrateAttributesResult,
   type NamespaceInfo,
   type Neighbor,
   type NeighborsResult,
