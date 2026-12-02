@@ -574,11 +574,11 @@ export function validateAgainstSchema(
   const typeOfId = new Map<string, ParsedEntityType>();
   const rawTypeOfId = new Map<string, string>(options.graphTypes ?? []);
   for (const [eid, etype] of rawTypeOfId) {
-    const matched = entities.get(etype);
+    const matched = entities.get(canonicalEntityType(etype, schema));
     if (matched !== undefined) typeOfId.set(eid, matched);
   }
   for (const ent of facts.entities) {
-    const matched = entities.get(ent.type);
+    const matched = entities.get(canonicalEntityType(ent.type, schema));
     const ref = entityRef(ent);
     rawTypeOfId.set(ref, ent.type);
     if (matched === undefined) {
