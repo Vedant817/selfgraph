@@ -129,7 +129,7 @@ jobs:
         id: bundle
         with:
           path: typescript/dist
-          key: tsup-${{ runner.os }}-${{ hashFiles('typescript/src/**', 'typescript/package*.json', 'typescript/ts*.json', 'typescript/tsup.config.ts') }}
+          key: tsup-${{ runner.os }}-${{ hashFiles('typescript/src/**', 'typescript/package*.json', 'typescript/ts*.json', 'typescript/tsup.config.ts', 'src/selfgraph/code/languages.json', 'src/selfgraph/code/queries/*.scm') }}
       - if: steps.bundle.outputs.cache-hit != 'true'
         uses: ./.github/actions/node-deps
       - if: steps.bundle.outputs.cache-hit != 'true'
