@@ -109,6 +109,9 @@ export {
   type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
+  type SearchHit,
+  type SearchPassage,
+  type SearchResult,
   type SourceDiff,
   type SourceVersion,
   Stance,
@@ -175,6 +178,8 @@ export type {
   FindPathOptions,
   NeighborsOptions,
   RetrieveOptions,
+  SearchKind,
+  SearchOptions,
   Strategy,
 } from "./retrieval.js";
 export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";

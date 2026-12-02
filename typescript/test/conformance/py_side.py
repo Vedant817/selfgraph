@@ -302,9 +302,23 @@ SCHEMA_CASES = [
         "entities": [{"id": "person:n", "type": "Person", "name": "N", "properties": {"age": None}}],
         "relations": [],
     },
+    {
+        "entities": [],
+        "relations": [
+            {"from_entity": "manager:stored", "type": "WORKS_AT", "to_entity": "org:o"},
+            {"from_entity": "user:stored", "type": "KNOWS", "to_entity": "manager:stored"},
+            {"from_entity": "company:lower", "type": "WORKS_AT", "to_entity": "org:o"},
+        ],
+    },
 ]
 
-GRAPH_TYPES = {"company:stored": "Company", "org:o": "org"}
+GRAPH_TYPES = {
+    "company:stored": "Company",
+    "org:o": "org",
+    "manager:stored": "manager",
+    "user:stored": "USER",
+    "company:lower": "company",
+}
 
 OWN_KEY_SPEC = {
     "entities": [
@@ -1197,6 +1211,10 @@ CODE_PARSE_FILES = [
         'module M\nimport .A: b as c, d\nusing ..E\ninclude("x/y.jl")\nf(x::T; k=1) where {T} = g(x, k)\n'
         "function +(a, b)::Int\n  map(a) do z\n    h(z)\n  end\nend\n(o::O)(x) = o.n(x)\nBase.@kwdef struct P <: Q{Int} end\nend\n",
     ),
+    (
+        "web/api.js",
+        'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
+    ),
 ]
 
 
@@ -1204,7 +1222,7 @@ def code_parse():
     """Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
 
     @return (dict): the availability of six languages and each source's lines, declarations, modules, calls,
-        bindings, scopes, and notices.
+        bindings, scopes, routes, requests, and notices.
     """
     from dataclasses import asdict
 
@@ -1220,6 +1238,8 @@ def code_parse():
                 "calls": [asdict(c) for c in f.calls],
                 "bindings": [asdict(b) for b in f.bindings],
                 "scopes": f.scopes,
+                "routes": [asdict(r) for r in f.routes],
+                "requests": [asdict(r) for r in f.requests],
                 "notices": [n.model_dump() for n in f.notices],
                 "id": f.id,
             }
@@ -1257,6 +1277,7 @@ def code_facts():
 
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
 RESOLVE_FIXTURE = CODE_FIXTURE + "-resolve"
+ENDPOINTS_FIXTURE = CODE_FIXTURE + "-endpoints"
 
 
 async def code_graph(graph, fixture=CODE_FIXTURE):
@@ -1647,6 +1668,7 @@ MCP_ARGUMENT_CASES = [
     ["create_decision", {"title": "t", "steps": None}],
     ["neighbors", {"entity_id": "t:a", "depth": "2"}],
     ["find_path", {"from_id": "t:a", "to_id": "t:b", "max_depth": True}],
+    ["search", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],
@@ -2815,6 +2837,7 @@ async def write(graph):
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
+    out["search"] = await search_hits(graph)
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
     await property_order.insert.facts(
         {
@@ -3738,6 +3761,46 @@ async def rerank_tiers(graph):
         await error_of(custom.retrieve("Ann", rerank="best")),
     ]
     return to_jsonable(out)
+
+
+async def search_hits(graph):
+    """Search code entities and passages by code-aware words, kinds, types, and a rerank tier, and its errors.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each case's hits as [kind, id, score, matched, source_id] and tiers, and the errors.
+    """
+
+    class Extractor:
+        async def extract(self, document):
+            return Extraction.model_validate({"entities": []})
+
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_search", extractor=Extractor())
+    code = {"signature": "def chargeCard(card)", "path": "billing/cards.py"}
+    await g.insert.facts(
+        {
+            "entities": [
+                {"id": "function:billing.chargecard", "type": "Function", "name": "chargeCard", "properties": code},
+                {"id": "function:billing.charge_card", "type": "Function", "name": "charge_card"},
+                {"type": "Person", "name": "Ann"},
+            ]
+        }
+    )
+    for source in ("note", "copy"):
+        await g.insert.text("Ann charges every card on Monday.", source_id=source)
+    await g.insert.text("Billing runs chargeCard nightly.", source_id="ops")
+    cases = {
+        "words": ("charge card", {}),
+        "camel": ("chargeCard", {"kinds": ["entity"], "types": ["function"]}),
+        "lexical": ("Monday charges", {"rerank": "lexical", "k": 3}),
+        "passages": ("chargeCard", {"kinds": ["passage"]}),
+    }
+    out = {}
+    for name, (query, options) in cases.items():
+        result = await g.search(query, **options)
+        hits = [[h.kind, h.id, h.score, h.matched, h.passage and h.passage.source_id] for h in result.hits]
+        out[name] = {"hits": hits, "tiers": result.tiers}
+    out["errors"] = [await error_of(g.search("a", kinds=["edge"])), await error_of(g.search("a", types=[]))]
+    return out
 
 
 async def plural_seeds(graph):
@@ -5030,6 +5093,8 @@ async def main():
             result = await code_graph(graph)
         elif cmd == "code_resolve":
             result = await code_graph(graph, RESOLVE_FIXTURE)
+        elif cmd == "code_endpoints":
+            result = await code_graph(graph, ENDPOINTS_FIXTURE)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:

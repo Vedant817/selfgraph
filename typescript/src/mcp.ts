@@ -36,6 +36,7 @@ import {
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
   RETRIEVE_DEFAULTS,
+  type SearchKind,
   type Strategy,
 } from "./retrieval.js";
 import {
@@ -391,7 +392,9 @@ export const TOOLS: Tool[] = [
       "call sites, each cited by file and line. A module reference that names an indexed file links the two files " +
       "with IMPORTS, or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types " +
       "determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to " +
-      "each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. paths are " +
+      "each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. A route " +
+      "registered with a literal path links its handler to an Endpoint with EXPOSES, and a client call to a literal " +
+      "URL links its caller to the one Endpoint it matches with REQUESTS. paths are " +
       "directories inside the server's working directory (default: the working directory itself); nothing outside " +
       "it is read, and the project is never run or built. Unchanged files cost no write. languages limits the run " +
       "to these language ids. remove_missing retires the files indexed before that this run did not index. Returns " +
@@ -946,6 +949,34 @@ export const TOOLS: Tool[] = [
     run: async (_g, a) => checkCitations(a.answer, heldEvidence()),
   }),
   tool({
+    name: "search",
+    description:
+      "Rank the entities and source passages matching a query, best first, without walking the graph or building " +
+      "context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity " +
+      "or passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. " +
+      "Use it to find ids for neighbors, find_path, or retrieve with entity_ids. as_of and known_at work as in retrieve.",
+    input: {
+      query: str,
+      types: optList,
+      kinds: optList,
+      k: z.number().int().min(1).default(RETRIEVE_DEFAULTS.k),
+      seeds: optStr,
+      rerank: optStr,
+      as_of: optStr,
+      known_at: optStr,
+    },
+    run: (g, a) =>
+      g.search(a.query, {
+        types: a.types,
+        kinds: a.kinds as SearchKind[] | null | undefined,
+        k: a.k,
+        seeds: a.seeds as SeedTier | null | undefined,
+        rerank: a.rerank as RerankTier | null | undefined,
+        as_of: a.as_of,
+        known_at: a.known_at,
+      }),
+  }),
+  tool({
     name: "neighbors",
     description:
       "List the entities within depth hops (1 to 4) of an entity, nearest first, with their distance and the " +
@@ -1217,6 +1248,7 @@ const READ_ONLY = [
   "suggest_schema",
   "graph_diff",
   "retrieve",
+  "search",
   "find_entities",
   "neighbors",
   "find_path",

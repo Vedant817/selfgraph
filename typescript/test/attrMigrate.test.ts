@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
-import { SelfGraph, ValidationError } from "../src/index.js";
+import { ConflictError, SelfGraph, ValidationError } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { forEachStore, freshGraphs, tempKuzu } from "./helpers.js";
@@ -22,13 +22,19 @@ await forEachStore("maintenance.migrateAttributes", (spec) => {
     const plan = await g.maintenance.migrateAttributes("person", "rename", args);
     expect(plan).toEqual({ dry_run: true, entities: 1, conflicts: ["person:b"] });
     expect(await g.entities.get("person:a")).toEqual(before);
-    const done = await g.maintenance.migrateAttributes("Person", "rename", { ...args, dry_run: false });
-    expect(done).toEqual({ ...plan, dry_run: false });
-    expect((await g.entities.get("person:a"))!.properties).toEqual({ new: value });
+    await expect(
+      g.maintenance.migrateAttributes("Person", "rename", { ...args, dry_run: false }),
+    ).rejects.toBeInstanceOf(ConflictError);
+    expect(await g.entities.get("person:a")).toEqual(before);
     expect((await g.entities.get("person:b"))!.properties).toEqual({ old: 1, new: false });
+    expect((await g.maintenance.migrateAttributes("Person", "drop", { key: "new", dry_run: false })).entities).toBe(2);
+    const done = await g.maintenance.migrateAttributes("Person", "rename", { ...args, dry_run: false });
+    expect(done).toEqual({ dry_run: false, entities: 2, conflicts: [] });
+    expect((await g.entities.get("person:a"))!.properties).toEqual({ new: value });
+    expect((await g.entities.get("person:b"))!.properties).toEqual({ new: 1 });
     expect((await g.maintenance.migrateAttributes("Person", "rename", { ...args, dry_run: false })).entities).toBe(0);
     for (const [action, expected] of [
-      ["default", 0],
+      ["default", 1],
       ["drop", 3],
       ["drop", 0],
       ["default", 3],

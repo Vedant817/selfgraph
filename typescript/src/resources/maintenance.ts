@@ -433,7 +433,7 @@ export class Maintenance extends Resource {
   ): Promise<MigrateAttributesResult> {
     checkOptions("maintenance.migrateAttributes", options, ["from_key", "to_key", "key", "value", "dry_run"]);
     requireStr("type", type);
-    ops.requireChoice("action", action, ["rename", "drop", "default"]);
+    ops.requireChoice("action", action, ["default", "drop", "rename"], true);
     const { from_key = null, to_key = null, key = null, value = null, dry_run = true } = options;
     requireBool("dry_run", dry_run);
     if (action === "rename") {

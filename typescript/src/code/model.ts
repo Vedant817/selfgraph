@@ -46,6 +46,24 @@ export interface Binding {
   owner: number | null;
 }
 
+export interface Route {
+  method: string;
+  path: string;
+  handler: string;
+  at: number;
+  span: Span;
+  excerpt: string;
+  id: string;
+}
+
+export interface Request {
+  method: string;
+  path: string;
+  at: number;
+  span: Span;
+  excerpt: string;
+}
+
 export interface SourceFile {
   root: number;
   path: string;
@@ -62,6 +80,8 @@ export interface FileModel {
   calls: CallSite[];
   bindings: Binding[];
   scopes: [number, number][];
+  routes: Route[];
+  requests: Request[];
   notices: CodeNotice[];
   id: string;
 }

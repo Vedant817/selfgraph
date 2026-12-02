@@ -769,6 +769,7 @@ export async function migrateAttributes(
   apply: boolean,
 ): Promise<MigrateAttributesResult> {
   const result: MigrateAttributesResult = { dry_run: !apply, entities: 0, conflicts: [] };
+  const planned: Array<{ id: string; updates: JsonObject; removes: string[]; row: NodeRow; type: string }> = [];
   for (let entity of await scanEntities(runner, ns)) {
     if (ops.entityTypeKey(entity.type) !== type) continue;
     if (apply) {
@@ -797,14 +798,24 @@ export async function migrateAttributes(
     }
     result.entities++;
     if (apply) {
-      await ops.preserveEntityWrites(runner, ns, [[entity.id, { properties: updates, remove_properties: removes }]]);
       const properties = { ...props, ...updates };
-      for (const key of removes) delete properties[key];
+      for (const k of removes) delete properties[k];
       const encoded = encodeEntityProps({ ...entity, ns, properties, updated_at: new Date() });
-      ops.precheckNodes(runner, ns, L_ENTITY, [[entity.id, encoded]]);
-      await runner.upsertNode(ns, L_ENTITY, entity.id, encoded, { extra_label: entity.type });
+      planned.push({ id: entity.id, updates, removes, row: [entity.id, encoded], type: entity.type });
     }
   }
   result.conflicts.sort(comparePy);
+  if (!apply) return result;
+  if (result.conflicts.length) throw new ConflictError("Entity", result.conflicts[0]!);
+  ops.precheckNodes(
+    runner,
+    ns,
+    L_ENTITY,
+    planned.map((p) => p.row),
+  );
+  for (const p of planned) {
+    await ops.preserveEntityWrites(runner, ns, [[p.id, { properties: p.updates, remove_properties: p.removes }]]);
+    await runner.upsertNode(ns, L_ENTITY, p.id, p.row[1], { extra_label: p.type });
+  }
   return result;
 }

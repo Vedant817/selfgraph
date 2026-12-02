@@ -1,7 +1,7 @@
 import pytest
-from helpers import cli, fresh_graph, mcp_session, run
+from helpers import cli, fresh_graph, make_store, mcp_session, run
 
-from selfgraph import EntityType, Schema, SelfGraph, SyncSelfGraph, ValidationError
+from selfgraph import ConflictError, EntityType, Schema, SelfGraph, SyncSelfGraph, ValidationError
 
 
 def test_migrate_attributes_preserves_values_clashes_scope_and_idempotence():
@@ -19,12 +19,17 @@ def test_migrate_attributes_preserves_values_clashes_scope_and_idempotence():
     plan = run(g.maintenance.migrate_attributes("person", "rename", **args))
     assert plan.model_dump() == {"dry_run": True, "entities": 1, "conflicts": ["person:b"]}
     assert run(g.entities.get("person:a")) == before
-    done = run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False))
-    assert done.entities == 1 and done.conflicts == plan.conflicts
-    assert run(g.entities.get("person:a")).properties == {"new": value}
+    with pytest.raises(ConflictError):
+        run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False))
+    assert run(g.entities.get("person:a")) == before
     assert run(g.entities.get("person:b")).properties == {"old": 1, "new": False}
+    assert run(g.maintenance.migrate_attributes("Person", "drop", key="new", dry_run=False)).entities == 2
+    done = run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False))
+    assert done.entities == 2 and done.conflicts == []
+    assert run(g.entities.get("person:a")).properties == {"new": value}
+    assert run(g.entities.get("person:b")).properties == {"new": 1}
     assert run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False)).entities == 0
-    for action, expected in (("default", 0), ("drop", 3), ("drop", 0), ("default", 3), ("default", 0)):
+    for action, expected in (("default", 1), ("drop", 3), ("drop", 0), ("default", 3), ("default", 0)):
         result = run(g.maintenance.migrate_attributes("Person", action, key="new", dry_run=False))
         assert result.entities == expected
     assert run(g.entities.get("person:a")).properties == {"new": None}
@@ -64,8 +69,10 @@ def test_migrate_attributes_validates_arguments_and_schema_aliases():
     ]:
         with pytest.raises(ValidationError):
             run(g.maintenance.migrate_attributes(type, action, **args))
-    sync = SyncSelfGraph(g.store, namespace=g.namespace, schema=g.schema)
-    assert sync.maintenance.migrate_attributes("Human", "default", key="x", value=False, dry_run=False).entities == 1
+    with SyncSelfGraph(make_store(), namespace=g.namespace, schema=g.schema) as sync:
+        assert (
+            sync.maintenance.migrate_attributes("Human", "default", key="x", value=False, dry_run=False).entities == 1
+        )
     assert run(g.entities.get("person:a")).properties == {"x": False}
 
 

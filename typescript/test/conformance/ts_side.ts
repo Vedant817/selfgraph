@@ -34,6 +34,7 @@ import type {
   PathResult,
   Relation,
   RetrievalResult,
+  SearchOptions,
 } from "../../src/index.js";
 import {
   checkCitations,
@@ -349,11 +350,22 @@ const SCHEMA_CASES = [
     entities: [{ id: "person:n", type: "Person", name: "N", properties: { age: null } }],
     relations: [],
   },
+  {
+    entities: [],
+    relations: [
+      { from_entity: "manager:stored", type: "WORKS_AT", to_entity: "org:o" },
+      { from_entity: "user:stored", type: "KNOWS", to_entity: "manager:stored" },
+      { from_entity: "company:lower", type: "WORKS_AT", to_entity: "org:o" },
+    ],
+  },
 ];
 
 const GRAPH_TYPES = new Map([
   ["company:stored", "Company"],
   ["org:o", "org"],
+  ["manager:stored", "manager"],
+  ["user:stored", "USER"],
+  ["company:lower", "company"],
 ]);
 
 const OWN_KEY_SPEC = {
@@ -1345,12 +1357,16 @@ const CODE_PARSE_FILES: [string, string][] = [
     'module M\nimport .A: b as c, d\nusing ..E\ninclude("x/y.jl")\nf(x::T; k=1) where {T} = g(x, k)\n' +
       "function +(a, b)::Int\n  map(a) do z\n    h(z)\n  end\nend\n(o::O)(x) = o.n(x)\nBase.@kwdef struct P <: Q{Int} end\nend\n",
   ],
+  [
+    "web/api.js",
+    'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
+  ],
 ];
 
 /**
  * Parse inline sources in seventeen languages and report what each file holds, and which grammars load.
  *
- * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, and notices.
+ * @return (Promise<Record<string, unknown>>): the availability of six languages and each source's lines, declarations, modules, calls, bindings, scopes, routes, requests, and notices.
  */
 export async function codeParse(): Promise<Record<string, unknown>> {
   const files = [];
@@ -1407,6 +1423,7 @@ export async function codeFacts(): Promise<FileFacts[]> {
 
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));
 export const RESOLVE_FIXTURE = `${CODE_FIXTURE}-resolve`;
+export const ENDPOINTS_FIXTURE = `${CODE_FIXTURE}-endpoints`;
 
 /**
  * Index a code fixture twice and read back both results, the languages, every entity, and every relation with evidence.
@@ -2067,6 +2084,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["create_decision", { title: "t", steps: null }],
   ["neighbors", { entity_id: "t:a", depth: "2" }],
   ["find_path", { from_id: "t:a", to_id: "t:b", max_depth: true }],
+  ["search", { query: "x", k: 0 }],
   ["retrieve", { query: "x", k: 0 }],
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
@@ -3269,6 +3287,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_passage_ranking = await passageRanking(graph);
   out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
+  out.search = await searchHits(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
     entities: [
@@ -3750,6 +3769,48 @@ async function rerankTiers(graph: SelfGraph): Promise<unknown> {
   out.errors = [
     await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
     await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
+  ];
+  return out;
+}
+
+/**
+ * Search code entities and passages by code-aware words, kinds, types, and a rerank tier, and its errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, unknown>>): each case's hits as [kind, id, score, matched, source_id] and tiers, and the errors.
+ */
+async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_search`,
+    extractor: { extract: async () => ({ entities: [] }) },
+  });
+  const code = { signature: "def chargeCard(card)", path: "billing/cards.py" };
+  await g.insert.facts({
+    entities: [
+      { id: "function:billing.chargecard", type: "Function", name: "chargeCard", properties: code },
+      { id: "function:billing.charge_card", type: "Function", name: "charge_card" },
+      { type: "Person", name: "Ann" },
+    ],
+  });
+  for (const source of ["note", "copy"]) {
+    await g.insert.text("Ann charges every card on Monday.", { source_id: source });
+  }
+  await g.insert.text("Billing runs chargeCard nightly.", { source_id: "ops" });
+  const cases: Record<string, [string, SearchOptions]> = {
+    words: ["charge card", {}],
+    camel: ["chargeCard", { kinds: ["entity"], types: ["function"] }],
+    lexical: ["Monday charges", { rerank: "lexical", k: 3 }],
+    passages: ["chargeCard", { kinds: ["passage"] }],
+  };
+  const out: Record<string, unknown> = {};
+  for (const [name, [query, options]] of Object.entries(cases)) {
+    const result = await g.search(query, options);
+    const hits = result.hits.map((h) => [h.kind, h.id, h.score, h.matched, h.passage?.source_id ?? null]);
+    out[name] = { hits, tiers: result.tiers };
+  }
+  out.errors = [
+    await errorOf(() => g.search("a", { kinds: ["edge" as "entity"] })),
+    await errorOf(() => g.search("a", { types: [] })),
   ];
   return out;
 }

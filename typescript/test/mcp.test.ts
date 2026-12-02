@@ -33,7 +33,7 @@ const TOOL_NAMES =
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
-  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher suggest_schema sync_folder uncertify_relation unmerge_entity
+  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -304,6 +304,21 @@ describe("MCP hints per session", () => {
 });
 
 describe("MCP tools over Kuzu", () => {
+  it("ranks entities with search", async () => {
+    await configure({ namespace: "mcp_search" });
+    const entities = [
+      { id: "function:billing.chargecard", type: "Function", name: "chargeCard" },
+      { id: "function:billing.charge_card", type: "Function", name: "charge_card" },
+    ];
+    await mcpOk("insert_facts", { facts: { entities } });
+    const found = await mcpOk<{ hits: Array<{ id: string }> }>("search", {
+      query: "chargeCard",
+      kinds: ["entity"],
+      k: 1,
+    });
+    expect(found.hits.map((h) => h.id)).toEqual(["function:billing.chargecard"]);
+  });
+
   it("merges two stored entities with merge_entities and lists the manual record", async () => {
     await configure({ namespace: "mcp_merge" });
     const entities = [
@@ -549,7 +564,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 53 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 54 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -582,6 +597,7 @@ describe("MCP tools over Kuzu", () => {
       expect(hints.suggest_schema).toMatchObject({ readOnlyHint: true });
       expect(hints.check_citations).toMatchObject({ readOnlyHint: true });
       expect(hints.neighbors).toMatchObject({ readOnlyHint: true });
+      expect(hints.search).toMatchObject({ readOnlyHint: true });
       expect(hints.find_path).toMatchObject({ readOnlyHint: true });
       expect(hints.create_entity).toMatchObject({ destructiveHint: false, idempotentHint: false });
       expect(hints.insert_facts).toMatchObject({ idempotentHint: true });

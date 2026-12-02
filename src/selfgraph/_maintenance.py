@@ -708,8 +708,9 @@ async def migrate_attributes(
     value: Any,
     apply: bool,
 ) -> MigrateAttributesResult:
-    """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan."""
+    """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan, raising on a clash."""
     result = MigrateAttributesResult(dry_run=not apply)
+    planned = []
     for entity in await scan_entities(runner, ns):
         if _ops.entity_type_key(entity.type) != type:
             continue
@@ -739,14 +740,18 @@ async def migrate_attributes(
             updates[key] = value
         result.entities += 1
         if apply:
-            await _ops.preserve_entity_writes(
-                runner, ns, [(entity.id, {"properties": updates, "remove_properties": removes})]
-            )
             fields = entity.model_dump()
             fields["properties"] = {k: v for k, v in props.items() if k not in removes} | updates
             fields["updated_at"] = _ops.now()
             encoded = encode_entity_props(ns=ns, **fields)
-            await _ops._precheck_nodes(runner, ns, L_ENTITY, [(entity.id, encoded)])
-            await runner.upsert_node(ns, L_ENTITY, entity.id, encoded, extra_label=entity.type)
+            planned.append((entity.id, updates, removes, encoded, entity.type))
     result.conflicts.sort()
+    if not apply:
+        return result
+    if result.conflicts:
+        raise ConflictError("Entity", result.conflicts[0])
+    await _ops._precheck_nodes(runner, ns, L_ENTITY, [(eid, encoded) for eid, _, _, encoded, _ in planned])
+    for eid, updates, removes, encoded, etype in planned:
+        await _ops.preserve_entity_writes(runner, ns, [(eid, {"properties": updates, "remove_properties": removes})])
+        await runner.upsert_node(ns, L_ENTITY, eid, encoded, extra_label=etype)
     return result

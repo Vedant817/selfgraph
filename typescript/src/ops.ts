@@ -309,9 +309,12 @@ export function requireChoice<T extends string>(
   field: string,
   value: unknown,
   choices: readonly T[],
+  attach = false,
 ): asserts value is T {
   if (typeof value !== "string" || !(choices as readonly string[]).includes(value)) {
-    throw new ValidationError(`${field} must be one of ${pyRepr(choices)}, got ${pyRepr(value)}`);
+    throw new ValidationError(`${field} must be one of ${pyRepr(choices)}, got ${pyRepr(value)}`, {
+      field: attach ? field : undefined,
+    });
   }
 }
 

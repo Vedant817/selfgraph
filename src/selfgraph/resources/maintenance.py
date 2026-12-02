@@ -414,7 +414,7 @@ class Maintenance(Resource):
         """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan."""
         check_options("maintenance.migrateAttributes", options, ["from_key", "to_key", "key", "value", "dry_run"])
         _ops._require_text("type", type)
-        _ops._require_choice("action", action, frozenset({"rename", "drop", "default"}))
+        _ops._require_choice("action", action, frozenset({"default", "drop", "rename"}), attach=True)
         _ops._require_bool("dry_run", dry_run)
         if action == "rename":
             _ops._require_text("from_key", from_key)

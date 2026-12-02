@@ -1,6 +1,6 @@
 import { comparePy, cpLen, isPlainObject, PY_WS_CLASS, pyStrip } from "../internal/py.js";
 import { type ModuleSpec, type ResolveSpec, tables } from "./languages.js";
-import type { Binding, Declaration, FileModel, ProjectModel, ResolvedEdge } from "./model.js";
+import type { Binding, Declaration, FileModel, ProjectModel, Request, ResolvedEdge } from "./model.js";
 
 export const CONFIG_FILES = ["tsconfig.json", "jsconfig.json", "package.json", "go.mod", "Cargo.toml"] as const;
 const TYPE_KINDS = new Set(["class", "struct", "interface", "enum", "type"]);
@@ -19,6 +19,7 @@ const ELEMS = new RegExp(
 const SPACES = new RegExp(`${WS}+`, "g");
 const TRAILING = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
 const NULLS = new Set(["None", "null", "undefined", "nil"]);
+const SLOT = /^\{\w+\}$/;
 
 type Mod = [File, string, File[]];
 type Held = [File, Binding[]];
@@ -189,6 +190,22 @@ function parseJson(text: string): unknown {
   } catch {
     return null;
   }
+}
+
+/**
+ * Report whether a client call can reach an endpoint: the methods agree and each path segment matches the template's
+ * literal segment or fills its "{name}" parameter.
+ *
+ * @param request (Request): the client call, whose method is "" when unknown.
+ * @param method (string): the endpoint's method, or "ANY".
+ * @param template (string[]): the endpoint's path segments.
+ * @return (boolean): true when the call matches the endpoint.
+ */
+function fits(request: Request, method: string, template: string[]): boolean {
+  const segs = request.path.split("/");
+  if ((request.method && method !== request.method && method !== "ANY") || segs.length !== template.length)
+    return false;
+  return template.every((t, i) => t === segs[i] || (segs[i] !== "" && SLOT.test(t)));
 }
 
 class Sym {
@@ -1249,7 +1266,7 @@ class Resolver {
   }
 
   /**
-   * Resolve every import, base, and call of the project.
+   * Resolve every import, base, call, route handler, and client call of the project.
    *
    * @return (ResolvedEdge[]): the edges, file by file in path order, each in document order.
    */
@@ -1273,6 +1290,10 @@ class Resolver {
       }
     }
     const out: ResolvedEdge[] = [];
+    const endpoints = new Map<string, [string, string, string[]]>();
+    for (const f of this.files) {
+      for (const r of f.model.routes) endpoints.set(`${r.id}\u0000${r.method}`, [r.id, r.method, r.path.split("/")]);
+    }
     for (const f of this.files) {
       const model = f.model;
       const reexports = new Set(model.bindings.filter((b) => b.kind === "reexport").map((b) => b.span.start));
@@ -1312,6 +1333,36 @@ class Resolver {
           span: call.span,
           excerpt: call.excerpt,
           resolution: how,
+        });
+      }
+      for (const route of model.routes) {
+        const found = route.handler ? this.resolveCall(f, route.at, route.handler) : null;
+        const how = found !== null && FUNC_KINDS.has(found[0].kind) ? found[1] : "";
+        const handler = found !== null && how ? found[0] : this.declAt(f, route.at);
+        out.push({
+          source_id: f.sid,
+          from_id: handler !== null ? handler.id : model.id,
+          type: "EXPOSES",
+          to_id: route.id,
+          span: route.span,
+          excerpt: route.excerpt,
+          resolution: how,
+        });
+      }
+      for (const request of model.requests) {
+        const reached = new Set(
+          [...endpoints.values()].filter(([, m, segs]) => fits(request, m, segs)).map(([id]) => id),
+        );
+        if (reached.size !== 1) continue;
+        const caller = this.declAt(f, request.at);
+        out.push({
+          source_id: f.sid,
+          from_id: caller !== null ? caller.id : model.id,
+          type: "REQUESTS",
+          to_id: [...reached][0]!,
+          span: request.span,
+          excerpt: request.excerpt,
+          resolution: "",
         });
       }
     }

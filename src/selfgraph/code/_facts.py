@@ -53,7 +53,8 @@ def _module_scope(language: str) -> str:
 
 
 def assign_ids(project: ProjectModel) -> None:
-    """Give every file, declaration, module reference, and call site of a project its "<type>:<path>[:<name>]" id.
+    """Give every file, declaration, module reference, call site, and endpoint of a project its "<type>:<path>[:<name>]"
+    or "endpoint:<METHOD> <path>" id.
 
     @param project (ProjectModel): the parsed project; ids are set in place, and a later name that collides by case
         or spacing, in document or path order, gets a "#2" suffix.
@@ -64,6 +65,8 @@ def assign_ids(project: ProjectModel) -> None:
         model.id = fid
     modules = sorted({(_module_scope(f.source.language), ref.module) for f in project.files for ref in f.modules})
     module_ids = dict(zip(modules, _unique(f"module:{scope}:{name}" for scope, name in modules), strict=True))
+    endpoints = sorted({(route.method, route.path) for f in project.files for route in f.routes})
+    endpoint_ids = dict(zip(endpoints, _unique(f"endpoint:{m} {p}" for m, p in endpoints), strict=True))
     for model in project.files:
         path = model.source.source_id
         decls = model.declarations
@@ -78,6 +81,8 @@ def assign_ids(project: ProjectModel) -> None:
         call_ids = dict(zip(callees, _unique(f"callsite:{path}:{callee}" for callee in callees), strict=True))
         for call in model.calls:
             call.id = call_ids[call.callee]
+        for route in model.routes:
+            route.id = endpoint_ids[(route.method, route.path)]
 
 
 def _evidence(path: str, span: Span, quote: str) -> dict[str, Any]:
@@ -175,6 +180,13 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
             entities.append({"id": call.id, "type": "CallSite", "name": call.callee, "properties": props})
         caller = model.id if call.caller is None else model.declarations[call.caller].id
         relate(caller, "CALL_SITE", call.id, call.span, call.excerpt, True)
+    for route in model.routes:
+        if route.id not in seen:
+            seen.add(route.id)
+            props = {"method": route.method, "path": route.path}
+            entities.append(
+                {"id": route.id, "type": "Endpoint", "name": f"{route.method} {route.path}", "properties": props}
+            )
     for edge in edges:
         relate(edge.from_id, edge.type, edge.to_id, edge.span, edge.excerpt, True, edge.resolution)
     facts = {"entities": entities, "relations": list(relations.values())}

@@ -10,7 +10,13 @@ import { Insert } from "./insert.js";
 import { checkCypherLimits } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
 import { epochMicros } from "./internal/time.js";
-import { neighborsAttributes, pathAttributes, retrieveAttributes, traced } from "./internal/tracing.js";
+import {
+  neighborsAttributes,
+  pathAttributes,
+  retrieveAttributes,
+  searchAttributes,
+  traced,
+} from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
 import { inspect, scanEntities, scanRelations } from "./maintenance.js";
@@ -33,6 +39,7 @@ import {
   type Readiness,
   type ReadinessCounts,
   type RetrievalResult,
+  type SearchResult,
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { Embedder, Extractor, GraphStore, Reranker } from "./protocols.js";
@@ -47,6 +54,8 @@ import {
   type NeighborsOptions,
   type RetrieveOptions,
   retrieve,
+  type SearchOptions,
+  search,
 } from "./retrieval.js";
 import {
   buildLlm,
@@ -419,6 +428,22 @@ export class SelfGraph {
    * @param options (NeighborsOptions): depth (1 to 4, default 1), direction ("out" for what it points at, "in" for what points at it, or "both", the default), types (follow only relations of these types; with a schema, an alias matches its type), limit (the most entities to return, nearest first, then by id; default 100), as_of (walk the relations valid then, as retrieve does), and known_at (walk only what the graph held at that time; alone, it also sets as_of).
    * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
+  /**
+   * Rank the entities and source passages that match a query, without walking the graph or building context.
+   *
+   * @param query (string): the query.
+   * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of and known_at, read as retrieve reads them.
+   * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, best first, ties by id, and the tiers that ran.
+   */
+  async search(query: string, options: SearchOptions = {}): Promise<SearchResult> {
+    return traced(
+      "selfgraph.search",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => search(this.graph, query, options),
+      searchAttributes,
+    );
+  }
+
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
     const run = () => listNeighbors(this.graph, entityId, options);
     return traced("selfgraph.neighbors", { "selfgraph.namespace": this.graph.namespace }, run, neighborsAttributes);
