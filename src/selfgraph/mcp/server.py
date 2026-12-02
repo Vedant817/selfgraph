@@ -485,10 +485,11 @@ async def index_code(
     or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types determine also links the
     caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a
     base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its
-    handler to an Endpoint with EXPOSES. paths are directories inside the server's working directory (default: the
-    working directory itself); nothing outside it is read, and the project is never run or built. Unchanged files cost
-    no write. languages limits the run to these language ids. remove_missing retires the files indexed before that this
-    run did not index. Returns counts by status, the files that changed, and the skipped files and notices.
+    handler to an Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it
+    matches with REQUESTS. paths are directories inside the server's working directory (default: the working directory
+    itself); nothing outside it is read, and the project is never run or built. Unchanged files cost no write.
+    languages limits the run to these language ids. remove_missing retires the files indexed before that this run did
+    not index. Returns counts by status, the files that changed, and the skipped files and notices.
     """
     roots = code_roots(paths)
     g = await _graph_handle()

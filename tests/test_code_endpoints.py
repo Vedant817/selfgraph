@@ -30,6 +30,33 @@ EXPOSED = {
     "function:go/main.go:health endpoint:post-/orders/{id} scope",
     "function:go/main.go:health endpoint:put-/orders/{id} scope",
 }
+REQUESTED = {
+    "function:ts/client.ts:loaduser endpoint:patch-/users/{id} [4]",
+    "function:ts/client.ts:loaduser endpoint:post-/orders [6, 7]",
+    "function:ts/client.ts:loaduser endpoint:delete-/items/{item_id} [8]",
+    "function:py/client.py:fetch_account endpoint:get-/api/accounts/{id} [6]",
+    "function:py/client.py:search endpoint:post-/api/accounts/search [10]",
+    "method:java/accountclient.java:accountclient.load endpoint:get-/api/accounts/{id} [8]",
+    "method:java/accountclient.java:accountclient.create endpoint:post-/api/accounts [12]",
+}
+
+
+def test_client_calls_with_a_literal_path_request_the_one_endpoint_they_match():
+    g = fresh_graph("code-requests")
+    run(g.code.index(str(ENDPOINTS)))
+
+    async def collect():
+        return [r async for r in g.relations.iterate(type="REQUESTS")]
+
+    rows = run(collect())
+    assert {f"{r.from_entity} {r.to_entity} {r.properties['lines']}" for r in rows} == REQUESTED
+    [orders] = [r for r in rows if r.to_entity == "endpoint:post-/orders"]
+    evidence = run(g.relations.evidence(orders.id))
+    quotes = sorted(e.quote for e in evidence.items)
+    assert quotes == [
+        'await fetch("/orders", options);',
+        'await fetch("https://api.example.com/orders", { method: "POST" });',
+    ]
 
 
 def test_routes_expose_their_handlers_through_endpoints_with_templated_paths():

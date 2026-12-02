@@ -13,7 +13,7 @@ import {
   type LanguageSpec,
   tables,
 } from "./languages.js";
-import type { Binding, FileModel, Route, SourceFile, Span } from "./model.js";
+import type { Binding, FileModel, Request, Route, SourceFile, Span } from "./model.js";
 import { QUERIES } from "./queries.js";
 import { cleanType } from "./resolve.js";
 
@@ -34,6 +34,8 @@ const BASES = ["reference.class", "reference.implementation", "reference.interfa
 const HTTP = DATA.http;
 const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>)$/;
 const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
+const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
+const UNTIL_QUERY = /^[^?#]*/;
 
 const requireFrom = createRequire(import.meta.url);
 let runtime: Promise<TreeSitter> | null = null;
@@ -756,6 +758,34 @@ function routesOf(
 }
 
 /**
+ * Turn the client call captures of a file into requests, keeping those whose URL is a literal with a path.
+ *
+ * @param found (Map<number, Map<string, Node>>): the client call captures, by the start of their verb.
+ * @param text (Text): the file text.
+ * @return (Request[]): the requests, in document order, with the method "" when the call does not fix it.
+ */
+function requestsOf(found: Map<number, Map<string, Node>>, text: Text): Request[] {
+  const out: Request[] = [];
+  for (const [, caps] of [...found.entries()].sort(([a], [b]) => a - b)) {
+    const url = caps.has("request.url") ? literal(text.node(caps.get("request.url")!)) : null;
+    const origin = ORIGIN.exec(url ?? "");
+    let path = UNTIL_QUERY.exec(origin && url !== null ? url.slice(origin[0].length) : (url ?? ""))![0];
+    if (origin && !path) path = "/";
+    if (url === null || !path.startsWith("/")) continue;
+    const verb = caps.get("request.verb")!;
+    let method = HTTP.verbs[text.node(verb)]!;
+    if (caps.has("request.method")) {
+      const listed = methods(text.node(caps.get("request.method")!));
+      method = listed !== null && listed.length === 1 ? listed[0]! : "";
+    }
+    const [line, quote] = lineOf(text, verb);
+    const at = text.span(verb).start;
+    out.push({ method: caps.has("request.unknown") ? "" : method, path, at, span: line, excerpt: quote });
+  }
+  return out;
+}
+
+/**
  * Run a language's resolution queries over a file and keep its scopes, bindings, imports, and bases.
  *
  * @param language (string): the language id.
@@ -773,6 +803,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
   const out: Binding[] = [];
   const routes = new Map<number, Map<string, Node>>();
   const owners = new Map<number, Map<string, Node>>();
+  const requests = new Map<number, Map<string, Node>>();
   const bind = (kind: string, name: string, value: string, span: Span, owner: number | null = null) =>
     out.push({ kind, name, value, span, owner });
   for (const match of query.matches(root)) {
@@ -789,6 +820,13 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
       const entry = bucket.get(anchor.startIndex) ?? new Map<string, Node>();
       for (const [key, nodes] of caps) if (key.startsWith("route.")) entry.set(key, nodes[0]!);
       bucket.set(anchor.startIndex, entry);
+      continue;
+    }
+    const verb = one("request.verb");
+    if (verb !== null) {
+      const entry = requests.get(verb.startIndex) ?? new Map<string, Node>();
+      for (const [key, nodes] of caps) if (key.startsWith("request.")) entry.set(key, nodes[0]!);
+      requests.set(verb.startIndex, entry);
       continue;
     }
     const module = one("import.module");
@@ -847,6 +885,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     text,
     decls,
   );
+  model.requests = requestsOf(requests, text);
   model.bindings = out.sort(
     (a, b) =>
       a.span.start - b.span.start ||
@@ -882,6 +921,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       bindings: [],
       scopes: [],
       routes: [],
+      requests: [],
       notices: [],
       id: "",
     };

@@ -35,3 +35,11 @@
   arguments: (annotation_argument_list (element_value_pair key: (identifier) @_key value: (string_literal) @route.prefix))))) @route.owner
   (#eq? @_name "RequestMapping")
   (#any-of? @_key "value" "path"))
+((method_invocation name: (identifier) @request.verb arguments: (argument_list . (string_literal) @request.url))
+  (#any-of? @request.verb "getForObject" "getForEntity" "postForObject" "postForEntity" "postForLocation" "patchForObject"))
+((method_invocation
+  object: (method_invocation name: (identifier) @request.verb arguments: (argument_list))
+  name: (identifier) @_uri
+  arguments: (argument_list . (string_literal) @request.url))
+  (#any-of? @request.verb "get" "post" "put" "patch" "delete")
+  (#eq? @_uri "uri"))

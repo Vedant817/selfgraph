@@ -56,6 +56,14 @@ export interface Route {
   id: string;
 }
 
+export interface Request {
+  method: string;
+  path: string;
+  at: number;
+  span: Span;
+  excerpt: string;
+}
+
 export interface SourceFile {
   root: number;
   path: string;
@@ -73,6 +81,7 @@ export interface FileModel {
   bindings: Binding[];
   scopes: [number, number][];
   routes: Route[];
+  requests: Request[];
   notices: CodeNotice[];
   id: string;
 }

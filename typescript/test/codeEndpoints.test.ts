@@ -27,9 +27,33 @@ const EXPOSED = [
   "function:go/main.go:health endpoint:post-/orders/{id} scope",
   "function:go/main.go:health endpoint:put-/orders/{id} scope",
 ];
+const REQUESTED = [
+  "function:ts/client.ts:loaduser endpoint:patch-/users/{id} [4]",
+  "function:ts/client.ts:loaduser endpoint:post-/orders [6, 7]",
+  "function:ts/client.ts:loaduser endpoint:delete-/items/{item_id} [8]",
+  "function:py/client.py:fetch_account endpoint:get-/api/accounts/{id} [6]",
+  "function:py/client.py:search endpoint:post-/api/accounts/search [10]",
+  "method:java/accountclient.java:accountclient.load endpoint:get-/api/accounts/{id} [8]",
+  "method:java/accountclient.java:accountclient.create endpoint:post-/api/accounts [12]",
+];
 
 describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
   const open = freshGraphs(KUZU_SPEC, "code_endpoints");
+
+  it("requests the one endpoint a client call with a literal path matches", async () => {
+    const g = open();
+    await g.code.index(ENDPOINTS);
+    const rows = [];
+    for await (const r of g.relations.iterate({ type: "REQUESTS" })) rows.push(r);
+    const lines = rows.map((r) => `${r.from_entity} ${r.to_entity} [${(r.properties.lines as number[]).join(", ")}]`);
+    expect(lines.sort()).toEqual([...REQUESTED].sort());
+    const orders = rows.find((r) => r.to_entity === "endpoint:post-/orders")!;
+    const quotes = (await g.relations.evidence(orders.id)).items.map((e) => e.quote).sort();
+    expect(quotes).toEqual([
+      'await fetch("/orders", options);',
+      'await fetch("https://api.example.com/orders", { method: "POST" });',
+    ]);
+  });
 
   it("exposes route handlers through endpoints with templated paths", async () => {
     const g = open();

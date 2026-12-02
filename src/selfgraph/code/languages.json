@@ -18,7 +18,9 @@
     "verbs": {
       "get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE", "route": "GET",
       "GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT", "PatchMapping": "PATCH", "DeleteMapping": "DELETE",
-      "RequestMapping": "ANY", "HandleFunc": "ANY", "Handle": "ANY"
+      "RequestMapping": "ANY", "HandleFunc": "ANY", "Handle": "ANY",
+      "fetch": "GET", "getForObject": "GET", "getForEntity": "GET", "postForObject": "POST", "postForEntity": "POST",
+      "postForLocation": "POST", "patchForObject": "PATCH"
     },
     "slash": ["java"]
   },

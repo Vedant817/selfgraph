@@ -95,6 +95,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
 | `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
 | `EXPOSES` | the handler of an HTTP route, see [Endpoints](#endpoints) | the endpoint | `lines`, and `resolution` for a handler passed by name |
+| `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines` |
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
@@ -248,6 +249,25 @@ such as `getUser` or `s.getItem`, resolves the way a call to that name would, an
 leaves the declaration around the registration, or the file for top-level code,
 as the one that exposes the endpoint. Routes in several files with the same
 method and path share one endpoint.
+
+A client call whose URL is a string literal links its caller to an endpoint with
+`REQUESTS`:
+
+| Language | Client calls | Method |
+|----------|--------------|--------|
+| JavaScript, TypeScript | `fetch("/p")`, `fetch("/p", { method: "POST" })`, `axios.get("/p")` and `post`, `put`, `patch`, `delete` | `GET` for `fetch` without a `method`; unknown when the options are not an object literal or `method` is not a literal |
+| Python | `requests.get("/p")` and `httpx.get`, and `post`, `put`, `patch`, `delete` | the function name |
+| Java | `RestTemplate` `getForObject`, `getForEntity`, `postForObject`, `postForEntity`, `postForLocation`, `patchForObject`, and `WebClient` `.get().uri("/p")` and the other methods | the method name |
+
+An absolute URL matches on its path, and a query or fragment is dropped, so
+`"https://api.example.com/users/7?full=1"` asks for `/users/7`. A path matches an
+endpoint when it has as many segments and each one equals the template's or fills
+a `{name}` parameter. When the call's method is known, the endpoint's must be the
+same or `ANY`; when it is unknown, any method matches. The call is linked only
+when exactly one endpoint in the graph matches, so `GET /users/me` with both
+`/users/me` and `/users/{id}` declared, or a path served by two services under
+different methods, stays unlinked. A template literal with `${...}`, a
+concatenation, or a variable is never read as a URL.
 
 ## Accuracy
 
