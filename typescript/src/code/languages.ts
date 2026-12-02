@@ -9,6 +9,12 @@ export interface GrammarSpec {
   version: string;
 }
 
+export interface HeadRule {
+  through: string[];
+  names: string[];
+  call?: boolean;
+}
+
 export type DeclarationSpec =
   | string
   | {
@@ -19,12 +25,15 @@ export type DeclarationSpec =
       tokens?: Record<string, string>;
       name?: string;
       name_types?: string[];
+      head?: HeadRule;
+      prefix?: string;
     };
 
 export interface CallSpec {
   field?: string;
   types?: string[];
   capitalized?: boolean;
+  until?: string;
 }
 
 export interface ImportStep {
@@ -36,7 +45,7 @@ export interface ImportStep {
 
 export interface ImportRule {
   steps?: ImportStep[];
-  unwrap?: Record<string, string>;
+  unwrap?: Record<string, string | null>;
   rest?: boolean;
 }
 

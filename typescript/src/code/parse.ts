@@ -7,6 +7,7 @@ import {
   type CallSpec,
   DATA,
   type DeclarationSpec,
+  type HeadRule,
   type ImportRule,
   LANGUAGES,
   type LanguageSpec,
@@ -362,13 +363,31 @@ function ownerType(language: string, node: Node, text: Text): string | null {
 }
 
 /**
- * Decide whether a node declares something, returning its kind and the node that names it.
+ * Follow a definition's head, such as Julia's f(x) in f(x) = x, through its wrappers to the node that names it.
+ *
+ * @param t (LanguageSpec): the language tables.
+ * @param rule (HeadRule): the head rule: the wrapper types to go "through", the name types it accepts as "names", and whether a "call" must hold the name.
+ * @param node (Node): the declaration node.
+ * @return ([Node | null, Node | null] | null): the name node (null when the head names nothing) and the call that holds it (null when there is none), or null when the node declares nothing.
+ */
+function definitionHead(t: LanguageSpec, rule: HeadRule, node: Node): [Node | null, Node | null] | null {
+  let current = node.namedChild(0);
+  while (current !== null && rule.through.includes(current.type)) current = current.namedChild(0);
+  const call = current !== null && isCall(t, current) ? current : null;
+  if (call !== null) current = call.namedChild(0);
+  else if (rule.call) return null;
+  return [current !== null && rule.names.includes(current.type) ? current : null, call];
+}
+
+/**
+ * Decide whether a node declares something, returning its kind, its name, and the call that names it.
  *
  * @param t (LanguageSpec): the language tables.
  * @param node (Node): a captured node.
- * @return ([string, Node | null] | null): the kind and the name node, or null when the node declares nothing.
+ * @param text (Text): the file text.
+ * @return ([string, string, Node | null] | null): the kind, the name as written ("" when nothing names it), and the head call that is part of the declaration rather than a call (or null), or null when the node declares nothing.
  */
-function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null {
+function declaration(t: LanguageSpec, node: Node, text: Text): [string, string, Node | null] | null {
   const elixir = t.elixir;
   if (elixir !== undefined) {
     if (node.type !== elixir.call) return null;
@@ -377,13 +396,15 @@ function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null 
     const headNode = args !== null ? (namedChildren(args)[0] ?? null) : null;
     const word = target !== null ? target.text : "";
     if (headNode === null) return null;
-    if (elixir.modules.includes(word)) return ["namespace", headNode];
-    if (elixir.functions.includes(word)) return ["function", headNode.childForFieldName("target") ?? headNode];
+    if (elixir.modules.includes(word)) return ["namespace", text.node(headNode), null];
+    if (elixir.functions.includes(word)) {
+      return ["function", text.node(headNode.childForFieldName("target") ?? headNode), headNode];
+    }
     return null;
   }
-  const spec: DeclarationSpec | undefined = own(t.declarations, node.type);
-  if (spec === undefined) return null;
-  if (typeof spec === "string") return [spec, identifier(node)];
+  const found: DeclarationSpec | undefined = own(t.declarations, node.type);
+  if (found === undefined) return null;
+  const spec = typeof found === "string" ? { kind: found } : found;
   if (spec.requires !== undefined && node.childForFieldName(spec.requires) === null) return null;
   let kind: string | undefined = spec.kind;
   if (spec.field !== undefined) {
@@ -399,26 +420,15 @@ function declaration(t: LanguageSpec, node: Node): [string, Node | null] | null 
   }
   if (kind === undefined) return null;
   let name: Node | null;
-  if (spec.name !== undefined) name = node.childForFieldName(spec.name);
+  let call: Node | null = null;
+  if (spec.head !== undefined) {
+    const headed = definitionHead(t, spec.head, node);
+    if (headed === null) return null;
+    [name, call] = headed;
+  } else if (spec.name !== undefined) name = node.childForFieldName(spec.name);
   else if (spec.name_types !== undefined) name = firstOf(node, spec.name_types);
   else name = identifier(node);
-  return [kind, name];
-}
-
-/**
- * Report whether a node is the head of an Elixir def, which names the function rather than calling it.
- *
- * @param t (LanguageSpec): the language tables.
- * @param node (Node): a call node.
- * @return (boolean): true for the first argument of a def, defp, or defmacro call.
- */
-function elixirHead(t: LanguageSpec, node: Node): boolean {
-  const elixir = t.elixir;
-  if (elixir === undefined || node.parent === null || node.parent.type !== "arguments") return false;
-  const call = node.parent.parent;
-  const target = call !== null ? call.childForFieldName("target") : null;
-  if (target === null || !elixir.functions.includes(target.text)) return false;
-  return namedChildren(node.parent)[0]!.id === node.id;
+  return [kind, name !== null ? (spec.prefix ?? "") + text.node(name) : "", call];
 }
 
 /**
@@ -435,6 +445,10 @@ function callee(spec: CallSpec | null, node: Node, text: Text): string {
     if (target === null || (spec.types !== undefined && !spec.types.includes(target.type))) return "";
     const name = text.node(target);
     return spec.capitalized && !/^[A-Z]/.test(lastSegment(name)) ? "" : name;
+  }
+  if (spec !== null && spec.until !== undefined) {
+    const mark = firstOf(node, [spec.until]);
+    return mark !== null ? text.text.slice(node.startIndex, mark.endIndex) : "";
   }
   let target: Node | null = null;
   for (const field of ["function", "method", "target", "name"]) {
@@ -537,7 +551,8 @@ function importNodes(rule: ImportRule, node: Node): Node[] {
   }
   return current.map((n) => {
     const field = own(rule.unwrap, n.type);
-    return field !== undefined ? (n.childForFieldName(field) ?? n) : n;
+    if (field === undefined) return n;
+    return (field !== null ? n.childForFieldName(field) : n.namedChild(0)) ?? n;
   });
 }
 
@@ -902,13 +917,15 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
       return spec !== "";
     };
     const stack: [number, number][] = [];
+    const heads = new Set<number>();
     for (const [node, kinds] of ordered) {
       while (stack.length && stack[stack.length - 1]![1] <= node.startIndex) stack.pop();
       const parent = stack.length ? stack[stack.length - 1]![0] : null;
-      const declared = kinds.has("decl") || kinds.has("call") ? declaration(t, node) : null;
-      if (declared !== null && declared[1] !== null) {
+      const declared = kinds.has("decl") || kinds.has("call") ? declaration(t, node, text) : null;
+      if (declared !== null) {
         let kind = declared[0];
-        const name = clean(text.node(declared[1]), LIMITS.callee);
+        if (declared[2] !== null) heads.add(declared[2].id);
+        const name = clean(declared[1], LIMITS.callee);
         if (name) {
           const owner = parent !== null ? model.declarations[parent]! : null;
           const owned = kind === "function" || kind === "method" ? ownerType(source.language, node, text) : null;
@@ -931,7 +948,7 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
         }
       }
       if (declared !== null && t.elixir !== undefined) continue;
-      if (kinds.has("call") && !elixirHead(t, node)) {
+      if (kinds.has("call") && !heads.has(node.id)) {
         const called = clean(callee(own(t.calls, node.type) ?? null, node, text), LIMITS.callee);
         if (!called) continue;
         const forced = require !== undefined ? own(require.callees, called) : undefined;

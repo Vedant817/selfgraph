@@ -1,15 +1,16 @@
 # Maintenance
 
-`graph.maintenance` has four operations:
+`graph.maintenance` has five operations:
 
 | Operation | Does |
 |-----------|------|
 | [`decay`](#decay) | Scores how relevant each entity and relation still is. |
 | [`prune`](#prune) | Removes what falls below a bar. |
 | [`dedupe_relations`](#dedupe_relations) | Merges duplicate relations. |
+| [`rename_type`](#rename_type) | Renames an entity or relation type and moves its ids. |
 | [`duplicate_entities`](#duplicate_entities) | Lists entities that name the same thing. Read only. |
 
-Nothing runs on its own. The first three are dry runs by default. Pass
+Nothing runs on its own. The first four are dry runs by default. Pass
 `dry_run=False` to write. `duplicate_entities` never writes.
 
 ```python
@@ -18,6 +19,7 @@ stored = await graph.maintenance.decay(half_life_days=30, dry_run=False)
 plan = await graph.maintenance.prune(min_relevance=0.05)
 done = await graph.maintenance.prune(min_relevance=0.05, dry_run=False)
 merged = await graph.maintenance.dedupe_relations(dry_run=False)
+renamed = await graph.maintenance.rename_type("Company", "Organization", dry_run=False)
 groups = await graph.maintenance.duplicate_entities(type="Company")
 ```
 
@@ -148,6 +150,42 @@ and `versions_lost` (each duplicate's version count, all deleted). It also has a
 `note` stating the survivor rule. Once applied, it adds `deleted` counts and logs
 one INFO line. Review `versions_lost` in the dry run before applying.
 
+## rename_type
+
+`rename_type(old, new, dry_run=True)` gives every entity of type `old`, ignoring
+letter case and placeholders included, the type `new` and the id
+`<new>:<name part>`: `company:acme` becomes `organization:acme`. The name part
+of the id is kept as it is. Everything that names the old id moves with it:
+
+- **Relations** keep every version. A relation id derived from its endpoints is
+  derived again from the new ones, and an explicit id is kept. A relation another
+  one retired keeps pointing at it under its new id.
+- **Preferences** and **decisions** whose subject, value, `about_entity`, actor,
+  outcome, or alternatives name it are rewritten, and a derived preference or
+  decision id is derived again. Preferences keep every version, and decision
+  steps follow their relations.
+- **Evidence** moves to the new id, and so do the entity's profile and the
+  merge records it survived. A merge record keeps its id, so `entities.unmerge`
+  still takes it.
+
+A new id that is already stored is a conflict: the dry run lists it in
+`conflicts`, and the apply raises `ConflictError` before writing anything. A
+rename that changes only letter case keeps every id.
+
+`rename_type(old, new, kind="relation")` renames a relation type instead.
+Every version of every relation of type `old`, matched after normalizing it
+like any relation type, takes type `new`. A derived relation id is derived
+again and an explicit one is kept; evidence, decision steps, and the relations
+each one retired follow the new id. A new id that is already stored is a
+conflict, as for entities.
+
+`new` follows the rules of an entity or relation type. With a schema, an alias
+becomes its type name, and a type the schema does not declare adds an
+`unknown_entity_type` or `unknown_relation_type` warning, or fails with
+`schema_violation` in strict mode. The `RenameTypeResult` counts the
+`entities`, `relations`, `preferences`, and `decisions` that move, lists
+`conflicts` and `warnings`, and once applied logs one INFO line.
+
 ## duplicate_entities
 
 `duplicate_entities(type=None, threshold=0.92, limit=100)` finds entities
@@ -201,8 +239,8 @@ size. Narrow it with `type` on large graphs.
 ## Scale
 
 Each operation reads a page at a time and writes in batches of up to 1000 ids.
-`decay` and `prune` use one transaction per batch, and `dedupe_relations` one per
-group. The scan holds every id in memory, so maintain very large graphs from a
+`decay` and `prune` use one transaction per batch, `dedupe_relations` one per
+group, and `rename_type` one for the whole rename. The scan holds every id in memory, so maintain very large graphs from a
 worker rather than a request path.
 
 ## CLI, MCP, and TypeScript
@@ -213,13 +251,16 @@ selfgraph maintenance prune --older-than 2025-01-01 --type Session
 selfgraph maintenance prune --older-than 2025-01-01 --relation-type VISITED
 selfgraph maintenance prune --min-relevance 0.05 --apply
 selfgraph maintenance dedupe-relations --apply
+selfgraph maintenance rename-type Company Organization --apply
+selfgraph maintenance rename-type WORKS_AT EMPLOYED_BY --relation --apply
 selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit 20
 ```
 
-- The CLI writes only with `--apply`. `decay` also takes `--now`.
-- The MCP tools `maintenance_decay`, `maintenance_prune`, and
-  `maintenance_dedupe_relations` take the same arguments, with `dry_run` defaulting to
-  true. The read-only `maintenance_duplicate_entities` takes `type`, `threshold`,
+- The CLI writes only with `--apply`. `decay` also takes `--now`, and
+  `rename-type` takes `--relation` for `kind="relation"`.
+- The MCP tools `maintenance_decay`, `maintenance_prune`,
+  `maintenance_dedupe_relations`, and `maintenance_rename_type` take the same
+  arguments, with `dry_run` defaulting to true. The read-only `maintenance_duplicate_entities` takes `type`, `threshold`,
   and `limit`.
 - In TypeScript the options keep their Python names:
 
@@ -227,5 +268,6 @@ selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit
 await graph.maintenance.decay({ half_life_days: 30, dry_run: false });
 await graph.maintenance.prune({ older_than: "2025-01-01", dry_run: false });
 await graph.maintenance.dedupeRelations({ dry_run: false });
+await graph.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation", dry_run: false });
 await graph.maintenance.duplicateEntities({ type: "Company", threshold: 0.95 });
 ```

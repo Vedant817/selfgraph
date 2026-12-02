@@ -4,7 +4,7 @@ from typing import Protocol, TypeVar, runtime_checkable
 
 from .models import CypherResult, Extraction, JsonValue, ParsedDocument
 
-__all__ = ["LLMClient", "Extractor", "Embedder", "GraphStore"]
+__all__ = ["LLMClient", "Extractor", "Embedder", "Reranker", "GraphStore"]
 
 T = TypeVar("T")
 
@@ -39,6 +39,18 @@ class Embedder(Protocol):
 
         @param texts (list[str]): the texts to embed.
         @return (list[list[float]]): the vectors.
+        """
+        ...
+
+
+@runtime_checkable
+class Reranker(Protocol):
+    async def score(self, query: str, texts: list[str]) -> list[float]:
+        """Return one relevance score per context record text, in order, higher first.
+
+        @param query (str): the retrieve query.
+        @param texts (list[str]): the context records' texts.
+        @return (list[float]): the scores.
         """
         ...
 

@@ -43,6 +43,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 | `--max-tier` | A cost cap no capability climbs past: `light`, `balanced`, or `max` (default). |
 | `--resolver` | [Entity resolution](resolution.md) on insert: `exact`, `default`, `fuzzy`, or `llm`. Default: by level. |
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
+| `--read-only` | After `mcp` only: serve only the read tools ([read-only mode](mcp.md#read-only-mode)). `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on`, and `0`, `false`, `no`, or `off`, in any letter case. |
 
 ### Validation
 
@@ -58,7 +59,7 @@ A bad setting fails with exit code 2 even when the command needs no graph.
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
 | `--schema-mode strict` without a schema | `schema_mode 'strict' needs a schema` |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
-| Unknown store, mode, timeout, or concurrency | An error. |
+| Unknown store, mode, timeout, concurrency, or `SELFGRAPH_READ_ONLY` value | An error. |
 
 `kuzu` ignores `--auth` and `--database`. Passing either flag prints a warning
 such as `warning: --database is ignored by store kuzu` on stderr. The same
@@ -70,26 +71,29 @@ settings from the environment are ignored silently.
 |---------|------|
 | `init` | Checks the connection, creates the store's indexes or constraints where the backend has them, and prints the store and namespace in use. |
 | `version` | Prints the installed version as JSON. `--version` or `-V` prints it bare. |
-| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags. |
+| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags, or over streamable HTTP with `--transport http`, `--host`, `--port`, and `--token` ([over HTTP](mcp.md#over-http)). `--read-only` serves only the read tools. |
 | `install` | Adds the MCP server to an agent's config. See [`install`](#install). |
-| `schema` | Prints the active schema, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
-| `readiness` | Prints whether the store is reachable and the namespace holds data, with counts and lint ([readiness](trust.md#readiness)). |
+| `schema` | Prints the active schema, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). `schema suggest` [suggests a schema](schema.md#suggesting-a-schema-from-the-graph) from the stored types, with `--extend`, `--min-count N`, and `--format selfgraph` or `neo4j`. Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
+| `readiness` | Prints whether the store is reachable and the namespace holds data, with counts (also by entity and relation type) and lint ([readiness](trust.md#readiness)). |
 | `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its entity and current relation counts. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
 | `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
 | `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault, overwriting notes of the same name ([Export to Obsidian](retrieval.md#export-to-obsidian)). |
 | `export facts [FILE]` | Writes the namespace's current state as facts that `insert facts` reads back, to `FILE` or to stdout ([Export as facts](retrieval.md#export-as-facts)). With `FILE`, it prints the file and the count of each list. |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
+| `check-citations ANSWER_FILE --evidence FILE` | Checks the `[n]` citations in an answer file, or `-` for stdin, against the JSON `retrieve --numbered` printed, and prints the report ([citing the context](retrieval.md#citing-the-context)). It opens no store. |
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
-| `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. |
+| `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. `--chunking markdown` splits it on [headings](inserting.md#markdown). |
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. |
 | `sync DIR` | Syncs the text files under `DIR`, extracting only those that changed, once or with `--watch` until interrupted. See [`sync`](#sync). |
 | `code index DIR...` | Indexes source code into the graph, writing only the files that changed, once or with `--watch` until interrupted. See [`code index`](#code-index). |
+| `code hook install [DIR...]` | Writes git hooks that index the code again after each commit, merge, and checkout. See [`code hook install`](#code-hook-install). |
+| `code impact ID` | Follows calls from a code entity transitively. See [`code impact`](#code-impact). |
 | `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. `list --placeholder` lists only placeholders. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
-| `maintenance` | `decay`, `prune`, `dedupe-relations`, `duplicate-entities`. The first three print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
+| `maintenance` | `decay`, `prune`, `dedupe-relations`, `rename-type OLD NEW [--relation]`, `duplicate-entities`. The first four print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
 
 An unknown command fails with exit code 2.
 
@@ -128,6 +132,7 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--entity` | | An entity id to start from instead of a query (repeatable). |
 | `--strategy` | by level | `bfs`, `dfs`, or `ppr`. |
 | `--seeds` | by level | `bm25` or `synonyms`. See [seeding tiers](retrieval.md#seeding-tiers). |
+| `--rerank` | by level | `off` or `lexical`. See [reranking](retrieval.md#reranking). |
 | `--depth` | 3 | Hops from each seed. |
 | `--k` | 20 | Seed entities. |
 | `--max-nodes` | 200 | Entity cap. |
@@ -136,6 +141,7 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--known-at` | | Read only what the graph held at this time. See [As the graph knew it](retrieval.md#as-the-graph-knew-it). |
 | `--skip-hubs` | | Do not walk through [hubs](trust.md#hubs). |
 | `--context-only` | | Print just the context text instead of the JSON result. |
+| `--numbered` | | Number each context record and list it in `evidence`. See [citing the context](retrieval.md#citing-the-context). |
 
 ### `neighbors` and `path`
 
@@ -188,6 +194,7 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 | `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. |
 | `--remove-missing` | | Retire every other source in the namespace, such as a deleted file. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
+| `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
 
 - Hidden directories, whose names start with `.`, are skipped. A link to a file
@@ -209,6 +216,9 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 `--remove-missing` retires every source in the namespace that is not a file
 under `DIR`, including ones written by `insert text` or `insert facts`. Give a
 synced folder its own `--namespace` when the graph holds other sources.
+
+The MCP [`sync_folder`](mcp.md#syncing-a-folder) tool runs the same sync without
+`--watch`, on a directory inside the server's working directory.
 
 ### `code index`
 
@@ -235,6 +245,57 @@ writes only the changed files. It prints one line per file that changed, such
 as `updated src/app.py (1 added, 22 kept, 0 retired)`, and runs until
 interrupted. A `SECONDS` that is not a positive number, or a limit that is not
 an integer, fails with exit code 2.
+
+### `code impact`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code impact function:src/db.py:connect
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code impact function:src/main.py:main --out --depth 3
+```
+
+Runs [`graph.code.impact`](code.md#impact) and prints the result as JSON: the
+start, each entity reached with its `distance` and the `via` relation that
+first reached it, and `truncated`.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--out` | | Follow what the entity reaches instead of what reaches it. |
+| `--depth N` | none | Most hops. Without it the walk goes on until nothing new is reached. |
+| `--type TYPE` | `CALLS`, `CONSTRUCTS` | Follow this relation type instead, repeatable. |
+| `--limit N` | 500 | Most entities to print. `truncated` is true when more were reachable. |
+| `--as-of`, `--known-at` | now | Walk the graph as of a time, or only what it held then. |
+
+### `code hook install`
+
+```bash
+selfgraph --store kuzu --uri code.kuzu --namespace myapp code hook install
+selfgraph code hook install --remove
+```
+
+Writes `post-commit`, `post-merge`, and `post-checkout` hooks in the git
+repository of the current folder, in the folder that `core.hooksPath` names when
+it is set, else `.git/hooks`. Each hook runs `code index` on the `DIR` roots, or
+on the current folder when none is given, from the folder you ran install in and
+with the connection flags you passed, so a relative `--uri` or `DIR` means the
+same thing. It runs in the background with no output, so a commit never waits
+for it and never fails because of it; run `code index` by hand to see a failure.
+It prints one line per hook, such as `post-commit: wrote .git/hooks/post-commit`.
+
+- The SelfGraph lines sit between `# >>> selfgraph code hook >>>` and
+  `# <<< selfgraph code hook <<<`. A hook that already exists keeps its other
+  lines and gets the block at its end; a hook that does not gets `#!/bin/sh`
+  and the block. Each hook is made executable.
+- Installing again replaces the block, so the latest flags and roots win, and
+  prints `unchanged` when nothing differs.
+- `--remove` takes the block out, and deletes a hook only when nothing but a
+  shebang is left.
+- Outside a git working tree, with a `DIR` that is not a directory, or with a
+  credential (`--auth`, `--llm-api-key`, or a URI with a user or password), it
+  fails with exit code 2 before writing anything. Set the credential as a
+  `SELFGRAPH_*` variable where git runs instead; the hook inherits it.
+- Python writes the `selfgraph` command that [`install`](#install) uses.
+  TypeScript writes `npx --no @hydradb/selfgraph`, which runs the copy installed
+  in the project with its grammars and never downloads one.
 
 ### `query`
 
@@ -339,6 +400,7 @@ history. Pass credentials through the environment:
 ```bash
 export SELFGRAPH_AUTH=neo4j:password       # instead of --auth
 export SELFGRAPH_LLM_API_KEY=sk-...        # instead of --llm-api-key
+export SELFGRAPH_MCP_TOKEN=...             # instead of mcp --token
 selfgraph --store neo4j --uri bolt://localhost:7687 \
   --llm-provider openai --llm-model gpt-4o-mini \
   insert text "Acme acquired Beta Corp." --source-id notes
@@ -370,9 +432,11 @@ methods (`runCypher`) and options in a trailing object
 | `relations.evidence` | `relation evidence` | `relation_evidence` |
 | `relations.certify(id, by=)`, `uncertify(id)` | `relation certify ID --by NAME`, `relation uncertify ID` | `certify_relation` `id`, `by`; `uncertify_relation` |
 | `readiness()`, `check_answerable(question, terms=)` | `readiness`, `check-answerable QUESTION --term T` | `check_readiness`, `check_answerable` |
+| `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=)` | `sync DIR --remove-missing` (reads the files) | none |
+| `insert.sync(sources, remove_missing=, chunking=)` | `sync DIR --remove-missing --chunking` (reads the files) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]` (reads the files) |
+| `insert.text(..., chunking=)` | `insert text --chunking` | `insert_text` `chunking` |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |
 | `preferences.list(subject_entity)` (first positional) | `preference list [SUBJECT]` | `list_preferences` `subject_entity` |
@@ -381,7 +445,7 @@ methods (`runCypher`) and options in a trailing object
 | `actor_entity=`, `outcome_entity=`, `alternative_entities=[...]` | `--actor`, `--outcome`, `--alternative` (repeatable) | same names |
 | `event_time=` | `--event-time` | `event_time` |
 | `run_cypher(query, params)` | `query CYPHER --param KEY=VALUE` | `run_cypher` `query`, `params` (read-only) |
-| `maintenance.decay`, `prune`, `dedupe_relations(dry_run=True)` | `maintenance decay`, `prune`, `dedupe-relations`, `--apply` to write | `maintenance_*` with `dry_run: false` to write |
+| `maintenance.decay`, `prune`, `dedupe_relations`, `rename_type(dry_run=True)` | `maintenance decay`, `prune`, `dedupe-relations`, `rename-type`, `--apply` to write | `maintenance_*` with `dry_run: false` to write |
 | `maintenance.duplicate_entities(type=, threshold=, limit=)` | `maintenance duplicate-entities --type T --threshold X --limit N` | `maintenance_duplicate_entities` same names |
 
 Watch the property argument: `entities.update` and `preferences.update` take

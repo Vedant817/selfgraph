@@ -6,7 +6,7 @@ import logging
 import math
 import re
 from collections import deque
-from collections.abc import Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -32,8 +32,11 @@ from .extraction.chunking import count_tokens
 from .ids import _word_runs, normalize_rel_type, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
+    ContextEvidence,
     DecisionTrace,
     Entity,
+    ImpactedEntity,
+    ImpactResult,
     Neighbor,
     NeighborsResult,
     PathResult,
@@ -347,6 +350,29 @@ def _corpus_stats(
     return n, total, df
 
 
+def _weights(stats: tuple[int, int, dict[str, int]]) -> tuple[dict[str, float], float]:
+    """The BM25 weight of each query stem and the average document length, from corpus statistics.
+
+    @param stats (tuple[int, int, dict[str, int]]): the corpus statistics, from _corpus_stats.
+    @return (tuple[dict[str, float], float]): each query stem's inverse document frequency, and the average length.
+    """
+    n, total, df = stats
+    return {t: math.log(1 + (n - d + 0.5) / (d + 0.5)) for t, d in df.items()}, (total / n if n else 0) or 1.0
+
+
+def _bm25(terms: set[str], idf: dict[str, float], doc: list[str], avgdl: float) -> float:
+    """Score one document's tokens by Okapi BM25 for the query stems.
+
+    @param terms (set[str]): the query stems.
+    @param idf (dict[str, float]): each query stem's weight, from _weights.
+    @param doc (list[str]): the document's tokens.
+    @param avgdl (float): the corpus's average document length.
+    @return (float): the score.
+    """
+    norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * len(doc) / avgdl)
+    return sum(idf[t] * f * (_BM25_K1 + 1) / (f + norm) for t, f in _term_counts(terms, doc).items())
+
+
 def _seed_scores(
     entities: Iterable[Entity],
     query_tokens: set[str],
@@ -363,10 +389,8 @@ def _seed_scores(
     @param docs (list[tuple[str, list[str]]] | None): each entity's _entity_doc, in order, or None to build them.
     @return (list[tuple[Entity, float]]): the entities with a positive score, with it.
     """
-    n, total, df = stats
-    avgdl = (total / n if n else 0) or 1.0
+    idf, avgdl = _weights(stats)
     terms = _stems(query_tokens)
-    idf = {t: math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) for t in terms}
     scored = []
     for i, entity in enumerate(entities):
         if docs is None:
@@ -374,11 +398,7 @@ def _seed_scores(
             doc = [t for t in _word_runs(folded) if t not in _STOPWORDS] if query_tokens else []
         else:
             folded, doc = docs[i]
-        bm25 = 0.0
-        if terms:
-            norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * len(doc) / avgdl)
-            tf = _term_counts(terms, doc)
-            bm25 = sum(idf[t] * f * (_BM25_K1 + 1) / (f + norm) for t, f in tf.items())
+        bm25 = _bm25(terms, idf, doc, avgdl) if terms else 0.0
         score = bm25 + _GREP_WEIGHT * (
             _grep_score(query_tokens, folded) + (bool(exact) and _fold(entity.name) in exact)
         )
@@ -508,6 +528,19 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=False)) / norm if norm else 0.0
 
 
+async def _embed(embedder, texts: list[str]) -> list[list[float]]:
+    """Embed texts, checking that the embedder returned one vector per text.
+
+    @param embedder (Embedder): the graph's embedder.
+    @param texts (list[str]): the texts to embed.
+    @return (list[list[float]]): the vectors, in order.
+    """
+    vectors = await embedder.embed(texts)
+    if len(vectors) != len(texts):
+        raise ValidationError(f"embedder returned {len(vectors)} vectors for {len(texts)} texts")
+    return vectors
+
+
 async def _embedding_seeds(
     graph: SelfGraph, ns: str, query: str, k: int, as_of: AsOf | None, valid: list[Preference] | None
 ) -> list[tuple[Entity, float]]:
@@ -533,9 +566,7 @@ async def _embedding_seeds(
         stale = [e.id for e in page if e.id not in found]
         for start in range(0, len(stale), _EMBED_BATCH):
             chunk = stale[start : start + _EMBED_BATCH]
-            vectors = await embedder.embed([texts[eid] for eid in chunk])
-            if len(vectors) != len(chunk):
-                raise ValidationError(f"embedder returned {len(vectors)} vectors for {len(chunk)} texts")
+            vectors = await _embed(embedder, [texts[eid] for eid in chunk])
             found.update((eid, list(vector)) for eid, vector in zip(chunk, vectors, strict=True))
         scored = [(e, _cosine(target, found[e.id])) for e in page]
         if len(cache) + len(stale) > _EMBED_CACHE:
@@ -856,23 +887,24 @@ def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
     )
 
 
-async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[str, list[str]]:
+async def _chunk_texts(graph: SelfGraph, ns: str, versions: list[str]) -> dict[str, list[tuple[str, str]]]:
     """Read the stripped, non-empty chunk texts of source versions in chunk order, a batch per query.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
     @param versions (list[str]): the source version ids.
-    @return (dict[str, list[str]]): each source version's chunk texts, in chunk order.
+    @return (dict[str, list[tuple[str, str, str]]]): each source version's chunk sections, texts, and chunk ids, in
+        chunk order.
     """
     edges = await _ops._edges_into(graph.store, ns, L_SOURCE_VERSION, L_CHUNK, "from_in", versions, type=R_HAS_CHUNK)
     chunks = await _ops._nodes_by_id(graph.store, ns, L_CHUNK, [e["to_id"] for e in edges])
-    ordered: dict[str, list[tuple[int, str]]] = {sv: [] for sv in versions}
+    ordered: dict[str, list[tuple[int, str, str, str]]] = {sv: [] for sv in versions}
     for e in edges:
         chunk = chunks[e["to_id"]]
         text = (chunk.get("text") or "").strip()
         if text:
-            ordered[e["from_id"]].append((int(chunk["index"]), text))
-    return {sv: [text for _, text in sorted(found)] for sv, found in ordered.items()}
+            ordered[e["from_id"]].append((int(chunk["index"]), chunk.get("section") or "", text, e["to_id"]))
+    return {sv: [(section, text, cid) for _, section, text, cid in sorted(found)] for sv, found in ordered.items()}
 
 
 async def _collect_passages(
@@ -882,13 +914,13 @@ async def _collect_passages(
     dist: dict[str, int],
     query_tokens: set[str],
     as_of: AsOf | None = None,
-) -> list[str]:
+) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
     Every usable source version of every entity is scored, so a passage is never cut before it is ranked. Chunk
     texts are read a batch of versions at a time, and only the best _MAX_PASSAGES distinct ones are kept between
-    batches. A passage ranks by the query tokens it holds, then by the closeness of the nearest entity that cites
-    its version, then by first read.
+    batches. A passage ranks by the query tokens it and its section hold, then by the closeness of the nearest entity
+    that cites its version, then by first read. A passage with a section starts with a "[section: ...]" line.
 
     @param graph (SelfGraph): the open graph to read.
     @param ns (str): the namespace to read.
@@ -897,8 +929,8 @@ async def _collect_passages(
     @param query_tokens (set[str]): the content tokens from the query.
     @param as_of (AsOf | None): skip source versions that took effect after its valid time or were written after its
         known time.
-    @return (list[str]): passage texts, most query-relevant first; a version replaced by a newer one of its source
-        (insert.text with replace_source) by then is skipped.
+    @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
+        newer one of its source (insert.text with replace_source) by then is skipped.
     """
     far = len(dist) + 1
     terms = _stems(query_tokens)
@@ -934,18 +966,19 @@ async def _collect_passages(
             skip += len(rows)
     sv_dist: dict[str, int] = {sv: rank[o] for sv, (o, _) in sorted(earliest.items(), key=lambda kv: kv[1])}
 
-    best: dict[str, tuple[int, int, int]] = {}
+    best: dict[str, tuple[int, int, int, str]] = {}
     order = 0
     for batch in _ops._batches(list(sv_dist)):
         for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
-            for text in texts:
-                score = len(terms & _stems(_tokens(text)))
-                if score > 0 and text not in best:
-                    best[text] = (-score, sv_dist[sv], order)
+            for section, text, cid in texts:
+                score = len(terms & _stems(_tokens(f"{section}\n{text}")))
+                passage = f"[section: {section}]\n{text}" if section else text
+                if score > 0 and passage not in best:
+                    best[passage] = (-score, sv_dist[sv], order, cid)
                     order += 1
         if len(best) > _MAX_PASSAGES:
             best = dict(heapq.nsmallest(_MAX_PASSAGES, best.items(), key=lambda item: item[1]))
-    return sorted(best, key=best.__getitem__)
+    return {text: best[text][3] for text in sorted(best, key=best.__getitem__)}
 
 
 async def _collect_preferences(
@@ -979,7 +1012,39 @@ def _display_name(e: Entity) -> str:
     return e.id if e.placeholder else e.name
 
 
-def _assemble(
+async def _rerank(graph: SelfGraph, tier: str, query: str, records: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """Reorder the passages among themselves and the graph records among themselves by relevance to the query.
+
+    @param graph (SelfGraph): the open graph, with its embedder or reranker.
+    @param tier (str): "lexical", "embeddings", or "custom".
+    @param query (str): the query, or the seed entities' names and aliases.
+    @param records (list[tuple[str, ...]]): each record's kind, id, header, and text, passages first.
+    @return (list[tuple[str, ...]]): the records, passages still first, best first, ties in their given order.
+    """
+    texts = [record[-1] for record in records]
+    if tier == "lexical":
+        query_tokens = _tokens(query)
+        docs = [_token_list(text) for text in texts]
+        idf, avgdl = _weights(_corpus_stats(query_tokens, docs))
+        terms = _stems(query_tokens)
+        scores = [_bm25(terms, idf, doc, avgdl) for doc in docs]
+    elif tier == "embeddings":
+        (target,) = await _embed(graph._embedder, [query])
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), _EMBED_BATCH):
+            vectors.extend(await _embed(graph._embedder, texts[start : start + _EMBED_BATCH]))
+        scores = [_cosine(target, v) for v in vectors]
+    else:
+        scores = list(await graph._reranker.score(query, texts))
+        if len(scores) != len(texts):
+            raise ValidationError(f"reranker returned {len(scores)} scores for {len(texts)} records")
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in scores):
+            raise ValidationError("reranker scores must be finite numbers")
+    order = sorted(range(len(records)), key=lambda i: (records[i][0] != "passage", -scores[i]))
+    return [records[i] for i in order]
+
+
+async def _assemble(
     passages,
     entities,
     relations,
@@ -989,10 +1054,13 @@ def _assemble(
     dist: dict[str, int],
     budget_tokens: int,
     hubs: Collection[str] = (),
+    evidence: list[ContextEvidence] | None = None,
+    start: int = 1,
+    rerank: Callable[[list[tuple[str, ...]]], Awaitable[list[tuple[str, ...]]]] | None = None,
 ) -> str:
     """Serialise passages and the subgraph into text for an LLM, under a token budget, nearest first.
 
-    @param passages (list[str]): source passages to ground the answer, most relevant first.
+    @param passages (Iterable[str]): source passages to ground the answer, most relevant first.
     @param entities (list[Entity]): the collected entities.
     @param relations (list[Relation]): the collected relations.
     @param preferences (list[Preference]): the collected preferences.
@@ -1002,6 +1070,11 @@ def _assemble(
     @param budget_tokens (int): the maximum estimated tokens to emit; the first line that does not fit ends the
         context, and a first line that does not fit is cut to the budget.
     @param hubs (Collection[str]): hub entity ids; a relation line through one is marked "(via hub)".
+    @param evidence (list[ContextEvidence] | None): when given, number each record that fits in its header ("#n")
+        and append it here; a passage's id is left empty for the caller to fill.
+    @param start (int): the number of the first record.
+    @param rerank (Callable | None): reorders the records, as (kind, id, header, text), before the budget and the
+        numbering; None keeps them.
     @return (str): the assembled context text. Certified relations come first among equally close ones and are
         marked "[certified]". A placeholder gets no line of its own.
     """
@@ -1012,9 +1085,14 @@ def _assemble(
     boundary = 0
     full = False
 
-    def add(payload: str, cap: int, header: str = "GRAPH") -> bool:
+    def add(payload: str, cap: int, kind: str, rid: str = "", header: str = "GRAPH") -> bool:
         nonlocal used, full, rounding, boundary
-        line = context_payload(payload, source=True) if header == "SOURCE" else f"{header} | {context_payload(payload)}"
+        n = start + len(evidence) if evidence is not None else None
+        if n is not None:
+            header += f" #{n}"
+        line = (
+            context_payload(payload, header=header) if kind == "passage" else f"{header} | {context_payload(payload)}"
+        )
         if not first:
             first.append(line)
             rounding = count_tokens("")
@@ -1026,15 +1104,15 @@ def _assemble(
             full = cap >= budget_tokens
             return False
         lines.append(line)
+        if evidence is not None and n is not None:
+            evidence.append(ContextEvidence(n=n, kind=kind, id=rid, text=payload))
         used += cost
         delta = count_tokens(line + "\n") - plain
         boundary = max(rounding, delta) if rounding else delta
         return True
 
     passage_cap = budget_tokens * _PASSAGE_BUDGET_PERCENT // 100
-    for p in passages:
-        if not add(p, passage_cap, "SOURCE"):
-            break
+    records = [("passage", "", "SOURCE", p) for p in passages]
 
     far = len(dist) + 1
 
@@ -1053,8 +1131,7 @@ def _assemble(
             header += " [certified]"
         if r.from_entity in hubs or r.to_entity in hubs:
             header += " (via hub)"
-        if not add(line, budget_tokens, header):
-            break
+        records.append(("relation", r.id, header, line))
 
     for p in sorted(preferences, key=lambda p: dist.get(p.subject_entity, far)):
         verb = preference_edge_type(p.stance).lower()
@@ -1063,8 +1140,7 @@ def _assemble(
         line = f"{subject} {verb} {value} ({p.key})"
         if p.strength is not None:
             line += f" [strength {p.strength}]"
-        if not add(line, budget_tokens):
-            break
+        records.append(("preference", p.id, "GRAPH", line))
 
     for d in decisions:
         parts = [f"Decision: {d.title}"]
@@ -1074,10 +1150,17 @@ def _assemble(
             parts.append("alternatives " + ", ".join(names.get(a, a) for a in d.alternative_entities))
         if d.rationale:
             parts.append(f"rationale {d.rationale}")
-        add("; ".join(parts), budget_tokens)
+        records.append(("decision", d.id, "GRAPH", "; ".join(parts)))
 
-    for e in sorted(entities, key=lambda e: dist.get(e.id, far)):
-        if not e.placeholder and not add(f"{e.name} [{e.type}]", budget_tokens):
+    entities = sorted(entities, key=lambda e: dist.get(e.id, far))
+    records.extend(("entity", e.id, "GRAPH", f"{e.name} [{e.type}]") for e in entities if not e.placeholder)
+    if rerank is not None and records:
+        records = await rerank(records)
+    cut = False
+    for kind, rid, header, payload in records:
+        if kind == "passage":
+            cut = cut or not add(payload, passage_cap, kind, header=header)
+        elif not add(payload, budget_tokens, kind, rid, header):
             break
 
     return "\n".join(lines) if lines or not first else _truncate(first[0], budget_tokens)
@@ -1098,6 +1181,21 @@ def _truncate(text: str, budget: int) -> str:
         else:
             hi = mid - 1
     return text[:lo]
+
+
+def first_number(numbered: bool | float) -> int:
+    """Read retrieve's numbered option as the number of the first context record.
+
+    @param numbered (bool | float): True to number from 1, False for no numbers, or a whole number to start from.
+    @return (int): the first number, or 0 for no numbering.
+    """
+    if isinstance(numbered, bool):
+        return int(numbered)
+    _ops._require_int("numbered", numbered)
+    first = int(numbered)
+    if first < 1:
+        raise ValidationError(f"numbered must be >= 1, got {first}", field="numbered")
+    return first
 
 
 async def _id_seeds(graph: SelfGraph, ns: str, entity_ids: list[str]) -> list[tuple[Entity, float]]:
@@ -1129,6 +1227,8 @@ async def retrieve(
     as_of: AsOf | None = None,
     seeds: str = "bm25",
     skip_hubs: bool = False,
+    numbered: int = 0,
+    rerank: str = "off",
 ) -> RetrievalResult:
     """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
 
@@ -1158,6 +1258,9 @@ async def retrieve(
     @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
     @param seeds (str): the seeding tier: "bm25", "synonyms", or "embeddings".
     @param skip_hubs (bool): do not walk through hubs other than the seeds.
+    @param numbered (int): the number of the first context record, numbering each one and listing it in evidence,
+        or 0 to leave the context unnumbered.
+    @param rerank (str): the reranking tier: "off", "lexical", "embeddings", or "custom" for the graph's reranker.
     @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
     """
     strategy = strategy.lower()
@@ -1176,9 +1279,11 @@ async def retrieve(
     valid = None if as_of is None else await _ops.preferences_as_of(graph.store, ns, as_of)
     if query is None:
         seeds_scored = await _id_seeds(graph, ns, entity_ids or [])
-        query_tokens = _tokens(" ".join(n for e, _ in seeds_scored for n in (e.name, *e.aliases)))
+        topic = " ".join(n for e, _ in seeds_scored for n in (e.name, *e.aliases))
+        query_tokens = _tokens(topic)
         seed_tier = "entity_ids"
     else:
+        topic = query
         query_tokens, exact = _tokens(query), _short_tokens(query)
         seed_tokens = query_tokens
         seed_tier = "bm25"
@@ -1237,7 +1342,25 @@ async def retrieve(
         preferences = [p for p in preferences if p.subject_entity in names and p.value_entity in names]
     hubs = {h for h in hubs if h in dist}
     marked = hubs - set(seed_ids)
-    context = _assemble(passages, entities, relations, preferences, decisions, names, dist, budget_tokens, marked)
+    evidence: list[ContextEvidence] | None = [] if numbered else None
+    order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
+    context = await _assemble(
+        passages,
+        entities,
+        relations,
+        preferences,
+        decisions,
+        names,
+        dist,
+        budget_tokens,
+        marked,
+        evidence,
+        numbered,
+        order,
+    )
+    for record in evidence or ():
+        if record.kind == "passage":
+            record.id = passages[record.text]
 
     _log.debug(
         "retrieve %r: %d seeds, %d entities, %d relations, %d passages",
@@ -1253,8 +1376,9 @@ async def retrieve(
         seeds=[RetrievalSeed(id=e.id, score=s) for e, s in seeds_scored],
         subgraph=Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions),
         context=context,
-        tiers={"seeds": seed_tier, "traversal": strategy},
+        tiers={"seeds": seed_tier, "traversal": strategy, "rerank": rerank},
         hubs=sorted(hubs),
+        evidence=evidence,
     )
 
 
@@ -1340,6 +1464,60 @@ async def _first_stored(graph: SelfGraph, ns: str, known: dict[str, Entity], ids
     return stored
 
 
+async def _walk(
+    graph: SelfGraph,
+    start: Entity,
+    depth: int | None,
+    direction: str,
+    types: frozenset[str] | None,
+    limit: int,
+    as_of: AsOf | None,
+) -> tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]:
+    """Walk breadth first from one entity with one batched adjacency read per hop, keeping the nearest, then by id.
+
+    @param graph (SelfGraph): the open graph.
+    @param start (Entity): the entity to start from.
+    @param depth (int | None): the most hops, or None to walk until nothing new is reached.
+    @param direction (str): "out", "in", or "both".
+    @param types (frozenset[str] | None): the relation types to follow, or None for every type.
+    @param limit (int): the most entities to reach, not counting the start.
+    @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @return (tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]): the start and the
+        entities reached in order, each one's distance, every relation walked by id, the lowest id relation that
+        first reached each entity, and whether limit cut the walk.
+    """
+    ns = graph.namespace
+    known = {start.id: start}
+    dist = {start.id: 0}
+    walked: dict[str, Relation] = {}
+    via: dict[str, Relation] = {}
+    level = [start.id]
+    truncated = False
+    hop = 0
+    while level and hop != depth:
+        hop += 1
+        adjacency = await _neighbors(graph, ns, level, as_of)
+        first: dict[str, Relation] = {}
+        for node in level:
+            for rel, other, _ in _steps(adjacency[node], node, direction, types):
+                walked[rel.id] = rel
+                if other not in dist and (other not in first or rel.id < first[other].id):
+                    first[other] = rel
+        room = limit - len(dist) + 1
+        kept = await _first_stored(graph, ns, known, sorted(first), room + 1)
+        truncated = len(kept) > room
+        level = kept[:room]
+        for eid in level:
+            dist[eid] = hop
+            via[eid] = first[eid]
+        if truncated:
+            break
+    entities = [known[eid] for eid in dist]
+    if as_of is not None and as_of.known is not None:
+        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    return entities, dist, walked, via, truncated
+
+
 async def neighbors(
     graph: SelfGraph,
     entity_id: str,
@@ -1365,37 +1543,43 @@ async def neighbors(
     @return (NeighborsResult): the start, each entity reached with its distance, the relations walked among them,
         and whether limit cut the list; raises NotFoundError when the start does not exist.
     """
-    ns = graph.namespace
-    start = await _endpoint(graph, ns, entity_id)
-    known = {start.id: start}
-    dist = {start.id: 0}
-    walked: dict[str, Relation] = {}
-    level = [start.id]
-    truncated = False
-    for hop in range(1, depth + 1):
-        if not level:
-            break
-        adjacency = await _neighbors(graph, ns, level, as_of)
-        reached: set[str] = set()
-        for node in level:
-            for rel, other, _ in _steps(adjacency[node], node, direction, types):
-                walked[rel.id] = rel
-                if other not in dist:
-                    reached.add(other)
-        room = limit - len(dist) + 1
-        kept = await _first_stored(graph, ns, known, sorted(reached), room + 1)
-        truncated = len(kept) > room
-        level = kept[:room]
-        dist.update((eid, hop) for eid in level)
-        if truncated:
-            break
-    entities = [known[eid] for eid in dist]
-    if as_of is not None and as_of.known is not None:
-        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    start = await _endpoint(graph, graph.namespace, entity_id)
+    entities, dist, walked, _, truncated = await _walk(graph, start, depth, direction, types, limit, as_of)
     return NeighborsResult(
         start=entities[0],
         neighbors=[Neighbor(entity=e, distance=dist[e.id]) for e in entities[1:]],
         relations=sorted(_within(walked.values(), dist), key=lambda r: r.id),
+        truncated=truncated,
+    )
+
+
+async def impact(
+    graph: SelfGraph,
+    entity_id: str,
+    *,
+    direction: str,
+    types: frozenset[str],
+    max_depth: int | None,
+    limit: int,
+    as_of: AsOf | None = None,
+) -> ImpactResult:
+    """Follow relations of the given types from one entity, one way, until nothing new is reached or max_depth.
+
+    @param graph (SelfGraph): the open graph to read.
+    @param entity_id (str): the canonical id of the entity to start from.
+    @param direction (str): "in" for what reaches it, "out" for what it reaches.
+    @param types (frozenset[str]): the relation types to follow.
+    @param max_depth (int | None): the most hops, or None for no bound.
+    @param limit (int): the most entities to return, not counting the start.
+    @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it,
+        and whether limit cut the list; raises NotFoundError when the start does not exist.
+    """
+    start = await _endpoint(graph, graph.namespace, entity_id)
+    entities, dist, _, via, truncated = await _walk(graph, start, max_depth, direction, types, limit, as_of)
+    return ImpactResult(
+        start=entities[0],
+        reached=[ImpactedEntity(entity=e, distance=dist[e.id], via=via[e.id]) for e in entities[1:]],
         truncated=truncated,
     )
 

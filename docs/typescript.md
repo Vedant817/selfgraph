@@ -25,6 +25,7 @@ optional feature is a peer package:
 | `ai` (6 or newer) plus a provider such as `@ai-sdk/anthropic` | LLM text extraction. |
 | `js-tiktoken` | Token-aware chunking and budgets. |
 | `@modelcontextprotocol/sdk` | The MCP server. |
+| `@opentelemetry/api` | OpenTelemetry spans ([Tracing](tracing.md)). |
 | `web-tree-sitter` plus the grammar packages of your languages | [Code](code.md#typescript-install) indexing, at the versions in `package.json`. |
 
 LLM extraction needs `ai` plus the package for your `provider`:
@@ -63,6 +64,7 @@ unchanged.
 | `graph.retrieve(q, max_nodes=100)` | `graph.retrieve(q, { max_nodes: 100 })` |
 | `graph.neighbors(id, depth=2)`, `graph.find_path(a, b, direction="out")` | `graph.neighbors(id, { depth: 2 })`, `graph.findPath(a, b, { direction: "out" })` |
 | `neighbors_mermaid(result)`, `neighbors_dot(result)` | `neighborsMermaid(result)`, `neighborsDot(result)` |
+| `graph.code.impact(id, direction="out", max_depth=3)` | `graph.code.impact(id, { direction: "out", max_depth: 3 })` |
 | `async for e in graph.entities.iterate()` | `for await (const e of graph.entities.iterate())` |
 | `async with SelfGraph(...) as graph` | `await using graph = new SelfGraph(...)` |
 | `entity_id(type, name)` | `entityId(type, name)` (also `relationId`, `preferenceId`, `decisionId`, `profileId`, `normalizeRelType`; other helpers under `ids`) |
@@ -71,7 +73,7 @@ unchanged.
 | `SelfGraph(store, level="light", max_tier="balanced", embedder=e)`, `graph.tiers` | `new SelfGraph(store, { level: "light", max_tier: "balanced", embedder: e })`, `graph.tiers` |
 | `schema.to_ossie()` | `toOssie(schema)` |
 | `(await graph.diff(since)).timeline()` | `diffTimeline(await graph.diff(since))` |
-| `graph.check_answerable(q, terms=[...])`, `graph.readiness()`, `graph.namespaces()`, `graph.export_obsidian()`, `graph.export_facts()` | `graph.checkAnswerable(q, { terms: [...] })`, `graph.readiness()`, `graph.namespaces()`, `graph.exportObsidian()`, `graph.exportFacts()` |
+| `graph.check_answerable(q, terms=[...])`, `graph.readiness()`, `graph.namespaces()`, `graph.export_obsidian()`, `graph.export_facts()`, `graph.suggest_schema(extend=True)` | `graph.checkAnswerable(q, { terms: [...] })`, `graph.readiness()`, `graph.namespaces()`, `graph.exportObsidian()`, `graph.exportFacts()`, `graph.suggestSchema({ extend: true })` |
 | `graph.relations.certify(id, by="hr")` | `graph.relations.certify(id, { by: "hr" })` |
 
 `await using` needs TypeScript 5.2+ or Node 24+. In plain JavaScript on Node 20
@@ -112,7 +114,8 @@ Python:
   reads `"regex"` wherever Python reads `"spacy"` (the balanced level, for one).
 - Token counting uses js-tiktoken once `loadTokenizer()` has loaded it. It
   returns `{ countTokens, chunkText }`. `setTokenizer(encoder)` uses your encoder,
-  or `null` for the character estimate.
+  or `null` for the character estimate. `chunkMarkdown` uses the same tokenizer,
+  and a `tokens` chunk has no `section` key where Python's `Chunk.section` is `None`.
 
 **Lifecycle.**
 

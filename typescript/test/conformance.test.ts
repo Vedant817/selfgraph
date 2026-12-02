@@ -11,6 +11,7 @@ import type { Schema } from "../src/schema.js";
 import {
   codeFacts,
   codeGraph,
+  codeHooks,
   codeIgnore,
   codeParse,
   codeWalk,
@@ -50,6 +51,7 @@ function py(
     | "unmerge"
     | "kuzu_isolation"
     | "exit_codes"
+    | "code_hooks"
     | "code_ignore"
     | "code_walk"
     | "code_parse"
@@ -152,6 +154,13 @@ const live = new Map<string, boolean>();
 for (const spec of specs) live.set(spec.name, await reachable(spec));
 
 describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
+  it("renders code hook blocks and merges them into hook scripts the same way in both languages", () => {
+    const result = codeHooks();
+    expect(result.merged[0]![3]).toBeNull();
+    expect(result.merged[2]![3]).toBe("#!/bin/sh\necho mine\n");
+    expect(result).toEqual(py("code_hooks", "-", "-"));
+  });
+
   it.skipIf(!live.get("kuzu"))(
     "rejects empty Kuzu parameters with the same error fields in both languages",
     async () => {
@@ -302,7 +311,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       languages: unknown[];
     };
     expect(fromTs).toEqual(py("code", "kuzu", uniqueNs("conf_code_py")));
-    expect([fromTs.entities.length, fromTs.languages.length]).toEqual([178, 18]);
+    expect([fromTs.entities.length, fromTs.languages.length]).toEqual([203, 19]);
     expect([...new Set(fromTs.second.files.map((f) => f.status))]).toEqual(["unchanged"]);
   });
 

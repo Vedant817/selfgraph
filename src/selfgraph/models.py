@@ -49,6 +49,7 @@ __all__ = [
     "PruneResult",
     "DedupeGroup",
     "DedupeResult",
+    "RenameTypeResult",
     "DuplicateEntityGroup",
     "CypherResult",
     "EntityInput",
@@ -66,8 +67,13 @@ __all__ = [
     "RetrievalSeed",
     "Subgraph",
     "RetrievalResult",
+    "ContextEvidence",
+    "CitationReport",
+    "UnsupportedSentence",
     "Neighbor",
     "NeighborsResult",
+    "ImpactedEntity",
+    "ImpactResult",
     "PathStep",
     "PathResult",
     "Stance",
@@ -750,6 +756,18 @@ class DedupeResult(_PlanResult):
     note: str | None = None
 
 
+class RenameTypeResult(BaseModel):
+    dry_run: bool
+    old: str
+    new: str
+    entities: int = 0
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
+    conflicts: list[str] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(default_factory=list)
+
+
 class DuplicateEntityGroup(BaseModel):
     entities: list[str]
     reason: Literal["external_id", "alias", "similarity"]
@@ -1087,6 +1105,13 @@ class Subgraph(BaseModel):
     decisions: list[DecisionTrace] = Field(default_factory=list)
 
 
+class ContextEvidence(BaseModel):
+    n: int
+    kind: Literal["passage", "relation", "preference", "decision", "entity"]
+    id: str
+    text: str
+
+
 class RetrievalResult(BaseModel):
     query: str
     strategy: str
@@ -1095,6 +1120,32 @@ class RetrievalResult(BaseModel):
     context: str = ""
     tiers: dict[str, str] = Field(default_factory=dict)
     hubs: list[str] = Field(default_factory=list)
+    evidence: list[ContextEvidence] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unnumbered(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize the result, leaving out evidence when the context was not numbered.
+
+        @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
+        @return (dict[str, Any]): the serialized result.
+        """
+        data = handler(self)
+        if self.evidence is None:
+            data.pop("evidence", None)
+        return data
+
+
+class UnsupportedSentence(BaseModel):
+    sentence: str
+    cited: list[int]
+    missing: list[str]
+
+
+class CitationReport(BaseModel):
+    ok: bool
+    unknown: list[int] = Field(default_factory=list)
+    uncited: list[str] = Field(default_factory=list)
+    unsupported: list[UnsupportedSentence] = Field(default_factory=list)
 
 
 class EntityMatch(BaseModel):
@@ -1112,6 +1163,18 @@ class NeighborsResult(BaseModel):
     start: Entity
     neighbors: list[Neighbor] = Field(default_factory=list)
     relations: list[Relation] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class ImpactedEntity(BaseModel):
+    entity: Entity
+    distance: int
+    via: Relation
+
+
+class ImpactResult(BaseModel):
+    start: Entity
+    reached: list[ImpactedEntity] = Field(default_factory=list)
     truncated: bool = False
 
 
@@ -1160,7 +1223,7 @@ class Readiness(BaseModel):
     reachable: bool
     error: str | None = None
     has_schema: bool
-    counts: dict[str, int] = Field(default_factory=dict)
+    counts: dict[str, int | dict[str, int]] = Field(default_factory=dict)
     lint: list[LintIssue] = Field(default_factory=list)
 
 

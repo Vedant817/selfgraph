@@ -1,6 +1,6 @@
 import { ValidationError } from "./errors.js";
 import { isMissing } from "./internal/optional.js";
-import { cpLen, PY_WS_CLASS, pyStrip } from "./internal/py.js";
+import { cpLen, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
 import { requireInt } from "./validate.js";
 
 export interface Chunk {
@@ -8,7 +8,11 @@ export interface Chunk {
   text: string;
   start_offset: number;
   end_offset: number;
+  section?: string;
 }
+
+export const CHUNKINGS = ["tokens", "markdown"] as const;
+export type Chunking = (typeof CHUNKINGS)[number];
 
 export interface Encoder {
   encode(text: string, allowedSpecial?: string[] | "all", disallowedSpecial?: string[] | "all"): number[];
@@ -19,6 +23,10 @@ const CHARS_PER_TOKEN = 4;
 const WS_CHAR = new RegExp(`^[${PY_WS_CLASS}]$`, "u");
 const AS_SPACE = /[\u0085\ufeff]/g;
 const REPLACED = /^(?:\ufffd|[\ud800-\udfff])$/;
+const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/s;
+const CLOSING = /(?:^|[ \t]+)#+$/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 
 let encoder: Encoder | null | undefined;
 let loading: Promise<void> | null = null;
@@ -96,14 +104,15 @@ function requireCount(field: string, value: unknown, minimum: number): asserts v
   if (value < minimum) throw new ValidationError(`${field} must be at least ${minimum}, got ${value}`);
 }
 
+type ChunkSizes = { max_tokens?: number; overlap_tokens?: number };
+
 /**
- * Split text into overlapping chunks sized by tokens, falling back to characters cut on whitespace, with code-point offsets.
+ * Validate the chunk size and overlap, defaulting the overlap to min(64, max_tokens / 4) rounded down.
  *
- * @param text (string): the text to split.
- * @param options ({ max_tokens?: number; overlap_tokens?: number }): the maximum tokens per chunk (at least 1) and the token overlap (0 to max_tokens - 1, default min(64, max_tokens / 4) rounded down).
- * @return (Chunk[]): the chunks, in order.
+ * @param options (ChunkSizes): the maximum tokens per chunk and the token overlap.
+ * @return ([number, number]): the size and the overlap.
  */
-export function chunkText(text: string, options: { max_tokens?: number; overlap_tokens?: number } = {}): Chunk[] {
+function sizes(options: ChunkSizes): [number, number] {
   const maxTokens = options.max_tokens ?? 512;
   requireCount("max_tokens", maxTokens, 1);
   const overlapTokens = options.overlap_tokens ?? Math.min(64, Math.floor(maxTokens / 4));
@@ -111,6 +120,93 @@ export function chunkText(text: string, options: { max_tokens?: number; overlap_
   if (overlapTokens >= maxTokens) {
     throw new ValidationError(`overlap_tokens (${overlapTokens}) must be smaller than max_tokens (${maxTokens})`);
   }
+  return [maxTokens, overlapTokens];
+}
+
+/**
+ * Validate a chunking mode.
+ *
+ * @param chunking (unknown): the mode to check.
+ */
+export function requireChunking(chunking: unknown): asserts chunking is Chunking {
+  if (!(CHUNKINGS as readonly unknown[]).includes(chunking)) {
+    throw new ValidationError(`chunking must be one of ${CHUNKINGS.join(", ")}, got ${pyRepr(chunking)}`, {
+      field: "chunking",
+    });
+  }
+}
+
+/**
+ * Split text with the default sizes of a chunking mode.
+ *
+ * @param text (string): the text to split.
+ * @param chunking (Chunking): "tokens" for chunkText, or "markdown" for chunkMarkdown.
+ * @return (Chunk[]): the chunks, in order.
+ */
+export function chunkBy(text: string, chunking: Chunking): Chunk[] {
+  return chunking === "markdown" ? chunkMarkdown(text) : chunkText(text);
+}
+
+/**
+ * Split markdown on ATX headings outside fenced code, then chunk each section as chunkText does, with code-point offsets.
+ *
+ * @param text (string): the markdown to split.
+ * @param options (ChunkSizes): the maximum tokens per chunk and the token overlap within a section, as chunkText takes them.
+ * @return (Chunk[]): the chunks, in order, none spanning two sections, each with its heading path joined with " > " as section ("" before the first heading); a section with nothing under its heading has none.
+ */
+export function chunkMarkdown(text: string, options: ChunkSizes = {}): Chunk[] {
+  const [maxTokens, overlapTokens] = sizes(options);
+  const sections: Array<[number, number, string]> = [[0, 0, ""]];
+  let path: Array<[number, string]> = [];
+  let fence = "";
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const row = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const length = cpLen(line) + 1;
+    const heading = HEADING.exec(row);
+    const mark = FENCE.exec(row);
+    if (fence) {
+      const close = FENCE_END.exec(row);
+      if (close?.[1]?.startsWith(fence)) fence = "";
+    } else if (mark) {
+      fence = mark[1] as string;
+    } else if (heading) {
+      const level = (heading[1] as string).length;
+      path = path.filter(([depth]) => depth < level);
+      path.push([level, (heading[2] ?? "").replace(CLOSING, "").replace(/^[ \t]+|[ \t]+$/g, "")]);
+      const names = path.map(([, title]) => title).filter((title) => title);
+      sections.push([offset, offset + length, names.join(" > ")]);
+    }
+    offset += length;
+  }
+  const cps = Array.from(text);
+  const chunks: Chunk[] = [];
+  sections.forEach(([start, body, section], i) => {
+    const end = sections[i + 1]?.[0] ?? cps.length;
+    if (!pyStrip(cps.slice(body, end).join(""))) return;
+    const part = cps.slice(start, end).join("");
+    for (const piece of chunkText(part, { max_tokens: maxTokens, overlap_tokens: overlapTokens })) {
+      chunks.push({
+        index: chunks.length,
+        text: piece.text,
+        start_offset: start + piece.start_offset,
+        end_offset: start + piece.end_offset,
+        section,
+      });
+    }
+  });
+  return chunks;
+}
+
+/**
+ * Split text into overlapping chunks sized by tokens, falling back to characters cut on whitespace, with code-point offsets.
+ *
+ * @param text (string): the text to split.
+ * @param options (ChunkSizes): the maximum tokens per chunk (at least 1) and the token overlap (0 to max_tokens - 1, default min(64, max_tokens / 4) rounded down).
+ * @return (Chunk[]): the chunks, in order.
+ */
+export function chunkText(text: string, options: ChunkSizes = {}): Chunk[] {
+  const [maxTokens, overlapTokens] = sizes(options);
   if (!pyStrip(text)) return [];
 
   if (!encoder) return chunkByChars(text, maxTokens * CHARS_PER_TOKEN, overlapTokens * CHARS_PER_TOKEN);

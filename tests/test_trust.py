@@ -355,7 +355,8 @@ def test_readiness_counts_and_lints_the_namespace():
     g = fresh_graph("ready", extractor=LineExtractor(), schema=schema)
     empty = run(g.readiness())
     assert (empty.ready, empty.reachable, empty.has_schema, empty.lint) == (False, True, True, [])
-    assert empty.counts == {"entities": 0, "relations": 0, "preferences": 0, "decisions": 0, "sources": 0}
+    none = {"entities": 0, "relations": 0, "preferences": 0, "decisions": 0, "sources": 0}
+    assert empty.counts == {**none, "entity_types": {}, "relation_types": {}}
     first = run(g.insert.text("ann KNOWS bob", source_id="hr"))
     run(g.insert.facts({"entities": [{"type": "Gadget", "name": "Lamp"}, {"type": "Thing", "name": "Cy"}]}))
     loose = run(g.relations.create("thing:ann", "LIKES", "thing:cy"))
@@ -363,7 +364,11 @@ def test_readiness_counts_and_lints_the_namespace():
     run(g.insert.text("ann LIKES cy", source_id="hr", replace_source=True))
     report = run(g.readiness())
     assert report.ready and report.store == type(g.store).__name__ and report.namespace == g.namespace
-    assert report.counts == {"entities": 4, "relations": 1, "preferences": 0, "decisions": 1, "sources": 1}
+    assert report.counts == {
+        **{"entities": 4, "relations": 1, "preferences": 0, "decisions": 1, "sources": 1},
+        "entity_types": {"Gadget": 1, "Thing": 3},
+        "relation_types": {"LIKES": 1},
+    }
     assert {i.code: (i.count, i.sample) for i in report.lint} == {
         "orphan_entity": (1, ["gadget:lamp"]),
         "stale_decision_step": (1, [run(g.decisions.list()).items[0].id]),
@@ -501,7 +506,7 @@ def test_checked_cypher_explains_an_empty_or_failed_query():
 def test_cli_surfaces(tmp_path, capsys):
     g = employment_graph("cli-trust", extractor=LineExtractor())
     rel = run(g.insert.facts({"relations": [works_at("acme")]})).relations[0]
-    assert cli(g, ["readiness"], capsys)["counts"]["relations"] == 1
+    assert cli(g, ["readiness"], capsys)["counts"]["relation_types"] == {"WORKS_AT": 1}
     report = cli(g, ["check-answerable", "where", "does", "Ann", "work"], capsys)
     assert report["verdict"] == "answerable"
     assert cli(g, ["check-answerable", "x", "--term", "Ann", "--term", "churn"], capsys)["missing"] == ["churn"]

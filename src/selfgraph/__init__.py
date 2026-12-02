@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ._diagram import neighbors_dot, neighbors_mermaid
+from .citations import check_citations
 from .client import SelfGraph
 from .errors import (
     ConflictError,
@@ -22,11 +23,13 @@ from .models import (
     AnswerabilityReport,
     Certification,
     CertificationInput,
+    CitationReport,
     CodeFile,
     CodeIndexResult,
     CodeLimits,
     CodeNotice,
     CodeSkip,
+    ContextEvidence,
     CypherResult,
     DecayResult,
     DecisionStep,
@@ -45,6 +48,8 @@ from .models import (
     ExtractionInstructions,
     ExtractionPrompts,
     GraphDiff,
+    ImpactedEntity,
+    ImpactResult,
     InsertResult,
     InsertWarning,
     LintIssue,
@@ -65,6 +70,7 @@ from .models import (
     Readiness,
     Relation,
     RelationInput,
+    RenameTypeResult,
     RetrievalResult,
     RetrievalSeed,
     SourceDiff,
@@ -75,8 +81,9 @@ from .models import (
     TermCoverage,
     TimelineEvent,
     UnmergeResult,
+    UnsupportedSentence,
 )
-from .protocols import Embedder, Extractor, GraphStore, LLMClient
+from .protocols import Embedder, Extractor, GraphStore, LLMClient, Reranker
 from .resolution import DefaultResolver, EntityResolver, LLMResolver, ResolutionDecision, ResolverMode
 from .schema import Definition, EntityType, PropertySpec, RelationEndpoint, RelationType, Schema, TermMapping
 from .sync import SyncSelfGraph
@@ -126,6 +133,7 @@ __all__ = [
     "LLMClient",
     "Extractor",
     "Embedder",
+    "Reranker",
     "Level",
     "Entity",
     "Certification",
@@ -142,6 +150,7 @@ __all__ = [
     "PruneResult",
     "DedupeGroup",
     "DedupeResult",
+    "RenameTypeResult",
     "DuplicateEntityGroup",
     "CypherResult",
     "EntityInput",
@@ -175,6 +184,10 @@ __all__ = [
     "neighbors_dot",
     "AnswerabilityReport",
     "TermCoverage",
+    "ContextEvidence",
+    "CitationReport",
+    "UnsupportedSentence",
+    "check_citations",
     "Readiness",
     "LintIssue",
     "NamespaceInfo",
@@ -187,6 +200,8 @@ __all__ = [
     "CodeSkip",
     "CodeNotice",
     "CodeIndexResult",
+    "ImpactResult",
+    "ImpactedEntity",
     "TimelineEvent",
     "EntityResolver",
     "ResolutionDecision",

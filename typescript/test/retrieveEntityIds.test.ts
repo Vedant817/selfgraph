@@ -41,7 +41,7 @@ function suite(spec: StoreSpec): void {
     await g.insert.text("Auth keeps sessions short.", { source_id: "note" });
     const result = await g.retrieve(null, { entity_ids: ["Service:Auth", "service:auth"], depth: 1 });
     expect(result.seeds).toEqual([{ id: "service:auth", score: 1 }]);
-    expect([result.query, result.tiers]).toEqual(["", { seeds: "entity_ids", traversal: "bfs" }]);
+    expect([result.query, result.tiers]).toEqual(["", { seeds: "entity_ids", traversal: "bfs", rerank: "off" }]);
     expect(result.subgraph.entities.map((e) => e.id).sort()).toEqual(["service:auth", "service:db", "team:core"]);
     expect(result.context).toContain("GRAPH [certified] | Core -[OWNS]-> Auth");
     expect(result.context).toContain("GRAPH | Auth -[DEPENDS_ON]-> DB");

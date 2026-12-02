@@ -1,5 +1,7 @@
 export {
   type Chunk,
+  type Chunking,
+  chunkMarkdown,
   chunkText,
   countTokens,
   type Encoder,
@@ -7,12 +9,14 @@ export {
   setTokenizer,
   type Tokenizer,
 } from "./chunking.js";
+export { checkCitations } from "./citations.js";
 export {
   buildGraph,
   type CheckAnswerableOptions,
   type DiffOptions,
   SelfGraph,
   type SelfGraphOptions,
+  type SuggestSchemaOptions,
 } from "./client.js";
 export type { Code, CodeIndexOptions } from "./code/index.js";
 export { neighborsDot, neighborsMermaid } from "./diagram.js";
@@ -41,12 +45,14 @@ export {
   type AnswerabilityReport,
   type Certification,
   CertificationInput,
+  type CitationReport,
   CODE_LIMITS,
   type CodeFile,
   type CodeIndexResult,
   type CodeLimits,
   type CodeNotice,
   type CodeSkip,
+  type ContextEvidence,
   type CypherResult,
   type CypherRow,
   DateTimeInput,
@@ -67,6 +73,8 @@ export {
   ExtractionInstructions,
   ExtractionPrompts,
   type GraphDiff,
+  type ImpactedEntity,
+  type ImpactResult,
   type InsertResult,
   type InsertWarning,
   type JsonObject,
@@ -94,8 +102,10 @@ export {
   PromptTemplate,
   type PruneResult,
   type Readiness,
+  type ReadinessCounts,
   type Relation,
   RelationInput,
+  type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
   type SourceDiff,
@@ -111,6 +121,7 @@ export {
   type TimelineChange,
   type TimelineEvent,
   type UnmergeResult,
+  type UnsupportedSentence,
 } from "./models.js";
 export { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 export { dumps, toJsonable } from "./output.js";
@@ -126,6 +137,7 @@ export type {
   MatchNodesOptions,
   NodeRow,
   Props,
+  Reranker,
   UpsertNodeOptions,
 } from "./protocols.js";
 export {
@@ -156,7 +168,14 @@ export type {
   RelationListOptions,
   RelationUpdateOptions,
 } from "./resources/index.js";
-export type { Direction, FindPathOptions, NeighborsOptions, RetrieveOptions, Strategy } from "./retrieval.js";
+export type {
+  CodeImpactOptions,
+  Direction,
+  FindPathOptions,
+  NeighborsOptions,
+  RetrieveOptions,
+  Strategy,
+} from "./retrieval.js";
 export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";
 export {
   type ContradictionMode,
@@ -177,4 +196,4 @@ export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } 
 export { HydraDBStore, type HydraDBStoreOptions } from "./stores/hydradb.js";
 export { KuzuStore, type KuzuStoreOptions } from "./stores/kuzu.js";
 export { type FromTablesOptions, fromTables } from "./tables.js";
-export type { ExtractionTier, Level, SeedTier } from "./tiers.js";
+export type { ExtractionTier, Level, RerankTier, SeedTier } from "./tiers.js";

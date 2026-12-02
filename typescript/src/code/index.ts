@@ -5,6 +5,7 @@ import { ValidationError } from "../errors.js";
 import { contentHash, sourceVersionId } from "../ids.js";
 import type { Insert } from "../insert.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
+import { codeIndexAttributes, traced } from "../internal/tracing.js";
 import { L_ENTITY } from "../labels.js";
 import {
   type CodeFile,
@@ -13,10 +14,12 @@ import {
   type CodeNotice,
   type CodeSkip,
   Extraction,
+  type ImpactResult,
   type InsertWarning,
   parseOrThrow,
 } from "../models.js";
 import * as ops from "../ops.js";
+import { type CodeImpactOptions, codeImpact } from "../retrieval.js";
 import { decodeEntity } from "../serde.js";
 import { checkOptions, keyHint, keysOf, requireBool, typeName } from "../validate.js";
 import { assignIds, type FileFacts, fileFacts } from "./facts.js";
@@ -85,6 +88,17 @@ export class Code {
   ) {}
 
   /**
+   * Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
+   *
+   * @param entityId (string): the declaration or file to start from.
+   * @param options (CodeImpactOptions): direction ("in", the default, or "out"), types (null follows CALLS and CONSTRUCTS), max_depth (null follows until nothing new is reached), limit (default 500), as_of, and known_at.
+   * @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it, and whether limit cut the list; throws NotFoundError when the entity does not exist.
+   */
+  async impact(entityId: string, options: CodeImpactOptions = {}): Promise<ImpactResult> {
+    return codeImpact(this.graph, entityId, options);
+  }
+
+  /**
    * Index source code into the graph: files, declarations, module references, and call sites, with evidence.
    *
    * A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its handler to an Endpoint with EXPOSES.
@@ -96,6 +110,22 @@ export class Code {
    * @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
    */
   async index(roots: string | readonly string[], options: CodeIndexOptions = {}): Promise<CodeIndexResult> {
+    return traced(
+      "selfgraph.code.index",
+      { "selfgraph.namespace": this.graph.namespace },
+      () => this.indexRoots(roots, options),
+      codeIndexAttributes,
+    );
+  }
+
+  /**
+   * Walk, parse, resolve, and write the roots, as code.index does inside its span.
+   *
+   * @param roots (string | readonly string[]): the directories to index.
+   * @param options (CodeIndexOptions): the code.index options.
+   * @return (CodeIndexResult): each file's status, the skipped files, the notices, and the warnings.
+   */
+  private async indexRoots(roots: string | readonly string[], options: CodeIndexOptions): Promise<CodeIndexResult> {
     checkOptions("code.index", options, INDEX_KEYS);
     const paths = typeof roots === "string" ? [roots] : roots;
     if (!Array.isArray(paths)) {
