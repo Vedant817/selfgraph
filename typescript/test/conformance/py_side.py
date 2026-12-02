@@ -3851,7 +3851,10 @@ async def search_hits(graph):
     for source in ("note", "copy"):
         await g.insert.text("Ann charges every card on Monday.", source_id=source)
     await g.insert.text("Billing runs chargeCard nightly.", source_id="ops")
+    await g.insert.text("HTTP2Parser handles Ann’s requests.", source_id="code")
     cases = {
+        "digit_parts": ("http parser", {"kinds": ["passage"], "rerank": "lexical"}),
+        "possessive": ("Ann’s", {"kinds": ["passage"]}),
         "words": ("charge card", {}),
         "camel": ("chargeCard", {"kinds": ["entity"], "types": ["function"]}),
         "lexical": ("Monday charges", {"rerank": "lexical", "k": 3}),
@@ -3862,6 +3865,27 @@ async def search_hits(graph):
         result = await g.search(query, **options)
         hits = [[h.kind, h.id, h.score, h.matched, h.passage and h.passage.source_id] for h in result.hits]
         out[name] = {"hits": hits, "tiers": result.tiers}
+    ranked = await g.retrieve("Ann parser", rerank="lexical", numbered=True)
+    out["ranked_context"] = [[e.kind, e.id, e.text] for e in ranked.evidence]
+    acc = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_acc")
+    for i, body in enumerate(
+        (
+            "kappa beta epsilon beta theta theta theta.",
+            "eta delta beta theta alpha eta eta kappa alpha theta epsilon delta kappa beta zeta.",
+            "alpha alpha iota alpha eta.",
+            "delta eta alpha iota delta theta theta iota delta zeta delta delta theta epsilon alpha.",
+            "iota beta gamma epsilon beta zeta iota eta iota delta epsilon.",
+            "kappa theta iota eta kappa alpha theta delta eta.",
+            "gamma zeta iota zeta beta theta iota beta gamma iota eta.",
+        )
+    ):
+        await acc.insert.text(body, source_id=f"doc-{i}")
+    await acc.insert.text("signet cobalt mauve.", source_id="tie-a")
+    await acc.insert.text("jasper onyx quartzy.", source_id="tie-b")
+    summed = await acc.search("alpha beta gamma delta epsilon zeta eta theta iota kappa", kinds=["passage"])
+    tied = await acc.search("signet cobalt mauve jasper onyx quartzy", kinds=["passage"])
+    out["accumulation"] = [[h.score, h.passage.source_id] for h in summed.hits]
+    out["tied"] = [[h.score, h.passage.source_id] for h in tied.hits]
     out["errors"] = [await error_of(g.search("a", kinds=["edge"])), await error_of(g.search("a", types=[]))]
     return out
 

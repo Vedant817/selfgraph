@@ -3882,7 +3882,10 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
     await g.insert.text("Ann charges every card on Monday.", { source_id: source });
   }
   await g.insert.text("Billing runs chargeCard nightly.", { source_id: "ops" });
+  await g.insert.text("HTTP2Parser handles Ann’s requests.", { source_id: "code" });
   const cases: Record<string, [string, SearchOptions]> = {
+    digit_parts: ["http parser", { kinds: ["passage"], rerank: "lexical" }],
+    possessive: ["Ann’s", { kinds: ["passage"] }],
     words: ["charge card", {}],
     camel: ["chargeCard", { kinds: ["entity"], types: ["function"] }],
     lexical: ["Monday charges", { rerank: "lexical", k: 3 }],
@@ -3894,6 +3897,25 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
     const hits = result.hits.map((h) => [h.kind, h.id, h.score, h.matched, h.passage?.source_id ?? null]);
     out[name] = { hits, tiers: result.tiers };
   }
+  const ranked = await g.retrieve("Ann parser", { rerank: "lexical", numbered: true });
+  out.ranked_context = ranked.evidence!.map((e) => [e.kind, e.id, e.text]);
+  const acc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_acc` });
+  const corpus = [
+    "kappa beta epsilon beta theta theta theta.",
+    "eta delta beta theta alpha eta eta kappa alpha theta epsilon delta kappa beta zeta.",
+    "alpha alpha iota alpha eta.",
+    "delta eta alpha iota delta theta theta iota delta zeta delta delta theta epsilon alpha.",
+    "iota beta gamma epsilon beta zeta iota eta iota delta epsilon.",
+    "kappa theta iota eta kappa alpha theta delta eta.",
+    "gamma zeta iota zeta beta theta iota beta gamma iota eta.",
+  ];
+  for (let i = 0; i < corpus.length; i++) await acc.insert.text(corpus[i], { source_id: `doc-${i}` });
+  await acc.insert.text("signet cobalt mauve.", { source_id: "tie-a" });
+  await acc.insert.text("jasper onyx quartzy.", { source_id: "tie-b" });
+  const summed = await acc.search("alpha beta gamma delta epsilon zeta eta theta iota kappa", { kinds: ["passage"] });
+  const tied = await acc.search("signet cobalt mauve jasper onyx quartzy", { kinds: ["passage"] });
+  out.accumulation = summed.hits.map((h) => [h.score, h.passage!.source_id]);
+  out.tied = tied.hits.map((h) => [h.score, h.passage!.source_id]);
   out.errors = [
     await errorOf(() => g.search("a", { kinds: ["edge" as "entity"] })),
     await errorOf(() => g.search("a", { types: [] })),

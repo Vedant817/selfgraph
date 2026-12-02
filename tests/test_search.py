@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from helpers import fresh_graph, json_file, kuzu_main, mcp_session, run
@@ -109,3 +110,93 @@ def test_search_reads_the_graph_as_of_a_time_and_skips_replaced_passages():
 def test_search_validates_its_arguments(kwargs, message):
     with pytest.raises(ValidationError, match=message):
         run(fresh_graph("search").search(**kwargs))
+
+
+def test_possessive_query_ranks_the_name_above_a_contraction_fragment():
+    g = fresh_graph("search")
+    run(g.insert.text("Ann owns the ledger.", source_id="owner"))
+    run(g.insert.text("S S S S.", source_id="noise"))
+    found = run(g.search("Ann's", kinds=["passage"]))
+    assert [h.passage.text for h in found.hits] == ["Ann owns the ledger."]
+    assert found.hits[0].matched == ["ann"]
+    run(g.insert.text("Ca owns the backup.", source_id="negative-noise"))
+    assert run(g.search("can’t", kinds=["passage"])).hits == []
+    run(g.insert.facts({"entities": [{"type": "Letter", "name": "S"}]}))
+    assert "letter:s" not in [h.id for h in run(g.search("Ann’s", kinds=["entity"])).hits]
+
+
+def test_digit_and_acronym_code_parts_rank_the_specific_passage_first():
+    g = fresh_graph("search")
+    for source, text in [("generic", "parser parser."), ("specific", "HTTP2Parser handles requests.")]:
+        run(g.insert.text(text, source_id=source))
+    found = run(g.search("http parser", kinds=["passage"]))
+    assert found.hits[0].passage.source_id == "specific"
+    assert found.hits[0].matched == ["http", "parser"]
+
+
+def test_duplicate_source_copies_do_not_change_passage_scores_or_order():
+    g = fresh_graph("search")
+    run(g.insert.text("quartz routing", source_id="routing"))
+    run(g.insert.text("quartz", source_id="mineral"))
+    before = run(g.search("quartz routing", kinds=["passage"]))
+    for i in range(4):
+        run(g.insert.text("quartz routing", source_id=f"copy-{i}"))
+    after = run(g.search("quartz routing", kinds=["passage"]))
+    assert [(h.passage.text, h.score) for h in after.hits] == [(h.passage.text, h.score) for h in before.hits]
+
+
+def _agent_graph():
+    """Load the agent benchmark schema and facts into a fresh superseding graph.
+
+    @return (SelfGraph): the graph seeded with the agent benchmark fixture.
+    """
+    data = Path(__file__).resolve().parents[1] / "benchmarks" / "agent" / "data"
+    g = fresh_graph("search", schema=json.loads((data / "schema.json").read_text()), contradiction="supersede")
+    run(g.insert.facts(json.loads((data / "facts.json").read_text())))
+    return g
+
+
+def test_tuned_defaults_rank_the_causing_incident_above_generic_systems():
+    """The retuned lexical constants keep the causing incident ahead of every generic system.
+
+    One lexical constant pair cannot both hold inc-131 in the top two here and keep the Dockside dependency
+    chain in q19 at budget 110: the two objectives sit on opposite sides of the length-normalization
+    boundary. The constants favor q19 coverage, so inc-131 trades down while inc-114 still leads every
+    system. See test_tuned_defaults_keep_the_q19_dependency_chain_at_budget.
+    """
+    found = run(_agent_graph().search("List every incident and the system that caused it.", kinds=["entity"], k=8))
+    systems = [h.score for h in found.hits if h.id.startswith("system:")]
+    assert found.hits[0].id == "incident:inc-114"
+    assert all(found.hits[0].score > s for s in systems)
+
+
+def test_tuned_defaults_keep_the_q19_dependency_chain_at_budget():
+    """Budget 110 retains Dockside -[DEPENDS_ON]-> Atlas Gateway so the chain from Dockside to Keyring holds."""
+    res = run(
+        _agent_graph().retrieve(
+            "If Keyring is unavailable, which systems are affected, directly or indirectly?",
+            numbered=True,
+            budget_tokens=110,
+        )
+    )
+    assert "Dockside -[DEPENDS_ON]-> Atlas Gateway" in res.context
+
+
+def test_corpus_statistics_count_each_section_identity():
+    """Passages that share body text under different headings count as distinct corpus documents.
+
+    Document frequency is keyed by the scored identity, section and text together. Two bodies that are
+    identical under different headings therefore contribute two documents, where two true duplicates
+    contribute one, so the matched passage's score differs between the two arrangements.
+    """
+    same = "# Keyring\n## Export pipeline\nnightly invoice job runs."
+    other = "# Atlas\n## Export pipeline\nnightly invoice job runs."
+    query = "keyring atlas export pipeline invoice"
+
+    def score(docs):
+        g = fresh_graph("search")
+        for body, source in docs:
+            run(g.insert.text(body, source_id=source, chunking="markdown"))
+        return [h.score for h in run(g.search(query, kinds=["passage"])).hits]
+
+    assert score([(same, "a"), (same, "b")]) != score([(same, "a"), (other, "b")])

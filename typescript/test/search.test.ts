@@ -1,7 +1,16 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, expect, it } from "vitest";
 
-import { ids, type Reranker, type SearchResult, type SelfGraph, type SelfGraphOptions } from "../src/index.js";
+import {
+  type Extraction,
+  ids,
+  type Reranker,
+  type Schema,
+  type SearchResult,
+  type SelfGraph,
+  type SelfGraphOptions,
+} from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir } from "./helpers.js";
 
@@ -43,6 +52,120 @@ function suite(spec: StoreSpec): void {
       await g.insert.text("Ann charges every card on Monday.", { source_id: source });
     return g;
   };
+
+  const agentGraph = async (): Promise<SelfGraph> => {
+    const data = new URL("../../benchmarks/agent/data/", import.meta.url);
+    const schema = JSON.parse(readFileSync(new URL("schema.json", data), "utf8")) as Schema;
+    const facts = JSON.parse(readFileSync(new URL("facts.json", data), "utf8")) as Extraction;
+    const g = open({ schema, contradiction: "supersede" });
+    await g.insert.facts(facts);
+    return g;
+  };
+
+  it("tuned defaults rank the causing incident above generic systems", async () => {
+    const g = await agentGraph();
+    const found = await g.search("List every incident and the system that caused it.", { kinds: ["entity"], k: 8 });
+    const systems = found.hits.filter((h) => h.id.startsWith("system:")).map((h) => h.score);
+    expect(found.hits[0].id).toBe("incident:inc-114");
+    expect(systems.every((s) => found.hits[0].score > s)).toBe(true);
+  });
+
+  it("tuned defaults keep the q19 dependency chain at budget", async () => {
+    const g = await agentGraph();
+    const res = await g.retrieve("If Keyring is unavailable, which systems are affected, directly or indirectly?", {
+      numbered: true,
+      budget_tokens: 110,
+    });
+    expect(res.context).toContain("Dockside -[DEPENDS_ON]-> Atlas Gateway");
+  });
+
+  it("corpus statistics count each section identity", async () => {
+    const same = "# Keyring\n## Export pipeline\nnightly invoice job runs.";
+    const other = "# Atlas\n## Export pipeline\nnightly invoice job runs.";
+    const query = "keyring atlas export pipeline invoice";
+    const score = async (docs: [string, string][]): Promise<number[]> => {
+      const g = open();
+      for (const [body, source] of docs) await g.insert.text(body, { source_id: source, chunking: "markdown" });
+      return (await g.search(query, { kinds: ["passage"] })).hits.map((h) => h.score);
+    };
+    expect(
+      await score([
+        [same, "a"],
+        [same, "b"],
+      ]),
+    ).not.toEqual(
+      await score([
+        [same, "a"],
+        [other, "b"],
+      ]),
+    );
+  });
+
+  it("possessive query ranks the name above a contraction fragment", async () => {
+    const g = open();
+    await g.insert.text("Ann owns the ledger.", { source_id: "owner" });
+    await g.insert.text("S S S S.", { source_id: "noise" });
+    const found = await g.search("Ann's", { kinds: ["passage"] });
+    expect(found.hits.map((h) => h.passage!.text)).toEqual(["Ann owns the ledger."]);
+    expect(found.hits[0].matched).toEqual(["ann"]);
+    await g.insert.text("Ca owns the backup.", { source_id: "negative-noise" });
+    expect((await g.search("can’t", { kinds: ["passage"] })).hits).toEqual([]);
+    await g.insert.facts({ entities: [{ type: "Letter", name: "S" }] });
+    expect((await g.search("Ann’s", { kinds: ["entity"] })).hits.map((h) => h.id)).not.toContain("letter:s");
+  });
+
+  it("digit and acronym code parts rank the specific passage first", async () => {
+    const g = open();
+    await g.insert.text("parser parser.", { source_id: "generic" });
+    await g.insert.text("HTTP2Parser handles requests.", { source_id: "specific" });
+    const found = await g.search("http parser", { kinds: ["passage"] });
+    expect(found.hits[0].passage!.source_id).toBe("specific");
+    expect(found.hits[0].matched).toEqual(["http", "parser"]);
+  });
+
+  it("duplicate source copies do not change passage scores or order", async () => {
+    const g = open();
+    await g.insert.text("quartz routing", { source_id: "routing" });
+    await g.insert.text("quartz", { source_id: "mineral" });
+    const before = await g.search("quartz routing", { kinds: ["passage"] });
+    for (let i = 0; i < 4; i++) await g.insert.text("quartz routing", { source_id: `copy-${i}` });
+    const after = await g.search("quartz routing", { kinds: ["passage"] });
+    expect(after.hits.map((h) => [h.passage!.text, h.score])).toEqual(
+      before.hits.map((h) => [h.passage!.text, h.score]),
+    );
+  });
+
+  it("lexical retrieve ranks code parts above a partial match", async () => {
+    const g = open();
+    await g.insert.facts({ entities: ["parser", "HTTP2Parser"].map((name) => ({ type: "Function", name })) });
+    const found = await g.retrieve("http parser", { rerank: "lexical", numbered: true });
+    expect(found.evidence![0].text).toBe("HTTP2Parser [Function]");
+  });
+
+  it("passage BM25 ranks concise evidence above word overlap", async () => {
+    const g = open();
+    const long = `Ann works at Acme. quartz ${"padding ".repeat(40)}`;
+    const short = "Ann works at Acme. quartz.";
+    await g.insert.text(long, { source_id: "long-2" });
+    await g.insert.text(short, { source_id: "short" });
+    const found = await g.retrieve("Ann quartz", { numbered: true });
+    expect(found.evidence![0].text).toBe(short);
+  });
+
+  it("duplicate passage ties choose the lowest chunk id", async () => {
+    const g = open();
+    const text = "Ann works at Acme.";
+    const hash = ids.contentHash(new TextEncoder().encode(text));
+    const sources = ["one", "two"].sort((a, b) =>
+      comparePy(ids.chunkId(ids.sourceVersionId(a, hash), 0), ids.chunkId(ids.sourceVersionId(b, hash), 0)),
+    );
+    for (const source of [...sources].reverse()) await g.insert.text(text, { source_id: source });
+    const found = await g.retrieve("Ann", { numbered: true });
+    expect(found.evidence!.filter((e) => e.kind === "passage").map((e) => e.id)).toEqual([
+      ids.chunkId(ids.sourceVersionId(sources[0], hash), 0),
+    ]);
+    expect((await g.retrieve("Ann", { numbered: true })).context).toBe(found.context);
+  });
 
   it("search ranks entities and passages with code-aware words", async () => {
     const g = await codeGraph();
