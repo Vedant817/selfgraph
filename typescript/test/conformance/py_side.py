@@ -1169,6 +1169,7 @@ CODE_PARSE_SOURCES = [
     "s = '\U0001f600'\ndef caf\u00e9(x='\U0001f600'):\t\x0c\r\n    return '\u738b'\r\nclass \U0001d453: '\U0001f600\U0001f600'\n",
     "def long(a='" + "\U0001f600" * 600 + "'):\n    return '" + "\u00e9" * 2500 + "'\n",
     "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
+    'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
 ]
 CODE_PARSE_FILES = [
     (
@@ -1289,7 +1290,19 @@ def code_facts():
         ResolvedEdge(first.source.source_id, first.id, "CALLS", "function:x", c.span, c.excerpt, "scope")
         for c in first.calls
     ]
-    return [file_facts(f, edges if f is first else []) for f in files]
+    from selfgraph.code._resolve import resolve
+
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "tests", "fixtures", "code-tables")
+    mapped = [
+        parse_file(SourceFile(0, path, path, language_for(path)["id"], Path(root, path).read_text()))
+        for path in sorted(os.listdir(root))
+    ]
+    project = ProjectModel(["/r"], ["r"], mapped)
+    assign_ids(project)
+    resolved = resolve(project)
+    return [file_facts(f, edges if f is first else []) for f in files] + [
+        file_facts(f, [e for e in resolved if e.source_id == f.source.source_id]) for f in mapped
+    ]
 
 
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
@@ -1326,7 +1339,11 @@ async def code_graph(graph, fixture=CODE_FIXTURE):
 
 
 async def code_remote_graph(graph):
-    """Index a shallow remote fixture in both SDKs. @param graph (SelfGraph): a fresh graph. @return (dict): graph and run results."""
+    """Index a shallow remote fixture in both SDKs.
+
+    @param graph (SelfGraph): a fresh graph.
+    @return (dict): the graph and run results.
+    """
     import subprocess
     import tempfile
 

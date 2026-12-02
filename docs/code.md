@@ -118,6 +118,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `File` | `file:<path>` | the path | `path`, `language`, `lines`, `digest` |
 | `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters) |
 | `Module` | `module:<language>:<name>` | the module as imported; a relative import is named by the path it leads to | `language`, `relative` |
+| `Table` | `table:<path>:<model qualified name>` | the mapped table name | `path`, `language` |
 | `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get` | `path`, `language` |
 | `Endpoint` | `endpoint:<METHOD> <path>` | the method and path, such as `GET /users/{id}` | `method`, `path` |
 
@@ -131,6 +132,8 @@ what the parser recovered, and each error line is reported as a notice.
 | `CALLS` | the caller, as for `CALL_SITE` | the function or method the call reaches | `lines`, `resolution` |
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
+| `MAPS` | a recognized model class | its table | `lines`, `resolution` (`declaration`) |
+| `READS`, `WRITES` | a function or method | a table reached through a recognized model surface | `lines`, `resolution` (`member`) |
 | `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
 | `EXPOSES` | the handler of an HTTP route, see [Endpoints](#endpoints) | the endpoint | `lines`, and `resolution` for a handler passed by name |
 | `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines` |
@@ -306,6 +309,37 @@ when exactly one endpoint in the graph matches, so `GET /users/me` with both
 `/users/me` and `/users/{id}` declared, or a path served by two services under
 different methods, stays unlinked. A template literal with `${...}`, a
 concatenation, or a variable is never read as a URL.
+
+## Table mappings
+
+Table detection reads direct syntax declarations and literal names only. Both
+SDKs recognize these conventions:
+
+| Language | Declaration | Access surface |
+|----------|-------------|----------------|
+| Python | `__tablename__ = "accounts"` directly on a class | `Model.query.all`, `first`, `get`, `filter`, `filter_by`, `count` read; `update`, `delete` write |
+| Python | `class Meta` with `db_table = "accounts"` directly inside a class | `Model.objects.all`, `get`, `filter`, `exclude`, `count`, `first` read; `create`, `update`, `get_or_create`, `update_or_create` write; typed instances' `save`, `delete` write |
+| JavaScript, TypeScript, TSX | `static tableName = "accounts"` on a class | class `findAll`, `findOne`, `findByPk`, `count` read; `create`, `update`, `destroy` write |
+| Ruby | `self.table_name = "accounts"` in a class body | class `find`, `find_by`, `where`, `all`, `count` read; `create`, `update`, `destroy`, `delete` write; typed instances' `save`, `delete`, `destroy` write |
+| Java | `@Table(name = "accounts")`, or `@Entity` / `@Entity()` without a table annotation | mapping only; the latter uses the class name unchanged |
+| C# | `[Table("accounts")]` on a class | mapping only |
+
+A literal table name uses ASCII letters, digits, underscores and dots, starting
+with a letter or underscore. Conflicting declarations, dynamic expressions,
+getters and other conventions add nothing. Each model has its own table id,
+so models in different files are not assumed to share a physical database.
+A table name change keeps that model's table id stable.
+
+Access edges require a function or method caller, an exact surface name and a
+receiver settled by the existing scope, import and type resolver. Shadowed or
+untyped receivers, unknown methods, chained query results and a surface replaced
+by a declared method or a reassigned attribute remain unlinked. Every access retains its
+`CALL_SITE`. Mapping and access edges carry evidence and participate in normal
+source replacement and retirement. No database, query text, columns, joins,
+foreign keys or migration files are analyzed.
+
+Precision takes priority over recall. These conventions are separate from the
+call-resolution benchmark below; no table-access accuracy percentage is claimed.
 
 ## Accuracy
 

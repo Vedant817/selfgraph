@@ -239,6 +239,9 @@ The MCP [`sync_folder`](mcp.md#syncing-a-folder) tool runs the same sync without
 
 ### `code index`
 
+The index includes literal table mappings and exact model access edges described
+in [Code](code.md#table-mappings). No extra flags are needed.
+
 ```bash
 selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./myapp
 selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./api ./lib --language python --watch

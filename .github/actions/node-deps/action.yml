@@ -1,0 +1,38 @@
+name: Node dependencies
+description: Restore npm tarballs and installed dependencies including grammar wasm
+inputs:
+  node-version:
+    description: Node version
+    default: '22'
+  test-shard:
+    description: Independent test shard cache
+    default: all
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+    - uses: actions/cache@v4
+      id: modules
+      with:
+        path: typescript/node_modules
+        key: modules-${{ runner.os }}-${{ runner.arch }}-${{ inputs.node-version }}-${{ hashFiles('typescript/package-lock.json', 'typescript/package.json') }}
+    - if: steps.modules.outputs.cache-hit != 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: npm
+        cache-dependency-path: typescript/package-lock.json
+    - if: steps.modules.outputs.cache-hit != 'true'
+      run: npm ci
+      shell: bash
+      working-directory: typescript
+    - uses: actions/cache@v4
+      with:
+        path: |
+          typescript/node_modules/.cache
+          typescript/node_modules/.vite
+        key: typescript-tools-${{ github.job }}-${{ inputs.test-shard }}-${{ runner.os }}-${{ inputs.node-version }}-${{ hashFiles('typescript/package-lock.json', 'typescript/package.json', 'typescript/tsconfig.json', 'typescript/vitest.config.ts') }}-${{ github.sha }}
+        restore-keys: |
+          typescript-tools-${{ github.job }}-${{ inputs.test-shard }}-${{ runner.os }}-${{ inputs.node-version }}-${{ hashFiles('typescript/package-lock.json', 'typescript/package.json', 'typescript/tsconfig.json', 'typescript/vitest.config.ts') }}-

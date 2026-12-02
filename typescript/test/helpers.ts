@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { accessSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -384,15 +384,11 @@ export async function captureLog<T>(fn: () => T | Promise<T>): Promise<{ result:
   }
 }
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
-/**
- * Build dist/ so the CLI tests run the shipped entry point.
- */
+/** Verify that the shared build contains the shipped CLI entry point. */
 export function buildCli(): void {
-  const build = spawnSync("npx", ["tsup"], { cwd: ROOT, stdio: "inherit" });
-  if (build.status !== 0) throw new Error(`tsup build failed with status ${build.status}`);
+  accessSync(CLI);
 }
 
 /**

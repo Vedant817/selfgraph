@@ -339,6 +339,8 @@ graphs without a restart.
 
 ## Indexing code
 
+Table mappings and exact model access edges use the same [code conventions](code.md#table-mappings). The tool count remains 53.
+
 `index_code` runs [`graph.code.index`](code.md) on directories inside the
 server's working directory or [remote git URLs](code.md#remote-repositories). Start
 the server in the project directory. `ref` selects a branch, tag or commit for
