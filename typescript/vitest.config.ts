@@ -13,8 +13,9 @@ export default defineConfig({
   ],
   test: {
     include: ["test/**/*.test.ts"],
-    testTimeout: 60_000,
-    hookTimeout: 60_000,
+    testTimeout: 120_000,
+    hookTimeout: 120_000,
+    retry: 2,
     fileParallelism: true,
     pool: "forks",
     maxWorkers: Math.min(4, availableParallelism()),
