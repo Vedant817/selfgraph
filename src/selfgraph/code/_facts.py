@@ -187,6 +187,17 @@ def file_facts(model: FileModel, edges: list[ResolvedEdge]) -> dict[str, Any]:
             entities.append(
                 {"id": route.id, "type": "Endpoint", "name": f"{route.method} {route.path}", "properties": props}
             )
+    for binding in model.bindings:
+        if binding.kind == "mapping" and binding.owner is not None:
+            decl = model.declarations[binding.owner]
+            entities.append(
+                {
+                    "id": "table:" + decl.id.split(":", 1)[1],
+                    "type": "Table",
+                    "name": binding.name,
+                    "properties": {"path": path, "language": language},
+                }
+            )
     for edge in edges:
         relate(edge.from_id, edge.type, edge.to_id, edge.span, edge.excerpt, True, edge.resolution)
     facts = {"entities": entities, "relations": list(relations.values())}

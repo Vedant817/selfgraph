@@ -1,6 +1,15 @@
 import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +21,7 @@ import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
 import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
+import { resolve } from "../../src/code/resolve.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -1298,6 +1308,7 @@ const CODE_PARSE_SOURCES = [
   "s = '\u{1f600}'\ndef caf\u00e9(x='\u{1f600}'):\t\x0c\r\n    return '\u738b'\r\nclass \u{1d453}: '\u{1f600}\u{1f600}'\n",
   `def long(a='${"\u{1f600}".repeat(600)}'):\n    return '${"\u00e9".repeat(2500)}'\n`,
   "def broken(:\n    pass\nclass Ok:\n    def m(self): pass\nlam = lambda: 0\n",
+  'class Acct:\n    __tablename__ = "accounts"\n    __tablename__\u00e9 = "other"\n',
 ];
 const CODE_PARSE_FILES: [string, string][] = [
   [
@@ -1418,7 +1429,30 @@ export async function codeFacts(): Promise<FileFacts[]> {
     excerpt: c.excerpt,
     resolution: "scope",
   }));
-  return files.map((f) => fileFacts(f, f === first ? edges : []));
+  const root = fileURLToPath(new URL("../../../tests/fixtures/code-tables", import.meta.url));
+  const mapped = [];
+  for (const path of readdirSync(root).sort())
+    mapped.push(
+      await parseFile({
+        root: 0,
+        path,
+        source_id: path,
+        language: languageFor(path)!.id,
+        text: readFileSync(join(root, path), "utf8"),
+      }),
+    );
+  const project = { roots: ["/r"], names: ["r"], files: mapped };
+  assignIds(project);
+  const resolved = resolve(project);
+  return [
+    ...files.map((f) => fileFacts(f, f === first ? edges : [])),
+    ...mapped.map((f) =>
+      fileFacts(
+        f,
+        resolved.filter((e) => e.source_id === f.source.source_id),
+      ),
+    ),
+  ];
 }
 
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));

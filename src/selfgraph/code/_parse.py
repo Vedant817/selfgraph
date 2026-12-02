@@ -728,7 +728,62 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
     model.scopes = sorted(scopes)
     model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls)
     model.requests = _requests(requests, text)
-    model.bindings = sorted(out, key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
+    model.bindings = sorted([*model.bindings, *out], key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
+
+
+def _table(node: Any, text: _Text, model: FileModel) -> Binding | None:
+    """Map. @param node (Any): AST @param text (_Text): text @param model (FileModel): file @return (Binding): map."""
+    language = model.source.language
+    owner = len(model.declarations) - 1
+    name = model.declarations[owner].name
+    literal = r"([\"'])([A-Za-z_][A-Za-z0-9_.]*)\1"
+    body = node.child_by_field_name("body")
+    candidates: list[tuple[Any, str, str]] = []
+    for child in body.named_children if body is not None else []:
+        if language == "python" and child.type == "expression_statement":
+            candidates.append((child, r"__tablename__\s*=\s*" + literal, "query"))
+        elif language == "python" and child.type == "class_definition":
+            named = child.child_by_field_name("name")
+            inner = child.child_by_field_name("body")
+            if named is not None and text.node(named) == "Meta" and inner is not None:
+                candidates.extend((c, r"db_table\s*=\s*" + literal, "objects") for c in inner.named_children)
+        elif language in ("typescript", "tsx", "javascript") and child.type in (
+            "public_field_definition",
+            "field_definition",
+        ):
+            candidates.append((child, r"static\s+tableName\s*=\s*" + literal + r";?", "static"))
+        elif language == "ruby" and child.type == "assignment":
+            candidates.append((child, r"self\.table_name\s*=\s*" + literal, "record"))
+    annotations = [c for c in node.named_children if c.type in ("modifiers", "attribute_list")]
+    default = False
+    entity = None
+    for group in annotations:
+        for child in group.named_children:
+            raw = text.node(child)
+            if language == "java":
+                candidates.append((child, r"@Table\s*\(\s*name\s*=\s*" + literal + r"\s*\)", "mapped"))
+                if raw in ("@Entity", "@Entity()"):
+                    default, entity = True, child
+            elif language == "c_sharp":
+                candidates.append((child, r"Table\s*\(\s*" + literal + r"\s*\)", "mapped"))
+    found = [
+        (m.group(2), mode, c) for c, pattern, mode in candidates if (m := re.fullmatch(pattern, text.node(c).strip()))
+    ]
+    declared = sum(
+        bool(
+            re.match(
+                r"^(?:__tablename__|db_table|static\s+tableName|self\.table_name|@Table|Table)(?!\w)",
+                text.node(c).strip(),
+            )
+        )
+        for c, _, _ in candidates
+    )
+    if len(found) == 1 and declared == 1:
+        table, mode, child = found[0]
+        return Binding("mapping", table, mode, text.span(child), owner)
+    if default and not found and not any(re.match(r"@(?:\w+\.)*Table\b", text.node(c)) for c, _, _ in candidates):
+        return Binding("mapping", name, "mapped", text.span(entity) if entity is not None else text.span(node), owner)
+    return None
 
 
 def parse_file(source: SourceFile) -> FileModel:
@@ -807,6 +862,10 @@ def parse_file(source: SourceFile) -> FileModel:
                         excerpt=body[: _LIMITS["declaration"]],
                     )
                 )
+                if kind == "class":
+                    mapping = _table(node, text, model)
+                    if mapping is not None:
+                        model.bindings.append(mapping)
                 stack.append((len(model.declarations) - 1, node.end_byte))
                 continue
         if declared is not None and "elixir" in t:

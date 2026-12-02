@@ -886,7 +886,7 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     decls,
   );
   model.requests = requestsOf(requests, text);
-  model.bindings = out.sort(
+  model.bindings = [...model.bindings, ...out].sort(
     (a, b) =>
       a.span.start - b.span.start ||
       a.span.end - b.span.end ||
@@ -894,6 +894,64 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
       comparePy(a.name, b.name) ||
       comparePy(a.value, b.value),
   );
+}
+
+/** Read a literal table declaration on a class. @param language (string): language. @param node (Node): class. @param text (Text): source. @param name (string): class name. @param owner (number): declaration index. @return (Binding | null): mapping. */
+function tableMapping(language: string, node: Node, text: Text, name: string, owner: number): Binding | null {
+  const literal = `(["'])([A-Za-z_][A-Za-z0-9_.]*)\\1`;
+  const body = node.childForFieldName("body");
+  const candidates: [Node, string, string][] = [];
+  for (const child of body === null ? [] : namedChildren(body)) {
+    if (language === "python" && child.type === "expression_statement") {
+      candidates.push([child, `__tablename__\\s*=\\s*${literal}`, "query"]);
+    } else if (language === "python" && child.type === "class_definition") {
+      const named = child.childForFieldName("name");
+      const inner = child.childForFieldName("body");
+      if (named !== null && text.node(named) === "Meta" && inner !== null) {
+        for (const c of namedChildren(inner)) candidates.push([c, `db_table\\s*=\\s*${literal}`, "objects"]);
+      }
+    } else if (
+      ["typescript", "tsx", "javascript"].includes(language) &&
+      ["public_field_definition", "field_definition"].includes(child.type)
+    ) {
+      candidates.push([child, `static\\s+tableName\\s*=\\s*${literal};?`, "static"]);
+    } else if (language === "ruby" && child.type === "assignment") {
+      candidates.push([child, `self\\.table_name\\s*=\\s*${literal}`, "record"]);
+    }
+  }
+  const annotations = namedChildren(node).filter((c) => ["modifiers", "attribute_list"].includes(c.type));
+  let fallback = false;
+  let entity: Node | null = null;
+  for (const group of annotations) {
+    for (const child of namedChildren(group)) {
+      const raw = text.node(child);
+      if (language === "java") {
+        candidates.push([child, `@Table\\s*\\(\\s*name\\s*=\\s*${literal}\\s*\\)`, "mapped"]);
+        if (["@Entity", "@Entity()"].includes(raw)) {
+          fallback = true;
+          entity = child;
+        }
+      } else if (language === "c_sharp") {
+        candidates.push([child, `Table\\s*\\(\\s*${literal}\\s*\\)`, "mapped"]);
+      }
+    }
+  }
+  const found: [string, string, Node][] = [];
+  for (const [c, pattern, mode] of candidates) {
+    const match = new RegExp(`^${pattern}$`).exec(text.node(c).trim());
+    if (match !== null) found.push([match[2]!, mode, c]);
+  }
+  const declared = candidates.filter(([c]) =>
+    /^(?:__tablename__|db_table|static\s+tableName|self\.table_name|@Table|Table)(?![\p{L}\p{N}_])/u.test(
+      text.node(c).trim(),
+    ),
+  ).length;
+  if (found.length === 1 && declared === 1)
+    return { kind: "mapping", name: found[0]![0], value: found[0]![1], span: text.span(found[0]![2]), owner };
+  if (fallback && found.length === 0 && !candidates.some(([c]) => /^@(?:\w+\.)*Table\b/.test(text.node(c)))) {
+    return { kind: "mapping", name, value: "mapped", span: text.span(entity ?? node), owner };
+  }
+  return null;
 }
 
 /**
@@ -983,6 +1041,10 @@ export async function parseFile(source: SourceFile): Promise<FileModel> {
             excerpt: head(body, LIMITS.declaration),
             id: "",
           });
+          if (kind === "class") {
+            const mapping = tableMapping(source.language, node, text, name, model.declarations.length - 1);
+            if (mapping !== null) model.bindings.push(mapping);
+          }
           stack.push([model.declarations.length - 1, node.endIndex]);
           continue;
         }
