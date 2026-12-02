@@ -33,6 +33,7 @@ from ._files import check_limits, check_roots, walk
 from ._languages import LANGUAGES
 from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
+from ._remote import prepared_roots
 from ._resolve import CONFIG_FILES, resolve
 
 if TYPE_CHECKING:
@@ -116,32 +117,48 @@ class Code:
         ignore: Sequence[str] | None = None,
         limits: CodeLimits | Mapping[str, Any] | None = None,
         remove_missing: bool = True,
+        ref: str | None = None,
     ) -> CodeIndexResult:
-        """Index source code into the graph: files, declarations, module references, and call sites, with evidence.
+        """Index local directories or shallow remote repositories without executing them.
 
-        A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A
-        call whose target its scopes, imports, and receiver types determine also links the caller to that declaration
-        with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a base with EXTENDS, or
-        IMPLEMENTS for an interface it implements.
-
-        Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when
-        there are several roots). A file whose facts and text are unchanged since the last run costs no write. A
-        changed file replaces its source, so what it no longer states is retired. The project is never run, built, or
-        installed.
-
-        @param roots (str | os.PathLike[str] | Sequence[str | os.PathLike[str]]): one directory, or up to eight that
-            form one graph.
-        @param languages (Sequence[str] | None): the language ids to index, such as ["python", "typescript"], or None
-            for every language with an installed grammar.
-        @param ignore (Sequence[str] | None): extra ignore patterns in .gitignore syntax, applied at each root.
-        @param limits (CodeLimits | Mapping[str, Any] | None): bounds on files, bytes, entries, entities, and relations.
-        @param remove_missing (bool): retire the files indexed before that this run did not index.
-        @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
+        @param roots (str | Sequence): up to eight paths or git URLs.
+        @param languages (Sequence | None): selected languages.
+        @param ignore (Sequence | None): ignore patterns.
+        @param limits (CodeLimits | Mapping | None): bounds.
+        @param remove_missing (bool): retire missing sources.
+        @param ref (str | None): branch, tag or commit for remote roots.
+        @return (CodeIndexResult): indexed files and notices.
         """
         if isinstance(roots, str | os.PathLike):
             roots = [roots]
         if not isinstance(roots, Sequence):
             raise ValidationError(f"roots must be a path or a list of paths, got {type_name(roots)}")
+        paths = [os.fspath(r) if isinstance(r, os.PathLike) else r for r in roots]
+        async with prepared_roots(paths, ref) as (paths, remote):
+            return await self._index(
+                paths, languages=languages, ignore=ignore, limits=limits, remove_missing=remove_missing, remote=remote
+            )
+
+    async def _index(
+        self,
+        roots: list[str],
+        *,
+        languages: Sequence[str] | None,
+        ignore: Sequence[str] | None,
+        limits: CodeLimits | Mapping[str, Any] | None,
+        remove_missing: bool,
+        remote: dict[str, str],
+    ) -> CodeIndexResult:
+        """Index prepared roots through the shared parser and writer.
+
+        @param roots (list[str]): paths.
+        @param languages (Sequence | None): languages.
+        @param ignore (Sequence | None): patterns.
+        @param limits (CodeLimits | Mapping | None): bounds.
+        @param remove_missing (bool): retire missing sources.
+        @param remote (dict): stable remote names.
+        @return (CodeIndexResult): the run result.
+        """
         selected = _strings("languages", languages)
         for language in selected or []:
             if language not in LANGUAGES:
@@ -151,7 +168,10 @@ class Code:
         patterns = _strings("ignore", ignore) or []
         bounds = check_limits(limits)
         _ops._require_bool("remove_missing", remove_missing)
-        real, prefixes = check_roots([os.fspath(r) if isinstance(r, os.PathLike) else r for r in roots])
+        real, prefixes = check_roots(roots)
+        prefixes = [
+            remote[path] + "/" if path in remote else prefix for path, prefix in zip(real, prefixes, strict=True)
+        ]
         found = await asyncio.to_thread(
             walk, real, prefixes, languages=selected, patterns=patterns, limits=bounds, available=available
         )
@@ -185,7 +205,7 @@ class Code:
             files.extend(removed)
             warnings.extend(notes)
         return CodeIndexResult(
-            roots=real,
+            roots=[remote.get(path, path) for path in real],
             files=sorted(files, key=lambda f: f.path),
             skipped=sorted(skipped, key=lambda s: s.path),
             notices=sorted(notices, key=lambda n: (n.path, n.line or 0)),

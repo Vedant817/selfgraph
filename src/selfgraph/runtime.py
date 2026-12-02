@@ -22,6 +22,7 @@ from ._ops import DECISION_CLEARABLE, PREFERENCE_CLEARABLE, invalidated_note, pa
 from ._serde import EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES
 from ._unicode import casefold
 from .client import SelfGraph
+from .code._remote import checked_source, remote_name
 from .errors import (
     MALFORMED_USERINFO_ESCAPE,
     STORE_KUZU_HINT,
@@ -795,6 +796,11 @@ def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
         )
     roots: list[str] = []
     for path in ["."] if paths is None else paths:
+        if tool == "index_code":
+            path = checked_source(path)
+            if remote_name(path) is not None:
+                roots.append(path)
+                continue
         real = os.path.realpath(os.path.join(base, path))
         if real != base and not real.startswith(base + os.sep):
             raise ValidationError(

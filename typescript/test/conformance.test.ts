@@ -14,6 +14,7 @@ import {
   codeHooks,
   codeIgnore,
   codeParse,
+  codeRemoteGraph,
   codeWalk,
   conformanceStore,
   cutDecisionDeletes,
@@ -57,6 +58,7 @@ function py(
     | "code_facts"
     | "code"
     | "code_resolve"
+    | "code_remote"
     | "pinned_unicode"
     | "kuzu_statements"
     | "kuzu_cut_update"
@@ -292,6 +294,11 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       "function:app/a.py:go#2",
     ]);
     expect(result).toEqual(py("code_facts", "-", "-"));
+  });
+
+  it.skipIf(!live.get("kuzu"))("kuzu: remote code ids, results and evidence match in both languages", async () => {
+    const fromTs = await ts("kuzu", uniqueNs("conf_remote_ts"), codeRemoteGraph);
+    expect(fromTs).toEqual(py("code_remote", "kuzu", uniqueNs("conf_remote_py")));
   });
 
   it.skipIf(!live.get("kuzu"))("kuzu: both languages index the code fixture into the same graph", async () => {

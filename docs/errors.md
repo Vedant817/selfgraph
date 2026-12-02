@@ -74,6 +74,12 @@ links, and an [MCP error result](mcp.md#errors) carries them as fields.
 An argument, input field, or option value is wrong. The message and `field` name
 it and what it expected. Fix the value and call again.
 
+Remote code fetch or ref failures, including missing git, use `invalid_argument`
+with `field="roots"`. Install git and check the repository, ref, and git access.
+The error omits the URL and git output so credentials are not exposed.
+On MCP, a local repository URL that resolves outside the server working directory
+also raises `invalid_argument` with `field="roots"`, before any fetch.
+
 #### `unknown_key`
 
 A key or option name is not one the call accepts. Use the name the message

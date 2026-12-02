@@ -387,20 +387,12 @@ export const TOOLS: Tool[] = [
   tool({
     name: "index_code",
     description:
-      "Index source code into the graph: files, declarations such as Function and Class, module references, and " +
-      "call sites, each cited by file and line. A module reference that names an indexed file links the two files " +
-      "with IMPORTS, or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types " +
-      "determine also links the caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to " +
-      "each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. paths are " +
-      "directories inside the server's working directory (default: the working directory itself); nothing outside " +
-      "it is read, and the project is never run or built. Unchanged files cost no write. languages limits the run " +
-      "to these language ids. remove_missing retires the files indexed before that this run did not index. Returns " +
-      "counts by status, the files that changed, and the skipped files and notices.",
-    input: { paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
+      "Index local paths inside the working directory or remote git URLs without running the project. ref selects a remote branch, tag or commit. Returns counts, changed files and notices.",
+    input: { ref: z.string().nullish(), paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
     run: async (g, a) => {
       const roots = codeRoots(a.paths);
       return codeSummary(
-        surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing })),
+        surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing, ref: a.ref })),
       );
     },
   }),

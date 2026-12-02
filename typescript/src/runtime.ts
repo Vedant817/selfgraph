@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
-
 import type { SelfGraph } from "./client.js";
+import { checkedSource, remoteName } from "./code/remote.js";
 import {
   MALFORMED_USERINFO_ESCAPE,
   maskUri,
@@ -166,6 +166,10 @@ export function codeRoots(paths: readonly string[] | null | undefined, tool = "i
     );
   }
   return (paths ?? ["."]).map((path) => {
+    if (tool === "index_code") {
+      path = checkedSource(path);
+      if (remoteName(path) !== null) return path;
+    }
     let real = resolve(base, path);
     try {
       real = realpathSync(real);

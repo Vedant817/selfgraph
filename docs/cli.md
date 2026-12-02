@@ -227,11 +227,17 @@ selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./myapp
 selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./api ./lib --language python --watch
 ```
 
-Runs [`graph.code.index`](code.md) on one directory, or up to eight that form one
-graph, and prints the result as JSON, with each warning on stderr.
+Runs [`graph.code.index`](code.md) on one directory or remote git URL, or up to
+eight roots that form one graph, and prints JSON, with each warning on stderr.
+For example, `selfgraph code index https://example.test/team/app.git --ref v1`.
+Remote roots fetch a fresh shallow checkout and clean it up after indexing.
+`--watch` requires local roots; remote roots fail with `invalid_argument`.
+CLI file URLs may name repositories outside the working directory. MCP checks
+local repository URL sources for containment before any fetch.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
+| `--ref REF` | remote default branch | Branch, tag or commit for URL roots; requires at least one remote root. |
 | `--language LANGUAGE` | every language with a grammar | Index only this language id, repeatable. |
 | `--ignore PATTERN` | | Extra ignore pattern in `.gitignore` syntax, repeatable. |
 | `--keep-missing` | | Keep the files indexed before that this run did not index, instead of retiring them. |

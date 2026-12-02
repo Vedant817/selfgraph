@@ -187,7 +187,7 @@ default 50) and `[cursor]`.
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
 | `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)) |
 | `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
-| `index_code` | `[paths]` (directories inside the working directory, default the directory itself), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
+| `index_code` | `[paths]` (local directories inside the working directory or remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
 | `code_impact` | `entity_id`, `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS` and `CONSTRUCTS`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]` ([impact](code.md#impact)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
@@ -339,8 +339,18 @@ graphs without a restart.
 ## Indexing code
 
 `index_code` runs [`graph.code.index`](code.md) on directories inside the
-server's working directory, so start the server in the project directory.
+server's working directory or [remote git URLs](code.md#remote-repositories). Start
+the server in the project directory. `ref` selects a branch, tag or commit for
+remote roots. Each URL is fetched at depth 1 into a fresh temporary checkout
+and cleaned up after indexing, including failures. Local containment checks
+remain in force for local paths; only URL roots fetch. The tool count stays 52.
 
+- File URLs and local repository URL forms are decoded, resolved and checked
+  against the server's working directory before any clone or temporary checkout.
+  Sources outside it, including symbolic links that escape it, fail with
+  `invalid_argument` and `field="roots"`. The check applies to the original source;
+  checking the temporary checkout cannot establish containment. HTTP, HTTPS, SSH
+  and git network URLs remain exempt from local containment.
 - `paths` are resolved against the working directory after following links. A
   path that leads outside it, such as `..` or an absolute path elsewhere, fails
   with `invalid_argument`.
