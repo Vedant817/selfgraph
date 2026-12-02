@@ -1,8 +1,9 @@
-import { expect, it } from "vitest";
+import { join } from "node:path";
+import { beforeAll, expect, it } from "vitest";
 
 import { ids, type Reranker, type SearchResult, type SelfGraph, type SelfGraphOptions } from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
-import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir } from "./helpers.js";
 
 const SIGNATURE = { signature: "def chargeCard(card)", path: "billing/cards.py" };
 const CODE = [
@@ -16,6 +17,22 @@ const hits = (result: SearchResult) => result.hits.map((h) => [h.kind, h.id, h.m
 const scores = (result: SearchResult) => result.hits.map((h) => h.score);
 const descending = (values: number[]) => [...values].sort((a, b) => b - a);
 const pause = () => new Promise((r) => setTimeout(r, 10));
+
+beforeAll(buildCli);
+
+it("prints the search hits from the CLI", () => {
+  const kuzu = ["--store", "kuzu", "--uri", join(tempDir("sg-search-"), "cli.kuzu")];
+  const env = { env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined } };
+  expect(runCli([...kuzu, "insert", "facts", "-"], { ...env, input: JSON.stringify({ entities: CODE }) }).code).toBe(0);
+  const found = runCli(
+    [...kuzu, "search", "charge", "card", "--kind", "entity", "--type", "Function", "--k", "1"],
+    env,
+  );
+  expect([found.code, (found.out as SearchResult).hits.map((h) => [h.id, h.passage])]).toEqual([
+    0,
+    [["function:billing.charge_card", null]],
+  ]);
+});
 
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "search");

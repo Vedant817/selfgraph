@@ -1,6 +1,6 @@
 # Tracing
 
-SelfGraph emits OpenTelemetry spans for inserts, retrieval, traversal, code
+SelfGraph emits OpenTelemetry spans for inserts, retrieval, search, traversal, code
 indexing, and LLM calls when the OpenTelemetry API is installed:
 
 ```bash
@@ -44,6 +44,7 @@ provider is set, for example by `opentelemetry-instrument selfgraph mcp` in Pyth
 | `selfgraph.insert.facts` | `insert.facts` | the same as `insert.text` |
 | `selfgraph.insert.sync` | `insert.sync` | `selfgraph.sources`, `selfgraph.sources.added`, `.updated`, `.unchanged`, `.removed`, and `selfgraph.warnings` |
 | `selfgraph.retrieve` | `retrieve` | `selfgraph.seeds`, `selfgraph.entities`, `selfgraph.relations`, `selfgraph.hubs`, `selfgraph.tier.seeds`, `selfgraph.tier.traversal` |
+| `selfgraph.search` | `search` | `selfgraph.hits`, `selfgraph.entities`, `selfgraph.passages`, `selfgraph.tier.seeds`, `selfgraph.tier.rerank` |
 | `selfgraph.neighbors` | `neighbors` | `selfgraph.entities`, `selfgraph.relations`, `selfgraph.truncated` |
 | `selfgraph.find_path` | `find_path` (`findPath`) | `selfgraph.found`, `selfgraph.steps` |
 | `selfgraph.code.index` | `code.index` | `selfgraph.files`, `selfgraph.files.added`, `.updated`, `.unchanged`, `.removed`, `selfgraph.skipped`, `selfgraph.warnings` |

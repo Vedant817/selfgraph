@@ -1668,6 +1668,7 @@ MCP_ARGUMENT_CASES = [
     ["create_decision", {"title": "t", "steps": None}],
     ["neighbors", {"entity_id": "t:a", "depth": "2"}],
     ["find_path", {"from_id": "t:a", "to_id": "t:b", "max_depth": True}],
+    ["search", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "k": 0}],
     ["retrieve", {"query": "x", "max_nodes": -1}],
     ["retrieve", {"query": "x", "budget_tokens": 0}],
