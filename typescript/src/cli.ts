@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,18 +10,28 @@ import {
   type OptionValues,
   Command as Program,
 } from "@commander-js/extra-typings";
-
+import { CHUNKINGS, type Chunking } from "./chunking.js";
+import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
-import { AGENTS, applyChanges, planInstall, SERVER_ARGS, SERVER_COMMAND } from "./install.js";
+import {
+  AGENTS,
+  applyChanges,
+  applyHooks,
+  HOOK_COMMAND,
+  planHooks,
+  planInstall,
+  SERVER_ARGS,
+  SERVER_COMMAND,
+} from "./install.js";
 import { log, setLogger } from "./internal/log.js";
-import { comparePy, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
+import { isPlainObject, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
-import { runStdio } from "./mcp.js";
+import { runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -30,8 +40,6 @@ import {
   type EvidenceInput,
   type Extraction,
   type InsertResult,
-  type InsertWarning,
-  insertWarning,
   type JsonObject,
   type NeighborsResult,
   type PathResult,
@@ -48,6 +56,7 @@ import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
 import {
   DIRECTIONS,
+  IMPACT_DEFAULTS,
   MAX_DEPTH,
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
@@ -61,6 +70,7 @@ import {
   currentRelation,
   DEFAULT_SETTINGS,
   type GraphSettings,
+  globPattern,
   ignoredSettings,
   namespaceListing,
   parseJson,
@@ -68,16 +78,18 @@ import {
   readText,
   SETTING_KEYS,
   STORES,
+  SYNC_GLOBS,
+  scanFolder,
   settingsFromEnv,
   storeKind,
   surfaced,
+  syncFiles,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES } from "./schema.js";
-import { LEVELS, SEED_TIERS } from "./tiers.js";
-import { isUnstorable, parseTime } from "./validate.js";
+import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
+import { parseTime } from "./validate.js";
 
-const SYNC_GLOBS = ["**/*.md", "**/*.txt"];
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
 const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";
 const NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA";
@@ -117,6 +129,14 @@ const contradictionOption = () =>
   )
     .choices(CONTRADICTION_MODES)
     .argParser(choiceArg("--contradiction", CONTRADICTION_MODES));
+const chunkingOption = () =>
+  new Option(
+    "--chunking <mode>",
+    "how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+  )
+    .choices(CHUNKINGS)
+    .argParser(choiceArg("--chunking", CHUNKINGS))
+    .default("tokens" as const);
 const directionOption = () =>
   new Option("--direction <d>", "out follows relations the way they point, in against it, both either way")
     .choices(DIRECTIONS)
@@ -214,6 +234,8 @@ const choiceArg =
     }
     return value as T;
   };
+
+const MCP_TRANSPORTS = ["stdio", "http"] as const;
 
 const SETTING_CHOICES = new Set(["--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"]);
 
@@ -386,6 +408,21 @@ function connectSettings(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettin
 }
 
 /**
+ * The settings given as flags that the store does not ignore, as the strings typed.
+ *
+ * @param cmd (Command): the command being run.
+ * @return (Record<string, string>): each setting key and its flag value.
+ */
+function givenSettings(cmd: { optsWithGlobals(): GlobalOptions }): Record<string, string> {
+  const given: Record<string, unknown> = cmd.optsWithGlobals();
+  const settings = connectSettings(cmd);
+  const keys = SETTING_KEYS.filter(
+    (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
+  );
+  return Object.fromEntries(keys.map((key) => [key, given[flag(key)] as string]));
+}
+
+/**
  * Word a failed file write the same way the Python CLI does.
  *
  * @param exc (unknown): the error the write threw.
@@ -438,6 +475,7 @@ type SyncFlags = {
   watch?: number | true;
   resolver?: string;
   contradiction?: string;
+  chunking?: Chunking;
 };
 
 /**
@@ -455,78 +493,6 @@ const secondsArg = (value: string) => {
 };
 
 /**
- * Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
- *
- * @param pattern (string): the glob, such as notes/?.txt.
- * @return (RegExp): the pattern, anchored at both ends.
- */
-export function globPattern(pattern: string): RegExp {
-  const tokens = new Map([
-    ["**/", "(?:.*/)?"],
-    ["**", ".*"],
-    ["*", "[^/]*"],
-    ["?", "[^/]"],
-  ]);
-  const parts = pattern.split(/(\*\*\/|\*\*|\*|\?)/);
-  const body = parts.map((part) => tokens.get(part) ?? part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("");
-  return new RegExp(`^(?:${body})$`, "su");
-}
-
-/**
- * Find the files under a folder whose relative path matches a glob, skipping hidden directories.
- *
- * @param folder (string): the folder.
- * @param globs (RegExp[]): the compiled globs.
- * @return (Map<string, string>): each relative path, with forward slashes, and its mtime and size.
- */
-function scanFolder(folder: string, globs: RegExp[]): Map<string, string> {
-  const found = new Map<string, string>();
-  const pending: Array<[string, string]> = [[folder, ""]];
-  while (pending.length) {
-    const [directory, prefix] = pending.pop()!;
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = prefix + entry.name;
-      const full = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`]);
-        continue;
-      }
-      if (!globs.some((glob) => glob.test(path))) continue;
-      try {
-        const stat = statSync(full, { bigint: true });
-        if (stat.isFile()) found.set(path, `${stat.mtimeNs}:${stat.size}`);
-      } catch {}
-    }
-  }
-  return found;
-}
-
-/**
- * Read a file as UTF-8 text for sync.
- *
- * @param folder (string): the synced folder.
- * @param path (string): the file's relative path.
- * @return ([string | null, string | null]): the text, or null with the reason the file is skipped.
- */
-function sourceText(folder: string, path: string): [string | null, string | null] {
-  let data: Buffer;
-  try {
-    data = readFileSync(join(folder, path));
-  } catch {
-    return [null, "it cannot be read"];
-  }
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data);
-  } catch {
-    return [null, "it is not valid UTF-8 text"];
-  }
-  if (!pyStrip(text)) return [null, "it is empty"];
-  if (isUnstorable(text)) return [null, "it holds a NUL character"];
-  return [text, null];
-}
-
-/**
  * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
  *
  * @param graph (SelfGraph): the open graph.
@@ -536,28 +502,19 @@ function sourceText(folder: string, path: string): [string | null, string | null
  * @param changed (ReadonlySet<string>): the files to read and sync.
  * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
  */
-async function syncFiles(
+async function syncCliFiles(
   graph: SelfGraph,
   folder: string,
   o: SyncFlags,
   paths: Iterable<string>,
   changed: ReadonlySet<string>,
 ): Promise<SyncResult> {
-  const sources: Record<string, string | null> = Object.create(null);
-  const skipped: InsertWarning[] = [];
-  for (const path of [...paths].sort(comparePy)) {
-    const [text, reason] = changed.has(path) ? sourceText(folder, path) : [null, null];
-    sources[path] = text;
-    if (reason !== null) {
-      skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
-    }
-  }
-  const result = await graph.insert.sync(sources, {
+  const result = await syncFiles(graph, folder, paths, changed, {
     remove_missing: o.removeMissing === true,
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
+    chunking: o.chunking,
   });
-  result.warnings.unshift(...skipped);
   return inserted(result);
 }
 
@@ -592,7 +549,7 @@ export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlag
     const changed = new Set([...found].filter(([path, stamp]) => seen?.get(path) !== stamp).map(([path]) => path));
     const gone = seen !== null && o.removeMissing === true && [...seen.keys()].some((path) => !found.has(path));
     if (seen === null || changed.size || gone) {
-      for (const source of (await syncFiles(graph, folder, o, found.keys(), changed)).sources) {
+      for (const source of (await syncCliFiles(graph, folder, o, found.keys(), changed)).sources) {
         if (source.status !== "unchanged") yield changedLine(source.status, source.source_id, source.source_diff);
       }
     }
@@ -618,7 +575,7 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
     const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
     return emit(cmd, (g) => {
       const found = scanFolder(directory, globs);
-      return syncFiles(g, directory, o, found.keys(), new Set(found.keys()));
+      return syncCliFiles(g, directory, o, found.keys(), new Set(found.keys()));
     });
   }
   const graph = SelfGraph.connect(connectSettings(cmd));
@@ -1134,6 +1091,17 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .description("merge duplicate parallel relations; prints the plan unless --apply")
     .option("--apply", "merge the groups the plan lists", false)
     .action((o, cmd) => emit(cmd, (g) => g.maintenance.dedupeRelations({ dry_run: !o.apply })));
+  mt.command("rename-type")
+    .description("rename an entity or relation type; prints the plan unless --apply")
+    .argument("<old>", "the type to rename")
+    .argument("<new>", "the new type")
+    .option("--relation", "rename a relation type instead of an entity type", false)
+    .option("--apply", "rename what the plan lists", false)
+    .action((old, type, o, cmd) =>
+      emit(cmd, (g) =>
+        g.maintenance.renameType(old, type, { kind: o.relation ? "relation" : "entity", dry_run: !o.apply }),
+      ),
+    );
   mt.command("duplicate-entities")
     .description("list groups of entities the default resolver would merge")
     .option("--type <type>", "only entities of this type and the types it may merge with")
@@ -1223,9 +1191,24 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action(() => writeOut(`${dumps({ selfgraph: version })}\n`));
   program
     .command("mcp")
-    .description("run the MCP server over stdio; it honours the global options listed below")
+    .description("run the MCP server over stdio or streamable HTTP; it honours the global options listed below")
+    .addOption(
+      new Option("--transport <transport>", "default stdio")
+        .choices(MCP_TRANSPORTS)
+        .argParser(choiceArg("--transport", MCP_TRANSPORTS)),
+    )
+    .option("--host <host>", "HTTP address to bind (default 127.0.0.1)")
+    .option("--port <port>", "HTTP port (default 8765)")
+    .option("--token <token>", "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    .option(
+      "--read-only",
+      "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",
+    )
     .configureHelp({ showGlobalOptions: true })
-    .action((_o, cmd) => runStdio(connectSettings(cmd)));
+    .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
+      if (o.transport === "http") await runHttp(connectSettings(cmd), o);
+      else await runStdio(connectSettings(cmd));
+    });
   program
     .command("install")
     .summary("add the MCP server to an agent's config")
@@ -1238,17 +1221,12 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--remove", "remove the selfgraph server, and the Claude Code skill")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
-      const given: Record<string, unknown> = cmd.optsWithGlobals();
-      const settings = connectSettings(cmd);
-      const flags = SETTING_KEYS.filter(
-        (key) => typeof given[flag(key)] === "string" && settings[key as keyof GraphSettings] !== null,
-      );
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
         command: SERVER_COMMAND,
         args: SERVER_ARGS,
-        settings: Object.fromEntries(flags.map((key) => [key, given[flag(key)] as string])),
+        settings: givenSettings(cmd),
         cwd: process.cwd(),
         home: homedir(),
       });
@@ -1260,7 +1238,8 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description(
       "schema: print the active schema (--schema FILE), or null\n" +
         "schema import [--from neo4j] FILE: convert a Neo4j graph schema\n" +
-        "schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology",
+        "schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology\n" +
+        "schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types",
     )
     .action((_o, cmd) =>
       emit(cmd, async (g) => {
@@ -1306,6 +1285,23 @@ export function buildParser(): Command<[], GlobalOptions> {
         if (g.schema === null)
           throw new ValidationError(`no schema to export; ${NO_SCHEMA}`, { code: "schema_required" });
         return o.to === "ossie" ? toOssie(g.schema) : toNeo4jOntology(g.schema);
+      }),
+    );
+  schema
+    .command("suggest")
+    .description("suggest a schema from the types, properties, and endpoints stored")
+    .option("--extend", "print only what the active schema (--schema) lacks")
+    .option("--min-count <n>", "fewest items a type or property needs (default 1)", intArg("--min-count"), 1)
+    .addOption(
+      new Option("--format <format>", "the output format")
+        .choices(["selfgraph", "neo4j"])
+        .argParser(choiceArg("--format", ["selfgraph", "neo4j"]))
+        .default("selfgraph"),
+    )
+    .action((o, cmd) =>
+      emit(cmd, async (g) => {
+        const suggested = await g.suggestSchema({ extend: o.extend === true, min_count: o.minCount });
+        return o.format === "neo4j" ? toNeo4jOntology(suggested) : suggested;
       }),
     );
   program
@@ -1463,6 +1459,11 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(SEED_TIERS)
         .argParser(choiceArg("--seeds", SEED_TIERS)),
     )
+    .addOption(
+      new Option("--rerank <tier>", "reranking tier (default: the level's)")
+        .choices(RERANK_TIERS)
+        .argParser(choiceArg("--rerank", RERANK_TIERS)),
+    )
     .option("--depth <n>", "traversal hops", intArg("--depth"), RETRIEVE_DEFAULTS.depth)
     .option("--k <n>", "seed count", intArg("--k"), RETRIEVE_DEFAULTS.k)
     .option("--max-nodes <n>", "entity cap", intArg("--max-nodes"), RETRIEVE_DEFAULTS.max_nodes)
@@ -1471,6 +1472,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--known-at <iso>", `read only what the graph held at this time (${ISO})`, timeArg("known_at"))
     .option("--skip-hubs", "do not walk through entities with 50 or more relations")
     .option("--context-only", "print only the context text, not the JSON result")
+    .option("--numbered", "number each context record and list them in evidence")
     .action((words, o, cmd) =>
       emit(cmd, async (g) => {
         const result = await g.retrieve(words.length ? words.join(" ") : null, {
@@ -1484,10 +1486,18 @@ export function buildParser(): Command<[], GlobalOptions> {
           known_at: o.knownAt,
           seeds: o.seeds,
           skip_hubs: o.skipHubs === true,
+          numbered: o.numbered === true,
+          rerank: o.rerank,
         });
         return o.contextOnly ? new Text(result.context) : result;
       }),
     );
+  program
+    .command("check-citations")
+    .description("check an answer's [n] citations against retrieve --numbered evidence")
+    .argument("<ANSWER_FILE>", "the answer text file, or - for stdin")
+    .requiredOption("--evidence <file>", "the JSON that retrieve --numbered printed")
+    .action((file, o) => writeOut(`${dumps(checkCitations(readText(file), readJson(o.evidence)))}\n`));
   program
     .command("neighbors <id>")
     .description("list the entities within --depth hops of an entity, nearest first")
@@ -1550,6 +1560,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       [],
     )
     .option("--replace-source", "the text replaces --source-id's earlier versions: retire relations only they stated")
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((text, o, cmd) =>
@@ -1562,6 +1573,7 @@ export function buildParser(): Command<[], GlobalOptions> {
             resolver: (o.resolver as ResolverMode | undefined) ?? null,
             contradiction: o.contradiction as ContradictionMode | undefined,
             replace_source: o.replaceSource === true,
+            chunking: o.chunking,
           })
           .then(inserted),
       ),
@@ -1608,13 +1620,13 @@ export function buildParser(): Command<[], GlobalOptions> {
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
       secondsArg,
     )
+    .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
     .action((directory, o, cmd) => syncCommand(cmd, directory, o));
 
-  const code = program
-    .command("code")
-    .description("index source code into the graph")
+  const codeGroup = program.command("code").description("index source code into the graph, or follow its calls");
+  const code = codeGroup
     .command("index <directories...>")
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
@@ -1633,6 +1645,49 @@ export function buildParser(): Command<[], GlobalOptions> {
       secondsArg,
     )
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
+  codeGroup
+    .command("impact <id>")
+    .description("follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    .option("--out", "follow what it reaches instead of what reaches it")
+    .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
+    .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])
+    .option("--limit <n>", "most entities to return", intArg("--limit"), IMPACT_DEFAULTS.limit)
+    .option("--as-of <iso>", `walk the graph as of this time (${ISO})`, timeArg("as_of"))
+    .option("--known-at <iso>", `walk only what the graph held at this time (${ISO})`, timeArg("known_at"))
+    .action((id, o, cmd) =>
+      emit(cmd, (g) =>
+        g.code.impact(id, {
+          direction: o.out === true ? "out" : "in",
+          types: listOrNull(o.type),
+          max_depth: o.depth ?? null,
+          limit: o.limit,
+          as_of: o.asOf,
+          known_at: o.knownAt,
+        }),
+      ),
+    );
+
+  codeGroup
+    .command("hook")
+    .description("keep the code graph fresh on commit, merge, and checkout")
+    .command("install")
+    .summary("add or remove the git hooks")
+    .description(
+      "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the " +
+        "background with the global options given here",
+    )
+    .argument("[DIRECTORY...]", "roots to index (default: this folder)")
+    .option("--remove", "remove the selfgraph lines, and each hook left empty")
+    .configureHelp({ showGlobalOptions: true })
+    .action(async (directories: string[], o, cmd) => {
+      const changes = planHooks(directories, {
+        remove: o.remove === true,
+        command: HOOK_COMMAND,
+        settings: givenSettings(cmd),
+      });
+      const lines = applyHooks(changes);
+      if (lines.length) await writeOut(`${lines.join("\n")}\n`);
+    });
 
   entityCommands(program);
   relationCommands(program);

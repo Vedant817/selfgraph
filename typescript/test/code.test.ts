@@ -40,6 +40,7 @@ const BY_LANGUAGE: Record<string, string[]> = {
   scala: ["class:scala/sample.scala:sample", "interface:scala/sample.scala:sample.named"],
   elixir: ["namespace:elixir/sample.ex:fixture.sample", "function:elixir/sample.ex:fixture.sample.private_greet"],
   solidity: ["class:solidity/sample.sol:sample", "method:solidity/sample.sol:sample.total"],
+  julia: ["namespace:julia/sample.jl:fixture", "struct:julia/sample.jl:fixture.counter"],
 };
 const READY = ["python", "typescript", "tsx", "javascript", ...Object.keys(BY_LANGUAGE)].every(available);
 
@@ -59,10 +60,13 @@ async function entityIds(g: SelfGraph): Promise<Set<string>> {
  * List a graph's current relations.
  *
  * @param g (SelfGraph): the graph.
- * @param filters ({ type?: string; to_entity?: string }): the relations.iterate filters.
+ * @param filters ({ type?: string; from_entity?: string; to_entity?: string }): the relations.iterate filters.
  * @return (Promise<Relation[]>): the relations.
  */
-async function relations(g: SelfGraph, filters: { type?: string; to_entity?: string } = {}): Promise<Relation[]> {
+async function relations(
+  g: SelfGraph,
+  filters: { type?: string; from_entity?: string; to_entity?: string } = {},
+): Promise<Relation[]> {
   const out: Relation[] = [];
   for await (const r of g.relations.iterate(filters)) out.push(r);
   return out;
@@ -71,6 +75,41 @@ async function relations(g: SelfGraph, filters: { type?: string; to_entity?: str
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "code");
   const dir = tempDir(`sg-code-${spec.name}-`);
+
+  it("reads and resolves Julia definitions, macros, and includes", async () => {
+    const g = open();
+    await g.code.index(FIXTURE);
+    const ids = await entityIds(g);
+    const declared = [
+      "type:julia/sample.jl:fixture.shape",
+      "function:julia/sample.jl:fixture.scale",
+      "function:julia/sample.jl:fixture.base.length",
+      "function:julia/sample.jl:fixture.@twice",
+    ];
+    expect(declared.filter((id) => !ids.has(id))).toEqual([]);
+    const calls = new Set((await relations(g, { type: "CALL_SITE" })).map((r) => r.to_entity));
+    expect(
+      ["callsite:julia/sample.jl:base.@show", "callsite:julia/sample.jl:f"].filter((id) => !calls.has(id)),
+    ).toEqual([]);
+    expect(calls.has("callsite:julia/sample.jl:scale") || calls.has("callsite:julia/sample.jl:base.length")).toBe(
+      false,
+    );
+    const modules = new Set((await relations(g, { type: "USES_MODULE" })).map((r) => r.to_entity));
+    const used = ["module:julia:base.iterators", "module:julia:statistics", "module:julia:julia/helpers.jl"];
+    expect(used.filter((id) => !modules.has(id))).toEqual([]);
+    const imported = await relations(g, { from_entity: "file:julia/sample.jl", type: "IMPORTS" });
+    expect(imported.map((r) => r.to_entity)).toEqual(["file:julia/helpers.jl"]);
+    const main = await relations(g, { from_entity: "function:julia/sample.jl:fixture.main" });
+    const edges = main
+      .filter((r) => r.type === "CALLS" || r.type === "CONSTRUCTS")
+      .map((r) => `${r.type} ${r.to_entity}`);
+    expect(edges.sort()).toEqual([
+      "CALLS function:julia/helpers.jl:shout",
+      "CALLS function:julia/sample.jl:fixture.@twice",
+      "CALLS function:julia/sample.jl:fixture.area",
+      "CONSTRUCTS struct:julia/sample.jl:fixture.circle",
+    ]);
+  });
 
   it("reads Elixir defs, PHP members, and Ruby, Scala, and Shell imports", async () => {
     const g = open();

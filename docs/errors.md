@@ -82,8 +82,8 @@ suggests after `did you mean`. Do not drop the value to make the call pass.
 #### `invalid_setting`
 
 A graph setting is missing or wrong: `uri`, `store`, `llm_provider`,
-`llm_model`, `llm_timeout`, `llm_concurrency`, or the provider in the LLM
-config. Fix the setting, flag, or `SELFGRAPH_*` variable the message names.
+`llm_model`, `llm_timeout`, `llm_concurrency`, `read_only`, or the provider in
+the LLM config. Fix the setting, flag, or `SELFGRAPH_*` variable the message names.
 
 #### `llm_required`
 
@@ -93,14 +93,14 @@ or `--llm-provider` and `--llm-model` in the CLI and MCP server. Do not lower
 
 #### `embedder_required`
 
-The `embeddings` seeds tier needs an embedder. Pass one with the SDK's
-`embedder` option. Do not switch to another seeds tier unless the user asks.
+The `embeddings` seeds or rerank tier needs an embedder. Pass one with the
+SDK's `embedder` option. Do not switch to another tier unless the user asks.
 
 #### `schema_required`
 
-Strict schema mode, or exporting the schema, needs a schema. Pass one: the
-`schema` option, or `--schema`. Do not switch to schema mode `warn` unless the
-user asks.
+Strict schema mode, exporting the schema, or suggesting what it lacks needs a
+schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema
+mode `warn` unless the user asks.
 
 #### `schema_violation`
 
@@ -517,6 +517,9 @@ LLM when the graph matters.
 `sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character,
 or cannot be read, and left its source as it is. Save the file as UTF-8 text, or
 narrow `--glob` to leave it out.
+
+The MCP `sync_folder` tool also skips a linked file that leads outside the
+server's working directory.
 
 ## Warnings and logging
 

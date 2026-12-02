@@ -149,6 +149,9 @@ class SyncSelfGraph:
     def check_answerable(self, *args: Any, **kwargs: Any):
         return self._run(self._async.check_answerable(*args, **kwargs))
 
+    def check_citations(self, *args: Any, **kwargs: Any):
+        return self._run(self._async.check_citations(*args, **kwargs))
+
     def neighbors(self, *args: Any, **kwargs: Any):
         return self._run(self._async.neighbors(*args, **kwargs))
 
@@ -163,6 +166,9 @@ class SyncSelfGraph:
 
     def namespaces(self):
         return self._run(self._async.namespaces())
+
+    def suggest_schema(self, **kwargs: Any):
+        return self._run(self._async.suggest_schema(**kwargs))
 
     def export_obsidian(self):
         return self._run(self._async.export_obsidian())

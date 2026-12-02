@@ -14,9 +14,20 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, traced_method
+from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
-from .errors import CLOSED_MESSAGE, EMBEDDER_HINT, StoreError, TransientError, ValidationError, needs_llm
+from .errors import (
+    CLOSED_MESSAGE,
+    EMBEDDER_HINT,
+    RERANK_EMBEDDER_HINT,
+    StoreError,
+    TransientError,
+    ValidationError,
+    needs_llm,
+)
+from .extraction.chunking import Chunking
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
 from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
@@ -24,6 +35,7 @@ from .insert import Insert
 from .llm.base import resolve_llm
 from .models import (
     AnswerabilityReport,
+    CitationReport,
     CypherResult,
     DecisionTrace,
     DecisionTraceInput,
@@ -44,7 +56,7 @@ from .models import (
     as_input,
     check_options,
 )
-from .protocols import Embedder, Extractor, GraphStore, LLMClient
+from .protocols import Embedder, Extractor, GraphStore, LLMClient, Reranker
 from .provenance import record_source
 from .resolution import (
     EntityResolver,
@@ -60,7 +72,7 @@ from .resources import Decisions, Entities, Maintenance, Preferences, Relations
 from .resources._common import page_limit
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
-from .retrieval import followed, require_hops
+from .retrieval import first_number, followed, require_hops
 from .retrieval import neighbors as _neighbors
 from .retrieval import retrieve as _retrieve
 from .schema import (
@@ -76,6 +88,7 @@ from .schema import (
     require_contradiction_mode,
     require_schema_for_mode,
     require_schema_mode,
+    suggest_from_graph,
 )
 
 __all__ = ["SelfGraph"]
@@ -133,6 +146,8 @@ class SelfGraph:
         extraction: tiers.ExtractionTier | None = None,
         seeds: tiers.SeedTier | None = None,
         embedder: Embedder | None = None,
+        rerank: tiers.RerankTier | None = None,
+        reranker: Reranker | None = None,
         **options: Any,
     ) -> None:
         check_options(
@@ -153,6 +168,8 @@ class SelfGraph:
                 "extraction",
                 "seeds",
                 "embedder",
+                "rerank",
+                "reranker",
             ],
         )
         _require_namespace(namespace)
@@ -166,9 +183,12 @@ class SelfGraph:
             raise needs_llm("level 'max'")
         if embedder is not None and not callable(getattr(embedder, "embed", None)):
             raise ValidationError(f"embedder must have an embed method, got {type_name(embedder)}")
+        if reranker is not None and not callable(getattr(reranker, "score", None)):
+            raise ValidationError(f"reranker must have a score method, got {type_name(reranker)}")
         self._level: tiers.Level = level
         self._max_tier: tiers.Level = max_tier
         self._embedder = embedder
+        self._reranker = reranker
         self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -182,6 +202,12 @@ class SelfGraph:
             seeds = preset["seeds"] if embedder is not None or preset["seeds"] != "embeddings" else "synonyms"
         self._seeds = self._seed_tier(seeds)
         self._strategy = preset["traversal"]
+        if rerank is None and reranker is not None:
+            self._rerank = "custom"
+        else:
+            if rerank is None:
+                rerank = preset["rerank"] if embedder is not None or preset["rerank"] != "embeddings" else "lexical"
+            self._rerank = self._rerank_tier(rerank)
         self._resolver_tier, self._resolver = self._resolver_for(preset["resolution"] if resolver is None else resolver)
         self._contradiction: ContradictionMode = self._contradiction_tier(
             preset["contradiction"] if contradiction is None else contradiction
@@ -226,6 +252,7 @@ class SelfGraph:
             "contradiction": self._contradiction,
             "seeds": self._seeds,
             "traversal": self._strategy,
+            "rerank": self._rerank,
         }
 
     def _seed_tier(self, seeds: object) -> str:
@@ -238,6 +265,20 @@ class SelfGraph:
         tier = tiers.clamp("seeds", str(seeds), self._max_tier)
         if tier == "embeddings" and self._embedder is None:
             raise ValidationError(f"seeds 'embeddings' needs an embedder: {EMBEDDER_HINT}", code="embedder_required")
+        return tier
+
+    def _rerank_tier(self, rerank: object) -> str:
+        """Validate a reranking tier and lower it to the cost cap.
+
+        @param rerank (object): "off", "lexical", or "embeddings".
+        @return (str): the tier to rerank with; raises ValidationError for embeddings without an embedder.
+        """
+        tiers.require_tier("rerank", rerank)
+        tier = tiers.clamp("rerank", str(rerank), self._max_tier)
+        if tier == "embeddings" and self._embedder is None:
+            raise ValidationError(
+                f"rerank 'embeddings' needs an embedder: {RERANK_EMBEDDER_HINT}", code="embedder_required"
+            )
         return tier
 
     def _resolver_for(self, resolver: EntityResolver | ResolverMode) -> tuple[str, EntityResolver | None]:
@@ -356,6 +397,7 @@ class SelfGraph:
         await self._ensure_ready()
         return await self.store.run_cypher(query, params)
 
+    @traced_method("selfgraph.retrieve", retrieve_attributes)
     async def retrieve(
         self,
         query: str | None = None,
@@ -370,6 +412,8 @@ class SelfGraph:
         known_at: datetime | str | None = None,
         seeds: tiers.SeedTier | None = None,
         skip_hubs: bool = False,
+        numbered: bool | int = False,
+        rerank: tiers.RerankTier | None = None,
         **options: Any,
     ) -> RetrievalResult:
         """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
@@ -390,6 +434,10 @@ class SelfGraph:
         @param seeds (SeedTier | None): how to seed: "bm25", "synonyms" to also expand schema synonyms, "embeddings"
             to fuse embedder similarity with BM25, or None for the graph's tier.
         @param skip_hubs (bool): do not walk through hubs, entities with at least 50 relations, other than seeds.
+        @param numbered (bool | int): True to number each context record in its header ("#n") and list it in
+            evidence, or a whole number to start the numbering from.
+        @param rerank (RerankTier | None): reorder the context records before the budget: "off", "lexical" for BM25,
+            "embeddings" for embedder similarity, or None for the graph's tier.
         @return (RetrievalResult): the seeds, the collected subgraph, the assembled context, and the hubs reached.
         """
         check_options(
@@ -406,6 +454,8 @@ class SelfGraph:
                 "known_at",
                 "seeds",
                 "skip_hubs",
+                "numbered",
+                "rerank",
             ],
         )
         if query is None and entity_ids is None:
@@ -424,6 +474,7 @@ class SelfGraph:
         if strategy is None:
             strategy = self._strategy
         seed_tier = self._seeds if seeds is None else self._seed_tier(seeds)
+        rerank_tier = self._rerank if rerank is None else self._rerank_tier(rerank)
         if not isinstance(strategy, str):
             raise ValidationError(f"strategy must be a string, got {type_name(strategy)}")
         for name, value in (("depth", depth), ("k", k), ("max_nodes", max_nodes), ("budget_tokens", budget_tokens)):
@@ -433,6 +484,7 @@ class SelfGraph:
         max_nodes = int(max_nodes)
         budget_tokens = int(budget_tokens)
         _ops._require_bool("skip_hubs", skip_hubs)
+        first = first_number(numbered)
         as_of = _ops.parse_as_of(as_of, known_at)
         await self._ensure_ready()
         return await _retrieve(
@@ -447,7 +499,18 @@ class SelfGraph:
             as_of=as_of,
             seeds=seed_tier,
             skip_hubs=skip_hubs,
+            numbered=first,
+            rerank=rerank_tier,
         )
+
+    async def check_citations(self, answer: str, evidence: Any) -> CitationReport:
+        """Check an answer's [n] citations against numbered retrieve evidence, without an LLM.
+
+        @param answer (str): the answer, citing context records as [n] or [n, m].
+        @param evidence (Any): the RetrievalResult of retrieve(numbered=True), its JSON, or its evidence list.
+        @return (CitationReport): ok, unknown numbers, uncited sentences, and unsupported cited sentences.
+        """
+        return check_citations(answer, evidence)
 
     async def check_answerable(
         self,
@@ -495,6 +558,7 @@ class SelfGraph:
             report.note = _LEXICAL_NOTE
         return report
 
+    @traced_method("selfgraph.neighbors", neighbors_attributes)
     async def neighbors(
         self,
         entity_id: str,
@@ -530,6 +594,7 @@ class SelfGraph:
         await self._ensure_ready()
         return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
 
+    @traced_method("selfgraph.find_path", path_attributes)
     async def find_path(
         self,
         from_id: str,
@@ -621,6 +686,29 @@ class SelfGraph:
         except StoreError as exc:
             return Readiness(ready=False, reachable=False, error=str(exc), **fields)
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
+
+    async def suggest_schema(self, *, extend: bool = False, min_count: int = 1) -> Schema:
+        """Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
+
+        Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as
+        its values need, and required when every entity of the type holds it. Each relation type gets the from and
+        to types seen. Placeholders are left out. Nothing is written.
+
+        @param extend (bool): return only what the graph schema does not declare yet: new types, relation types,
+            endpoint types, and properties. Needs a graph schema.
+        @param min_count (int): the fewest entities, relations, or values a type or property needs, at least 1.
+        @return (Schema): the suggested schema, every list in name order.
+        """
+        _ops._require_bool("extend", extend)
+        _ops._require_int("min_count", min_count)
+        if min_count < 1:
+            raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
+        if extend and self._schema is None:
+            raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
+        reader = await self._reader()
+        entities = await scan_entities(reader, self.namespace)
+        relations = await scan_relations(reader, self.namespace)
+        return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
 
     async def namespaces(self) -> list[NamespaceInfo]:
         """List every namespace in the store that holds entities, sources, or decisions, not only this graph's.
@@ -771,7 +859,17 @@ class SelfGraph:
         call_prompts: ExtractionPrompts | None,
         schema: Schema | None = None,
         source_id: str | None = None,
+        chunking: Chunking = "tokens",
     ) -> Extractor:
+        """Choose the extractor for one insert: custom, then LLM when the extraction tier is llm, then the fallback.
+
+        @param call_instructions (ExtractionInstructions | None): per-call extraction instructions.
+        @param call_prompts (ExtractionPrompts | None): per-call prompt overrides.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param source_id (str | None): the source id the warnings belong to.
+        @param chunking (Chunking): how the LLM extractor splits the text, the same way the source is stored.
+        @return (Extractor): the extractor.
+        """
         if self._extractor is not None:
             return self._extractor
         if self._extraction != "llm" or self._llm is None:
@@ -786,6 +884,7 @@ class SelfGraph:
             call_instructions=call_instructions,
             schema=schema if schema is not None else self._schema,
             source_id=source_id,
+            chunking=chunking,
         )
 
     async def _apply_facts(
@@ -807,6 +906,7 @@ class SelfGraph:
         replace_source: bool = False,
         placeholders: bool = False,
         restated: bool = False,
+        chunking: Chunking = "tokens",
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -827,6 +927,7 @@ class SelfGraph:
         @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
         @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
             what it no longer yields even when the text is unchanged.
+        @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @return (InsertResult): the insert result.
         """
         created_at = now()
@@ -909,6 +1010,7 @@ class SelfGraph:
                     metadata=metadata,
                     created_at=created_at,
                     event_time=default_event_time,
+                    chunking=chunking,
                 )
 
             await _ops.preserve_entity_writes(

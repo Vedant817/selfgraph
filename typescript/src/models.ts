@@ -450,6 +450,19 @@ export interface DedupeResult {
   note: string | null;
 }
 
+export interface RenameTypeResult {
+  dry_run: boolean;
+  old: string;
+  new: string;
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+  /** The new ids that are already stored; an apply with any fails before writing. */
+  conflicts: string[];
+  warnings: InsertWarning[];
+}
+
 export interface DuplicateEntityGroup {
   entities: string[];
   reason: "external_id" | "alias" | "similarity";
@@ -684,6 +697,13 @@ export interface Subgraph {
   decisions: DecisionTrace[];
 }
 
+export interface ContextEvidence {
+  n: number;
+  kind: "passage" | "relation" | "preference" | "decision" | "entity";
+  id: string;
+  text: string;
+}
+
 export interface RetrievalResult {
   query: string;
   strategy: string;
@@ -692,6 +712,20 @@ export interface RetrievalResult {
   context: string;
   tiers: Record<string, string>;
   hubs: string[];
+  evidence?: ContextEvidence[];
+}
+
+export interface UnsupportedSentence {
+  sentence: string;
+  cited: number[];
+  missing: string[];
+}
+
+export interface CitationReport {
+  ok: boolean;
+  unknown: number[];
+  uncited: string[];
+  unsupported: UnsupportedSentence[];
 }
 
 export interface EntityMatch {
@@ -709,6 +743,18 @@ export interface NeighborsResult {
   start: Entity;
   neighbors: Neighbor[];
   relations: Relation[];
+  truncated: boolean;
+}
+
+export interface ImpactedEntity {
+  entity: Entity;
+  distance: number;
+  via: Relation;
+}
+
+export interface ImpactResult {
+  start: Entity;
+  reached: ImpactedEntity[];
   truncated: boolean;
 }
 
@@ -756,8 +802,18 @@ export interface Readiness {
   reachable: boolean;
   error: string | null;
   has_schema: boolean;
-  counts: Record<string, number>;
+  counts: Partial<ReadinessCounts>;
   lint: LintIssue[];
+}
+
+export interface ReadinessCounts {
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+  sources: number;
+  entity_types: Record<string, number>;
+  relation_types: Record<string, number>;
 }
 
 export interface NamespaceInfo {

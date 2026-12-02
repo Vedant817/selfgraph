@@ -1,10 +1,11 @@
 import { z } from "zod";
-import { loadTokenizer } from "../chunking.js";
+import { type Chunking, chunkBy, loadTokenizer } from "../chunking.js";
 import { ExtractionError, ValidationError } from "../errors.js";
 import * as ids from "../ids.js";
 import { log } from "../internal/log.js";
 import { pyRepr, pySplit, pyStrip, utf8 } from "../internal/py.js";
 import { parseIso, toIso } from "../internal/time.js";
+import { traced } from "../internal/tracing.js";
 import { LETTER_CLASS, lower } from "../internal/unicode.js";
 import { EDGE_TYPES, preferenceStanceOf } from "../labels.js";
 import { summarizeError } from "../llm/index.js";
@@ -523,6 +524,7 @@ export interface LLMExtractorOptions {
   call_instructions?: ExtractionInstructions | null;
   schema?: ParsedSchema | null;
   source_id?: string | null;
+  chunking?: Chunking;
 }
 
 const OPTION_KEYS = keysOf<LLMExtractorOptions>({
@@ -532,6 +534,7 @@ const OPTION_KEYS = keysOf<LLMExtractorOptions>({
   call_instructions: true,
   schema: true,
   source_id: true,
+  chunking: true,
 });
 
 export class WarningSink {
@@ -548,6 +551,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
   private readonly catalogs: Partial<Record<ObjectType, string>>;
   private readonly options: LLMExtractorOptions;
   private readonly sourceId: string | null;
+  private readonly chunking: Chunking;
   private readonly schema: ParsedSchema | null;
 
   /**
@@ -574,6 +578,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     const [entities, relations] = options.schema ? renderSchemaCatalog(options.schema) : ["", ""];
     this.catalogs = { entities, relations };
     this.sourceId = options.source_id ?? null;
+    this.chunking = options.chunking ?? "tokens";
     this.schema = options.schema ?? null;
   }
 
@@ -587,7 +592,8 @@ export class LLMExtractor extends WarningSink implements Extractor {
 
   async extract(document: ParsedDocument): Promise<ParsedExtraction> {
     this.warnings = [];
-    const chunks = (await loadTokenizer()).chunkText(document.text);
+    await loadTokenizer();
+    const chunks = chunkBy(document.text, this.chunking);
     if (!chunks.length) return Extraction.parse({});
 
     const rawEntities: RawEntity[] = [];
@@ -604,7 +610,9 @@ export class LLMExtractor extends WarningSink implements Extractor {
       kind,
       run: async (text: string) => {
         const [system, user] = this.messages(kind, text);
-        const result = await this.llm.generate({ system, user, output: schema });
+        const result = await traced("selfgraph.llm", { "selfgraph.llm.task": "extraction" }, () =>
+          this.llm.generate({ system, user, output: schema }),
+        );
         const parsed = checked.safeParse(result);
         if (!parsed.success) {
           const line = issueLine(parsed.error.issues[0]!, result);

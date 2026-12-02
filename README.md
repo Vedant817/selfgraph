@@ -32,7 +32,7 @@
 
 ```bash
 pip install selfgraph            # Neo4j, Memgraph, and HydraDB
-pip install "selfgraph[all]"     # plus LLM extraction, Kuzu, FalkorDB, spaCy, tiktoken, MCP, and code parsing
+pip install "selfgraph[all]"     # plus LLM extraction, Kuzu, FalkorDB, spaCy, tiktoken, MCP, OpenTelemetry, and code parsing
 ```
 
 Every extra is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).

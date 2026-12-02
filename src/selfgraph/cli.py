@@ -16,7 +16,8 @@ from typing import Any, NoReturn, get_args
 from . import _ops
 from ._diagram import DIAGRAM_FORMATS, neighbors_dot, neighbors_mermaid
 from ._diff import timeline_view
-from ._install import AGENTS, apply_changes, plan_install, server_command
+from ._install import AGENTS, apply_changes, apply_hooks, plan_hooks, plan_install, server_command
+from .citations import check_citations
 from .code._files import SKIPPED_NAMES
 from .errors import (
     WARNING_HINTS,
@@ -27,8 +28,8 @@ from .errors import (
     redact_uris,
     surface_hint,
 )
-from .ids import _unstorable
-from .models import CodeLimits, InsertWarning, SourceDiff, Stance, Status, SyncResult, TimelineEvent
+from .extraction.chunking import CHUNKINGS
+from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
@@ -37,6 +38,7 @@ from .runtime import (
     PREFERENCE_CLEARABLE,
     SETTING_KEYS,
     STORES,
+    SYNC_GLOBS,
     GraphSettings,
     bind_params,
     build_graph,
@@ -52,9 +54,12 @@ from .runtime import (
     read_json,
     read_text,
     require_changes,
+    scan_folder,
     settings_from_env,
     store_kind,
     surfaced,
+    sync_files,
+    sync_glob,
 )
 from .schema import ContradictionMode, Schema, SchemaMode
 from .tiers import LADDERS, LEVELS
@@ -70,6 +75,7 @@ _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names di
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.sid, n.name LIMIT 5' --param ns=default
   Kuzu (one node table N, the record as JSON in doc):
     selfgraph query "MATCH (n:N {label: 'Entity', ns: \\$ns}) RETURN n.id, n.doc LIMIT 5" --param ns=default"""
+_READ_ONLY_HELP = "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -81,10 +87,10 @@ _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges w
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
 _LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
-_SYNC_GLOBS = ("**/*.md", "**/*.txt")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
-schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology"""
+schema export [--to neo4j|ossie]: print the active schema as a Neo4j graph schema or an Apache Ossie ontology
+schema suggest [--extend] [--min-count N] [--format selfgraph|neo4j]: suggest a schema from the stored types"""
 _USAGE_CODES = frozenset(
     {
         "invalid_argument",
@@ -229,6 +235,10 @@ async def _version(graph, args):
     return {"selfgraph": _installed_version()}
 
 
+async def _check_citations(graph, args):
+    return check_citations(read_text(args.answer), read_json(args.evidence))
+
+
 async def _schema(graph, args):
     if graph.schema is None:
         print(f"note: {_NO_SCHEMA}", file=sys.stderr)
@@ -248,6 +258,8 @@ async def _retrieve(graph, args):
         known_at=args.known_at,
         seeds=args.seeds,
         skip_hubs=args.skip_hubs,
+        numbered=args.numbered,
+        rerank=args.rerank,
     )
     return _Text(result.context) if args.context_only else result
 
@@ -412,6 +424,17 @@ async def _schema_export(graph, args):
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
 
 
+async def _schema_suggest(graph, args):
+    """Suggest a schema from the stored types, as SelfGraph or Neo4j graph schema JSON.
+
+    @param graph (SelfGraph): the graph.
+    @param args (argparse.Namespace): extend, min_count, and format.
+    @return (Schema | dict): the suggested schema, or its Neo4j rendering.
+    """
+    schema = await graph.suggest_schema(extend=args.extend, min_count=args.min_count)
+    return schema.to_neo4j_ontology() if args.format == "neo4j" else schema
+
+
 _WRITE_ERRORS = {
     errno.EEXIST: "file exists",
     errno.ENOTDIR: "not a directory",
@@ -474,65 +497,6 @@ def _seconds(value: str) -> float:
     return seconds
 
 
-def _glob(pattern: str) -> re.Pattern[str]:
-    """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
-
-    @param pattern (str): the glob, such as notes/?.txt.
-    @return (re.Pattern[str]): the pattern, for fullmatch.
-    """
-    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
-    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
-
-
-def _scan(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
-    """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
-
-    @param folder (Path): the folder.
-    @param globs (list[re.Pattern[str]]): the compiled globs.
-    @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
-    """
-    found: dict[str, tuple[int, int]] = {}
-    pending = [(folder, "")]
-    while pending:
-        directory, prefix = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                path = prefix + entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.startswith("."):
-                        pending.append((Path(entry.path), f"{path}/"))
-                elif entry.is_file() and any(glob.fullmatch(path) for glob in globs):
-                    try:
-                        stat = entry.stat()
-                    except OSError:
-                        continue
-                    found[path] = (stat.st_mtime_ns, stat.st_size)
-    return found
-
-
-def _source_text(folder: Path, path: str) -> tuple[str | None, str | None]:
-    """Read a file as UTF-8 text for sync.
-
-    @param folder (Path): the synced folder.
-    @param path (str): the file's relative path.
-    @return (tuple[str | None, str | None]): the text, or None with the reason the file is skipped.
-    """
-    try:
-        data = (folder / path).read_bytes()
-    except OSError:
-        return None, "it cannot be read"
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None, "it is not valid UTF-8 text"
-    if not text.strip():
-        return None, "it is empty"
-    if _unstorable(text):
-        return None, "it holds a NUL character"
-    return text, None
-
-
 async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: Collection[str]) -> SyncResult:
     """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
 
@@ -543,21 +507,16 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
     @param changed (Collection[str]): the files to read and sync.
     @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
     """
-    sources: dict[str, str | None] = {}
-    skipped: list[InsertWarning] = []
-    for path in sorted(paths):
-        text, reason = _source_text(folder, path) if path in changed else (None, None)
-        sources[path] = text
-        if reason is not None:
-            message = f"{path} was skipped: {reason}"
-            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
-    result = await graph.insert.sync(
-        sources,
+    result = await sync_files(
+        graph,
+        folder,
+        paths,
+        changed,
         remove_missing=args.remove_missing,
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
+        chunking=args.chunking,
     )
-    result.warnings[:0] = skipped
     return _inserted(result)
 
 
@@ -581,10 +540,10 @@ async def _watch(graph, args) -> AsyncIterator[str]:
     @return (AsyncIterator[str]): one line per source each sync added, updated, or removed.
     """
     folder = Path(args.directory)
-    globs = [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS]
+    globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
     seen: dict[str, tuple[int, int]] | None = None
     while True:
-        found = _scan(folder, globs)
+        found = scan_folder(folder, globs)
         changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
         gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
         if seen is None or changed or gone:
@@ -606,7 +565,7 @@ async def _sync(graph, args):
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
     if args.watch is None:
-        found = _scan(folder, [_glob(pattern) for pattern in args.glob or _SYNC_GLOBS])
+        found = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
         return await _sync_files(graph, args, folder, found, found.keys())
     async for line in _watch(graph, args):
         print(line, flush=True)
@@ -764,6 +723,20 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
     _add_contradiction(p)
 
 
+def _add_chunking(p: argparse.ArgumentParser) -> None:
+    """Add the --chunking flag of the commands that store source text.
+
+    @param p (argparse.ArgumentParser): the parser to add it to.
+    @return (None): nothing.
+    """
+    p.add_argument(
+        "--chunking",
+        default="tokens",
+        choices=CHUNKINGS,
+        help="how source text is chunked: tokens, or markdown to split on headings and keep each chunk's section",
+    )
+
+
 def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bool = False) -> None:
     """Add the connection flags; a subcommand gets them too, unlisted and without defaults, so they work after it.
 
@@ -849,8 +822,13 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="check the connection and create the store's indexes or constraints where the backend has them"
     ).set_defaults(func=_init)
     sub.add_parser("version", help="print the installed version").set_defaults(func=_version)
-    mcp_help = "run the MCP server over stdio; it honours the global options listed below"
-    mcp = sub.add_parser("mcp", help="run the MCP server over stdio", description=mcp_help)
+    mcp_help = "run the MCP server over stdio or streamable HTTP; it honours the global options listed below"
+    mcp = sub.add_parser("mcp", help="run the MCP server over stdio or streamable HTTP", description=mcp_help)
+    mcp.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="default stdio")
+    mcp.add_argument("--host", default="127.0.0.1", help="HTTP address to bind (default 127.0.0.1)")
+    mcp.add_argument("--port", default="8765", help="HTTP port (default 8765)")
+    mcp.add_argument("--token", help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (
@@ -880,6 +858,11 @@ def build_parser() -> argparse.ArgumentParser:
     se = sca.add_parser("export", help="print the active schema (--schema) as a Neo4j graph schema or Ossie ontology")
     se.add_argument("--to", dest="target", choices=["neo4j", "ossie"], default="neo4j", help="the target format")
     se.set_defaults(func=_schema_export)
+    ss = sca.add_parser("suggest", help="suggest a schema from the types, properties, and endpoints stored")
+    ss.add_argument("--extend", action="store_true", help="print only what the active schema (--schema) lacks")
+    ss.add_argument("--min-count", type=int, default=1, help="fewest items a type or property needs (default 1)")
+    ss.add_argument("--format", choices=["selfgraph", "neo4j"], default="selfgraph", help="the output format")
+    ss.set_defaults(func=_schema_suggest)
 
     sub.add_parser(
         "readiness", help="check the store is reachable and the namespace holds data, with counts and lint"
@@ -937,6 +920,7 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--entity", action="append", help="start from this entity id instead of a query (repeatable)")
     rt.add_argument("--strategy", choices=STRATEGIES, default=None, help="traversal order, or ppr for PageRank ranking")
     rt.add_argument("--seeds", choices=LADDERS["seeds"], default=None, help="seeding tier (default: the level's)")
+    rt.add_argument("--rerank", choices=LADDERS["rerank"], default=None, help="reranking tier (default: the level's)")
     rt.add_argument("--depth", type=int, default=3, help="traversal hops (default 3)")
     rt.add_argument("--k", type=int, default=20, help="seed count (default 20)")
     rt.add_argument("--max-nodes", type=int, default=200, help="entity cap (default 200)")
@@ -945,7 +929,12 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
     rt.add_argument("--skip-hubs", action="store_true", help="do not walk through entities with 50 or more relations")
     rt.add_argument("--context-only", action="store_true", help="print only the context text, not the JSON result")
+    rt.add_argument("--numbered", action="store_true", help="number each context record and list them in evidence")
     rt.set_defaults(func=_retrieve)
+    cc = sub.add_parser("check-citations", help="check an answer's [n] citations against retrieve --numbered evidence")
+    cc.add_argument("answer", metavar="ANSWER_FILE", help="the answer text file, or - for stdin")
+    cc.add_argument("--evidence", required=True, metavar="FILE", help="the JSON that retrieve --numbered printed")
+    cc.set_defaults(func=_check_citations)
 
     nb = sub.add_parser("neighbors", help="list the entities within --depth hops of an entity, nearest first")
     nb.add_argument("id")
@@ -1012,6 +1001,16 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
+    mr = mta.add_parser("rename-type", help="rename an entity or relation type; prints the plan unless --apply")
+    mr.add_argument("old", help="the type to rename")
+    mr.add_argument("new", help="the new type")
+    mr.add_argument("--relation", action="store_true", help="rename a relation type instead of an entity type")
+    mr.add_argument("--apply", action="store_true", help="rename what the plan lists")
+    mr.set_defaults(
+        func=lambda g, a: g.maintenance.rename_type(
+            a.old, a.new, kind="relation" if a.relation else "entity", dry_run=not a.apply
+        )
+    )
     mu = mta.add_parser("duplicate-entities", help="list groups of entities the default resolver would merge")
     mu.add_argument("--type", help="only entities of this type and the types it may merge with")
     mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
@@ -1036,6 +1035,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the text replaces --source-id's earlier versions: retire relations only they stated",
     )
+    _add_chunking(it)
     _add_call_overrides(it)
 
     async def insert_text(g, a):
@@ -1048,6 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
                 resolver=a.call_resolver,
                 contradiction=a.call_contradiction,
                 replace_source=a.replace_source,
+                chunking=a.chunking,
             )
         )
 
@@ -1105,10 +1106,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
     )
+    _add_chunking(sy)
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
 
-    code = sub.add_parser("code", help="index source code into the graph").add_subparsers(dest="action", required=True)
+    code = sub.add_parser("code", help="index source code into the graph, or follow its calls").add_subparsers(
+        dest="action", required=True
+    )
     ci = code.add_parser(
         "index",
         help="parse source files into files, declarations, module references, and call sites; unchanged "
@@ -1136,6 +1140,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
     )
     ci.set_defaults(func=_code_index)
+    cm = code.add_parser("impact", help="follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    cm.add_argument("id")
+    cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
+    cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")
+    cm.add_argument("--type", action="append", help="follow this relation type instead (repeatable)")
+    cm.add_argument("--limit", type=int, default=500, help="most entities to return (default 500)")
+    cm.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
+    cm.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
+    cm.set_defaults(
+        func=lambda g, a: g.code.impact(
+            a.id,
+            direction="out" if a.out else "in",
+            types=a.type,
+            max_depth=a.depth,
+            limit=a.limit,
+            as_of=a.as_of,
+            known_at=a.known_at,
+        )
+    )
+    hook_help = (
+        "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the "
+        "background with the global options given here"
+    )
+    hook = code.add_parser("hook", help="keep the code graph fresh on commit, merge, and checkout")
+    hi = hook.add_subparsers(dest="hook_action", required=True).add_parser(
+        "install", help="add or remove the git hooks", description=hook_help
+    )
+    hi.add_argument("directories", nargs="*", metavar="DIRECTORY", help="roots to index (default: this folder)")
+    hi.add_argument("--remove", action="store_true", help="remove the selfgraph lines, and each hook left empty")
+    _add_globals(hi, nested=True, listed=True)
+    hi.set_defaults(func=None)
 
     ent = sub.add_parser(
         "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
@@ -1525,6 +1560,21 @@ def _install(args: argparse.Namespace, settings: dict[str, str]) -> int:
     return 0
 
 
+def _code_hook(args: argparse.Namespace, settings: dict[str, str]) -> int:
+    """Add or remove the git hooks that index code on commit, merge, and checkout, and print one line per hook.
+
+    @param args (argparse.Namespace): the parsed code hook install command.
+    @param settings (dict[str, str]): the settings given as flags that the store does not ignore.
+    @return (int): the process exit code.
+    """
+    command, server_args = server_command()
+    changes = plan_hooks(args.directories, remove=args.remove, command=[command, *server_args[:-1]], settings=settings)
+    lines = apply_hooks(changes)
+    if lines:
+        print("\n".join(lines), flush=True)
+    return 0
+
+
 async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSettings) -> int:
     """Run a command showing the library's warnings and progress (such as 'extracting chunk 3/12') on stderr.
 
@@ -1537,7 +1587,7 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
-        if args.command == "version":
+        if args.command in ("version", "check-citations"):
             return await dispatch(None, args)
         graph = build_graph(settings)
         try:
@@ -1581,12 +1631,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = check_settings(settings)
         if args.command == "mcp":
-            from .mcp.server import run_stdio
+            from .mcp.server import run_http, run_stdio
 
-            run_stdio(settings)
+            if args.transport == "http":
+                run_http(settings, host=args.host, port=args.port, token=args.token)
+            else:
+                run_stdio(settings)
             return 0
+        given = {key: v for key, v in flags.items() if v is not None and key not in ignored}
         if args.command == "install":
-            return _install(args, {key: v for key, v in flags.items() if v is not None and key not in ignored})
+            return _install(args, given)
+        if args.command == "code" and args.action == "hook":
+            return _code_hook(args, given)
         return asyncio.run(_run_with_diagnostics(args, settings))
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

@@ -106,6 +106,7 @@ function suite(spec: StoreSpec): void {
       contradiction: "warn",
       seeds: "synonyms",
       traversal: "bfs",
+      rerank: "off",
     });
     const light = open({ level: "light" }).tiers;
     expect([light.extraction, light.resolution, light.seeds]).toEqual(["regex", "exact", "bm25"]);
@@ -161,7 +162,7 @@ function suite(spec: StoreSpec): void {
     expect(Object.keys(text.tiers)).toEqual(["extraction", "resolution", "contradiction"]);
     expect((await g.insert.text("Ann works at Acme.")).tiers.extraction).toBe("regex");
     const found = await light.retrieve("Ann");
-    expect(found.tiers).toEqual({ seeds: "bm25", traversal: "bfs" });
+    expect(found.tiers).toEqual({ seeds: "bm25", traversal: "bfs", rerank: "off" });
     expect((await light.retrieve("Ann", { strategy: "ppr" })).tiers.traversal).toBe("ppr");
     const custom = open({ extractor: { extract: async () => ({ entities: [BOB] }) } });
     expect((await custom.insert.text("Bob")).tiers.extraction).toBe("custom");
@@ -672,8 +673,10 @@ describe("tiers over the CLI, MCP, and settings", () => {
     const flags = ["--store", "kuzu", "--uri", tempKuzu("selfgraph-tiers-cli-"), "--namespace", "tier"];
     const cli = (...args: string[]) => runCli([...flags, ...args], { env });
     expect(cli("entity", "create", "--name", "Acme", "--type", "Company").code).toBe(0);
-    const found = cli("retrieve", "Acme", "--seeds", "bm25").out as { tiers: Record<string, string> };
-    expect(found.tiers).toEqual({ seeds: "bm25", traversal: "bfs" });
+    const found = cli("retrieve", "Acme", "--seeds", "bm25", "--rerank", "lexical").out as {
+      tiers: Record<string, string>;
+    };
+    expect(found.tiers).toEqual({ seeds: "bm25", traversal: "bfs", rerank: "lexical" });
     const capped = cli("--level", "max", "--max-tier", "bogus", "init");
     expect(capped.code).toBe(2);
     expect(capped.err).toContain("--max-tier");
@@ -691,8 +694,9 @@ describe("tiers over the CLI, MCP, and settings", () => {
 
     await configureMcp(settings({ level: "light" }));
     expect((await callTool("create_entity", { name: "Acme", type: "Company" })).isError).toBe(false);
-    const retrieved = await callTool("retrieve", { query: "Acme" });
-    expect((retrieved.result as { tiers: Record<string, string> }).tiers).toEqual({ seeds: "bm25", traversal: "bfs" });
+    const retrieved = await callTool("retrieve", { query: "Acme", rerank: "lexical" });
+    const tiers = (retrieved.result as { tiers: Record<string, string> }).tiers;
+    expect(tiers).toEqual({ seeds: "bm25", traversal: "bfs", rerank: "lexical" });
     const seeded = await callTool("retrieve", { query: "Acme", seeds: "vector" });
     expect(seeded.isError).toBe(true);
   });

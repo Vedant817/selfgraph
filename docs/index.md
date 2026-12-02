@@ -22,6 +22,7 @@ Relations and preferences keep their version history.
 | [Retrieval](retrieval.md) | `retrieve`, how it seeds and traverses, `neighbors` and `find_path`, raw Cypher, and Obsidian and facts export. |
 | [Answering safely](trust.md) | Readiness, answerability, hubs, and certified facts, for agents. |
 | [Maintenance](maintenance.md) | Relevance decay, pruning, and merging duplicate relations. |
+| [Tracing](tracing.md) | OpenTelemetry spans for inserts, retrieval, code indexing, and LLM calls. |
 | [Backends](backends.md) | The built-in stores and how to add your own. |
 | [CLI](cli.md) | The `selfgraph` command. |
 | [MCP](mcp.md) | The Model Context Protocol server. |

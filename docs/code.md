@@ -5,7 +5,8 @@ references, call sites, and HTTP endpoints, links each call, import, and base ty
 whose target it can settle, and writes it through the normal insert path. Every
 fact carries evidence that quotes the lines it came from, so an answer can cite a
 file and a line. Read the graph back with the usual tools: `retrieve`,
-`neighbors`, `find_path`, `entities`, `relations`, and raw Cypher.
+`neighbors`, `find_path`, `entities`, `relations`, and raw Cypher, and follow
+calls transitively with [`graph.code.impact`](#impact).
 
 The indexer reads files and nothing else. It never runs the project, installs its
 dependencies, starts a language server, or runs a build.
@@ -62,6 +63,7 @@ namespace.
 | Scala | `scala` | `.scala` `.sc` | classes, objects, traits, enums, types, functions | `import` | calls |
 | Elixir | `elixir` | `.ex` `.exs` | `defmodule`, `def`, `defp`, `defmacro` | `alias`, `import`, `require`, `use` | calls |
 | Solidity | `solidity` | `.sol` | contracts, libraries, interfaces, structs, enums, user types, functions, modifiers | `import` | calls |
+| Julia | `julia` | `.jl` | modules, functions in long and short form (`f(x) = ...`), macros, structs, mutable structs, abstract types | `using`, `import`, `include("file.jl")` | calls, broadcast calls, macro calls |
 
 Swift (`.swift`), Dart (`.dart`), R (`.r`), and SQL (`.sql`) are recognized but
 not parsed yet: no grammar for them is published at one version on both PyPI and
@@ -97,8 +99,10 @@ what the parser recovered, and each error line is reported as a notice.
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
-that type: `func (s *Store) Read()` is `Store.Read`. Lines and columns count
-from 1, and columns count characters. JavaScript and TypeScript share the module
+that type: `func (s *Store) Read()` is `Store.Read`. A Julia method of another
+module's function keeps its qualifier, so `Base.show(io, c) = ...` is named
+`Base.show`, and a Julia macro is named as it is called, `@twice`. Lines and
+columns count from 1, and columns count characters. JavaScript and TypeScript share the module
 language `javascript`, and C and C++ share `c`.
 
 ## Resolution
@@ -153,29 +157,69 @@ Other languages find imported files their own way. Go reads the module path in
 `crate::`, `self::`, and `super::` from the crate root and `mod.rs` files, and
 the package name in `Cargo.toml`. Java, Kotlin, and PHP map a package or
 namespace to folders, and C, C++, Ruby, Shell, Lua, and Solidity look next to
-the file and at each root. In TypeScript and JavaScript, `paths` and `baseUrl` in
-a `tsconfig.json` or `jsconfig.json` map aliases such as `@lib/*`, and the `name`
-in a `package.json` maps that package to its `source`, `module`, or `main` file,
-so roots indexed together resolve across each other. These project files are
+the file and at each root. A Julia `include("file.jl")` names the file next to
+the including file, while `using` and `import` name modules, not files. In
+TypeScript and JavaScript, `paths` and `baseUrl` in a `tsconfig.json` or
+`jsconfig.json` map aliases such as `@lib/*`, and the `name` in a
+`package.json` maps that package to its `source`, `module`, or `main` file, so
+roots indexed together resolve across each other. These project files are
 read only at the top of each root, and never run.
 
 A plain name that no enclosing scope or import binds is looked up in the
 language's package, with `resolution` `scope`:
 
 - Go, Java, C#, Kotlin, and Scala: the files in the same directory.
-- C, C++, Ruby, Shell, and Solidity: first the files a file includes or requires,
-  directly or through others, nearest first.
-- C, C++, Ruby, and PHP: then the whole root. The name resolves only when exactly
-  one file of the same language in the same root declares it at its top level;
-  two definitions leave the call a call site. A C or C++ `static` function is
-  never visible from another file, and a definition in another root is never
-  used. C and C++ do not see each other this way, and `.h` headers count as C.
+- C, C++, Ruby, Shell, Solidity, and Julia: first the files a file includes or
+  requires, directly or through others, nearest first.
+- C, C++, Ruby, PHP, and Julia: then the whole root. The name resolves only
+  when exactly one file of the same language in the same root declares it at its
+  top level; two definitions leave the call a call site. A Julia `module` block
+  does not open a scope, so the functions in it count as top level. A C or C++
+  `static` function is never visible from another file, and a definition in
+  another root is never used. C and C++ do not see each other this way, and `.h`
+  headers count as C.
 
 A call on another call's result, such as `make().render()` or
 `super().__init__()`, resolves through the type the inner call returns, with
 `member`. A Lua module that returns a table, as in `local M = {}` and
 `return M`, exposes the functions defined on it, so `util.helper()` after
 `local util = require("util")` reaches `M.helper`.
+
+## Impact
+
+`graph.code.impact` follows `CALLS` and `CONSTRUCTS` from a code entity to a
+fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
+it lists everything that reaches the entity, which is what a change to it can
+break, and with `"out"` everything it reaches.
+
+```python
+callers = await graph.code.impact("function:src/app/models.py:format_name")
+for hit in callers.reached:
+    print(hit.distance, hit.entity.id, hit.via.from_entity)
+```
+
+```ts
+const callees = await graph.code.impact("function:src/app/main.py:main", { direction: "out", max_depth: 3 });
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `direction` | `"in"` | `"in"` for what reaches the entity, `"out"` for what it reaches. |
+| `types` | `CALLS`, `CONSTRUCTS` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
+| `max_depth` | none | The most hops. Without it the walk goes on until nothing new is reached. |
+| `limit` | 500 | The most entities to return. `truncated` is true when more were reachable. |
+| `as_of`, `known_at` | now | Walk the relations valid then, or only what the graph held then, as `neighbors` does. |
+
+The result has `start`, `reached`, and `truncated`. Each entry in `reached` is
+`{entity, distance, via}`: `distance` counts hops from the start, and `via` is
+the relation that first reached the entity, the lowest relation id among those
+from the level before. The walk is breadth first, so entries come nearest
+first, then by id, and the same graph always gives the same result. It reads
+one batched adjacency per hop and stops once `limit` entities are reached, and
+skips deleted entities. A missing start raises `NotFoundError`.
+
+From the CLI, run `selfgraph code impact ID`, with `--out` for callees
+([CLI](cli.md#code-impact)). The MCP tool is the read-only `code_impact`.
 
 ## Endpoints
 
@@ -307,7 +351,9 @@ and `as_of` still show the old code. Pass `remove_missing=False` to index part o
 a codebase, such as one language, without retiring the rest.
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
-a file changes ([CLI](cli.md#code-index)). The MCP `index_code` tool runs the same
+a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
+writes git hooks that index again after each commit, merge, and checkout
+([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
 index on directories inside the server's working directory ([MCP](mcp.md#indexing-code)).
 
 ## Several roots
@@ -362,6 +408,7 @@ graph, which a conformance test checks on `tests/fixtures/code`.
 | Scala | `tree-sitter-scala` | `tree-sitter-scala` | 0.24.0 |
 | Elixir | `tree-sitter-elixir` | `tree-sitter-elixir` | 0.3.5 |
 | Solidity | `tree-sitter-solidity` | `tree-sitter-solidity` | 1.2.13 |
+| Julia | `tree-sitter-julia` | `tree-sitter-julia` | 0.23.1 |
 
 `tree-sitter-php` publishes wheels only, with no source distribution, so
 `selfgraph[code]` installs only where a wheel exists for the platform.

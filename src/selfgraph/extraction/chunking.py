@@ -1,19 +1,27 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .._ops import _require_int
 from ..errors import ValidationError, error_reason
 
-__all__ = ["Chunk", "chunk_text", "count_tokens"]
+__all__ = ["CHUNKINGS", "Chunk", "Chunking", "chunk_markdown", "chunk_text", "count_tokens"]
+
+Chunking = Literal["tokens", "markdown"]
+CHUNKINGS: tuple[Chunking, ...] = ("tokens", "markdown")
 
 _log = logging.getLogger("selfgraph")
 
 _ENCODER = None
 _ENCODER_READY = False
 _AS_SPACE = str.maketrans("\x85\ufeff", "  ")
+_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*", re.S)
+_CLOSING = re.compile(r"(?:^|[ \t]+)#+$")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_FENCE_END = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
 
 
 def _encoder():
@@ -87,6 +95,7 @@ class Chunk:
     text: str
     start_offset: int
     end_offset: int
+    section: str | None = None
 
 
 def _require_count(field: str, value: object, *, minimum: int) -> None:
@@ -103,6 +112,81 @@ def _require_count(field: str, value: object, *, minimum: int) -> None:
         raise ValidationError(f"{field} must be at least {minimum}, got {count}")
 
 
+def _sizes(max_tokens: int, overlap_tokens: int | None) -> tuple[int, int]:
+    """Validate the chunk size and overlap, defaulting the overlap to min(64, max_tokens // 4).
+
+    @param max_tokens (int): the maximum tokens per chunk.
+    @param overlap_tokens (int | None): the token overlap, or None for the default.
+    @return (tuple[int, int]): the size and the overlap.
+    """
+    _require_count("max_tokens", max_tokens, minimum=1)
+    size = int(max_tokens)
+    if overlap_tokens is None:
+        overlap_tokens = min(64, size // 4)
+    _require_count("overlap_tokens", overlap_tokens, minimum=0)
+    overlap = int(overlap_tokens)
+    if overlap >= size:
+        raise ValidationError(f"overlap_tokens ({overlap}) must be smaller than max_tokens ({size})")
+    return size, overlap
+
+
+def require_chunking(chunking: object) -> None:
+    """Validate a chunking mode.
+
+    @param chunking (object): the mode to check.
+    @return (None): nothing; raises ValidationError for anything but "tokens" or "markdown".
+    """
+    if chunking not in CHUNKINGS:
+        raise ValidationError(f"chunking must be one of {', '.join(CHUNKINGS)}, got {chunking!r}", field="chunking")
+
+
+def chunk_by(text: str, chunking: Chunking) -> list[Chunk]:
+    """Split text with the default sizes of a chunking mode.
+
+    @param text (str): the text to split.
+    @param chunking (Chunking): "tokens" for chunk_text, or "markdown" for chunk_markdown.
+    @return (list[Chunk]): the chunks, in order.
+    """
+    return chunk_markdown(text) if chunking == "markdown" else chunk_text(text)
+
+
+def chunk_markdown(text: str, *, max_tokens: int = 512, overlap_tokens: int | None = None) -> list[Chunk]:
+    """Split markdown on ATX headings outside fenced code, then chunk each section as chunk_text does.
+
+    @param text (str): the markdown to split.
+    @param max_tokens (int): the maximum tokens per chunk, at least 1.
+    @param overlap_tokens (int | None): the token overlap within a section, or None for min(64, max_tokens // 4).
+    @return (list[Chunk]): the chunks, in order, none spanning two sections, each with its heading path joined
+        with " > " as section ("" before the first heading); a section with nothing under its heading has none.
+    """
+    size, overlap = _sizes(max_tokens, overlap_tokens)
+    sections: list[tuple[int, int, str]] = [(0, 0, "")]
+    path: list[tuple[int, str]] = []
+    fence = ""
+    offset = 0
+    for line in text.split("\n"):
+        row = line.removesuffix("\r")
+        if fence:
+            close = _FENCE_END.fullmatch(row)
+            fence = "" if close and close.group(1).startswith(fence) else fence
+        elif mark := _FENCE.match(row):
+            fence = mark.group(1)
+        elif heading := _HEADING.fullmatch(row):
+            level = len(heading.group(1))
+            path = [(depth, title) for depth, title in path if depth < level]
+            path.append((level, _CLOSING.sub("", heading.group(2) or "").strip(" \t")))
+            sections.append((offset, offset + len(line) + 1, " > ".join(title for _, title in path if title)))
+        offset += len(line) + 1
+    chunks: list[Chunk] = []
+    for (start, body, section), (end, *_) in zip(sections, [*sections[1:], (len(text),)], strict=True):
+        if not text[body:end].strip():
+            continue
+        for piece in chunk_text(text[start:end], max_tokens=size, overlap_tokens=overlap):
+            shift = {"start_offset": start + piece.start_offset, "end_offset": start + piece.end_offset}
+            chunks.append(Chunk(index=len(chunks), text=piece.text, section=section, **shift))
+    return chunks
+
+
 def chunk_text(text: str, *, max_tokens: int = 512, overlap_tokens: int | None = None) -> list[Chunk]:
     """Split text into overlapping chunks sized by tokens, falling back to characters cut on whitespace.
 
@@ -112,14 +196,7 @@ def chunk_text(text: str, *, max_tokens: int = 512, overlap_tokens: int | None =
         None for min(64, max_tokens // 4).
     @return (list[Chunk]): the chunks, in order.
     """
-    _require_count("max_tokens", max_tokens, minimum=1)
-    max_tokens = int(max_tokens)
-    if overlap_tokens is None:
-        overlap_tokens = min(64, max_tokens // 4)
-    _require_count("overlap_tokens", overlap_tokens, minimum=0)
-    overlap_tokens = int(overlap_tokens)
-    if overlap_tokens >= max_tokens:
-        raise ValidationError(f"overlap_tokens ({overlap_tokens}) must be smaller than max_tokens ({max_tokens})")
+    max_tokens, overlap_tokens = _sizes(max_tokens, overlap_tokens)
     if not text.strip():
         return []
 

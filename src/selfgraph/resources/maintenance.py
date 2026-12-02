@@ -7,6 +7,7 @@ from typing import Any
 
 from .. import _maintenance as _m
 from .. import _ops, resolution
+from .. import ids as _ids
 from .._serde import aware, json_iso, to_iso
 from .._serde import now as _now
 from ..errors import DECAY_HINT, ValidationError
@@ -18,11 +19,13 @@ from ..models import (
     DeleteResult,
     DuplicateEntityGroup,
     Entity,
+    InsertWarning,
     PruneResult,
     Relation,
+    RenameTypeResult,
     check_options,
 )
-from ..schema import canonical_entity_type, canonical_relation_type
+from ..schema import _relation_index, canonical_entity_type, canonical_relation_type
 from ._common import Resource
 
 __all__ = ["Maintenance"]
@@ -343,3 +346,54 @@ class Maintenance(Resource):
             limit=int(limit),
             schema=self._c.schema,
         )
+
+    async def rename_type(
+        self, old: str, new: str, *, kind: str = "entity", dry_run: bool = True, **options: Any
+    ) -> RenameTypeResult:
+        """Rename an entity or relation type across stored data, moving what has it to the new type and id.
+
+        Every entity of type old, ignoring letter case and placeholders included, takes type new and the id
+        new:<name part>. Its relations move with every version, relation, preference, and decision ids derived from it
+        are derived again, and its evidence, profile, decision links, and the merge records it survived follow. With
+        kind="relation", every version of every relation of type old takes type new, its id derived again when it was
+        derived, with its evidence, decision steps, and retirements. A new id that is already stored is a conflict: a
+        dry run lists it, and an apply raises ConflictError before writing. With a schema, a type it does not declare
+        gives an unknown_entity_type or unknown_relation_type warning, or fails in strict mode.
+
+        @param old (str): the type to rename.
+        @param new (str): the new type; with a schema, an alias becomes its type name.
+        @param kind (str): "entity" or "relation".
+        @param dry_run (bool): count what would move without moving it; True by default.
+        @return (RenameTypeResult): the entities, relations, preferences, and decisions that move, the conflicting
+            ids, and schema warnings.
+        """
+        check_options("maintenance.renameType", options, ["kind", "dry_run"])
+        _ops._require_text("old type", old)
+        _ops._require_text("new type", new)
+        _ops._require_choice("kind", kind, frozenset({"entity", "relation"}))
+        _ops._require_bool("dry_run", dry_run)
+        schema = self._c.schema
+        if kind == "entity":
+            new = canonical_entity_type(_ops._clean_text(new), schema)
+            _ops._validate_entity_identity(_ids.entity_id(new, new), new, new)
+            declared = schema is None or new in {t.name for t in schema.entities}
+            rename = _m.rename_entity_type
+        else:
+            new = normalize_rel_type(canonical_relation_type(_ops._clean_text(new), schema))
+            _ops._reject_reserved_rel_type(new, new)
+            declared = schema is None or new in _relation_index(schema)
+            rename = _m.rename_relation_type
+        warnings = []
+        if not declared and self._c._schema_mode != "off":
+            message = f"{kind} type {new!r} is not in the schema"
+            if self._c._schema_mode == "strict":
+                raise ValidationError(message, code="schema_violation", field="new")
+            warnings.append(InsertWarning(code=f"unknown_{kind}_type", message=message))
+        if dry_run:
+            result = await rename(await self._c._reader(), self._c.namespace, old, new, False)
+        else:
+            result = await self._c._write(rename, old, new, True)
+            moved = (result.relations, "relations") if kind == "relation" else (result.entities, "entities")
+            _log.info("renamed %d %s of type %r to %r in namespace %r", *moved, old, new, self._c.namespace)
+        result.warnings = warnings
+        return result

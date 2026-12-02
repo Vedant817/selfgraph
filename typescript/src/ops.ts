@@ -179,7 +179,7 @@ export function rejectReservedRelType(rtype: string, given: string): void {
  * @param kind (string): the object kind, for the message.
  * @param oid (string): the id.
  */
-function requireIdSize(kind: string, oid: string): void {
+export function requireIdSize(kind: string, oid: string): void {
   const size = utf8(oid).length;
   if (size > MAX_ID_BYTES) {
     throw new ValidationError(`${kind} id is too long (${size} bytes); keep ids under ${MAX_ID_BYTES} bytes`);
@@ -298,7 +298,18 @@ function requireClear(
   return new Set(clear);
 }
 
-function requireChoice<T extends string>(field: string, value: unknown, choices: readonly T[]): asserts value is T {
+/**
+ * Validate a value is one of the allowed strings.
+ *
+ * @param field (string): the field name for the error message.
+ * @param value (unknown): the value to check.
+ * @param choices (readonly T[]): the allowed values, sorted.
+ */
+export function requireChoice<T extends string>(
+  field: string,
+  value: unknown,
+  choices: readonly T[],
+): asserts value is T {
   if (typeof value !== "string" || !(choices as readonly string[]).includes(value)) {
     throw new ValidationError(`${field} must be one of ${pyRepr(choices)}, got ${pyRepr(value)}`);
   }
@@ -1084,7 +1095,15 @@ export async function preserveEntityWrites(
   }
 }
 
-async function lockNodes(runner: Runner, ns: string, label: string, ids: readonly string[]): Promise<void> {
+/**
+ * Acquire all supplied locks before any dependent reads.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param label (string): the node label.
+ * @param ids (readonly string[]): the ids, in acquisition order.
+ */
+export async function lockNodes(runner: Runner, ns: string, label: string, ids: readonly string[]): Promise<void> {
   if (ids.length > 1 && runner.lockNodes) {
     await runner.lockNodes(ns, label, ids);
   } else {
@@ -1721,7 +1740,7 @@ export async function edgesAt(
  * @param page (number): the rows to read per call.
  * @return (EdgeRow[]): the edge rows, in store order.
  */
-function allEdges(
+export function allEdges(
   runner: Runner,
   ns: string,
   filter: Omit<MatchEdgesOptions, "skip" | "limit">,
@@ -3143,20 +3162,19 @@ export async function resettleEndpoints(
 }
 
 /**
- * Re-point the relations some deleted duplicates had retired to the survivor they were folded into, in place.
+ * Re-point the relations some deleted relations had retired to the ids those relations moved to, in place.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param deleted (readonly EdgeRow[]): the edge rows of the deleted duplicates, each with its id, type, and endpoints.
- * @param survivor (string): the relation id the duplicates were folded into.
+ * @param deleted (readonly EdgeRow[]): the edge rows of the deleted relations, each with its id, type, and endpoints.
+ * @param moved (ReadonlyMap<string, string>): each deleted relation id to the id it moved to.
  */
 export async function repointRetired(
   runner: Runner,
   ns: string,
   deleted: readonly EdgeRow[],
-  survivor: string,
+  moved: ReadonlyMap<string, string>,
 ): Promise<void> {
-  const gone = new Set(deleted.map((e) => idOf(e.props)));
   const found = new Map<string, EdgeRow>();
   for (const [side, end] of [
     ["from_in", "from_id"],
@@ -3170,8 +3188,13 @@ export async function repointRetired(
   const rows: EdgeWrite[] = [...found]
     .sort((a, b) => comparePy(a[0], b[0]))
     .map(([, e]) => e)
-    .filter((e) => !gone.has(idOf(e.props)) && !e.props.is_current && gone.has(e.props.invalidated_by as string))
-    .map((e) => [e.type, e.from_id, e.to_id, { ...e.props, invalidated_by: survivor }]);
+    .filter((e) => !moved.has(idOf(e.props)) && !e.props.is_current && moved.has(e.props.invalidated_by as string))
+    .map((e) => [
+      e.type,
+      e.from_id,
+      e.to_id,
+      { ...e.props, invalidated_by: moved.get(e.props.invalidated_by as string)! },
+    ]);
   precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
   if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
 }
@@ -4333,7 +4356,16 @@ export async function deleteRelation(
   };
 }
 
-async function ensureProfile(runner: Runner, ns: string, subjectId: string, createdAt: Date): Promise<string> {
+/**
+ * Create an entity's profile node and its link once, returning the profile id.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param subjectId (string): the subject entity id.
+ * @param createdAt (Date): the timestamp of a new profile.
+ * @return (string): the profile id.
+ */
+export async function ensureProfile(runner: Runner, ns: string, subjectId: string, createdAt: Date): Promise<string> {
   const pid = ids.profileId(subjectId);
   if (await runner.nodeExists(ns, L_PROFILE, pid)) return pid;
   if (!(await runner.nodeExists(ns, L_ENTITY, subjectId))) {
@@ -4952,6 +4984,7 @@ export interface UpsertTraceArgs {
   event_time: Date | null;
   created_at: Date;
   create?: boolean;
+  updated_at?: Date | null;
 }
 
 /**
@@ -4998,7 +5031,7 @@ async function stepLinksIntact(runner: Runner, ns: string, trace: DecisionTrace)
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param args (UpsertTraceArgs): the trace fields, ordered step relation ids, timestamp, and create, which throws ConflictError after every input is checked when the trace already exists.
+ * @param args (UpsertTraceArgs): the trace fields, ordered step relation ids, timestamp, the update time to store (default the timestamp), and create, which throws ConflictError after every input is checked when the trace already exists.
  * @return (DecisionTrace): the stored trace.
  */
 export async function upsertTrace(runner: Runner, ns: string, given: UpsertTraceArgs): Promise<DecisionTrace> {
@@ -5054,7 +5087,7 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
     alternative_entities: alternatives,
     event_time: args.event_time,
     created_at: existing !== null ? existing.created_at : args.created_at,
-    updated_at: args.created_at,
+    updated_at: args.updated_at ?? args.created_at,
   });
   precheckNodes(runner, ns, L_TRACE, [[tid, props]]);
   const keepSteps =
