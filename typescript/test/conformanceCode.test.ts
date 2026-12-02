@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { live, PY, py, ts } from "./conformance/helpers.js";
-import { codeGraph, ENDPOINTS_FIXTURE, RESOLVE_FIXTURE } from "./conformance/ts_side.js";
+import { codeGraph, codeRemoteGraph, ENDPOINTS_FIXTURE, RESOLVE_FIXTURE } from "./conformance/ts_side.js";
 import { uniqueNs } from "./helpers.js";
 
 describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
+  it.skipIf(!live.get("kuzu"))("kuzu: remote code ids, results and evidence match in both languages", async () => {
+    const fromTs = await ts("kuzu", uniqueNs("conf_remote_ts"), codeRemoteGraph);
+    expect(fromTs).toEqual(py("code_remote", "kuzu", uniqueNs("conf_remote_py")));
+  });
+
   it.skipIf(!live.get("kuzu"))(
     "kuzu: both languages link routes to their handlers and client calls alike",
     async () => {

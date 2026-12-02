@@ -1,4 +1,5 @@
 import { deepStrictEqual, strictEqual } from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   mkdirSync,
@@ -12,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
 import { exitCodeFor, kv } from "../../src/cli.js";
@@ -21,6 +22,7 @@ import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
 import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
+import { checkedSource, remoteName } from "../../src/code/remote.js";
 import { resolve } from "../../src/code/resolve.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
@@ -1265,6 +1267,13 @@ const CODE_WALK_LIMITS: unknown[] = [
  * @return (Promise<Record<string, unknown>>): the walked files, skips, notices and counts, and each bad or tight limit's error fields.
  */
 export async function codeWalk(): Promise<Record<string, unknown>> {
+  let boundary: unknown;
+  try {
+    checkedSource("file:///");
+  } catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    boundary = [error.code, error.field, error.message];
+  }
   const base = mkdtempSync(join(tmpdir(), "sg-conf-walk-"));
   const root = join(base, "proj");
   const run = async (limits: unknown, languages: string[] | null = null, patterns: string[] = []) => {
@@ -1292,6 +1301,14 @@ export async function codeWalk(): Promise<Record<string, unknown>> {
     const errors = [];
     for (const limits of CODE_WALK_LIMITS) errors.push(await error(limits));
     return {
+      source_boundary: boundary,
+      remote_names: [
+        "./local",
+        "https://example.test/org/sample.git",
+        "ssh://git@example.test/org/sample.git",
+        "git@example.test:org/sample.git",
+        "file:///tmp/sample.git",
+      ].map(remoteName),
       files: out.files.map((f) => [f.root, f.path, f.source_id, f.language, f.text]),
       skipped: out.skipped,
       notices: out.notices,
@@ -1491,6 +1508,31 @@ export async function codeGraph(graph: SelfGraph, fixture = CODE_FIXTURE): Promi
     entities: entities.map((e) => [e.id, e.type, e.name, e.aliases, e.properties]),
     relations: rows,
   };
+}
+
+/**
+ * Index a shallow remote fixture in both SDKs.
+ *
+ * @param graph (SelfGraph): a fresh graph.
+ * @return (Promise<unknown>): the graph and run results.
+ */
+export async function codeRemoteGraph(graph: SelfGraph): Promise<unknown> {
+  const temp = mkdtempSync(join(process.cwd(), ".sg-conf-remote-"));
+  try {
+    const root = join(temp, "sample.git");
+    mkdirSync(root);
+    writeFileSync(join(root, "app.py"), "def run():\n    return 1\n");
+    for (const args of [
+      ["init", "-b", "main"],
+      ["add", "."],
+      ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "First"],
+    ]) {
+      execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+    }
+    return await codeGraph(graph, pathToFileURL(root).href);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 const PINNED_UNICODE_TEXTS = [

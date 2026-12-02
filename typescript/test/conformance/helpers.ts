@@ -26,6 +26,7 @@ export function py(
     | "code_facts"
     | "code"
     | "code_resolve"
+    | "code_remote"
     | "code_endpoints"
     | "pinned_unicode"
     | "kuzu_statements"

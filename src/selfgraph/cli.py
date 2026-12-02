@@ -19,6 +19,7 @@ from ._diff import timeline_view
 from ._install import AGENTS, apply_changes, apply_hooks, plan_hooks, plan_install, server_command
 from .citations import check_citations
 from .code._files import SKIPPED_NAMES
+from .code._remote import remote_name
 from .errors import (
     WARNING_HINTS,
     NotFoundError,
@@ -583,6 +584,7 @@ def _code_options(args) -> dict[str, Any]:
         "ignore": args.ignore,
         "limits": {key: value for key, value in limits.items() if value is not None} or None,
         "remove_missing": not args.keep_missing,
+        "ref": args.ref,
     }
 
 
@@ -634,6 +636,8 @@ async def _code_index(graph, args):
     @param args (argparse.Namespace): the parsed code index command.
     @return (CodeIndexResult | None): the result, or None with --watch.
     """
+    if args.watch is not None and any(remote_name(root) is not None for root in args.directories):
+        raise ValidationError("watch requires local code roots", field="watch")
     if args.watch is None:
         return _inserted(await graph.code.index(args.directories, **_code_options(args)))
     async for line in _code_watch(graph, args):
@@ -1141,6 +1145,7 @@ def build_parser() -> argparse.ArgumentParser:
         "files cost no write",
     )
     ci.add_argument("directories", nargs="+", metavar="DIRECTORY", help="one root, or up to eight that form one graph")
+    ci.add_argument("--ref", help="branch, tag or commit for remote roots")
     ci.add_argument("--language", action="append", metavar="LANGUAGE", help="index only this language id (repeatable)")
     ci.add_argument(
         "--ignore", action="append", metavar="PATTERN", help="extra ignore pattern in .gitignore syntax (repeatable)"

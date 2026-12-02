@@ -1112,6 +1112,8 @@ def code_walk():
     import shutil
     import tempfile
 
+    from selfgraph.code._remote import checked_source, remote_name
+
     def run(limits, languages=None, patterns=()):
         real, prefixes = check_roots([root])
         options = {"languages": languages, "patterns": list(patterns), "limits": check_limits(limits)}
@@ -1124,6 +1126,10 @@ def code_walk():
             return [exc.code, exc.field, str(exc)]
         return None
 
+    try:
+        checked_source("file:///")
+    except ValidationError as exc:
+        boundary = [exc.code, exc.field, str(exc)]
     base = tempfile.mkdtemp(prefix="sg-conf-walk-")
     try:
         root = os.path.join(base, "proj")
@@ -1137,6 +1143,17 @@ def code_walk():
         os.symlink(os.path.join(root, "pkg"), os.path.join(root, "linkdir"))
         out = run({"file_bytes": 100}, ["python", "typescript", "go", "swift"], ["deep/"])
         return {
+            "source_boundary": boundary,
+            "remote_names": [
+                remote_name(root)
+                for root in [
+                    "./local",
+                    "https://example.test/org/sample.git",
+                    "ssh://git@example.test/org/sample.git",
+                    "git@example.test:org/sample.git",
+                    "file:///tmp/sample.git",
+                ]
+            ],
             "files": [[f.root, f.path, f.source_id, f.language, f.text] for f in out.files],
             "skipped": [skip.model_dump() for skip in out.skipped],
             "notices": [notice.model_dump() for notice in out.notices],
@@ -1319,6 +1336,28 @@ async def code_graph(graph, fixture=CODE_FIXTURE):
         "entities": [[e.id, e.type, e.name, e.aliases, e.properties] for e in entities],
         "relations": rows,
     }
+
+
+async def code_remote_graph(graph):
+    """Index a shallow remote fixture in both SDKs.
+
+    @param graph (SelfGraph): a fresh graph.
+    @return (dict): the graph and run results.
+    """
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix=".sg-conf-remote-", dir=os.getcwd()) as temp:
+        root = Path(temp) / "sample.git"
+        root.mkdir()
+        (root / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        for args in [
+            ["init", "-b", "main"],
+            ["add", "."],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "First"],
+        ]:
+            subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+        return await code_graph(graph, root.as_uri())
 
 
 PINNED_UNICODE_TEXTS = [
@@ -5085,6 +5124,8 @@ async def main():
             result = await unmerge(graph)
         elif cmd == "code":
             result = await code_graph(graph)
+        elif cmd == "code_remote":
+            result = await code_remote_graph(graph)
         elif cmd == "code_resolve":
             result = await code_graph(graph, RESOLVE_FIXTURE)
         elif cmd == "code_endpoints":

@@ -2,7 +2,6 @@ import { mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "n
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-
 import {
   type Command,
   CommanderError,
@@ -14,6 +13,7 @@ import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
+import { remoteName } from "./code/remote.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
 import { internalError, NotFoundError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
@@ -588,6 +588,7 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
 }
 
 type CodeFlags = {
+  ref?: string;
   language: string[];
   ignore: string[];
   keepMissing?: true;
@@ -611,6 +612,7 @@ function codeOptions(o: CodeFlags) {
     ignore: o.ignore.length ? o.ignore : null,
     limits: Object.keys(limits).length ? limits : null,
     remove_missing: o.keepMissing !== true,
+    ref: o.ref,
   };
 }
 
@@ -671,6 +673,9 @@ export async function* watchCode(graph: SelfGraph, directories: string[], o: Cod
  * @param o (CodeFlags): the command's flags.
  */
 async function codeCommand(cmd: { optsWithGlobals(): GlobalOptions }, directories: string[], o: CodeFlags) {
+  if (o.watch !== undefined && directories.some((root) => remoteName(root) !== null)) {
+    throw new ValidationError("watch requires local code roots", { field: "watch" });
+  }
   if (o.watch === undefined) return emit(cmd, async (g) => inserted(await g.code.index(directories, codeOptions(o))));
   const graph = SelfGraph.connect(connectSettings(cmd));
   try {
@@ -1667,6 +1672,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
     )
+    .option("--ref <REF>", "branch, tag or commit for remote roots")
     .option("--language <LANGUAGE>", "index only this language id (repeatable)", collect, [])
     .option("--ignore <PATTERN>", "extra ignore pattern in .gitignore syntax (repeatable)", collect, [])
     .option("--keep-missing", "keep the files indexed before that this run did not index, instead of retiring them");
