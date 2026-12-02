@@ -1272,7 +1272,19 @@ def code_facts():
         ResolvedEdge(first.source.source_id, first.id, "CALLS", "function:x", c.span, c.excerpt, "scope")
         for c in first.calls
     ]
-    return [file_facts(f, edges if f is first else []) for f in files]
+    from selfgraph.code._resolve import resolve
+
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "tests", "fixtures", "code-tables")
+    mapped = [
+        parse_file(SourceFile(0, path, path, language_for(path)["id"], Path(root, path).read_text()))
+        for path in sorted(os.listdir(root))
+    ]
+    project = ProjectModel(["/r"], ["r"], mapped)
+    assign_ids(project)
+    resolved = resolve(project)
+    return [file_facts(f, edges if f is first else []) for f in files] + [
+        file_facts(f, [e for e in resolved if e.source_id == f.source.source_id]) for f in mapped
+    ]
 
 
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")

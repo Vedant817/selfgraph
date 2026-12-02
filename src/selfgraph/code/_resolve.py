@@ -1063,8 +1063,26 @@ class _Resolver:
                     heritage.setdefault(f.sid, []).append(
                         ResolvedEdge(f.sid, sym.id, rtype, base.id, b.span, quote, how)
                     )
+        mappings = {
+            f.syms[b.owner]: b
+            for f in self.files
+            for b in f.model.bindings
+            if b.kind == "mapping" and b.owner is not None
+        }
         out: list[ResolvedEdge] = []
         endpoints = {(r.id, r.method, tuple(r.path.split("/"))) for f in self.files for r in f.model.routes}
+        for sym, b in mappings.items():
+            out.append(
+                ResolvedEdge(
+                    sym.file.sid,
+                    sym.id,
+                    "MAPS",
+                    "table:" + sym.id.split(":", 1)[1],
+                    b.span,
+                    sym.decl.excerpt,
+                    "declaration",
+                )
+            )
         for f in self.files:
             model = f.model
             reexports = {b.span.start for b in model.bindings if b.kind == "reexport"}
@@ -1082,6 +1100,58 @@ class _Resolver:
                         out.append(ResolvedEdge(f.sid, model.id, rtype, target.model.id, ref.span, ref.excerpt, "path"))
             out.extend(heritage.get(f.sid, []))
             for call in model.calls:
+                segs = self._segments(f, call.callee) if mappings else []
+                if len(segs) >= 2 and call.caller is not None and model.declarations[call.caller].kind in FUNC_KINDS:
+                    manager = segs[-2] if len(segs) >= 3 and segs[-2] in ("objects", "query") else ""
+                    receiver = self._receiver(f, call.span.start, segs[:-2] if manager else segs[:-1], 0)
+                    sym = receiver[1] if receiver is not None and receiver[0] in ("obj", "type") else None
+                    mapping = mappings.get(sym)
+                    if mapping is not None and self._find(sym, manager or segs[-1]) is None:
+                        mode = mapping.value
+                        reads = {
+                            "query": {"all", "first", "get", "filter", "filter_by", "count"},
+                            "objects": {"all", "get", "filter", "exclude", "count", "first"},
+                            "static": {"findAll", "findOne", "findByPk", "count"},
+                            "record": {"find", "find_by", "where", "all", "count"},
+                        }
+                        writes = {
+                            "query": {"update", "delete"},
+                            "objects": {"create", "update", "get_or_create", "update_or_create"},
+                            "static": {"create", "update", "destroy"},
+                            "record": {"create", "update", "destroy", "delete"},
+                        }
+                        allowed = (
+                            manager == mode and (mode != "objects" or receiver[0] == "type")
+                            if mode in ("objects", "query")
+                            else not manager and receiver[0] == "type"
+                        )
+                        rtype = (
+                            "READS"
+                            if allowed and segs[-1] in reads.get(mode, set())
+                            else "WRITES"
+                            if allowed and segs[-1] in writes.get(mode, set())
+                            else ""
+                        )
+                        if (
+                            not manager
+                            and receiver[0] == "obj"
+                            and mode in ("objects", "record")
+                            and segs[-1] in ({"save", "delete"} if mode == "objects" else {"save", "delete", "destroy"})
+                        ):
+                            rtype = "WRITES"
+                        if rtype:
+                            caller = model.declarations[call.caller].id
+                            out.append(
+                                ResolvedEdge(
+                                    f.sid,
+                                    caller,
+                                    rtype,
+                                    "table:" + sym.id.split(":", 1)[1],
+                                    call.span,
+                                    call.excerpt,
+                                    "member",
+                                )
+                            )
                 found = self._resolve(f, call.span.start, call.callee)
                 if found is None or found[0].kind == "namespace":
                     continue

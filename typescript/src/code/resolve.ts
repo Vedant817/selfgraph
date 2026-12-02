@@ -1289,11 +1289,24 @@ class Resolver {
         }
       }
     }
+    const mappings = new Map<Sym, Binding>();
+    for (const f of this.files)
+      for (const b of f.model.bindings) if (b.kind === "mapping" && b.owner !== null) mappings.set(f.syms[b.owner]!, b);
     const out: ResolvedEdge[] = [];
     const endpoints = new Map<string, [string, string, string[]]>();
     for (const f of this.files) {
       for (const r of f.model.routes) endpoints.set(`${r.id}\u0000${r.method}`, [r.id, r.method, r.path.split("/")]);
     }
+    for (const [sym, b] of mappings)
+      out.push({
+        source_id: sym.file.sid,
+        from_id: sym.id,
+        type: "MAPS",
+        to_id: `table:${sym.id.slice(sym.id.indexOf(":") + 1)}`,
+        span: b.span,
+        excerpt: sym.decl.excerpt,
+        resolution: "declaration",
+      });
     for (const f of this.files) {
       const model = f.model;
       const reexports = new Set(model.bindings.filter((b) => b.kind === "reexport").map((b) => b.span.start));
@@ -1322,6 +1335,54 @@ class Resolver {
       }
       out.push(...(heritage.get(f.sid) ?? []));
       for (const call of model.calls) {
+        const segs = mappings.size ? this.segments(f, call.callee) : [];
+        if (segs.length >= 2 && call.caller !== null && FUNC_KINDS.has(model.declarations[call.caller]!.kind)) {
+          const manager = segs.length >= 3 && ["objects", "query"].includes(segs.at(-2)!) ? segs.at(-2)! : "";
+          const receiver = this.receiver(f, call.span.start, manager ? segs.slice(0, -2) : segs.slice(0, -1), 0);
+          const sym = receiver !== null && ["obj", "type"].includes(receiver[0]) ? (receiver[1] as Sym) : null;
+          const mapping = sym === null ? undefined : mappings.get(sym);
+          if (mapping !== undefined && sym !== null && this.find(sym, manager || segs.at(-1)!) === null) {
+            const mode = mapping.value;
+            const reads: Record<string, string[]> = {
+              query: ["all", "first", "get", "filter", "filter_by", "count"],
+              objects: ["all", "get", "filter", "exclude", "count", "first"],
+              static: ["findAll", "findOne", "findByPk", "count"],
+              record: ["find", "find_by", "where", "all", "count"],
+            };
+            const writes: Record<string, string[]> = {
+              query: ["update", "delete"],
+              objects: ["create", "update", "get_or_create", "update_or_create"],
+              static: ["create", "update", "destroy"],
+              record: ["create", "update", "destroy", "delete"],
+            };
+            const allowed = ["objects", "query"].includes(mode)
+              ? manager === mode && (mode !== "objects" || receiver![0] === "type")
+              : !manager && receiver![0] === "type";
+            let type =
+              allowed && reads[mode]?.includes(segs.at(-1)!)
+                ? "READS"
+                : allowed && writes[mode]?.includes(segs.at(-1)!)
+                  ? "WRITES"
+                  : "";
+            if (
+              !manager &&
+              receiver![0] === "obj" &&
+              ["objects", "record"].includes(mode) &&
+              (mode === "objects" ? ["save", "delete"] : ["save", "delete", "destroy"]).includes(segs.at(-1)!)
+            )
+              type = "WRITES";
+            if (type)
+              out.push({
+                source_id: f.sid,
+                from_id: model.declarations[call.caller]!.id,
+                type,
+                to_id: `table:${sym.id.slice(sym.id.indexOf(":") + 1)}`,
+                span: call.span,
+                excerpt: call.excerpt,
+                resolution: "member",
+              });
+          }
+        }
         const found = this.resolveCall(f, call.span.start, call.callee);
         if (found === null || found[0].kind === "namespace") continue;
         const [target, how] = found;

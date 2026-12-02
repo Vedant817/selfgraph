@@ -1,6 +1,15 @@
 import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +21,7 @@ import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
 import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
+import { resolve } from "../../src/code/resolve.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -1418,7 +1428,30 @@ export async function codeFacts(): Promise<FileFacts[]> {
     excerpt: c.excerpt,
     resolution: "scope",
   }));
-  return files.map((f) => fileFacts(f, f === first ? edges : []));
+  const root = fileURLToPath(new URL("../../../tests/fixtures/code-tables", import.meta.url));
+  const mapped = [];
+  for (const path of readdirSync(root).sort())
+    mapped.push(
+      await parseFile({
+        root: 0,
+        path,
+        source_id: path,
+        language: languageFor(path)!.id,
+        text: readFileSync(join(root, path), "utf8"),
+      }),
+    );
+  const project = { roots: ["/r"], names: ["r"], files: mapped };
+  assignIds(project);
+  const resolved = resolve(project);
+  return [
+    ...files.map((f) => fileFacts(f, f === first ? edges : [])),
+    ...mapped.map((f) =>
+      fileFacts(
+        f,
+        resolved.filter((e) => e.source_id === f.source.source_id),
+      ),
+    ),
+  ];
 }
 
 const CODE_FIXTURE = fileURLToPath(new URL("../../../tests/fixtures/code", import.meta.url));

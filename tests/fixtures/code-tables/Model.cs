@@ -1,0 +1,2 @@
+[Table("jobs")]
+class Job {}
