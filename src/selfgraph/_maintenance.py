@@ -28,7 +28,16 @@ from ._serde import (
 )
 from .errors import ConflictError, ValidationError
 from .ids import normalize_rel_type, number_text
-from .models import DecisionTrace, DedupeGroup, Entity, LintIssue, Preference, Relation, RenameTypeResult
+from .models import (
+    DecisionTrace,
+    DedupeGroup,
+    Entity,
+    LintIssue,
+    MigrateAttributesResult,
+    Preference,
+    Relation,
+    RenameTypeResult,
+)
 from .schema import Schema, _relation_index, canonical_entity_type, canonical_relation_type
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -686,3 +695,58 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     supported = {row["target_id"] for row in evidence}
     merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}
     return counts, lint(entities, relations, preferences, decisions, supported, schema, merged)
+
+
+async def migrate_attributes(
+    runner: Any,
+    ns: str,
+    type: str,
+    action: str,
+    from_key: str | None,
+    to_key: str | None,
+    key: str | None,
+    value: Any,
+    apply: bool,
+) -> MigrateAttributesResult:
+    """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan."""
+    result = MigrateAttributesResult(dry_run=not apply)
+    for entity in await scan_entities(runner, ns):
+        if _ops.entity_type_key(entity.type) != type:
+            continue
+        if apply:
+            await runner.lock_node(ns, L_ENTITY, entity.id)
+            entity = await _ops.get_entity(runner, ns, entity.id)
+            if entity is None or _ops.entity_type_key(entity.type) != type:
+                continue
+        props = entity.properties
+        updates = {}
+        removes = []
+        if action == "rename":
+            if from_key not in props:
+                continue
+            if to_key in props:
+                result.conflicts.append(entity.id)
+                continue
+            updates[to_key] = props[from_key]
+            removes.append(from_key)
+        elif action == "drop":
+            if key not in props:
+                continue
+            removes.append(key)
+        else:
+            if key in props:
+                continue
+            updates[key] = value
+        result.entities += 1
+        if apply:
+            await _ops.preserve_entity_writes(
+                runner, ns, [(entity.id, {"properties": updates, "remove_properties": removes})]
+            )
+            fields = entity.model_dump()
+            fields["properties"] = {k: v for k, v in props.items() if k not in removes} | updates
+            fields["updated_at"] = _ops.now()
+            encoded = encode_entity_props(ns=ns, **fields)
+            await _ops._precheck_nodes(runner, ns, L_ENTITY, [(entity.id, encoded)])
+            await runner.upsert_node(ns, L_ENTITY, entity.id, encoded, extra_label=entity.type)
+    result.conflicts.sort()
+    return result

@@ -33,7 +33,7 @@ const TOOL_NAMES =
   create_relation delete_decision delete_entity delete_preference delete_relation entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
-  maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher suggest_schema sync_folder uncertify_relation unmerge_entity
+  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher suggest_schema sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -549,7 +549,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 52 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 53 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -572,6 +572,7 @@ describe("MCP tools over Kuzu", () => {
         "maintenance_prune",
         "maintenance_dedupe_relations",
         "maintenance_rename_type",
+        "maintenance_migrate_attributes",
       ]) {
         expect(hints[name]).toMatchObject({ destructiveHint: true, idempotentHint: true });
       }

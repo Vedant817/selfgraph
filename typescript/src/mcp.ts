@@ -1046,6 +1046,28 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.maintenance.dedupeRelations({ dry_run: a.dry_run }),
   }),
   tool({
+    name: "maintenance_migrate_attributes",
+    description:
+      "Migrate entity properties with action rename, drop, or default. Dry run by default; returns affected entity count and clash ids. Existing target keys win; pass dry_run false to write.",
+    input: {
+      type: str,
+      action: str,
+      from_key: optStr,
+      to_key: optStr,
+      key: optStr,
+      value: z.unknown().default(null),
+      dry_run: z.boolean().default(true),
+    },
+    run: (g, a) =>
+      g.maintenance.migrateAttributes(a.type, a.action, {
+        from_key: a.from_key,
+        to_key: a.to_key,
+        key: a.key,
+        value: a.value as import("./models.js").JsonValue,
+        dry_run: a.dry_run,
+      }),
+  }),
+  tool({
     name: "maintenance_rename_type",
     description:
       "Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its " +
@@ -1208,7 +1230,12 @@ const READ_ONLY = [
   "check_citations",
   "maintenance_duplicate_entities",
 ];
-const DESTRUCTIVE = ["maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type"];
+const DESTRUCTIVE = [
+  "maintenance_prune",
+  "maintenance_dedupe_relations",
+  "maintenance_rename_type",
+  "maintenance_migrate_attributes",
+];
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
 const IDEMPOTENT = [
   "insert_facts",
@@ -1217,6 +1244,7 @@ const IDEMPOTENT = [
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "maintenance_rename_type",
+  "maintenance_migrate_attributes",
   "certify_relation",
   "uncertify_relation",
   "use_namespace",

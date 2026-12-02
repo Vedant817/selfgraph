@@ -1,0 +1,103 @@
+import pytest
+from helpers import cli, fresh_graph, mcp_session, run
+
+from selfgraph import EntityType, Schema, SelfGraph, SyncSelfGraph, ValidationError
+
+
+def test_migrate_attributes_preserves_values_clashes_scope_and_idempotence():
+    g = fresh_graph("attr")
+    value = {"nested": [None, False, 0, "", {"x": 2}]}
+    run(g.entities.create("A", "Person", properties={"old": value}))
+    run(g.entities.create("B", "Person", properties={"old": 1, "new": False}))
+    run(g.entities.create("C", "Person", properties={"new": 0}))
+    run(g.entities.create("X", "Other", properties={"old": value}))
+    other = SelfGraph(g.store, namespace=g.namespace + "_other")
+    run(other.entities.create("A", "Person", properties={"old": value}))
+    rel = run(g.relations.create("person:a", "KNOWS", "person:b", properties={"old": value}))
+    args = {"from_key": "old", "to_key": "new"}
+    before = run(g.entities.get("person:a"))
+    plan = run(g.maintenance.migrate_attributes("person", "rename", **args))
+    assert plan.model_dump() == {"dry_run": True, "entities": 1, "conflicts": ["person:b"]}
+    assert run(g.entities.get("person:a")) == before
+    done = run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False))
+    assert done.entities == 1 and done.conflicts == plan.conflicts
+    assert run(g.entities.get("person:a")).properties == {"new": value}
+    assert run(g.entities.get("person:b")).properties == {"old": 1, "new": False}
+    assert run(g.maintenance.migrate_attributes("Person", "rename", **args, dry_run=False)).entities == 0
+    for action, expected in (("default", 0), ("drop", 3), ("drop", 0), ("default", 3), ("default", 0)):
+        result = run(g.maintenance.migrate_attributes("Person", action, key="new", dry_run=False))
+        assert result.entities == expected
+    assert run(g.entities.get("person:a")).properties == {"new": None}
+    assert (
+        run(g.maintenance.migrate_attributes("Person", "rename", from_key="new", to_key="nil", dry_run=False)).entities
+        == 3
+    )
+    assert run(g.entities.get("person:a")).properties == {"nil": None}
+    assert run(g.maintenance.migrate_attributes("Person", "default", key="new", dry_run=False)).entities == 3
+    assert run(g.maintenance.migrate_attributes("Person", "rename", from_key="nil", to_key="new")).conflicts == [
+        "person:a",
+        "person:b",
+        "person:c",
+    ]
+    assert run(g.entities.get("other:x")).properties == {"old": value}
+    assert run(other.entities.get("person:a")).properties == {"old": value}
+    assert run(g.relations.get(rel.id)) == rel
+    assert run(g.maintenance.migrate_attributes("Missing", "drop", key="old")).entities == 0
+
+
+def test_migrate_attributes_validates_arguments_and_schema_aliases():
+    g = fresh_graph("attr", schema=Schema(entities=[EntityType(name="Person", aliases=["Human"])]))
+    run(g.entities.create("A", "Person"))
+    assert run(g.maintenance.migrate_attributes("Human", "default", key="x", value=[1])).entities == 1
+    for type, action, args in [
+        ("Missing", "drop", {"key": "x"}),
+        ("", "drop", {"key": "x"}),
+        ("Person", "other", {}),
+        ("Person", "rename", {"from_key": "x", "to_key": "x"}),
+        ("Person", "rename", {"from_key": "x"}),
+        ("Person", "drop", {"key": " "}),
+        ("Person", "drop", {"key": "x", "value": 1}),
+        ("Person", "default", {"key": "x", "value": float("nan")}),
+        ("Person", "default", {"key": "__proto__"}),
+        ("Person", "default", {"key": "x", "dry_run": "false"}),
+        ("Person", "default", {"key": "x", "unknown": 1}),
+    ]:
+        with pytest.raises(ValidationError):
+            run(g.maintenance.migrate_attributes(type, action, **args))
+    sync = SyncSelfGraph(g.store, namespace=g.namespace, schema=g.schema)
+    assert sync.maintenance.migrate_attributes("Human", "default", key="x", value=False, dry_run=False).entities == 1
+    assert run(g.entities.get("person:a")).properties == {"x": False}
+
+
+def test_migrate_attributes_cli_and_mcp_default_to_dry_run(capsys):
+    g = fresh_graph("attr")
+    run(g.entities.create("A", "Person", properties={"old": 0}))
+    command = ["maintenance", "migrate-attributes", "Person", "rename", "--from-key", "old", "--to-key", "new"]
+    assert cli(g, command, capsys)["entities"] == 1
+    assert run(g.entities.get("person:a")).properties == {"old": 0}
+    assert cli(g, command + ["--apply"], capsys)["dry_run"] is False
+    assert (
+        cli(
+            g,
+            [
+                "maintenance",
+                "migrate-attributes",
+                "Person",
+                "default",
+                "--key",
+                "status",
+                "--value",
+                "[false,0]",
+                "--apply",
+            ],
+            capsys,
+        )["entities"]
+        == 1
+    )
+    assert run(g.entities.get("person:a")).properties == {"new": 0, "status": [False, 0]}
+    with mcp_session("attr") as srv:
+        run(srv.create_entity("A", "Person", properties={"old": 0}))
+        assert run(srv.maintenance_migrate_attributes("Person", "drop", key="old"))["entities"] == 1
+        assert run(srv.get_entity("person:a"))["properties"] == {"old": 0}
+        assert run(srv.maintenance_migrate_attributes("Person", "drop", key="old", dry_run=False))["entities"] == 1
+        assert run(srv.get_entity("person:a"))["properties"] == {}

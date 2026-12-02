@@ -1001,6 +1001,25 @@ def build_parser() -> argparse.ArgumentParser:
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
+    ma = mta.add_parser("migrate-attributes", help="migrate entity properties; prints the plan unless --apply")
+    ma.add_argument("type", help="entity type")
+    ma.add_argument("action", help="rename, drop, or default")
+    ma.add_argument("--from-key")
+    ma.add_argument("--to-key")
+    ma.add_argument("--key")
+    ma.add_argument("--value", default="null", help="literal default, parsed as JSON or text")
+    ma.add_argument("--apply", action="store_true", help="apply the migration")
+    ma.set_defaults(
+        func=lambda g, a: g.maintenance.migrate_attributes(
+            a.type,
+            a.action,
+            from_key=a.from_key,
+            to_key=a.to_key,
+            key=a.key,
+            value=_kv(["value=" + a.value], "--value")["value"],
+            dry_run=not a.apply,
+        )
+    )
     mr = mta.add_parser("rename-type", help="rename an entity or relation type; prints the plan unless --apply")
     mr.add_argument("old", help="the type to rename")
     mr.add_argument("new", help="the new type")

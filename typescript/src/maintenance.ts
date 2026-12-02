@@ -20,7 +20,9 @@ import type {
   Entity,
   Evidence,
   JsonObject,
+  JsonValue,
   LintIssue,
+  MigrateAttributesResult,
   Preference,
   ReadinessCounts,
   Relation,
@@ -752,4 +754,57 @@ export async function inspect(
   const supported = new Set(evidence.map((row) => row.target_id as string));
   const merged = (await scanLiveMerges(runner, ns)).flatMap((m) => [m.survivor_id as string, m.absorbed_id as string]);
   return [counts, lint(entities, relations, preferences, decisions, supported, schema, merged)];
+}
+
+/** Migrate matching properties under entity locks. @param runner (GraphPrimitives): primitives. @param ns (string): namespace. @param type (string): normalized type. @param action (string): operation. @param fromKey (string | null): source. @param toKey (string | null): target. @param key (string | null): key. @param value (JsonValue): default. @param apply (boolean): write. @return (MigrateAttributesResult): actual changes or plan. */
+export async function migrateAttributes(
+  runner: GraphPrimitives,
+  ns: string,
+  type: string,
+  action: string,
+  fromKey: string | null,
+  toKey: string | null,
+  key: string | null,
+  value: JsonValue,
+  apply: boolean,
+): Promise<MigrateAttributesResult> {
+  const result: MigrateAttributesResult = { dry_run: !apply, entities: 0, conflicts: [] };
+  for (let entity of await scanEntities(runner, ns)) {
+    if (ops.entityTypeKey(entity.type) !== type) continue;
+    if (apply) {
+      await runner.lockNode(ns, L_ENTITY, entity.id);
+      const current = await ops.getEntity(runner, ns, entity.id);
+      if (current === null || ops.entityTypeKey(current.type) !== type) continue;
+      entity = current;
+    }
+    const props = entity.properties;
+    const updates: JsonObject = {};
+    const removes: string[] = [];
+    if (action === "rename") {
+      if (!Object.hasOwn(props, fromKey!)) continue;
+      if (Object.hasOwn(props, toKey!)) {
+        result.conflicts.push(entity.id);
+        continue;
+      }
+      updates[toKey!] = props[fromKey!]!;
+      removes.push(fromKey!);
+    } else if (action === "drop") {
+      if (!Object.hasOwn(props, key!)) continue;
+      removes.push(key!);
+    } else {
+      if (Object.hasOwn(props, key!)) continue;
+      updates[key!] = value;
+    }
+    result.entities++;
+    if (apply) {
+      await ops.preserveEntityWrites(runner, ns, [[entity.id, { properties: updates, remove_properties: removes }]]);
+      const properties = { ...props, ...updates };
+      for (const key of removes) delete properties[key];
+      const encoded = encodeEntityProps({ ...entity, ns, properties, updated_at: new Date() });
+      ops.precheckNodes(runner, ns, L_ENTITY, [[entity.id, encoded]]);
+      await runner.upsertNode(ns, L_ENTITY, entity.id, encoded, { extra_label: entity.type });
+    }
+  }
+  result.conflicts.sort(comparePy);
+  return result;
 }

@@ -1,0 +1,139 @@
+import { expect, it, vi } from "vitest";
+import { main } from "../src/cli.js";
+import { SelfGraph, ValidationError } from "../src/index.js";
+import { callTool, close, configure } from "../src/mcp.js";
+import { DEFAULT_SETTINGS } from "../src/runtime.js";
+import { forEachStore, freshGraphs, tempKuzu } from "./helpers.js";
+
+await forEachStore("maintenance.migrateAttributes", (spec) => {
+  const open = freshGraphs(spec, "attr");
+  it("preserves values, clashes, scope and idempotence", async () => {
+    const g = open();
+    const value = { nested: [null, false, 0, "", { x: 2 }] };
+    await g.entities.create("A", "Person", { properties: { old: value } });
+    await g.entities.create("B", "Person", { properties: { old: 1, new: false } });
+    await g.entities.create("C", "Person", { properties: { new: 0 } });
+    await g.entities.create("X", "Other", { properties: { old: value } });
+    const other = new SelfGraph(g.store, { namespace: `${g.namespace}_other` });
+    await other.entities.create("A", "Person", { properties: { old: value } });
+    const rel = await g.relations.create("person:a", "KNOWS", "person:b", { properties: { old: value } });
+    const args = { from_key: "old", to_key: "new" };
+    const before = await g.entities.get("person:a");
+    const plan = await g.maintenance.migrateAttributes("person", "rename", args);
+    expect(plan).toEqual({ dry_run: true, entities: 1, conflicts: ["person:b"] });
+    expect(await g.entities.get("person:a")).toEqual(before);
+    const done = await g.maintenance.migrateAttributes("Person", "rename", { ...args, dry_run: false });
+    expect(done).toEqual({ ...plan, dry_run: false });
+    expect((await g.entities.get("person:a"))!.properties).toEqual({ new: value });
+    expect((await g.entities.get("person:b"))!.properties).toEqual({ old: 1, new: false });
+    expect((await g.maintenance.migrateAttributes("Person", "rename", { ...args, dry_run: false })).entities).toBe(0);
+    for (const [action, expected] of [
+      ["default", 0],
+      ["drop", 3],
+      ["drop", 0],
+      ["default", 3],
+      ["default", 0],
+    ] as const) {
+      expect((await g.maintenance.migrateAttributes("Person", action, { key: "new", dry_run: false })).entities).toBe(
+        expected,
+      );
+    }
+    expect((await g.entities.get("person:a"))!.properties).toEqual({ new: null });
+    expect(
+      (await g.maintenance.migrateAttributes("Person", "rename", { from_key: "new", to_key: "nil", dry_run: false }))
+        .entities,
+    ).toBe(3);
+    expect((await g.entities.get("person:a"))!.properties).toEqual({ nil: null });
+    expect((await g.maintenance.migrateAttributes("Person", "default", { key: "new", dry_run: false })).entities).toBe(
+      3,
+    );
+    expect(
+      (await g.maintenance.migrateAttributes("Person", "rename", { from_key: "nil", to_key: "new" })).conflicts,
+    ).toEqual(["person:a", "person:b", "person:c"]);
+    expect((await g.entities.get("other:x"))!.properties).toEqual({ old: value });
+    expect((await other.entities.get("person:a"))!.properties).toEqual({ old: value });
+    expect(await g.relations.get(rel.id)).toEqual(rel);
+    expect((await g.maintenance.migrateAttributes("Missing", "drop", { key: "old" })).entities).toBe(0);
+  });
+
+  it("validates arguments and accepts schema aliases", async () => {
+    const g = open({ schema: { entities: [{ name: "Person", aliases: ["Human"] }] } });
+    await g.entities.create("A", "Person");
+    expect((await g.maintenance.migrateAttributes("Human", "default", { key: "x", value: [1] })).entities).toBe(1);
+    for (const [type, action, options] of [
+      ["Missing", "drop", { key: "x" }],
+      ["", "drop", { key: "x" }],
+      ["Person", "other", {}],
+      ["Person", "rename", { from_key: "x", to_key: "x" }],
+      ["Person", "rename", { from_key: "x" }],
+      ["Person", "drop", { key: " " }],
+      ["Person", "drop", { key: "x", value: 1 }],
+      ["Person", "default", { key: "x", value: Number.NaN }],
+      ["Person", "default", { key: "__proto__" }],
+      ["Person", "default", { key: "x", dry_run: "false" }],
+      ["Person", "default", { key: "x", unknown: 1 }],
+    ] as const) {
+      await expect(g.maintenance.migrateAttributes(type, action, options as never)).rejects.toBeInstanceOf(
+        ValidationError,
+      );
+    }
+    expect(
+      (await g.maintenance.migrateAttributes("Human", "default", { key: "x", value: false, dry_run: false })).entities,
+    ).toBe(1);
+    expect((await g.entities.get("person:a"))!.properties).toEqual({ x: false });
+  });
+});
+
+it("migrates literal defaults through CLI and MCP with dry runs", async () => {
+  const uri = tempKuzu("sg-attr-cli-");
+  const flags = ["--store", "kuzu", "--uri", uri, "--namespace", "attr"];
+  const out: string[] = [];
+  const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown, ...rest: unknown[]) => {
+    out.push(String(chunk));
+    (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+    return true;
+  });
+  try {
+    expect(await main([...flags, "entity", "create", "--name", "A", "--type", "Person"])).toBe(0);
+    const command = [
+      ...flags,
+      "maintenance",
+      "migrate-attributes",
+      "Person",
+      "default",
+      "--key",
+      "state",
+      "--value",
+      "[false,0]",
+    ];
+    out.length = 0;
+    expect(await main(command)).toBe(0);
+    expect(JSON.parse(out.join(""))).toEqual({ dry_run: true, entities: 1, conflicts: [] });
+    out.length = 0;
+    expect(await main([...command, "--apply"])).toBe(0);
+    expect(JSON.parse(out.join(""))).toEqual({ dry_run: false, entities: 1, conflicts: [] });
+  } finally {
+    write.mockRestore();
+  }
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: "attr" });
+  try {
+    expect(await callTool("get_entity", { id: "person:a" })).toMatchObject({
+      result: { properties: { state: [false, 0] } },
+    });
+    const args = { type: "Person", action: "drop", key: "state" };
+    expect(await callTool("maintenance_migrate_attributes", args)).toEqual({
+      isError: false,
+      result: { dry_run: true, entities: 1, conflicts: [] },
+    });
+    expect(await callTool("get_entity", { id: "person:a" })).toMatchObject({
+      result: { properties: { state: [false, 0] } },
+    });
+    expect(await callTool("maintenance_migrate_attributes", { ...args, dry_run: false })).toEqual({
+      isError: false,
+      result: { dry_run: false, entities: 1, conflicts: [] },
+    });
+    expect(await callTool("get_entity", { id: "person:a" })).toMatchObject({ result: { properties: {} } });
+  } finally {
+    await close();
+  }
+});

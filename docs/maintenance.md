@@ -1,16 +1,17 @@
 # Maintenance
 
-`graph.maintenance` has five operations:
+`graph.maintenance` has six operations:
 
 | Operation | Does |
 |-----------|------|
 | [`decay`](#decay) | Scores how relevant each entity and relation still is. |
 | [`prune`](#prune) | Removes what falls below a bar. |
 | [`dedupe_relations`](#dedupe_relations) | Merges duplicate relations. |
+| [`migrate_attributes`](#migrate_attributes) | Renames, drops, or defaults entity properties. |
 | [`rename_type`](#rename_type) | Renames an entity or relation type and moves its ids. |
 | [`duplicate_entities`](#duplicate_entities) | Lists entities that name the same thing. Read only. |
 
-Nothing runs on its own. The first four are dry runs by default. Pass
+Nothing runs on its own. The five write operations are dry runs by default. Pass
 `dry_run=False` to write. `duplicate_entities` never writes.
 
 ```python
@@ -150,6 +151,46 @@ and `versions_lost` (each duplicate's version count, all deleted). It also has a
 `note` stating the survivor rule. Once applied, it adds `deleted` counts and logs
 one INFO line. Review `versions_lost` in the dry run before applying.
 
+## migrate_attributes
+
+`migrate_attributes(type, action, from_key=None, to_key=None, key=None, value=None, dry_run=True)`
+changes entity properties only, within the graph namespace. Type matching ignores
+case and accepts schema aliases. A type absent from a configured schema raises
+`schema_violation`; without a schema an unmatched type returns an empty plan.
+
+- **Rename:** `action="rename", from_key="old", to_key="new"` moves each value
+  unchanged. If both keys exist, both remain and the entity id appears in `conflicts`.
+  Source and target keys must differ.
+- **Drop:** `action="drop", key="old"` removes the key wherever present.
+- **Default:** `action="default", key="status", value="active"` fills missing keys.
+  Existing values, including null, remain. Omitted `value` means a null default.
+  Literals may be nested JSON values; no conversion or computation runs.
+
+The `MigrateAttributesResult` returns `dry_run`, `entities` (the number changed or
+that would change), and sorted `conflicts` entity ids. Dry runs never write.
+An apply rechecks each entity under its lock in one transaction and uses the
+existing entity encoder and write guards. Relations and other types remain untouched. Only
+keys relevant to the action are accepted; unknown options and invalid literals
+raise the existing validation errors.
+
+```python
+await graph.maintenance.migrate_attributes("Person", "rename", from_key="role", to_key="title")
+await graph.maintenance.migrate_attributes("Person", "drop", key="old", dry_run=False)
+await graph.maintenance.migrate_attributes("Person", "default", key="status", value="active", dry_run=False)
+```
+
+```ts
+await graph.maintenance.migrateAttributes("Person", "rename", { from_key: "role", to_key: "title" });
+await graph.maintenance.migrateAttributes("Person", "default", { key: "status", value: null, dry_run: false });
+```
+
+The sync client exposes the same Python method. CLI:
+`selfgraph maintenance migrate-attributes Person rename --from-key role --to-key title --apply`.
+Use `--key` for drop or default and `--value` for the literal default, parsed as
+JSON when valid, otherwise text. MCP `maintenance_migrate_attributes` takes the
+same snake_case arguments and defaults `dry_run` to true. It is destructive and
+idempotent, and is excluded from read-only servers.
+
 ## rename_type
 
 `rename_type(old, new, dry_run=True)` gives every entity of type `old`, ignoring
@@ -240,7 +281,7 @@ size. Narrow it with `type` on large graphs.
 
 Each operation reads a page at a time and writes in batches of up to 1000 ids.
 `decay` and `prune` use one transaction per batch, `dedupe_relations` one per
-group, and `rename_type` one for the whole rename. The scan holds every id in memory, so maintain very large graphs from a
+group, and `rename_type` and `migrate_attributes` one for the whole operation. The scan holds every id in memory, so maintain very large graphs from a
 worker rather than a request path.
 
 ## CLI, MCP, and TypeScript
@@ -259,7 +300,8 @@ selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit
 - The CLI writes only with `--apply`. `decay` also takes `--now`, and
   `rename-type` takes `--relation` for `kind="relation"`.
 - The MCP tools `maintenance_decay`, `maintenance_prune`,
-  `maintenance_dedupe_relations`, and `maintenance_rename_type` take the same
+  `maintenance_dedupe_relations`, `maintenance_rename_type`, and
+  `maintenance_migrate_attributes` take the same
   arguments, with `dry_run` defaulting to true. The read-only `maintenance_duplicate_entities` takes `type`, `threshold`,
   and `limit`.
 - In TypeScript the options keep their Python names:

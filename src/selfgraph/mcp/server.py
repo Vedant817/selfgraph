@@ -1134,6 +1134,30 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
     return to_jsonable(await g.maintenance.dedupe_relations(dry_run=dry_run))
 
 
+async def maintenance_migrate_attributes(
+    type: str,
+    action: str,
+    from_key: str | None = None,
+    to_key: str | None = None,
+    key: str | None = None,
+    value: Any = None,
+    dry_run: StrictBool = True,
+) -> dict[str, Any]:
+    """Migrate keys. @param type (str): type. @return (dict): counts and conflicts."""
+    g = await _graph_handle()
+    return to_jsonable(
+        await g.maintenance.migrate_attributes(
+            type,
+            action,
+            from_key=from_key,
+            to_key=to_key,
+            key=key,
+            value=value,
+            dry_run=dry_run,
+        )
+    )
+
+
 async def maintenance_rename_type(
     old: str, new: str, kind: str = "entity", dry_run: StrictBool = True
 ) -> dict[str, Any]:
@@ -1237,6 +1261,7 @@ TOOLS = [
     maintenance_prune,
     maintenance_dedupe_relations,
     maintenance_rename_type,
+    maintenance_migrate_attributes,
     maintenance_duplicate_entities,
 ]
 
@@ -1261,7 +1286,9 @@ _READ_ONLY = frozenset(
         "maintenance_duplicate_entities",
     }
 )
-_DESTRUCTIVE = frozenset({"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type"})
+_DESTRUCTIVE = frozenset(
+    {"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type", "maintenance_migrate_attributes"}
+)
 _IDEMPOTENT = frozenset(
     {
         "insert_facts",
@@ -1270,6 +1297,7 @@ _IDEMPOTENT = frozenset(
         "maintenance_prune",
         "maintenance_dedupe_relations",
         "maintenance_rename_type",
+        "maintenance_migrate_attributes",
         "certify_relation",
         "uncertify_relation",
         "use_namespace",

@@ -66,7 +66,7 @@ describe("read-only MCP server", () => {
 
   it("lists only the reads, refuses writes as unknown tools, and says it is read-only", async () => {
     const full = await connect(null);
-    expect((await full.listTools()).tools).toHaveLength(52);
+    expect((await full.listTools()).tools).toHaveLength(53);
     expect(full.getInstructions()).toBe(INSTRUCTIONS);
     await full.close();
     const client = await connect("true");
@@ -83,6 +83,7 @@ describe("read-only MCP server", () => {
         "certify_relation",
         "sync_folder",
         "maintenance_rename_type",
+        "maintenance_migrate_attributes",
       ]) {
         expect(names.has(name)).toBe(false);
       }
