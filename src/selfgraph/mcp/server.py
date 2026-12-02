@@ -528,6 +528,35 @@ async def sync_folder(
     return to_jsonable(surfaced(result))
 
 
+async def code_impact(
+    entity_id: str,
+    direction: str = "in",
+    types: list[str] | None = None,
+    max_depth: Integer | None = None,
+    limit: PositiveInteger = 500,
+    as_of: str | None = None,
+    known_at: str | None = None,
+) -> dict[str, Any]:
+    """Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and
+    beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out
+    what it reaches. types follows these relation types instead. max_depth bounds the hops (default: until nothing
+    new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation
+    that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time,
+    as in retrieve."""
+    g = await _graph_handle()
+    return to_jsonable(
+        await g.code.impact(
+            entity_id,
+            direction=direction,
+            types=types,
+            max_depth=max_depth,
+            limit=limit,
+            as_of=as_of,
+            known_at=known_at,
+        )
+    )
+
+
 async def create_entity(
     name: str,
     type: str,
@@ -1167,6 +1196,7 @@ TOOLS = [
     insert_facts,
     index_code,
     sync_folder,
+    code_impact,
     create_entity,
     get_entity,
     list_entities,
@@ -1220,6 +1250,7 @@ _READ_ONLY = frozenset(
         "find_entities",
         "neighbors",
         "find_path",
+        "code_impact",
         "run_cypher",
         "entity_evidence",
         "entity_merges",

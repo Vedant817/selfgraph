@@ -5,7 +5,8 @@ references, and call sites, links each call, import, and base type whose target
 it can settle, and writes it through the normal insert path. Every
 fact carries evidence that quotes the lines it came from, so an answer can cite a
 file and a line. Read the graph back with the usual tools: `retrieve`,
-`neighbors`, `find_path`, `entities`, `relations`, and raw Cypher.
+`neighbors`, `find_path`, `entities`, `relations`, and raw Cypher, and follow
+calls transitively with [`graph.code.impact`](#impact).
 
 The indexer reads files and nothing else. It never runs the project, installs its
 dependencies, starts a language server, or runs a build.
@@ -180,6 +181,42 @@ A call on another call's result, such as `make().render()` or
 `member`. A Lua module that returns a table, as in `local M = {}` and
 `return M`, exposes the functions defined on it, so `util.helper()` after
 `local util = require("util")` reaches `M.helper`.
+
+## Impact
+
+`graph.code.impact` follows `CALLS` and `CONSTRUCTS` from a code entity to a
+fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
+it lists everything that reaches the entity, which is what a change to it can
+break, and with `"out"` everything it reaches.
+
+```python
+callers = await graph.code.impact("function:src/app/models.py:format_name")
+for hit in callers.reached:
+    print(hit.distance, hit.entity.id, hit.via.from_entity)
+```
+
+```ts
+const callees = await graph.code.impact("function:src/app/main.py:main", { direction: "out", max_depth: 3 });
+```
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `direction` | `"in"` | `"in"` for what reaches the entity, `"out"` for what it reaches. |
+| `types` | `CALLS`, `CONSTRUCTS` | The relation types to follow instead, such as `["CALLS", "IMPORTS"]`; with a schema, an alias matches its type. |
+| `max_depth` | none | The most hops. Without it the walk goes on until nothing new is reached. |
+| `limit` | 500 | The most entities to return. `truncated` is true when more were reachable. |
+| `as_of`, `known_at` | now | Walk the relations valid then, or only what the graph held then, as `neighbors` does. |
+
+The result has `start`, `reached`, and `truncated`. Each entry in `reached` is
+`{entity, distance, via}`: `distance` counts hops from the start, and `via` is
+the relation that first reached the entity, the lowest relation id among those
+from the level before. The walk is breadth first, so entries come nearest
+first, then by id, and the same graph always gives the same result. It reads
+one batched adjacency per hop and stops once `limit` entities are reached, and
+skips deleted entities. A missing start raises `NotFoundError`.
+
+From the CLI, run `selfgraph code impact ID`, with `--out` for callees
+([CLI](cli.md#code-impact)). The MCP tool is the read-only `code_impact`.
 
 ## Accuracy
 

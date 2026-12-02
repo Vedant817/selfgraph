@@ -2785,6 +2785,7 @@ async def write(graph):
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["navigation"] = await navigation(graph)
+    out["code_impact"] = await code_impact(graph)
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
@@ -3893,6 +3894,62 @@ async def renamed_types(graph):
                 await error_of(g.maintenance.rename_type("Person", "Relation")),
                 await error_of(g.maintenance.rename_type("Person", " ")),
                 await error_of(g.maintenance.rename_type("LIKES", "X", kind="edge")),
+            ],
+        }
+    )
+
+
+async def code_impact(graph):
+    """Follow calls transitively in both directions with ties, types, a depth, a limit, as_of, and a deleted entity.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each walk's entities, distances, and via relations, one full result, and the errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_impact")
+    calls = [
+        ("ab", "CALLS", "2020"),
+        ("bc", "CALLS", "2020"),
+        ("cd", "CALLS", "2020"),
+        ("de", "CALLS", "2020"),
+        ("ef", "CONSTRUCTS", "2020"),
+        ("ac", "CALLS", "2031"),
+        ("ga", "USES", "2020"),
+        ("fx", "CALLS", "2020"),
+    ]
+    relations = [
+        {
+            "id": f"relation:{pair}",
+            "from_entity": f"function:{pair[0]}",
+            "type": rtype,
+            "to_entity": f"function:{pair[1]}",
+            "event_time": f"{year}-01-01",
+        }
+        for pair, rtype, year in calls
+    ]
+    await g.insert.facts({"entities": [{"type": "Function", "name": n} for n in "abcdefgx"], "relations": relations})
+    await g.entities.delete("function:x")
+
+    def walk(result):
+        return [[r.entity.id, r.distance, r.via.id] for r in result.reached] + [result.truncated]
+
+    return to_jsonable(
+        {
+            "walks": [
+                walk(await g.code.impact("function:f")),
+                walk(await g.code.impact("function:a", direction="out")),
+                walk(await g.code.impact("function:c", types=["uses", "Calls"])),
+                walk(await g.code.impact("function:a", direction="out", max_depth=2)),
+                walk(await g.code.impact("function:a", direction="out", limit=3)),
+                walk(await g.code.impact("function:a", direction="out", as_of="2025-01-01")),
+            ],
+            "full": await g.code.impact("Function:E", max_depth=1),
+            "errors": [
+                await error_of(g.code.impact("function:x")),
+                await error_of(g.code.impact("function:a", direction="both")),
+                await error_of(g.code.impact("function:a", max_depth=0)),
+                await error_of(g.code.impact("function:a", limit=0)),
+                await error_of(g.code.impact("function:a", types=[])),
+                await error_of(g.code.impact("nocolon")),
             ],
         }
     )

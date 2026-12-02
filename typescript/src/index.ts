@@ -73,6 +73,8 @@ export {
   ExtractionInstructions,
   ExtractionPrompts,
   type GraphDiff,
+  type ImpactedEntity,
+  type ImpactResult,
   type InsertResult,
   type InsertWarning,
   type JsonObject,
@@ -166,7 +168,14 @@ export type {
   RelationListOptions,
   RelationUpdateOptions,
 } from "./resources/index.js";
-export type { Direction, FindPathOptions, NeighborsOptions, RetrieveOptions, Strategy } from "./retrieval.js";
+export type {
+  CodeImpactOptions,
+  Direction,
+  FindPathOptions,
+  NeighborsOptions,
+  RetrieveOptions,
+  Strategy,
+} from "./retrieval.js";
 export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";
 export {
   type ContradictionMode,

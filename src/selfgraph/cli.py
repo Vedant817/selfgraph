@@ -1110,7 +1110,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
 
-    code = sub.add_parser("code", help="index source code into the graph").add_subparsers(dest="action", required=True)
+    code = sub.add_parser("code", help="index source code into the graph, or follow its calls").add_subparsers(
+        dest="action", required=True
+    )
     ci = code.add_parser(
         "index",
         help="parse source files into files, declarations, module references, and call sites; unchanged "
@@ -1138,6 +1140,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
     )
     ci.set_defaults(func=_code_index)
+    cm = code.add_parser("impact", help="follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    cm.add_argument("id")
+    cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
+    cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")
+    cm.add_argument("--type", action="append", help="follow this relation type instead (repeatable)")
+    cm.add_argument("--limit", type=int, default=500, help="most entities to return (default 500)")
+    cm.add_argument("--as-of", type=_time("as_of"), help=f"walk the graph as of this time ({_ISO})")
+    cm.add_argument("--known-at", type=_time("known_at"), help=f"walk only what the graph held at this time ({_ISO})")
+    cm.set_defaults(
+        func=lambda g, a: g.code.impact(
+            a.id,
+            direction="out" if a.out else "in",
+            types=a.type,
+            max_depth=a.depth,
+            limit=a.limit,
+            as_of=a.as_of,
+            known_at=a.known_at,
+        )
+    )
     hook_help = (
         "write post-commit, post-merge, and post-checkout hooks in this git repository that run code index in the "
         "background with the global options given here"
