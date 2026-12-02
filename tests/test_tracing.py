@@ -33,6 +33,23 @@ def finished(exporter):
     return [(s.name, dict(s.attributes)) for s in exporter.get_finished_spans()]
 
 
+def test_search_emits_a_span_with_hit_counts_and_tiers(spans):
+    g = fresh_graph("trace")
+    run(g.insert.facts(FACTS))
+    run(g.search("Ann", kinds=["entity"]))
+    assert finished(spans)[-1] == (
+        "selfgraph.search",
+        {
+            "selfgraph.namespace": g.namespace,
+            "selfgraph.hits": 1,
+            "selfgraph.entities": 1,
+            "selfgraph.passages": 0,
+            "selfgraph.tier.seeds": "bm25",
+            "selfgraph.tier.rerank": "off",
+        },
+    )
+
+
 def test_inserts_and_reads_emit_spans_with_counts_and_tiers(spans):
     g = fresh_graph("trace")
     ns = g.namespace

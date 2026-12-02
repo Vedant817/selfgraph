@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -69,6 +69,52 @@ function suite(spec: StoreSpec): void {
       }
     } finally {
       await close();
+    }
+  });
+
+  it("rejects a local source whose .git points outside the working directory", () => {
+    const work = tempDir("sg-remote-pointer-");
+    const outside = join(tempDir("sg-remote-pointer-out-"), "outside.git");
+    mkdirSync(outside);
+    git(outside, "init");
+    const inside = join(work, "inside");
+    mkdirSync(inside);
+    writeFileSync(join(inside, ".git"), `gitdir: ${outside}/.git\n`);
+    vi.spyOn(process, "cwd").mockReturnValue(realpathSync(work));
+    expect(() => codeRoots([pathToFileURL(inside).href])).toThrow(
+      "local code repository must resolve inside the working directory",
+    );
+  });
+
+  it("ignores external git config and template hooks when fetching", async () => {
+    const scratch = tempDir("sg-remote-config-");
+    const outside = join(scratch, "outside.git");
+    mkdirSync(outside);
+    git(outside, "init", "-b", "main");
+    writeFileSync(join(outside, "secret.py"), "leaked = 1\n");
+    git(outside, "add", ".");
+    git(outside, "commit", "-m", "Outside");
+    const hooks = join(scratch, "template", "hooks");
+    mkdirSync(hooks, { recursive: true });
+    const sentinel = join(scratch, "hook-ran");
+    writeFileSync(join(hooks, "post-checkout"), `#!/bin/sh\ntouch ${sentinel}\n`);
+    chmodSync(join(hooks, "post-checkout"), 0o755);
+    const config = join(scratch, "gitconfig");
+    writeFileSync(
+      config,
+      `[url "${pathToFileURL(outside).href}"]\n\tinsteadOf = ${url}\n[init]\n\ttemplateDir = ${dirname(hooks)}\n`,
+    );
+    vi.stubEnv("GIT_CONFIG_GLOBAL", config);
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "0");
+    try {
+      await withRoots([url], "v1", async (paths) => {
+        expect(existsSync(join(paths[0]!, "app.py"))).toBe(true);
+        expect(existsSync(join(paths[0]!, "secret.py"))).toBe(false);
+        expect(existsSync(sentinel)).toBe(false);
+        return 0;
+      });
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

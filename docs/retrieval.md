@@ -230,6 +230,48 @@ await graph.retrieve("where does Ann live", rerank="lexical")
   finite number per text, higher first. The graph then reranks with it unless
   `rerank=` names a tier.
 
+## Search
+
+`search` ranks the entities and passages that match a query and stops there,
+with no walk and no context. Use `entities.find` to resolve a name or external
+id, `search` to find ids and passages from a few words, and `retrieve` for
+context to answer from.
+
+```python
+found = await graph.search("charge card", types=["Function"], k=5)
+found.hits[0].id  # "function:billing.chargecard"
+```
+
+| Field | Holds |
+|-------|-------|
+| `hits` | Each hit as `{kind, id, score, matched, entity, passage}`, best first, then by id. `kind` is `entity` or `passage`, and the other of `entity` and `passage` is null. `matched` lists the query words the hit holds. |
+| `tiers` | `seeds` and `rerank`, the tiers that ran. |
+
+- Entities come from the [seeding tiers](#seeding-tiers), with their seed
+  score. `types` keeps only those types, ignoring case, a schema alias matching
+  its type. `kinds` takes `entity`, `passage`, or both (the default).
+- Passages are the chunks of every source version `retrieve` could quote,
+  scored by BM25 against the chunk text. A text in several versions is listed
+  once. Its `id` is the chunk id, and `passage` holds `source_id`,
+  `source_version`, and `text`.
+- Matching is code aware: a query word with an inner case change also counts
+  as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
+  `chargeCard` as a substring. Passages and the `lexical` rerank split both
+  sides. A code entity's `signature` and `path` are string properties, so they
+  match too. `retrieve` does not split, so its seeds are unchanged.
+- Each kind recalls up to `k` hits, which merge by score before the first `k`
+  are kept. With `rerank` off, entity and passage scores are on their own
+  scales; a [rerank](#reranking) tier rescores every hit on one.
+- Placeholders are found like any entity, a deleted entity never. `as_of` and
+  `known_at` read as in `retrieve`. An empty `query`, `types`, or `kinds`, an
+  unknown kind, or a `k` below 1 raises `ValidationError`.
+
+**Cost.** Entities cost what seeding costs. Passages read every chunk of the
+quotable source versions once, a page of versions at a time, and keep only the
+chunks that share a word with the query.
+
+CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
+
 ## As of a point in time
 
 `as_of` reads the graph as it was valid at time T. It takes a datetime, ISO

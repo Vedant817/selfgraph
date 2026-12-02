@@ -123,6 +123,55 @@ def test_cli_and_mcp_forward_remote_refs_and_reject_remote_watch(repository, cap
         assert run(server.get_entity("function:sample/app.py:first"))["name"] == "first"
 
 
+def test_mcp_rejects_local_source_whose_git_points_outside(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside.git"
+    outside.mkdir()
+    git(outside, "init")
+    inside = work / "inside"
+    inside.mkdir()
+    (inside / ".git").write_text(f"gitdir: {outside}/.git\n")
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("git ran before containment"))
+    with pytest.raises(ValidationError, match="local code repository must resolve inside") as caught:
+        code_roots([inside.as_uri()])
+    assert (caught.value.code, caught.value.field) == ("invalid_argument", "roots")
+
+
+def test_remote_git_ignores_external_config_and_template_hooks(repository, tmp_path):
+    root, _ = repository
+    outside = tmp_path / "outside.git"
+    outside.mkdir()
+    git(outside, "init", "-b", "main")
+    (outside / "secret.py").write_text("leaked = 1\n")
+    git(outside, "add", ".")
+    git(outside, "commit", "-m", "Outside")
+    template = tmp_path / "template"
+    (template / "hooks").mkdir(parents=True)
+    sentinel = tmp_path / "hook-ran"
+    hook = template / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\ntouch {sentinel}\n")
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig"
+    config.write_text(
+        f'[url "{outside.as_uri()}"]\n\tinsteadOf = {root.as_uri()}\n[init]\n\ttemplateDir = {template}\n'
+    )
+    os.environ["GIT_CONFIG_GLOBAL"] = str(config)
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "0"
+
+    async def exercise():
+        async with prepared_roots([root.as_uri()], "v1") as (paths, _):
+            assert (Path(paths[0]) / "app.py").exists()
+            assert not (Path(paths[0]) / "secret.py").exists()
+            assert not sentinel.exists()
+
+    try:
+        run(exercise())
+    finally:
+        del os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"]
+
+
 def test_mcp_rejects_outside_file_sources_before_any_fetch(repository, monkeypatch):
     from helpers import mcp_session
 

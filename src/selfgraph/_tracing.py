@@ -5,7 +5,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
 from .errors import SelfGraphError
-from .models import CodeIndexResult, InsertResult, NeighborsResult, PathResult, RetrievalResult, SyncResult
+from .models import (
+    CodeIndexResult,
+    InsertResult,
+    NeighborsResult,
+    PathResult,
+    RetrievalResult,
+    SearchResult,
+    SyncResult,
+)
 
 __all__ = [
     "code_index_attributes",
@@ -13,6 +21,7 @@ __all__ = [
     "neighbors_attributes",
     "path_attributes",
     "retrieve_attributes",
+    "search_attributes",
     "sync_attributes",
     "traced",
     "traced_method",
@@ -144,6 +153,21 @@ def retrieve_attributes(result: RetrievalResult) -> Attributes:
         "selfgraph.entities": len(result.subgraph.entities),
         "selfgraph.relations": len(result.subgraph.relations),
         "selfgraph.hubs": len(result.hubs),
+        **_tiers(result.tiers),
+    }
+
+
+def search_attributes(result: SearchResult) -> Attributes:
+    """Count the hits a search returned by kind, with the tiers that ran.
+
+    @param result (SearchResult): the search result.
+    @return (Attributes): the attributes.
+    """
+    entities = sum(h.kind == "entity" for h in result.hits)
+    return {
+        "selfgraph.hits": len(result.hits),
+        "selfgraph.entities": entities,
+        "selfgraph.passages": len(result.hits) - entities,
         **_tiers(result.tiers),
     }
 

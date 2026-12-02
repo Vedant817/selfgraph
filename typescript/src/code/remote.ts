@@ -1,14 +1,42 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { ValidationError } from "../errors.js";
 import { MAX_ROOTS } from "./files.js";
 
 const git = promisify(execFile);
+const HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "init.templateDir="];
+
+/** Build a git environment that ignores external config and transport rewrites. @return (NodeJS.ProcessEnv): the process environment with system and global config disabled. */
+function gitEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+}
+
+/** Report whether a real path is the working directory or sits under it. @param path (string): a real path. @param base (string): the real working directory. @return (boolean): true when path is base or a descendant of base. */
+function inside(path: string, base: string): boolean {
+  return path === base || path.startsWith(base.replace(/[\\/]+$/, "") + sep);
+}
+
+/** Resolve the git directory a fetch from a local repository directory would use. @param source (string): the real path of a local repository directory. @return (string): the real git directory, following a .git gitfile or symlink. */
+function localGitDir(source: string): string {
+  const marker = join(source, ".git");
+  try {
+    if (!lstatSync(marker).isFile()) return realpathSync(marker);
+  } catch {
+    return source;
+  }
+  const line = (readFileSync(marker, "utf8").split(/\r?\n/)[0] ?? "").trim();
+  if (line.startsWith("gitdir:")) {
+    let target = line.slice("gitdir:".length).trim();
+    if (!isAbsolute(target)) target = join(source, target);
+    return realpathSync(target);
+  }
+  return realpathSync(marker);
+}
 
 /** Resolve local repository URLs before any fetch. @param root (string): a source URL or path. @return (string): a checked canonical URL or the unchanged remote URL or local path. */
 export function checkedSource(root: string): string {
@@ -18,7 +46,8 @@ export function checkedSource(root: string): string {
     if (!match || !["", "localhost"].includes(match[1] ?? "") || !match[2] || match[3]) throw new Error();
     const source = realpathSync(resolve(decodeURIComponent(match[2]!)));
     const base = realpathSync(process.cwd());
-    if (source !== base && !source.startsWith(base.replace(/[\\/]+$/, "") + sep)) throw new Error();
+    if (source !== base && !inside(source, base)) throw new Error();
+    if (!inside(localGitDir(source), base)) throw new Error();
     return pathToFileURL(source).href;
   } catch {
     throw new ValidationError("local code repository must resolve inside the working directory", { field: "roots" });
@@ -31,7 +60,7 @@ export function remoteName(root: string): string | null {
   let path: string;
   if (root.toLowerCase().startsWith("file:")) {
     path = /^file:(?:[/]{2}[^/]*)?(.*)$/i.exec(root)![1]!;
-  } else if (/^(?:https?|ssh|git):[/]{2}/.test(root)) {
+  } else if (/^(?:https?|ssh|git):[/]{2}/i.test(root)) {
     const rest = root.slice(root.indexOf("://") + 3);
     path = (rest.includes("/") ? rest.slice(rest.indexOf("/") + 1) : "").split(/[?#]/)[0]!;
   } else if (/^[^/\s:]+@[^/\s:]+:.+/.test(root)) {
@@ -73,13 +102,19 @@ export async function withRoots<T>(
       const temp = await mkdtemp(join(tmpdir(), "selfgraph-code-"));
       temps.push(temp);
       const path = join(await realpath(temp), name);
+      const transport = roots[index]!.toLowerCase().startsWith("file:")
+        ? ["-c", "protocol.file.allow=always"]
+        : ["-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never"];
       try {
-        for (const args of [
-          ["init", "--quiet", path],
-          ["-C", path, "fetch", "--quiet", "--depth", "1", "--", roots[index]!, ref ?? "HEAD"],
-          ["-C", path, "checkout", "--quiet", "--detach", "FETCH_HEAD"],
-        ])
-          await git("git", args);
+        for (const [opts, args] of [
+          [HARDENING, ["init", "--quiet", path]],
+          [
+            [...HARDENING, ...transport],
+            ["-C", path, "fetch", "--quiet", "--depth", "1", "--", roots[index]!, ref ?? "HEAD"],
+          ],
+          [HARDENING, ["-C", path, "checkout", "--quiet", "--detach", "FETCH_HEAD"]],
+        ] as [string[], string[]][])
+          await git("git", [...opts, ...args], { env: gitEnv() });
       } catch {
         throw new ValidationError(
           "cannot fetch remote code root; install git and check the repository, ref, and git access",

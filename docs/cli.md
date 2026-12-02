@@ -82,6 +82,7 @@ settings from the environment are ignored silently.
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `check-citations ANSWER_FILE --evidence FILE` | Checks the `[n]` citations in an answer file, or `-` for stdin, against the JSON `retrieve --numbered` printed, and prints the report ([citing the context](retrieval.md#citing-the-context)). It opens no store. |
+| `search` | Prints the ranked entities and passages for a query as JSON. See [`search`](#search). |
 | `neighbors`, `path` | List the entities near an entity, or find how two connect. See [`neighbors` and `path`](#neighbors-and-path). |
 | `insert text` | Extracts from text, or `-` for stdin, with the configured LLM, else spaCy or the regex fallback ([inserting](inserting.md#from-text)). `--metadata` takes a JSON object or `KEY=VALUE` pairs, repeatable and merged in order. `--replace-source` makes the text [replace](inserting.md#replacing-a-source) the earlier versions of `--source-id`. `--chunking markdown` splits it on [headings](inserting.md#markdown). |
 | `insert facts` | Inserts facts from a JSON file, or `-` for stdin. `--placeholders` stores a [placeholder](inserting.md#references-to-entities-not-yet-inserted) for an entity reference not yet in the graph instead of failing. |
@@ -142,6 +143,22 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--skip-hubs` | | Do not walk through [hubs](trust.md#hubs). |
 | `--context-only` | | Print just the context text instead of the JSON result. |
 | `--numbered` | | Number each context record and list it in `evidence`. See [citing the context](retrieval.md#citing-the-context). |
+
+### `search`
+
+Unquoted words join into one query, so `search charge card` works. It prints
+the hits as JSON, best first, with no walk and no context. See
+[Search](retrieval.md#search).
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--type` | | Keep only entities of this type (repeatable). |
+| `--kind` | both | `entity` or `passage`. |
+| `--k` | 20 | Most hits. |
+| `--seeds` | by level | `bm25` or `synonyms`. |
+| `--rerank` | by level | `off` or `lexical`. |
+| `--as-of` | | Read the graph at this time. |
+| `--known-at` | | Read only what the graph held at this time. |
 
 ### `neighbors` and `path`
 

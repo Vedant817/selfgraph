@@ -481,13 +481,17 @@ async def index_code(
     remove_missing: StrictBool = True,
     ref: str | None = None,
 ) -> dict[str, Any]:
-    """Index local paths inside the working directory or remote git URLs, without running the project.
-
-    @param paths (list[str] | None): roots, default the working directory.
-    @param languages (list[str] | None): selected languages.
-    @param remove_missing (bool): retire missing sources.
-    @param ref (str | None): remote branch, tag or commit.
-    @return (dict): counts, changed files and notices.
+    """Index source code into the graph: files, declarations such as Function and Class, module references, and call
+    sites, each cited by file and line. A module reference that names an indexed file links the two files with IMPORTS,
+    or REEXPORTS for a re-export. A call whose target its scopes, imports, and receiver types determine also links the
+    caller to that declaration with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a
+    base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its
+    handler to an Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it
+    matches with REQUESTS. paths are directories inside the server's working directory (default: the working directory
+    itself) or remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside
+    the working directory is read, and the project is never run or built. Unchanged files cost no write. languages
+    limits the run to these language ids. remove_missing retires the files indexed before that this run did not index.
+    Returns counts by status, the files that changed, and the skipped files and notices.
     """
     roots = code_roots(paths)
     g = await _graph_handle()
@@ -1034,6 +1038,26 @@ async def check_citations(answer: str) -> dict[str, Any]:
     return to_jsonable(_check_citations(answer, _session_evidence.get(_evidence)))
 
 
+async def search(
+    query: str,
+    types: list[str] | None = None,
+    kinds: list[str] | None = None,
+    k: PositiveInteger = 20,
+    seeds: str | None = None,
+    rerank: str | None = None,
+    as_of: str | None = None,
+    known_at: str | None = None,
+) -> dict[str, Any]:
+    """Rank the entities and source passages matching a query, best first, without walking the graph or building
+    context. Each hit has kind (entity or passage), id, score, matched (the query words it holds), and the entity or
+    passage. kinds limits the hit kinds and types the entity types. seeds and rerank are tiers as in retrieve. Use it
+    to find ids for neighbors, find_path, or retrieve with entity_ids. as_of and known_at work as in retrieve."""
+    g = await _graph_handle()
+    return to_jsonable(
+        await g.search(query, types=types, kinds=kinds, k=k, seeds=seeds, rerank=rerank, as_of=as_of, known_at=known_at)
+    )
+
+
 async def neighbors(
     entity_id: str,
     depth: PositiveInteger = 1,
@@ -1232,6 +1256,7 @@ TOOLS = [
     graph_diff,
     retrieve,
     check_citations,
+    search,
     neighbors,
     find_path,
     maintenance_decay,
@@ -1248,6 +1273,7 @@ _READ_ONLY = frozenset(
         "get_schema",
         "suggest_schema",
         "retrieve",
+        "search",
         "find_entities",
         "neighbors",
         "find_path",

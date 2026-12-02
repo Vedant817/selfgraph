@@ -14,7 +14,7 @@ from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._export import facts_document, obsidian_vault
 from ._maintenance import inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
-from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, traced_method
+from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import check_citations
 from .code import Code
 from .contradiction import judge_contradictions
@@ -52,6 +52,7 @@ from .models import (
     PathResult,
     Readiness,
     RetrievalResult,
+    SearchResult,
     SourceDiff,
     as_input,
     check_options,
@@ -70,11 +71,12 @@ from .resolution import (
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations
 from .resources._common import page_limit
+from .retrieval import KINDS, first_number, followed, require_hops
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
-from .retrieval import first_number, followed, require_hops
 from .retrieval import neighbors as _neighbors
 from .retrieval import retrieve as _retrieve
+from .retrieval import search as _search
 from .schema import (
     ContradictionMode,
     Schema,
@@ -511,6 +513,62 @@ class SelfGraph:
         @return (CitationReport): ok, unknown numbers, uncited sentences, and unsupported cited sentences.
         """
         return check_citations(answer, evidence)
+
+    @traced_method("selfgraph.search", search_attributes)
+    async def search(
+        self,
+        query: str,
+        *,
+        types: list[str] | None = None,
+        kinds: list[str] | None = None,
+        k: int = 20,
+        seeds: tiers.SeedTier | None = None,
+        rerank: tiers.RerankTier | None = None,
+        as_of: datetime | str | None = None,
+        known_at: datetime | str | None = None,
+    ) -> SearchResult:
+        """Rank the entities and source passages that match a query, without walking the graph or building context.
+
+        @param query (str): the query.
+        @param types (list[str] | None): keep only entities of these types; with a schema, an alias matches its type.
+        @param kinds (list[str] | None): "entity", "passage", or both (the default).
+        @param k (int): the most hits to return.
+        @param seeds (SeedTier | None): the seeding tier that finds entities, or None for the graph's tier.
+        @param rerank (RerankTier | None): the tier that reorders the hits, or None for the graph's tier.
+        @param as_of (datetime | str | None): read the graph at this valid time, as retrieve does, or None for now.
+        @param known_at (datetime | str | None): read only what the graph held at this time; alone, it also sets as_of.
+        @return (SearchResult): the hits as {kind, id, score, matched, entity or passage}, best first, ties by id, and
+            the tiers that ran.
+        """
+        if not isinstance(query, str):
+            raise ValidationError(f"query must be a string, got {type_name(query)}")
+        if not query.strip():
+            raise ValidationError("query cannot be empty")
+        for name, given in (("types", types), ("kinds", kinds)):
+            if given is not None:
+                _ops._require_list(name, given)
+                if not given:
+                    raise ValidationError(f"{name} must name at least one {name[:-1]}", field=name)
+        wrong = next((kind for kind in kinds or () if kind not in KINDS), None)
+        if wrong is not None:
+            raise ValidationError(f"kinds must be entity or passage, got {wrong!r}", field="kinds")
+        _ops._require_int("k", k)
+        if k < 1:
+            raise ValidationError(f"k must be >= 1, got {k}", field="k")
+        seed_tier = self._seeds if seeds is None else self._seed_tier(seeds)
+        rerank_tier = self._rerank if rerank is None else self._rerank_tier(rerank)
+        at = _ops.parse_as_of(as_of, known_at)
+        await self._ensure_ready()
+        return await _search(
+            self,
+            query,
+            types=types,
+            kinds=tuple(kinds or KINDS),
+            k=int(k),
+            seeds=seed_tier,
+            rerank=rerank_tier,
+            as_of=at,
+        )
 
     async def check_answerable(
         self,

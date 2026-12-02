@@ -176,7 +176,7 @@ export function codeRoots(paths: readonly string[] | null | undefined, tool = "i
     } catch {}
     if (real !== base && !real.startsWith(base + sep)) {
       throw new ValidationError(
-        `${tool} reads only directories inside the server's working directory; ${pyRepr(path)} is outside it`,
+        `${tool} reads only directories inside the server's working directory; ${pyRepr(maskUri(path))} is outside it`,
       );
     }
     return real;

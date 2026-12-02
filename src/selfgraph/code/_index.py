@@ -121,13 +121,27 @@ class Code:
     ) -> CodeIndexResult:
         """Index local directories or shallow remote repositories without executing them.
 
-        @param roots (str | Sequence): up to eight paths or git URLs.
-        @param languages (Sequence | None): selected languages.
-        @param ignore (Sequence | None): ignore patterns.
-        @param limits (CodeLimits | Mapping | None): bounds.
-        @param remove_missing (bool): retire missing sources.
-        @param ref (str | None): branch, tag or commit for remote roots.
-        @return (CodeIndexResult): indexed files and notices.
+        A module reference that names an indexed file links the two files with IMPORTS, or REEXPORTS for a re-export. A
+        call whose target its scopes, imports, and receiver types determine also links the caller to that declaration
+        with CALLS, or CONSTRUCTS for a type. A type links to each indexed type it names as a base with EXTENDS, or
+        IMPLEMENTS for an interface it implements. A route registered with a literal path links its handler to an
+        Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it matches with
+        REQUESTS.
+
+        Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when
+        there are several roots). A file whose facts and text are unchanged since the last run costs no write. A
+        changed file replaces its source, so what it no longer states is retired. The project is never run, built, or
+        installed.
+
+        @param roots (str | os.PathLike[str] | Sequence[str | os.PathLike[str]]): one directory or git URL, or up to
+            eight that form one graph.
+        @param languages (Sequence[str] | None): the language ids to index, such as ["python", "typescript"], or None
+            for every language with an installed grammar.
+        @param ignore (Sequence[str] | None): extra ignore patterns in .gitignore syntax, applied at each root.
+        @param limits (CodeLimits | Mapping[str, Any] | None): bounds on files, bytes, entries, entities, and relations.
+        @param remove_missing (bool): retire the files indexed before that this run did not index.
+        @param ref (str | None): the branch, tag or commit to fetch for remote roots.
+        @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
         """
         if isinstance(roots, str | os.PathLike):
             roots = [roots]

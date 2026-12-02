@@ -33,7 +33,7 @@ from .extraction.chunking import CHUNKINGS
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
-from .retrieval import DIRECTIONS, MAX_DEPTH, STRATEGIES
+from .retrieval import DIRECTIONS, KINDS, MAX_DEPTH, STRATEGIES
 from .runtime import (
     DECISION_CLEARABLE,
     PREFERENCE_CLEARABLE,
@@ -939,6 +939,28 @@ def build_parser() -> argparse.ArgumentParser:
     cc.add_argument("answer", metavar="ANSWER_FILE", help="the answer text file, or - for stdin")
     cc.add_argument("--evidence", required=True, metavar="FILE", help="the JSON that retrieve --numbered printed")
     cc.set_defaults(func=_check_citations)
+
+    se = sub.add_parser("search", help="rank the entities and passages matching a query; unquoted words join")
+    se.add_argument("query", nargs="+")
+    se.add_argument("--type", action="append", help="keep only entities of this type (repeatable)")
+    se.add_argument("--kind", choices=KINDS, default=None, help="return only entities or only passages")
+    se.add_argument("--k", type=int, default=20, help="most hits (default 20)")
+    se.add_argument("--seeds", choices=LADDERS["seeds"], default=None, help="seeding tier (default: the level's)")
+    se.add_argument("--rerank", choices=LADDERS["rerank"], default=None, help="reranking tier (default: the level's)")
+    se.add_argument("--as-of", type=_time("as_of"), help=f"read the graph as of this time ({_ISO})")
+    se.add_argument("--known-at", type=_time("known_at"), help=f"read only what the graph held at this time ({_ISO})")
+    se.set_defaults(
+        func=lambda g, a: g.search(
+            " ".join(a.query),
+            types=a.type,
+            kinds=a.kind and [a.kind],
+            k=a.k,
+            seeds=a.seeds,
+            rerank=a.rerank,
+            as_of=a.as_of,
+            known_at=a.known_at,
+        )
+    )
 
     nb = sub.add_parser("neighbors", help="list the entities within --depth hops of an entity, nearest first")
     nb.add_argument("id")

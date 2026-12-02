@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .._ops import _require_int
-from ..errors import ValidationError
+from ..errors import ValidationError, mask_uri
 from ..ids import type_name
 from ..models import CodeLimits, CodeNotice, CodeSkip, check_options
 from ._ignore import Rule, ignored, parse_rules
@@ -72,14 +72,14 @@ def check_roots(roots: list[str]) -> tuple[list[str], list[str]]:
         try:
             info = os.lstat(root)
         except OSError:
-            raise ValidationError(f"code root {root!r} does not exist") from None
+            raise ValidationError(f"code root {mask_uri(root)!r} does not exist") from None
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise ValidationError(f"code root {root!r} must be a directory, not a file or a symbolic link")
+            raise ValidationError(f"code root {mask_uri(root)!r} must be a directory, not a file or a symbolic link")
         real.append(os.path.realpath(root))
     for i, a in enumerate(real):
         for j, b in enumerate(real):
             if i != j and (a == b or a.startswith(b.rstrip(os.sep) + os.sep)):
-                raise ValidationError(f"code roots must not overlap: {roots[i]!r} and {roots[j]!r}")
+                raise ValidationError(f"code roots must not overlap: {mask_uri(roots[i])!r} and {mask_uri(roots[j])!r}")
     names = [os.path.basename(path) for path in real]
     if len(real) > 1 and len(set(names)) < len(names):
         raise ValidationError("code roots must have different directory names, since each one prefixes its paths")

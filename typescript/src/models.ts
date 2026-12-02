@@ -728,6 +728,28 @@ export interface CitationReport {
   unsupported: UnsupportedSentence[];
 }
 
+export interface SearchPassage {
+  source_id: string;
+  source_version: string;
+  section: string;
+  text: string;
+}
+
+export interface SearchHit {
+  kind: "entity" | "passage";
+  id: string;
+  score: number;
+  matched: string[];
+  entity: Entity | null;
+  passage: SearchPassage | null;
+}
+
+export interface SearchResult {
+  query: string;
+  hits: SearchHit[];
+  tiers: Record<string, string>;
+}
+
 export interface EntityMatch {
   entity: Entity;
   score: number;

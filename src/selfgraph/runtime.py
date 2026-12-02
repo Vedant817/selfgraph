@@ -804,7 +804,7 @@ def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
         real = os.path.realpath(os.path.join(base, path))
         if real != base and not real.startswith(base + os.sep):
             raise ValidationError(
-                f"{tool} reads only directories inside the server's working directory; {path!r} is outside it"
+                f"{tool} reads only directories inside the server's working directory; {mask_uri(path)!r} is outside it"
             )
         roots.append(real)
     return roots

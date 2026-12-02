@@ -1,8 +1,8 @@
 # Code
 
 `graph.code.index` parses a codebase into a graph of files, declarations, module
-references, and call sites, links each call, import, and base type whose target
-it can settle, and writes it through the normal insert path. Every
+references, call sites, and HTTP endpoints, links each call, import, and base type
+whose target it can settle, and writes it through the normal insert path. Every
 fact carries evidence that quotes the lines it came from, so an answer can cite a
 file and a line. Read the graph back with the usual tools: `retrieve`,
 `neighbors`, `find_path`, `entities`, `relations`, and raw Cypher, and follow
@@ -119,6 +119,7 @@ what the parser recovered, and each error line is reported as a notice.
 | `Function`, `Method`, `Class`, `Interface`, `Struct`, `Enum`, `Type`, `Namespace` | `<type>:<path>:<qualified name>` | the qualified name, such as `Service.run`; the plain name is an alias | `path`, `language`, `line`, `column`, `end_line`, `end_column`, `signature` (the first line, up to 500 characters) |
 | `Module` | `module:<language>:<name>` | the module as imported; a relative import is named by the path it leads to | `language`, `relative` |
 | `CallSite` | `callsite:<path>:<callee>` | the callee as written, such as `self.store.get` | `path`, `language` |
+| `Endpoint` | `endpoint:<METHOD> <path>` | the method and path, such as `GET /users/{id}` | `method`, `path` |
 
 | Relation | From | To | Properties |
 |----------|------|----|------------|
@@ -131,6 +132,8 @@ what the parser recovered, and each error line is reported as a notice.
 | `CONSTRUCTS` | the caller, as for `CALL_SITE` | the class or other type the call builds | `lines`, `resolution` |
 | `EXTENDS` | a type | an indexed type it names as a base | `lines`, `resolution` |
 | `IMPLEMENTS` | a type that is not an interface | an indexed interface it names as a base | `lines`, `resolution` |
+| `EXPOSES` | the handler of an HTTP route, see [Endpoints](#endpoints) | the endpoint | `lines`, and `resolution` for a handler passed by name |
+| `REQUESTS` | the caller of an HTTP client call, as for `CALL_SITE` | the one endpoint its literal path matches | `lines` |
 
 A method defined outside its type, such as a Go method, a Rust `impl` method, a
 C++ `Type::method` definition, or a Kotlin extension function, is qualified by
@@ -255,6 +258,54 @@ skips deleted entities. A missing start raises `NotFoundError`.
 
 From the CLI, run `selfgraph code impact ID`, with `--out` for callees
 ([CLI](cli.md#code-impact)). The MCP tool is the read-only `code_impact`.
+
+## Endpoints
+
+A route registered with a literal path gives an `Endpoint` and an `EXPOSES`
+relation from its handler, whose evidence quotes the line that registers it:
+
+| Language | Routes | Method |
+|----------|--------|--------|
+| Python | `@<router>.get`, `.post`, `.put`, `.patch`, `.delete`, or `.route` on a function, such as `@app.get("/items/{id}")` | the decorator name; `route` reads `methods=[...]` and is `GET` without it |
+| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete` | the method name |
+| Java | `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, `@RequestMapping` on a method, after the class's `@RequestMapping` path | the annotation; `@RequestMapping` reads `method = RequestMethod.X` |
+| Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
+
+The path comes from the first string literal, or `value =` or `path =` in a Java
+annotation. Parameters written `:name`, `<name>`, or `<int:name>` become `{name}`,
+so `/users/:id` and `/users/<int:id>` both give `/users/{id}`. A route that takes
+every method, such as `http.HandleFunc` without a method or `@RequestMapping`
+without `method`, has the method `ANY`. Nothing is guessed: a route whose path,
+methods, or class prefix is not a plain literal, such as an f-string, a template
+with `${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a
+leading `/` gets one, as the mapping annotations add it; in other languages such
+a path is not a route.
+
+The handler is the decorated or annotated function. A handler passed by name,
+such as `getUser` or `s.getItem`, resolves the way a call to that name would, and
+`resolution` says how. An inline function, or a name that does not resolve,
+leaves the declaration around the registration, or the file for top-level code,
+as the one that exposes the endpoint. Routes in several files with the same
+method and path share one endpoint.
+
+A client call whose URL is a string literal links its caller to an endpoint with
+`REQUESTS`:
+
+| Language | Client calls | Method |
+|----------|--------------|--------|
+| JavaScript, TypeScript | `fetch("/p")`, `fetch("/p", { method: "POST" })`, `axios.get("/p")` and `post`, `put`, `patch`, `delete` | `GET` for `fetch` without a `method`; unknown when the options are not an object literal or `method` is not a literal |
+| Python | `requests.get("/p")` and `httpx.get`, and `post`, `put`, `patch`, `delete` | the function name |
+| Java | `RestTemplate` `getForObject`, `getForEntity`, `postForObject`, `postForEntity`, `postForLocation`, `patchForObject`, and `WebClient` `.get().uri("/p")` and the other methods | the method name |
+
+An absolute URL matches on its path, and a query or fragment is dropped, so
+`"https://api.example.com/users/7?full=1"` asks for `/users/7`. A path matches an
+endpoint when it has as many segments and each one equals the template's or fills
+a `{name}` parameter. When the call's method is known, the endpoint's must be the
+same or `ANY`; when it is unknown, any method matches. The call is linked only
+when exactly one endpoint in the graph matches, so `GET /users/me` with both
+`/users/me` and `/users/{id}` declared, or a path served by two services under
+different methods, stays unlinked. A template literal with `${...}`, a
+concatenation, or a variable is never read as a URL.
 
 ## Accuracy
 
