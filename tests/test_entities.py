@@ -1,9 +1,11 @@
+import asyncio
 import re
+from types import SimpleNamespace
 
 import pytest
 from helpers import HYDRADB, create_entities, fresh_graph, make_store, new_graph, run, unique_ns, utc
 
-from selfgraph import ConflictError, NotFoundError, SyncSelfGraph, ValidationError, entity_id
+from selfgraph import ConflictError, NotFoundError, StoreError, SyncSelfGraph, ValidationError, _ops, entity_id
 from selfgraph.resources._common import encode_cursor
 
 
@@ -435,3 +437,58 @@ def test_the_sync_client_runs_the_batch_methods():
         g.entities.create("Ann", "Person")
         assert [e.name for e in g.entities.update_many([{"id": "person:ann", "name": "Anna"}])] == ["Anna"]
         assert g.entities.delete_many(["person:ann"]).deleted_entities == 1
+
+
+def test_parallel_reads_wait_for_the_whole_group_before_raising_a_failure():
+    async def go():
+        release = asyncio.Event()
+        slow_done = False
+
+        async def fail():
+            raise StoreError("read failed")
+
+        async def slow():
+            nonlocal slow_done
+            await release.wait()
+            slow_done = True
+            return "ok"
+
+        runner = SimpleNamespace(parallel_reads=4)
+        task = asyncio.ensure_future(_ops._reads(runner, fail, slow))
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert not slow_done
+        release.set()
+        with pytest.raises(StoreError, match="read failed"):
+            await task
+        assert slow_done
+
+    run(go())
+
+
+def test_preferences_about_returns_current_edges_in_id_order():
+    async def go():
+        async def nodes(ns, label, **kwargs):
+            return [{"id": "profile:p1"}]
+
+        async def edges(ns, **kwargs):
+            return [
+                {
+                    "from_id": "profile:p1",
+                    "to_id": "person:x",
+                    "type": "VALUES",
+                    "props": {"id": "preference:z", "about_entity": "person:x"},
+                },
+                {
+                    "from_id": "profile:p1",
+                    "to_id": "person:x",
+                    "type": "VALUES",
+                    "props": {"id": "preference:a", "about_entity": "person:x"},
+                },
+            ]
+
+        runner = SimpleNamespace(match_nodes=nodes, match_edges=edges)
+        got = await _ops._preferences_about(runner, "ns", {"person:x", "person:y"})
+        assert [e["props"]["id"] for e in got] == ["preference:a", "preference:z"]
+
+    run(go())

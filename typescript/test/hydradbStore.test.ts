@@ -1,11 +1,51 @@
 import { describe, expect, it } from "vitest";
 
 import { type GraphStore, HydraDBStore, SelfGraph, StoreError } from "../src/index.js";
+import { independentReads, preferencesAbout } from "../src/ops.js";
+import type { GraphPrimitives } from "../src/protocols.js";
 import { forEachStore, type StoreSpec, uniqueNs } from "./helpers.js";
 
 const props = (ns: string, id: string) => ({ id, ns, name: id });
 
 function suite(spec: StoreSpec) {
+  it.runIf(spec.name === "hydradb")("deletes every version of a batch of edges from each source", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("batched_delete");
+    const sid = "relation:moved";
+    const nodes = ["x:a", "x:b", "x:c", "x:d"];
+    const edges = [
+      [sid, 1, "x:a", "x:b"],
+      [sid, 2, "x:a", "x:b"],
+      [sid, 3, "x:c", "x:d"],
+      ["relation:kept", 1, "x:a", "x:b"],
+    ] as const;
+    try {
+      await store.initialize();
+      for (const node of nodes) {
+        await store.upsertNode(ns, "Entity", node, {
+          ...props(ns, node),
+          type: "X",
+          aliases: [],
+          external_ids_json: "{}",
+          properties_json: "{}",
+          source_count: 0,
+          created_at: "2026-01-01T00:00:00+00:00",
+          updated_at: "2026-01-01T00:00:00+00:00",
+        });
+      }
+      for (const [id, revision, source, target] of edges) {
+        const edge = { id, ns, revision, is_current: revision !== 1 || id !== sid };
+        expect(await store.createEdge(ns, "LINK", "Entity", source, "Entity", target, edge)).toBe(true);
+      }
+      expect(await store.deleteEdgesFrom(ns, [sid, "relation:missing"], ["x:a", "x:c", "x:a"])).toBe(3);
+      expect(await store.listEdgeVersions(ns, sid)).toEqual([]);
+      expect(await store.listEdgeVersions(ns, "relation:kept")).toHaveLength(1);
+    } finally {
+      for (const node of nodes) await store.deleteNode(ns, "Entity", node);
+      await store.close();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("keeps parallel versions and namespace isolation in point reads", async () => {
     const store = spec.make();
     const namespaces = [uniqueNs("point"), uniqueNs("point_other")];
@@ -249,6 +289,63 @@ it("filters version reads after selecting sources", async () => {
   expect(versions).not.toContain("r.`sid`");
   expect(batch).toContain("r.sid IN $sids");
   expect(batch).toContain("RETURN a.id AS source");
+});
+
+describe("parallel reads", () => {
+  it("waits for the whole group before raising a failure", async () => {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let slowDone = false;
+    const runner = { parallelReads: 4 } as unknown as GraphPrimitives;
+    const task = independentReads(
+      runner,
+      async () => {
+        throw new StoreError("read failed");
+      },
+      async () => {
+        await released;
+        slowDone = true;
+        return "ok";
+      },
+    );
+    const pending = Symbol("pending");
+    const raced = await Promise.race([
+      task.then(
+        () => "settled",
+        () => "settled",
+      ),
+      new Promise((resolve) => setTimeout(() => resolve(pending), 50)),
+    ]);
+    expect(raced).toBe(pending);
+    expect(slowDone).toBe(false);
+    release();
+    await expect(task).rejects.toThrow("read failed");
+    expect(slowDone).toBe(true);
+  });
+
+  it("returns current preference edges in id order", async () => {
+    const runner = {
+      matchNodes: async () => [{ id: "profile:p1" }],
+      matchEdges: async () => [
+        {
+          from_id: "profile:p1",
+          to_id: "person:x",
+          type: "VALUES",
+          props: { id: "preference:z", about_entity: "person:x" },
+        },
+        {
+          from_id: "profile:p1",
+          to_id: "person:x",
+          type: "VALUES",
+          props: { id: "preference:a", about_entity: "person:x" },
+        },
+      ],
+    } as unknown as GraphPrimitives;
+    const got = await preferencesAbout(runner, "ns", new Set(["person:x", "person:y"]));
+    expect(got.map((e) => e.props.id)).toEqual(["preference:a", "preference:z"]);
+  });
 });
 
 describe("HydraDB write queue failure", () => {
