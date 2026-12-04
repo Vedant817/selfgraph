@@ -93,6 +93,7 @@ from selfgraph.runtime import (
     _llm_concurrency,
     _llm_timeout,
     _read_only,
+    check_settings,
     dumps,
     namespace_listing,
     parse_json,
@@ -103,6 +104,7 @@ from selfgraph.runtime import (
 )
 from selfgraph.schema import validate_against_schema
 from selfgraph.stores.kuzu import _kuzu_error
+from selfgraph.stores.pg_hydradb import PgHydraDBStore
 from selfgraph.terms import expand_tokens, schema_forms
 
 LENIENT_EVENT_TIMES = [
@@ -2109,6 +2111,18 @@ async def _raise_later(exc):
     raise exc
 
 
+DEAD_PG = "postgresql://reader:secret@127.0.0.1:1/app"
+
+
+async def _checked(settings):
+    """Validate settings inside a coroutine, so error_of can await the failure.
+
+    @param settings (GraphSettings): the settings.
+    @return (None): nothing; raises what check_settings raises.
+    """
+    check_settings(settings)
+
+
 async def error_of(call):
     """Await a call that should fail and return its error as the wire fields both SDKs report.
 
@@ -2240,6 +2254,10 @@ async def choice_errors(graph):
         "read_only_store": await error_of(_raise_later(read_only_store("upsert_node"))),
         "unsupported_read": await error_of(_raise_later(unsupported_read("list every entity"))),
         "graph_unavailable": await error_of(_raise_later(graph_unavailable("it's", "is not registered"))),
+        "postgres_write": await error_of(PgHydraDBStore(DEAD_PG, graph="work").upsert_node("n", "Entity", "x", {})),
+        "postgres_scan": await error_of(PgHydraDBStore(DEAD_PG, graph="work").count_nodes_by_ns("Entity")),
+        "postgres_uri": await error_of(_checked(GraphSettings(store="postgres", uri="bolt://u:p@h/db", database="g"))),
+        "postgres_graph": await error_of(_checked(GraphSettings(store="postgres", uri=DEAD_PG))),
         "list_limit_zero": await error_of(graph.entities.list(limit=0)),
         "list_limit_text": await error_of(graph.entities.list(limit="5")),
         "list_limit_float_non_integer": await error_of(graph.entities.list(limit=5.5)),

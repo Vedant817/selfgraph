@@ -70,6 +70,7 @@ import {
   NotFoundError,
   neighborsDot,
   neighborsMermaid,
+  PgHydraDBStore,
   SelfGraph,
   SelfGraphError,
   toJsonable,
@@ -104,6 +105,7 @@ import { dumps } from "../../src/output.js";
 import { tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
+  checkSettings,
   DEFAULT_SETTINGS,
   falkorCredentials,
   globPattern,
@@ -114,6 +116,7 @@ import {
   readOnlySetting,
   SYNC_GLOBS,
   scanFolder,
+  settingsFromEnv,
   syncFiles,
 } from "../../src/runtime.js";
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
@@ -2520,6 +2523,8 @@ const USES_SPEC = {
 
 class Opaque {}
 
+const DEAD_PG = "postgresql://reader:secret@127.0.0.1:1/app";
+
 /**
  * Run a call that should fail and return its error as the wire fields both SDKs report.
  *
@@ -2670,6 +2675,14 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     graph_unavailable: await errorOf(async () => {
       throw graphUnavailable("it's", "is not registered");
     }),
+    postgres_write: await errorOf(() =>
+      new PgHydraDBStore(DEAD_PG, { graph: "work" }).upsertNode("n", "Entity", "x", {}),
+    ),
+    postgres_scan: await errorOf(() => new PgHydraDBStore(DEAD_PG, { graph: "work" }).countNodesByNs()),
+    postgres_uri: await errorOf(async () =>
+      checkSettings(settingsFromEnv({ store: "postgres", uri: "bolt://u:p@h/db", database: "g" }, {})),
+    ),
+    postgres_graph: await errorOf(async () => checkSettings(settingsFromEnv({ store: "postgres", uri: DEAD_PG }, {}))),
     list_limit_zero: await errorOf(() => graph.entities.list({ limit: 0 })),
     list_limit_text: await errorOf(() => graph.entities.list({ limit: "5" } as never)),
     list_limit_float_non_integer: await errorOf(() => graph.entities.list({ limit: 5.5 })),

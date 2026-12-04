@@ -58,6 +58,7 @@ import { CypherStore, Neo4jStore } from "./stores/cypher.js";
 import { FalkorDBStore } from "./stores/falkordb.js";
 import { HydraDBStore } from "./stores/hydradb.js";
 import { KuzuStore } from "./stores/kuzu.js";
+import { PgHydraDBStore } from "./stores/pgHydradb.js";
 import { clamp, type Level, PRESETS, requireLevel } from "./tiers.js";
 import { checkOptions, isUnstorable, MAX_JSON_DEPTH, requireCleanJson, requireNamespace } from "./validate.js";
 
@@ -112,7 +113,10 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   read_only: null,
 });
 
-const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = { kuzu: ["auth", "database"] };
+const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = {
+  kuzu: ["auth", "database"],
+  postgres: ["auth"],
+};
 const FALKOR_SCHEMES = ["redis", "rediss", "falkor", "falkors"];
 const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL";
 const PARAM_REF = new RegExp(`\\$([${PY_WORD_CLASS}]+)`, "gu");
@@ -650,7 +654,33 @@ const SERVER_STORES: Record<string, { address: string; build: (uri: string, sett
     memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
     hydradb: { address: "a Bolt URI", build: (uri, s) => new HydraDBStore(uri, boltOptions(s)) },
     falkordb: { address: FALKOR_ADDRESS, build: falkorStore },
+    postgres: {
+      address: "a postgresql:// URI",
+      build: (uri, s) =>
+        new PgHydraDBStore(uri, { graph: s.database!, namespace: s.namespace ?? DEFAULT_SETTINGS.namespace }),
+    },
   };
+
+/**
+ * Reject a postgres store setting without a postgresql URI or without the pg_hydradb graph name.
+ *
+ * @param uri (string): the configured URI.
+ * @param database (string | null): the configured graph name.
+ */
+function requirePostgres(uri: string, database: string | null): void {
+  if (!["postgres", "postgresql"].includes(splitScheme(uri)[0].toLowerCase())) {
+    throw new ValidationError("invalid Postgres address: the 'postgres' store expects a postgresql:// URI", {
+      code: "invalid_setting",
+      field: "uri",
+    });
+  }
+  if (!database) {
+    throw new ValidationError(`the 'postgres' store needs the pg_hydradb graph name; pass ${settingHint("database")}`, {
+      code: "invalid_setting",
+      field: "database",
+    });
+  }
+}
 
 export const STORES: readonly string[] = [...Object.keys(SERVER_STORES), "kuzu"];
 
@@ -725,6 +755,7 @@ export function buildStore(settings: GraphSettings): GraphStore {
   const server = SERVER_STORES[kind];
   if (server === undefined) throw unknownStore(settings);
   requireStoreUri(kind, settings.uri);
+  if (kind === "postgres") requirePostgres(settings.uri!, settings.database);
   return server.build(settings.uri!, settings);
 }
 
@@ -863,6 +894,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   const kind = storeKind(settings);
   if (!STORES.includes(kind)) throw unknownStore(settings);
   if (kind !== "kuzu") requireStoreUri(kind, settings.uri);
+  if (kind === "postgres") requirePostgres(settings.uri!, settings.database);
   requireSchemaMode(settings.schema_mode || "warn");
   requireLevel("level", settings.level || "balanced");
   requireLevel("max_tier", settings.max_tier || "max");
