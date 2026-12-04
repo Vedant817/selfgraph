@@ -153,6 +153,8 @@ def check_llm_config(config: LLMConfig) -> None:
     @param config (LLMConfig): the LLM settings.
     @return (None): nothing; raises ValidationError on an unknown provider.
     """
+    if config.base_url:
+        return
     try:
         import litellm
     except ImportError:
