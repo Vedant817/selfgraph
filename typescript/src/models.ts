@@ -758,6 +758,7 @@ export interface RetrievalResult {
   tiers: Record<string, string>;
   hubs: string[];
   evidence?: ContextEvidence[];
+  truncated?: boolean;
 }
 
 export interface UnsupportedSentence {
@@ -837,6 +838,7 @@ export interface PathResult {
   end: Entity;
   found: boolean;
   steps: PathStep[];
+  truncated?: boolean;
 }
 
 export interface TermCoverage {

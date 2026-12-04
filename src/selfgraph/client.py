@@ -750,7 +750,8 @@ class SelfGraph:
         and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types,
         unresolved placeholders).
 
-        An unreachable store is reported, not raised. This reads every item in the namespace and writes nothing.
+        An unreachable store is reported, not raised. This reads every item in the namespace and writes nothing. A store
+        that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts.
 
         @return (Readiness): ready, reachable, any connection error, the counts, and the lint issues.
         """
@@ -763,7 +764,8 @@ class SelfGraph:
             reader = await self._reader()
             counts, issues = await inspect(reader, self.namespace, self._schema)
         except StoreError as exc:
-            return Readiness(ready=False, reachable=False, error=str(exc), **fields)
+            scans = exc.code == "unsupported_read"
+            return Readiness(ready=scans, reachable=scans, error=str(exc), **fields)
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
 
     @_store_call

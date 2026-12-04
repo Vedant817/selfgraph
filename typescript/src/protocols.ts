@@ -214,6 +214,14 @@ export interface GraphPrimitives {
    */
   entitiesMatching?(ns: string, keys: Iterable<string>): Promise<Props[]>;
   /**
+   * Read the entities whose names hold one of some query words, for a store that cannot list every entity.
+   *
+   * @param ns (string): the namespace.
+   * @param terms (readonly string[]): the query words, sorted.
+   * @return (Props[]): the candidate entities' properties, which retrieve and search rank with BM25.
+   */
+  seedCandidates?(ns: string, terms: readonly string[]): Promise<Props[]>;
+  /**
    * Report which of some node ids exist under one label, for a store that seeks many ids in one read.
    * @param ns (string): the namespace.
    * @param label (string): the node label.

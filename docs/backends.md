@@ -270,5 +270,19 @@ after acquiring a lock. Stores whose lock is a no-op declare
 `lock_refreshes_reads = False` (`lockRefreshesReads = false`); other stores keep
 the read after locking.
 
+A store that cannot list every entity may implement `seed_candidates(ns, terms)`
+(`seedCandidates` in TypeScript). It returns the stored properties of the entities
+whose names hold one of the query words. `retrieve` and `search` then rank only
+those candidates with BM25, instead of reading every entity page.
+
+A store that cuts an edge read short, for example at an engine limit, calls
+`selfgraph.retrieval.mark_partial()` (`markPartial` in TypeScript) during the read.
+Only `match_edges` may come back partial: node reads by id still return every
+node that exists.
+The `retrieve`, `neighbors`, `find_path`, and impact result of that call then has
+`truncated` set to true. `retrieve` and `find_path` leave `truncated` out of their
+output when it is false.
+
 For FalkorDB's optional native RESP parser, install `selfgraph[falkordb-fast]`.
 The regular `falkordb` extra remains available without it.
+

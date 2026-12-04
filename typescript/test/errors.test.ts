@@ -10,9 +10,12 @@ import { z } from "zod";
 import {
   connectionReason,
   escapeControls,
+  graphUnavailable,
   HINTS,
   internalError,
+  readOnlyStore,
   SelfGraphError,
+  unsupportedRead,
   WARNING_HINTS,
 } from "../src/errors.js";
 import {
@@ -216,6 +219,9 @@ describe("error codes", () => {
       store_auth_failed: () => mapError(noToken, "Neo.ClientError.Security.Unauthorized", ""),
       database_not_found: () => mapError(hydradb, "", "database does not exist"),
       wrong_engine: () => mapError(hydradb, "", "unsupported protocol version"),
+      read_only_store: () => raise(readOnlyStore("upsertNode")),
+      unsupported_read: () => raise(unsupportedRead("count every row")),
+      graph_unavailable: () => raise(graphUnavailable("work", "cannot be read by this login")),
       write_too_large: () => hydradb.upsertNode("n", "Entity", "x", { id: "x", blob: "x".repeat(3_000_000) }),
       write_conflict: () => mapError(hydradb, "", "transaction conflict"),
       store_busy: () => busy.runCypher("RETURN 1"),
