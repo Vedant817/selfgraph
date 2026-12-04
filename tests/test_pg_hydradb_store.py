@@ -178,3 +178,29 @@ def test_edge_cases_of_keys_labels_names_and_first_use(work):
     assert [p["name"] for p in found] == ["Ann Lee", "Bob Stone", "Chloé Durand", "Ann"]
     run(fresh.close())
     run(_owner(f"SELECT hydradb.drop_graph('{name}_x'); SELECT hydradb.drop_graph('{name}_y')"))
+
+
+def test_a_row_a_walk_cut_is_walked_alone_after_that(work):
+    name = work[0]
+    run(_owner(f"INSERT INTO {name}.people SELECT g, 'P' || g FROM generate_series(100, 5200) g"))
+    run(_owner(f"INSERT INTO {name}.employment SELECT g, g, 'globex' FROM generate_series(100, 5200) g"))
+    g = _graph(work)
+    run(g.initialize())
+    walks, query = [], g.store._query
+
+    async def counted(sql, *args):
+        walks.extend([args[1]] if "reachable_edges" in sql else [])
+        return await query(sql, *args)
+
+    g.store._query = counted
+    first = run(g.retrieve(entity_ids=["company:acme", "company:globex"], depth=1))
+    cold, walks[:] = list(walks), []
+    second = run(g.retrieve(entity_ids=["company:acme", "company:globex"], depth=1))
+    assert first.truncated and second.truncated
+    assert '{"company": ["globex"]}' in walks and len(walks) < len(cold)
+    walks[:] = []
+    assert len(run(g.neighbors("company:globex", limit=10_000)).neighbors) >= 5000
+    assert walks.count('{"company": ["globex"]}') == 2
+    run(g.store.close())
+    later_page = g.store.match_edges("default", from_label="Entity", to_in=["company:globex"], skip=500)
+    assert _code(lambda: later_page) == "store_closed"

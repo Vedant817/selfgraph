@@ -188,6 +188,33 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     await owner(`SELECT hydradb.drop_graph('${name}_x'); SELECT hydradb.drop_graph('${name}_y')`);
   });
 
+  it("a row a walk cut is walked alone after that", async () => {
+    await owner(`INSERT INTO ${name}.people SELECT g, 'P' || g FROM generate_series(100, 5200) g`);
+    await owner(`INSERT INTO ${name}.employment SELECT g, g, 'globex' FROM generate_series(100, 5200) g`);
+    const g = open();
+    await g.store.initialize();
+    const walks: string[] = [];
+    const store = g.store as unknown as { query: (sql: string, ...args: unknown[]) => Promise<unknown> };
+    const query = store.query.bind(store);
+    store.query = async (sql, ...args) => {
+      if (sql.includes("reachable_edges")) walks.push(args[1] as string);
+      return query(sql, ...args);
+    };
+    const first = await g.retrieve(null, { entity_ids: ["company:acme", "company:globex"], depth: 1 });
+    const cold = walks.splice(0);
+    const second = await g.retrieve(null, { entity_ids: ["company:acme", "company:globex"], depth: 1 });
+    expect([first.truncated, second.truncated]).toEqual([true, true]);
+    expect(walks).toContain('{"company": ["globex"]}');
+    expect(walks.length).toBeLessThan(cold.length);
+    walks.splice(0);
+    expect((await g.neighbors("company:globex", { limit: 10_000 })).neighbors.length).toBeGreaterThanOrEqual(5000);
+    expect(walks.filter((w) => w === '{"company": ["globex"]}')).toHaveLength(2);
+    await g.store.close!();
+    const laterPage = () =>
+      g.store.matchEdges("default", { from_label: "Entity", to_in: ["company:globex"], skip: 500 });
+    expect(await codeOf(laterPage)).toBe("store_closed");
+  });
+
   it("a walk cut by pg_hydradb marks the result truncated", async () => {
     await owner(`INSERT INTO ${name}.people SELECT g, 'P' || g FROM generate_series(100, 5200) g`);
     await owner(`INSERT INTO ${name}.employment SELECT g, g, 'globex' FROM generate_series(100, 5200) g`);
