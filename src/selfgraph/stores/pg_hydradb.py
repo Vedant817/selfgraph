@@ -41,6 +41,8 @@ _CASTS = {"smallint": "bigint", "integer": "bigint", "bigint": "bigint", "uuid":
 _SEEDS_PER_WALK = 128
 _MAX_EDGES = 5000
 _SEED_TERMS = 16
+_CACHED_PAGES = 8
+_CACHED_HUBS = 4096
 _GRAPH = "SELECT needs_refresh FROM hydradb.graphs WHERE name = $1"
 _TABLES = """SELECT t.label, n.nspname, c.relname, t.key_column::text AS key, format_type(k.atttypid, NULL) AS key_type,
 has_table_privilege(c.oid, 'SELECT') AS readable, {extra}
@@ -173,6 +175,8 @@ class PgHydraDBStore:
         self._vertices: dict[str, _Table] = {}
         self._edges: dict[str, _Table] = {}
         self._draft: dict[str, Any] = {}
+        self._pages: dict[tuple, tuple[list[dict], bool]] = {}
+        self._hubs: set[tuple] = set()
 
     async def initialize(self) -> None:
         """Connect and read the graph's registration once, failing when it is missing, paused, or unreadable."""
@@ -491,11 +495,12 @@ class PgHydraDBStore:
         rows.sort(key=lambda p: (str(p.get(order_by)), p["id"]))
         return rows[skip : skip + limit]
 
-    async def _walk(self, seeds: list[tuple[str, Any]], direction: str) -> list[list[str]]:
+    async def _walk(self, seeds: list[tuple[str, Any]], direction: str, flags: list[bool]) -> list[list[str]]:
         """List the edges one hop from the seeds with reachable_edges, halving the seeds when a walk is cut short.
 
         @param seeds (list[tuple[str, Any]]): (vertex label, key) pairs, at most _SEEDS_PER_WALK.
         @param direction (str): "outgoing" or "incoming".
+        @param flags (list[bool]): gets an entry when one seed alone is cut.
         @return (list[list[str]]): the reached edges as [label, key text]; marks the read partial when one seed alone
             is cut.
         """
@@ -504,28 +509,57 @@ class PgHydraDBStore:
             grouped.setdefault(label, []).append(key)
         options = {"max_depth": 1, "direction": direction, "max_edges": _MAX_EDGES, "max_sources": _SEEDS_PER_WALK}
         [row] = await self._fetch(_WALK, self._graph, json.dumps(grouped), json.dumps(options))
-        if any(reason != "depth" for reason in json.loads(row["truncated"])):
-            if len(seeds) > 1:
-                half = len(seeds) // 2
-                return [*await self._walk(seeds[:half], direction), *await self._walk(seeds[half:], direction)]
+        cut = any(reason != "depth" for reason in json.loads(row["truncated"]))
+        if cut and len(seeds) > 1:
+            half = len(seeds) // 2
+            return [
+                *await self._walk(seeds[:half], direction, flags),
+                *await self._walk(seeds[half:], direction, flags),
+            ]
+        if len(seeds) == 1:
+            self._hubs.discard((direction, *seeds[0]))
+        if cut:
+            if len(self._hubs) >= _CACHED_HUBS:
+                self._hubs.clear()
+            self._hubs.add((direction, *seeds[0]))
+            flags.append(True)
             mark_partial()
         return json.loads(row["items"])
 
-    async def _adjacent(self, ns: str, ids: list[str], direction: str) -> list[dict]:
-        """Read every edge one hop from some entities, a walk per batch of rows and a key lookup per edge table.
+    async def _adjacent(self, ns: str, ids: list[str], direction: str, more: bool) -> list[dict]:
+        """Read every edge one hop from some entities, reusing the last read of the same entities for a later page.
+
+        A row whose edges a walk once cut short is walked on its own after that, so it does not cut the others.
 
         @param ns (str): namespace.
-        @param ids (list[str]): the entity ids.
+        @param ids (list[str]): the entity ids, sorted.
         @param direction (str): "outgoing" or "incoming".
+        @param more (bool): whether the caller is reading a later page of the same edges.
         @return (list[dict]): the edges, as _edge_rows returns them.
         """
         await self._open(ns)
+        key = (ns, direction, tuple(ids))
+        if more and key in self._pages:
+            edges, partial = self._pages[key]
+            if partial:
+                mark_partial()
+            return edges
         seeds = [(self._vertices[p].label, k) for p, keys in self._keys(self._vertices, ids).items() for k in keys]
+        hubs = [seed for seed in seeds if (direction, *seed) in self._hubs]
+        rest = [seed for seed in seeds if (direction, *seed) not in self._hubs]
         items: list[list[str]] = []
-        for at in range(0, len(seeds), _SEEDS_PER_WALK):
-            items += await self._walk(seeds[at : at + _SEEDS_PER_WALK], direction)
+        flags: list[bool] = []
+        for batch in [[hub] for hub in hubs] + [
+            rest[at : at + _SEEDS_PER_WALK] for at in range(0, len(rest), _SEEDS_PER_WALK)
+        ]:
+            items += await self._walk(batch, direction, flags)
         prefixes = {t.label: t.prefix for t in self._edges.values()}
-        return await self._edge_rows(ns, [f"relation:{prefixes[label]}:{key}" for label, key in items])
+        edges = await self._edge_rows(ns, [f"relation:{prefixes[label]}:{key}" for label, key in items])
+        self._pages.pop(key, None)
+        self._pages[key] = (edges, bool(flags))
+        while len(self._pages) > _CACHED_PAGES:
+            self._pages.pop(next(iter(self._pages)))
+        return edges
 
     async def _edge_rows(self, ns: str, ids: Iterable[str]) -> list[dict]:
         """Read edge rows by relation id, one key lookup per table.
@@ -601,7 +635,7 @@ class PgHydraDBStore:
         start, direction = (froms, "outgoing") if froms is not None else (tos, "incoming")
         rows = [
             e
-            for e in await self._adjacent(ns, sorted(start), direction)
+            for e in await self._adjacent(ns, sorted(start), direction, id_gt is not None or skip > 0)
             if (froms is None or e["from_id"] in froms)
             and (tos is None or e["to_id"] in tos)
             and (type is None or e["type"] == type)

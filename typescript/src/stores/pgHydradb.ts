@@ -41,6 +41,8 @@ const CASTS: Record<string, string> = { smallint: "bigint", integer: "bigint", b
 const SEEDS_PER_WALK = 128;
 const MAX_EDGES = 5000;
 const SEED_TERMS = 16;
+const CACHED_PAGES = 8;
+const CACHED_HUBS = 4096;
 const WRITES =
   "lockNode upsertNode upsertNodes createEdge createEdges updateCurrentEdge removeNodeLabel deleteNode deleteNodes deleteNodesBy deleteEdges deleteEdgesTouchingByType";
 const GRAPH = "SELECT needs_refresh FROM hydradb.graphs WHERE name = $1";
@@ -133,6 +135,16 @@ function keyOf(table: Table, text: string): string | bigint | null {
 }
 
 /**
+ * The key a row is remembered under once a walk in one direction cut its edges short.
+ * @param direction (string): "outgoing" or "incoming".
+ * @param seed ([string, string | bigint]): the vertex label and key.
+ * @return (string): the key.
+ */
+function hubKey(direction: string, seed: [string, string | bigint]): string {
+  return JSON.stringify([direction, seed[0], `${seed[1]}`]);
+}
+
+/**
  * Build the fixed read of some columns of a table's rows.
  * @param table (Table): the table.
  * @param columns (string): the quoted columns, each cast to text.
@@ -205,6 +217,8 @@ export class PgHydraDBStore implements GraphStore {
   private pool: Pool | null = null;
   private closed = false;
   private starting: Promise<void> | null = null;
+  private pages = new Map<string, { edges: EdgeRow[]; partial: boolean }>();
+  private hubs = new Set<string>();
   private vertices = new Map<string, Table>();
   private edges = new Map<string, Table>();
   private draft: Record<string, unknown> = {};
@@ -612,9 +626,14 @@ export class PgHydraDBStore implements GraphStore {
    * List the edges one hop from the seeds with reachable_edges, halving the seeds when a walk is cut short.
    * @param seeds (Array<[string, string | bigint]>): (vertex label, key) pairs, at most SEEDS_PER_WALK.
    * @param direction (string): "outgoing" or "incoming".
+   * @param flags (boolean[]): gets an entry when one seed alone is cut.
    * @return (string[][]): the reached edges as [label, key text]; marks the read partial when one seed alone is cut.
    */
-  private async walk(seeds: Array<[string, string | bigint]>, direction: string): Promise<string[][]> {
+  private async walk(
+    seeds: Array<[string, string | bigint]>,
+    direction: string,
+    flags: boolean[],
+  ): Promise<string[][]> {
     const grouped = new Map<string, string[]>();
     for (const [label, key] of seeds) {
       grouped.set(label, [...(grouped.get(label) ?? []), typeof key === "bigint" ? `${key}` : JSON.stringify(key)]);
@@ -622,41 +641,63 @@ export class PgHydraDBStore implements GraphStore {
     const json = `{${[...grouped].map(([label, keys]) => `${JSON.stringify(label)}: [${keys.join(", ")}]`).join(", ")}}`;
     const options = { max_depth: 1, direction, max_edges: MAX_EDGES, max_sources: SEEDS_PER_WALK };
     const [result] = await this.fetch(WALK, this.graph, json, JSON.stringify(options));
-    if ((result!.truncated as string[]).some((reason) => reason !== "depth")) {
-      if (seeds.length > 1) {
-        const half = Math.floor(seeds.length / 2);
-        return [
-          ...(await this.walk(seeds.slice(0, half), direction)),
-          ...(await this.walk(seeds.slice(half), direction)),
-        ];
-      }
+    const cut = (result!.truncated as string[]).some((reason) => reason !== "depth");
+    if (cut && seeds.length > 1) {
+      const half = Math.floor(seeds.length / 2);
+      return [
+        ...(await this.walk(seeds.slice(0, half), direction, flags)),
+        ...(await this.walk(seeds.slice(half), direction, flags)),
+      ];
+    }
+    const hub = seeds.length === 1 ? hubKey(direction, seeds[0]!) : "";
+    if (seeds.length === 1) this.hubs.delete(hub);
+    if (cut) {
+      if (this.hubs.size >= CACHED_HUBS) this.hubs.clear();
+      this.hubs.add(hub);
+      flags.push(true);
       markPartial();
     }
     return result!.items as string[][];
   }
 
   /**
-   * Read every edge one hop from some entities, a walk per batch of rows and a key lookup per edge table.
+   * Read every edge one hop from some entities, reusing the last read of the same entities for a later page.
+   *
+   * A row whose edges a walk once cut short is walked on its own after that, so it does not cut the others.
    * @param ns (string): namespace.
-   * @param ids (string[]): the entity ids.
+   * @param ids (string[]): the entity ids, sorted.
    * @param direction (string): "outgoing" or "incoming".
+   * @param more (boolean): whether the caller is reading a later page of the same edges.
    * @return (EdgeRow[]): the edges.
    */
-  private async adjacent(ns: string, ids: string[], direction: string): Promise<EdgeRow[]> {
+  private async adjacent(ns: string, ids: string[], direction: string, more: boolean): Promise<EdgeRow[]> {
     await this.open(ns);
+    const key = JSON.stringify([ns, direction, ids]);
+    const cached = this.pages.get(key);
+    if (more && cached !== undefined) {
+      if (cached.partial) markPartial();
+      return cached.edges;
+    }
     const seeds: Array<[string, string | bigint]> = [];
     for (const [prefix, keys] of this.keys(this.vertices, ids)) {
       for (const k of keys) seeds.push([this.vertices.get(prefix)!.label, k]);
     }
+    const hubs = seeds.filter((seed) => this.hubs.has(hubKey(direction, seed)));
+    const rest = seeds.filter((seed) => !this.hubs.has(hubKey(direction, seed)));
+    const batches = hubs.map((hub) => [hub]);
+    for (let at = 0; at < rest.length; at += SEEDS_PER_WALK) batches.push(rest.slice(at, at + SEEDS_PER_WALK));
     const items: string[][] = [];
-    for (let at = 0; at < seeds.length; at += SEEDS_PER_WALK) {
-      items.push(...(await this.walk(seeds.slice(at, at + SEEDS_PER_WALK), direction)));
-    }
+    const flags: boolean[] = [];
+    for (const batch of batches) items.push(...(await this.walk(batch, direction, flags)));
     const prefixes = new Map([...this.edges.values()].map((t) => [t.label, t.prefix]));
-    return this.edgeRows(
+    const edges = await this.edgeRows(
       ns,
       items.map(([label, k]) => `relation:${prefixes.get(label)}:${k}`),
     );
+    this.pages.delete(key);
+    this.pages.set(key, { edges, partial: flags.length > 0 });
+    while (this.pages.size > CACHED_PAGES) this.pages.delete(this.pages.keys().next().value!);
+    return edges;
   }
 
   /**
@@ -709,7 +750,9 @@ export class PgHydraDBStore implements GraphStore {
     const tos = wanted(options.to_id, options.to_in);
     if (froms === null && tos === null) throw unsupportedRead("list every relation");
     const [start, direction] = froms !== null ? [froms, "outgoing"] : [tos!, "incoming"];
-    const rows = (await this.adjacent(ns, [...start].sort(comparePy), direction)).filter(
+    const rows = (
+      await this.adjacent(ns, [...start].sort(comparePy), direction, options.id_gt != null || (options.skip ?? 0) > 0)
+    ).filter(
       (e) =>
         (froms === null || froms.has(e.from_id)) &&
         (tos === null || tos.has(e.to_id)) &&
