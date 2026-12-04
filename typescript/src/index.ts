@@ -217,5 +217,6 @@ export { CypherPrimitives } from "./stores/cypherPrimitives.js";
 export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } from "./stores/falkordb.js";
 export { HydraDBStore, type HydraDBStoreOptions } from "./stores/hydradb.js";
 export { KuzuStore, type KuzuStoreOptions } from "./stores/kuzu.js";
+export { PgHydraDBStore, type PgHydraDBStoreOptions } from "./stores/pgHydradb.js";
 export { type FromTablesOptions, fromTables } from "./tables.js";
 export type { ExtractionTier, Level, RerankTier, SeedTier } from "./tiers.js";
