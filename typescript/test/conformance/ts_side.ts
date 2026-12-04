@@ -92,6 +92,7 @@ import {
   EntityInput,
   Extraction,
   type InsertWarning,
+  LLMConfig,
   PreferenceInput,
   parseOrThrow,
   RelationInput,
@@ -467,6 +468,19 @@ const LLM_PREFIX_CASES: Array<[string, string]> = [
   ["anthropic", "gemini/x"],
   ["gemini", "google/x"],
 ];
+
+/** Validate provider fields at config construction. @return (unknown[]): error codes and fields. */
+function llmConfigErrors(): unknown[] {
+  return ["nonesuch", "NONEsuch"].map((provider) => {
+    try {
+      LLMConfig.parse({ provider, model: "m" });
+      return null;
+    } catch (error) {
+      if (!(error instanceof ValidationError)) throw error;
+      return [error.code, error.field];
+    }
+  });
+}
 
 /** Parse canonical and legacy client endpoint fields. @return (unknown[]): resolved endpoint values. */
 function llmEndpointAliases(): unknown[] {
@@ -901,6 +915,7 @@ export function schemaWarnings(): {
   datetime_errors: string[];
   falkor_credentials: unknown[];
   llm_prefix_errors: unknown[];
+  llm_config_errors: unknown[];
   llm_endpoint_aliases: unknown[];
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
@@ -1139,6 +1154,7 @@ export function schemaWarnings(): {
     terms: TERM_QUESTIONS.map((q) => [...expandTokens(tokens(q), terms, tokens)].sort(comparePy)),
     falkor_credentials: falkorCredentialCases(),
     llm_prefix_errors: llmPrefixErrors(),
+    llm_config_errors: llmConfigErrors(),
     llm_endpoint_aliases: llmEndpointAliases(),
     deep_property_errors: deepPropertyErrors(),
     llm_setting_errors: llmSettingErrors(),

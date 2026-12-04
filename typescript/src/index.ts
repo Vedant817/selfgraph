@@ -29,6 +29,7 @@ export {
   NotFoundError,
   PromptTemplateError,
   SelfGraphError,
+  SetupError,
   StoreError,
   TransientError,
   ValidationError,
