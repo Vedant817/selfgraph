@@ -96,8 +96,9 @@ __all__ = [
 
 _log = logging.getLogger("selfgraph")
 
-STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "kuzu")
-_IGNORED_BY_STORE = {"kuzu": ("auth", "database")}
+STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu")
+_IGNORED_BY_STORE = {"kuzu": ("auth", "database"), "postgres": ("auth",)}
+_POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
 _FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL"
 _PARAM_REF = re.compile(r"\$(\w+)")
@@ -452,6 +453,26 @@ def _falkor_address(uri: str) -> tuple[Any, int | None, bool]:
     return parsed, port, scheme in ("rediss", "falkors")
 
 
+def _require_postgres(settings: GraphSettings) -> None:
+    """Reject a postgres store setting without a postgresql:// URI or without the pg_hydradb graph name.
+
+    @param settings (GraphSettings): the resolved settings.
+    @return (None): nothing; raises ValidationError with code invalid_setting.
+    """
+    if split_scheme(settings.uri)[0].lower() not in _POSTGRES_SCHEMES:
+        raise ValidationError(
+            "invalid Postgres address: the 'postgres' store expects a postgresql:// URI",
+            code="invalid_setting",
+            field="uri",
+        )
+    if not settings.database:
+        raise ValidationError(
+            f"the 'postgres' store needs the pg_hydradb graph name; pass {setting_hint('database')}",
+            code="invalid_setting",
+            field="database",
+        )
+
+
 def _url_unquote(text: str) -> str:
     """Decode the percent escapes of a URL user or password, rejecting a malformed escape as the TypeScript SDK does.
 
@@ -531,6 +552,10 @@ def _build_store(settings: GraphSettings) -> GraphStore:
         return store_cls(settings.uri, auth=settings.auth, database=settings.database)
     if kind == "falkordb":
         return _falkor_store(settings.uri, settings)
+    if kind == "postgres":
+        from .stores.pg_hydradb import PgHydraDBStore
+
+        return PgHydraDBStore(settings.uri, graph=settings.database, namespace=settings.namespace or "default")
     from .stores.hydradb import HydraDBStore
 
     return HydraDBStore(settings.uri, auth=settings.auth, database=settings.database)
@@ -666,13 +691,15 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         )
     if kind != "kuzu":
         if not settings.uri:
-            address = _FALKOR_ADDRESS if kind == "falkordb" else "a Bolt URI"
+            address = {"falkordb": _FALKOR_ADDRESS, "postgres": "a postgresql:// URI"}.get(kind, "a Bolt URI")
             raise ValidationError(
                 f"the {kind!r} store needs {address}; pass {setting_hint('uri')}", code="invalid_setting", field="uri"
             )
         _require_server_uri(kind, settings.uri)
         if kind == "falkordb":
             _falkor_address(settings.uri)
+        if kind == "postgres":
+            _require_postgres(settings)
     require_schema_mode(settings.schema_mode or "warn")
     require_level("level", settings.level or "balanced")
     require_level("max_tier", settings.max_tier or "max")

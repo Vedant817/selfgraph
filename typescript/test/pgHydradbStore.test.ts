@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { PgHydraDBStore, SelfGraph, StoreError } from "../src/index.js";
+import { PgHydraDBStore, SelfGraph, StoreError, type ValidationError } from "../src/index.js";
+import { callTool, close, configure } from "../src/mcp.js";
+import { buildStore, checkSettings, settingsFromEnv } from "../src/runtime.js";
 
 const OWNER_URI = process.env.SG_PG_HYDRADB_URI ?? process.env.PG_HYDRADB_URI;
 const PROJECT = "3f2b8c1e-8f5c-4c2a-9d7e-1a2b3c4d5e6f";
@@ -46,6 +48,27 @@ it("a password in the uri query stays out of errors", () => {
     "store_auth_failed",
     "Postgres rejected the login: password *** and ***",
   ]);
+});
+
+it("the postgres store needs a postgresql uri and a graph name", () => {
+  const fail = (settings: Record<string, string>): ValidationError => {
+    try {
+      checkSettings(settingsFromEnv({ store: "postgres", ...settings }, {}));
+    } catch (exc) {
+      return exc as ValidationError;
+    }
+    throw new Error("accepted");
+  };
+  const badUri = fail({ uri: "bolt://reader:pw@h/db", database: "work" });
+  const noGraph = fail({ uri: "postgresql://reader:pw@h/db" });
+  expect([badUri.field, noGraph.field]).toEqual(["uri", "database"]);
+  expect(badUri.message).toContain("expects a postgresql:// URI");
+  expect(badUri.message).not.toContain("pw");
+  expect(noGraph.message).toContain("needs the pg_hydradb graph name");
+  const store = buildStore(
+    settingsFromEnv({ store: "postgres", uri: "postgresql://reader:pw@h/db", database: "work" }, {}),
+  );
+  expect(store).toBeInstanceOf(PgHydraDBStore);
 });
 
 describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
@@ -213,6 +236,16 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     const laterPage = () =>
       g.store.matchEdges("default", { from_label: "Entity", to_in: ["company:globex"], skip: 500 });
     expect(await codeOf(laterPage)).toBe("store_closed");
+  });
+
+  it("the mcp server reads the graph from settings", async () => {
+    await configure(settingsFromEnv({ store: "postgres", uri: reader, database: name, read_only: "true" }, {}));
+    try {
+      const found = await callTool("retrieve", { query: "who works at Acme" });
+      expect((found.result as { context: string }).context).toContain("GRAPH | Ann Lee -[WORKS_AT]-> Acme");
+    } finally {
+      await close();
+    }
   });
 
   it("a walk cut by pg_hydradb marks the result truncated", async () => {

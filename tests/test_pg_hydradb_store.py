@@ -204,3 +204,19 @@ def test_a_row_a_walk_cut_is_walked_alone_after_that(work):
     run(g.store.close())
     later_page = g.store.match_edges("default", from_label="Entity", to_in=["company:globex"], skip=500)
     assert _code(lambda: later_page) == "store_closed"
+
+
+def test_the_cli_and_the_mcp_server_read_the_graph_from_settings(work, capsys):
+    import selfgraph.mcp.server as srv
+    from selfgraph.cli import main
+    from selfgraph.runtime import GraphSettings
+
+    name, reader = work
+    assert main(["--store", "postgres", "--uri", reader, "--database", name, "path", "person:2", "company:acme"]) == 0
+    assert "company:acme" in capsys.readouterr().out
+    run(srv.configure(GraphSettings(store="postgres", uri=reader, database=name, read_only=True)))
+    try:
+        result = run(srv.retrieve(query="who works at Acme"))
+        assert "GRAPH | Ann Lee -[WORKS_AT]-> Acme" in result["context"]
+    finally:
+        run(srv.close())
