@@ -475,7 +475,7 @@ export class SelfGraph {
   /**
    * Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types, unresolved placeholders).
    *
-   * An unreachable store is reported, not thrown. This reads every item in the namespace and writes nothing.
+   * An unreachable store is reported, not thrown. This reads every item in the namespace and writes nothing. A store that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts.
    *
    * @return (Readiness): ready, reachable, any connection error, the counts, and the lint issues.
    */
@@ -488,10 +488,11 @@ export class SelfGraph {
       [counts, lint] = await this.graph.read((store, ns) => inspect(store, ns, this.schema));
     } catch (exc) {
       if (!(exc instanceof StoreError)) throw exc;
+      const scans = exc.code === "unsupported_read";
       return {
-        ready: false,
+        ready: scans,
         ...base,
-        reachable: false,
+        reachable: scans,
         error: exc.message,
         has_schema: hasSchema,
         counts: {},

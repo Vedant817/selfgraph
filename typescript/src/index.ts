@@ -197,6 +197,7 @@ export type {
   SearchOptions,
   Strategy,
 } from "./retrieval.js";
+export { markPartial } from "./retrieval.js";
 export { DEFAULT_SETTINGS, type GraphSettings, STORES, settingsFromEnv, version } from "./runtime.js";
 export {
   type ContradictionMode,

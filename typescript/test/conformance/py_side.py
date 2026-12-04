@@ -54,11 +54,14 @@ from selfgraph.errors import (
     HINTS,
     SelfGraphError,
     connection_reason,
+    graph_unavailable,
     internal_error,
     mask_uri,
+    read_only_store,
     redact_uri,
     redact_uris,
     surface_hint,
+    unsupported_read,
 )
 from selfgraph.extraction.chunking import chunk_markdown, chunk_text, count_tokens
 from selfgraph.extraction.extractor import (
@@ -2234,6 +2237,9 @@ async def choice_errors(graph):
         "rel_create_dangling": await error_of(graph.relations.create("person:jane-doe", "KNOWS", "person:ghost")),
         "list_bad_cursor": await error_of(graph.entities.list(cursor="nope")),
         "store_refused": await error_of(SelfGraph(store=Neo4jStore("bolt://127.0.0.1:1")).entities.list()),
+        "read_only_store": await error_of(_raise_later(read_only_store("upsert_node"))),
+        "unsupported_read": await error_of(_raise_later(unsupported_read("list every entity"))),
+        "graph_unavailable": await error_of(_raise_later(graph_unavailable("it's", "is not registered"))),
         "list_limit_zero": await error_of(graph.entities.list(limit=0)),
         "list_limit_text": await error_of(graph.entities.list(limit="5")),
         "list_limit_float_non_integer": await error_of(graph.entities.list(limit=5.5)),

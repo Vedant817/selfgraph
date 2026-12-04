@@ -33,7 +33,10 @@ from selfgraph.errors import (
     connection_reason,
     error_reason,
     escape_controls,
+    graph_unavailable,
     internal_error,
+    read_only_store,
+    unsupported_read,
 )
 from selfgraph.llm.base import _fatal
 from selfgraph.mcp.server import run_cypher
@@ -285,6 +288,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "store_auth_failed": lambda: _raise(no_token._error(DriverError("Neo.ClientError.Security.Unauthorized", ""))),
         "database_not_found": lambda: _raise(hydradb._error(DriverError("", "database does not exist"))),
         "wrong_engine": lambda: _raise(hydradb._error(DriverError("", "unsupported protocol version"))),
+        "read_only_store": lambda: _raise(read_only_store("upsert_node")),
+        "unsupported_read": lambda: _raise(unsupported_read("count every row")),
+        "graph_unavailable": lambda: _raise(graph_unavailable("work", "cannot be read by this login")),
         "write_too_large": lambda: hydradb.upsert_node("n", "Entity", "x", {"id": "x", "blob": "x" * 3_000_000}),
         "write_conflict": lambda: _raise(hydradb._error(DriverError("", "transaction conflict"))),
         "store_busy": lambda: _busy_falkordb(monkeypatch).run_cypher("RETURN 1"),

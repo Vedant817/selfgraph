@@ -27,12 +27,15 @@ import { resolve } from "../../src/code/resolve.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
+  graphUnavailable,
   HINTS,
   internalError,
   maskUri,
+  readOnlyStore,
   redactUri,
   redactUris,
   surfaceHint,
+  unsupportedRead,
 } from "../../src/errors.js";
 import {
   assembleExtraction,
@@ -2658,6 +2661,15 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     rel_create_dangling: await errorOf(() => graph.relations.create("person:jane-doe", "KNOWS", "person:ghost")),
     list_bad_cursor: await errorOf(() => graph.entities.list({ cursor: "nope" })),
     store_refused: await errorOf(() => new SelfGraph(new Neo4jStore("bolt://127.0.0.1:1")).entities.list()),
+    read_only_store: await errorOf(async () => {
+      throw readOnlyStore("upsert_node");
+    }),
+    unsupported_read: await errorOf(async () => {
+      throw unsupportedRead("list every entity");
+    }),
+    graph_unavailable: await errorOf(async () => {
+      throw graphUnavailable("it's", "is not registered");
+    }),
     list_limit_zero: await errorOf(() => graph.entities.list({ limit: 0 })),
     list_limit_text: await errorOf(() => graph.entities.list({ limit: "5" } as never)),
     list_limit_float_non_integer: await errorOf(() => graph.entities.list({ limit: 5.5 })),

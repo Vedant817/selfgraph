@@ -464,6 +464,10 @@ Both reads share these rules:
   each relation as the version valid then, as `retrieve` does (see
   [As of a point in time](#as-of-a-point-in-time)).
 - A deleted entity is never reached, so a walk never passes through one.
+- A store can cut a read short at an engine limit (see
+  [optional store primitives](backends.md#optional-store-primitives)). The
+  `neighbors`, `find_path`, and `retrieve` result then has `truncated` set to
+  true, so the answer is known to be partial.
 - A start or end entity that does not exist raises `NotFoundError`. A `depth`
   or `max_depth` outside 1 to 4, an unknown `direction`, an empty `types` list,
   or a `limit` below 1 raises `ValidationError`.

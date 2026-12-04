@@ -1151,10 +1151,11 @@ class RetrievalResult(BaseModel):
     tiers: dict[str, str] = Field(default_factory=dict)
     hubs: list[str] = Field(default_factory=list)
     evidence: list[ContextEvidence] | None = None
+    truncated: bool = False
 
     @model_serializer(mode="wrap")
     def _omit_unnumbered(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Serialize the result, leaving out evidence when the context was not numbered.
+        """Serialize the result, leaving out evidence when the context was not numbered and truncated when false.
 
         @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
         @return (dict[str, Any]): the serialized result.
@@ -1162,6 +1163,8 @@ class RetrievalResult(BaseModel):
         data = handler(self)
         if self.evidence is None:
             data.pop("evidence", None)
+        if not self.truncated:
+            data.pop("truncated", None)
         return data
 
 
@@ -1242,6 +1245,19 @@ class PathResult(BaseModel):
     end: Entity
     found: bool
     steps: list[PathStep] = Field(default_factory=list)
+    truncated: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_complete(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize the path, leaving out truncated unless a store cut a read short.
+
+        @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
+        @return (dict[str, Any]): the serialized path.
+        """
+        data = handler(self)
+        if not self.truncated:
+            data.pop("truncated", None)
+        return data
 
 
 class TermCoverage(BaseModel):
