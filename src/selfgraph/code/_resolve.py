@@ -1884,13 +1884,15 @@ class _Resolver:
                 member = self._find(held, name) if held.kind in TYPE_KINDS or held.kind == "namespace" else None
                 if member is not None:
                     return member, "member"
-                held = held.owner or held.parent
+                held = None if held.kind in TYPE_KINDS else held.owner or held.parent
             if name in f.r.get("builtins", []):
                 return None
             found = self._lookup(f, offset, name)
             if found is not None and found[0] == "var":
                 held = self._var(*found[1], depth + 1)
                 return (held[1], "scope") if held is not None and held[0] == "sym" else None
+            if found is not None and f.r.get("lexical_members") and found[0] == "sym" and found[1].parent is not None:
+                return None
             return (found[1], found[2]) if found is not None and found[0] == "sym" else None
         head = segs[0]
         how = "member"
