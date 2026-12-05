@@ -1,0 +1,1 @@
+Sources for the C++ resolution tests in `tests/test_code_resolve.py` and `typescript/test/codeResolve.test.ts`, and for their conformance case: a `.h` header with C++ syntax, export and annotation macros, out-of-line members, namespaces split across files, and a using-declaration. Nothing here is run or built.
