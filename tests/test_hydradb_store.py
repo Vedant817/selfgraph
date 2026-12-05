@@ -1,5 +1,5 @@
 import pytest
-from helpers import HYDRADB, make_store, run, unique_ns
+from helpers import ANN_ACME_GLOBEX, HYDRADB, WORKS_AT_SPEC, fresh_graph, make_store, run, unique_ns, works_at
 
 from selfgraph import SelfGraph, StoreError
 
@@ -63,6 +63,24 @@ def test_evidence_is_not_written_when_a_write_queued_before_it_fails():
         return found
 
     assert run(go()) is None
+
+
+def test_a_supersede_writes_no_current_version_until_its_retirement_has_run():
+    g = fresh_graph("retire-first", schema=WORKS_AT_SPEC, contradiction="supersede")
+    run(g.insert.facts({"entities": ANN_ACME_GLOBEX, "relations": [works_at("acme", 2024)]}))
+    real = g.store._exec
+
+    async def failing(query, params=None):
+        if any(row.get("invalidated_by") for row in (params or {}).get("rows", ())):
+            raise StoreError("write failed")
+        return await real(query, params)
+
+    g.store._exec = failing
+    with pytest.raises(StoreError):
+        run(g.insert.facts({"relations": [works_at("globex", 2025)]}))
+    g.store._exec = real
+
+    assert [r.to_entity for r in run(g.relations.list(from_entity="person:ann")).items] == ["company:acme"]
 
 
 def test_upsert_nodes_applies_extra_label():

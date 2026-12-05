@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 import pytest
-from helpers import FALKORDB, HYDRADB, KUZU, fresh_graph, run
+from helpers import AUTO_COMMIT, FALKORDB, HYDRADB, KUZU, cut_store_write, fresh_graph, run
 
-from selfgraph import ValidationError
+from selfgraph import ConflictError, ValidationError
 
 SERVER_CYPHER = not (HYDRADB or KUZU or FALKORDB)
 concurrent_only = pytest.mark.skipif(
@@ -138,3 +139,35 @@ def test_both_endpoints_capped_hold_under_concurrent_supersede():
     current = _current_into(g, "company:acme")
     assert len(current) == 1, f"to-side of a both-capped relation left {current} current"
     run(g.close())
+
+
+def _employed_at_acme():
+    g = _seed(FROM_CAP, "cut-supersede")
+    run(g.insert.facts({"entities": [{"type": "Company", "name": "Globex", "id": "company:globex"}]}))
+    run(g.relations.create(PEOPLE[0], "WORKS_AT", "company:acme", event_time="2024-01-01T00:00:00+00:00"))
+    return g
+
+
+def _move_to_globex(g, via: str):
+    if via == "create":
+        return g.relations.create(PEOPLE[0], "WORKS_AT", "company:globex", event_time="2025-01-01T00:00:00+00:00")
+    rel = {"from_entity": PEOPLE[0], "type": "WORKS_AT", "to_entity": "company:globex"}
+    return g.insert.facts({"relations": [{**rel, "event_time": "2025-01-01T00:00:00+00:00"}]})
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("via", ["insert", "create"])
+def test_a_supersede_cut_off_at_any_write_never_leaves_two_current_relations_and_a_retry_completes_it(monkeypatch, via):
+    g = _employed_at_acme()
+    with cut_store_write(g, monkeypatch) as writes:
+        run(_move_to_globex(g, via))
+    whole = [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items]
+    assert whole == [(PEOPLE[0], "company:globex")]
+    for cut in range(len(writes)):
+        g = _employed_at_acme()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(_move_to_globex(g, via))
+        assert len(_current_from(g, PEOPLE[0])) <= 1, f"cut at write {cut}: {writes[cut]}"
+        with suppress(ConflictError):
+            run(_move_to_globex(g, via))
+        assert [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items] == whole, f"cut at {cut}"

@@ -408,7 +408,8 @@ class HydraDBStore(AutoCommitStore):
         @param needs (Iterable[int]): the surrogate ids of the nodes it reads, such as an edge's endpoints.
         @param marks (Iterable[int]): further keys reads wait on, such as its label.
         @param after_all (bool): run after every write queued before it, for a write that records that they are
-            done (evidence, a merge record, a retirement), so a failure never leaves it without them.
+            done (evidence, a merge record, a retirement) or a current version that must follow the retirements
+            before it, so a failure never leaves it without them.
         @return (None): nothing.
         """
         if _QUEUING.get() is not self:
@@ -894,7 +895,7 @@ class HydraDBStore(AutoCommitStore):
                 {"rows": batch},
                 [*(r["id"] for r in batch), *(_sid_key(ns, r["sid"]) for r in batch if "sid" in r)],
                 [i for r in batch for i in (r["f"], r["t"])],
-                after_all=any(r.get("is_current") is False and r.get("invalidated_by") for r in batch),
+                after_all=any(r.get("is_current") is True or r.get("invalidated_by") for r in batch),
             )
 
     async def _sid_sources(self, ns: str, id: str) -> dict:

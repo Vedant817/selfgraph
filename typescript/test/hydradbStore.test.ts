@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { type GraphStore, HydraDBStore, SelfGraph, StoreError } from "../src/index.js";
 import { independentReads, preferencesAbout } from "../src/ops.js";
 import type { GraphPrimitives } from "../src/protocols.js";
-import { forEachStore, type StoreSpec, uniqueNs } from "./helpers.js";
+import { ANN_AT_ACME, forEachStore, SINGLE_EMPLOYER, type StoreSpec, uniqueNs, worksAt } from "./helpers.js";
 
 const props = (ns: string, id: string) => ({ id, ns, name: id });
 
@@ -207,6 +207,37 @@ function suite(spec: StoreSpec) {
       await store.close?.();
     }
   });
+
+  it.runIf(spec.name === "hydradb")(
+    "writes no current version of a supersede until its retirement has run",
+    async () => {
+      const store: GraphStore = spec.make();
+      const g = new SelfGraph(store, {
+        namespace: uniqueNs("retire_first"),
+        schema: SINGLE_EMPLOYER,
+        contradiction: "supersede",
+      });
+      const queue = store as unknown as {
+        exec: (query: string, params?: { rows?: Record<string, unknown>[] }) => Promise<unknown>;
+      };
+      const real = queue.exec.bind(store);
+      try {
+        await g.insert.facts(ANN_AT_ACME);
+        queue.exec = (query, params) =>
+          (params?.rows ?? []).some((row) => row.invalidated_by)
+            ? Promise.reject(new StoreError("write failed"))
+            : real(query, params);
+        await expect(g.insert.facts({ relations: [worksAt("person:ann", "company:globex", 2025)] })).rejects.toThrow(
+          StoreError,
+        );
+        queue.exec = real;
+        const current = (await g.relations.list({ from_entity: "person:ann" })).items.map((r) => r.to_entity);
+        expect(current).toEqual(["company:acme"]);
+      } finally {
+        await g.close();
+      }
+    },
+  );
 
   it.runIf(spec.name === "hydradb")("applies extra_label to the node", async () => {
     const store: GraphStore = spec.make();

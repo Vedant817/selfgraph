@@ -469,7 +469,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @param writes (Iterable<bigint>): the surrogate ids of the nodes or edges it writes.
    * @param needs (Iterable<bigint>): the surrogate ids of the nodes it reads, such as an edge's endpoints.
    * @param marks (Iterable<bigint>): further keys reads wait on, such as its label.
-   * @param afterAll (boolean): run after every write queued before it, for a write that records that they are done (evidence, a merge record, a retirement), so a failure never leaves it without them.
+   * @param afterAll (boolean): run after every write queued before it, for a write that records that they are done (evidence, a merge record, a retirement) or a current version that must follow the retirements before it, so a failure never leaves it without them.
    */
   private async write(
     query: string,
@@ -1148,7 +1148,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         ],
         batch.flatMap((r) => [r.f as bigint, r.t as bigint]),
         [],
-        batch.some((r) => r.is_current === false && Boolean(r.invalidated_by)),
+        batch.some((r) => r.is_current === true || Boolean(r.invalidated_by)),
       );
     }
   }
