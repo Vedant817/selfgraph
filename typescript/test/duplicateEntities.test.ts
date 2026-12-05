@@ -85,8 +85,6 @@ function suite(spec: StoreSpec) {
     [{ threshold: 1.5 }, undefined],
     [{ threshold: true as unknown as number }, undefined],
     [{ limit: 0 }, "limit"],
-    [{ max_comparisons: 0 }, "max_comparisons"],
-    [{ max_comparisons: 1.5 }, "max_comparisons"],
   ])("rejects %j", async (options, field) => {
     const err = await open()
       .maintenance.duplicateEntities(options)
@@ -109,6 +107,10 @@ function suite(spec: StoreSpec) {
     );
     expect(await groups(g, { type: "Place", max_comparisons: 1 })).toEqual([[NYC, "alias", 0.95]]);
     expect(await open().maintenance.duplicateEntities({ max_comparisons: 1 })).toEqual([]);
+    for (const max_comparisons of [0, 1.5]) {
+      const bad = await g.maintenance.duplicateEntities({ max_comparisons }).catch((e: unknown) => e);
+      expect(bad).toMatchObject({ code: "invalid_argument", field: "max_comparisons" });
+    }
   });
 
   it("yields to the event loop while it scores pairs", async () => {
