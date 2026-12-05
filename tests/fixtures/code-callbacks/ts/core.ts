@@ -22,3 +22,5 @@ export function Stamped<T extends new (...args: any[]) => object>(Inner: T) {
   };
 }
 export function Plain(): typeof Base { return Base; }
+export function res(): { x: Context; y: Base } | { x: Base; y: Context } { return { x: new Context(), y: new Base() }; }
+export function pairs(): [Context, Base][] { return []; }
