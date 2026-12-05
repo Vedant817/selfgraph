@@ -169,7 +169,8 @@ def test_falkordb_initialize_indexes_every_label_id_and_merges_by_index():
 
     name = unique_ns("sg-index")
     store = FalkorDBStore(host=FALKOR_HOST, port=FALKOR_PORT, graph=name)
-    graph = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT).select_graph(name)
+    client = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT)
+    graph = client.select_graph(name)
     try:
         run(store.initialize())
         run(store.initialize())
@@ -186,3 +187,4 @@ def test_falkordb_initialize_indexes_every_label_id_and_merges_by_index():
     finally:
         run(store.close())
         graph.delete()
+        client.close()
