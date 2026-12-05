@@ -22,3 +22,12 @@ export function nested(item: unknown, other: Shape): unknown {
 export function route(router: Router): number {
   return router.match("/");
 }
+
+export function looped(item: Shape, n: number): void {
+  if (item instanceof Square) {
+    while (n--) {
+      item.side();
+      item = new Shape();
+    }
+  }
+}

@@ -1207,7 +1207,9 @@ function tableMapping(language: string, node: Node, text: Text, name: string, ow
  */
 function masked(t: LanguageSpec, text: string): string {
   for (const pattern of t.macros ?? []) {
-    const spans = [...text.matchAll(new RegExp(pattern, "gd"))].map((m) => m.indices![1]!);
+    const spans = [...text.matchAll(new RegExp(pattern, "gd"))]
+      .filter((m) => [...m[1]!].every((ch) => ch.charCodeAt(0) < 128))
+      .map((m) => m.indices![1]!);
     for (const [start, end] of spans.reverse()) text = text.slice(0, start) + " ".repeat(end - start) + text.slice(end);
   }
   return t.preprocessor ? unguarded(text) : text;
