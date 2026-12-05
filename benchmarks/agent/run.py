@@ -10,13 +10,17 @@ from pathlib import Path
 from typing import Any
 
 from harness import CONDITIONS, LiteLLMClient, Options, estimate, litellm_price, prepare, run_benchmark
-from scoring import estimate_markdown, markdown, summarize
+from scoring import audit_markdown, compare, estimate_markdown, markdown, summarize
 
 from selfgraph import __version__
 from selfgraph.errors import SelfGraphError, surface_hint
 
 RESULTS = Path(__file__).parent / "results"
 INSTALL = 'pip install "selfgraph[llm,kuzu,mcp]"'
+SELF_GRADING = (
+    "warning: the judge is the agent model, and a model grading its own answers can bias the verdicts; "
+    "pass --judge with a different model"
+)
 
 
 def _flag(parse: Any, expected: str) -> Any:
@@ -71,7 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--conditions", type=_flag(_conditions, "baseline, graph, or both"), default=CONDITIONS, help="baseline,graph"
     )
-    parser.add_argument("--questions", type=_flag(lambda t: int(t) if int(t) > 0 else None, "N > 0"), help="first N")
+    positive = _flag(lambda t: int(t) if int(t) > 0 else None, "N > 0")
+    parser.add_argument("--questions", type=positive, help="first N")
+    parser.add_argument("--repeats", type=positive, default=3, help="runs per question and condition (default 3)")
+    parser.add_argument("--audit", type=positive, help="write N random judged runs to grade by hand")
     parser.add_argument("--price", type=price, help="INPUT,OUTPUT USD per million tokens for --model")
     parser.add_argument("--judge-price", type=price, help="INPUT,OUTPUT USD per million tokens for --judge")
     parser.add_argument("--estimate", action="store_true", help="print the cost estimate and stop")
@@ -100,7 +107,7 @@ def check_requirements(options: Options, calls_litellm: bool) -> str | None:
 
 
 def main(argv: list[str] | None = None, client: Any = None) -> int:
-    """Print the cost estimate, run the benchmark, write results/<timestamp>.json, and print the totals.
+    """Print the cost estimate, run the benchmark, write results/<timestamp>.json (and the audit), and print totals.
 
     @param argv (list[str] | None): the arguments, or None for sys.argv.
     @param client (Any): the model client, or None for litellm.
@@ -110,11 +117,13 @@ def main(argv: list[str] | None = None, client: Any = None) -> int:
     judge = args.judge or args.model
     price = args.price or litellm_price(args.model)
     judge_price = args.judge_price or (price if judge == args.model else litellm_price(judge))
-    options = Options(args.model, judge, args.conditions, args.questions, price, judge_price)
+    options = Options(args.model, judge, args.conditions, args.questions, args.repeats, price, judge_price)
     problem = check_requirements(options, client is None and not args.estimate)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return 2
+    if judge == args.model:
+        print(SELF_GRADING, file=sys.stderr)
     started = datetime.now(timezone.utc)
     try:
         setup = asyncio.run(prepare(options))
@@ -127,10 +136,16 @@ def main(argv: list[str] | None = None, client: Any = None) -> int:
         return 1
     result = {"started_at": started.isoformat(), "selfgraph": __version__, **result}
     result["summary"] = summarize(result["runs"], list(options.conditions))
+    result["paired"] = compare(result["runs"], list(options.conditions))
     args.results.mkdir(parents=True, exist_ok=True)
-    path = args.results / f"{started.strftime('%Y%m%dT%H%M%SZ')}.json"
+    stamp = started.strftime("%Y%m%dT%H%M%SZ")
+    path = args.results / f"{stamp}.json"
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"\n{markdown(result)}\n\nresults: {path}")
+    if args.audit:
+        audit = args.results / f"{stamp}-audit.md"
+        audit.write_text(audit_markdown(result["runs"], setup.questions, args.audit), encoding="utf-8")
+        print(f"audit: {audit}")
     return 0
 
 
