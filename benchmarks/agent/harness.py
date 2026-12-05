@@ -206,7 +206,8 @@ class DocumentTools:
         self.specs = [
             _spec(
                 "list_documents",
-                f"List the documents with their id, title, and date, up to {LIST_LIMIT} from offset (default 0).",
+                f"List the documents with their id, title, and date, up to {LIST_LIMIT} from offset (default 0), "
+                "with the total count and the next page's offset, null on the last page.",
                 {"type": "object", "properties": {"offset": {"type": "integer", "minimum": 0, "default": 0}}},
             ),
             _spec(
@@ -233,8 +234,16 @@ class DocumentTools:
             offset = arguments.get("offset", 0)
             if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
                 raise ValueError("offset must be a non-negative integer")
+            total = len(self._documents)
             listed = list(self._documents.values())[offset : offset + LIST_LIMIT]
-            return json.dumps([{"id": d.id, "title": d.title, "date": d.date} for d in listed])
+            following = offset + LIST_LIMIT
+            return json.dumps(
+                {
+                    "documents": [{"id": d.id, "title": d.title, "date": d.date} for d in listed],
+                    "total": total,
+                    "next_offset": following if following < total else None,
+                }
+            )
         if name == "read_document":
             document = self._documents.get(arguments.get("id", ""))
             if document is None:

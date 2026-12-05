@@ -5,7 +5,7 @@ the same model on the same questions under three conditions:
 
 | Condition | Tools |
 |-----------|-------|
-| `baseline` | `list_documents` (100 per page), `read_document`, and `search_documents` (plain text or regex search over lines). |
+| `baseline` | `list_documents` (100 per page, with `total` and `next_offset`), `read_document`, and `search_documents` (plain text or regex search over lines). |
 | `graph` | The same document tools, plus every read-only tool of the SelfGraph MCP server, over the hand-written gold graph `data/facts.json`. |
 | `extracted` | The same tools as `graph`, over a graph SelfGraph extracts from the documents itself with an LLM. |
 

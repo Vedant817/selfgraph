@@ -135,7 +135,8 @@ def test_agent_benchmark_adds_distractors_to_every_condition(tmp_path, monkeypat
 
     tools = harness.DocumentTools([harness.document(f"d{i:03d}", f"# T{i}\nDate: 2025-01-06\n") for i in range(255)])
     pages = [json.loads(asyncio.run(tools.call("list_documents", {"offset": o}))) for o in (0, 100, 200)]
-    assert [len(p) for p in pages] == [100, 100, 55] and pages[1][0]["id"] == "d100"
+    assert [len(p["documents"]) for p in pages] == [100, 100, 55] and pages[1]["documents"][0]["id"] == "d100"
+    assert [(p["total"], p["next_offset"]) for p in pages] == [(255, 100), (255, 200), (255, None)]
     with pytest.raises(ValueError, match="offset"):
         asyncio.run(tools.call("list_documents", {"offset": -1}))
 
