@@ -2214,7 +2214,7 @@ class _Resolver:
             local = self._lookup(f, offset, name) if cls is not None and f.r.get("implicit") else None
             inner = local[1] if local is not None and local[0] == "sym" and local[1].parent is not None else None
             nested = inner is not None and inner.parent.kind in FUNC_KINDS and inner.kind in FUNC_KINDS
-            nested = nested and inner.decl.span.end <= offset
+            nested = nested and inner.decl.span.start <= offset
             if nested and self._accepts(inner, args):
                 return inner, "scope"
             if cls is not None and f.r.get("implicit") and not f.r.get("lexical_members"):

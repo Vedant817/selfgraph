@@ -11,12 +11,15 @@ class Builder {
 
   fun indent(): Int = 0
 
+  fun depth(level: Int): Int = level
+
   fun build(text: String): Int {
     fun newParagraph(level: Int): Int = level
     newParagraph(2)
     newParagraph()
     pad(1)
     fun pad(width: Int): Int = width + 1
+    fun depth(level: Int): Int = if (level <= 0) 0 else depth(level - 1)
     indent(4)
     val helper = AligningHelper(text)
     helper.align()

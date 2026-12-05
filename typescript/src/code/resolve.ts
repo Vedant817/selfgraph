@@ -2617,7 +2617,7 @@ class Resolver {
       const local = cls !== null && f.r.implicit ? this.lookup(f, offset, name) : null;
       if (local !== null && local[0] === "sym" && local[1].parent !== null) {
         const nested = FUNC_KINDS.has(local[1].parent.kind) && FUNC_KINDS.has(local[1].kind);
-        if (nested && local[1].decl.span.end <= offset && this.accepts(local[1], args)) return [local[1], "scope"];
+        if (nested && local[1].decl.span.start <= offset && this.accepts(local[1], args)) return [local[1], "scope"];
       }
       if (cls !== null && f.r.implicit && !f.r.lexical_members) {
         const member = this.find(cls, name, null, args);
