@@ -1,14 +1,17 @@
 import asyncio
 import importlib.util
+import os
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run
 
+import selfgraph
 from selfgraph import ValidationError
 from selfgraph.resolution import DefaultResolver
 
@@ -167,8 +170,6 @@ def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkey
     assert waited < 1
     assert later - stopped_at <= 1 and stopped_at < 3160 / 2
 
-
-def test_a_scoring_error_reaches_the_caller(monkeypatch):
     def broken(self, candidate, ent):
         raise RuntimeError("scorer broke")
 
@@ -197,7 +198,9 @@ def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
         """
     )
     started = time.monotonic()
-    done = subprocess.run([sys.executable, "-c", script, str(tmp_path / "g.kuzu")], timeout=60, check=False)
+    env = {**os.environ, "PYTHONPATH": str(Path(selfgraph.__file__).parents[1])}
+    argv = [sys.executable, "-c", script, str(tmp_path / "g.kuzu")]
+    done = subprocess.run(argv, env=env, timeout=60, check=False)
     assert done.returncode == 0
     assert time.monotonic() - started < 8
 
