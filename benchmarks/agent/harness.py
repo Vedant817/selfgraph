@@ -99,6 +99,7 @@ class Run:
     condition: str
     question_id: str
     kind: str
+    attempt: int = 1
     answer: str = ""
     failure: str | None = None
     seconds: float = 0.0
@@ -116,6 +117,7 @@ class Options:
     judge: str
     conditions: tuple[str, ...] = CONDITIONS
     questions: int | None = None
+    repeats: int = 3
     price: Price | None = None
     judge_price: Price | None = None
     concurrency: int = 4
@@ -329,7 +331,7 @@ def estimate(setup: Setup, options: Options) -> dict[str, dict[str, Any]]:
     @param options (Options): the run options, for the conditions and prices.
     @return (dict[str, dict[str, Any]]): per condition and for the judge: input tokens, output tokens, and cost.
     """
-    count, steps, out = len(setup.questions), ESTIMATE_STEPS, ESTIMATE_OUTPUT
+    count, steps, out = len(setup.questions) * options.repeats, ESTIMATE_STEPS, ESTIMATE_OUTPUT
     asked = sum(len(q["question"]) for q in setup.questions) / CHARS_PER_TOKEN
     gold = sum(len(q["answer"]) for q in setup.questions) / CHARS_PER_TOKEN
     document = sum(len(d.text) for d in setup.documents) / max(1, len(setup.documents)) / CHARS_PER_TOKEN
@@ -337,9 +339,13 @@ def estimate(setup: Setup, options: Options) -> dict[str, dict[str, Any]]:
     for condition in options.conditions:
         fixed = len(setup.prompts[condition] + json.dumps(setup.toolboxes[condition].specs)) / CHARS_PER_TOKEN
         grown = steps * (steps - 1) / 2 * (document + out)
-        totals[condition] = (count * (steps * fixed + grown) + steps * asked, count * steps * out, options.price)
+        totals[condition] = (
+            count * (steps * fixed + grown) + options.repeats * steps * asked,
+            count * steps * out,
+            options.price,
+        )
     runs = len(options.conditions)
-    judged = runs * (count * (len(JUDGE_PROMPT) / CHARS_PER_TOKEN + out) + asked + gold)
+    judged = runs * (count * (len(JUDGE_PROMPT) / CHARS_PER_TOKEN + out) + options.repeats * (asked + gold))
     totals["judge"] = (judged, runs * count * out, options.judge_price)
     return {
         name: {"input_tokens": round(i), "output_tokens": round(o), "cost": cost_of(round(i), round(o), price)}
@@ -396,7 +402,9 @@ async def build_graph(folder: Path) -> dict[str, Any]:
     return {"seconds": seconds, "counts": counts, "warnings": len(result.get("warnings") or [])}
 
 
-async def _attempt(client: Any, options: Options, setup: Setup, question: dict[str, Any], condition: str) -> Run:
+async def _attempt(
+    client: Any, options: Options, setup: Setup, question: dict[str, Any], condition: str, attempt: int
+) -> Run:
     """Answer and score one question under one condition.
 
     @param client (Any): the model client.
@@ -404,9 +412,10 @@ async def _attempt(client: Any, options: Options, setup: Setup, question: dict[s
     @param setup (Setup): the prepared run, for the condition's tools and prompt.
     @param question (dict[str, Any]): the question with its gold answer.
     @param condition (str): "baseline" or "graph".
+    @param attempt (int): which repeat of the question this is, from 1.
     @return (Run): the scored run; a run with no answer is wrong, a judge failure unscored.
     """
-    run = Run(condition, question["id"], question["kind"])
+    run = Run(condition, question["id"], question["kind"], attempt)
     started = time.perf_counter()
     try:
         asked = ask(client, options, question["question"], setup.prompts[condition], setup.toolboxes[condition], run)
@@ -429,7 +438,7 @@ async def _attempt(client: Any, options: Options, setup: Setup, question: dict[s
 
 
 async def run_benchmark(setup: Setup, options: Options, client: Any) -> dict[str, Any]:
-    """Run every question under every condition and return the raw results.
+    """Run every question options.repeats times under every condition and return the raw results.
 
     @param setup (Setup): the prepared run.
     @param options (Options): the run options.
@@ -440,16 +449,19 @@ async def run_benchmark(setup: Setup, options: Options, client: Any) -> dict[str
 
     gate = asyncio.Semaphore(options.concurrency)
 
-    async def gated(question: dict[str, Any], condition: str) -> Run:
+    async def gated(question: dict[str, Any], condition: str, attempt: int) -> Run:
         async with gate:
-            return await _attempt(client, options, setup, question, condition)
+            return await _attempt(client, options, setup, question, condition, attempt)
 
     graph = None
     with tempfile.TemporaryDirectory(prefix="selfgraph-agent-bench-") as folder:
         try:
             if setup.tools is not None:
                 graph = {**await build_graph(Path(folder)), "tools": setup.tools}
-            runs = await asyncio.gather(*(gated(q, c) for c in options.conditions for q in setup.questions))
+            attempts = range(1, options.repeats + 1)
+            runs = await asyncio.gather(
+                *(gated(q, c, a) for c in options.conditions for q in setup.questions for a in attempts)
+            )
         finally:
             await srv.close()
     runs_json = [asdict(r) for r in runs]
