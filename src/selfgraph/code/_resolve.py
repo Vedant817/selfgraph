@@ -620,7 +620,10 @@ class _Resolver:
             if m.get("directory"):
                 out = [o for o in self.files if o.root == root and o.dir == full and o.r is f.r]
             else:
-                names = [(full + s).removeprefix("/") for s in m.get("suffixes", [""])]
+                suffixes = m.get("suffixes", [""])
+                if text in (".", ".."):
+                    suffixes = [s for s in suffixes if s.startswith("/")]
+                names = [(full + s).removeprefix("/") for s in suffixes]
                 compiled = m.get("compiled")
                 if compiled and re.search(compiled, full):
                     stem = re.sub(compiled, "", full)

@@ -797,7 +797,8 @@ class Resolver {
       if (m.directory) {
         out = this.files.filter((o) => o.root === root && o.dir === full && o.r === f.r);
       } else {
-        const suffixes = m.suffixes ?? [""];
+        let suffixes = m.suffixes ?? [""];
+        if (text === "." || text === "..") suffixes = suffixes.filter((s) => s.startsWith("/"));
         let names = suffixes.map((s) => (full + s).replace(/^[/]/, ""));
         if (m.compiled && new RegExp(m.compiled).test(full)) {
           const base = full.replace(new RegExp(m.compiled), "");
