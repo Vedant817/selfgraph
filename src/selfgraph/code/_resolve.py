@@ -1732,7 +1732,7 @@ class _Resolver:
                 member = self._find(held, name) if held.kind in TYPE_KINDS or held.kind == "namespace" else None
                 if member is not None:
                     return member, "member"
-                held = None if held.kind in TYPE_KINDS else held.owner or held.parent
+                held = None if held.kind in TYPE_KINDS or held.kind == "namespace" else held.owner or held.parent
             if name in f.r.get("builtins", []):
                 return None
             found = self._lookup(f, offset, name)

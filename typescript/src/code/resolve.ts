@@ -2046,7 +2046,7 @@ class Resolver {
       while (held !== null) {
         const member = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? this.find(held, name) : null;
         if (member !== null) return [member, "member"];
-        held = TYPE_KINDS.has(held.kind) ? null : (held.owner ?? held.parent);
+        held = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? null : (held.owner ?? held.parent);
       }
       if ((f.r.builtins ?? []).includes(name)) return null;
       const found = this.lookup(f, offset, name);
