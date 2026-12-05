@@ -420,3 +420,19 @@ def test_agent_benchmark_extraction_failure_stops_before_any_agent_call(tmp_path
     assert bench.main(argv, client=Counting()) == 1
     assert Counting.calls == 0
     assert "extraction failed" in capsys.readouterr().err
+
+
+def test_agent_benchmark_readme_tables_have_full_and_unique_rows():
+    rows = [*(BENCH / "README.md").read_text(encoding="utf-8").splitlines(), ""]
+    short, table = [], []
+    for line in rows:
+        if line.startswith("|"):
+            table.append(line)
+            continue
+        if table:
+            width = table[0].count("|")
+            short += [row for row in table if row.count("|") != width]
+            firsts = [row.split("|")[1].strip() for row in table[2:]]
+            short += sorted({first for first in firsts if firsts.count(first) > 1})
+        table = []
+    assert short == []

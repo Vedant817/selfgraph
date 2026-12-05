@@ -239,8 +239,7 @@ Fill this in after the first run.
 | Condition | Runs | Accuracy | 95% CI | Correct | Partial | Wrong | Mean s | p95 s | Input tokens | Output tokens | Cost (USD) | Tool calls |
 |-----------|------|----------|--------|---------|---------|-------|--------|-------|--------------|---------------|------------|------------|
 | `baseline` | | | | | | | | | | | | |
-| `graph` | | | | | | |
-| `extracted` | | | | | | | | | | | | |
+| `graph` | | | | | | | | | | | | |
 | `extracted` | | | | | | | | | | | | |
 
 | Extraction | Value |
