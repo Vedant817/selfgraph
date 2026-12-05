@@ -1786,8 +1786,8 @@ class Resolver {
   }
 
   /**
-   * Whether a farther type declares an overload the argument count also fits, with other parameter types than the one
-   * overload the nearest type declares for it, so the count alone cannot tell which one a call reaches.
+   * Whether the nearest type declares more than one overload the argument count fits, or a farther type declares one
+   * with other parameter types, so the count alone cannot tell which one a call reaches.
    *
    * @param pending (Sym[]): the types still to visit.
    * @param seen (Sym[]): the types visited.
@@ -1797,8 +1797,9 @@ class Resolver {
    * @return (boolean): true when the call is ambiguous.
    */
   rival(pending: Sym[], seen: Sym[], name: string, args: number, fits: Sym[]): boolean {
-    if (args < 0 || fits.length > 1 || !fits[0]!.file.r.overloads) return false;
+    if (args < 0 || !fits[0]!.file.r.overloads) return false;
     const mine = new Set(fits.map(paramTypes));
+    if (mine.size > 1) return true;
     const queue = [...pending];
     const visited = [...seen];
     while (queue.length && visited.length < 64) {
@@ -2521,7 +2522,10 @@ class Resolver {
         if (!fits.length) fits = group.length === 1 ? group : [];
         const first = fits[0];
         const same = fits.every(
-          (s) => s.parent === first!.parent && TYPE_KINDS.has(s.kind) === TYPE_KINDS.has(first!.kind),
+          (s) =>
+            s.parent === first!.parent &&
+            TYPE_KINDS.has(s.kind) === TYPE_KINDS.has(first!.kind) &&
+            paramTypes(s) === paramTypes(first!),
         );
         return first !== undefined && same ? [first, found[2]] : null;
       }

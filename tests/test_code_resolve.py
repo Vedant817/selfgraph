@@ -632,4 +632,3 @@ def test_java_and_kotlin_calls_resolve_through_declared_packages_fields_and_over
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/main.kt:builder.check member",
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/util/helper.kt:formatter.format import",
     }
-

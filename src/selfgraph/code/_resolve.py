@@ -1459,8 +1459,8 @@ class _Resolver:
         return [s for s in group if self._accepts(s, args)], group
 
     def _rival(self, pending: list[_Sym], seen: list[_Sym], name: str, args: int, fits: list[_Sym]) -> bool:
-        """Whether a farther type declares an overload the argument count also fits, with other parameter types than
-        the one overload the nearest type declares for it, so the count alone cannot tell which one a call reaches.
+        """Whether the nearest type declares more than one overload the argument count fits, or a farther type declares
+        one with other parameter types, so the count alone cannot tell which one a call reaches.
 
         @param pending (list[_Sym]): the types still to visit.
         @param seen (list[_Sym]): the types visited.
@@ -1469,9 +1469,11 @@ class _Resolver:
         @param fits (list[_Sym]): the overloads the nearest type declares that fit the count.
         @return (bool): True when the call is ambiguous.
         """
-        if args < 0 or len(fits) > 1 or not fits[0].file.r.get("overloads"):
+        if args < 0 or not fits[0].file.r.get("overloads"):
             return False
         mine = {_param_types(s) for s in fits}
+        if len(mine) > 1:
+            return True
         pending, seen = list(pending), list(seen)
         while pending and len(seen) < 64:
             current = pending.pop(0)
@@ -2126,7 +2128,10 @@ class _Resolver:
                 group = [v for k, v in found[1].home.names.get(name, []) if k == "sym"]
                 fits = [s for s in group if self._accepts(s, args)] or (group if len(group) == 1 else [])
                 same = all(
-                    s.parent is fits[0].parent and (s.kind in TYPE_KINDS) == (fits[0].kind in TYPE_KINDS) for s in fits
+                    s.parent is fits[0].parent
+                    and (s.kind in TYPE_KINDS) == (fits[0].kind in TYPE_KINDS)
+                    and _param_types(s) == _param_types(fits[0])
+                    for s in fits
                 )
                 return (fits[0], found[2]) if fits and same else None
             return (found[1], found[2]) if found is not None and found[0] == "sym" else None

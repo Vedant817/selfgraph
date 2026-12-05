@@ -8,6 +8,7 @@ public class Store {
   public String name() {
     root.settings().charset("utf-8");
     root.attr("id", "store");
+    root.text(3);
     return root.attr("name");
   }
 }
