@@ -1,12 +1,19 @@
 # Agent benchmark
 
 This benchmark asks whether SelfGraph helps an agent answer questions. It runs
-the same model on the same questions under two conditions:
+the same model on the same questions under three conditions:
 
 | Condition | Tools |
 |-----------|-------|
-| `baseline` | `list_documents`, `read_document`, and `search_documents` (plain text or regex search over lines). |
-| `graph` | The same document tools, plus every read-only tool of the SelfGraph MCP server, over a graph of the same documents. |
+| `baseline` | `list_documents` (100 per page, with `total` and `next_offset`), `read_document`, and `search_documents` (plain text or regex search over lines). |
+| `graph` | The same document tools, plus every read-only tool of the SelfGraph MCP server, over the hand-written gold graph `data/facts.json`. |
+| `extracted` | The same tools as `graph`, over a graph SelfGraph extracts from the documents itself with an LLM. |
+
+`graph` is the gold-graph upper bound: its facts were written by hand with every
+conflict already resolved, so it shows what the graph tools are worth when the
+graph is perfect, not what SelfGraph builds. `extracted` is the realistic
+condition: it measures SelfGraph's own ingestion and the tools together. The gap
+between the two is the cost of extraction errors.
 
 Every question runs `--repeats` times (3 by default) under each condition. The
 benchmark reports accuracy with a 95% interval, accuracy per question kind, a
@@ -19,8 +26,9 @@ and errors come back as an MCP client sees them. A read-only tool added to the
 server shows up here with no change to the benchmark. Write tools are left out
 so an agent cannot change the graph between questions. Tools named in
 `STATEFUL_TOOLS` in `harness.py` (`use_namespace`) are left out too, even when
-annotated read-only, since they change what later calls read. The `graph` prompt
-adds the server's own instructions to the shared system prompt.
+annotated read-only, since they change what later calls read. The `graph` and
+`extracted` prompts add the server's own instructions to the shared system
+prompt.
 
 ## Running it
 
@@ -30,16 +38,23 @@ export <PROVIDER>_API_KEY=...
 python benchmarks/agent/run.py --model provider/model --judge provider/other-model --audit 30
 ```
 
+That is the recommended full run: all three conditions, 3 repeats, the default
+200 distractor documents, a judge from another model family, and 30 runs to
+grade by hand. Run it with `--estimate` first.
+
 | Flag | Default | Effect |
 |------|---------|--------|
 | `--model` | required | The agent model, in litellm form (`provider/model`). |
 | `--judge` | `--model` | The judge model, in the same form. Use a different model; see Scoring. |
-| `--conditions` | `baseline,graph` | Which conditions to run. |
+| `--conditions` | `baseline,graph,extracted` | Which conditions to run. |
 | `--questions N` | all | Run the first N questions. |
 | `--repeats N` | 3 | Run every question N times per condition. |
+| `--distractors N` | 200 | Add N generated documents about other companies; 0 gives the original 31. |
 | `--audit N` | off | Write N judged runs, drawn at random, to grade by hand. |
 | `--price IN,OUT` | litellm's cost data | USD per million input and output tokens for `--model`. |
 | `--judge-price IN,OUT` | `--price` for the same model, else litellm's cost data | The same for `--judge`. |
+| `--extract-model` | `--model` | The model SelfGraph extracts the `extracted` graph with, in the same form. |
+| `--extract-price IN,OUT` | `--price` for the same model, else litellm's cost data | The same for `--extract-model`. |
 | `--estimate` | off | Print the cost estimate and stop, with no model call. |
 | `--results` | `benchmarks/agent/results` | Where the JSON goes. |
 
@@ -47,9 +62,36 @@ The run stops before any model call if litellm, Kuzu, or the MCP package is
 missing, or if litellm finds no API key for the agent or judge model. It is
 not run in CI, since it needs a paid model.
 
-The graph is a fresh embedded Kuzu database in a temporary folder, filled from
-`data/facts.json` with `data/schema.json` and `contradiction="supersede"`, so a
-later team or account change retires the earlier one.
+Each graph is a fresh embedded Kuzu database in a temporary folder with
+`data/schema.json` and `contradiction="supersede"`, so a later team or account
+change retires the earlier one. The `graph` condition fills it from
+`data/facts.json` with `insert_facts`. The `extracted` condition sends each
+document, oldest first, to the server's `upsert_text` with `source_id` set to
+the document id and `event_time` to its `Date:` line, using `--extract-model`.
+Documents go one at a time so a later fact supersedes an earlier one in date
+order.
+
+The MCP server holds one graph per process (`configure` and `close` act on a
+module-wide graph), so the conditions run in phases: `extracted` first
+(extract, ask, close), so an extraction failure stops the run before any agent
+call, then the others in `--conditions` order, `graph` as build, ask, close.
+The results file still lists runs in `--conditions` order. Questions within a
+phase still run concurrently. Wall time is comparable between conditions, but
+the phases do not share a rate limit window.
+
+### Extraction fidelity
+
+After extraction the benchmark compares the extracted graph with
+`data/facts.json`. An extracted entity matches a gold one when a normalized name
+or alias of one equals a normalized name or alias of the other. Entity recall
+is the share of gold entities matched. Relations compare as (from, type, to)
+triples mapped through those matches, retired relations included: precision is
+the share of distinct extracted triples that are gold, and recall the share of
+gold triples extracted. A triple with an endpoint that matches no gold entity
+counts against precision. The report also gives extraction seconds and the
+number of insert warnings. SelfGraph does not return LLM token usage from
+`upsert_text`, so extraction tokens and cost are not measured; the cost
+estimate below has an `extract` row instead.
 
 ## Cost estimate
 
@@ -57,7 +99,18 @@ Every run first prints an estimate per condition and for the judge, then starts.
 Use `--estimate` to see it without running. The estimate counts about four
 characters per token over the system prompt, the tool specs, the questions, and
 the average document, and assumes five model calls per run, each resending
-the conversation so far. It grows linearly with `--repeats`. Treat it as an order of magnitude. Prices come from
+the conversation so far. It grows linearly with `--repeats`. The `extract` row
+assumes four LLM calls per document (entities, relations, preferences, and
+decisions), each with about 1,000 tokens of prompt and schema plus the document,
+and 300 output tokens.
+
+Distractors raise the cost. Extraction grows linearly with the documents: the
+default 231 documents cost about seven times the 31 of `--distractors 0`. The
+agent rows of the estimate barely move, since they assume an average document,
+but real runs cost more: list pages and search hits fill up toward the tool
+output limit, and an agent takes more steps to find the right documents. Expect
+the agent conditions to cost noticeably more than the estimate with
+distractors on, and compare runs only at the same `--distractors`. Treat it as an order of magnitude. Prices come from
 `--price` and `--judge-price`, or from litellm's own cost data for the model;
 a row with no price shows `n/a`.
 
@@ -102,9 +155,11 @@ judge or rubric before anyone reads them.
 
 The run prints a markdown table of totals per condition with the accuracy
 interval, a table of accuracy per question kind, the paired comparison with
-`baseline`, and one line each for the judge's usage and the graph build. It
-writes `results/<timestamp>.json` with the options, the graph build (counts,
-warnings, seconds, tool names), one record per run (attempt number, answer,
+`baseline`, and one line each for the judge's usage and each graph build, with
+the fidelity scores for the extracted one. It writes
+`results/<timestamp>.json` with the options, the gold graph build (`graph`:
+counts, warnings, seconds, tool names), the extracted graph build (`extracted`:
+the same plus `fidelity`), one record per run (attempt number, answer,
 verdict, judge reason, wall seconds, model calls, tokens, cost, failure, and
 every tool call with its arguments, status, and seconds), the totals per
 condition (`summary`, with `accuracy_ci` and `kinds`), and the paired comparison
@@ -114,8 +169,9 @@ cost are reported apart from the conditions.
 
 ## Dataset
 
-Everything in `data/` describes Velloran, a fictional company. Any resemblance
-to a real company or person is unintended.
+Everything in `data/` describes Velloran, a fictional company, and
+`distractors.py` invents other fictional companies. Any resemblance to a real
+company or person is unintended.
 
 | File | Content |
 |------|---------|
@@ -133,9 +189,32 @@ The questions cover seven kinds: `lookup`, `multi_hop` (2 to 4 hops),
 `connection`, `impact` (what depends on or is affected by something),
 `temporal`, `aggregation`, and `unanswerable`.
 
-The corpus is small enough that the baseline agent can read every document. The
-benchmark measures whether the graph tools help on questions that need several
-documents, history, or corrections, not retrieval over a large corpus.
+The 31 documents total about 11 KB, small enough that the baseline agent can
+read every one, so on their own they cannot show a graph helping with
+retrieval. `distractors.py` adds more: a seeded generator (the same output for
+the same seed and count) writes documents about other fictional companies in the
+same group, ten per company, in the same formats and date range: an org chart, a
+service catalog, a project kickoff, account notes, two incident reports, a team
+chat where someone changes team, an account handover, a new team lead, and a
+project pilot. It writes their gold facts with them, so some facts change over
+time just as Velloran's do. The default 200 documents add about 62 KB, 20
+companies, about 460 entities, and 1,100 relations, more than an agent can read
+within its 12 steps.
+
+Distractors reach every condition the same way: their text goes into the
+document tools and into the `extracted` graph's extraction, and their facts into
+the `graph` gold facts (and so into the fidelity scores). Each title names its
+company, and with distractors on, the system prompt adds that a question is
+about Velloran unless it names another company, so a question such as "List
+every incident" keeps its gold answer.
+
+The generator keeps the questions' gold answers intact. No distractor name
+shares or nearly shares a word with a Velloran name or alias, no distractor
+document mentions any Velloran name or alias, and no distractor fact touches a
+Velloran entity. Distractor text never mentions revenue, employees, a Mobile
+team, a programming language, or an `INC-` incident (incident ids use a company
+prefix, such as `KEL-442`), so the unanswerable questions stay unanswerable.
+`tests/test_agent_benchmark.py` checks each of these.
 
 To add a question, add `{"id", "kind", "question", "answer"}` to
 `data/questions.json`, with every fact a correct answer must contain in
@@ -154,23 +233,36 @@ Fill this in after the first run.
 | Model | |
 | Judge | |
 | Repeats | |
+| Distractors | |
 | Judge and human agreement | |
 
 | Condition | Runs | Accuracy | 95% CI | Correct | Partial | Wrong | Mean s | p95 s | Input tokens | Output tokens | Cost (USD) | Tool calls |
 |-----------|------|----------|--------|---------|---------|-------|--------|-------|--------------|---------------|------------|------------|
 | `baseline` | | | | | | | | | | | | |
-| `graph` | | | | | | | | | | | | |
+| `graph` | | | | | | |
+| `extracted` | | | | | | | | | | | | |
+| `extracted` | | | | | | | | | | | | |
 
-| Kind | `baseline` | `graph` |
-|------|------------|---------|
-| lookup | | |
-| multi_hop | | |
-| connection | | |
-| impact | | |
-| temporal | | |
-| aggregation | | |
-| unanswerable | | |
+| Extraction | Value |
+|------------|-------|
+| Extract model | |
+| Seconds | |
+| Warnings | |
+| Entity recall | |
+| Relation precision | |
+| Relation recall | |
+
+| Kind | `baseline` | `graph` | `extracted` |
+|------|------------|---------|-------------|
+| lookup | | | |
+| multi_hop | | | |
+| connection | | | |
+| impact | | | |
+| temporal | | | |
+| aggregation | | | |
+| unanswerable | | | |
 
 | Versus `baseline` | Questions | Better | Worse | Tied | Accuracy difference | 95% CI |
 |-------------------|-----------|--------|-------|------|---------------------|--------|
 | `graph` | | | | | | |
+| `extracted` | | | | | | |

@@ -9,19 +9,26 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from scoring import JUDGE_PROMPT, judge
+import distractors
+from scoring import JUDGE_PROMPT, fidelity, judge
 
 from selfgraph.llm.base import _sends_temperature, summarize_error
 
 DATA = Path(__file__).parent / "data"
-CONDITIONS = ("baseline", "graph")
+CONDITIONS = ("baseline", "graph", "extracted")
+GRAPHS = ("graph", "extracted")
 STATEFUL_TOOLS = frozenset({"use_namespace"})
 TODAY = "2025-09-01"
 TOOL_OUTPUT_LIMIT = 12000
 SEARCH_HIT_LIMIT = 40
+LIST_LIMIT = 100
 CHARS_PER_TOKEN = 4
 ESTIMATE_STEPS = 5
 ESTIMATE_OUTPUT = 60
+EXTRACT_PASSES = 4
+EXTRACT_PROMPT = 1000
+EXTRACT_OUTPUT = 300
+PAGE = 200
 _DATE = re.compile(r"^Date:\s*(\d{4}-\d{2}-\d{2})\s*$", re.MULTILINE)
 
 SYSTEM_PROMPT = (
@@ -30,6 +37,10 @@ SYSTEM_PROMPT = (
     "to find the answer and answer only from what they return. Facts change over time, so check dates. When two "
     "sources disagree, prefer the newer or more authoritative one and say so. If the documents do not hold the "
     "answer, say that you could not find it instead of guessing. End with a short, direct answer."
+)
+GROUP_PROMPT = (
+    "The archive also holds documents of other companies in the same group, each named in its title. A question is "
+    "about Velloran unless it names another company."
 )
 GRAPH_PROMPT = (
     "A knowledge graph built from the same documents is also available through the SelfGraph tools. Entity ids "
@@ -118,8 +129,11 @@ class Options:
     conditions: tuple[str, ...] = CONDITIONS
     questions: int | None = None
     repeats: int = 3
+    distractors: int = 200
     price: Price | None = None
     judge_price: Price | None = None
+    extract_model: str | None = None
+    extract_price: Price | None = None
     concurrency: int = 4
     max_steps: int = 12
     timeout: float = 180.0
@@ -167,12 +181,18 @@ def load_documents() -> list[Document]:
 
     @return (list[Document]): the documents in file name order.
     """
-    documents = []
-    for path in sorted((DATA / "docs").glob("*.md")):
-        text = path.read_text(encoding="utf-8")
-        date = _DATE.search(text)
-        documents.append(Document(path.stem, text.splitlines()[0].lstrip("# "), date.group(1) if date else "", text))
-    return documents
+    return [document(path.stem, path.read_text(encoding="utf-8")) for path in sorted((DATA / "docs").glob("*.md"))]
+
+
+def document(id: str, text: str) -> Document:
+    """Read one document, taking the title from the heading and the date from the Date line.
+
+    @param id (str): the document id.
+    @param text (str): the full text.
+    @return (Document): the document.
+    """
+    date = _DATE.search(text)
+    return Document(id, text.splitlines()[0].lstrip("# "), date.group(1) if date else "", text)
 
 
 def _spec(name: str, description: str, parameters: dict[str, Any]) -> dict[str, Any]:
@@ -186,8 +206,9 @@ class DocumentTools:
         self.specs = [
             _spec(
                 "list_documents",
-                "List every document with its id, title, and date.",
-                {"type": "object", "properties": {}},
+                f"List the documents with their id, title, and date, up to {LIST_LIMIT} from offset (default 0), "
+                "with the total count and the next page's offset, null on the last page.",
+                {"type": "object", "properties": {"offset": {"type": "integer", "minimum": 0, "default": 0}}},
             ),
             _spec(
                 "read_document",
@@ -210,7 +231,19 @@ class DocumentTools:
         @return (str): the tool output; raises ValueError for a bad argument.
         """
         if name == "list_documents":
-            return json.dumps([{"id": d.id, "title": d.title, "date": d.date} for d in self._documents.values()])
+            offset = arguments.get("offset", 0)
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValueError("offset must be a non-negative integer")
+            total = len(self._documents)
+            listed = list(self._documents.values())[offset : offset + LIST_LIMIT]
+            following = offset + LIST_LIMIT
+            return json.dumps(
+                {
+                    "documents": [{"id": d.id, "title": d.title, "date": d.date} for d in listed],
+                    "total": total,
+                    "next_offset": following if following < total else None,
+                }
+            )
         if name == "read_document":
             document = self._documents.get(arguments.get("id", ""))
             if document is None:
@@ -301,6 +334,7 @@ class Toolbox:
 class Setup:
     documents: list[Document]
     questions: list[dict[str, Any]]
+    facts: dict[str, Any]
     toolboxes: dict[str, Toolbox]
     prompts: dict[str, str]
     tools: list[str] | None
@@ -310,18 +344,25 @@ async def prepare(options: Options) -> Setup:
     """Load the dataset and build each condition's tools and prompt, without opening a graph or calling a model.
 
     @param options (Options): the run options.
-    @return (Setup): the documents, questions, toolboxes, prompts, and graph tool names.
+    @return (Setup): the documents, questions, gold facts, toolboxes, prompts, and graph tool names.
     """
     from selfgraph.mcp import server as srv
 
     documents = load_documents()
     questions = json.loads((DATA / "questions.json").read_text(encoding="utf-8"))[: options.questions]
+    facts = json.loads((DATA / "facts.json").read_text(encoding="utf-8"))
+    reserved = {name for e in facts["entities"] for name in [e["name"], *e.get("aliases", [])]}
+    extra, extra_facts = distractors.generate(options.distractors, reserved)
+    documents += [document(id, text) for id, text in extra]
+    facts = {**facts, **{key: facts[key] + extra_facts[key] for key in ("entities", "relations")}}
+    system = f"{SYSTEM_PROMPT} {GROUP_PROMPT}" if extra else SYSTEM_PROMPT
     toolboxes = {"baseline": Toolbox(DocumentTools(documents))}
-    prompts = {"baseline": SYSTEM_PROMPT, "graph": f"{SYSTEM_PROMPT} {GRAPH_PROMPT}\n\n{srv.INSTRUCTIONS}"}
-    graph = await GraphTools.open() if "graph" in options.conditions else None
-    if graph is not None:
-        toolboxes["graph"] = Toolbox(DocumentTools(documents), graph)
-    return Setup(documents, questions, toolboxes, prompts, graph.names if graph else None)
+    prompts = {"baseline": system}
+    graph = await GraphTools.open() if set(GRAPHS) & set(options.conditions) else None
+    for condition in GRAPHS if graph is not None else ():
+        toolboxes[condition] = Toolbox(DocumentTools(documents), graph)
+        prompts[condition] = f"{system} {GRAPH_PROMPT}\n\n{srv.INSTRUCTIONS}"
+    return Setup(documents, questions, facts, toolboxes, prompts, graph.names if graph else None)
 
 
 def estimate(setup: Setup, options: Options) -> dict[str, dict[str, Any]]:
@@ -329,7 +370,8 @@ def estimate(setup: Setup, options: Options) -> dict[str, dict[str, Any]]:
 
     @param setup (Setup): the prepared run.
     @param options (Options): the run options, for the conditions and prices.
-    @return (dict[str, dict[str, Any]]): per condition and for the judge: input tokens, output tokens, and cost.
+    @return (dict[str, dict[str, Any]]): per condition, for the judge, and for extraction when the extracted
+        condition runs: input tokens, output tokens, and cost.
     """
     count, steps, out = len(setup.questions) * options.repeats, ESTIMATE_STEPS, ESTIMATE_OUTPUT
     asked = sum(len(q["question"]) for q in setup.questions) / CHARS_PER_TOKEN
@@ -347,6 +389,14 @@ def estimate(setup: Setup, options: Options) -> dict[str, dict[str, Any]]:
     runs = len(options.conditions)
     judged = runs * (count * (len(JUDGE_PROMPT) / CHARS_PER_TOKEN + out) + options.repeats * (asked + gold))
     totals["judge"] = (judged, runs * count * out, options.judge_price)
+    if "extracted" in options.conditions:
+        calls = len(setup.documents) * EXTRACT_PASSES
+        text = sum(len(d.text) for d in setup.documents) / CHARS_PER_TOKEN
+        totals["extract"] = (
+            calls * EXTRACT_PROMPT + EXTRACT_PASSES * text,
+            calls * EXTRACT_OUTPUT,
+            options.extract_price,
+        )
     return {
         name: {"input_tokens": round(i), "output_tokens": round(o), "cost": cost_of(round(i), round(o), price)}
         for name, (i, o, price) in totals.items()
@@ -382,24 +432,81 @@ async def ask(client: Any, options: Options, question: str, system: str, toolbox
     run.failure = "step_limit"
 
 
-async def build_graph(folder: Path) -> dict[str, Any]:
-    """Configure the MCP server on a fresh embedded Kuzu graph and fill it from data/facts.json.
+async def _configure(folder: Path, llm_model: str | None = None) -> None:
+    """Point the MCP server at a fresh embedded Kuzu graph with the benchmark schema and supersede contradictions.
 
     @param folder (Path): an empty folder for the graph files.
-    @return (dict[str, Any]): what was built: entity and relation counts, warnings, and seconds taken.
+    @param llm_model (str | None): the extraction model in provider/model form, or None for no LLM.
+    @return (None): nothing.
     """
     from selfgraph.mcp import server as srv
     from selfgraph.runtime import GraphSettings
 
     schema = json.loads((DATA / "schema.json").read_text(encoding="utf-8"))
+    uri = str(folder / "graph.kuzu")
     await srv.configure(
-        GraphSettings(store="kuzu", uri=str(folder / "graph.kuzu"), schema=schema, contradiction="supersede")
+        GraphSettings(store="kuzu", uri=uri, schema=schema, contradiction="supersede", llm_model=llm_model)
     )
+
+
+async def build_graph(folder: Path, facts: dict[str, Any]) -> dict[str, Any]:
+    """Configure the MCP server on a fresh graph and fill it from the gold facts.
+
+    @param folder (Path): an empty folder for the graph files.
+    @param facts (dict[str, Any]): the gold facts, as insert_facts input.
+    @return (dict[str, Any]): what was built: entity and relation counts, warnings, and seconds taken.
+    """
+    from selfgraph.mcp import server as srv
+
+    await _configure(folder)
     started = time.perf_counter()
-    result = await srv.insert_facts(json.loads((DATA / "facts.json").read_text(encoding="utf-8")))
+    result = await srv.insert_facts(facts)
     counts = (await srv.check_readiness()).get("counts")
     seconds = round(time.perf_counter() - started, 3)
     return {"seconds": seconds, "counts": counts, "warnings": len(result.get("warnings") or [])}
+
+
+async def _every(tool: Any, **arguments: Any) -> list[dict[str, Any]]:
+    """Read every page of a paged MCP tool.
+
+    @param tool (Callable[..., Awaitable[dict[str, Any]]]): the tool, such as list_entities.
+    @param arguments (Any): the tool's filter arguments.
+    @return (list[dict[str, Any]]): the items of every page.
+    """
+    items, cursor = [], None
+    while True:
+        page = await tool(limit=PAGE, cursor=cursor, **arguments)
+        items += page["items"]
+        cursor = page.get("next_cursor")
+        if not cursor:
+            return items
+
+
+async def build_extracted(folder: Path, setup: Setup, options: Options) -> dict[str, Any]:
+    """Configure the MCP server on a fresh graph and let SelfGraph extract it from the documents, oldest first.
+
+    @param folder (Path): an empty folder for the graph files.
+    @param setup (Setup): the prepared run, for the documents and the gold facts.
+    @param options (Options): the run options, for the extraction model.
+    @return (dict[str, Any]): what was built: counts, warnings, seconds, and fidelity against the gold facts.
+    """
+    from selfgraph.mcp import server as srv
+
+    await _configure(folder, options.extract_model or options.model)
+    started, warnings = time.perf_counter(), 0
+    for document in sorted(setup.documents, key=lambda d: (d.date, d.id)):
+        result = await srv.upsert_text(document.text, source_id=document.id, event_time=document.date or None)
+        warnings += len(result.get("warnings") or [])
+    seconds = round(time.perf_counter() - started, 3)
+    counts = (await srv.check_readiness()).get("counts")
+    entities = await _every(srv.list_entities)
+    relations = await _every(srv.list_relations, include_invalidated=True)
+    return {
+        "seconds": seconds,
+        "counts": counts,
+        "warnings": warnings,
+        "fidelity": fidelity(setup.facts, entities, relations),
+    }
 
 
 async def _attempt(
@@ -438,31 +545,35 @@ async def _attempt(
 
 
 async def run_benchmark(setup: Setup, options: Options, client: Any) -> dict[str, Any]:
-    """Run every question options.repeats times under every condition and return the raw results.
+    """Run each question options.repeats times per condition, extracting first so a failure wastes no agent call.
 
     @param setup (Setup): the prepared run.
     @param options (Options): the run options.
     @param client (Any): the model client for the agent and the judge.
-    @return (dict[str, Any]): the options, the graph build, and one record per run.
+    @return (dict[str, Any]): the options, the gold and extracted graph builds, and one record per run.
     """
     from selfgraph.mcp import server as srv
 
     gate = asyncio.Semaphore(options.concurrency)
+    attempts = range(1, options.repeats + 1)
+    builds: dict[str, Any] = {"graph": None, "extracted": None}
+    runs: dict[str, list[Run]] = {}
 
     async def gated(question: dict[str, Any], condition: str, attempt: int) -> Run:
         async with gate:
             return await _attempt(client, options, setup, question, condition, attempt)
 
-    graph = None
-    with tempfile.TemporaryDirectory(prefix="selfgraph-agent-bench-") as folder:
-        try:
-            if setup.tools is not None:
-                graph = {**await build_graph(Path(folder)), "tools": setup.tools}
-            attempts = range(1, options.repeats + 1)
-            runs = await asyncio.gather(
-                *(gated(q, c, a) for c in options.conditions for q in setup.questions for a in attempts)
-            )
-        finally:
-            await srv.close()
-    runs_json = [asdict(r) for r in runs]
-    return {"options": asdict(options), "documents": len(setup.documents), "graph": graph, "runs": runs_json}
+    for condition in sorted(options.conditions, key=lambda c: c != "extracted"):
+        with tempfile.TemporaryDirectory(prefix="selfgraph-agent-bench-") as folder:
+            try:
+                if condition == "graph":
+                    builds[condition] = {**await build_graph(Path(folder), setup.facts), "tools": setup.tools}
+                elif condition == "extracted":
+                    builds[condition] = {**await build_extracted(Path(folder), setup, options), "tools": setup.tools}
+                runs[condition] = await asyncio.gather(
+                    *(gated(q, condition, a) for q in setup.questions for a in attempts)
+                )
+            finally:
+                await srv.close()
+    runs_json = [asdict(r) for condition in options.conditions for r in runs[condition]]
+    return {"options": asdict(options), "documents": len(setup.documents), **builds, "runs": runs_json}
