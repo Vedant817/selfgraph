@@ -119,7 +119,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   );
 
   it.skipIf(!live.get("kuzu"))(
-    "kuzu: both languages resolve Java and Kotlin packages, fields, and overloads alike",
+    "kuzu: both languages resolve Java and Kotlin packages, overloads, extensions, and local functions alike",
     async () => {
       const fromTs = (await ts("kuzu", uniqueNs("conf_jvm_ts"), (g) => codeGraph(g, JVM_FIXTURE))) as {
         relations: [string, string, string, string, { resolution?: string }][];
