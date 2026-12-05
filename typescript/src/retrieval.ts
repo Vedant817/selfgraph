@@ -1310,6 +1310,7 @@ async function rerankRecords(
  * @param hubs (ReadonlySet<string>): non-seed hub entity ids to mark on relations.
  * @param start (number): the first citation number, or 0 to leave the records unnumbered.
  * @param rerank (((records: ContextRecord[]) => Promise<ContextRecord[]>) | null): reorders the records before the budget and numbering.
+ * @param seedIds (readonly string[]): the seed entity ids, best first; they break ties between equally close relations.
  * @return ([string, ContextRecord[]]): the budgeted prompt and its complete records.
  */
 async function assemble(
@@ -1322,6 +1323,7 @@ async function assemble(
   hubs: ReadonlySet<string>,
   start: number,
   rerank: ((records: ContextRecord[]) => Promise<ContextRecord[]>) | null,
+  seedIds: readonly string[],
 ): Promise<[string, ContextRecord[]]> {
   const { entities, relations, preferences, decisions } = subgraph;
   const nameOf = (id: string): string => names.get(id) ?? id;
@@ -1365,15 +1367,19 @@ async function assemble(
   let records = Array.from(passages, ([text, id]) => record("passage", id, text));
 
   const distOf = distanceIn(dist);
-  const relRank = (r: Relation): [number, number, number, number] => {
+  const seedRank = new Map(seedIds.map((id, i) => [id, i]));
+  const rankOf = (id: string): number => seedRank.get(id) ?? seedRank.size;
+  const relRank = (r: Relation): [number, number, number, number, number] => {
     const a = distOf(r.from_entity);
     const b = distOf(r.to_entity);
-    return [Math.min(a, b), Math.max(a, b), r.certified_at === null ? 1 : 0, -epochMicros(r.created_at)];
+    const nearSeed =
+      a === b ? Math.min(rankOf(r.from_entity), rankOf(r.to_entity)) : rankOf(a < b ? r.from_entity : r.to_entity);
+    return [Math.min(a, b), nearSeed, Math.max(a, b), r.certified_at === null ? 1 : 0, -epochMicros(r.created_at)];
   };
   const ordered = [...relations].sort((x, y) => {
-    const [a0, a1, a2, a3] = relRank(x);
-    const [b0, b1, b2, b3] = relRank(y);
-    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3;
+    const [a0, a1, a2, a3, a4] = relRank(x);
+    const [b0, b1, b2, b3, b4] = relRank(y);
+    return a0 - b0 || a1 - b1 || a2 - b2 || a3 - b3 || a4 - b4;
   });
   for (const r of ordered) {
     let line = `${nameOf(r.from_entity)} -[${r.type}]-> ${nameOf(r.to_entity)}`;
@@ -1712,6 +1718,7 @@ async function run(
     marked,
     numbered,
     order,
+    seedIds,
   );
   const evidence = records.flatMap(({ n, kind, id, text }) => (n === null ? [] : [{ n, kind, id, text }]));
 

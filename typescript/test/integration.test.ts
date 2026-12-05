@@ -1405,6 +1405,28 @@ function suite(spec: StoreSpec) {
     expect(passages[0]).toBe("SOURCE | Ann reads one poem.");
   });
 
+  it.each(["bfs", "dfs"] as const)(
+    "puts the relations of the best seed first whatever the write order (%s)",
+    async (strategy) => {
+      const g = fresh();
+      await g.insert.facts({
+        entities: [
+          { type: "Person", name: "Wei Lee 123" },
+          { type: "City", name: "Oslo" },
+        ],
+      });
+      await g.relations.create("person:wei-lee-123", "LIVES_IN", "city:oslo");
+      const residents = Array.from({ length: 5 }, (_, i) => ({ type: "Person", name: `Resident ${i}` }));
+      await g.insert.facts({ entities: [{ type: "City", name: "City 123" }, ...residents] });
+      for (let i = 0; i < 5; i++) await g.relations.create(`person:resident-${i}`, "LIVES_IN", "city:city-123");
+      for (const budget of [3000, 30]) {
+        const found = await g.retrieve("where does Wei Lee 123 live", { strategy, budget_tokens: budget });
+        expect(found.seeds.map((s) => s.id)).toEqual(["person:wei-lee-123", "city:city-123"]);
+        expect(found.context.split("\n")[0]).toBe("GRAPH | Wei Lee 123 -[LIVES_IN]-> Oslo");
+      }
+    },
+  );
+
   describe("retrieval context", () => {
     const ENTITIES = [
       { type: "Person", name: "Ann" },

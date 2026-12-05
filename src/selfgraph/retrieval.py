@@ -6,7 +6,7 @@ import logging
 import math
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextvars import ContextVar
 from functools import partial, wraps
 from typing import TYPE_CHECKING
@@ -1227,6 +1227,7 @@ async def _assemble(
     hubs: Collection[str] = (),
     start: int = 0,
     rerank: Callable[[list[ContextRecord]], Awaitable[list[ContextRecord]]] | None = None,
+    seed_ids: Sequence[str] = (),
 ) -> tuple[str, list[ContextRecord]]:
     """Select ordered context records under the prompt token budget.
 
@@ -1242,6 +1243,7 @@ async def _assemble(
     @param hubs (Collection[str]): non-seed hub entity ids to mark on relations.
     @param start (int): the first citation number, or 0 to leave the records unnumbered.
     @param rerank (Callable | None): reorders the records before the budget and numbering.
+    @param seed_ids (Sequence[str]): the seed entity ids, best first; they break ties between equally close relations.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -1278,10 +1280,13 @@ async def _assemble(
     records = [ContextRecord(kind="passage", id=cid, text=text) for text, cid in passages.items()]
 
     far = len(dist) + 1
+    seed_rank = {eid: i for i, eid in enumerate(seed_ids)}
+    unseeded = len(seed_rank)
 
-    def rel_rank(r: Relation) -> tuple[int, int, bool, float]:
+    def rel_rank(r: Relation) -> tuple[int, int, int, bool, float]:
         a, b = dist.get(r.from_entity, far), dist.get(r.to_entity, far)
-        return min(a, b), max(a, b), r.certified_at is None, -r.created_at.timestamp()
+        near = min((a, seed_rank.get(r.from_entity, unseeded)), (b, seed_rank.get(r.to_entity, unseeded)))
+        return near[0], near[1], max(a, b), r.certified_at is None, -r.created_at.timestamp()
 
     ordered = sorted(relations, key=rel_rank)
     for r in ordered:
@@ -1522,6 +1527,7 @@ async def retrieve(
         marked,
         numbered,
         order,
+        seed_ids,
     )
     evidence = (
         [ContextEvidence(n=r.n, kind=r.kind, id=r.id, text=r.text) for r in records if r.n is not None]
