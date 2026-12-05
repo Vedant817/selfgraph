@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { STORE_CLOSED_MESSAGE, StoreError, ValidationError } from "../errors.js";
 import { comparePy, pyRepr, pyStrip } from "../internal/py.js";
+import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow, JsonValue } from "../models.js";
 import { batches } from "../ops.js";
 import {
@@ -15,6 +16,8 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
+import { matchKeys } from "../resolution.js";
+import { decodeEntity } from "../serde.js";
 
 export type CounterName =
   | "nodesCreated"
@@ -34,7 +37,7 @@ export const WRITE_COUNTER_NAMES: ReadonlyArray<readonly [CounterName, string]> 
 ];
 
 const WRITE_BATCH = 500;
-const INTERNAL_PROPERTIES: ReadonlySet<string> = new Set(["_lock"]);
+const INTERNAL_PROPERTIES: ReadonlySet<string> = new Set(["_lock", "_keys"]);
 
 /**
  * The properties of a returned node or relationship, without SelfGraph's internal ones such as _lock.
@@ -44,6 +47,31 @@ const INTERNAL_PROPERTIES: ReadonlySet<string> = new Set(["_lock"]);
  */
 export function graphProperties(properties: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(properties).filter(([key]) => !INTERNAL_PROPERTIES.has(key)));
+}
+/**
+ * The match keys of a stored entity, none for a document that is not a readable entity.
+ *
+ * @param props (Props): the entity's encoded properties.
+ * @return (Set<string>): its keys, as matchKeys derives them.
+ */
+export function entityKeys(props: Props): Set<string> {
+  try {
+    const ent = decodeEntity(props);
+    return matchKeys(ent.name, ent.aliases, ent.external_ids);
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * The properties to write for a node, adding an entity's match keys as _keys for entitiesMatching.
+ *
+ * @param label (string): the node label.
+ * @param props (Props): the encoded properties.
+ * @return (Props): the properties, with _keys on an entity.
+ */
+function withKeys(label: string, props: Props): Props {
+  return label === L_ENTITY ? { ...props, _keys: [...entityKeys(props)].sort(comparePy) } : props;
 }
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -324,7 +352,11 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
   ): Promise<void> {
     const extra = options.extra_label != null ? `, n:${quoteLabel(options.extra_label)}` : "";
     requireKeys(props);
-    await this._run(`MERGE (n:${label} {id:$id, ns:$ns}) SET n += $props${extra}`, { id, ns, props });
+    await this._run(`MERGE (n:${label} {id:$id, ns:$ns}) SET n += $props${extra}`, {
+      id,
+      ns,
+      props: withKeys(label, props),
+    });
   }
 
   /**
@@ -343,7 +375,9 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
   ): Promise<void> {
     const extra = options.extra_label != null ? `, n:${quoteLabel(options.extra_label)}` : "";
     for (const [, props] of rows) requireKeys(props);
-    for (const [, batch] of writeBatches(rows.map(([id, props]) => [null, { id, props }] as const))) {
+    for (const [, batch] of writeBatches(
+      rows.map(([id, props]) => [null, { id, props: withKeys(label, props) }] as const),
+    )) {
       await this._run(`UNWIND $rows AS row MERGE (n:${label} {id: row.id, ns: $ns}) SET n += row.props${extra}`, {
         rows: batch,
         ns,
@@ -395,6 +429,22 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     const projection = this.nodePageMaps ? " RETURN properties(n) AS n" : "";
     const query = `MATCH (n:${label}) WHERE ${where.join(" AND ")} ${page} ORDER BY n.id SKIP $skip LIMIT $limit${projection}`;
     const res = await this._run(query, params);
+    return res.rows.map((r) => (this.nodePageMaps ? graphProperties(r.n as Props) : (r.n as Props)));
+  }
+
+  /**
+   * Read the entities sharing a match key with some keys, and any entity stored without _keys.
+   *
+   * @param ns (string): the namespace.
+   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @return (Props[]): the matching entities' properties.
+   */
+  async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
+    const project = this.nodePageMaps ? " RETURN properties(n) AS n" : " RETURN n";
+    const res = await this._run(
+      `MATCH (n:${L_ENTITY}) WHERE n.ns = $ns AND (n._keys IS NULL OR any(k IN n._keys WHERE k IN $keys))${project}`,
+      { ns, keys: [...new Set(keys)].sort(comparePy) },
+    );
     return res.rows.map((r) => (this.nodePageMaps ? graphProperties(r.n as Props) : (r.n as Props)));
   }
 
