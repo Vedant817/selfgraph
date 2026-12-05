@@ -676,3 +676,19 @@ def test_duplicate_passage_ties_choose_the_lowest_chunk_id():
         ids.chunk_id(ids.source_version_id(sources[0], ids.content_hash(text.encode())), 0)
     ]
     assert run(g.retrieve("Ann", numbered=True)).context == found.context
+
+
+@pytest.mark.parametrize("strategy", ["bfs", "dfs"])
+def test_relations_of_the_best_seed_come_first_whatever_the_write_order(strategy):
+    g = fresh_graph("retrieve")
+    wei = {"type": "Person", "name": "Wei Lee 123"}
+    run(g.insert.facts({"entities": [wei, {"type": "City", "name": "Oslo"}]}))
+    run(g.relations.create("person:wei-lee-123", "LIVES_IN", "city:oslo"))
+    residents = [{"type": "Person", "name": f"Resident {i}"} for i in range(5)]
+    run(g.insert.facts({"entities": [{"type": "City", "name": "City 123"}, *residents]}))
+    for i in range(5):
+        run(g.relations.create(f"person:resident-{i}", "LIVES_IN", "city:city-123"))
+    for budget in (3000, 30):
+        found = run(g.retrieve("where does Wei Lee 123 live", strategy=strategy, budget_tokens=budget))
+        assert [s.id for s in found.seeds] == ["person:wei-lee-123", "city:city-123"]
+        assert found.context.splitlines()[0] == "GRAPH | Wei Lee 123 -[LIVES_IN]-> Oslo"

@@ -3594,6 +3594,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   );
   out.retrieval_overflow = await overflow(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
+  out.retrieval_seed_rank = await seedRank(graph);
   out.navigation = await navigation(graph);
   out.code_impact = await codeImpact(graph);
   out.diagrams = await diagrams(graph);
@@ -4059,6 +4060,32 @@ async function pprTies(graph: SelfGraph): Promise<{ entities: string[]; context:
   for (const [a, b] of pairs) await g.relations.create(`thing:${a}`, "LINKS", `thing:${b}`);
   const ranked = await g.retrieve("Sol", { strategy: "ppr", max_nodes: 4 });
   return { entities: ranked.subgraph.entities.map((e) => e.id), context: ranked.context };
+}
+
+/**
+ * Retrieve two seeds whose weaker one gained relations later, with each strategy, in full and under a tight budget.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, { full: string; tight: string }>>): each strategy's full and tight context.
+ */
+async function seedRank(graph: SelfGraph): Promise<Record<string, { full: string; tight: string }>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_seed_rank` });
+  await g.entities.create("Wei Lee 123", "Person", { id: "person:wei" });
+  await g.entities.create("Oslo", "City", { id: "city:oslo" });
+  await g.relations.create("person:wei", "LIVES_IN", "city:oslo");
+  await g.entities.create("City 123", "City", { id: "city:c123" });
+  for (let i = 0; i < 3; i++) {
+    await g.entities.create(`Resident ${i}`, "Person", { id: `person:r${i}` });
+    await g.relations.create(`person:r${i}`, "LIVES_IN", "city:c123");
+  }
+  await g.relations.create("person:wei", "VISITED", "city:c123");
+  const out: Record<string, { full: string; tight: string }> = {};
+  for (const strategy of ["bfs", "dfs", "ppr"] as const) {
+    const full = await g.retrieve("where does Wei Lee 123 live", { strategy });
+    const tight = await g.retrieve("where does Wei Lee 123 live", { strategy, budget_tokens: 30 });
+    out[strategy] = { full: full.context, tight: tight.context };
+  }
+  return out;
 }
 
 /**
