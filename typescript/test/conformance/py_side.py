@@ -1482,6 +1482,7 @@ TYPES_FIXTURE = CODE_FIXTURE + "-types"
 NARROW_FIXTURE = CODE_FIXTURE + "-narrow"
 CALLBACKS_FIXTURE = CODE_FIXTURE + "-callbacks"
 CPP_FIXTURE = CODE_FIXTURE + "-cpp"
+SCRIPTS_FIXTURE = CODE_FIXTURE + "-ruby-php"
 SELF_FIXTURE = [os.path.join(CODE_FIXTURE + "-self", name) for name in ("pkg", "web")]
 
 
@@ -5668,6 +5669,8 @@ async def main():
             result = await code_graph(graph, CALLBACKS_FIXTURE)
         elif cmd == "code_cpp":
             result = await code_graph(graph, CPP_FIXTURE)
+        elif cmd == "code_ruby_php":
+            result = await code_graph(graph, SCRIPTS_FIXTURE)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:
