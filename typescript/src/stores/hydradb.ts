@@ -413,6 +413,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   private readonly hasAuth: boolean;
   private queued: QueuedWrite[] = [];
   private readonly dirty = new Set<bigint>();
+  private readonly retiring = new Set<bigint>();
   private readonly pendingNodes = new Set<string>();
   private failure: unknown = null;
   private draining: Promise<void> | null = null;
@@ -469,7 +470,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @param writes (Iterable<bigint>): the surrogate ids of the nodes or edges it writes.
    * @param needs (Iterable<bigint>): the surrogate ids of the nodes it reads, such as an edge's endpoints.
    * @param marks (Iterable<bigint>): further keys reads wait on, such as its label.
-   * @param afterAll (boolean): run after every write queued before it, for a write that records that they are done (evidence, a merge record, a retirement) or a current version that must follow the retirements before it, so a failure never leaves it without them.
+   * @param afterAll (boolean): run after every write queued before it, for a write that records that they are done (evidence, a merge record, a retirement), so a failure never leaves it without them.
+   * @param retires (boolean): the write retires versions, so a current version queued after it runs after it.
+   * @param current (boolean): the write holds a current version, so it runs after the retirements queued before it.
    */
   private async write(
     query: string,
@@ -478,6 +481,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     needs: Iterable<bigint> = [],
     marks: Iterable<bigint> = [],
     afterAll = false,
+    retires = false,
+    current = false,
   ): Promise<void> {
     if (queuing.getStore() !== this) {
       await this.exec(query, params);
@@ -485,7 +490,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     }
     const item = { query, params, writes: new Set(writes), needs: new Set(needs) };
     if (afterAll) for (const queued of this.queued) for (const id of queued.writes) item.needs.add(id);
+    if (current) for (const id of this.retiring) item.needs.add(id);
     this.queued.push(item);
+    if (retires) for (const id of item.writes) this.retiring.add(id);
     for (const id of [...item.writes, ...marks]) this.dirty.add(id);
   }
 
@@ -502,6 +509,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const queued = this.queued;
     this.queued = [];
     this.dirty.clear();
+    this.retiring.clear();
     this.pendingNodes.clear();
     const run = this.runWaves(queued);
     this.draining = run
@@ -1138,6 +1146,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       );
     }
     for (const batch of byColumns(out)) {
+      const retires = batch.some((r) => r.is_current === false && Boolean(r.invalidated_by));
       await this.write(
         `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f}), (b:${toLabel} {id: row.t}) ` +
           `MERGE (a)-[r:${EDGE} {id: row.id}]->(b) SET ${sets("r", batch[0]!, ["f", "t", "id"])}`,
@@ -1148,7 +1157,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         ],
         batch.flatMap((r) => [r.f as bigint, r.t as bigint]),
         [],
-        batch.some((r) => r.is_current === true || Boolean(r.invalidated_by)),
+        retires,
+        retires,
+        batch.some((r) => r.is_current === true),
       );
     }
   }

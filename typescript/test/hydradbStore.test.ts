@@ -209,7 +209,7 @@ function suite(spec: StoreSpec) {
   });
 
   it.runIf(spec.name === "hydradb")(
-    "writes no current version of a supersede until its retirement has run",
+    "runs a current version after the retirements queued before it and not after other current versions",
     async () => {
       const store: GraphStore = spec.make();
       const g = new SelfGraph(store, {
@@ -235,6 +235,35 @@ function suite(spec: StoreSpec) {
         expect(current).toEqual(["company:acme"]);
       } finally {
         await g.close();
+      }
+      const other = spec.make();
+      const ns = uniqueNs("queue");
+      const writes = other as unknown as { exec: (query: string, params?: unknown) => Promise<unknown> };
+      const exec = writes.exec.bind(other);
+      const seen = { active: 0, peak: 0 };
+      try {
+        writes.exec = async (query, params) => {
+          if (!query.includes("MERGE (a)-[r:")) return exec(query, params);
+          seen.active += 1;
+          seen.peak = Math.max(seen.peak, seen.active);
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            return await exec(query, params);
+          } finally {
+            seen.active -= 1;
+          }
+        };
+        await other.transaction(async (tx) => {
+          for (const node of ["x:a", "x:b"]) await tx.upsertNode(ns, "Source", node, props(ns, node));
+          for (let i = 0; i < 3; i++) {
+            const edge = { id: `e${i}`, ns, revision: 1, is_current: true };
+            await tx.createEdges(ns, "Source", "Source", [["KNOWS", "x:a", "x:b", edge]]);
+          }
+        });
+        expect(seen.peak).toBe(3);
+      } finally {
+        writes.exec = exec;
+        await other.close?.();
       }
     },
   );

@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from helpers import ANN_ACME_GLOBEX, HYDRADB, WORKS_AT_SPEC, fresh_graph, make_store, run, unique_ns, works_at
 
@@ -65,7 +67,7 @@ def test_evidence_is_not_written_when_a_write_queued_before_it_fails():
     assert run(go()) is None
 
 
-def test_a_supersede_writes_no_current_version_until_its_retirement_has_run():
+def test_a_current_version_waits_for_the_retirements_queued_before_it_and_not_for_other_current_versions():
     g = fresh_graph("retire-first", schema=WORKS_AT_SPEC, contradiction="supersede")
     run(g.insert.facts({"entities": ANN_ACME_GLOBEX, "relations": [works_at("acme", 2024)]}))
     real = g.store._exec
@@ -81,6 +83,34 @@ def test_a_supersede_writes_no_current_version_until_its_retirement_has_run():
     g.store._exec = real
 
     assert [r.to_entity for r in run(g.relations.list(from_entity="person:ann")).items] == ["company:acme"]
+
+    store, ns, seen = make_store(), unique_ns("queue"), {"active": 0, "peak": 0}
+    real = store._exec
+
+    async def overlapping(query, params=None):
+        if "MERGE (a)-[r:" not in query:
+            return await real(query, params)
+        seen["active"] += 1
+        seen["peak"] = max(seen["peak"], seen["active"])
+        try:
+            await asyncio.sleep(0.05)
+            return await real(query, params)
+        finally:
+            seen["active"] -= 1
+
+    async def go():
+        store._exec = overlapping
+        async with store.transaction() as tx:
+            for node in ("x:a", "x:b"):
+                await tx.upsert_node(ns, "Source", node, _props(ns, node))
+            for i in range(3):
+                edge = {"id": f"e{i}", "ns": ns, "revision": 1, "is_current": True}
+                await tx.create_edges(ns, "Source", "Source", [("KNOWS", "x:a", "x:b", edge)])
+        store._exec = real
+        await store.close()
+
+    run(go())
+    assert seen["peak"] == 3
 
 
 def test_upsert_nodes_applies_extra_label():
