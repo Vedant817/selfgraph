@@ -628,6 +628,8 @@ def test_kotlin_calls_resolve_through_extension_functions_and_local_functions():
         f"CALLS method:java/src/test/java/shop/storetest.java:storetest.names method:{java}/store.java:store.name member",
         f"CALLS method:{kotlin}/main.kt:builder.build function:{kotlin}/main.kt:builder.build.newparagraph scope",
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/main.kt:builder.newparagraph member",
+        f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/main.kt:builder.pad member",
+        f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/main.kt:builder.indent member",
         f"CONSTRUCTS method:{kotlin}/main.kt:builder.build class:{kotlin}/util/helper.kt:aligninghelper import",
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/util/helper.kt:aligninghelper.align member",
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/main.kt:builder.check member",

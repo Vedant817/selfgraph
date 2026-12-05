@@ -2586,14 +2586,14 @@ class Resolver {
       if (cls !== null && f.selfs.includes(name) && f.r.private_class_scope) return [cls, "member"];
       const local = cls !== null && f.r.implicit ? this.lookup(f, offset, name) : null;
       if (local !== null && local[0] === "sym" && local[1].parent !== null) {
-        if (FUNC_KINDS.has(local[1].parent.kind) && FUNC_KINDS.has(local[1].kind) && this.accepts(local[1], args))
-          return [local[1], "scope"];
+        const nested = FUNC_KINDS.has(local[1].parent.kind) && FUNC_KINDS.has(local[1].kind);
+        if (nested && local[1].decl.span.end <= offset && this.accepts(local[1], args)) return [local[1], "scope"];
       }
       if (cls !== null && f.r.implicit && !f.r.lexical_members) {
         const member = this.find(cls, name, null, args);
         const fitted = member === null || this.accepts(member, args);
         const outer = fitted ? null : (this.topSym(f, name) ?? this.packageOf(f, name, offset));
-        if (outer !== null && this.accepts(outer, args)) return [outer, "scope"];
+        if (outer !== null && !outer.decl.owner_type && this.accepts(outer, args)) return [outer, "scope"];
         if (member !== null) return [member, "member"];
         if (this.clashed(cls, name)) return null;
       }

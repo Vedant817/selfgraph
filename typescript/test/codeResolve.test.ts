@@ -242,6 +242,8 @@ describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
         `CALLS method:java/src/test/java/shop/storetest.java:storetest.names method:${java}/store.java:store.name member`,
         `CALLS method:${kotlin}/main.kt:builder.build function:${kotlin}/main.kt:builder.build.newparagraph scope`,
         `CALLS method:${kotlin}/main.kt:builder.build method:${kotlin}/main.kt:builder.newparagraph member`,
+        `CALLS method:${kotlin}/main.kt:builder.build method:${kotlin}/main.kt:builder.pad member`,
+        `CALLS method:${kotlin}/main.kt:builder.build method:${kotlin}/main.kt:builder.indent member`,
         `CONSTRUCTS method:${kotlin}/main.kt:builder.build class:${kotlin}/util/helper.kt:aligninghelper import`,
         `CALLS method:${kotlin}/main.kt:builder.build method:${kotlin}/util/helper.kt:aligninghelper.align member`,
         `CALLS method:${kotlin}/main.kt:builder.build method:${kotlin}/main.kt:builder.check member`,
