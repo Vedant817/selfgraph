@@ -64,15 +64,19 @@ export function entityKeys(props: Props): Set<string> {
 }
 
 /**
- * The properties to write for a node, adding an entity's match keys as _keys for entitiesMatching.
+ * The properties to write for a node, with an entity's match keys as _keys, or null when they are not known.
  *
  * @param label (string): the node label.
- * @param props (Props): the encoded properties.
+ * @param props (Props): the encoded properties, which may be a partial update.
  * @return (Props): the properties, with _keys on an entity.
  */
 function withKeys(label: string, props: Props): Props {
-  return label === L_ENTITY ? { ...props, _keys: [...entityKeys(props)].sort(comparePy) } : props;
+  if (label !== L_ENTITY) return props;
+  const whole = "name" in props && "aliases" in props && "external_ids_json" in props;
+  const keys = whole ? [...entityKeys(props)].sort(comparePy) : [];
+  return { ...props, _keys: keys.length ? keys : null };
 }
+
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**

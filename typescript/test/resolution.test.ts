@@ -1961,6 +1961,12 @@ function suite(spec: StoreSpec) {
     expect((await g.runCypher(keys, own)).rows[0]?.keys).not.toContain("form:bob smith");
     expect((await g.insert.facts({ entities: [{ type: "Person", name: "Bob Smith" }] })).merges).toEqual([]);
 
+    await g.store.upsertNode(g.namespace, "Entity", robert, { source_count: 5, aliases: ["Bobby Smith"] });
+    expect((await g.runCypher(keys, own)).rows[0]?.keys).toBeNull();
+    expect((await g.entities.find("Bobby Smith")).map((m) => m.entity.id)).toEqual([robert]);
+    const again = await g.insert.facts({ entities: [{ type: "Person", name: "bobby smith" }] });
+    expect(again.merges.map((m) => [m.survivor_id, m.reason])).toEqual([[robert, "alias"]]);
+
     const ibm = { ns: g.namespace, id: IBM } as never;
     await g.runCypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", ibm);
     const { merges } = await g.insert.facts({

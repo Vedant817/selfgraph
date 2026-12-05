@@ -300,13 +300,16 @@ def entity_keys(props: Mapping[str, Any]) -> frozenset[str]:
 
 
 def _with_keys(label: str, props: dict) -> dict:
-    """The properties to write for a node, adding an entity's match keys as _keys for entities_matching.
+    """The properties to write for a node, with an entity's match keys as _keys, or null when they are not known.
 
     @param label (str): the node label.
-    @param props (dict): the encoded properties.
+    @param props (dict): the encoded properties, which may be a partial update.
     @return (dict): the properties, with _keys on an entity.
     """
-    return {**props, "_keys": sorted(entity_keys(props))} if label == L_ENTITY else props
+    if label != L_ENTITY:
+        return props
+    keys = entity_keys(props) if {"name", "aliases", "external_ids_json"} <= props.keys() else frozenset()
+    return {**props, "_keys": sorted(keys) or None}
 
 
 def _edge_row(row: dict) -> dict:

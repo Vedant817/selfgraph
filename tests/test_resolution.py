@@ -858,6 +858,13 @@ def test_cypher_entity_keys_follow_rewrites_and_entities_stored_without_keys_sti
     assert "form:bob smith" not in run(g.run_cypher(keys, own)).rows[0]["keys"]
     assert run(g.insert.facts({"entities": [{"type": "Person", "name": "Bob Smith"}]})).merges == []
 
+    run(g.store.upsert_node(g.namespace, "Entity", robert, {"source_count": 5, "aliases": ["Bobby Smith"]}))
+    assert run(g.run_cypher(keys, own)).rows[0]["keys"] is None
+    assert [m.entity.id for m in run(g.entities.find("Bobby Smith"))] == [robert]
+    assert [(m.survivor_id, m.reason) for m in run(g.insert.facts(_people("bobby smith"))).merges] == [
+        (robert, "alias")
+    ]
+
     run(g.run_cypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", {"ns": g.namespace, "id": IBM}))
     facts = {"entities": [{"type": "Company", "name": "IBM Corp", "external_ids": {"ticker": "IBM"}}]}
     assert [(m.survivor_id, m.reason) for m in run(g.insert.facts(facts)).merges] == [(IBM, "external_id")]
