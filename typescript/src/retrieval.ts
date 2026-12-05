@@ -1372,9 +1372,8 @@ async function assemble(
   const relRank = (r: Relation): [number, number, number, number, number] => {
     const a = distOf(r.from_entity);
     const b = distOf(r.to_entity);
-    const nearSeed =
-      a === b ? Math.min(rankOf(r.from_entity), rankOf(r.to_entity)) : rankOf(a < b ? r.from_entity : r.to_entity);
-    return [Math.min(a, b), nearSeed, Math.max(a, b), r.certified_at === null ? 1 : 0, -epochMicros(r.created_at)];
+    const seed = Math.min(rankOf(r.from_entity), rankOf(r.to_entity));
+    return [Math.min(a, b), Math.max(a, b), seed, r.certified_at === null ? 1 : 0, -epochMicros(r.created_at)];
   };
   const ordered = [...relations].sort((x, y) => {
     const [a0, a1, a2, a3, a4] = relRank(x);

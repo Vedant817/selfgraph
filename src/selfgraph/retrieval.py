@@ -1285,8 +1285,8 @@ async def _assemble(
 
     def rel_rank(r: Relation) -> tuple[int, int, int, bool, float]:
         a, b = dist.get(r.from_entity, far), dist.get(r.to_entity, far)
-        near = min((a, seed_rank.get(r.from_entity, unseeded)), (b, seed_rank.get(r.to_entity, unseeded)))
-        return near[0], near[1], max(a, b), r.certified_at is None, -r.created_at.timestamp()
+        seed = min(seed_rank.get(r.from_entity, unseeded), seed_rank.get(r.to_entity, unseeded))
+        return min(a, b), max(a, b), seed, r.certified_at is None, -r.created_at.timestamp()
 
     ordered = sorted(relations, key=rel_rank)
     for r in ordered:

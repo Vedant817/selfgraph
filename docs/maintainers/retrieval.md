@@ -38,8 +38,8 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    ends the context, so a farther line never takes the place of a nearer one.
    When even the first line does not fit, it is cut to the longest prefix that
    fits. The budget trims only the context. The subgraph is bounded by
-   `max_nodes`. Among relations equally close to the query, those of the
-   best-ranked seed come first, then those whose other end is nearer, then
+   `max_nodes`. Among relations equally close to the query (the same nearer
+   and farther end distance), those of the best-ranked seed come first, then
    certified ones, then the newest.
 
 **Cost.** Seeding scores every entity, with no cap. It reads entities in
