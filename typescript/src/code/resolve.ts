@@ -1071,6 +1071,14 @@ class Resolver {
     const cls = f.r.namespaces === "open" || declared ? this.classAt(f, offset) : null;
     const member = cls !== null ? this.find(cls, name) : null;
     if (member !== null && TYPE_KINDS.has(member.kind)) return ["sym", member, "member"];
+    for (const pkg of f.r.enclosing && deferred.length ? this.visible(f, offset) : []) {
+      if (this.inPackage(f, pkg, name).length) break;
+      const held = deferred
+        .filter(([owner, star]) => this.visible(owner, star.span.start)[0] === pkg)
+        .map(([owner, star]) => this.member(this.importOf(owner, star), name, types));
+      const used = this.agree(held.filter((hit) => hit === null || hit[0] !== "mod"));
+      if (used !== null) return [...used, "import"] as Found;
+    }
     const found = this.packageOf(f, name, offset);
     if (found === null && declared && !types) {
       const held = this.packageVar(f, name, this.visible(f, offset)[0]!);

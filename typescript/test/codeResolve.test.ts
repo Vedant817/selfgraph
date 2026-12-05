@@ -275,6 +275,7 @@ describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
         `CALLS ${render} method:csharp/syntax/document.cs:document.setdata member`,
         `CALLS ${render} method:csharp/renderers/html/links.cs:links.escape import`,
         `CALLS ${render} method:csharp/helpers/documentextensions.cs:shop.helpers.documentextensions.countlinks import`,
+        `CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render method:csharp/helpers/text/escaper.cs:escaper.escape import`,
         `IMPLEMENTS class:${scala}/page.scala:page interface:${scala}/page.scala:fancy scope`,
         `IMPLEMENTS class:${scala}/page.scala:page interface:${scala}/page.scala:plain scope`,
         `CALLS method:${scala}/page.scala:page.show method:${scala}/page.scala:fancy.render member`,

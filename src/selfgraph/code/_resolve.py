@@ -837,6 +837,17 @@ class _Resolver:
         member = self._find(cls, name) if cls is not None else None
         if member is not None and member.kind in TYPE_KINDS:
             return "sym", member, "member"
+        for pkg in self._visible(f, offset) if f.r.get("enclosing") and deferred else []:
+            if self._in_package(f, pkg, name):
+                break
+            held = [
+                self._member(self._import(owner, star), name, types)
+                for owner, star in deferred
+                if self._visible(owner, star.span.start)[0] == pkg
+            ]
+            used = self._agree([hit for hit in held if hit is None or hit[0] != "mod"])
+            if used is not None:
+                return used[0], used[1], "import"
         found = self._package(f, name, offset)
         if found is None and declared and not types:
             held = self._package_var(f, name, self._visible(f, offset)[0])
