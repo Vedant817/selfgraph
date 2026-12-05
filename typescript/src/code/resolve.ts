@@ -1783,7 +1783,11 @@ class Resolver {
     }
     const declared = this.declared(held, outcomes);
     let result = declared ?? this.agree(outcomes);
-    if (declared === null && result !== null && (result[0] === "sym" || held.some((b) => b.kind === "write"))) {
+    if (
+      declared === null &&
+      result !== null &&
+      (result[0] === "sym" || held.some((b) => b.kind === "write" || !b.value))
+    ) {
       const known = new Set(held.filter((_, i) => outcomes[i] !== null).map((b) => b.span.start));
       if (
         outcomes.some(
@@ -2265,7 +2269,7 @@ class Resolver {
       while (held !== null) {
         const member = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? this.find(held, name) : null;
         if (member !== null) return [member, "member"];
-        held = TYPE_KINDS.has(held.kind) ? null : (held.owner ?? held.parent);
+        held = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? null : (held.owner ?? held.parent);
       }
       if ((f.r.builtins ?? []).includes(name)) return null;
       const found = this.lookup(f, offset, name);
