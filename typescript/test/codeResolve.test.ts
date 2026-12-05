@@ -204,6 +204,7 @@ describe.skipIf(!available("rust"))("Rust call resolution", () => {
     await g.code.index(RUST);
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
+        "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
         "CALLS method:src/buf.rs:chain.left method:src/buf.rs:buf.remaining member",
         "CALLS function:src/buf.rs:total method:src/buf.rs:buf.remaining member",
         "CALLS function:src/buf.rs:total function:src/lib.rs:helper import",

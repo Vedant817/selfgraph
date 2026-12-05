@@ -1030,8 +1030,10 @@ async function resolution(language: string, t: LanguageSpec, root: Node, text: T
     const region = named.startsWith("type:") ? guarded(one("local.check")!, text) : null;
     if (region !== null) bind("narrow", text.node(narrow!), named, region);
     const bound = one("local.bound");
-    const limit = bound !== null ? cleanType(text.node(one("local.type")!)) : "";
-    if (limit.startsWith("type:")) bind("bound", text.node(bound!), limit, text.span(bound!));
+    const limiter = bound !== null ? one("local.type") : null;
+    const limit = limiter !== null ? cleanType(text.node(limiter)) : "";
+    if (bound !== null && (limit.startsWith("type:") || limiter === null))
+      bind("bound", text.node(bound), limit, text.span(bound));
     const mixin = one("local.mixin");
     const mixed = mixin !== null ? cleanType(text.node(mixin)) : "";
     if (mixed.startsWith("type:")) bind("mixin", mixed.slice(5), "", text.span(mixin!));

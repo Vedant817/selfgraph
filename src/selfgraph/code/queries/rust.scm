@@ -11,6 +11,7 @@
 ([(impl_item type_parameters: (type_parameters (type_parameter name: (_) @local.bound bounds: (trait_bounds (_) @local.type))))
   (function_item type_parameters: (type_parameters (type_parameter name: (_) @local.bound bounds: (trait_bounds (_) @local.type))))
   (where_predicate left: (type_identifier) @local.bound bounds: (trait_bounds (_) @local.type))])
+(type_parameter name: (_) @local.bound)
 
 (function_item return_type: (_) @local.return) @local.owner
 (function_signature_item return_type: (_) @local.return) @local.owner
