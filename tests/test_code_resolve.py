@@ -305,10 +305,12 @@ def test_type_checks_narrow_receivers_and_conditional_imports_resolve_only_when_
         ("CONSTRUCTS", "function:py/use.py:imported", "class:py/shapes.py:plain"): [55],
         ("CALLS", "function:py/use.py:imported", "function:py/shapes.py:helper"): [55],
         ("CALLS", "function:py/use.py:imported", "method:py/shapes.py:square.side"): [56],
+        ("CONSTRUCTS", "function:py/use.py:looped", "class:py/shapes.py:shape"): [63],
         ("CALLS", "function:ts/use.ts:guarded", "method:ts/shapes.ts:square.side"): [4, 10],
         ("CALLS", "function:ts/use.ts:guarded", "method:ts/shapes.ts:shape.area"): [6],
         ("CALLS", "function:ts/use.ts:nested", "method:ts/shapes.ts:square.side"): [17],
         ("CALLS", "function:ts/use.ts:route", "function:ts/shapes.ts:match"): [23],
+        ("CONSTRUCTS", "function:ts/use.ts:looped", "class:ts/shapes.ts:shape"): [30],
     }
 
 
@@ -328,6 +330,8 @@ def test_callbacks_destructured_names_and_factory_bases_take_their_declared_type
         ("CALLS", "function:py/app.py:use", "method:py/core.py:context.render"): [10, 13, 16],
         ("CALLS", "function:py/app.py:use", "function:py/core.py:pair"): [12, 15],
         ("CALLS", "function:py/app.py:use", "method:py/core.py:base.ping"): [14],
+        ("CALLS", "function:py/app.py:extra", "function:py/core.py:either"): [20],
+        ("CALLS", "function:py/app.py:extra", "function:py/core.py:register"): [22],
         ("EXTENDS", "class:ts/app.ts:stamp", "class:ts/core.ts:base"): [7],
         ("EXTENDS", "class:ts/app.ts:kept", "class:ts/core.ts:base"): [9],
         ("CALLS", "class:ts/app.ts:stamp", "function:ts/core.ts:stamped"): [7],
@@ -342,6 +346,8 @@ def test_callbacks_destructured_names_and_factory_bases_take_their_declared_type
         ("CALLS", "function:ts/app.ts:use", "method:ts/core.ts:stamped.stamp"): [22],
         ("CONSTRUCTS", "function:ts/app.ts:use", "class:ts/app.ts:stamp"): [22, 24],
         ("CONSTRUCTS", "function:ts/app.ts:use", "class:ts/app.ts:kept"): [23],
+        ("CALLS", "function:ts/app.ts:extra", "function:ts/core.ts:res"): [28],
+        ("CALLS", "function:ts/app.ts:extra", "function:ts/core.ts:pairs"): [30],
     }
 
 

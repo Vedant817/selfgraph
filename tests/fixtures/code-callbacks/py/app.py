@@ -1,4 +1,4 @@
-from .core import App, make_base, pair
+from .core import App, either, make_base, pair, register
 
 
 class Mixed(make_base()):
@@ -14,3 +14,9 @@ def use(app: App, handler):
     base.ping()
     first, *rest = pair()
     return first.render()
+
+
+def extra():
+    x, y = either()
+    x.render()
+    register(print, lambda c: c.render())
