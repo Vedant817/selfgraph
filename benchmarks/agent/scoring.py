@@ -88,7 +88,8 @@ def fidelity(facts: dict[str, Any], entities: list[dict[str, Any]], relations: l
     @param entities (list[dict[str, Any]]): the extracted entities, with id, name, and aliases.
     @param relations (list[dict[str, Any]]): the extracted relations, retired ones included.
     @return (dict[str, Any]): entity recall, and relation precision and recall over (from, type, to) triples mapped
-        through the gold names; an extracted relation with an endpoint no gold name matches counts as wrong.
+        through the gold names; an extracted relation with an endpoint no gold name matches counts as wrong, once
+        per distinct unmatched endpoint pair.
     """
     gold_names = {}
     for entity in facts["entities"]:
@@ -101,7 +102,14 @@ def fidelity(facts: dict[str, Any], entities: list[dict[str, Any]], relations: l
         if found is not None:
             matched[entity["id"]] = found
     gold = {(r["from_entity"], r["type"], r["to_entity"]) for r in facts["relations"]}
-    extracted = {(matched.get(r["from_entity"]), r["type"], matched.get(r["to_entity"])) for r in relations}
+    extracted = {
+        (
+            matched.get(r["from_entity"], ("unmatched", r["from_entity"])),
+            r["type"],
+            matched.get(r["to_entity"], ("unmatched", r["to_entity"])),
+        )
+        for r in relations
+    }
     hits = len(gold & extracted)
     return {
         "gold_entities": len(facts["entities"]),

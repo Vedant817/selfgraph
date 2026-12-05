@@ -281,3 +281,40 @@ def test_agent_benchmark_pairs_conditions_per_question_with_seeded_intervals(mon
     rows = [line for line in audit.splitlines() if " #" in line]
     assert len(rows) == 5 and len({r.split(" | ")[0] for r in rows}) == 5
     assert all("a\\|b" in r and r.endswith("| |") for r in rows)
+
+
+def test_agent_benchmark_fidelity_counts_each_unmatched_relation(monkeypatch):
+    scoring = _bench(monkeypatch, "scoring")
+    facts = {
+        "entities": [{"id": "person:a", "name": "Ada"}, {"id": "person:b", "name": "Bo"}],
+        "relations": [{"from_entity": "person:a", "type": "KNOWS", "to_entity": "person:b"}],
+    }
+    entities = [{"id": "e1", "name": "Ada"}, {"id": "e2", "name": "Bo"}]
+    entities += [{"id": f"x{i}", "name": f"Stranger {i}"} for i in range(16)]
+    relations = [{"from_entity": "e1", "type": "KNOWS", "to_entity": "e2"}]
+    relations += [{"from_entity": f"x{2 * i}", "type": "KNOWS", "to_entity": f"x{2 * i + 1}"} for i in range(8)]
+
+    result = scoring.fidelity(facts, entities, relations)
+
+    assert (result["extracted_relations"], result["relation_precision"]) == (9, round(1 / 9, 4))
+    assert result["relation_recall"] == 1.0
+
+
+def test_agent_benchmark_extraction_failure_stops_before_any_agent_call(tmp_path, monkeypatch, capsys):
+    bench = _bench(monkeypatch, "run")
+    failing = FakeLLM({"_EntitiesOut": RuntimeError("provider 401")})
+    monkeypatch.setattr(selfgraph.runtime, "_build_llm", lambda s: failing if s.llm_model else None)
+
+    class Counting:
+        calls = 0
+
+        async def complete(self, model, messages, tools):
+            Counting.calls += 1
+            raise AssertionError("no agent or judge call may run before extraction succeeds")
+
+    argv = ["--model", "fake/agent", "--judge", "fake/judge", "--questions", "1", "--repeats", "1"]
+    argv += ["--price", "1,1", "--judge-price", "1,1", "--results", str(tmp_path)]
+
+    assert bench.main(argv, client=Counting()) == 1
+    assert Counting.calls == 0
+    assert "extraction failed" in capsys.readouterr().err

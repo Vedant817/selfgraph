@@ -514,7 +514,7 @@ async def _attempt(
 
 
 async def run_benchmark(setup: Setup, options: Options, client: Any) -> dict[str, Any]:
-    """Run every question options.repeats times under every condition and return the raw results.
+    """Run each question options.repeats times per condition, extracting first so a failure wastes no agent call.
 
     @param setup (Setup): the prepared run.
     @param options (Options): the run options.
@@ -526,21 +526,23 @@ async def run_benchmark(setup: Setup, options: Options, client: Any) -> dict[str
     gate = asyncio.Semaphore(options.concurrency)
     attempts = range(1, options.repeats + 1)
     builds: dict[str, Any] = {"graph": None, "extracted": None}
-    runs: list[Run] = []
+    runs: dict[str, list[Run]] = {}
 
     async def gated(question: dict[str, Any], condition: str, attempt: int) -> Run:
         async with gate:
             return await _attempt(client, options, setup, question, condition, attempt)
 
-    for condition in options.conditions:
+    for condition in sorted(options.conditions, key=lambda c: c != "extracted"):
         with tempfile.TemporaryDirectory(prefix="selfgraph-agent-bench-") as folder:
             try:
                 if condition == "graph":
                     builds[condition] = {**await build_graph(Path(folder), setup.facts), "tools": setup.tools}
                 elif condition == "extracted":
                     builds[condition] = {**await build_extracted(Path(folder), setup, options), "tools": setup.tools}
-                runs += await asyncio.gather(*(gated(q, condition, a) for q in setup.questions for a in attempts))
+                runs[condition] = await asyncio.gather(
+                    *(gated(q, condition, a) for q in setup.questions for a in attempts)
+                )
             finally:
                 await srv.close()
-    runs_json = [asdict(r) for r in runs]
+    runs_json = [asdict(r) for condition in options.conditions for r in runs[condition]]
     return {"options": asdict(options), "documents": len(setup.documents), **builds, "runs": runs_json}
