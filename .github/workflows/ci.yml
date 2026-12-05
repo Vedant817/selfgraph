@@ -330,7 +330,7 @@ jobs:
           SELFGRAPH_PY: python
 
   postgres:
-    needs: [python-build, typescript-build]
+    needs: [python-build]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -379,10 +379,6 @@ jobs:
         env:
           KUZU_PATH: ${{ runner.temp }}/selfgraph-kuzu
       - uses: ./.github/actions/node-deps
-      - uses: actions/download-artifact@v4
-        with:
-          name: typescript-dist
-          path: typescript/dist
       - run: npx vitest run test/pgHydradbStore.test.ts
         working-directory: typescript
         env:
