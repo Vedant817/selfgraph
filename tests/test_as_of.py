@@ -170,9 +170,9 @@ def test_as_of_parsing_on_every_surface(capsys):
 
     with mcp_session("asof-mcp") as srv:
         run(srv.insert_facts({"entities": [{"type": "Person", "name": "Ann"}]}))
-        assert run(srv.retrieve("Ann"))["subgraph"]["entities"] != []
+        assert run(srv.retrieve("Ann", include_subgraph=True))["subgraph"]["entities"] != []
         for as_of in (past, "2000-01-01T00:00:00", "2000-01-01T00:00:00Z"):
-            assert run(srv.retrieve("Ann", as_of=as_of))["subgraph"]["entities"] == []
+            assert run(srv.retrieve("Ann", as_of=as_of, include_subgraph=True))["subgraph"]["entities"] == []
         with pytest.raises(ValidationError, match="invalid as_of"):
             run(srv.retrieve("Ann", as_of="yesterday"))
     run(g.close())
@@ -264,8 +264,8 @@ def test_known_at_on_every_surface(capsys):
         run(srv.insert_facts({"entities": [{"type": "Person", "name": "Ann"}]}))
         learned = instant().isoformat()
         run(srv.insert_facts({"entities": [{"type": "Person", "name": "Zed"}]}))
-        assert run(srv.retrieve("Zed", known_at=learned))["subgraph"]["entities"] == []
-        assert run(srv.retrieve("Zed"))["subgraph"]["entities"] != []
+        assert run(srv.retrieve("Zed", known_at=learned, include_subgraph=True))["subgraph"]["entities"] == []
+        assert run(srv.retrieve("Zed", include_subgraph=True))["subgraph"]["entities"] != []
         assert run(srv.check_answerable("Zed", known_at=learned))["verdict"] == "not_answerable"
         with pytest.raises(ValidationError, match="invalid known_at"):
             run(srv.retrieve("Ann", known_at="yesterday"))
