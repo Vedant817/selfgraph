@@ -204,10 +204,13 @@ function signatureOf(text: string): [string, string, string, string][] | null {
  */
 export function shapeType(text: string): [string, string][] {
   let t = pyStrip(dropPrefix(dropPrefix(pyStrip(text), "->"), ":"));
-  const parts = splitTop(t, "|").filter((p) => !NULLS.has(p));
-  const wrapped = WRAPPERS.exec(parts.length === 1 ? parts[0]! : t);
-  t = wrapped ? pyStrip(wrapped[1]!) : parts.length === 1 ? parts[0]! : t;
+  let parts = splitTop(t, "|").filter((p) => !NULLS.has(p));
+  const wrapped = parts.length === 1 ? WRAPPERS.exec(parts[0]!) : null;
+  if (wrapped) parts = splitTop(pyStrip(wrapped[1]!), "|").filter((p) => !NULLS.has(p));
+  if (parts.length !== 1) return [];
+  t = parts[0]!;
   const found = TUPLE.exec(t);
+  if (closeOf(t.replaceAll("=>", ARROW), found ? t.indexOf("[") : 0) !== t.length - 1) return [];
   let pairs: [string, string][];
   if (found || (t.startsWith("[") && t.endsWith("]"))) {
     const items = splitTop(found ? found[1]! : t.slice(1, -1), ",");
@@ -951,6 +954,25 @@ class Resolver {
   }
 
   /**
+   * Find a namespace member by its dotted path in a file or the files it includes, a global in a C header too.
+   *
+   * @param f (File): the file the name is used in.
+   * @param key (string): the dotted namespace path and name.
+   * @return (Sym | null): the declaration, or null.
+   */
+  near(f: File, key: string): Sym | null {
+    for (const other of [f, ...this.reachable(f)]) {
+      const hit = other.r.namespaces
+        ? (other.spaces.get(key) ?? null)
+        : key.includes(".")
+          ? null
+          : this.topSym(other, key);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
+  /**
    * Find a namespace member by its dotted path: in the file, the files it includes, then the one other file that
    * declares it visibly.
    *
@@ -959,10 +981,8 @@ class Resolver {
    * @return (Sym | null): the declaration, or null when none or several other files declare it.
    */
   space(f: File, key: string): Sym | null {
-    for (const other of [f, ...this.reachable(f)]) {
-      const hit = other.spaces.get(key);
-      if (hit !== undefined) return hit;
-    }
+    const hit = this.near(f, key);
+    if (hit !== null) return hit;
     const found = this.files
       .filter(
         (o) => o !== f && o.root === f.root && o.r === f.r && o.spaces.has(key) && !this.hidden(o.spaces.get(key)!),
@@ -1142,10 +1162,13 @@ class Resolver {
   packageOf(f: File, name: string, offset: number): Sym | null {
     if (f.r.namespaces) {
       const held = this.namespaces(f, offset);
-      for (const key of [...held.map((space) => `${space}.${name}`), name]) {
-        const hit = this.space(f, key);
-        if (hit !== null && (key !== name || !held.length || f.r.namespaces === "open" || hit.kind === "function")) {
-          return hit;
+      const keys = [...held.map((space) => `${space}.${name}`), name];
+      for (const look of [(key: string) => this.near(f, key), (key: string) => this.space(f, key)]) {
+        for (const key of keys) {
+          const hit = look(key);
+          if (hit !== null && (key !== name || !held.length || f.r.namespaces === "open" || hit.kind === "function")) {
+            return hit;
+          }
         }
       }
       return null;
@@ -1491,7 +1514,8 @@ class Resolver {
       if (m.directory) {
         out = this.files.filter((o) => o.root === root && o.dir === full && o.r === f.r);
       } else {
-        const suffixes = m.suffixes ?? [""];
+        let suffixes = m.suffixes ?? [""];
+        if (text === "." || text === "..") suffixes = suffixes.filter((s) => s.startsWith("/"));
         let names = suffixes.map((s) => (full + s).replace(/^[/]/, ""));
         if (m.compiled && new RegExp(m.compiled).test(full)) {
           const base = full.replace(new RegExp(m.compiled), "");
@@ -2137,7 +2161,7 @@ class Resolver {
     const at = guard.span.start - 1;
     const found = this.lookup(f, at, name);
     if (found === null || found[0] !== "var" || found[1][1][0] !== held[0]) return null;
-    if (held.some((b) => guard.span.start <= b.span.start && b.span.start < offset)) return null;
+    if (held.some((b) => guard.span.start <= b.span.start && b.span.start < guard.span.end)) return null;
     let scope: Scope | null = this.scopeAt(f, offset);
     const outer = this.scopeAt(f, at);
     while (scope !== outer) {
@@ -2304,6 +2328,8 @@ class Resolver {
     for (const [owner, offset, listed, generics] of this.signatures(f, at, callee)) {
       let params = paramsOf(listed);
       if (params.length && owner.selfs.includes(params[0]![0])) params = params.slice(1);
+      const cut = params.findIndex((p) => p[2] === "...");
+      if (cut >= 0) params = params.slice(0, cut + 1);
       const rest = params.length && params[params.length - 1]![2] === "..." ? params[params.length - 1]![1] : null;
       const fixed = rest !== null ? params.slice(0, -1) : params;
       const kind = index < fixed.length ? fixed[index]![1] : rest?.endsWith("[]") ? rest.slice(0, -2) : "";

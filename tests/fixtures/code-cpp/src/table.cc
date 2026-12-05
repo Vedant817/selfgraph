@@ -1,8 +1,10 @@
 #include "store/api.h"
+#include "store/util.h"
 
 namespace store {
 
 struct Table::Rep {
+  int mu GUARDED_BY(é_lock);
   int Weight() const { return 1; }
 };
 
@@ -14,7 +16,7 @@ void Table::Add(const std::string& key) {
 
 STORE_INLINE int
 Table::Count() const {
-  return count_;
+  return Clamp(count_);
 }
 
 int Table::Size(int scale) const { return count_ * scale; }
