@@ -62,37 +62,6 @@ function suite(spec: StoreSpec) {
     expect(await groups(g, { threshold: 0.5, type: "project" })).toEqual([]);
   });
 
-  it("follows schema type compatibility and feeds entities.merge", async () => {
-    const schema = { entities: [{ name: "Org" }, { name: "Company", parent: "Org" }, { name: "Person" }] };
-    const g = open({ schema, resolver: "exact" });
-    await g.insert.facts({
-      entities: [
-        { type: "Org", name: "Acme", external_ids: { t: "1" } },
-        { type: "Company", name: "Acme Widgets", external_ids: { t: "1" } },
-        { type: "Person", name: "Acme", external_ids: { t: "1" } },
-      ],
-    });
-    const pair = [["company:acme-widgets", "org:acme"], "external_id", 1];
-    expect(await groups(g)).toEqual([pair]);
-    expect(await groups(g, { type: "company" })).toEqual([pair]);
-    expect(await groups(g, { type: "Person" })).toEqual([]);
-    await g.entities.merge("org:acme", "company:acme-widgets");
-    expect(await groups(g)).toEqual([]);
-  });
-
-  it.each([
-    [{ threshold: 0 }, undefined],
-    [{ threshold: 1.5 }, undefined],
-    [{ threshold: true as unknown as number }, undefined],
-    [{ limit: 0 }, "limit"],
-  ])("rejects %j", async (options, field) => {
-    const err = await open()
-      .maintenance.duplicateEntities(options)
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(ValidationError);
-    expect((err as { field?: string }).field).toBe(field);
-  });
-
   it("refuses a similarity pass over max_comparisons", async () => {
     const g = open({ resolver: "exact" });
     await g.insert.facts(FACTS, { placeholders: true });
@@ -135,6 +104,37 @@ function suite(spec: StoreSpec) {
       slow.mockRestore();
     }
     expect(ticks).toBeGreaterThan(5);
+  });
+
+  it("follows schema type compatibility and feeds entities.merge", async () => {
+    const schema = { entities: [{ name: "Org" }, { name: "Company", parent: "Org" }, { name: "Person" }] };
+    const g = open({ schema, resolver: "exact" });
+    await g.insert.facts({
+      entities: [
+        { type: "Org", name: "Acme", external_ids: { t: "1" } },
+        { type: "Company", name: "Acme Widgets", external_ids: { t: "1" } },
+        { type: "Person", name: "Acme", external_ids: { t: "1" } },
+      ],
+    });
+    const pair = [["company:acme-widgets", "org:acme"], "external_id", 1];
+    expect(await groups(g)).toEqual([pair]);
+    expect(await groups(g, { type: "company" })).toEqual([pair]);
+    expect(await groups(g, { type: "Person" })).toEqual([]);
+    await g.entities.merge("org:acme", "company:acme-widgets");
+    expect(await groups(g)).toEqual([]);
+  });
+
+  it.each([
+    [{ threshold: 0 }, undefined],
+    [{ threshold: 1.5 }, undefined],
+    [{ threshold: true as unknown as number }, undefined],
+    [{ limit: 0 }, "limit"],
+  ])("rejects %j", async (options, field) => {
+    const err = await open()
+      .maintenance.duplicateEntities(options)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ValidationError);
+    expect((err as { field?: string }).field).toBe(field);
   });
 }
 
