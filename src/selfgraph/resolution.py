@@ -4,6 +4,7 @@ import asyncio
 import math
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache, partial
@@ -87,6 +88,7 @@ _PREFIX_SCALE = 0.1
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
+_DUPLICATE_SCORER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-duplicates")
 _LLM_SYSTEM = (
     "You decide whether two mentions name the same real-world entity. Answer same=true only when you are "
     "confident they are the same entity; different entities with similar names are not the same."
@@ -495,7 +497,8 @@ async def duplicate_entities(
 
     Two entities pair when their types are compatible and the resolver scores one against the other; a group is a
     connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The
-    pairs are scored in a worker thread, so the event loop keeps serving other calls.
+    pairs are scored on one dedicated worker thread, so the event loop keeps serving other calls, and scans queue
+    there instead of filling the default executor that store reads share.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -528,7 +531,8 @@ async def duplicate_entities(
                 code="scan_too_large",
                 field="max_comparisons",
             )
-    return await asyncio.to_thread(_duplicate_groups, buckets, resolver, schema, limit)
+    work = partial(_duplicate_groups, buckets, resolver, schema, limit)
+    return await asyncio.get_running_loop().run_in_executor(_DUPLICATE_SCORER, work)
 
 
 def _duplicate_groups(

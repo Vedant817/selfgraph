@@ -111,7 +111,7 @@ def test_duplicate_entities_scores_pairs_off_the_event_loop(monkeypatch):
     score = DefaultResolver.score
 
     def spy(self, candidate, ent):
-        threads.add(threading.get_ident())
+        threads.add((threading.get_ident(), threading.current_thread().name.startswith("selfgraph-duplicates")))
         return score(self, candidate, ent)
 
     monkeypatch.setattr(DefaultResolver, "score", spy)
@@ -122,7 +122,7 @@ def test_duplicate_entities_scores_pairs_off_the_event_loop(monkeypatch):
         return threading.get_ident()
 
     loop_thread = run(scan())
-    assert threads and loop_thread not in threads
+    assert threads and all(dedicated and ident != loop_thread for ident, dedicated in threads)
 
 
 def test_cli_duplicate_entities(capsys):
