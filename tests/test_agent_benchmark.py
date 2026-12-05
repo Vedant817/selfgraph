@@ -181,6 +181,7 @@ def test_agent_benchmark_runs_every_condition_and_reports(tmp_path, monkeypatch,
     rows = [line for line in audit.read_text(encoding="utf-8").splitlines() if line.startswith("| ") and "#" in line]
     assert len(rows) == 4 and all(row.endswith("| |") for row in rows)
     result = json.loads(path.read_text(encoding="utf-8"))
+    assert list(dict.fromkeys(r["condition"] for r in result["runs"])) == ["baseline", "graph", "extracted"]
     facts = json.loads((BENCH / "data" / "facts.json").read_text(encoding="utf-8"))
     assert result["graph"]["counts"]["entities"] == len(facts["entities"])
     tools = result["graph"]["tools"]
