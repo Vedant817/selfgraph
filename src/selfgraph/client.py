@@ -59,7 +59,7 @@ from .models import (
     as_input,
     check_options,
 )
-from .protocols import Embedder, Extractor, GraphStore, LLMClient, Reranker
+from .protocols import Embedder, Extractor, GraphStore, LLMClient, Provider, Reranker
 from .provenance import record_source
 from .resolution import (
     EntityResolver,
@@ -152,6 +152,7 @@ class SelfGraph:
         embedder: Embedder | None = None,
         rerank: tiers.RerankTier | None = None,
         reranker: Reranker | None = None,
+        provider: Provider | None = None,
         **options: Any,
     ) -> None:
         check_options(
@@ -174,6 +175,7 @@ class SelfGraph:
                 "embedder",
                 "rerank",
                 "reranker",
+                "provider",
             ],
         )
         _require_namespace(namespace)
@@ -182,6 +184,13 @@ class SelfGraph:
         tiers.require_level("max_tier", max_tier)
         self.store = store
         self.namespace = namespace
+        if provider is not None:
+            if not all(callable(getattr(provider, method, None)) for method in ("generate", "embed", "rerank")):
+                raise ValidationError("provider must have generate, embed, and rerank methods", field="provider")
+            if llm is None:
+                llm = provider
+            if embedder is None:
+                embedder = provider
         self._llm = resolve_llm(llm)
         if level == "max" and max_tier == "max" and self._llm is None:
             raise needs_llm("level 'max'")
@@ -192,7 +201,9 @@ class SelfGraph:
         self._level: tiers.Level = level
         self._max_tier: tiers.Level = max_tier
         self._embedder = embedder
-        self._reranker = reranker
+        self._score_context = (
+            reranker.score if reranker is not None else provider.rerank if provider is not None else None
+        )
         self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -206,7 +217,7 @@ class SelfGraph:
             seeds = preset["seeds"] if embedder is not None or preset["seeds"] != "embeddings" else "synonyms"
         self._seeds = self._seed_tier(seeds)
         self._strategy = preset["traversal"]
-        if rerank is None and reranker is not None:
+        if rerank is None and (reranker is not None or (provider is not None and max_tier == "max")):
             self._rerank = "custom"
         else:
             if rerank is None:

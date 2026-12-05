@@ -32,7 +32,7 @@ from .extraction.extractor import (
     StepOut,
 )
 from .ids import decision_id, entity_id, normalize_rel_type, preference_id, profile_id, relation_id
-from .llm import build_llm_client
+from .llm import build_llm_client, build_provider
 from .models import (
     AnswerabilityReport,
     Certification,
@@ -104,7 +104,7 @@ from .models import (
     UnmergeResult,
     UnsupportedSentence,
 )
-from .protocols import Embedder, Extractor, GraphStore, LLMClient, Reranker
+from .protocols import Embedder, EmbeddingVectors, Extractor, GraphStore, LLMClient, Provider, Reranker, RerankScores
 from .resolution import DefaultResolver, EntityResolver, LLMResolver, ResolutionDecision, ResolverMode, SameEntity
 from .schema import Definition, EntityType, PropertySpec, RelationEndpoint, RelationType, Schema, TermMapping
 from .sync import SyncSelfGraph
@@ -157,6 +157,10 @@ __all__ = [
     "Extractor",
     "Embedder",
     "Reranker",
+    "Provider",
+    "EmbeddingVectors",
+    "RerankScores",
+    "build_provider",
     "Level",
     "Entity",
     "Certification",
