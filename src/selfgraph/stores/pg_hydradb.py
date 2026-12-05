@@ -789,7 +789,6 @@ def _reloading(read):
         try:
             return await read(self, *args, **kwargs)
         except StoreError:
-            # A read that fails while another read reloads the registry joins that reload and tries again.
             if not self._changed and not self._loading:
                 raise
         await self._reload()
