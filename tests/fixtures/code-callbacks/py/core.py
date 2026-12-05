@@ -22,3 +22,11 @@ def make_base() -> type[Base]:
 
 def pair() -> tuple[Context, Base]:
     return Context(), Base()
+
+
+def either() -> tuple[Context, Base] | tuple[Base, Context]:
+    return Context(), Base()
+
+
+def register(*handlers, fallback: Callable[[Context], int] = None) -> None:
+    return None

@@ -161,9 +161,14 @@ def shape_type(text: str) -> list[tuple[str, str]]:
     """
     t = text.strip().removeprefix("->").removeprefix(":").strip()
     parts = [p for p in _split_top(t, "|") if p not in _NULLS]
-    found = _WRAPPERS.match(parts[0] if len(parts) == 1 else t)
-    t = found.group(1).strip() if found else parts[0] if len(parts) == 1 else t
+    found = _WRAPPERS.match(parts[0]) if len(parts) == 1 else None
+    parts = [p for p in _split_top(found.group(1).strip(), "|") if p not in _NULLS] if found else parts
+    if len(parts) != 1:
+        return []
+    t = parts[0]
     found = _TUPLE.match(t)
+    if _close(t.replace("=>", _ARROW), t.index("[") if found else 0) != len(t) - 1:
+        return []
     if found or (t.startswith("[") and t.endswith("]")):
         items = _split_top(found.group(1) if found else t[1:-1], ",")
         pairs = [] if "..." in items else [(str(i), item) for i, item in enumerate(items)]
@@ -576,6 +581,22 @@ class _Resolver:
             ]
         return [o for o in self.cache[key] if o is not sym]
 
+    def _near(self, f: _File, key: str) -> _Sym | None:
+        """Find a namespace member by its dotted path in a file or the files it includes, a global in a C header too.
+
+        @param f (_File): the file the name is used in.
+        @param key (str): the dotted namespace path and name.
+        @return (_Sym | None): the declaration, or None.
+        """
+        for other in [f, *self._reachable(f)]:
+            if other.r.get("namespaces"):
+                hit = other.spaces.get(key)
+            else:
+                hit = self._top_sym(other, key) if "." not in key else None
+            if hit is not None:
+                return hit
+        return None
+
     def _space(self, f: _File, key: str) -> _Sym | None:
         """Find a namespace member by its dotted path: in the file, the files it includes, then the one other file that
         declares it visibly.
@@ -584,10 +605,9 @@ class _Resolver:
         @param key (str): the dotted namespace path and name.
         @return (_Sym | None): the declaration, or None when none or several other files declare it.
         """
-        for other in [f, *self._reachable(f)]:
-            hit = other.spaces.get(key)
-            if hit is not None:
-                return hit
+        hit = self._near(f, key)
+        if hit is not None:
+            return hit
         found = [
             o.spaces[key]
             for o in self.files
@@ -737,12 +757,14 @@ class _Resolver:
         """
         if f.r.get("namespaces"):
             held = self._namespaces(f, offset)
-            for key in [*(space + "." + name for space in held), name]:
-                hit = self._space(f, key)
-                if hit is not None and (
-                    key != name or not held or f.r["namespaces"] == "open" or hit.kind == "function"
-                ):
-                    return hit
+            keys = [*(space + "." + name for space in held), name]
+            for look in (self._near, self._space):
+                for key in keys:
+                    hit = look(f, key)
+                    if hit is not None and (
+                        key != name or not held or f.r["namespaces"] == "open" or hit.kind == "function"
+                    ):
+                        return hit
             return None
         if f.m.get("transitive"):
             for other in self._reachable(f):
@@ -989,7 +1011,10 @@ class _Resolver:
             if m.get("directory"):
                 out = [o for o in self.files if o.root == root and o.dir == full and o.r is f.r]
             else:
-                names = [(full + s).removeprefix("/") for s in m.get("suffixes", [""])]
+                suffixes = m.get("suffixes", [""])
+                if text in (".", ".."):
+                    suffixes = [s for s in suffixes if s.startswith("/")]
+                names = [(full + s).removeprefix("/") for s in suffixes]
                 compiled = m.get("compiled")
                 if compiled and re.search(compiled, full):
                     stem = re.sub(compiled, "", full)
@@ -1484,7 +1509,7 @@ class _Resolver:
         found = self._lookup(f, at, name)
         if found is None or found[0] != "var" or found[1][1][0] is not held[0]:
             return None
-        if any(guard.span.start <= b.span.start < offset for b in held):
+        if any(guard.span.start <= b.span.start < guard.span.end for b in held):
             return None
         scope: _Scope | None = self._scope_at(f, offset)
         outer = self._scope_at(f, at)
@@ -1631,6 +1656,7 @@ class _Resolver:
         for owner, offset, listed, generics in self._signatures(f, at, callee):
             params = _params(listed)
             params = params[1:] if params and params[0][0] in owner.selfs else params
+            params = params[: next((i + 1 for i, p in enumerate(params) if p[2] == "..."), len(params))]
             rest = params[-1][1] if params and params[-1][2] == "..." else None
             fixed = params[:-1] if rest is not None else params
             kind = fixed[index][1] if index < len(fixed) else rest[:-2] if rest and rest.endswith("[]") else ""

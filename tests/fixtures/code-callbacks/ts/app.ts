@@ -1,4 +1,4 @@
-import { Base, generic, list, on, Plain, parse, type Route, Stamped } from "./core";
+import { Base, generic, list, on, Plain, pairs, parse, res, type Route, Stamped } from "./core";
 
 export class Server {
   route!: Route;
@@ -22,4 +22,11 @@ export function use(server: Server): number {
   new Stamp().stamp();
   new Kept().ping();
   return new Stamp().ping();
+}
+
+export function extra(): void {
+  const { x, y } = res();
+  y.render();
+  const [head] = pairs();
+  head.render();
 }
