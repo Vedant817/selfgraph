@@ -288,7 +288,8 @@ loop (a daemon thread per call in Python; in TypeScript the loop yields every
 call stops scoring at once: in Python, cancel the task (for example with
 `asyncio.wait_for`); in TypeScript, pass `signal`, an `AbortSignal`, and the call
 rejects with the signal's reason. The MCP servers stop a scan when the client
-cancels the request.
+cancels the request. In Python, at most two scans score at once in a process;
+a third waits, and its wait can be cancelled.
 
 ## Scale
 

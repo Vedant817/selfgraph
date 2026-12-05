@@ -137,13 +137,13 @@ def _slow_scores(monkeypatch):
     """Make every pair score take a millisecond and count the scores, so a scan is long enough to cancel.
 
     @param monkeypatch (Any): the pytest monkeypatch fixture.
-    @return (list[int]): one entry per scored pair.
+    @return (list[int]): the scoring thread's id, once per scored pair.
     """
     scored = []
     score = DefaultResolver.score
 
     def slow(self, candidate, ent):
-        scored.append(1)
+        scored.append(threading.get_ident())
         time.sleep(0.001)
         return score(self, candidate, ent)
 
@@ -176,6 +176,28 @@ def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkey
     monkeypatch.setattr(DefaultResolver, "score", broken)
     with pytest.raises(RuntimeError, match="scorer broke"):
         run(_graph().maintenance.duplicate_entities())
+
+
+def test_overlapping_duplicate_scans_share_two_scoring_threads(monkeypatch):
+    scored = _slow_scores(monkeypatch)
+    g = fresh_graph("dupes_slots", resolver="exact")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"Person {i} Example"} for i in range(80)]}))
+
+    async def overlap():
+        scans = [asyncio.create_task(g.maintenance.duplicate_entities()) for _ in range(3)]
+        await asyncio.sleep(0.5)
+        running = set(scored)
+        for scan in scans:
+            scan.cancel()
+        await asyncio.gather(*scans, return_exceptions=True)
+        started = time.monotonic()
+        assert await g.maintenance.duplicate_entities(type="Place") == []
+        return running, set(scored), time.monotonic() - started
+
+    running, every, waited = run(overlap())
+    assert len(running) == 2
+    assert every == running
+    assert waited < 1
 
 
 def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):

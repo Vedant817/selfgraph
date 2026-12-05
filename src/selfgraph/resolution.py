@@ -89,6 +89,8 @@ _PREFIX_SCALE = 0.1
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
+_SCAN_SLOTS = threading.BoundedSemaphore(2)
+_SCAN_POLL_S = 0.05
 _LLM_SYSTEM = (
     "You decide whether two mentions name the same real-world entity. Answer same=true only when you are "
     "confident they are the same entity; different entities with similar names are not the same."
@@ -498,7 +500,8 @@ async def duplicate_entities(
     Two entities pair when their types are compatible and the resolver scores one against the other; a group is a
     connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The
     pairs are scored on a daemon thread of this call's own, so the event loop keeps serving other calls, store reads
-    keep the default executor, and a cancelled call stops its scoring at the next pair.
+    keep the default executor, and a cancelled call stops its scoring at the next pair. At most two scans run at
+    once in a process; a call waits for a slot on the event loop, so waiting can be cancelled.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -510,27 +513,33 @@ async def duplicate_entities(
         bound.
     @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id.
     """
-    wanted = None if type is None else compatible_types(type, schema)
-    buckets: dict[str, list[Entity]] = {}
-    fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
-    async for rows in _ops._keyset(lambda after, size: fetch(limit=size, id_gt=after)):
-        for ent in map(decode_entity, rows):
-            tkey = _ops.entity_type_key(ent.type)
-            if ent.placeholder or (wanted is not None and tkey not in wanted):
-                continue
-            for key in (f"type:{tkey}", *match_keys(ent.name, ent.aliases, ent.external_ids)):
-                buckets.setdefault(key, []).append(ent)
-    if max_comparisons is not None:
-        typed = [bucket for key, bucket in buckets.items() if key.startswith("type:")]
-        pairs = sum(len(bucket) * (len(bucket) - 1) // 2 for bucket in typed)
-        if pairs > max_comparisons:
-            largest = max(typed, key=len)
-            raise ValidationError(
-                f"duplicate_entities would compare {pairs} same-type entity pairs, more than max_comparisons "
-                f"{max_comparisons}; the largest type {largest[0].type!r} has {len(largest)} entities",
-                code="scan_too_large",
-                field="max_comparisons",
-            )
+    while not _SCAN_SLOTS.acquire(blocking=False):
+        await asyncio.sleep(_SCAN_POLL_S)
+    try:
+        wanted = None if type is None else compatible_types(type, schema)
+        buckets: dict[str, list[Entity]] = {}
+        fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
+        async for rows in _ops._keyset(lambda after, size: fetch(limit=size, id_gt=after)):
+            for ent in map(decode_entity, rows):
+                tkey = _ops.entity_type_key(ent.type)
+                if ent.placeholder or (wanted is not None and tkey not in wanted):
+                    continue
+                for key in (f"type:{tkey}", *match_keys(ent.name, ent.aliases, ent.external_ids)):
+                    buckets.setdefault(key, []).append(ent)
+        if max_comparisons is not None:
+            typed = [bucket for key, bucket in buckets.items() if key.startswith("type:")]
+            pairs = sum(len(bucket) * (len(bucket) - 1) // 2 for bucket in typed)
+            if pairs > max_comparisons:
+                largest = max(typed, key=len)
+                raise ValidationError(
+                    f"duplicate_entities would compare {pairs} same-type entity pairs, more than max_comparisons "
+                    f"{max_comparisons}; the largest type {largest[0].type!r} has {len(largest)} entities",
+                    code="scan_too_large",
+                    field="max_comparisons",
+                )
+    except BaseException:
+        _SCAN_SLOTS.release()
+        raise
     return await _off_loop(partial(_duplicate_groups, buckets, resolver, schema, limit))
 
 
@@ -538,7 +547,8 @@ async def _off_loop(work: Callable[[threading.Event], list[DuplicateEntityGroup]
     """Run CPU-bound work on its own daemon thread, and set its stop event when the awaiting call ends.
 
     A cancelled caller sets the event, so the work stops at its next check instead of running on unseen; the thread
-    is a daemon, so it never holds the process open at exit.
+    is a daemon, so it never holds the process open at exit. The caller holds a scan slot; the thread releases it
+    when it exits, so a cancelled scan keeps its slot until its scoring has really stopped.
 
     @param work (Callable[[threading.Event], list[DuplicateEntityGroup]]): the work, given the stop event.
     @return (list[DuplicateEntityGroup]): what the work returned; its exception is raised here.
@@ -560,10 +570,16 @@ async def _off_loop(work: Callable[[threading.Event], list[DuplicateEntityGroup]
             outcome: tuple[list[DuplicateEntityGroup], BaseException | None] = (work(stop), None)
         except BaseException as exc:  # noqa: BLE001
             outcome = ([], exc)
+        finally:
+            _SCAN_SLOTS.release()
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(settle, *outcome)
 
-    threading.Thread(target=run, name="selfgraph-duplicates", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="selfgraph-duplicates", daemon=True).start()
+    except BaseException:
+        _SCAN_SLOTS.release()
+        raise
     try:
         return await done
     finally:
