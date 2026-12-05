@@ -54,3 +54,11 @@ def imported(shape: "Typed"):
     Typed()
     Plain().area()
     return shape.side()
+
+
+def looped(item, n):
+    if isinstance(item, Square):
+        while n:
+            item.side()
+            item = Shape()
+            n -= 1
