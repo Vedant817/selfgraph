@@ -67,6 +67,32 @@ def test_evidence_is_not_written_when_a_write_queued_before_it_fails():
     assert run(go()) is None
 
 
+def test_an_update_of_two_relations_cut_off_between_statements_never_leaves_one_with_two_current_versions():
+    g = fresh_graph("mixed-update")
+    entities = [{"type": "T", "name": n, "id": f"t:{n}"} for n in ("a", "b", "c")]
+    dated = {"from_entity": "t:a", "type": "KNOWS", "to_entity": "t:b", "event_time": "2020-01-01T00:00:00+00:00"}
+    undated = {"from_entity": "t:a", "type": "KNOWS", "to_entity": "t:c"}
+    [a, b] = run(
+        g.insert.facts({"entities": entities, "relations": [{**dated, "properties": {"k": 1}}, undated]})
+    ).relations
+    real = g.store._exec
+
+    async def failing(query, params=None):
+        rows = (params or {}).get("rows", ())
+        if any(row.get("sid") == b.id and row.get("is_current") is False for row in rows):
+            raise StoreError("write failed")
+        return await real(query, params)
+
+    g.store._exec = failing
+    with pytest.raises(StoreError):
+        run(g.insert.facts({"relations": [{**dated, "properties": {"k": 2}}, {**undated, "event_time": "2021-01-01"}]}))
+    g.store._exec = real
+
+    for rel in (a, b):
+        versions = run(g.store.list_edge_versions(g.namespace, rel.id))
+        assert sum(1 for v in versions if v["props"]["is_current"]) <= 1, rel.id
+
+
 def test_a_current_version_waits_for_the_retirements_queued_before_it_and_not_for_other_current_versions():
     g = fresh_graph("retire-first", schema=WORKS_AT_SPEC, contradiction="supersede")
     run(g.insert.facts({"entities": ANN_ACME_GLOBEX, "relations": [works_at("acme", 2024)]}))

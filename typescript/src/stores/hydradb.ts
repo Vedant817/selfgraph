@@ -288,18 +288,24 @@ function edgeWriteRow(
  * Group write rows by column set into batches, since an UNWIND write needs every row to carry the same fields.
  *
  * @param rows (Props[]): the rows to group.
+ * @param keepOrder (boolean): group only runs of adjacent rows, so the batches keep the rows in the order given.
  * @return (Props[][]): batches sharing one column set, each at most WRITE_BATCH rows and MAX_WRITE_BYTES bytes, in first-seen order.
  */
-function byColumns(rows: Props[]): Props[][] {
-  const groups = new Map<string, Props[]>();
+function byColumns(rows: Props[], keepOrder = false): Props[][] {
+  const groups: Array<[string, Props[]]> = [];
+  const seen = new Map<string, Props[]>();
   for (const row of rows) {
     const key = Object.keys(row).sort().join("\x00");
-    const group = groups.get(key);
-    if (group) group.push(row);
-    else groups.set(key, [row]);
+    const last = groups[groups.length - 1];
+    if (keepOrder && last && last[0] === key) last[1].push(row);
+    else if (keepOrder || !seen.has(key)) {
+      const group: Props[] = [row];
+      groups.push([key, group]);
+      seen.set(key, group);
+    } else seen.get(key)!.push(row);
   }
   const out: Props[][] = [];
-  for (const group of groups.values()) {
+  for (const [, group] of groups) {
     let batch: Props[] = [];
     let size = 0;
     for (const row of group) {
@@ -1145,7 +1151,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         { rows: ends },
       );
     }
-    for (const batch of byColumns(out)) {
+    for (const batch of byColumns(out, true)) {
       const retires = batch.some((r) => r.is_current === false && Boolean(r.invalidated_by));
       await this.write(
         `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f}), (b:${toLabel} {id: row.t}) ` +
