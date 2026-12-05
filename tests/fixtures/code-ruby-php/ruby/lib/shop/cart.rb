@@ -30,6 +30,7 @@ module Shop
   module Tools
     def go
       run
+      audit("go")
     end
   end
 end

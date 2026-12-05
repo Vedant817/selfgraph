@@ -355,6 +355,7 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "CONSTRUCTS function:py/engine.py:make class:py/engine.py:engine": [20],
       "CONSTRUCTS method:py/car.py:car.__init__ class:py/engine.py:engine": [9, 10],
       "CONSTRUCTS function:py/car.py:run_all class:py/engine.py:engine": [31],
+      "CONSTRUCTS function:py/car.py:restart class:py/engine.py:engine": [42],
       "CALLS method:py/car.py:car.drive method:py/engine.py:engine.start": [17, 18, 19],
       "CALLS method:py/car.py:car.drive method:py/engine.py:engine.stop": [20],
       "CALLS method:py/car.py:car.drive method:py/engine.py:base.ping": [21],
