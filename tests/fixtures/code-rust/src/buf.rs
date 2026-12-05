@@ -12,6 +12,16 @@ impl<T: Buf> Chain<T> {
     }
 }
 
+pub trait Mark {
+    fn remaining(&self) -> usize;
+}
+
+impl<U: Buf> Chain<U> {
+    pub fn right<T: Mark>(&self, _t: T) -> usize {
+        self.a.remaining()
+    }
+}
+
 pub fn total<B>(b: &B) -> usize
 where
     B: Buf,

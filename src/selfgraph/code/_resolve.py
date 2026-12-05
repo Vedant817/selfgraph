@@ -1166,7 +1166,8 @@ class _Resolver:
             if anchor is not None:
                 bases, segs = [(f.root, self._anchor(f, anchor))], segs[1:]
                 marks = [k for k in f.m.get("markers", []) if (f.root, posixpath.join(bases[0][1], k)) in self.by_path]
-                segs = segs or [posixpath.splitext(k)[0] for k in marks[:1]]
+                own = [k for k in marks if f.dir == bases[0][1] and posixpath.basename(f.path) == k]
+                segs = segs or [posixpath.splitext(k)[0] for k in (own or marks if len(own or marks) == 1 else [])]
             path = "/".join(segs)
             for where in search if anchor is None else []:
                 if where == "ancestors":
@@ -1316,20 +1317,24 @@ class _Resolver:
         self.cache[key] = result
         return result
 
-    def _bound(self, f: _File, offset: int, name: str) -> _Sym | None:
+    def _bound(self, f: _File, offset: int, name: str, local: bool = True) -> _Sym | None:
         """The trait a generic type parameter is bounded by: the one bound of its innermost declaration that names a
         trait inside the roots.
 
         @param f (_File): the file.
         @param offset (int): where the parameter is used.
         @param name (str): the parameter.
+        @param local (bool): whether a parameter a function declares itself counts, not only one it bounds.
         @return (_Sym | None): the trait, or None when no bound or several bounds name one.
         """
         scope: _Scope | None = self._scope_at(f, offset)
         while scope is not None:
             held = [b for kind, b in scope.names.get(name, []) if kind == "bound"]
+            own = scope.decl is not None and scope.decl.kind in FUNC_KINDS and any(not b.value for b in held)
+            if own and not local:
+                return None
             if held:
-                found = [self._type(f, b.span.start, b.value[5:]) for b in held]
+                found = [self._type(f, b.span.start, b.value[5:]) for b in held if b.value]
                 traits = list(dict.fromkeys(t[0] for t in found if t is not None and t[0].kind == "interface"))
                 return traits[0] if len(traits) == 1 else None
             scope = scope.parent
@@ -1349,7 +1354,7 @@ class _Resolver:
         param = held[0][1].value[5:] if len(held) == 1 and held[0][1].value.startswith("type:") else ""
         if not _IDENT.match(param) or self._type(held[0][0], held[0][1].span.start, param) is not None:
             return None
-        bound = self._bound(f, offset, param)
+        bound = self._bound(f, offset, param, False)
         return ("obj", bound) if bound is not None else None
 
     def _path(self, f: _File, offset: int, segs: list[str], types: bool = False) -> tuple[tuple[str, Any], str] | None:
@@ -1518,8 +1523,8 @@ class _Resolver:
         return [s for s in group if self._accepts(s, args)], group
 
     def _rival(self, pending: list[_Sym], seen: list[_Sym], name: str, args: int, fits: list[_Sym]) -> bool:
-        """Whether a farther type declares an overload the argument count also fits, with other parameter types than
-        the one overload the nearest type declares for it, so the count alone cannot tell which one a call reaches.
+        """Whether the nearest type declares more than one overload the argument count fits, or a farther type declares
+        one with other parameter types, so the count alone cannot tell which one a call reaches.
 
         @param pending (list[_Sym]): the types still to visit.
         @param seen (list[_Sym]): the types visited.
@@ -1528,9 +1533,11 @@ class _Resolver:
         @param fits (list[_Sym]): the overloads the nearest type declares that fit the count.
         @return (bool): True when the call is ambiguous.
         """
-        if args < 0 or len(fits) > 1 or not fits[0].file.r.get("overloads"):
+        if args < 0 or not fits[0].file.r.get("overloads"):
             return False
         mine = {_param_types(s) for s in fits}
+        if len(mine) > 1:
+            return True
         pending, seen = list(pending), list(seen)
         while pending and len(seen) < 64:
             current = pending.pop(0)
@@ -2244,13 +2251,14 @@ class _Resolver:
             local = self._lookup(f, offset, name) if cls is not None and f.r.get("implicit") else None
             inner = local[1] if local is not None and local[0] == "sym" and local[1].parent is not None else None
             nested = inner is not None and inner.parent.kind in FUNC_KINDS and inner.kind in FUNC_KINDS
+            nested = nested and inner.decl.span.end <= offset
             if nested and self._accepts(inner, args):
                 return inner, "scope"
             if cls is not None and f.r.get("implicit") and not f.r.get("lexical_members"):
                 member = self._find(cls, name, args=args)
                 fitted = member is None or self._accepts(member, args)
                 outer = None if fitted else self._top_sym(f, name) or self._package(f, name, offset)
-                if outer is not None and self._accepts(outer, args):
+                if outer is not None and not outer.decl.owner_type and self._accepts(outer, args):
                     return outer, "scope"
                 if member is not None:
                     return member, "member"
@@ -2261,18 +2269,23 @@ class _Resolver:
                 member = self._find(held, name) if held.kind in TYPE_KINDS or held.kind == "namespace" else None
                 if member is not None:
                     return member, "member"
-                held = held.owner or held.parent
+                held = None if held.kind in TYPE_KINDS else held.owner or held.parent
             if name in f.r.get("builtins", []):
                 return None
             found = self._lookup(f, offset, name)
             if found is not None and found[0] == "var":
                 held = self._var(*found[1], depth + 1)
                 return (held[1], "scope") if held is not None and held[0] == "sym" else None
+            if found is not None and f.r.get("lexical_members") and found[0] == "sym" and found[1].parent is not None:
+                return None
             if found is not None and found[0] == "sym" and found[1].home is not None and f.r.get("overloads"):
                 group = [v for k, v in found[1].home.names.get(name, []) if k == "sym"]
                 fits = [s for s in group if self._accepts(s, args)] or (group if len(group) == 1 else [])
                 same = all(
-                    s.parent is fits[0].parent and (s.kind in TYPE_KINDS) == (fits[0].kind in TYPE_KINDS) for s in fits
+                    s.parent is fits[0].parent
+                    and (s.kind in TYPE_KINDS) == (fits[0].kind in TYPE_KINDS)
+                    and _param_types(s) == _param_types(fits[0])
+                    for s in fits
                 )
                 return (fits[0], found[2]) if fits and same else None
             return (found[1], found[2]) if found is not None and found[0] == "sym" else None
