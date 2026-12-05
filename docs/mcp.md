@@ -212,12 +212,12 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]` |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]` ([search](retrieval.md#search)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
-| `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]`, `[cursor]` ([changes between known times](#changes-between-known-times)) |
+| `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]` (default 50), `[cursor]` ([changes between known times](#changes-between-known-times)) |
 | `run_cypher` | `query`, `[params]` |
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
 | `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
@@ -225,6 +225,23 @@ default 50) and `[cursor]`.
 | `maintenance_migrate_attributes` | `type`, `action` (`rename`, `drop`, or `default`), `[from_key]`, `[to_key]`, `[key]`, `[value]`, `[dry_run]` ([property migrations](maintenance.md#migrate_attributes)) |
 | `maintenance_rename_type` | `old`, `new`, `[kind]` (`entity` or `relation`), `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
 | `maintenance_duplicate_entities` | `[type]`, `[threshold]` (default 0.92), `[limit]` (default 100), `[max_comparisons]` (default 1,000,000; `null` for no bound; past it the call fails with `scan_too_large`) ([finding duplicates](maintenance.md#duplicate_entities)) |
+
+### Result size
+
+A tool result goes into the agent's context, so the two tools that can return
+the most data return a bounded result by default.
+
+- `retrieve` returns `reason`, `query`, `strategy`, `seeds` as `{id, score}`,
+  `context`, `tiers`, `hubs`, and `evidence` when `numbered` is true. Its size
+  follows `budget_tokens`, plus about 25 tokens for each seed (set by `k`).
+  `include_subgraph: true` returns the full SDK result: `subgraph` (every
+  collected record), each seed's `entity`, and `context_records`. That result
+  is bounded by `max_nodes`, not by `budget_tokens`, and can be tens of
+  thousands of tokens on a graph of a few thousand entities.
+- `graph_diff` returns one page of 50 changes by default, with `next_cursor`
+  set while more follow. A null `limit` also gives a page of 50.
+
+The SDK and the CLI still return the full result.
 
 ### Citations
 
@@ -462,7 +479,7 @@ code.
 
 ## Changes between known times
 
-`graph_diff(since, until=None, entity=None, timeline=False, limit=None, cursor=None)` is a read-only tool. Pass ISO 8601 timestamps or relative
+`graph_diff(since, until=None, entity=None, timeline=False, limit=50, cursor=None)` is a read-only tool. Pass ISO 8601 timestamps or relative
 times such as `7d` for the `(since, until]` known-time window. It returns the same lists as
 `graph.diff`: created entities; added, revised, retired, certified, and
 uncertified relations; added and revised preferences; created and updated
@@ -472,8 +489,8 @@ not visible; `limitations` includes that note. `entity` keeps only the changes
 that involve that entity id ([one entity](retrieval.md#one-entity)).
 `timeline: true` returns `since`, `until`, `events`, `limitations` and
 `next_cursor` instead of the lists, each event `{at, change, record}`, oldest
-first ([timeline](retrieval.md#timeline)). `limit` returns one page of up to
-`limit` changes in timeline order, with `next_cursor` set while more follow;
+first ([timeline](retrieval.md#timeline)). Each call returns one page of up to
+`limit` (default 50) changes in timeline order, with `next_cursor` set while more follow;
 pass it back as `cursor`, with the same `since` and `entity`, for the next page;
 a relative `since` such as `7d` is read from the cursor.
 A cursor from another window or entity fails with `invalid_cursor`

@@ -247,7 +247,7 @@ describe("relative times on the CLI and MCP", () => {
       to_entity: "company:acme",
       event_time: "3d",
     });
-    const found = (await ok("retrieve", { query: "Ann", as_of: "1d" })) as {
+    const found = (await ok("retrieve", { query: "Ann", as_of: "1d", include_subgraph: true })) as {
       subgraph: { relations: Array<{ id: string }> };
     };
     expect(found.subgraph.relations.map((r) => r.id)).toEqual([rel.id]);

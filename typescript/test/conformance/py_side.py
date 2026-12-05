@@ -3083,6 +3083,7 @@ async def write(graph):
     )
     out["retrieval_overflow"] = await overflow(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
+    out["retrieval_seed_rank"] = await seed_rank(graph)
     out["navigation"] = await navigation(graph)
     out["code_impact"] = await code_impact(graph)
     out["diagrams"] = await diagrams(graph)
@@ -3997,6 +3998,29 @@ async def ppr_ties(graph):
         await g.relations.create(f"thing:{a}", "LINKS", f"thing:{b}")
     ranked = await g.retrieve("Sol", strategy="ppr", max_nodes=4)
     return {"entities": [e.id for e in ranked.subgraph.entities], "context": ranked.context}
+
+
+async def seed_rank(graph):
+    """Retrieve two seeds whose weaker one gained relations later, with each strategy, in full and under a tight budget.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each strategy's full and tight context.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_seed_rank")
+    await g.entities.create("Wei Lee 123", "Person", id="person:wei")
+    await g.entities.create("Oslo", "City", id="city:oslo")
+    await g.relations.create("person:wei", "LIVES_IN", "city:oslo")
+    await g.entities.create("City 123", "City", id="city:c123")
+    for i in range(3):
+        await g.entities.create(f"Resident {i}", "Person", id=f"person:r{i}")
+        await g.relations.create(f"person:r{i}", "LIVES_IN", "city:c123")
+    await g.relations.create("person:wei", "VISITED", "city:c123")
+    out = {}
+    for strategy in ("bfs", "dfs", "ppr"):
+        full = await g.retrieve("where does Wei Lee 123 live", strategy=strategy)
+        tight = await g.retrieve("where does Wei Lee 123 live", strategy=strategy, budget_tokens=30)
+        out[strategy] = {"full": full.context, "tight": tight.context}
+    return out
 
 
 async def passage_ranking(graph):

@@ -409,7 +409,8 @@ entity's changed properties read as they are now.
    PageRank ranking. Return up to `max_nodes` entities in the subgraph.
 3. **Assemble.** Order source passages by relevance and graph records by
    distance from the seeds or by rank.
-   Among equally close relations, certified ones come first. The token
+   Among equally close relations, those of the best-ranked seed come
+   first, then certified ones. The token
    budget trims the context text only. The first graph record that does
    not fit ends the context, with a prefix returned if even the first
    line is too long.

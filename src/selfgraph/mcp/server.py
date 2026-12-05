@@ -1015,6 +1015,7 @@ async def retrieve(
     numbered: StrictBool = False,
     rerank: str | None = None,
     context_format: str = "prompt",
+    include_subgraph: StrictBool = False,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
     as_of (ISO 8601, no offset means UTC, or relative such as 7d) reads the graph as it stood at that time. known_at
@@ -1025,7 +1026,10 @@ async def retrieve(
     at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds.
     context_format can be prompt (default), compact, markdown, or json.
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
-    text}, continuing from the last number of this session, so cite records as [n] and check with check_citations."""
+    text}, continuing from the last number of this session, so cite records as [n] and check with check_citations.
+    The result holds context, seeds as {id, score}, hubs, tiers, and reason, so its size follows budget_tokens.
+    include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens),
+    each seed's entity, and context_records."""
     g = await _graph_handle()
     result = await g.retrieve(
         query,
@@ -1044,7 +1048,11 @@ async def retrieve(
         context_format=context_format,
     )
     _session_evidence.get(_evidence).extend(result.evidence or ())
-    return to_jsonable(result)
+    data = to_jsonable(result)
+    if not include_subgraph:
+        del data["subgraph"], data["context_records"]
+        data["seeds"] = [{"id": seed["id"], "score": seed["score"]} for seed in data["seeds"]]
+    return data
 
 
 async def check_citations(answer: str) -> dict[str, Any]:
@@ -1238,25 +1246,26 @@ async def graph_diff(
     until: str | None = None,
     entity: str | None = None,
     timeline: StrictBool = False,
-    limit: Integer | None = None,
+    limit: Integer | None = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     """List the history stored in the known-time window (since, until]; deletes and entity edits are not visible.
     entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since,
     until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists.
-    limit pages the changes in timeline order; pass next_cursor back as cursor, with the same since and entity, for
-    the next page.
+    limit (default 50, also when null) pages the changes in timeline order; pass next_cursor back as cursor, with
+    the same since and entity, for the next page.
 
     @param since (str): exclusive lower bound as an ISO 8601 or relative known time.
     @param until (str | None): inclusive upper bound, or now; with a cursor, the cursor's.
     @param entity (str | None): keep only the changes that involve this entity id.
     @param timeline (bool): return the changes as one time-ordered list of events.
-    @param limit (int | None): the most changes in one page, or None for all of them.
+    @param limit (int | None): the most changes in one page, or None for the default page size.
     @param cursor (str | None): the next_cursor of the previous page.
     @return (dict[str, Any]): the change lists per kind, or the events, limitations, and next_cursor.
     """
     g = await _graph_handle()
-    result = await g.diff(since, until, entity=entity, cursor=cursor, limit=limit)
+    page = DEFAULT_PAGE_LIMIT if limit is None else limit
+    result = await g.diff(since, until, entity=entity, cursor=cursor, limit=page)
     return to_jsonable(timeline_view(result) if timeline else result)
 
 

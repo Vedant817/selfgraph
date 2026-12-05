@@ -1,5 +1,8 @@
+import { FalkorDB } from "falkordb";
 import { expect, it } from "vitest";
-import { forEachStore, freshGraphs } from "./helpers.js";
+import { FalkorDBStore } from "../src/index.js";
+import { LABELS } from "../src/labels.js";
+import { forEachStore, freshGraphs, uniqueNs } from "./helpers.js";
 
 await forEachStore("Cypher results", (spec) => {
   const fresh = freshGraphs(spec, "cypher_results");
@@ -32,5 +35,30 @@ await forEachStore("Cypher results", (spec) => {
     );
     expect(result.rows).toEqual([{ positive: null, negative: null, nan: null, nested: { values: [null, null, 2.5] } }]);
     expect(JSON.parse(JSON.stringify(result.rows))).toEqual(result.rows);
+  });
+
+  it.runIf(spec.name === "falkordb")("indexes the id of every label and merges by index", async () => {
+    const name = uniqueNs("sg_index");
+    const port = Number(process.env.SG_FALKOR_PORT ?? 6380);
+    const store = new FalkorDBStore("localhost", port, { graph: name });
+    const client = await FalkorDB.connect({ socket: { host: "localhost", port } });
+    const graph = client.selectGraph(name);
+    try {
+      await store.initialize();
+      await store.initialize();
+      const { rows } = await store.runCypher("CALL db.indexes() YIELD label, properties RETURN label, properties");
+      const indexed = rows.flatMap((row) => (row.properties as string[]).map((prop) => `${row.label}.${prop}`));
+      expect(indexed.sort()).toEqual([...LABELS.map((label) => `${label}.id`), "Evidence.target_id"].sort());
+      for (const label of LABELS) {
+        const plan = await graph.explain(`UNWIND $rows AS row MERGE (n:${label} {id: row.id, ns: $ns})`, {
+          params: { rows: [], ns: "x" },
+        });
+        expect(plan.collectOperations("Node By Index Scan"), plan.steps.join("\n")).toHaveLength(1);
+      }
+    } finally {
+      await store.close();
+      await graph.delete();
+      await client.close();
+    }
   });
 });

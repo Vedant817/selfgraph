@@ -896,18 +896,19 @@ export const TOOLS: Tool[] = [
       "List the history stored in the known-time window (since, until]; deletes and entity edits are not visible. " +
       "entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since, " +
       "until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists. " +
-      "limit pages the changes in timeline order; pass next_cursor back as cursor, with the same since and entity, " +
-      "for the next page.",
+      "limit (default 50, also when null) pages the changes in timeline order; pass next_cursor back as cursor, " +
+      "with the same since and entity, for the next page.",
     input: {
       since: str,
       until: optStr,
       entity: optStr,
       timeline: z.boolean().default(false),
-      limit: z.number().int().nullish(),
+      limit: z.number().int().nullish().default(DEFAULT_PAGE_LIMIT),
       cursor,
     },
     run: async (g, a) => {
-      const result = await g.diff(a.since, a.until, { entity: a.entity, cursor: a.cursor, limit: a.limit });
+      const limit = a.limit ?? DEFAULT_PAGE_LIMIT;
+      const result = await g.diff(a.since, a.until, { entity: a.entity, cursor: a.cursor, limit });
       return a.timeline ? diffTimelineView(result) : result;
     },
   }),
@@ -923,7 +924,10 @@ export const TOOLS: Tool[] = [
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "context_format can be prompt (default), compact, markdown, or json. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
-      "text}, continuing from the last number of this session, so cite records as [n] and check with check_citations.",
+      "text}, continuing from the last number of this session, so cite records as [n] and check with check_citations. " +
+      "The result holds context, seeds as {id, score}, hubs, tiers, and reason, so its size follows budget_tokens. " +
+      "include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens), " +
+      "each seed's entity, and context_records.",
     input: {
       query: optStr,
       entity_ids: optList,
@@ -939,6 +943,7 @@ export const TOOLS: Tool[] = [
       numbered: z.boolean().default(false),
       rerank: optStr,
       context_format: z.string().default("prompt"),
+      include_subgraph: z.boolean().default(false),
     },
     run: async (g, a) => {
       const result = await g.retrieve(a.query ?? null, {
@@ -957,7 +962,9 @@ export const TOOLS: Tool[] = [
         context_format: a.context_format as ContextFormat,
       });
       heldEvidence().push(...(result.evidence ?? []));
-      return result;
+      if (a.include_subgraph) return result;
+      const { subgraph: _subgraph, context_records: _records, ...rest } = result;
+      return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })) };
     },
   }),
   tool({

@@ -1,4 +1,6 @@
 import json
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -78,3 +80,53 @@ def test_resolve_accuracy_scores_the_resolver_against_a_reference_file(tmp_path)
         },
         {"call": "main.py:19", "callee": "service.save", "ours": None, "reference": "method:b/util.py:repo.save"},
     ]
+
+
+def test_corpus_pins_each_repository_to_a_full_commit():
+    from selfgraph.code._languages import LANGUAGES
+
+    repos = json.loads((SCRIPT.parent / "corpus.json").read_text("utf-8"))["repos"]
+
+    assert len({repo["name"] for repo in repos}) == len(repos) >= 2
+    for repo in repos:
+        assert re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", repo["url"]), repo
+        assert re.fullmatch(r"[0-9a-f]{40}", repo["commit"]), repo
+        assert repo["reference"] in ("jedi", "checker"), repo
+        assert repo["languages"] and set(repo["languages"]) <= set(LANGUAGES), repo
+        assert not repo["root"].startswith("/") and ".." not in repo["root"].split("/"), repo
+
+
+def test_run_corpus_clones_a_pinned_repository_and_scores_it(tmp_path):
+    pytest.importorskip("jedi")
+    origin = tmp_path / "origin"
+    shutil.copytree(BASIC, origin)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "fixture"]):
+        subprocess.run([*git, *args], cwd=origin, check=True)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=origin, check=True, capture_output=True, text=True)
+    sha = commit.stdout.strip()
+    for args in (["rm", "-q", "a.py"], ["commit", "-q", "-m", "later"]):
+        subprocess.run([*git, *args], cwd=origin, check=True)
+    entry = {"name": "basic", "url": str(origin), "commit": sha, "root": ".", "languages": ["python"]}
+    corpus = tmp_path / "corpus.json"
+    corpus.write_text(json.dumps({"repos": [{**entry, "reference": "jedi"}]}), "utf-8")
+    out = tmp_path / "results.json"
+
+    done = subprocess.run(
+        [sys.executable, str(SCRIPT.parent / "run_corpus.py"), "--corpus", str(corpus)]
+        + ["--cache", str(tmp_path / "cache"), "--json", str(out), "--only", "basic"],
+        capture_output=True,
+        text=True,
+        cwd=REPO,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.strip().splitlines()
+    assert lines[0].startswith("| Root | Reference | Files | Reference resolved | Precision |")
+    assert len(lines) == 3 and lines[2].startswith(f"| [basic]({origin}) at `{sha[:7]}` | Jedi | 3 |")
+    results = json.loads(out.read_text("utf-8"))
+    assert set(results) == {"date", "selfgraph_commit", "jedi", "typescript", "results"}
+    [row] = results["results"]
+    assert (row["name"], row["commit"], row["files"]) == ("basic", sha, 3)
+    assert row["calls"] > 0 and row["reference_resolved"] > 0 and row["selfgraph_resolved"] > 0

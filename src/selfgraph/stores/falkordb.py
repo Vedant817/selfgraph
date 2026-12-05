@@ -5,6 +5,7 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from .._serde import L_EVIDENCE, LABELS
 from ..errors import StoreError, TransientError, connection_reason, escape_controls
 from ..models import CypherResult, check_options
 from ._cypher import WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
@@ -106,16 +107,17 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         return CypherResult(columns=columns, rows=rows, counters={k: v for k, v in counters.items() if v})
 
     async def initialize(self) -> None:
-        """Create the FalkorDB graph key up front so concurrent first writes do not race on its creation.
+        """Create the FalkorDB graph key, then the id and evidence target indexes, so lookups by id skip a label scan.
 
         @return (None): nothing.
         """
         await self._run("CREATE (n:_SgInit) DELETE n")
-        try:
-            await self._run("CREATE INDEX ON :Evidence(target_id)")
-        except StoreError as exc:
-            if str(exc) != "FalkorDB query failed: Attribute 'target_id' is already indexed":
-                raise
+        for label, prop in [*((label, "id") for label in LABELS), (L_EVIDENCE, "target_id")]:
+            try:
+                await self._run(f"CREATE INDEX ON :{label}({prop})")
+            except StoreError as exc:
+                if str(exc) != f"FalkorDB query failed: Attribute '{prop}' is already indexed":
+                    raise
 
     async def close(self) -> None:
         """Close the underlying connection; later calls fail with StoreError."""

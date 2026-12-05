@@ -1,0 +1,13 @@
+{
+  "repos": [
+    {"name": "requests", "url": "https://github.com/psf/requests", "commit": "3c7baaa05ab4aa49cc819ce3a819d260de19c157", "root": "src/requests", "languages": ["python"], "reference": "jedi", "license": "Apache-2.0"},
+    {"name": "sanic", "url": "https://github.com/sanic-org/sanic", "commit": "5ffc7b3710838eaf016d2f9612a86a08626915e5", "root": "sanic", "languages": ["python"], "reference": "jedi", "license": "MIT"},
+    {"name": "aiohttp", "url": "https://github.com/aio-libs/aiohttp", "commit": "472d0433fe8a13413b348f4c32b88caa10ce929c", "root": "aiohttp", "languages": ["python"], "reference": "jedi", "license": "Apache-2.0"},
+    {"name": "typer", "url": "https://github.com/fastapi/typer", "commit": "ee53314c1a832640a440b857f74d3f886ca521d5", "root": "typer", "languages": ["python"], "reference": "jedi", "license": "MIT"},
+    {"name": "rich", "url": "https://github.com/Textualize/rich", "commit": "3a109ccdffe5b2d0e30684a304fbd388e99ce57b", "root": "rich", "languages": ["python"], "reference": "jedi", "license": "MIT"},
+    {"name": "ky", "url": "https://github.com/sindresorhus/ky", "commit": "3541888878c4d303a8bc2ad61815f4e048f55a5d", "root": ".", "languages": ["typescript", "tsx", "javascript"], "reference": "checker", "license": "MIT"},
+    {"name": "zod", "url": "https://github.com/colinhacks/zod", "commit": "9758cb66f47e82328f80ca59974dad0707f9ed48", "root": "packages/zod/src", "languages": ["typescript", "tsx", "javascript"], "reference": "checker", "license": "MIT"},
+    {"name": "hono", "url": "https://github.com/honojs/hono", "commit": "717dc17cb80bff270ddc557614fe3c3e1b916a1f", "root": "src", "languages": ["typescript", "tsx", "javascript"], "reference": "checker", "license": "MIT"},
+    {"name": "fp-ts", "url": "https://github.com/gcanti/fp-ts", "commit": "c0a6472121c67a2b083e62fcff13e7d022e39d8f", "root": "src", "languages": ["typescript", "tsx", "javascript"], "reference": "checker", "license": "MIT"}
+  ]
+}

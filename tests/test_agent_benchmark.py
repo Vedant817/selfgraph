@@ -113,21 +113,34 @@ def test_agent_benchmark_estimate_stops_before_any_model_call(tmp_path, monkeypa
     argv = ["--model", "fake/agent", "--price", "1,10", "--estimate", "--results", str(tmp_path)]
 
     assert bench.main(argv, client=NoCalls()) == 0
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    out = captured.out
     assert "| baseline |" in out and "| graph |" in out and "| judge |" in out
     assert "Estimated total:" in out and "for the priced rows" not in out
     assert not list(tmp_path.iterdir())
+    assert captured.err.startswith("warning: the judge is the agent model")
+
+    def output_tokens(text):
+        return int(next(line for line in text.splitlines() if line.startswith("| baseline |")).split("|")[3])
+
+    assert bench.main([*argv, "--repeats", "1"], client=NoCalls()) == 0
+    once = output_tokens(capsys.readouterr().out)
+    assert output_tokens(out) == 3 * once
 
 
 def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch, capsys):
     bench = _bench(monkeypatch, "run")
     model = ScriptedModel(importlib.import_module("harness"))
     argv = ["--model", "fake/agent", "--judge", "fake/judge", "--questions", "2", "--results", str(tmp_path)]
-    argv += ["--price", "1,10", "--judge-price", "2,20"]
+    argv += ["--price", "1,10", "--judge-price", "2,20", "--audit", "4"]
 
     assert bench.main(argv, client=model) == 0
 
     [path] = tmp_path.glob("*.json")
+    [audit] = tmp_path.glob("*-audit.md")
+    assert audit.name == path.stem + "-audit.md"
+    rows = [line for line in audit.read_text(encoding="utf-8").splitlines() if line.startswith("| ") and "#" in line]
+    assert len(rows) == 4 and all(row.endswith("| |") for row in rows)
     result = json.loads(path.read_text(encoding="utf-8"))
     facts = json.loads((BENCH / "data" / "facts.json").read_text(encoding="utf-8"))
     assert result["graph"]["counts"]["entities"] == len(facts["entities"])
@@ -136,7 +149,8 @@ def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch,
     assert model.offered == {"baseline": documents, "graph": documents + tools}
 
     graph_runs = [r for r in result["runs"] if r["condition"] == "graph"]
-    assert [r["answer"] for r in graph_runs] == ["Payments", "Ines Duarte"]
+    assert [r["answer"] for r in graph_runs] == ["Payments"] * 3 + ["Ines Duarte"] * 3
+    assert [r["attempt"] for r in graph_runs] == [1, 2, 3, 1, 2, 3]
     calls = graph_runs[0]["tool_calls"]
     assert [c["name"] for c in calls] == ["get_entity", "check_answerable", "list_relations", "get_entity"]
     assert [c["ok"] for c in calls] == [False, True, True, True]
@@ -145,17 +159,66 @@ def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch,
     assert [c["name"] for c in baseline_runs[0]["tool_calls"]] == ["search_documents", "read_document"]
 
     graph, baseline = result["summary"]["graph"], result["summary"]["baseline"]
-    assert (graph["correct"], graph["accuracy"], baseline["wrong"], baseline["accuracy"]) == (2, 1.0, 2, 0.0)
+    assert (graph["correct"], graph["accuracy"], baseline["wrong"], baseline["accuracy"]) == (6, 1.0, 6, 0.0)
+    assert (graph["accuracy_ci"], baseline["accuracy_ci"], graph["kinds"]) == ([1.0, 1.0], [0.0, 0.0], {"lookup": 1.0})
     tokens = ("input_tokens", "output_tokens", "tool_calls", "tool_errors")
-    assert [graph[k] for k in tokens] == [1000, 100, 8, 2]
-    assert [baseline[k] for k in tokens] == [600, 60, 4, 0]
-    assert graph["cost"] == pytest.approx(0.002) and graph["cost_complete"] is True
-    assert baseline["cost"] == pytest.approx(0.0012) and graph["judge_cost"] == pytest.approx(0.0004)
+    assert [graph[k] for k in tokens] == [3000, 300, 24, 6]
+    assert [baseline[k] for k in tokens] == [1800, 180, 12, 0]
+    assert graph["cost"] == pytest.approx(0.006) and graph["cost_complete"] is True
+    assert baseline["cost"] == pytest.approx(0.0036) and graph["judge_cost"] == pytest.approx(0.0012)
     assert graph["failures"] == baseline["failures"] == 0 and graph["p95_seconds"] > 0
+    paired = {"questions": 2, "better": 2, "worse": 0, "tied": 0, "accuracy_difference": 1.0}
+    assert result["paired"] == {"graph": {**paired, "difference_ci": [1.0, 1.0]}}
 
-    out = capsys.readouterr().out
-    assert out.index("| Estimate |") < out.index("| Condition |")
-    assert "| graph | 2 | 1.00 | 2 | 0 | 0 | 0 |" in out and "| 1000 | 100 | 0.0020 | 8 | 2 | 0 |" in out
-    assert "Judge: 200 input tokens, 20 output tokens, 0.0008 USD." in out
+    captured = capsys.readouterr()
+    out = captured.out
+    assert out.index("| Estimate |") < out.index("| Condition |") and not captured.err
+    assert "| graph | 6 | 1.00 | [1.00, 1.00] | 6 | 0 | 0 | 0 |" in out
+    assert "| 3000 | 300 | 0.0060 | 24 | 6 | 0 |" in out
+    assert "| lookup | 0.00 | 1.00 |" in out and "| graph | 2 | 2 | 0 | 0 | 1.00 | [1.00, 1.00] |" in out
+    assert "Judge: 600 input tokens, 60 output tokens, 0.0024 USD." in out
     assert f"{len(facts['entities'])} entities" in out and f"{len(tools)} read-only tools" in out
-    assert f"results: {path}" in out
+    assert f"results: {path}" in out and f"audit: {audit}" in out
+
+
+def _run(condition, question, kind, verdict, attempt=1):
+    usage = {"input_tokens": 0, "output_tokens": 0, "cost": 0.0, "calls": 1}
+    record = {"condition": condition, "question_id": question, "kind": kind, "attempt": attempt, "verdict": verdict}
+    extra = {"seconds": 1.0, "failure": None, "tool_calls": [], "usage": usage, "judge_usage": usage}
+    return {**record, **extra, "answer": f"{question} answer", "reason": "ok"}
+
+
+def test_agent_benchmark_pairs_conditions_per_question_with_seeded_intervals(monkeypatch):
+    scoring = _bench(monkeypatch, "scoring")
+    verdicts = {
+        "q1": ("lookup", ["correct", "wrong"], ["correct", "correct"]),
+        "q2": ("lookup", ["wrong", "wrong"], ["partial", "wrong"]),
+        "q3": ("temporal", ["correct", "correct"], ["wrong", "wrong"]),
+        "q4": ("temporal", ["partial", "wrong"], ["wrong", "partial"]),
+    }
+    runs = [
+        _run(condition, q, kind, verdict, attempt)
+        for q, (kind, base, graph) in verdicts.items()
+        for condition, row in (("baseline", base), ("graph", graph))
+        for attempt, verdict in enumerate(row, 1)
+    ]
+
+    paired = scoring.compare(runs, ["baseline", "graph"])["graph"]
+    summary = scoring.summarize(runs, ["baseline", "graph"])
+
+    assert (paired["better"], paired["worse"], paired["tied"]) == (2, 1, 1)
+    assert paired["accuracy_difference"] == pytest.approx(-0.125)
+    low, high = paired["difference_ci"]
+    assert low < paired["accuracy_difference"] < high
+    assert paired == scoring.compare(list(reversed(runs)), ["baseline", "graph"])["graph"]
+    assert summary["graph"]["kinds"] == {"lookup": 0.5, "temporal": 0.0}
+    assert summary["baseline"]["kinds"] == {"lookup": 0.25, "temporal": 0.5}
+    assert summary["graph"]["accuracy_ci"] == scoring.bootstrap([1.0, 0.0, 0.0, 0.0])
+    assert scoring.compare(runs, ["graph"]) == {}
+
+    questions = [{"id": q, "question": f"What is {q}? a|b", "answer": f"gold\n{q}"} for q in verdicts]
+    audit = scoring.audit_markdown(runs, questions, 5)
+    assert audit == scoring.audit_markdown(runs, questions, 5)
+    rows = [line for line in audit.splitlines() if " #" in line]
+    assert len(rows) == 5 and len({r.split(" | ")[0] for r in rows}) == 5
+    assert all("a\\|b" in r and r.endswith("| |") for r in rows)
