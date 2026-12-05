@@ -2,6 +2,8 @@ import json
 
 import pytest
 from helpers import (
+    FALKOR_HOST,
+    FALKOR_PORT,
     FALKORDB,
     DriverError,
     create_entities,
@@ -11,6 +13,7 @@ from helpers import (
     run,
     skip_on_falkordb,
     skip_on_generic,
+    unique_ns,
 )
 
 from selfgraph import StoreError, TransientError
@@ -155,3 +158,33 @@ def test_run_cypher_non_finite_json():
         assert result.structured_content["rows"] == expected
         assert json.loads(result.content[0].text) == result.structured_content
         json.dumps(result.structured_content, allow_nan=False)
+
+
+@pytest.mark.skipif(not FALKORDB, reason="FalkorDB lookup indexes")
+def test_falkordb_initialize_indexes_every_label_id_and_merges_by_index():
+    from falkordb import FalkorDB
+
+    from selfgraph import FalkorDBStore
+    from selfgraph._serde import LABELS
+
+    name = unique_ns("sg-index")
+    store = FalkorDBStore(host=FALKOR_HOST, port=FALKOR_PORT, graph=name)
+    client = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT)
+    graph = client.select_graph(name)
+    try:
+        run(store.initialize())
+        run(store.initialize())
+        rows = run(store.run_cypher("CALL db.indexes() YIELD label, properties RETURN label, properties")).rows
+        assert {(row["label"], prop) for row in rows for prop in row["properties"]} == {
+            *((label, "id") for label in LABELS),
+            ("Evidence", "target_id"),
+        }
+        for label in LABELS:
+            plan = str(
+                graph.explain(f"UNWIND $rows AS row MERGE (n:{label} {{id: row.id, ns: $ns}})", {"rows": [], "ns": "x"})
+            )
+            assert "Node By Index Scan" in plan, plan
+    finally:
+        run(store.close())
+        graph.delete()
+        client.close()
