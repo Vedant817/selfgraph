@@ -921,7 +921,11 @@ class _Resolver:
             outcomes.append(found)
         declared = self._declared(held, outcomes)
         result = declared or self._agree(outcomes)
-        if declared is None and result is not None and (result[0] == "sym" or any(b.kind == "write" for b in held)):
+        if (
+            declared is None
+            and result is not None
+            and (result[0] == "sym" or any(b.kind == "write" or not b.value for b in held))
+        ):
             known = {b.span.start for b, outcome in zip(held, outcomes, strict=True) if outcome is not None}
             if any(
                 outcome is None and b.span.start not in known and b.value != "copy:" + b.name
