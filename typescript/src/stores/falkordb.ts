@@ -3,6 +3,7 @@ import type { FalkorDB, FalkorDBOptions, Graph, GraphReply, QueryParams } from "
 import { connectionReason, errorMessage, escapeControls, StoreError, TransientError } from "../errors.js";
 import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
+import { L_EVIDENCE, LABELS } from "../labels.js";
 import { type CypherResult, checkResultDepth, type JsonValue } from "../models.js";
 import type { GraphStore } from "../protocols.js";
 import { checkOptions, keysOf } from "../validate.js";
@@ -163,17 +164,19 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     return { columns, rows, counters, warnings: [] };
   }
 
-  /** Create the graph key up front so concurrent first writes do not race on its creation. */
+  /** Create the graph key, then the id and evidence target indexes, so lookups by id skip a label scan. */
   async initialize(): Promise<void> {
     await this._run("CREATE (n:_SgInit) DELETE n");
-    try {
-      await this._run("CREATE INDEX ON :Evidence(target_id)");
-    } catch (exc) {
-      if (
-        !(exc instanceof StoreError) ||
-        exc.message !== "FalkorDB query failed: Attribute 'target_id' is already indexed"
-      ) {
-        throw exc;
+    for (const [label, prop] of [...LABELS.map((label) => [label, "id"]), [L_EVIDENCE, "target_id"]]) {
+      try {
+        await this._run(`CREATE INDEX ON :${label}(${prop})`);
+      } catch (exc) {
+        if (
+          !(exc instanceof StoreError) ||
+          exc.message !== `FalkorDB query failed: Attribute '${prop}' is already indexed`
+        ) {
+          throw exc;
+        }
       }
     }
   }
