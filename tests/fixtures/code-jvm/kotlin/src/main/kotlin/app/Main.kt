@@ -15,8 +15,13 @@ class Builder {
     helper.align()
     if (!check(text)) return 0
     text.shout()
+    label(2)
     return Formatter.format(text).length
   }
 
   fun check(text: String): Boolean = text.isEmpty()
 }
+
+fun label(name: String): String = name
+
+fun label(size: Int): Int = size

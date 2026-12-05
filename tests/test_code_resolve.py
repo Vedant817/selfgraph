@@ -595,6 +595,7 @@ def test_rust_calls_resolve_through_the_crate_name_modules_and_trait_bounds():
     g = fresh_graph("code-rust")
     run(g.code.index(str(RUST)))
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
+        "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
         "CALLS method:src/buf.rs:chain.left method:src/buf.rs:buf.remaining member",
         "CALLS function:src/buf.rs:total method:src/buf.rs:buf.remaining member",
         "CALLS function:src/buf.rs:total function:src/lib.rs:helper import",
@@ -633,4 +634,3 @@ def test_kotlin_calls_resolve_through_extension_functions_and_local_functions():
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/util/helper.kt:string.shout import",
         f"CALLS method:{kotlin}/main.kt:builder.build method:{kotlin}/util/helper.kt:formatter.format import",
     }
-

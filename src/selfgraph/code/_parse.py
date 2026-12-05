@@ -885,8 +885,9 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         if package is not None:
             out.append(Binding("package", "", _WS.sub("", text.node(package)), text.span(package)))
         bound = one("local.bound")
-        named = clean_type(text.node(one("local.type"))) if bound is not None else ""
-        if named.startswith("type:"):
+        limit = one("local.type") if bound is not None else None
+        named = clean_type(text.node(limit)) if limit is not None else ""
+        if bound is not None and (named.startswith("type:") or limit is None):
             out.append(Binding("bound", text.node(bound), named, text.span(bound)))
         mixin = one("local.mixin")
         named = clean_type(text.node(mixin)) if mixin is not None else ""
