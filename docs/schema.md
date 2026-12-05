@@ -351,7 +351,7 @@ earlier retirement.
 A relation constrained at both endpoints ends at the earliest time either endpoint displaces it,
 whichever order the facts arrive in.
 
-- Retirements are written before new current versions, so a write cut off by a crash never leaves
+- Retirements are written ahead of new current versions, so a write cut off by a crash never leaves
   more than `max_count` current relations at an endpoint. Run the same insert again to complete it.
 - The ranking covers every current relation at the endpoint, including one being
   restated, such as one of two that a `warn` insert left current.

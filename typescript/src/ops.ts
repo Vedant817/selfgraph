@@ -3487,10 +3487,10 @@ function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date |
  * A superseded relation is retired in place: its version keeps its revision and gains invalidated_at and
  * invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
  * endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
- * the relations it conflicts with is written already invalidated. Every version that is not current is written before
- * any current one, so a write cut off between them leaves an endpoint with no current relation, which running the
- * insert again completes, and never with more than max_count. A new relation starts with the
- * certifications its input lists, while a stored one keeps its own. A new revision of a certified relation is
+ * the relations it conflicts with is written already invalidated. The versions go out in one write with every version
+ * that is not current ahead of the current ones, so a write cut off part way can leave an endpoint with no current
+ * relation, which running the insert again completes, and never with more than max_count. A new relation starts with
+ * the certifications its input lists, while a stored one keeps its own. A new revision of a certified relation is
  * not certified, and a certified_dropped warning says so; the superseded version keeps the certification, ended at the
  * write.
  *
@@ -3662,12 +3662,10 @@ export async function upsertRelations(
     const edge = current.get(rid)!;
     return [edge.type, edge.from_id, edge.to_id, props];
   });
-  const batched = [rows.filter((row) => !row[3].is_current), rows.filter((row) => row[3].is_current)];
-  precheckEdges(runner, ns, L_ENTITY, L_ENTITY, batched.flat());
+  rows.sort((a, b) => Number(Boolean(a[3].is_current)) - Number(Boolean(b[3].is_current)));
+  precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
   if (!options.dry_run) {
-    for (const rows of batched) {
-      if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
-    }
+    if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
     await writeEvidence(runner, ns, records, createdAt);
   }
   if (!options.dry_run && options.contradiction === "supersede" && moved.size) {

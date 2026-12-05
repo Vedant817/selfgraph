@@ -149,6 +149,14 @@ def _employed_at_acme():
 
 
 def _move_to_globex(g, via: str):
+    if via == "update":
+        rel = {
+            "from_entity": PEOPLE[0],
+            "type": "WORKS_AT",
+            "to_entity": "company:acme",
+            "properties": {"role": "lead"},
+        }
+        return g.insert.facts({"relations": [{**rel, "event_time": "2024-01-01T00:00:00+00:00"}]})
     if via == "create":
         return g.relations.create(PEOPLE[0], "WORKS_AT", "company:globex", event_time="2025-01-01T00:00:00+00:00")
     rel = {"from_entity": PEOPLE[0], "type": "WORKS_AT", "to_entity": "company:globex"}
@@ -156,18 +164,22 @@ def _move_to_globex(g, via: str):
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.parametrize("via", ["insert", "create"])
-def test_a_supersede_cut_off_at_any_write_never_leaves_two_current_relations_and_a_retry_completes_it(monkeypatch, via):
-    g = _employed_at_acme()
-    with cut_store_write(g, monkeypatch) as writes:
-        run(_move_to_globex(g, via))
-    whole = [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items]
-    assert whole == [(PEOPLE[0], "company:globex")]
-    for cut in range(len(writes)):
+def test_a_relation_write_cut_off_at_any_write_never_leaves_two_current_relations_and_a_retry_completes_it(
+    monkeypatch,
+):
+    for via in ("insert", "create", "update"):
         g = _employed_at_acme()
-        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+        with cut_store_write(g, monkeypatch) as writes:
             run(_move_to_globex(g, via))
-        assert len(_current_from(g, PEOPLE[0])) <= 1, f"cut at write {cut}: {writes[cut]}"
-        with suppress(ConflictError):
-            run(_move_to_globex(g, via))
-        assert [(r.from_entity, r.to_entity) for r in run(g.relations.list()).items] == whole, f"cut at {cut}"
+        whole = [(r.from_entity, r.to_entity, r.properties) for r in run(g.relations.list()).items]
+        moved = (PEOPLE[0], "company:acme", {"role": "lead"}) if via == "update" else (PEOPLE[0], "company:globex", {})
+        assert whole == [moved]
+        for cut in range(len(writes)):
+            g = _employed_at_acme()
+            with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+                run(_move_to_globex(g, via))
+            held = _current_from(g, PEOPLE[0])
+            assert len(held) == 1 if via == "update" else len(held) <= 1, f"{via} cut at write {cut}: {writes[cut]}"
+            with suppress(ConflictError):
+                run(_move_to_globex(g, via))
+            assert [(r.from_entity, r.to_entity, r.properties) for r in run(g.relations.list()).items] == whole, cut

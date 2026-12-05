@@ -3380,9 +3380,10 @@ async def upsert_relations(
     A superseded relation is retired in place: its version keeps its revision and gains invalidated_at and
     invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
     endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
-    the relations it conflicts with is written already invalidated. Every version that is not current is written
-    before any current one, so a write cut off between them leaves an endpoint with no current relation, which running
-    the insert again completes, and never with more than max_count. A new relation starts with the
+    the relations it conflicts with is written already invalidated. The versions go out in one write with every
+    version that is not current ahead of the current ones, so a write cut off part way can leave an endpoint with no
+    current relation, which running the insert again completes, and never with more than max_count. A new relation
+    starts with the
     certifications its input lists, while a stored one keeps its own. A new revision of a certified relation
     is not certified, and a certified_dropped warning says so; the superseded version keeps the certification, ended
     at the write.
@@ -3549,12 +3550,11 @@ async def upsert_relations(
         (current[rid]["type"], current[rid]["from_id"], current[rid]["to_id"], props)
         for (rid, _), props in {**retires, **writes}.items()
     ]
-    batches = [[row for row in rows if not row[3]["is_current"]], [row for row in rows if row[3]["is_current"]]]
-    await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, [row for rows in batches for row in rows])
+    rows.sort(key=lambda row: bool(row[3]["is_current"]))
+    await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     if not dry_run:
-        for rows in batches:
-            if rows:
-                await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
+        if rows:
+            await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
         await _write_evidence(runner, ns, records, created_at)
     if not dry_run and contradiction == "supersede" and moved:
         await resettle_endpoints(runner, ns, [current[rid] for rid in moved], caps, created_at)
