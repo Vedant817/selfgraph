@@ -33,6 +33,8 @@ const CALLABLE = new RegExp(
 const REFERENCE = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$.]*)${WS}*(?:<([\\s\\S]*)>)?$`);
 const NEW_TYPE = new RegExp(`^(?:abstract${WS}+)?new${WS}+`);
 const ARROW = "\x01\x02";
+const LIFETIME = new RegExp(`^'\\w+${WS}+`);
+const LEAD_PATH = new RegExp(`^\\w+${WS}*::`);
 
 type Mod = [File, string, File[]];
 type Held = [File, Binding[]];
@@ -47,7 +49,7 @@ type Value =
   | ["shape", Sym];
 type Names = Map<string, [string, File, number, Names] | null>;
 type Found = ["sym", Sym, string] | ["mod", Mod, string] | ["var", Held, string];
-type Entry = ["sym", Sym] | ["import", Binding] | ["var", Binding] | ["using", Binding];
+type Entry = ["sym", Sym] | ["import", Binding] | ["var", Binding] | ["using", Binding] | ["bound", Binding];
 
 /**
  * Split on a one-character separator that is not nested in brackets.
@@ -96,6 +98,7 @@ export function cleanType(text: string): string {
   for (let round = 0; round < 8; round++) {
     const before = t;
     t = pyStrip(dropPrefix(pyStrip(pyStrip(dropPrefix(dropPrefix(t, "->"), ":")), "&*?! "), "mut "));
+    t = pyStrip(dropPrefix(dropPrefix(t, "impl "), "dyn ").replace(LIFETIME, ""));
     if (t.length >= 2 && `"'`.includes(t[0]!) && t[t.length - 1] === t[0]) t = t.slice(1, -1);
     const parts = splitTop(t, "|").filter((p) => !NULLS.has(p));
     t = parts.length === 1 ? parts[0]! : t;
@@ -253,6 +256,29 @@ function stem(path: string): string {
 }
 
 /**
+ * Read the names a Cargo.toml gives its library crate and the file that is the crate's root.
+ *
+ * @param text (string): the Cargo.toml text.
+ * @return ([string, string][]): (crate name as code writes it, root file) pairs, the package name first.
+ */
+function crates(text: string): [string, string][] {
+  let section = "";
+  const values = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    const head = new RegExp(`^${WS}*\\[([^\\]]*)\\]`).exec(line);
+    const found = new RegExp(`^${WS}*(name|path)${WS}*=${WS}*"([^"]+)"`).exec(line);
+    if (head) section = pyStrip(head[1]!);
+    else if (found && (section === "package" || section === "lib")) {
+      const key = `${section}.${found[1]}`;
+      if (!values.has(key)) values.set(key, found[2]!);
+    }
+  }
+  const lib = values.get("lib.path") ?? "src/lib.rs";
+  const names = [values.get("package.name"), values.get("lib.name")].filter((n): n is string => !!n);
+  return [...new Set(names)].map((name) => [name.replaceAll("-", "_"), lib]);
+}
+
+/**
  * Split text at the first or last occurrence of a separator.
  *
  * @param text (string): the text.
@@ -333,7 +359,8 @@ function dotted(name: string): string {
  */
 function joinMember(cls: Sym, sym: Sym): void {
   const held = cls.members.get(sym.name);
-  if (held !== undefined && held.file !== sym.file) cls.clashes.add(sym.name);
+  if (held !== undefined && (held.file !== sym.file || cls.clashes.has(sym.name)))
+    cls.clashes.set(sym.name, [...(cls.clashes.get(sym.name) ?? [held]), sym]);
   cls.members.set(sym.name, sym);
 }
 
@@ -362,7 +389,7 @@ class Sym {
   parent: Sym | null = null;
   owner: Sym | null = null;
   readonly members = new Map<string, Sym>();
-  readonly clashes = new Set<string>();
+  readonly clashes = new Map<string, Sym[]>();
   readonly fields = new Map<string, [File, Binding][]>();
   readonly bases: [File, Binding][] = [];
   returns = "";
@@ -513,6 +540,7 @@ class Resolver {
   readonly byPath = new Map<string, File>();
   readonly cache = new Map<string, unknown>();
   readonly active = new Set<string>();
+  deep = false;
 
   constructor(project: ProjectModel) {
     this.roots = project.roots;
@@ -529,7 +557,7 @@ class Resolver {
       for (const sym of f.syms) {
         if (!sym.decl.owner_type) continue;
         const found = this.type(f, sym.decl.span.start, sym.decl.owner_type);
-        if (found !== null) {
+        if (found !== null && found[0] !== this.bound(f, sym.decl.span.start, sym.decl.owner_type)) {
           sym.owner = found[0];
           joinMember(found[0], sym);
         }
@@ -555,6 +583,49 @@ class Resolver {
   }
 
   /**
+   * Read a cached type-flow result, unless the depth limit cut it short at a depth deeper than a request's.
+   *
+   * @param key (string): the cache key.
+   * @param depth (number): the type-flow depth of the request.
+   * @return ([boolean, Value | null]): whether the cache holds a result for the depth, and the result.
+   */
+  hit(key: string, depth: number): [boolean, Value | null] {
+    const held = this.cache.get(key) as [Value | null, number | null] | undefined;
+    if (held === undefined || (held[1] !== null && depth < held[1])) return [false, null];
+    this.deep = this.deep || held[1] !== null;
+    return [true, held[0]];
+  }
+
+  /**
+   * Start computing a type-flow result: guard it against cycles and watch for the depth limit below it.
+   *
+   * @param key (string): the cache key.
+   * @return (boolean): whether the depth limit already cut the computations that enclose it.
+   */
+  begin(key: string): boolean {
+    this.active.add(key);
+    const outer = this.deep;
+    this.deep = false;
+    return outer;
+  }
+
+  /**
+   * Cache a type-flow result, marked with its depth when the depth limit cut it short.
+   *
+   * @param key (string): the cache key.
+   * @param outer (boolean): whether the depth limit cut the enclosing computations.
+   * @param depth (number): the type-flow depth it was computed at.
+   * @param result (Value | null): the result.
+   * @return (Value | null): the result.
+   */
+  finish(key: string, outer: boolean, depth: number, result: Value | null): Value | null {
+    this.active.delete(key);
+    this.cache.set(key, [result, this.deep ? depth : null]);
+    this.deep = this.deep || outer;
+    return result;
+  }
+
+  /**
    * Bind a file's declarations and bindings in the scopes that hold them.
    *
    * @param f (File): the file.
@@ -574,7 +645,7 @@ class Resolver {
       const own = spans.get(`${decl.span.start}:${decl.span.end}`);
       if (own !== undefined) own.decl = sym;
       const parted = sym.parent !== null && TYPE_KINDS.has(sym.parent.kind);
-      if (decl.owner_type || (sym.kind === "method" && !parted && !loose)) continue;
+      if (decl.owner_type || (sym.kind === "method" && !parted && !loose) || (parted && f.r.traits)) continue;
       let scope = this.scopeAt(f, decl.span.start);
       while (scope.parent !== null && scope.start >= decl.span.start && scope.end <= decl.span.end) {
         scope = scope.parent;
@@ -588,7 +659,7 @@ class Resolver {
         while (scope.parent !== null && !scope.names.has(b.name)) scope = scope.parent;
       }
       if (["var", "loop", "enter", "write"].includes(b.kind)) add(scope, b.name, ["var", b]);
-      else if (b.kind === "using") add(scope, b.name, ["using", b]);
+      else if (b.kind === "using" || b.kind === "bound") add(scope, b.name, [b.kind, b]);
       else if (b.kind === "import") add(scope, this.local(f, b), ["import", b]);
       else if (b.kind === "star") scope.stars.push(b);
       else if (b.kind === "narrow" || b.kind === "typing") (b.kind === "narrow" ? f.narrows : f.typing).push(b);
@@ -759,7 +830,8 @@ class Resolver {
   }
 
   /**
-   * The name an import binds when the query names none: its member, or the first or last module segment.
+   * The name an import binds when the query names none: its member, or the first or last module segment before any
+   * major version suffix.
    *
    * @param f (File): the file.
    * @param b (Binding): the import binding.
@@ -770,6 +842,8 @@ class Resolver {
     const [module, , member] = partition(b.value, "#");
     if (member) return member;
     const parts = module.split(f.m.separator ?? "/").filter((p) => p !== "" && p !== "." && p !== "..");
+    const version = f.m.version ? new RegExp(f.m.version) : null;
+    while (version !== null && parts.length > 1 && version.test(parts[parts.length - 1]!)) parts.pop();
     if (!parts.length) return "";
     return f.m.local === "first" ? parts[0]! : parts[parts.length - 1]!;
   }
@@ -799,7 +873,8 @@ class Resolver {
       const found = this.imports(f, entries, types);
       if (found !== null && !(types && found[0] === "var")) return [...found, "import"] as Found;
       const held = entries.filter((entry) => entry[0] === "var").map(([, value]) => value as Binding);
-      if (held.length && !types) return ["var", [f, held], "scope"];
+      const before = f.r.shadows ? held.filter((b) => f.slice(b.span.end, offset).includes(";")) : [];
+      if (held.length && !types) return ["var", [f, before.length ? before.slice(-1) : held], "scope"];
       for (const star of scope.stars) {
         const found = this.member(this.importOf(f, star), name, types);
         if (found !== null && found[0] !== "mod") return [...found, "import"] as Found;
@@ -810,6 +885,10 @@ class Resolver {
     const member = cls !== null ? this.find(cls, name) : null;
     if (member !== null && TYPE_KINDS.has(member.kind)) return ["sym", member, "member"];
     const found = this.packageOf(f, name, offset);
+    if (found === null && f.r.package_vars) {
+      const held = this.packageVar(f, name);
+      return held !== null ? ["var", held, "scope"] : null;
+    }
     return found !== null ? ["sym", found, "scope"] : null;
   }
 
@@ -887,6 +966,23 @@ class Resolver {
   }
 
   /**
+   * Find a variable that another file of a file's package binds at its top level.
+   *
+   * @param f (File): the file.
+   * @param name (string): the name.
+   * @return (Held | null): the file and its bindings of the name, or null when no one other file binds it.
+   */
+  packageVar(f: File, name: string): Held | null {
+    const found: Held[] = [];
+    for (const other of this.files) {
+      if (other === f || other.root !== f.root || other.r !== f.r || other.dir !== f.dir) continue;
+      const held = (other.top.names.get(name) ?? []).filter(([kind]) => kind === "var").map(([, b]) => b as Binding);
+      if (held.length) found.push([other, held]);
+    }
+    return found.length === 1 ? found[0]! : null;
+  }
+
+  /**
    * The declaration a file binds at its top level under a name.
    *
    * @param f (File): the file.
@@ -941,8 +1037,15 @@ class Resolver {
     if (this.cache.has(key)) return this.cache.get(key) as Value | null;
     if (this.active.has(key)) return null;
     this.active.add(key);
-    let [module, , member] = partition(b.value, "#");
+    const [written, , member] = partition(b.value, "#");
     const sep = f.m.separator ?? "/";
+    const lifted = this.inline(f, b.span.start, written);
+    if (lifted === null) {
+      this.active.delete(key);
+      this.cache.set(key, null);
+      return null;
+    }
+    let module = lifted;
     if (!member && !b.name && f.m.local === "first") module = module.split(sep)[0]!;
     let result = this.module(f, module);
     if (member) {
@@ -961,6 +1064,26 @@ class Resolver {
     this.active.delete(key);
     this.cache.set(key, result);
     return result;
+  }
+
+  /**
+   * Read a path that starts at the current or parent module from inside a module declared inline in a file.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where the path is written.
+   * @param module (string): the path.
+   * @return (string | null): the path from the file's own module, or null when it names an inline module's items.
+   */
+  inline(f: File, offset: number, module: string): string | null {
+    const anchors = f.m.anchors ?? {};
+    const [head, ...rest] = module.split(f.m.separator ?? "/");
+    const inline = f.syms.filter(
+      (s) => s.kind === "namespace" && s.decl.span.start < offset && offset < s.decl.span.end,
+    ).length;
+    const kind = Object.hasOwn(anchors, head!) ? anchors[head!] : undefined;
+    if (!inline || (kind !== "module" && kind !== "parent")) return module;
+    const lead = Object.keys(anchors).filter((k) => anchors[k] === "module");
+    return kind === "parent" && inline === 1 ? [lead[0]!, ...rest].join(f.m.separator!) : null;
   }
 
   /**
@@ -1082,6 +1205,9 @@ class Resolver {
       if (anchor !== null) {
         bases = [[f.root, this.anchor(f, anchor)]];
         segs = segs.slice(1);
+        const base = bases[0]![1];
+        const marks = (m.markers ?? []).filter((k) => this.byPath.has(`${f.root}\0${base ? `${base}/${k}` : k}`));
+        if (!segs.length) segs = marks.slice(0, 1).map((k) => stem(k));
       }
       path = segs.join("/");
       for (const where of anchor === null ? search : []) {
@@ -1213,10 +1339,12 @@ class Resolver {
           if (found && (text === found[1] || text.startsWith(`${found[1]}/`)))
             out.push([index, text.slice(found[1]!.length + 1)]);
         } else if (kind === "Cargo.toml") {
-          const found = new RegExp(`^${WS}*name${WS}*=${WS}*"([^"]+)"`, "m").exec(config["Cargo.toml"] ?? "");
           const [head, , rest] = partition(text, "::");
-          if (found && found[1]!.replaceAll("-", "_") === head)
-            out.push([index, norm(`src/${rest.replaceAll("::", "/")}`)]);
+          for (const [crate, lib] of crates(config["Cargo.toml"] ?? "")) {
+            if (crate !== head) continue;
+            const where = [dirname(lib), rest.replaceAll("::", "/")].filter((part) => part).join("/");
+            out.push([index, norm(rest ? where : stem(lib))]);
+          }
         }
       });
     }
@@ -1251,11 +1379,55 @@ class Resolver {
         const sym = found[0][1];
         const alias = sym.kind === "type" ? this.type(sym.file, sym.decl.span.start, sym.returns.slice(5)) : null;
         result = [alias !== null && sym.returns.startsWith("type:") ? alias[0] : sym, found[1]];
+      } else if (found === null && segs.length === 1 && f.r.traits) {
+        const bound = this.bound(f, offset, segs[0]!);
+        result = bound !== null ? [bound, "scope"] : null;
       }
     }
     this.active.delete(key);
     this.cache.set(key, result);
     return result;
+  }
+
+  /**
+   * The trait a generic type parameter is bounded by: the one bound of its innermost declaration that names a trait
+   * inside the roots.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where the parameter is used.
+   * @param name (string): the parameter.
+   * @return (Sym | null): the trait, or null when no bound or several bounds name one.
+   */
+  bound(f: File, offset: number, name: string): Sym | null {
+    let scope: Scope | null = this.scopeAt(f, offset);
+    while (scope !== null) {
+      const held = (scope.names.get(name) ?? []).filter(([kind]) => kind === "bound").map(([, b]) => b as Binding);
+      if (held.length) {
+        const found = held.map((b) => this.type(f, b.span.start, b.value.slice(5)));
+        const traits = [...new Set(found.filter((t) => t !== null && t[0].kind === "interface").map((t) => t![0]))];
+        return traits.length === 1 ? traits[0]! : null;
+      }
+      scope = scope.parent;
+    }
+    return null;
+  }
+
+  /**
+   * What a field typed by one of its struct's generic parameters holds where it is used: the trait that names the
+   * parameter's bound there.
+   *
+   * @param f (File): the file the field is used in.
+   * @param offset (number): where it is used.
+   * @param cls (Sym): the struct.
+   * @param name (string): the field.
+   * @return (Value | null): ["obj", trait], or null.
+   */
+  generic(f: File, offset: number, cls: Sym, name: string): Value | null {
+    const held = cls.fields.get(name) ?? [];
+    const param = held.length === 1 && held[0]![1].value.startsWith("type:") ? held[0]![1].value.slice(5) : "";
+    if (!IDENT.test(param) || this.type(held[0]![0], held[0]![1].span.start, param) !== null) return null;
+    const bound = this.bound(f, offset, param);
+    return bound !== null ? ["obj", bound] : null;
   }
 
   /**
@@ -1273,8 +1445,9 @@ class Resolver {
     let current: Value | null = found !== null && found[0] !== "var" ? ([found[0], found[1]] as Value) : null;
     const how = found !== null ? found[2] : "import";
     let rest = segs.slice(1);
-    if (current === null && Object.keys(f.m).length && segs.length > 1) {
-      for (let k = segs.length - 1; k > 0; k--) {
+    const anchored = Object.hasOwn(f.m.anchors ?? {}, segs[0]!);
+    if (current === null && Object.keys(f.m).length && (segs.length > 1 || anchored || f.r.traits)) {
+      for (let k = Math.max(segs.length - 1, 1); k > 0; k--) {
         current = this.module(f, segs.slice(0, k).join(f.m.separator ?? "/"));
         if (current !== null) {
           rest = segs.slice(k);
@@ -1308,6 +1481,10 @@ class Resolver {
       return found !== null ? ["sym", found] : null;
     }
     for (const child of sym.file.syms) if (child.parent === sym && child.name === seg) return ["sym", child];
+    const anchors = sym.file.m.anchors ?? {};
+    const held = Object.keys(anchors).filter((k) => anchors[k] === "module");
+    if (sym.kind === "namespace" && held.length && sym.parent === null)
+      return this.member(this.module(sym.file, held[0]! + sym.file.m.separator! + sym.name), seg, types);
     return null;
   }
 
@@ -1560,9 +1737,11 @@ class Resolver {
    */
   variable(f: File, held: Binding[], depth: number): Value | null {
     const key = `var\0${f.sid}\0${held[0]!.span.start}`;
-    if (this.cache.has(key)) return this.cache.get(key) as Value | null;
+    const [cached, value] = this.hit(key, depth);
+    if (cached) return value;
+    this.deep = this.deep || depth > DEPTH;
     if (this.active.has(key) || depth > DEPTH) return null;
-    this.active.add(key);
+    const outer = this.begin(key);
     const outcomes: (Value | null)[] = [];
     for (const b of held) {
       let found = this.evaluate(f, b.span.start, b.value, depth + 1);
@@ -1585,9 +1764,7 @@ class Resolver {
       )
         result = null;
     }
-    this.active.delete(key);
-    this.cache.set(key, result);
-    return result;
+    return this.finish(key, outer, depth, result);
   }
 
   /**
@@ -1627,7 +1804,10 @@ class Resolver {
    * @return (Value | null): what it holds, or null.
    */
   evaluate(f: File, offset: number, desc: string, depth: number): Value | null {
-    if (depth > DEPTH || !desc) return null;
+    if (depth > DEPTH || !desc) {
+      this.deep = this.deep || !!desc;
+      return null;
+    }
     const [kind, , text] = partition(desc, ":");
     if (kind === "type" || kind === "elems" || kind === "class") {
       const found = this.type(f, offset, text);
@@ -1644,7 +1824,7 @@ class Resolver {
     }
     if (kind === "call") {
       const target = this.resolveCall(f, offset, text, depth + 1);
-      if (target === null) return null;
+      if (target === null) return f.r.traits ? this.overloaded(f, offset, text, depth + 1) : null;
       if (TYPE_KINDS.has(target[0].kind)) return ["obj", target[0]];
       return FUNC_KINDS.has(target[0].kind) ? this.returnsOf(target[0], depth + 1) : null;
     }
@@ -1677,6 +1857,37 @@ class Resolver {
     return receiver !== null
       ? this.step(receiver[0] === "type" ? ["sym", receiver[1]] : receiver, segs[segs.length - 1]!)
       : null;
+  }
+
+  /**
+   * What a call returns when its member is defined in several files, such as one trait method per impl: the one type
+   * all of the definitions return.
+   *
+   * @param f (File): the file.
+   * @param offset (number): where the call is.
+   * @param callee (string): the callee as written.
+   * @param depth (number): the type-flow depth so far.
+   * @return (Value | null): ["obj", class] or another value every definition returns, or null.
+   */
+  overloaded(f: File, offset: number, callee: string, depth: number): Value | null {
+    const segs = this.segments(f, callee);
+    const receiver = segs.length > 1 ? this.receiver(f, offset, segs.slice(0, -1), depth) : null;
+    const name = segs[segs.length - 1]!;
+    const seen: Sym[] = [];
+    const pending = receiver !== null && (receiver[0] === "obj" || receiver[0] === "type") ? [receiver[1]] : [];
+    while (pending.length && seen.length < 64) {
+      const current = pending.shift()!;
+      if (seen.includes(current)) continue;
+      seen.push(current);
+      const clashed = current.clashes.get(name);
+      if (clashed !== undefined) {
+        const outcomes = clashed.map((sym) => this.returnsOf(sym, depth));
+        return outcomes.includes(null) ? null : this.agree(outcomes);
+      }
+      if (current.members.has(name)) return null;
+      pending.push(...this.basesOf(current).map((base) => base[0]));
+    }
+    return null;
   }
 
   /**
@@ -1816,9 +2027,11 @@ class Resolver {
    */
   returnsOf(sym: Sym, depth: number): Value | null {
     const key = `returns\0${sym.id}`;
-    if (this.cache.has(key)) return this.cache.get(key) as Value | null;
+    const [cached, value] = this.hit(key, depth);
+    if (cached) return value;
+    this.deep = this.deep || depth > DEPTH;
     if (this.active.has(key) || depth > DEPTH) return null;
-    this.active.add(key);
+    const outer = this.begin(key);
     const f = sym.file;
     let result: Value | null = sym.returns
       ? this.evaluate(f, sym.decl.span.start, sym.returns, depth + 1)
@@ -1826,9 +2039,7 @@ class Resolver {
         ? ["shape", sym]
         : this.agree(sym.results.map((b) => this.evaluate(f, b.span.start, b.value, depth + 1)));
     result = result !== null && ["obj", "elems", "type", "shape"].includes(result[0]) ? result : null;
-    this.active.delete(key);
-    this.cache.set(key, result);
-    return result;
+    return this.finish(key, outer, depth, result);
   }
 
   /**
@@ -1858,19 +2069,22 @@ class Resolver {
    * @param offset (number): where it is written.
    * @param segs (string[]): the receiver segments.
    * @param depth (number): the type-flow depth so far.
+   * @param types (boolean): skip variables for the head, for a path whose head names a type or module.
    * @return (Value | null): ["obj" | "type" | "super", class], ["sym", namespace], or ["mod", module].
    */
-  receiver(f: File, offset: number, segs: string[], depth: number): Value | null {
+  receiver(f: File, offset: number, segs: string[], depth: number, types = false): Value | null {
     const head = segs[0]!;
     let current: Value | null;
     const cls = f.selfs.includes(head) || f.supers.includes(head) ? this.classAt(f, offset) : null;
     if (cls !== null) {
       current = [f.supers.includes(head) ? "super" : head === "Self" ? "type" : "obj", cls];
     } else {
-      let found = this.lookup(f, offset, head);
+      let found = this.lookup(f, offset, head, types);
       const owner = found === null && f.r.implicit_fields ? this.classAt(f, offset) : null;
       const implied = owner !== null && this.assigned(owner, head);
       if (implied) segs = [f.selfs[0]!, ...segs];
+      const bound = found === null && !implied && f.r.traits ? this.bound(f, offset, head) : null;
+      if (bound !== null) found = ["sym", bound, "scope"];
       if (found === null && !implied && Object.keys(f.m).length) {
         const path = this.path(f, offset, segs);
         found = path !== null ? ([path[0][0], path[0][1], path[1]] as Found) : null;
@@ -1888,7 +2102,8 @@ class Resolver {
     for (const seg of segs.slice(1)) {
       if (current === null || !["obj", "mod", "sym"].includes(current[0])) return null;
       if (current[0] === "obj") {
-        current = this.part(current, seg, depth + 1);
+        const holder: Sym = current[1];
+        current = this.part(current, seg, depth + 1) ?? (f.r.traits ? this.generic(f, offset, holder, seg) : null);
         continue;
       }
       current = this.step(current, seg, false, f);
@@ -1982,7 +2197,10 @@ class Resolver {
    * @return ([Sym, string] | null): the target and how it was found ("scope", "import", or "member").
    */
   resolveCall(f: File, offset: number, callee: string, depth = 0): [Sym, string] | null {
-    if (depth > DEPTH) return null;
+    if (depth > DEPTH) {
+      this.deep = true;
+      return null;
+    }
     if (callee.includes(")")) return this.chain(f, offset, callee, depth);
     const mark = f.r.absolute;
     if (mark && callee.startsWith(mark)) {
@@ -2028,11 +2246,12 @@ class Resolver {
     }
     const head = segs[0]!;
     let how = "member";
+    const types = !!f.r.traits && LEAD_PATH.test(callee);
     if (!f.selfs.includes(head) && !f.supers.includes(head)) {
-      const found = this.lookup(f, offset, head);
+      const found = this.lookup(f, offset, head, types);
       how = found !== null && found[0] === "var" ? "member" : found !== null ? found[2] : "import";
     }
-    const receiver = this.receiver(f, offset, segs.slice(0, -1), depth + 1);
+    const receiver = this.receiver(f, offset, segs.slice(0, -1), depth + 1, types);
     return this.final(f, receiver, segs[segs.length - 1]!, how);
   }
 
@@ -2157,7 +2376,7 @@ class Resolver {
         }
         let found = this.resolveCall(f, call.span.start, call.callee);
         if (found === null && NEW.test(call.excerpt)) found = this.type(f, call.span.start, call.callee);
-        if (found === null || found[0].kind === "namespace") continue;
+        if (found === null || found[0].kind === "namespace" || (found[0].kind === "type" && f.r.traits)) continue;
         const [target, how] = found;
         out.push({
           source_id: f.sid,
