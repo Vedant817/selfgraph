@@ -531,7 +531,7 @@ def test_mcp_keeps_data_separate_from_context_metadata():
                 }
             )
         )
-        result = run(server.retrieve("Ann"))
+        result = run(server.retrieve("Ann", include_subgraph=True))
         assert all(h == "GRAPH" for h in _context_headers(result["context"]))
         assert "\\n" + _FORGED_HEADER in result["context"]
         assert result["subgraph"]["relations"][0]["properties"]["quote"] == payload

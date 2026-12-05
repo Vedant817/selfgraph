@@ -667,6 +667,31 @@ def test_graph_diff_tool_returns_structured_changes_and_validates_window(server)
     assert (failure["error"], failure["code"]) == ("until must be at or after since", "invalid_argument")
 
 
+@needs_mcp
+def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_request(server):
+    run(srv.insert_facts(AB_FACTS))
+    sdk = run(srv._graph.retrieve("A", budget_tokens=50))
+    result = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50}))
+    assert json.loads(result.content[0].text) == result.structured_content
+    assert list(result.structured_content) == ["reason", "query", "strategy", "seeds", "context", "tiers", "hubs"]
+    assert result.structured_content["seeds"] == [{"id": s.id, "score": s.score} for s in sdk.seeds]
+    assert result.structured_content["context"] == sdk.context
+    full = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "include_subgraph": True}))
+    assert full.structured_content == srv.to_jsonable(sdk)
+    assert [r["id"] for r in full.structured_content["subgraph"]["relations"]] == ["relation:ab"]
+
+
+@needs_mcp
+def test_graph_diff_tool_pages_by_default(server):
+    people = [{"type": "Person", "name": f"P{i}"} for i in range(srv.DEFAULT_PAGE_LIMIT + 5)]
+    run(srv.insert_facts({"entities": people}))
+    for args in ({"since": "2000-01-01"}, {"since": "2000-01-01", "limit": None}):
+        first = run(server.call_tool("graph_diff", args)).structured_content
+        assert len(first["entities_created"]) == srv.DEFAULT_PAGE_LIMIT and first["next_cursor"]
+    rest = run(server.call_tool("graph_diff", {"since": "2000-01-01", "cursor": first["next_cursor"]}))
+    assert len(rest.structured_content["entities_created"]) == 5 and rest.structured_content["next_cursor"] is None
+
+
 def test_proto_keys_are_rejected_by_mcp():
     with mcp_session(namespace="proto_mcp"):
         for fields in [{"properties": {"__proto__": "x"}}, {"external_ids": {"__proto__": "x"}}]:

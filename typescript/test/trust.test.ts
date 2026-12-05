@@ -1006,7 +1006,9 @@ describe("agent trust over the CLI and MCP", () => {
         ((await callTool("retrieve", { query: "Ann", skip_hubs: true })).result as { hubs: string[] }).hubs,
       ).toEqual([]);
       const past = { known_at: "2000-01-01T00:00:00Z" };
-      const early = (await callTool("retrieve", { query: "Ann", ...past })).result as { subgraph: { entities: [] } };
+      const early = (await callTool("retrieve", { query: "Ann", ...past, include_subgraph: true })).result as {
+        subgraph: { entities: [] };
+      };
       expect(early.subgraph.entities).toEqual([]);
       const unknown = (await callTool("check_answerable", { question: "Ann", ...past })).result as { verdict: string };
       expect(unknown.verdict).toBe("not_answerable");
@@ -1056,7 +1058,7 @@ describe("agent trust over the CLI and MCP", () => {
           ],
         },
       });
-      const result = (await callTool("retrieve", { query: "Ann" })).result as {
+      const result = (await callTool("retrieve", { query: "Ann", include_subgraph: true })).result as {
         context: string;
         subgraph: { relations: Array<{ properties: { quote: string } }> };
       };
