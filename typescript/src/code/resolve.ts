@@ -2016,7 +2016,7 @@ class Resolver {
       while (held !== null) {
         const member = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? this.find(held, name) : null;
         if (member !== null) return [member, "member"];
-        held = held.owner ?? held.parent;
+        held = TYPE_KINDS.has(held.kind) ? null : (held.owner ?? held.parent);
       }
       if ((f.r.builtins ?? []).includes(name)) return null;
       const found = this.lookup(f, offset, name);
@@ -2024,6 +2024,7 @@ class Resolver {
         const held = this.variable(found[1][0], found[1][1], depth + 1);
         return held !== null && held[0] === "sym" ? [held[1], "scope"] : null;
       }
+      if (found !== null && f.r.lexical_members && found[0] === "sym" && found[1].parent !== null) return null;
       return found !== null && found[0] === "sym" ? [found[1], found[2]] : null;
     }
     const head = segs[0]!;
