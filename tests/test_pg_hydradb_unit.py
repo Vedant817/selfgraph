@@ -1,9 +1,9 @@
 import pytest
 from helpers import run
 
-from selfgraph import ValidationError
+from selfgraph import StoreError, ValidationError
 from selfgraph.ids import canonical_entity_id
-from selfgraph.stores.pg_hydradb import PgHydraDBStore, _id_key, _kind_type, _row_key, _Table
+from selfgraph.stores.pg_hydradb import PgHydraDBStore, _id_key, _kind_type, _reloading, _row_key, _Table
 
 URI = "postgresql://reader:secret@127.0.0.1:1/app"
 
@@ -52,3 +52,26 @@ def test_a_missing_table_after_connect_says_the_graph_changed():
     )
     assert store._changed
     run(store.close())
+
+
+def test_a_retried_read_gets_its_iterator_inputs_again():
+    calls = []
+
+    async def read(store, ns, terms, *, any_of=None):
+        got = (list(terms), list(any_of["id"]))
+        calls.append(got)
+        if len(calls) == 1:
+            store._changed = True
+            raise StoreError("relation does not exist")
+        return got
+
+    store = PgHydraDBStore(URI, graph="work")
+
+    async def reload():
+        store._changed = False
+
+    store._reload = reload
+    wrapped = _reloading(read)
+    result = run(wrapped(store, "ns", iter(["acme"]), any_of={"id": iter(["company:acme"])}))
+    assert result == (["acme"], ["company:acme"])
+    assert calls == [(["acme"], ["company:acme"]), (["acme"], ["company:acme"])]

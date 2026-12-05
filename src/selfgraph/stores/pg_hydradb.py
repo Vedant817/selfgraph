@@ -4,7 +4,7 @@ import asyncio
 import functools
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -784,6 +784,8 @@ def _reloading(read):
 
     @functools.wraps(read)
     async def reloading(self: PgHydraDBStore, *args: Any, **kwargs: Any) -> Any:
+        args = tuple(_reusable(a) for a in args)
+        kwargs = {k: _reusable(v) for k, v in kwargs.items()}
         try:
             return await read(self, *args, **kwargs)
         except StoreError:
@@ -793,6 +795,19 @@ def _reloading(read):
         return await read(self, *args, **kwargs)
 
     return reloading
+
+
+def _reusable(value: Any) -> Any:
+    """Turn a one-pass iterator, alone or as a mapping value, into a list, so a retried read gets the same input.
+
+    @param value (Any): a read argument.
+    @return (Any): the argument, with iterators read into lists.
+    """
+    if isinstance(value, Iterator):
+        return list(value)
+    if isinstance(value, Mapping):
+        return {k: list(v) if isinstance(v, Iterator) else v for k, v in value.items()}
+    return value
 
 
 for _name in _WRITES:
