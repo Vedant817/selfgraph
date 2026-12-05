@@ -967,7 +967,7 @@ def _masked(t: dict[str, Any], text: str) -> str:
     @return (str): the text with each captured name replaced by spaces.
     """
     for pattern in t.get("macros", []):
-        spans = [m.span(1) for m in re.finditer(pattern, text)]
+        spans = [m.span(1) for m in re.finditer(pattern, text) if m.group(1).isascii()]
         for start, end in reversed(spans):
             text = text[:start] + " " * (end - start) + text[end:]
     return _unguarded(text) if t.get("preprocessor") else text

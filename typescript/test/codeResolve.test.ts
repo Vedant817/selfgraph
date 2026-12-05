@@ -217,9 +217,11 @@ describe.skipIf(!available("cpp") || !available("c"))("C++ call resolution", () 
     const lines = await resolved(g);
     expect(lines.filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual([
       "CALLS function:src/main.cc:run function:src/table.cc:store.tablename scope",
+      "CALLS function:src/main.cc:run function:store/util.h:clamp scope",
       "CALLS function:src/main.cc:run method:src/table.cc:store.table.add member",
       "CALLS function:src/main.cc:run method:src/table.cc:store.table.count member",
       "CALLS method:src/table.cc:store.table.add method:src/table.cc:store.table.rep.weight member",
+      "CALLS method:src/table.cc:store.table.count function:store/util.h:clamp scope",
     ]);
     expect(lines).toContain("IMPORTS file:src/main.cc file:store/api.h path");
   });
@@ -311,10 +313,12 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "CONSTRUCTS function:py/use.py:imported class:py/shapes.py:plain": [55],
       "CALLS function:py/use.py:imported function:py/shapes.py:helper": [55],
       "CALLS function:py/use.py:imported method:py/shapes.py:square.side": [56],
+      "CONSTRUCTS function:py/use.py:looped class:py/shapes.py:shape": [63],
       "CALLS function:ts/use.ts:guarded method:ts/shapes.ts:square.side": [4, 10],
       "CALLS function:ts/use.ts:guarded method:ts/shapes.ts:shape.area": [6],
       "CALLS function:ts/use.ts:nested method:ts/shapes.ts:square.side": [17],
       "CALLS function:ts/use.ts:route function:ts/shapes.ts:match": [23],
+      "CONSTRUCTS function:ts/use.ts:looped class:ts/shapes.ts:shape": [30],
     });
   });
 
@@ -338,6 +342,8 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "CALLS function:py/app.py:use method:py/core.py:context.render": [10, 13, 16],
       "CALLS function:py/app.py:use function:py/core.py:pair": [12, 15],
       "CALLS function:py/app.py:use method:py/core.py:base.ping": [14],
+      "CALLS function:py/app.py:extra function:py/core.py:either": [20],
+      "CALLS function:py/app.py:extra function:py/core.py:register": [22],
       "EXTENDS class:ts/app.ts:stamp class:ts/core.ts:base": [7],
       "EXTENDS class:ts/app.ts:kept class:ts/core.ts:base": [9],
       "CALLS class:ts/app.ts:stamp function:ts/core.ts:stamped": [7],
@@ -352,6 +358,8 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "CALLS function:ts/app.ts:use method:ts/core.ts:stamped.stamp": [22],
       "CONSTRUCTS function:ts/app.ts:use class:ts/app.ts:stamp": [22, 24],
       "CONSTRUCTS function:ts/app.ts:use class:ts/app.ts:kept": [23],
+      "CALLS function:ts/app.ts:extra function:ts/core.ts:res": [28],
+      "CALLS function:ts/app.ts:extra function:ts/core.ts:pairs": [30],
     });
   });
 
