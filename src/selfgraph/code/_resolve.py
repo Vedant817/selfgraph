@@ -1778,7 +1778,11 @@ class _Resolver:
             outcomes.append(found)
         declared = self._declared(held, outcomes)
         result = declared or self._agree(outcomes)
-        if declared is None and result is not None and (result[0] == "sym" or any(b.kind == "write" for b in held)):
+        if (
+            declared is None
+            and result is not None
+            and (result[0] == "sym" or any(b.kind == "write" or not b.value for b in held))
+        ):
             known = {b.span.start for b, outcome in zip(held, outcomes, strict=True) if outcome is not None}
             if any(
                 outcome is None and b.span.start not in known and b.value != "copy:" + b.name
@@ -2288,7 +2292,7 @@ class _Resolver:
             local = self._lookup(f, offset, name) if cls is not None and f.r.get("implicit") else None
             inner = local[1] if local is not None and local[0] == "sym" and local[1].parent is not None else None
             nested = inner is not None and inner.parent.kind in FUNC_KINDS and inner.kind in FUNC_KINDS
-            nested = nested and inner.decl.span.end <= offset
+            nested = nested and inner.decl.span.start <= offset
             if nested and self._accepts(inner, args):
                 return inner, "scope"
             if cls is not None and f.r.get("implicit") and not f.r.get("lexical_members"):
@@ -2306,7 +2310,7 @@ class _Resolver:
                 member = self._find(held, name) if held.kind in TYPE_KINDS or held.kind == "namespace" else None
                 if member is not None:
                     return member, "member"
-                held = None if held.kind in TYPE_KINDS else held.owner or held.parent
+                held = None if held.kind in TYPE_KINDS or held.kind == "namespace" else held.owner or held.parent
             if name in f.r.get("builtins", []):
                 return None
             found = self._lookup(f, offset, name)

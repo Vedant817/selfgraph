@@ -2132,7 +2132,11 @@ class Resolver {
     }
     const declared = this.declared(held, outcomes);
     let result = declared ?? this.agree(outcomes);
-    if (declared === null && result !== null && (result[0] === "sym" || held.some((b) => b.kind === "write"))) {
+    if (
+      declared === null &&
+      result !== null &&
+      (result[0] === "sym" || held.some((b) => b.kind === "write" || !b.value))
+    ) {
       const known = new Set(held.filter((_, i) => outcomes[i] !== null).map((b) => b.span.start));
       if (
         outcomes.some(
@@ -2703,7 +2707,7 @@ class Resolver {
       const local = cls !== null && f.r.implicit ? this.lookup(f, offset, name) : null;
       if (local !== null && local[0] === "sym" && local[1].parent !== null) {
         const nested = FUNC_KINDS.has(local[1].parent.kind) && FUNC_KINDS.has(local[1].kind);
-        if (nested && local[1].decl.span.end <= offset && this.accepts(local[1], args)) return [local[1], "scope"];
+        if (nested && local[1].decl.span.start <= offset && this.accepts(local[1], args)) return [local[1], "scope"];
       }
       if (cls !== null && f.r.implicit && !f.r.lexical_members) {
         const member = this.find(cls, name, null, args);
@@ -2717,7 +2721,7 @@ class Resolver {
       while (held !== null) {
         const member = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? this.find(held, name) : null;
         if (member !== null) return [member, "member"];
-        held = TYPE_KINDS.has(held.kind) ? null : (held.owner ?? held.parent);
+        held = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? null : (held.owner ?? held.parent);
       }
       if ((f.r.builtins ?? []).includes(name)) return null;
       const found = this.lookup(f, offset, name);

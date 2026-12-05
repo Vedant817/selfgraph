@@ -35,3 +35,8 @@ def run_all(engines: list["Engine"], flag):
     kept: Engine = make()
     kept = flag()
     return kept.start()
+
+
+def restart(engine):
+    engine.stop()
+    engine = Engine()
