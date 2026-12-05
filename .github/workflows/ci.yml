@@ -386,17 +386,18 @@ jobs:
 
   backends:
     if: always()
-    needs: [backends-python, backends-typescript]
+    needs: [backends-python, backends-typescript, postgres]
     runs-on: ubuntu-slim
     strategy:
       fail-fast: false
       matrix:
         store: [neo4j, memgraph, falkordb]
     steps:
-      - run: test "$PYTHON_RESULT" = success && test "$TYPESCRIPT_RESULT" = success
+      - run: test "$PYTHON_RESULT" = success && test "$TYPESCRIPT_RESULT" = success && test "$POSTGRES_RESULT" = success
         env:
           PYTHON_RESULT: ${{ needs.backends-python.result }}
           TYPESCRIPT_RESULT: ${{ needs.backends-typescript.result }}
+          POSTGRES_RESULT: ${{ needs.postgres.result }}
 
   typescript:
     if: always()
