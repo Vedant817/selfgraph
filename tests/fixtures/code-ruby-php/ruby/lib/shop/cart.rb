@@ -1,9 +1,14 @@
 module Shop
+  def self.audit(message)
+    message
+  end
+
   class Cart
     include Helpers
 
     def total(items)
       raise ArgumentError, "none" if empty?
+      audit("total")
       items.sum { |item| price(item) }
     end
 

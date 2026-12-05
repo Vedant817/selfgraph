@@ -1399,7 +1399,9 @@ class Resolver {
         segs = segs.slice(1);
         const base = bases[0]![1];
         const marks = (m.markers ?? []).filter((k) => this.byPath.has(`${f.root}\0${base ? `${base}/${k}` : k}`));
-        if (!segs.length) segs = marks.slice(0, 1).map((k) => stem(k));
+        const own = marks.filter((k) => f.dir === base && basename(f.path) === k);
+        const roots = own.length ? own : marks;
+        if (!segs.length) segs = roots.length === 1 ? roots.map((k) => stem(k)) : [];
       }
       path = segs.join("/");
       for (const where of anchor === null ? search : []) {
@@ -1588,14 +1590,17 @@ class Resolver {
    * @param f (File): the file.
    * @param offset (number): where the parameter is used.
    * @param name (string): the parameter.
+   * @param local (boolean): whether a parameter a function declares itself counts, not only one it bounds.
    * @return (Sym | null): the trait, or null when no bound or several bounds name one.
    */
-  bound(f: File, offset: number, name: string): Sym | null {
+  bound(f: File, offset: number, name: string, local = true): Sym | null {
     let scope: Scope | null = this.scopeAt(f, offset);
     while (scope !== null) {
       const held = (scope.names.get(name) ?? []).filter(([kind]) => kind === "bound").map(([, b]) => b as Binding);
+      const own = scope.decl !== null && FUNC_KINDS.has(scope.decl.kind) && held.some((b) => !b.value);
+      if (own && !local) return null;
       if (held.length) {
-        const found = held.map((b) => this.type(f, b.span.start, b.value.slice(5)));
+        const found = held.filter((b) => b.value).map((b) => this.type(f, b.span.start, b.value.slice(5)));
         const traits = [...new Set(found.filter((t) => t !== null && t[0].kind === "interface").map((t) => t![0]))];
         return traits.length === 1 ? traits[0]! : null;
       }
@@ -1618,7 +1623,7 @@ class Resolver {
     const held = cls.fields.get(name) ?? [];
     const param = held.length === 1 && held[0]![1].value.startsWith("type:") ? held[0]![1].value.slice(5) : "";
     if (!IDENT.test(param) || this.type(held[0]![0], held[0]![1].span.start, param) !== null) return null;
-    const bound = this.bound(f, offset, param);
+    const bound = this.bound(f, offset, param, false);
     return bound !== null ? ["obj", bound] : null;
   }
 
@@ -2501,7 +2506,7 @@ class Resolver {
       while (held !== null) {
         const member = TYPE_KINDS.has(held.kind) || held.kind === "namespace" ? this.find(held, name) : null;
         if (member !== null) return [member, "member"];
-        held = held.owner ?? held.parent;
+        held = TYPE_KINDS.has(held.kind) ? null : (held.owner ?? held.parent);
       }
       if ((f.r.builtins ?? []).includes(name)) return null;
       const found = this.lookup(f, offset, name);
@@ -2509,6 +2514,7 @@ class Resolver {
         const held = this.variable(found[1][0], found[1][1], depth + 1);
         return held !== null && held[0] === "sym" ? [held[1], "scope"] : null;
       }
+      if (found !== null && f.r.lexical_members && found[0] === "sym" && found[1].parent !== null) return null;
       if (found !== null && found[0] === "sym" && found[1].home !== null && f.r.overloads) {
         const group = (found[1].home.names.get(name) ?? []).filter(([kind]) => kind === "sym").map(([, v]) => v as Sym);
         let fits = group.filter((s) => this.accepts(s, args));
