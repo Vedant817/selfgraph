@@ -160,9 +160,14 @@ def shape_type(text: str) -> list[tuple[str, str]]:
     """
     t = text.strip().removeprefix("->").removeprefix(":").strip()
     parts = [p for p in _split_top(t, "|") if p not in _NULLS]
-    found = _WRAPPERS.match(parts[0] if len(parts) == 1 else t)
-    t = found.group(1).strip() if found else parts[0] if len(parts) == 1 else t
+    found = _WRAPPERS.match(parts[0]) if len(parts) == 1 else None
+    parts = [p for p in _split_top(found.group(1).strip(), "|") if p not in _NULLS] if found else parts
+    if len(parts) != 1:
+        return []
+    t = parts[0]
     found = _TUPLE.match(t)
+    if _close(t.replace("=>", _ARROW), t.index("[") if found else 0) != len(t) - 1:
+        return []
     if found or (t.startswith("[") and t.endswith("]")):
         items = _split_top(found.group(1) if found else t[1:-1], ",")
         pairs = [] if "..." in items else [(str(i), item) for i, item in enumerate(items)]
@@ -835,7 +840,10 @@ class _Resolver:
             if m.get("directory"):
                 out = [o for o in self.files if o.root == root and o.dir == full and o.r is f.r]
             else:
-                names = [(full + s).removeprefix("/") for s in m.get("suffixes", [""])]
+                suffixes = m.get("suffixes", [""])
+                if text in (".", ".."):
+                    suffixes = [s for s in suffixes if s.startswith("/")]
+                names = [(full + s).removeprefix("/") for s in suffixes]
                 compiled = m.get("compiled")
                 if compiled and re.search(compiled, full):
                     stem = re.sub(compiled, "", full)
@@ -1259,7 +1267,7 @@ class _Resolver:
         found = self._lookup(f, at, name)
         if found is None or found[0] != "var" or found[1][1][0] is not held[0]:
             return None
-        if any(guard.span.start <= b.span.start < offset for b in held):
+        if any(guard.span.start <= b.span.start < guard.span.end for b in held):
             return None
         scope: _Scope | None = self._scope_at(f, offset)
         outer = self._scope_at(f, at)
@@ -1378,6 +1386,7 @@ class _Resolver:
         for owner, offset, listed, generics in self._signatures(f, at, callee):
             params = _params(listed)
             params = params[1:] if params and params[0][0] in owner.selfs else params
+            params = params[: next((i + 1 for i, p in enumerate(params) if p[2] == "..."), len(params))]
             rest = params[-1][1] if params and params[-1][2] == "..." else None
             fixed = params[:-1] if rest is not None else params
             kind = fixed[index][1] if index < len(fixed) else rest[:-2] if rest and rest.endswith("[]") else ""

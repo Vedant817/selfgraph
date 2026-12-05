@@ -192,10 +192,13 @@ function signatureOf(text: string): [string, string, string, string][] | null {
  */
 export function shapeType(text: string): [string, string][] {
   let t = pyStrip(dropPrefix(dropPrefix(pyStrip(text), "->"), ":"));
-  const parts = splitTop(t, "|").filter((p) => !NULLS.has(p));
-  const wrapped = WRAPPERS.exec(parts.length === 1 ? parts[0]! : t);
-  t = wrapped ? pyStrip(wrapped[1]!) : parts.length === 1 ? parts[0]! : t;
+  let parts = splitTop(t, "|").filter((p) => !NULLS.has(p));
+  const wrapped = parts.length === 1 ? WRAPPERS.exec(parts[0]!) : null;
+  if (wrapped) parts = splitTop(pyStrip(wrapped[1]!), "|").filter((p) => !NULLS.has(p));
+  if (parts.length !== 1) return [];
+  t = parts[0]!;
   const found = TUPLE.exec(t);
+  if (closeOf(t.replaceAll("=>", ARROW), found ? t.indexOf("[") : 0) !== t.length - 1) return [];
   let pairs: [string, string][];
   if (found || (t.startsWith("[") && t.endsWith("]"))) {
     const items = splitTop(found ? found[1]! : t.slice(1, -1), ",");
@@ -1045,7 +1048,8 @@ class Resolver {
       if (m.directory) {
         out = this.files.filter((o) => o.root === root && o.dir === full && o.r === f.r);
       } else {
-        const suffixes = m.suffixes ?? [""];
+        let suffixes = m.suffixes ?? [""];
+        if (text === "." || text === "..") suffixes = suffixes.filter((s) => s.startsWith("/"));
         let names = suffixes.map((s) => (full + s).replace(/^[/]/, ""));
         if (m.compiled && new RegExp(m.compiled).test(full)) {
           const base = full.replace(new RegExp(m.compiled), "");
@@ -1519,7 +1523,7 @@ class Resolver {
     const at = guard.span.start - 1;
     const found = this.lookup(f, at, name);
     if (found === null || found[0] !== "var" || found[1][1][0] !== held[0]) return null;
-    if (held.some((b) => guard.span.start <= b.span.start && b.span.start < offset)) return null;
+    if (held.some((b) => guard.span.start <= b.span.start && b.span.start < guard.span.end)) return null;
     let scope: Scope | null = this.scopeAt(f, offset);
     const outer = this.scopeAt(f, at);
     while (scope !== outer) {
@@ -1652,6 +1656,8 @@ class Resolver {
     for (const [owner, offset, listed, generics] of this.signatures(f, at, callee)) {
       let params = paramsOf(listed);
       if (params.length && owner.selfs.includes(params[0]![0])) params = params.slice(1);
+      const cut = params.findIndex((p) => p[2] === "...");
+      if (cut >= 0) params = params.slice(0, cut + 1);
       const rest = params.length && params[params.length - 1]![2] === "..." ? params[params.length - 1]![1] : null;
       const fixed = rest !== null ? params.slice(0, -1) : params;
       const kind = index < fixed.length ? fixed[index]![1] : rest?.endsWith("[]") ? rest.slice(0, -2) : "";
