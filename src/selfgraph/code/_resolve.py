@@ -991,7 +991,7 @@ class _Resolver:
         found = self._lookup(f, at, name)
         if found is None or found[0] != "var" or found[1][1][0] is not held[0]:
             return None
-        if any(guard.span.start <= b.span.start < offset for b in held):
+        if any(guard.span.start <= b.span.start < guard.span.end for b in held):
             return None
         scope: _Scope | None = self._scope_at(f, offset)
         outer = self._scope_at(f, at)

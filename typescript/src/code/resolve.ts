@@ -1215,7 +1215,7 @@ class Resolver {
     const at = guard.span.start - 1;
     const found = this.lookup(f, at, name);
     if (found === null || found[0] !== "var" || found[1][1][0] !== held[0]) return null;
-    if (held.some((b) => guard.span.start <= b.span.start && b.span.start < offset)) return null;
+    if (held.some((b) => guard.span.start <= b.span.start && b.span.start < guard.span.end)) return null;
     let scope: Scope | null = this.scopeAt(f, offset);
     const outer = this.scopeAt(f, at);
     while (scope !== outer) {
