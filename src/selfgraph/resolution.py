@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import re
+import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache, partial
@@ -88,7 +89,6 @@ _PREFIX_SCALE = 0.1
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
-_DUPLICATE_SCORER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-duplicates")
 _LLM_SYSTEM = (
     "You decide whether two mentions name the same real-world entity. Answer same=true only when you are "
     "confident they are the same entity; different entities with similar names are not the same."
@@ -497,8 +497,8 @@ async def duplicate_entities(
 
     Two entities pair when their types are compatible and the resolver scores one against the other; a group is a
     connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The
-    pairs are scored on one dedicated worker thread, so the event loop keeps serving other calls, and scans queue
-    there instead of filling the default executor that store reads share.
+    pairs are scored on a daemon thread of this call's own, so the event loop keeps serving other calls, store reads
+    keep the default executor, and a cancelled call stops its scoring at the next pair.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -531,20 +531,60 @@ async def duplicate_entities(
                 code="scan_too_large",
                 field="max_comparisons",
             )
-    work = partial(_duplicate_groups, buckets, resolver, schema, limit)
-    return await asyncio.get_running_loop().run_in_executor(_DUPLICATE_SCORER, work)
+    return await _off_loop(partial(_duplicate_groups, buckets, resolver, schema, limit))
+
+
+async def _off_loop(work: Callable[[threading.Event], list[DuplicateEntityGroup]]) -> list[DuplicateEntityGroup]:
+    """Run CPU-bound work on its own daemon thread, and set its stop event when the awaiting call ends.
+
+    A cancelled caller sets the event, so the work stops at its next check instead of running on unseen; the thread
+    is a daemon, so it never holds the process open at exit.
+
+    @param work (Callable[[threading.Event], list[DuplicateEntityGroup]]): the work, given the stop event.
+    @return (list[DuplicateEntityGroup]): what the work returned; its exception is raised here.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[list[DuplicateEntityGroup]] = loop.create_future()
+    stop = threading.Event()
+
+    def settle(result: list[DuplicateEntityGroup], exc: BaseException | None) -> None:
+        if done.done():
+            return
+        if exc is None:
+            done.set_result(result)
+        else:
+            done.set_exception(exc)
+
+    def run() -> None:
+        try:
+            outcome: tuple[list[DuplicateEntityGroup], BaseException | None] = (work(stop), None)
+        except BaseException as exc:  # noqa: BLE001
+            outcome = ([], exc)
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(settle, *outcome)
+
+    threading.Thread(target=run, name="selfgraph-duplicates", daemon=True).start()
+    try:
+        return await done
+    finally:
+        stop.set()
 
 
 def _duplicate_groups(
-    buckets: dict[str, list[Entity]], resolver: DefaultResolver, schema: Schema | None, limit: int
+    buckets: dict[str, list[Entity]],
+    resolver: DefaultResolver,
+    schema: Schema | None,
+    limit: int,
+    stop: threading.Event,
 ) -> list[DuplicateEntityGroup]:
-    """Score the pairs in each bucket and join the pairs that score into groups.
+    """Score the pairs in each bucket and join the pairs that score into groups, until stop is set.
 
     @param buckets (dict[str, list[Entity]]): the entities under each type key and match key, in id order.
     @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
     @param schema (Schema | None): the active schema, for type compatibility.
     @param limit (int): the most groups to return.
-    @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id.
+    @param stop (threading.Event): set when the caller is gone; scoring then ends at the next pair.
+    @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id; empty once stopped.
     """
     compatible: dict[str, set[str]] = {}
     seen: set[tuple[str, str]] = set()
@@ -561,6 +601,8 @@ def _duplicate_groups(
                     if bkey == _ops.entity_type_key(a.type) or bkey not in compatible[a.type] or (a.id, b.id) in seen:
                         continue
                     seen.add((a.id, b.id))
+                if stop.is_set():
+                    return []
                 hit = resolver.score(a, b)
                 if hit is not None:
                     links.append((a.id, b.id, hit))

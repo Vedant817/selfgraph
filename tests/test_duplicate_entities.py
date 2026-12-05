@@ -1,5 +1,10 @@
+import asyncio
 import importlib.util
+import subprocess
+import sys
+import textwrap
 import threading
+import time
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run
@@ -123,6 +128,78 @@ def test_duplicate_entities_scores_pairs_off_the_event_loop(monkeypatch):
 
     loop_thread = run(scan())
     assert threads and all(dedicated and ident != loop_thread for ident, dedicated in threads)
+
+
+def _slow_scores(monkeypatch):
+    """Make every pair score take a millisecond and count the scores, so a scan is long enough to cancel.
+
+    @param monkeypatch (Any): the pytest monkeypatch fixture.
+    @return (list[int]): one entry per scored pair.
+    """
+    scored = []
+    score = DefaultResolver.score
+
+    def slow(self, candidate, ent):
+        scored.append(1)
+        time.sleep(0.001)
+        return score(self, candidate, ent)
+
+    monkeypatch.setattr(DefaultResolver, "score", slow)
+    return scored
+
+
+def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkeypatch):
+    scored = _slow_scores(monkeypatch)
+    g = fresh_graph("dupes_cancel", resolver="exact")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"Person {i} Example"} for i in range(80)]}))
+
+    async def cancel_then_call():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(g.maintenance.duplicate_entities(), 0.2)
+        started = time.monotonic()
+        assert await g.maintenance.duplicate_entities(type="Place") == []
+        waited = time.monotonic() - started
+        stopped_at = len(scored)
+        await asyncio.sleep(0.2)
+        return waited, stopped_at, len(scored)
+
+    waited, stopped_at, later = run(cancel_then_call())
+    assert waited < 1
+    assert later - stopped_at <= 1 and stopped_at < 3160 / 2
+
+
+def test_a_scoring_error_reaches_the_caller(monkeypatch):
+    def broken(self, candidate, ent):
+        raise RuntimeError("scorer broke")
+
+    monkeypatch.setattr(DefaultResolver, "score", broken)
+    with pytest.raises(RuntimeError, match="scorer broke"):
+        run(_graph().maintenance.duplicate_entities())
+
+
+def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
+    script = textwrap.dedent(
+        """
+        import asyncio, sys, time
+        from selfgraph import KuzuStore, SelfGraph
+        from selfgraph.resolution import DefaultResolver
+
+        score = DefaultResolver.score
+        DefaultResolver.score = lambda self, a, b: (time.sleep(0.001), score(self, a, b))[1]
+
+        async def main():
+            g = SelfGraph(store=KuzuStore(sys.argv[1]), resolver="exact")
+            await g.insert.facts({"entities": [{"type": "Person", "name": f"P {i} X"} for i in range(150)]})
+            asyncio.get_running_loop().create_task(g.maintenance.duplicate_entities())
+            await asyncio.sleep(0.3)
+
+        asyncio.run(main())
+        """
+    )
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-c", script, str(tmp_path / "g.kuzu")], timeout=60, check=False)
+    assert done.returncode == 0
+    assert time.monotonic() - started < 8
 
 
 def test_cli_duplicate_entities(capsys):

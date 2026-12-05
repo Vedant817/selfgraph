@@ -118,7 +118,7 @@ export interface Tool {
   name: string;
   description: string;
   input: Shape;
-  run(graph: SelfGraph, args: Record<string, unknown>): Promise<unknown>;
+  run(graph: SelfGraph, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   standalone?(args: Record<string, unknown>): Promise<unknown>;
 }
 
@@ -126,7 +126,7 @@ interface ToolSpec<S extends Shape> {
   name: string;
   description: string;
   input: S;
-  run(graph: SelfGraph, args: z.output<z.ZodObject<S>>): Promise<unknown>;
+  run(graph: SelfGraph, args: z.output<z.ZodObject<S>>, signal?: AbortSignal): Promise<unknown>;
 }
 
 const str = z.string();
@@ -159,7 +159,7 @@ function time<T extends null | undefined>(value: string | T, field: string): Dat
 
 const tool = <S extends Shape>(spec: ToolSpec<S>): Tool => ({
   ...spec,
-  run: (graph, args) => spec.run(graph, args as z.output<z.ZodObject<S>>),
+  run: (graph, args, signal) => spec.run(graph, args as z.output<z.ZodObject<S>>, signal),
 });
 
 /**
@@ -1148,12 +1148,13 @@ export const TOOLS: Tool[] = [
       limit: z.number().int().min(1).default(100),
       max_comparisons: z.number().int().min(1).nullable().default(DUPLICATE_SCAN_PAIRS),
     },
-    run: (g, a) =>
+    run: (g, a, signal) =>
       g.maintenance.duplicateEntities({
         type: a.type,
         threshold: a.threshold,
         limit: a.limit,
         max_comparisons: a.max_comparisons,
+        signal,
       }),
   }),
 ];
@@ -1253,6 +1254,7 @@ function withWarningHints(result: unknown, hinted: Set<string>): unknown {
  * @param args (Record<string, unknown>): the arguments.
  * @param hinted (Set<string>): the codes the session has seen; a new set makes the call its own session.
  * @param tools (readonly Tool[]): the tools a name may resolve to.
+ * @param signal (AbortSignal | undefined): aborts when the client cancels the request.
  * @return ({ result: unknown; isError: boolean }): the JSON-ready result, and whether it is an error.
  */
 export async function callTool(
@@ -1260,6 +1262,7 @@ export async function callTool(
   args: Record<string, unknown> = {},
   hinted: Set<string> = new Set(),
   tools: readonly Tool[] = TOOLS,
+  signal?: AbortSignal,
 ): Promise<{ result: unknown; isError: boolean }> {
   const t = typeof target === "string" ? tools.find((tool) => tool.name === target) : target;
   try {
@@ -1272,7 +1275,7 @@ export async function callTool(
     if (!parsed.success) throw validationError("invalid arguments", parsed.error, args);
     return {
       result: withWarningHints(
-        toJsonable(await (t.standalone ? t.standalone(parsed.data) : t.run(await graph.get(), parsed.data))),
+        toJsonable(await (t.standalone ? t.standalone(parsed.data) : t.run(await graph.get(), parsed.data, signal))),
         hinted,
       ),
       isError: false,
@@ -1361,11 +1364,16 @@ interface CallToolRequest {
 }
 
 interface McpServerLike {
-  server: { setRequestHandler(schema: unknown, handler: (request: CallToolRequest) => Promise<unknown>): void };
+  server: {
+    setRequestHandler(
+      schema: unknown,
+      handler: (request: CallToolRequest, extra: { signal: AbortSignal }) => Promise<unknown>,
+    ): void;
+  };
   registerTool(
     name: string,
     config: { description: string; inputSchema: z.ZodType; annotations: ToolAnnotations },
-    cb: (args: Record<string, unknown>) => Promise<unknown>,
+    cb: (args: Record<string, unknown>, extra: { signal: AbortSignal }) => Promise<unknown>,
   ): unknown;
   connect(transport: unknown): Promise<void>;
   close(): Promise<void>;
@@ -1379,6 +1387,7 @@ interface McpServerLike {
  * @param args (Record<string, unknown>): the arguments.
  * @param hinted (Set<string>): the codes the server's session has seen.
  * @param tools (readonly Tool[]): the tools the server registered.
+ * @param signal (AbortSignal | undefined): aborts when the client cancels the request.
  * @return (Promise<object>): the content, structured content, and error flag.
  */
 async function respond(
@@ -1386,10 +1395,11 @@ async function respond(
   args: Record<string, unknown>,
   hinted: Set<string>,
   tools: readonly Tool[],
+  signal?: AbortSignal,
 ) {
   if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, []);
   const { result, isError } = await evidenceScope.run(serverEvidence.get(hinted)!, () =>
-    callTool(target, args, hinted, tools),
+    callTool(target, args, hinted, tools, signal),
   );
   const content = [{ type: "text", text: JSON.stringify(result, null, 2) }];
   const nullable = !isError && NULLABLE.includes(typeof target === "string" ? target : target.name);
@@ -1427,11 +1437,11 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     server.registerTool(
       t.name,
       { description: t.description, inputSchema: z.looseObject(t.input), annotations: toolAnnotations(t.name) },
-      (args) => respond(t, args, hinted, tools),
+      (args, extra) => respond(t, args, hinted, tools, extra.signal),
     );
   }
-  server.server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest) =>
-    respond(request.params.name, request.params.arguments ?? {}, hinted, tools),
+  server.server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest, extra) =>
+    respond(request.params.name, request.params.arguments ?? {}, hinted, tools, extra.signal),
   );
   return server;
 }

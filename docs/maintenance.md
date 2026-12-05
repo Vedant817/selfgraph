@@ -283,8 +283,12 @@ type for similarity, so that part grows with the square of the largest type's
 size: 1,000 entities of one type are about 500,000 pairs, and 20,000 are about
 200 million. Narrow it with `type` on large graphs, and set `max_comparisons`
 to fail fast instead of running a long scan. The pairs are scored off the event
-loop (a worker thread in Python; in TypeScript the loop yields every 10 ms), so
-other calls on the same process go on during a scan.
+loop (a daemon thread per call in Python; in TypeScript the loop yields every
+10 ms), so other calls on the same process go on during a scan. A cancelled
+call stops scoring at once: in Python, cancel the task (for example with
+`asyncio.wait_for`); in TypeScript, pass `signal`, an `AbortSignal`, and the call
+rejects with the signal's reason. The MCP servers stop a scan when the client
+cancels the request.
 
 ## Scale
 

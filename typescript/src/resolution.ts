@@ -522,15 +522,22 @@ function root(parent: Map<string, string>, eid: string): string {
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
- * @param args ({ type, limit, schema, max_comparisons }): only entities whose type may merge with this cleaned type (null for every type), the most groups to return, the active schema for type compatibility, and the most same-type pairs the similarity pass may compare (null for no bound).
+ * @param args ({ type, limit, schema, max_comparisons }): only entities whose type may merge with this cleaned type (null for every type), the most groups to return, the active schema for type compatibility, the most same-type pairs the similarity pass may compare (null for no bound), and a signal that stops the scoring at the next yield (null for none).
  * @return (DuplicateEntityGroup[]): the groups, highest confidence first, then by id.
  */
 export async function duplicateEntities(
   runner: Runner,
   ns: string,
   resolver: DefaultResolver,
-  args: { type: string | null; limit: number; schema: ParsedSchema | null; max_comparisons: number | null },
+  args: {
+    type: string | null;
+    limit: number;
+    schema: ParsedSchema | null;
+    max_comparisons: number | null;
+    signal: AbortSignal | null;
+  },
 ): Promise<DuplicateEntityGroup[]> {
+  args.signal?.throwIfAborted();
   const wanted = args.type === null ? null : compatibleTypes(args.type, args.schema);
   const buckets = new Map<string, Entity[]>();
   const pages = ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
@@ -569,6 +576,7 @@ export async function duplicateEntities(
       for (const b of bucket.slice(i + 1)) {
         if (Date.now() - slice >= SCORE_SLICE_MS) {
           await sleep(0);
+          args.signal?.throwIfAborted();
           slice = Date.now();
         }
         if (!typed) {

@@ -106,6 +106,38 @@ function suite(spec: StoreSpec) {
     expect(ticks).toBeGreaterThan(5);
   });
 
+  it("stops a scan when its signal aborts, and the next call does not wait", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts({ entities: Array.from({ length: 80 }, (_, i) => ({ type: "Person", name: `Person ${i}` })) });
+    const score = DefaultResolver.prototype.score;
+    let scored = 0;
+    const slow = vi.spyOn(DefaultResolver.prototype, "score").mockImplementation(function (
+      this: DefaultResolver,
+      a,
+      b,
+    ) {
+      scored++;
+      const until = Date.now() + 1;
+      while (Date.now() < until);
+      return score.call(this, a, b);
+    });
+    try {
+      const abort = new AbortController();
+      const scan = g.maintenance.duplicateEntities({ signal: abort.signal }).catch((e: unknown) => e);
+      setTimeout(() => abort.abort(), 100);
+      expect(await scan).toMatchObject({ name: "AbortError" });
+      const stoppedAt = scored;
+      const started = Date.now();
+      expect(await g.maintenance.duplicateEntities({ type: "Place" })).toEqual([]);
+      expect(Date.now() - started).toBeLessThan(1000);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(scored).toBe(stoppedAt);
+      expect(stoppedAt).toBeLessThan(3160 / 2);
+    } finally {
+      slow.mockRestore();
+    }
+  });
+
   it("follows schema type compatibility and feeds entities.merge", async () => {
     const schema = { entities: [{ name: "Org" }, { name: "Company", parent: "Org" }, { name: "Person" }] };
     const g = open({ schema, resolver: "exact" });
@@ -170,6 +202,9 @@ it("serves maintenance_duplicate_entities as a read-only MCP tool", async () => 
   expect(bounded.isError).toBe(true);
   expect(bounded.result).toMatchObject({ code: "scan_too_large", field: "max_comparisons" });
   expect((await callTool("maintenance_duplicate_entities", { max_comparisons: null })).result).toHaveLength(2);
+  const aborted = await callTool("maintenance_duplicate_entities", {}, new Set(), undefined, AbortSignal.abort());
+  expect(aborted.isError).toBe(true);
+  expect(JSON.stringify(aborted.result)).toContain("aborted");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];

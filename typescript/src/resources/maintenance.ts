@@ -81,6 +81,7 @@ export interface DuplicateEntitiesOptions {
   threshold?: number;
   limit?: number;
   max_comparisons?: number | null;
+  signal?: AbortSignal;
 }
 
 const DEDUPE_RELATIONS_KEYS = keysOf<DedupeRelationsOptions>({ dry_run: true });
@@ -90,6 +91,7 @@ const DUPLICATE_ENTITIES_KEYS = keysOf<DuplicateEntitiesOptions>({
   threshold: true,
   limit: true,
   max_comparisons: true,
+  signal: true,
 });
 const SKEW_MS = 60_000;
 const UNSCORED = `no items have a relevance score yet; ${DECAY_HINT}`;
@@ -366,7 +368,7 @@ export class Maintenance extends Resource {
    *
    * A pair is reported when its types are compatible and a fuzzy DefaultResolver with this threshold would merge them: a shared external id, a folded name or alias match, or a similar name that distinctNames keeps together. A group is a connected set of pairs with the confidence and reason of its strongest pair. The similarity pass compares every pair of entities of the same type, so its time grows with the square of the largest type's size; max_comparisons fails the call with scan_too_large before that pass when it would compare more pairs.
    *
-   * @param options (DuplicateEntitiesOptions): type, only entities of this type and the types it may merge with, ignoring letter case; threshold, the name similarity a similarity pair needs, in (0, 1], default 0.92; limit, the most groups to return, default 100; max_comparisons, the most same-type pairs the similarity pass may compare, at least 1, default null for no bound.
+   * @param options (DuplicateEntitiesOptions): type, only entities of this type and the types it may merge with, ignoring letter case; threshold, the name similarity a similarity pair needs, in (0, 1], default 0.92; limit, the most groups to return, default 100; max_comparisons, the most same-type pairs the similarity pass may compare, at least 1, default null for no bound; signal, an AbortSignal that stops the scoring at its next yield and rejects with the signal's reason.
    * @return (DuplicateEntityGroup[]): each group's entity ids in id order, reason, and confidence; highest confidence first, then by id.
    */
   async duplicateEntities(options: DuplicateEntitiesOptions = {}): Promise<DuplicateEntityGroup[]> {
@@ -391,6 +393,7 @@ export class Maintenance extends Resource {
         limit,
         schema,
         max_comparisons: maxComparisons,
+        signal: options.signal ?? null,
       }),
     );
   }
