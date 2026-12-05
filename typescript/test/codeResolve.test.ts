@@ -182,9 +182,11 @@ describe.skipIf(!available("cpp") || !available("c"))("C++ call resolution", () 
     const lines = await resolved(g);
     expect(lines.filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual([
       "CALLS function:src/main.cc:run function:src/table.cc:store.tablename scope",
+      "CALLS function:src/main.cc:run function:store/util.h:clamp scope",
       "CALLS function:src/main.cc:run method:src/table.cc:store.table.add member",
       "CALLS function:src/main.cc:run method:src/table.cc:store.table.count member",
       "CALLS method:src/table.cc:store.table.add method:src/table.cc:store.table.rep.weight member",
+      "CALLS method:src/table.cc:store.table.count function:store/util.h:clamp scope",
     ]);
     expect(lines).toContain("IMPORTS file:src/main.cc file:store/api.h path");
   });

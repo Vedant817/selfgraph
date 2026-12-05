@@ -648,6 +648,25 @@ class Resolver {
   }
 
   /**
+   * Find a namespace member by its dotted path in a file or the files it includes, a global in a C header too.
+   *
+   * @param f (File): the file the name is used in.
+   * @param key (string): the dotted namespace path and name.
+   * @return (Sym | null): the declaration, or null.
+   */
+  near(f: File, key: string): Sym | null {
+    for (const other of [f, ...this.reachable(f)]) {
+      const hit = other.r.namespaces
+        ? (other.spaces.get(key) ?? null)
+        : key.includes(".")
+          ? null
+          : this.topSym(other, key);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
+  /**
    * Find a namespace member by its dotted path: in the file, the files it includes, then the one other file that
    * declares it visibly.
    *
@@ -656,10 +675,8 @@ class Resolver {
    * @return (Sym | null): the declaration, or null when none or several other files declare it.
    */
   space(f: File, key: string): Sym | null {
-    for (const other of [f, ...this.reachable(f)]) {
-      const hit = other.spaces.get(key);
-      if (hit !== undefined) return hit;
-    }
+    const hit = this.near(f, key);
+    if (hit !== null) return hit;
     const found = this.files
       .filter(
         (o) => o !== f && o.root === f.root && o.r === f.r && o.spaces.has(key) && !this.hidden(o.spaces.get(key)!),
@@ -808,7 +825,12 @@ class Resolver {
   packageOf(f: File, name: string, offset: number): Sym | null {
     if (f.r.namespaces) {
       const held = this.namespaces(f, offset);
-      for (const key of [...held.map((space) => `${space}.${name}`), name]) {
+      const keys = [...held.map((space) => `${space}.${name}`), name];
+      for (const key of keys) {
+        const hit = this.near(f, key);
+        if (hit !== null) return hit;
+      }
+      for (const key of keys) {
         const hit = this.space(f, key);
         if (hit !== null) return hit;
       }

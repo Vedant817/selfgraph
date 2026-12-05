@@ -479,6 +479,22 @@ class _Resolver:
         """
         return sym.local or sym.decl.signature.startswith("static ")
 
+    def _near(self, f: _File, key: str) -> _Sym | None:
+        """Find a namespace member by its dotted path in a file or the files it includes, a global in a C header too.
+
+        @param f (_File): the file the name is used in.
+        @param key (str): the dotted namespace path and name.
+        @return (_Sym | None): the declaration, or None.
+        """
+        for other in [f, *self._reachable(f)]:
+            if other.r.get("namespaces"):
+                hit = other.spaces.get(key)
+            else:
+                hit = self._top_sym(other, key) if "." not in key else None
+            if hit is not None:
+                return hit
+        return None
+
     def _space(self, f: _File, key: str) -> _Sym | None:
         """Find a namespace member by its dotted path: in the file, the files it includes, then the one other file that
         declares it visibly.
@@ -487,10 +503,9 @@ class _Resolver:
         @param key (str): the dotted namespace path and name.
         @return (_Sym | None): the declaration, or None when none or several other files declare it.
         """
-        for other in [f, *self._reachable(f)]:
-            hit = other.spaces.get(key)
-            if hit is not None:
-                return hit
+        hit = self._near(f, key)
+        if hit is not None:
+            return hit
         found = [
             o.spaces[key]
             for o in self.files
@@ -631,7 +646,12 @@ class _Resolver:
         """
         if f.r.get("namespaces"):
             held = self._namespaces(f, offset)
-            for key in [*(space + "." + name for space in held), name]:
+            keys = [*(space + "." + name for space in held), name]
+            for key in keys:
+                hit = self._near(f, key)
+                if hit is not None:
+                    return hit
+            for key in keys:
                 hit = self._space(f, key)
                 if hit is not None:
                     return hit

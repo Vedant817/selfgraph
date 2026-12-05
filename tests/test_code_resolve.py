@@ -515,9 +515,11 @@ def test_cpp_headers_macros_and_out_of_line_members_resolve_through_their_namesp
     assert {f.path: f.language for f in result.files}["store/api.h"] == "cpp"
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "CALLS function:src/main.cc:run function:src/table.cc:store.tablename scope",
+        "CALLS function:src/main.cc:run function:store/util.h:clamp scope",
         "CALLS function:src/main.cc:run method:src/table.cc:store.table.add member",
         "CALLS function:src/main.cc:run method:src/table.cc:store.table.count member",
         "CALLS method:src/table.cc:store.table.add method:src/table.cc:store.table.rep.weight member",
+        "CALLS method:src/table.cc:store.table.count function:store/util.h:clamp scope",
     }
     assert "IMPORTS file:src/main.cc file:store/api.h path" in resolved(g)
 
