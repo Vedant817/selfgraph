@@ -22,7 +22,8 @@ cited sentences with the numbers or capitalized names their records lack. No LLM
 `check-citations ANSWER_FILE --evidence FILE`; MCP: `retrieve` `numbered`, `check_citations`.
 
 `strategy` is `"bfs"`, `"dfs"`, or `"ppr"` (personalized PageRank). `depth` is hops from each seed, `k` the
-max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. `as_of` (a
+max seeds, and `max_nodes` caps the subgraph; `budget_tokens` trims only `result.context`. MCP `retrieve` leaves out
+`subgraph` unless `include_subgraph` is true, so its result follows `budget_tokens`. `as_of` (a
 datetime, ISO 8601 text, or a relative time such as `7d`; no offset means UTC) reads the graph as it was at
 that valid time (`event_time`, else write time). Seeding scores every entity in two id-ordered passes, so its
 cost grows linearly with the graph. `rerank="lexical"` (or `"embeddings"` with an `embedder=`) reorders the

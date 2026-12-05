@@ -18,6 +18,7 @@ import {
   runStdio,
   TOOLS,
 } from "../src/mcp.js";
+import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
 import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, tempKuzu, uniqueNs } from "./helpers.js";
 
 const BYPASSES = [
@@ -185,6 +186,38 @@ it("graph_diff returns stored changes and validates the window", async () => {
   );
   expect(timeline.events.map((e) => [e.change, e.record.id])).toEqual([["entity_created", "tool:anvil"]]);
   expect(Object.keys(timeline).sort()).toEqual(["events", "limitations", "next_cursor", "since", "until"]);
+});
+
+it("retrieve sends context and seed ids, and the subgraph only on request", async () => {
+  await configure({ namespace: "mcp_retrieve_size" });
+  await mcpOk("insert_facts", { facts: A_KNOWS_B });
+  const args = { query: "A", budget_tokens: 50 };
+  const lean = await mcpOk<Record<string, unknown>>("retrieve", args);
+  const full = await mcpOk<{
+    seeds: { id: string; score: number }[];
+    subgraph: { relations: { id: string }[] };
+    context_records: unknown[];
+  }>("retrieve", { ...args, include_subgraph: true });
+  expect(Object.keys(lean)).toEqual(["reason", "query", "strategy", "seeds", "context", "tiers", "hubs"]);
+  const { subgraph: _subgraph, context_records: _records, ...rest } = full;
+  expect(lean).toEqual({ ...rest, seeds: full.seeds.map(({ id, score }) => ({ id, score })) });
+  expect(full.subgraph.relations.map((r) => r.id)).toEqual(["relation:ab"]);
+});
+
+it("graph_diff pages by default", async () => {
+  await configure({ namespace: "mcp_diff_page" });
+  const people = Array.from({ length: DEFAULT_PAGE_LIMIT + 5 }, (_, i) => ({ type: "Person", name: `P${i}` }));
+  await mcpOk("insert_facts", { facts: { entities: people } });
+  type Page = { entities_created: unknown[]; next_cursor: string | null };
+  let first: Page | undefined;
+  for (const args of [{ since: "2000-01-01" }, { since: "2000-01-01", limit: null }]) {
+    first = await mcpOk<Page>("graph_diff", args);
+    expect(first.entities_created).toHaveLength(DEFAULT_PAGE_LIMIT);
+    expect(first.next_cursor).toBeTruthy();
+  }
+  const rest = await mcpOk<Page>("graph_diff", { since: "2000-01-01", cursor: first!.next_cursor });
+  expect(rest.entities_created).toHaveLength(5);
+  expect(rest.next_cursor).toBeNull();
 });
 
 describe("MCP run_cypher guard", () => {

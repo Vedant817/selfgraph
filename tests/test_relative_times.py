@@ -141,7 +141,9 @@ def test_mcp_time_arguments_take_relative_times():
         d = run(srv.graph_diff("7d", "1d"))
         assert from_iso(d["until"]) - from_iso(d["since"]) == timedelta(days=6)
         rel = run(srv.create_relation("person:ann", "WORKS_AT", "company:acme", event_time="3d"))
-        assert [r["id"] for r in run(srv.retrieve("Ann", as_of="1d"))["subgraph"]["relations"]] == [rel["id"]]
+        assert [
+            r["id"] for r in run(srv.retrieve("Ann", as_of="1d", include_subgraph=True))["subgraph"]["relations"]
+        ] == [rel["id"]]
         assert run(srv.neighbors("person:ann", known_at="1d"))["relations"] == []
         with pytest.raises(ValidationError, match="^invalid as_of: '7D' .* or a relative time \\(e.g. 7d\\)$"):
             run(srv.retrieve("Ann", as_of="7D"))
