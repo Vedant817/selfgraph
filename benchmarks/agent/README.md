@@ -72,8 +72,10 @@ Documents go one at a time so a later fact supersedes an earlier one in date
 order.
 
 The MCP server holds one graph per process (`configure` and `close` act on a
-module-wide graph), so the conditions run in phases: `baseline`, then `graph`
-(build, ask, close), then `extracted` (extract, ask, close). Questions within a
+module-wide graph), so the conditions run in phases: `extracted` first
+(extract, ask, close), so an extraction failure stops the run before any agent
+call, then the others in `--conditions` order, `graph` as build, ask, close.
+The results file still lists runs in `--conditions` order. Questions within a
 phase still run concurrently. Wall time is comparable between conditions, but
 the phases do not share a rate limit window.
 
