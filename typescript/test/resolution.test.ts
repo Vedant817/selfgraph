@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 
 import {
@@ -20,12 +20,14 @@ import {
 } from "../src/index.js";
 import { pySplitLines } from "../src/internal/py.js";
 import { nameSimilarity } from "../src/resolution.js";
+import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
 import { surrogateKey } from "../src/stores/hydradb.js";
 import { forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec, storedEntity, worksAt } from "./helpers.js";
 
 const IBM = entityId("Company", "International Business Machines");
 const BIG_BLUE = entityId("Company", "Big Blue");
 const ADA = entityId("Person", "Ada");
+const CYPHER: Record<string, boolean> = { neo4j: true, memgraph: true, falkordb: true };
 const IBM_SEED = { type: "Company", name: "International Business Machines", external_ids: { ticker: "IBM" } };
 
 type Insert = [entities: object[], relations: object[], source: string, when?: string];
@@ -1914,6 +1916,63 @@ function suite(spec: StoreSpec) {
     };
     await g.insert.facts({ entities: [{ type: "Person", name: "Someone New" }] });
     expect(read).toBe(0);
+  });
+
+  it.runIf(CYPHER[spec.name])("scans no entity pages to resolve on a Cypher store", async () => {
+    const g = open({ resolver: "default" });
+    const people = Array.from({ length: 30 }, (_, i) => ({ type: "Person", name: `Person ${i}` }));
+    await seed(g, ...people, { type: "Person", name: "Robert Smith", aliases: ["Bob Smith"] });
+    let scanned = 0;
+    const real = CypherPrimitives.prototype.matchNodes;
+    const spy = vi.spyOn(CypherPrimitives.prototype, "matchNodes").mockImplementation(async function (
+      this: CypherPrimitives,
+      ns,
+      label,
+      options = {},
+    ) {
+      const rows = await real.call(this, ns, label, options);
+      if (label === "Entity" && !options.any_of) scanned += rows.length;
+      return rows;
+    });
+    try {
+      const { merges } = await g.insert.facts({
+        entities: [
+          { type: "Person", name: "bob smith" },
+          { type: "Person", name: "Someone New" },
+        ],
+      });
+      expect(scanned).toBe(0);
+      expect(merges.map((m) => [m.survivor_id, m.reason])).toEqual([[entityId("Person", "Robert Smith"), "alias"]]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.runIf(CYPHER[spec.name])("keeps _keys on rewrites and resolves entities without them", async () => {
+    const g = open({ resolver: "default" });
+    const robert = entityId("Person", "Robert Smith");
+    await seed(g, IBM_SEED, { type: "Person", name: "Robert Smith", aliases: ["Bob Smith"] });
+    const keys = "MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id RETURN n._keys AS keys";
+    const own = { ns: g.namespace, id: robert } as never;
+    expect((await g.runCypher(keys, own)).rows[0]?.keys).toContain("form:bob smith");
+    expect(await g.store.getNode(g.namespace, "Entity", robert)).not.toHaveProperty("_keys");
+
+    await g.entities.update(robert, { remove_aliases: (await g.entities.get(robert))!.aliases });
+    expect((await g.runCypher(keys, own)).rows[0]?.keys).not.toContain("form:bob smith");
+    expect((await g.insert.facts({ entities: [{ type: "Person", name: "Bob Smith" }] })).merges).toEqual([]);
+
+    await g.store.upsertNode(g.namespace, "Entity", robert, { source_count: 5, aliases: ["Bobby Smith"] });
+    expect((await g.runCypher(keys, own)).rows[0]?.keys).toBeNull();
+    expect((await g.entities.find("Bobby Smith")).map((m) => m.entity.id)).toEqual([robert]);
+    const again = await g.insert.facts({ entities: [{ type: "Person", name: "bobby smith" }] });
+    expect(again.merges.map((m) => [m.survivor_id, m.reason])).toEqual([[robert, "alias"]]);
+
+    const ibm = { ns: g.namespace, id: IBM } as never;
+    await g.runCypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", ibm);
+    const { merges } = await g.insert.facts({
+      entities: [{ type: "Company", name: "IBM Corp", external_ids: { ticker: "IBM" } }],
+    });
+    expect(merges.map((m) => [m.survivor_id, m.reason])).toEqual([[IBM, "external_id"]]);
   });
 
   it("offers a custom resolver only type-compatible candidates and checks its decision", async () => {

@@ -32,12 +32,11 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
-import { matchKeys } from "../resolution.js";
-import { decodeEntity } from "../serde.js";
 import { checkOptions, keysOf } from "../validate.js";
 import {
   AutoCommitStore,
   countsByNs,
+  entityKeys,
   quoteLabel,
   requireIdentifier,
   requireKeys,
@@ -246,20 +245,6 @@ export function kuzuError(exc: unknown, prefix: string): StoreError {
 }
 
 const pk = (ns: string, id: string): string => `${ns}\x00${id}`;
-/**
- * The match keys of a stored entity, none for a document that is not a readable entity.
- *
- * @param props (Props): the entity's encoded properties.
- * @return (Set<string>): its keys, as matchKeys derives them.
- */
-function entityKeys(props: Props): Set<string> {
-  try {
-    const ent = decodeEntity(props);
-    return matchKeys(ent.name, ent.aliases, ent.external_ids);
-  } catch {
-    return new Set();
-  }
-}
 
 /**
  * The [id, properties] pairs of stored rows whose document is valid JSON, so a corrupt row never blocks a backfill.

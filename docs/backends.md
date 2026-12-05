@@ -204,6 +204,12 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
 - Returned nodes and relationships omit SelfGraph's internal `_lock` counter,
   which Neo4j, Memgraph, and FalkorDB keep on locked nodes. `RETURN n._lock`
   still reads it.
+- Neo4j, Memgraph, and FalkorDB also keep an internal `_keys` list on each
+  entity: its folded name, aliases, and external ids, which entity resolution
+  filters on instead of reading every entity. Returned nodes omit it too. An
+  entity written with raw Cypher has no `_keys`, so resolution reads it on
+  every insert until SelfGraph rewrites it; a raw Cypher change to the name,
+  aliases, or external ids of an entity leaves its `_keys` out of date.
 - Kuzu rejects a parameter the statement does not use. Its `json_extract` returns
   JSON text, so a string compares against its quoted form (`'"Person"'`).
 - HydraDB runs a narrow openCypher subset. `RETURN` accepts only `alias.property`
