@@ -134,6 +134,7 @@ const optStr = z.string().nullish();
 const optObj = z.record(z.string(), z.any()).nullish();
 const optList = z.array(z.string()).nullish();
 const limit = z.number().int().default(DEFAULT_PAGE_LIMIT);
+export const DUPLICATE_SCAN_PAIRS = 1_000_000;
 const cursor = z.string().nullish();
 const resolver = z.enum(RESOLVER_MODES).nullish();
 const newestFirst = z.boolean().default(true);
@@ -1137,9 +1138,23 @@ export const TOOLS: Tool[] = [
       "ignoring case, or a similar name at or above threshold (names with different numbers, such as Project 12 and " +
       "Project 13, never pair). Only compatible types pair; type keeps that type and the types it may merge with. " +
       "Returns {entities, reason, confidence} groups, highest confidence first, then by id. Read only: pass two ids " +
-      "of a group to merge_entities to merge them.",
-    input: { type: optStr, threshold: z.number().default(0.92), limit: z.number().int().min(1).default(100) },
-    run: (g, a) => g.maintenance.duplicateEntities({ type: a.type, threshold: a.threshold, limit: a.limit }),
+      "of a group to merge_entities to merge them. Cost: the similarity pass compares every pair of entities of the " +
+      "same type (1,000 entities of one type are about 500,000 pairs), and limit does not reduce that work. When it " +
+      "would compare more than max_comparisons pairs (default 1,000,000; null for no bound) the call fails at once " +
+      "with scan_too_large; pass type to narrow the scan, and ask the user before raising max_comparisons.",
+    input: {
+      type: optStr,
+      threshold: z.number().default(0.92),
+      limit: z.number().int().min(1).default(100),
+      max_comparisons: z.number().int().min(1).nullable().default(DUPLICATE_SCAN_PAIRS),
+    },
+    run: (g, a) =>
+      g.maintenance.duplicateEntities({
+        type: a.type,
+        threshold: a.threshold,
+        limit: a.limit,
+        max_comparisons: a.max_comparisons,
+      }),
   }),
 ];
 

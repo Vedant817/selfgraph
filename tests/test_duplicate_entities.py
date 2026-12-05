@@ -1,9 +1,11 @@
 import importlib.util
+import threading
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run
 
 from selfgraph import ValidationError
+from selfgraph.resolution import DefaultResolver
 
 PEOPLE = [
     {"type": "Person", "name": "Ada Lovelace", "external_ids": {"crm": "1"}},
@@ -73,7 +75,14 @@ def test_duplicate_entities_follows_schema_type_compatibility_and_feeds_merge():
 
 @pytest.mark.parametrize(
     "kwargs, field",
-    [({"threshold": 0}, None), ({"threshold": 1.5}, None), ({"threshold": True}, None), ({"limit": 0}, "limit")],
+    [
+        ({"threshold": 0}, None),
+        ({"threshold": 1.5}, None),
+        ({"threshold": True}, None),
+        ({"limit": 0}, "limit"),
+        ({"max_comparisons": 0}, "max_comparisons"),
+        ({"max_comparisons": 1.5}, "max_comparisons"),
+    ],
 )
 def test_duplicate_entities_validates_threshold_and_limit(kwargs, field):
     g = fresh_graph("dupes")
@@ -82,10 +91,47 @@ def test_duplicate_entities_validates_threshold_and_limit(kwargs, field):
     assert exc.value.field == field
 
 
+def test_duplicate_entities_refuses_a_similarity_pass_over_max_comparisons():
+    g = _graph()
+    full = _groups(g)
+    assert _groups(g, max_comparisons=11) == full
+    with pytest.raises(ValidationError) as exc:
+        run(g.maintenance.duplicate_entities(max_comparisons=10))
+    assert (exc.value.code, exc.value.field) == ("scan_too_large", "max_comparisons")
+    assert str(exc.value) == (
+        "duplicate_entities would compare 11 same-type entity pairs, more than max_comparisons 10; "
+        "the largest type 'Person' has 4 entities"
+    )
+    assert _groups(g, type="Place", max_comparisons=1) == [(NYC, "alias", 0.95)]
+    assert run(fresh_graph("dupes_empty").maintenance.duplicate_entities(max_comparisons=1)) == []
+
+
+def test_duplicate_entities_scores_pairs_off_the_event_loop(monkeypatch):
+    threads = set()
+    score = DefaultResolver.score
+
+    def spy(self, candidate, ent):
+        threads.add(threading.get_ident())
+        return score(self, candidate, ent)
+
+    monkeypatch.setattr(DefaultResolver, "score", spy)
+    g = _graph()
+
+    async def scan():
+        await g.maintenance.duplicate_entities()
+        return threading.get_ident()
+
+    loop_thread = run(scan())
+    assert threads and loop_thread not in threads
+
+
 def test_cli_duplicate_entities(capsys):
     g = _graph()
     out = cli(g, ["maintenance", "duplicate-entities", "--type", "person", "--threshold", "1", "--limit", "5"], capsys)
     assert out == [{"entities": ADA, "reason": "external_id", "confidence": 1.0}]
+    with pytest.raises(ValidationError) as exc:
+        cli(g, ["maintenance", "duplicate-entities", "--max-comparisons", "10"], capsys)
+    assert exc.value.code == "scan_too_large"
 
 
 @pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
@@ -96,3 +142,17 @@ def test_mcp_duplicate_entities_is_read_only():
         assert res == [{"entities": ADA, "reason": "external_id", "confidence": 1.0}]
         tools = {t.name: t.annotations for t in run(srv.build_server().list_tools())}
         assert tools["maintenance_duplicate_entities"].model_dump(by_alias=True)["readOnlyHint"] is True
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
+def test_mcp_duplicate_entities_bounds_the_scan_by_default():
+    with mcp_session("dupesmcp") as srv:
+        tools = {t.name: t for t in run(srv.build_server().list_tools())}
+        tool = tools["maintenance_duplicate_entities"]
+        assert tool.input_schema["properties"]["max_comparisons"]["default"] == 1_000_000
+        assert "scan_too_large" in tool.description
+        run(srv.insert_facts({"entities": PEOPLE}, resolver="exact"))
+        with pytest.raises(ValidationError) as exc:
+            run(srv.maintenance_duplicate_entities(max_comparisons=5))
+        assert exc.value.code == "scan_too_large"
+        assert len(run(srv.maintenance_duplicate_entities(max_comparisons=None))) == 2

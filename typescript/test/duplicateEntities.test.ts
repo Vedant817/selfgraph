@@ -1,9 +1,10 @@
 import { join } from "node:path";
 
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import { DEFAULT_SETTINGS, type DuplicateEntitiesOptions, type SelfGraph, ValidationError } from "../src/index.js";
 import { buildServer, callTool, close, configure } from "../src/mcp.js";
+import { DefaultResolver } from "../src/resolution.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir, tempKuzu } from "./helpers.js";
 
 const PEOPLE = [
@@ -84,12 +85,54 @@ function suite(spec: StoreSpec) {
     [{ threshold: 1.5 }, undefined],
     [{ threshold: true as unknown as number }, undefined],
     [{ limit: 0 }, "limit"],
+    [{ max_comparisons: 0 }, "max_comparisons"],
+    [{ max_comparisons: 1.5 }, "max_comparisons"],
   ])("rejects %j", async (options, field) => {
     const err = await open()
       .maintenance.duplicateEntities(options)
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ValidationError);
     expect((err as { field?: string }).field).toBe(field);
+  });
+
+  it("refuses a similarity pass over max_comparisons", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts(FACTS, { placeholders: true });
+    const full = await groups(g);
+    expect(await groups(g, { max_comparisons: 11 })).toEqual(full);
+    const err = await g.maintenance.duplicateEntities({ max_comparisons: 10 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err).toMatchObject({ code: "scan_too_large", field: "max_comparisons" });
+    expect((err as Error).message).toBe(
+      "duplicate_entities would compare 11 same-type entity pairs, more than max_comparisons 10; " +
+        "the largest type 'Person' has 4 entities",
+    );
+    expect(await groups(g, { type: "Place", max_comparisons: 1 })).toEqual([[NYC, "alias", 0.95]]);
+    expect(await open().maintenance.duplicateEntities({ max_comparisons: 1 })).toEqual([]);
+  });
+
+  it("yields to the event loop while it scores pairs", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts({ entities: Array.from({ length: 30 }, (_, i) => ({ type: "Person", name: `Person ${i}` })) });
+    const score = DefaultResolver.prototype.score;
+    const slow = vi.spyOn(DefaultResolver.prototype, "score").mockImplementation(function (
+      this: DefaultResolver,
+      a,
+      b,
+    ) {
+      const until = Date.now() + 1;
+      while (Date.now() < until);
+      return score.call(this, a, b);
+    });
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 0);
+    try {
+      expect(await g.maintenance.duplicateEntities()).toEqual([]);
+    } finally {
+      clearInterval(timer);
+      slow.mockRestore();
+    }
+    expect(ticks).toBeGreaterThan(5);
   });
 }
 
@@ -111,6 +154,9 @@ it("lists duplicate entities from the CLI", () => {
   expect(insert.code).toBe(0);
   const args = ["maintenance", "duplicate-entities", "--type", "person", "--threshold", "1", "--limit", "5"];
   expect(runCli([...kuzu, ...args], { env }).out).toEqual([{ entities: ADA, reason: "external_id", confidence: 1 }]);
+  const bounded = runCli([...kuzu, "maintenance", "duplicate-entities", "--max-comparisons", "10"], { env });
+  expect(bounded.code).not.toBe(0);
+  expect(bounded.err).toContain("scan_too_large");
 });
 
 it("serves maintenance_duplicate_entities as a read-only MCP tool", async () => {
@@ -118,6 +164,10 @@ it("serves maintenance_duplicate_entities as a read-only MCP tool", async () => 
   expect((await callTool("insert_facts", { facts: { entities: PEOPLE }, resolver: "exact" })).isError).toBe(false);
   const { result } = await callTool("maintenance_duplicate_entities", { type: "Person", limit: 1 });
   expect(result).toEqual([{ entities: ADA, reason: "external_id", confidence: 1 }]);
+  const bounded = await callTool("maintenance_duplicate_entities", { max_comparisons: 5 });
+  expect(bounded.isError).toBe(true);
+  expect(bounded.result).toMatchObject({ code: "scan_too_large", field: "max_comparisons" });
+  expect((await callTool("maintenance_duplicate_entities", { max_comparisons: null })).result).toHaveLength(2);
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
@@ -127,6 +177,10 @@ it("serves maintenance_duplicate_entities as a read-only MCP tool", async () => 
   try {
     const tool = (await client.listTools()).tools.find((t) => t.name === "maintenance_duplicate_entities");
     expect(tool!.annotations).toEqual({ readOnlyHint: true });
+    expect((tool!.inputSchema.properties as Record<string, { default?: unknown }>).max_comparisons!.default).toBe(
+      1_000_000,
+    );
+    expect(tool!.description).toContain("scan_too_large");
   } finally {
     await client.close();
   }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -481,12 +482,20 @@ def _root(parent: dict[str, str], eid: str) -> str:
 
 
 async def duplicate_entities(
-    runner: Any, ns: str, resolver: DefaultResolver, *, type: str | None, limit: int, schema: Schema | None
+    runner: Any,
+    ns: str,
+    resolver: DefaultResolver,
+    *,
+    type: str | None,
+    limit: int,
+    schema: Schema | None,
+    max_comparisons: int | None = None,
 ) -> list[DuplicateEntityGroup]:
     """Group the stored entities a fuzzy default resolver would merge, reading every entity in id order.
 
     Two entities pair when their types are compatible and the resolver scores one against the other; a group is a
-    connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair.
+    connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The
+    pairs are scored in a worker thread, so the event loop keeps serving other calls.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -494,6 +503,8 @@ async def duplicate_entities(
     @param type (str | None): only entities whose type may merge with this cleaned type, or None for every type.
     @param limit (int): the most groups to return.
     @param schema (Schema | None): the active schema, for type compatibility.
+    @param max_comparisons (int | None): the most same-type pairs the similarity pass may compare, or None for no
+        bound.
     @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id.
     """
     wanted = None if type is None else compatible_types(type, schema)
@@ -506,6 +517,31 @@ async def duplicate_entities(
                 continue
             for key in (f"type:{tkey}", *match_keys(ent.name, ent.aliases, ent.external_ids)):
                 buckets.setdefault(key, []).append(ent)
+    if max_comparisons is not None:
+        typed = [bucket for key, bucket in buckets.items() if key.startswith("type:")]
+        pairs = sum(len(bucket) * (len(bucket) - 1) // 2 for bucket in typed)
+        if pairs > max_comparisons:
+            largest = max(typed, key=len)
+            raise ValidationError(
+                f"duplicate_entities would compare {pairs} same-type entity pairs, more than max_comparisons "
+                f"{max_comparisons}; the largest type {largest[0].type!r} has {len(largest)} entities",
+                code="scan_too_large",
+                field="max_comparisons",
+            )
+    return await asyncio.to_thread(_duplicate_groups, buckets, resolver, schema, limit)
+
+
+def _duplicate_groups(
+    buckets: dict[str, list[Entity]], resolver: DefaultResolver, schema: Schema | None, limit: int
+) -> list[DuplicateEntityGroup]:
+    """Score the pairs in each bucket and join the pairs that score into groups.
+
+    @param buckets (dict[str, list[Entity]]): the entities under each type key and match key, in id order.
+    @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
+    @param schema (Schema | None): the active schema, for type compatibility.
+    @param limit (int): the most groups to return.
+    @return (list[DuplicateEntityGroup]): the groups, highest confidence first, then by id.
+    """
     compatible: dict[str, set[str]] = {}
     seen: set[tuple[str, str]] = set()
     parent: dict[str, str] = {}
