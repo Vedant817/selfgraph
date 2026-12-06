@@ -224,44 +224,42 @@ To add a question, add `{"id", "kind", "question", "answer"}` to
 
 ## Results
 
-Fill this in after the first run.
-
 | Field | Value |
 |-------|-------|
-| Date | |
-| SelfGraph version | |
-| Model | |
-| Judge | |
-| Repeats | |
-| Distractors | |
-| Judge and human agreement | |
+| Date | 2026-12-06 |
+| SelfGraph version | 0.2.2 |
+| Model | `openrouter/anthropic/claude-haiku-5.5` |
+| Judge | `openrouter/openai/gpt-5.4-mini` |
+| Repeats | 3 |
+| Distractors | 200 (231 documents) |
+| Judge and human agreement | not audited yet |
 
 | Condition | Runs | Accuracy | 95% CI | Correct | Partial | Wrong | Mean s | p95 s | Input tokens | Output tokens | Cost (USD) | Tool calls |
 |-----------|------|----------|--------|---------|---------|-------|--------|-------|--------------|---------------|------------|------------|
-| `baseline` | | | | | | | | | | | | |
-| `graph` | | | | | | | | | | | | |
-| `extracted` | | | | | | | | | | | | |
+| `baseline` | 114 | 0.95 | [0.88, 1.00] | 108 | 4 | 2 | 7.45 | 14.38 | 1812834 | 130286 | 0.2464 | 757 |
+| `graph` | 114 | 0.97 | [0.93, 1.00] | 111 | 2 | 1 | 8.28 | 15.01 | 7345455 | 145926 | 0.8075 | 873 |
+| `extracted` | 114 | 0.93 | [0.86, 0.98] | 106 | 7 | 1 | 9.03 | 17.91 | 7923596 | 154342 | 0.8695 | 907 |
 
 | Extraction | Value |
 |------------|-------|
-| Extract model | |
-| Seconds | |
-| Warnings | |
-| Entity recall | |
-| Relation precision | |
-| Relation recall | |
+| Extract model | `openrouter/anthropic/claude-haiku-5.5` |
+| Seconds | 452.92 |
+| Warnings | 609 |
+| Entity recall | 1.00 |
+| Relation precision | 0.84 |
+| Relation recall | 0.90 |
 
 | Kind | `baseline` | `graph` | `extracted` |
 |------|------------|---------|-------------|
-| lookup | | | |
-| multi_hop | | | |
-| connection | | | |
-| impact | | | |
-| temporal | | | |
-| aggregation | | | |
-| unanswerable | | | |
+| lookup | 1.00 | 1.00 | 1.00 |
+| multi_hop | 1.00 | 1.00 | 1.00 |
+| connection | 0.93 | 0.93 | 0.93 |
+| impact | 0.67 | 0.87 | 0.60 |
+| temporal | 1.00 | 1.00 | 1.00 |
+| aggregation | 1.00 | 1.00 | 0.93 |
+| unanswerable | 1.00 | 1.00 | 1.00 |
 
 | Versus `baseline` | Questions | Better | Worse | Tied | Accuracy difference | 95% CI |
 |-------------------|-----------|--------|-------|------|---------------------|--------|
-| `graph` | | | | | | |
-| `extracted` | | | | | | |
+| `graph` | 38 | 3 | 1 | 34 | 0.03 | [-0.02, 0.09] |
+| `extracted` | 38 | 2 | 3 | 33 | -0.02 | [-0.06, 0.03] |
