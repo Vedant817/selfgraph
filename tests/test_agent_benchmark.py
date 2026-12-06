@@ -1,14 +1,18 @@
 import asyncio
 import importlib
 import json
+import re
 from pathlib import Path
 
 import pytest
+from helpers import FakeLLM
 
 pytest.importorskip("kuzu")
 pytest.importorskip("mcp")
 
 import selfgraph.mcp.server as srv  # noqa: E402
+import selfgraph.runtime  # noqa: E402
+from selfgraph.extraction.extractor import EntitiesOut, RelationsOut  # noqa: E402
 
 BENCH = Path(__file__).resolve().parents[1] / "benchmarks" / "agent"
 GRAPH_LOOKUPS = {
@@ -40,6 +44,103 @@ def test_agent_benchmark_dataset_is_consistent(monkeypatch):
     assert all(r["event_time"] >= dates[r["evidence"][0]["source_id"]] for r in facts["relations"])
 
 
+UNANSWERABLE_TERMS = (
+    "velloran",
+    "revenue",
+    "mobile",
+    "language",
+    "written in",
+    "inc-",
+    "employee",
+    "headcount",
+    "staff",
+)
+
+
+def result_documents(path):
+    return json.loads(path.read_text(encoding="utf-8"))["documents"]
+
+
+def _reserved():
+    facts = json.loads((BENCH / "data" / "facts.json").read_text(encoding="utf-8"))
+    return facts, {name for e in facts["entities"] for name in [e["name"], *e.get("aliases", [])]}
+
+
+def test_agent_benchmark_distractors_are_seeded_disjoint_and_consistent(monkeypatch):
+    harness = _bench(monkeypatch, "harness")
+    distractors = importlib.import_module("distractors")
+    facts, reserved = _reserved()
+    schema = json.loads((BENCH / "data" / "schema.json").read_text(encoding="utf-8"))
+    docs, extra = distractors.generate(200, reserved)
+
+    assert (docs, extra) == distractors.generate(200, reserved) and docs != distractors.generate(200, reserved, 7)[0]
+    assert len(docs) == 200 and len({d for d, _ in docs}) == 200
+    names = [e["name"] for e in extra["entities"]]
+    assert len(names) == len(set(names)) == len({e["id"] for e in extra["entities"]})
+    held = {t for name in reserved for t in distractors._tokens(name)}
+    assert not {t for name in names for t in distractors._tokens(name)} & held
+    corpus = "\n".join(text for _, text in docs).lower()
+    assert not [n for n in reserved if re.search(rf"\b{re.escape(n.lower())}\b", corpus)]
+    assert not [term for term in UNANSWERABLE_TERMS if term in corpus]
+
+    texts = {d: harness.document(d, text) for d, text in docs}
+    assert all(t.title and "2025-01-06" <= t.date <= "2025-08-29" and t.text.startswith("# ") for t in texts.values())
+    by_id = {e["id"]: e for e in extra["entities"]}
+    original = {e["id"] for e in facts["entities"]}
+    types = {e["name"] for e in schema["entities"]}
+    allowed = {(r["type"], f, t) for r in schema["relations"] for f in r["from"]["types"] for t in r["to"]["types"]}
+    for r in extra["relations"]:
+        source = texts[r["evidence"][0]["source_id"]]
+        ends = (by_id[r["from_entity"]], by_id[r["to_entity"]])
+        assert all(e["name"] in source.text for e in ends) and r["event_time"] >= source.date
+        assert (r["type"], ends[0]["type"], ends[1]["type"]) in allowed and not original & {e["id"] for e in ends}
+    assert {e["type"] for e in extra["entities"]} == types
+    moved = [r["from_entity"] for r in extra["relations"] if r["type"] == "MEMBER_OF"]
+    assert len(moved) > len(set(moved))
+
+    few, few_facts = distractors.generate(23, reserved)
+    assert [d for d, _ in few] == [d for d, _ in docs[:23]]
+    cited = {k for r in few_facts["relations"] for k in (r["from_entity"], r["to_entity"])}
+    assert cited == {e["id"] for e in few_facts["entities"]}
+    assert {r["evidence"][0]["source_id"] for r in few_facts["relations"]} == {d for d, _ in few}
+
+
+def test_agent_benchmark_adds_distractors_to_every_condition(tmp_path, monkeypatch):
+    harness = _bench(monkeypatch, "harness")
+    facts, reserved = _reserved()
+    extra_docs, extra = importlib.import_module("distractors").generate(20, reserved)
+    reader = FakeLLM()
+    monkeypatch.setattr(selfgraph.runtime, "_build_llm", lambda s: reader if s.llm_model else None)
+    options = harness.Options("fake/agent", "fake/judge", questions=1, repeats=1, distractors=20)
+    setup = asyncio.run(harness.prepare(options))
+
+    class Unsure:
+        async def complete(self, model, messages, tools):
+            reply = '{"verdict": "correct", "reason": "ok"}' if model == "fake/judge" else "I could not find it."
+            return harness.Reply(reply, [])
+
+    result = asyncio.run(harness.run_benchmark(setup, options, Unsure()))
+
+    assert result["documents"] == 51 and [d.id for d in setup.documents[31:]] == [d for d, _ in extra_docs]
+    assert result["graph"]["counts"]["entities"] == len(facts["entities"]) + len(extra["entities"])
+    assert result["extracted"]["counts"]["sources"] == 51
+    assert result["extracted"]["fidelity"]["gold_entities"] == len(facts["entities"]) + len(extra["entities"])
+    prompts = [user for name, _, user in reader.calls if name == "_EntitiesOut"]
+    assert all(any(text.splitlines()[0] in user for user in prompts) for _, text in extra_docs)
+    assert all(harness.GROUP_PROMPT in p for p in setup.prompts.values())
+    assert (
+        harness.GROUP_PROMPT
+        not in asyncio.run(harness.prepare(harness.Options("a", "b", distractors=0))).prompts["baseline"]
+    )
+
+    tools = harness.DocumentTools([harness.document(f"d{i:03d}", f"# T{i}\nDate: 2025-01-06\n") for i in range(255)])
+    pages = [json.loads(asyncio.run(tools.call("list_documents", {"offset": o}))) for o in (0, 100, 200)]
+    assert [len(p["documents"]) for p in pages] == [100, 100, 55] and pages[1]["documents"][0]["id"] == "d100"
+    assert [(p["total"], p["next_offset"]) for p in pages] == [(255, 100), (255, 200), (255, None)]
+    with pytest.raises(ValueError, match="offset"):
+        asyncio.run(tools.call("list_documents", {"offset": -1}))
+
+
 class ScriptedModel:
     def __init__(self, harness):
         """A chat client that plays a fixed tool-calling script per condition and grades by containment.
@@ -48,6 +149,7 @@ class ScriptedModel:
         """
         self.h = harness
         self.offered = {}
+        self.systems = []
 
     def _reply(self, content=None, call=None, step=0, tokens=(100, 10)):
         calls = [self.h.ToolCall(f"call-{step}", call[0], json.dumps(call[1]))] if call else []
@@ -65,6 +167,7 @@ class ScriptedModel:
             return self._grade(messages)
         names = [t["function"]["name"] for t in tools]
         condition = "graph" if "retrieve" in names else "baseline"
+        self.systems.append(messages[0]["content"])
         self.offered[condition] = names
         question = messages[1]["content"]
         results = [m["content"] for m in messages if m["role"] == "tool"]
@@ -128,20 +231,58 @@ def test_agent_benchmark_estimate_stops_before_any_model_call(tmp_path, monkeypa
     assert output_tokens(out) == 3 * once
 
 
-def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch, capsys):
+BOGUS = ("Harbor", "DEPENDS_ON", "Keyring")
+
+
+def gold_reader(harness):
+    """A fake extraction LLM that reads each document's gold facts back, except REPORTS_TO, plus one wrong relation.
+
+    @param harness (Any): the benchmark harness module, for the documents.
+    @return (FakeLLM): the fake LLM.
+    """
+    facts = json.loads((BENCH / "data" / "facts.json").read_text(encoding="utf-8"))
+    by_id = {e["id"]: e for e in facts["entities"]}
+    titles = {"\n".join(d.text.splitlines()[:2]): d.id for d in harness.load_documents()}
+
+    def stated(user):
+        source = next(doc for title, doc in titles.items() if title in user)
+        kept = [r for r in facts["relations"] if r["evidence"][0]["source_id"] == source and r["type"] != "REPORTS_TO"]
+        return [(by_id[r["from_entity"]]["name"], r["type"], by_id[r["to_entity"]]["name"]) for r in kept] + [BOGUS]
+
+    def entities(system, user):
+        named = {n for triple in stated(user) for n in (triple[0], triple[2])}
+        found = [e for e in facts["entities"] if e["name"] in user or e["name"] in named]
+        return EntitiesOut(
+            entities=[{"type": e["type"], "name": e["name"], "aliases": e.get("aliases")} for e in found]
+        )
+
+    def relations(system, user):
+        return RelationsOut(relations=[{"from_name": a, "type": t, "to_name": b} for a, t, b in stated(user)])
+
+    return FakeLLM({"_EntitiesOut": entities, "_RelationsOut": relations})
+
+
+def test_agent_benchmark_runs_every_condition_and_reports(tmp_path, monkeypatch, capsys):
     bench = _bench(monkeypatch, "run")
-    model = ScriptedModel(importlib.import_module("harness"))
+    harness = importlib.import_module("harness")
+    model = ScriptedModel(harness)
+    reader, models = gold_reader(harness), []
+    monkeypatch.setattr(
+        selfgraph.runtime, "_build_llm", lambda s: models.append(s.llm_model) or (reader if s.llm_model else None)
+    )
     argv = ["--model", "fake/agent", "--judge", "fake/judge", "--questions", "2", "--results", str(tmp_path)]
-    argv += ["--price", "1,10", "--judge-price", "2,20", "--audit", "4"]
+    argv += ["--price", "1,10", "--judge-price", "2,20", "--audit", "4", "--distractors", "0"]
 
     assert bench.main(argv, client=model) == 0
 
     [path] = tmp_path.glob("*.json")
+    assert result_documents(path) == 31 and "other companies" not in model.systems[0]
     [audit] = tmp_path.glob("*-audit.md")
     assert audit.name == path.stem + "-audit.md"
     rows = [line for line in audit.read_text(encoding="utf-8").splitlines() if line.startswith("| ") and "#" in line]
     assert len(rows) == 4 and all(row.endswith("| |") for row in rows)
     result = json.loads(path.read_text(encoding="utf-8"))
+    assert list(dict.fromkeys(r["condition"] for r in result["runs"])) == ["baseline", "graph", "extracted"]
     facts = json.loads((BENCH / "data" / "facts.json").read_text(encoding="utf-8"))
     assert result["graph"]["counts"]["entities"] == len(facts["entities"])
     tools = result["graph"]["tools"]
@@ -151,6 +292,23 @@ def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch,
     graph_runs = [r for r in result["runs"] if r["condition"] == "graph"]
     assert [r["answer"] for r in graph_runs] == ["Payments"] * 3 + ["Ines Duarte"] * 3
     assert [r["attempt"] for r in graph_runs] == [1, 2, 3, 1, 2, 3]
+    extracted_runs = [r for r in result["runs"] if r["condition"] == "extracted"]
+    assert [r["answer"] for r in extracted_runs] == [r["answer"] for r in graph_runs]
+    assert set(models) == {None, "fake/agent"} and result["extracted"]["tools"] == tools
+
+    gold = {(r["from_entity"], r["type"], r["to_entity"]) for r in facts["relations"]}
+    kept = {t for t in gold if t[1] != "REPORTS_TO"}
+    extracted = result["extracted"]
+    assert extracted["fidelity"] == {
+        "gold_entities": len(facts["entities"]),
+        "extracted_entities": len(facts["entities"]),
+        "entity_recall": 1.0,
+        "gold_relations": len(gold),
+        "extracted_relations": len(kept) + 1,
+        "relation_precision": round(len(kept) / (len(kept) + 1), 4),
+        "relation_recall": round(len(kept) / len(gold), 4),
+    }
+    assert extracted["warnings"] == 5 and extracted["seconds"] > 0
     calls = graph_runs[0]["tool_calls"]
     assert [c["name"] for c in calls] == ["get_entity", "check_answerable", "list_relations", "get_entity"]
     assert [c["ok"] for c in calls] == [False, True, True, True]
@@ -168,7 +326,8 @@ def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch,
     assert baseline["cost"] == pytest.approx(0.0036) and graph["judge_cost"] == pytest.approx(0.0012)
     assert graph["failures"] == baseline["failures"] == 0 and graph["p95_seconds"] > 0
     paired = {"questions": 2, "better": 2, "worse": 0, "tied": 0, "accuracy_difference": 1.0}
-    assert result["paired"] == {"graph": {**paired, "difference_ci": [1.0, 1.0]}}
+    paired["difference_ci"] = [1.0, 1.0]
+    assert result["paired"] == {"graph": paired, "extracted": paired}
 
     captured = capsys.readouterr()
     out = captured.out
@@ -176,7 +335,9 @@ def test_agent_benchmark_runs_both_conditions_and_reports(tmp_path, monkeypatch,
     assert "| graph | 6 | 1.00 | [1.00, 1.00] | 6 | 0 | 0 | 0 |" in out
     assert "| 3000 | 300 | 0.0060 | 24 | 6 | 0 |" in out
     assert "| lookup | 0.00 | 1.00 |" in out and "| graph | 2 | 2 | 0 | 0 | 1.00 | [1.00, 1.00] |" in out
-    assert "Judge: 600 input tokens, 60 output tokens, 0.0024 USD." in out
+    assert "Judge: 900 input tokens, 90 output tokens, 0.0036 USD." in out and "| extract |" in out
+    assert f"Graph (extracted): built in {extracted['seconds']:.2f} s" in out
+    assert f"relation precision {round(len(kept) / (len(kept) + 1), 2):.2f}" in out
     assert f"{len(facts['entities'])} entities" in out and f"{len(tools)} read-only tools" in out
     assert f"results: {path}" in out and f"audit: {audit}" in out
 
@@ -222,3 +383,56 @@ def test_agent_benchmark_pairs_conditions_per_question_with_seeded_intervals(mon
     rows = [line for line in audit.splitlines() if " #" in line]
     assert len(rows) == 5 and len({r.split(" | ")[0] for r in rows}) == 5
     assert all("a\\|b" in r and r.endswith("| |") for r in rows)
+
+
+def test_agent_benchmark_fidelity_counts_each_unmatched_relation(monkeypatch):
+    scoring = _bench(monkeypatch, "scoring")
+    facts = {
+        "entities": [{"id": "person:a", "name": "Ada"}, {"id": "person:b", "name": "Bo"}],
+        "relations": [{"from_entity": "person:a", "type": "KNOWS", "to_entity": "person:b"}],
+    }
+    entities = [{"id": "e1", "name": "Ada"}, {"id": "e2", "name": "Bo"}]
+    entities += [{"id": f"x{i}", "name": f"Stranger {i}"} for i in range(16)]
+    relations = [{"from_entity": "e1", "type": "KNOWS", "to_entity": "e2"}]
+    relations += [{"from_entity": f"x{2 * i}", "type": "KNOWS", "to_entity": f"x{2 * i + 1}"} for i in range(8)]
+
+    result = scoring.fidelity(facts, entities, relations)
+
+    assert (result["extracted_relations"], result["relation_precision"]) == (9, round(1 / 9, 4))
+    assert result["relation_recall"] == 1.0
+
+
+def test_agent_benchmark_extraction_failure_stops_before_any_agent_call(tmp_path, monkeypatch, capsys):
+    bench = _bench(monkeypatch, "run")
+    failing = FakeLLM({"_EntitiesOut": RuntimeError("provider 401")})
+    monkeypatch.setattr(selfgraph.runtime, "_build_llm", lambda s: failing if s.llm_model else None)
+
+    class Counting:
+        calls = 0
+
+        async def complete(self, model, messages, tools):
+            Counting.calls += 1
+            raise AssertionError("no agent or judge call may run before extraction succeeds")
+
+    argv = ["--model", "fake/agent", "--judge", "fake/judge", "--questions", "1", "--repeats", "1"]
+    argv += ["--price", "1,1", "--judge-price", "1,1", "--results", str(tmp_path)]
+
+    assert bench.main(argv, client=Counting()) == 1
+    assert Counting.calls == 0
+    assert "extraction failed" in capsys.readouterr().err
+
+
+def test_agent_benchmark_readme_tables_have_full_and_unique_rows():
+    rows = [*(BENCH / "README.md").read_text(encoding="utf-8").splitlines(), ""]
+    short, table = [], []
+    for line in rows:
+        if line.startswith("|"):
+            table.append(line)
+            continue
+        if table:
+            width = table[0].count("|")
+            short += [row for row in table if row.count("|") != width]
+            firsts = [row.split("|")[1].strip() for row in table[2:]]
+            short += sorted({first for first in firsts if firsts.count(first) > 1})
+        table = []
+    assert short == []

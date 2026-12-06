@@ -10,6 +10,7 @@ from typing import Any
 from neo4j.graph import Node, Path, Relationship
 
 from .._ops import _batches
+from .._serde import L_ENTITY, decode_entity
 from ..errors import (
     STORE_CLOSED_MESSAGE,
     StoreError,
@@ -24,6 +25,7 @@ from ..errors import (
 )
 from ..ids import quote_label, quote_reltype, require_identifier
 from ..models import CypherResult, JsonValue, check_options
+from ..resolution import match_keys
 
 BOLT_CONNECT_TIMEOUT = 10.0
 _WRITE_BATCH = 500
@@ -62,7 +64,7 @@ _UNREACHABLE_MARKERS = (
 _SYNTAX_MARKERS = ("syntax", "parsing error", "parse error")
 _BOLT_SCHEMES = ("bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc")
 _DETAIL_CHARS = 120
-INTERNAL_PROPERTIES = frozenset({"_lock"})
+INTERNAL_PROPERTIES = frozenset({"_lock", "_keys"})
 
 
 class _DecodeErrorLogFilter(logging.Filter):
@@ -282,6 +284,32 @@ def _to_json(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_to_json(v) for v in value]
     return value
+
+
+def entity_keys(props: Mapping[str, Any]) -> frozenset[str]:
+    """The match keys of a stored entity, none for a document that is not a readable entity.
+
+    @param props (Mapping[str, Any]): the encoded entity properties.
+    @return (frozenset[str]): its keys, as resolution.match_keys derives them.
+    """
+    try:
+        ent = decode_entity(dict(props))
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    return match_keys(ent.name, ent.aliases, ent.external_ids)
+
+
+def _with_keys(label: str, props: dict) -> dict:
+    """The properties to write for a node, with an entity's match keys as _keys, or null when they are not known.
+
+    @param label (str): the node label.
+    @param props (dict): the encoded properties, which may be a partial update.
+    @return (dict): the properties, with _keys on an entity.
+    """
+    if label != L_ENTITY:
+        return props
+    keys = entity_keys(props) if {"name", "aliases", "external_ids_json"} <= props.keys() else frozenset()
+    return {**props, "_keys": sorted(keys) or None}
 
 
 def _edge_row(row: dict) -> dict:
@@ -519,7 +547,7 @@ class CypherPrimitives(CypherRunner):
         require_keys(props)
         await self._run(
             f"MERGE (n:{label} {{id:$id, ns:$ns}}) SET n += $props{extra}",
-            {"id": id, "ns": ns, "props": props},
+            {"id": id, "ns": ns, "props": _with_keys(label, props)},
         )
 
     async def upsert_nodes(
@@ -536,7 +564,7 @@ class CypherPrimitives(CypherRunner):
         extra = f", n:{quote_label(extra_label)}" if extra_label is not None else ""
         for _, props in rows:
             require_keys(props)
-        for _, batch in write_batches((None, {"id": id, "props": props}) for id, props in rows):
+        for _, batch in write_batches((None, {"id": id, "props": _with_keys(label, props)}) for id, props in rows):
             await self._run(
                 f"UNWIND $rows AS row MERGE (n:{label} {{id: row.id, ns: $ns}}) SET n += row.props{extra}",
                 {"rows": batch, "ns": ns},
@@ -625,6 +653,23 @@ class CypherPrimitives(CypherRunner):
         )
         res = await self._run(query, params)
         if project:
+            return [graph_properties(r["n"].items(), lambda value: value) for r in res.rows]
+        return [r["n"] for r in res.rows]
+
+    async def entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]:
+        """Read the entities sharing a match key with some keys, and any entity stored without _keys.
+
+        @param ns (str): namespace.
+        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @return (list[dict]): the matching entities' properties.
+        """
+        project = " RETURN properties(n) AS n" if self._node_page_maps else " RETURN n"
+        res = await self._run(
+            f"MATCH (n:{L_ENTITY}) WHERE n.ns = $ns AND (n._keys IS NULL OR any(k IN n._keys WHERE k IN $keys))"
+            f"{project}",
+            {"ns": ns, "keys": sorted(set(keys))},
+        )
+        if self._node_page_maps:
             return [graph_properties(r["n"].items(), lambda value: value) for r in res.rows]
         return [r["n"] for r in res.rows]
 

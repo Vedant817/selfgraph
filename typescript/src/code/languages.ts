@@ -30,10 +30,13 @@ export type DeclarationSpec =
     };
 
 export interface CallSpec {
+  chains?: boolean;
+  setters?: boolean;
   field?: string;
   types?: string[];
   capitalized?: boolean;
   until?: string;
+  prefix?: string[];
 }
 
 export interface ImportStep {
@@ -66,8 +69,11 @@ export interface ModuleSpec {
   configs?: string[];
   anchors?: Record<string, string>;
   markers?: string[];
+  packages?: string[];
   index?: string[];
   transitive?: boolean;
+  includes?: boolean;
+  version?: string;
 }
 
 export interface ResolveSpec {
@@ -82,12 +88,30 @@ export interface ResolveSpec {
   constructors?: string[];
   field_prefix?: string;
   modules?: ModuleSpec;
+  implicit_fields?: boolean;
+  namespaces?: string;
+  absolute?: string;
+  lexical_members?: boolean;
+  suffixes?: string;
+  builtins?: string[];
+  package_vars?: boolean;
+  traits?: boolean;
+  shadows?: boolean;
+  overloads?: boolean;
+  extensions?: boolean;
+  enclosing?: boolean;
+  companions?: boolean;
+  linearized?: boolean;
 }
 
 export interface LanguageSpec {
   id: string;
   name: string;
   extensions: string[];
+  headers?: { from: string; extensions: string[]; syntax: string };
+  macros?: string[];
+  preprocessor?: boolean;
+  branches?: boolean;
   grammar: GrammarSpec | null;
   tables?: string;
   modules?: string;
@@ -97,6 +121,7 @@ export interface LanguageSpec {
   imports?: Record<string, ImportRule>;
   require?: RequireSpec;
   relative?: string;
+  arguments?: { lists: string[]; lambdas: string[] };
   resolve?: ResolveSpec;
 }
 

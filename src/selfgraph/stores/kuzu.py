@@ -18,12 +18,19 @@ from typing import Any
 
 from .._execution import _ACTIVE
 from .._ops import _batches
-from .._serde import L_ENTITY, decode_entity
+from .._serde import L_ENTITY
 from ..errors import SelfGraphError, StoreError, ValidationError, escape_controls, mask_uri, split_scheme
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue, check_options
-from ..resolution import match_keys
-from ._cypher import AutoCommitStore, count_of, counts_by_ns, require_keys, where_after, write_batches
+from ._cypher import (
+    AutoCommitStore,
+    count_of,
+    counts_by_ns,
+    entity_keys,
+    require_keys,
+    where_after,
+    write_batches,
+)
 from ._docrows import docs, edge_row, first_doc, merged_current_edge, parse_doc
 from ._kuzu_values import UNREADABLE_DECIMAL, normalize
 
@@ -233,19 +240,6 @@ def _db_options(kuzu: Any, db_kwargs: dict[str, Any]) -> dict[str, Any]:
 
 def _pk(ns: str, id: str) -> str:
     return f"{ns}\x00{id}"
-
-
-def _keys_of(props: Mapping[str, Any]) -> frozenset[str]:
-    """The match keys of a stored entity, none for a document that is not a readable entity.
-
-    @param props (Mapping[str, Any]): the encoded entity properties.
-    @return (frozenset[str]): its keys, as resolution.match_keys derives them.
-    """
-    try:
-        ent = decode_entity(dict(props))
-    except Exception:  # noqa: BLE001
-        return frozenset()
-    return match_keys(ent.name, ent.aliases, ent.external_ids)
 
 
 def _readable(rows: Iterable[dict]) -> list[tuple[str, dict]]:
@@ -663,7 +657,7 @@ class KuzuStore(AutoCommitStore):
         keyed = (
             (None, {"pk": f"{ns}\x00{key}\x00{id}", "key": key, "eid": id})
             for id, props in rows
-            for key in sorted(_keys_of(props))
+            for key in sorted(entity_keys(props))
         )
         for _, batch in write_batches(keyed):
             await self._run(_MERGE_KEYS, {"rows": batch, "ns": ns})
@@ -703,7 +697,7 @@ class KuzuStore(AutoCommitStore):
                 {"pks": [_pk(ns, eid) for eid in batch], "label": L_ENTITY},
             )
             found.update((props["id"], props) for props in docs(res.rows))
-        held = {eid: _keys_of(props) for eid, props in found.items()}
+        held = {eid: entity_keys(props) for eid, props in found.items()}
         stale = [pk for pk, key, eid in hits if eid not in found or key not in held[eid]]
         for batch in _batches(stale, _SEEK_BATCH):
             await self._run("MATCH (k:K) WHERE k.pk IN $pks DELETE k", {"pks": batch})
@@ -806,7 +800,7 @@ class KuzuStore(AutoCommitStore):
             return False
         keys = []
         for id, props in rows:
-            derived = _keys_of(props)
+            derived = entity_keys(props)
             if len(keys) + len(derived) > 256:
                 return False
             keys.extend({"pk": f"{ns}\x00{key}\x00{id}", "key": key, "eid": id} for key in sorted(derived))

@@ -1402,6 +1402,7 @@ CODE_PARSE_FILES = [
         "web/api.js",
         'app.get("/a/:id", show);\nfetch("//h.io/a/1?x#y", { method: "PUT" });\nfetch(`/b`, { method: m });\n',
     ),
+    ("lib/bad.cpp", "void A\x01::f() {}\nclass EXPORT_API B { int x; };\nvoid g() {}\n"),
 ]
 
 
@@ -1477,6 +1478,16 @@ def code_facts():
 CODE_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "fixtures", "code")
 RESOLVE_FIXTURE = CODE_FIXTURE + "-resolve"
 ENDPOINTS_FIXTURE = CODE_FIXTURE + "-endpoints"
+TYPES_FIXTURE = CODE_FIXTURE + "-types"
+NARROW_FIXTURE = CODE_FIXTURE + "-narrow"
+CALLBACKS_FIXTURE = CODE_FIXTURE + "-callbacks"
+CPP_FIXTURE = CODE_FIXTURE + "-cpp"
+SCRIPTS_FIXTURE = CODE_FIXTURE + "-ruby-php"
+GO_FIXTURE = CODE_FIXTURE + "-go"
+RUST_FIXTURE = CODE_FIXTURE + "-rust"
+JVM_FIXTURE = CODE_FIXTURE + "-jvm"
+SCALA_CSHARP_FIXTURE = CODE_FIXTURE + "-scala-csharp"
+SELF_FIXTURE = [os.path.join(CODE_FIXTURE + "-self", name) for name in ("pkg", "web")]
 
 
 async def code_graph(graph, fixture=CODE_FIXTURE):
@@ -1484,7 +1495,7 @@ async def code_graph(graph, fixture=CODE_FIXTURE):
     evidence.
 
     @param graph (SelfGraph): the graph, in a fresh namespace.
-    @param fixture (str): the fixture folder.
+    @param fixture (str | list[str]): the fixture folder, or several roots.
     @return (dict): the index result, the second run's result, the languages it parsed, and the stored graph.
     """
     result = await graph.code.index(fixture)
@@ -5652,6 +5663,26 @@ async def main():
             result = await code_graph(graph, RESOLVE_FIXTURE)
         elif cmd == "code_endpoints":
             result = await code_graph(graph, ENDPOINTS_FIXTURE)
+        elif cmd == "code_self":
+            result = await code_graph(graph, SELF_FIXTURE)
+        elif cmd == "code_types":
+            result = await code_graph(graph, TYPES_FIXTURE)
+        elif cmd == "code_narrow":
+            result = await code_graph(graph, NARROW_FIXTURE)
+        elif cmd == "code_callbacks":
+            result = await code_graph(graph, CALLBACKS_FIXTURE)
+        elif cmd == "code_cpp":
+            result = await code_graph(graph, CPP_FIXTURE)
+        elif cmd == "code_ruby_php":
+            result = await code_graph(graph, SCRIPTS_FIXTURE)
+        elif cmd == "code_go":
+            result = await code_graph(graph, GO_FIXTURE)
+        elif cmd == "code_rust":
+            result = await code_graph(graph, RUST_FIXTURE)
+        elif cmd == "code_jvm":
+            result = await code_graph(graph, JVM_FIXTURE)
+        elif cmd == "code_scala_csharp":
+            result = await code_graph(graph, SCALA_CSHARP_FIXTURE)
         else:
             result = await write(graph) if cmd == "write" else await dump(graph, ns)
     finally:

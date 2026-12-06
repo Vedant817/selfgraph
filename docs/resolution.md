@@ -58,9 +58,14 @@ whitespace stripping. With a [schema](schema.md), a type is also compatible with
 its `parent` ancestors and descendants. A `Manager` and a `Person` can merge, but
 siblings never do.
 
-Stored entities are read once per type per insert, in id-ordered pages, with no
-cap. The `Thing` case adds one more listing. Memory grows with the number of
-compatible entities, since the resolver is handed all of them.
+With the default resolver (`fuzzy=False`), each insert reads only the stored
+entities that share a folded name, alias, or external id with a candidate. Kuzu
+and HydraDB look them up in a key index. Neo4j, Memgraph, and FalkorDB filter an
+internal `_keys` list on each entity inside the database, which still visits
+every entity of the namespace but returns only the matches. A fuzzy, LLM, or
+custom resolver reads every stored entity once per insert, in id-ordered pages,
+with no cap. Memory then grows with the number of compatible entities, since the
+resolver is handed all of them.
 
 ## DefaultResolver
 
@@ -319,8 +324,8 @@ one `{system: id}` pair, matched exactly as resolution compares external ids,
 and each match has `matched` `external_id` and `score` 1.0. Pass a name or
 `external_id`, not both; `fuzzy` works only with a name. TypeScript passes
 `null` for the name: `entities.find(null, { external_id: { crm: "42" } })`.
-On Kuzu and HydraDB a name or external id lookup reads the index resolution keeps; `fuzzy`,
-and the other stores, read every entity.
+A name or external id lookup reads the index resolution keeps; `fuzzy` reads
+every entity.
 
 ## CLI and MCP
 

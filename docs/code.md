@@ -103,6 +103,12 @@ to check. Git output and URLs are omitted from errors.
 | Solidity | `solidity` | `.sol` | contracts, libraries, interfaces, structs, enums, user types, functions, modifiers | `import` | calls |
 | Julia | `julia` | `.jl` | modules, functions in long and short form (`f(x) = ...`), macros, structs, mutable structs, abstract types | `using`, `import`, `include("file.jl")` | calls, broadcast calls, macro calls |
 
+A `.h` header is read as C++ when its root holds C++ sources and the header uses
+C++ syntax, such as a class, a namespace, or a template. Export and annotation
+macros the grammar cannot parse, such as `class EXPORT Name` or a trailing
+`GUARDED_BY(mu)`, are read as blank space, and so are the directives of an `#if`
+block without an `#else`, so its body parses as plain code.
+
 Swift (`.swift`), Dart (`.dart`), R (`.r`), and SQL (`.sql`) are recognized but
 not parsed yet: no grammar for them is published at one version on both PyPI and
 npm, so the two SDKs could not build the same graph. Their files are skipped with
@@ -177,7 +183,19 @@ Scala, C++, Ruby, and Solidity a bare `render()` inside a class finds it the sam
 way; `resolution` is then `member`. A module or
 type qualifier, such as `util.tweak()` or `Widget.create()`, follows the import
 or declaration that binds it, and `resolution` says which (`import` or `scope`).
-A member the type does not declare is looked up through its bases.
+A member the type does not declare is looked up through its bases, nearest
+first; Scala looks through the traits a type mixes in last to first. In Java,
+C#, Kotlin, and Scala the number of arguments picks among overloads: the nearest
+type with an overload that accepts the count wins, and when that type has one
+such overload and a farther type has another with different parameter types,
+the call stays a call site. A bare name that a class's field holds, such as
+`root` in `root.attr("id")`, resolves through the field's type. A Kotlin or
+Scala function declared inside a function shadows a member of the same name
+when it accepts the arguments. A C# extension method (`this Document doc`) and a
+Kotlin extension function (`fun String.shout()`) resolve on a receiver whose
+class or base they extend, on a receiver whose declared type outside the roots
+they name, or, when nothing is known of the receiver and no type declares a
+member of that name, when the file sees only one of that name.
 
 A receiver held in a variable, parameter, or field resolves through the type it
 holds, and `resolution` is `member`. The type comes from a declared type such as
@@ -194,10 +212,22 @@ A type that names a base declared inside the roots links to it with
 says how its name was bound.
 
 Other languages find imported files their own way. Go reads the module path in
-`go.mod` and an import names every file of a package directory. Rust follows
-`crate::`, `self::`, and `super::` from the crate root and `mod.rs` files, and
-the package name in `Cargo.toml`. Java, Kotlin, and PHP map a package or
-namespace to folders, and C, C++, Ruby, Shell, Lua, and Solidity look next to
+`go.mod`, an import names every file of a package directory, and its package
+name is the last path segment before a major version suffix such as `/v5`. Rust
+follows `crate::`, `self::`, and `super::` from the crate root and `mod.rs`
+files, modules declared inline in a file, and the package and `[lib]` names in
+`Cargo.toml`, so tests, benches, and examples reach `src/lib.rs` through the
+crate name. A Rust receiver typed by a generic parameter resolves to the one
+trait inside the roots that bounds it, a same-named method defined in impls in
+several files stays ambiguous, and a call never resolves to a type alias or an
+associated type. Java, Kotlin, Scala, and C# group files by the package or
+namespace they declare, wherever they sit, so `src/test/java` sees the classes
+of `src/main/java` in the same package; an import or `using` names a package, a
+class, or a nested class, Scala imports also resolve relative to the enclosing
+packages, and C# `using static`, `global using`, and aliases work too. A C# `#if`
+block keeps only its first branch, and a Kotlin `context(...)` line before a
+declaration is read as blank. PHP maps a namespace to folders, and C, C++, Ruby,
+Shell, Lua, and Solidity look next to
 the file and at each root. A Julia `include("file.jl")` names the file next to
 the including file, while `using` and `import` name modules, not files. In
 TypeScript and JavaScript, `paths` and `baseUrl` in a `tsconfig.json` or
@@ -209,7 +239,11 @@ read only at the top of each root, and never run.
 A plain name that no enclosing scope or import binds is looked up in the
 language's package, with `resolution` `scope`:
 
-- Go, Java, C#, Kotlin, and Scala: the files in the same directory.
+- Go: the files in the same directory.
+- Java, Kotlin, and Scala: the files that declare the same package, and the
+  packages a chained Scala `package` clause opens; C#: the enclosing namespace
+  and each namespace around it. A name two files declare stays unresolved, unless
+  only one of them parses without errors.
 - C, C++, Ruby, Shell, Solidity, and Julia: first the files a file includes or
   requires, directly or through others, nearest first.
 - C, C++, Ruby, PHP, and Julia: then the whole root. The name resolves only
@@ -382,8 +416,9 @@ count characters in the file, so `text[start_offset:end_offset]` is the quote.
 
 The result lists every file with its `status` (`added`, `updated`, `unchanged`,
 or `removed`, see [Incremental runs](#incremental-runs)), `language`, `source_version`, `entities` and `relations`
-counts, and `source_diff`. `notices` lists syntax errors and unreadable ignore
-files, `ignored` counts the paths the ignore rules excluded, and `skipped` lists
+counts, and `source_diff`. `notices` lists syntax errors, declarations skipped
+because their name holds a control character, and unreadable ignore files,
+`ignored` counts the paths the ignore rules excluded, and `skipped` lists
 each file that was not indexed with its `reason`:
 
 | Skip reason | Meaning |
@@ -545,8 +580,11 @@ load. The resolver reads these captures:
 | Capture | Meaning |
 |---------|---------|
 | `@local.scope` | A node that opens a scope. |
-| `@local.definition` | A name bound in the innermost scope, with `@local.type` for its declared type and `@local.value` for the expression it holds. `.field` binds an attribute of the enclosing class, `.loop` an element of `@local.value`, `.enter` what a context manager yields. |
-| `@import.module` | An import's module, with `@import.name` for the member it imports, `@local.definition.import` or `@import.default` for the local name, `@import.star` for a wildcard, and `@import.reexport` on a statement that re-exports. |
+| `@local.definition` | A name bound in the innermost scope, with `@local.type` for its declared type, `@local.elems` for the element type of a variadic parameter, and `@local.value` for the expression it holds. `.field` binds an attribute of the enclosing class, `.loop` an element of `@local.value`, `.enter` what a context manager yields. |
+| `@local.bound` | A generic type parameter, with `@local.type` for a trait that bounds it. |
+| `@local.package` | The package or file-scoped namespace a file declares. |
+| `@local.params` | A function's parameter list, with the function as `@local.owner`. |
+| `@import.module` | An import's module, with `@import.prefix` for the path a nested import list sits under, `@import.name` for the member it imports, `@local.definition.import` or `@import.default` for the local name, `@import.star` for a wildcard, `@import.global` for a C# `global using`, and `@import.reexport` on a statement that re-exports. `@import.path` stands for `@import.module` when the path is the node's repeated `path` children. |
 | `@local.base` | A base type of the enclosing class, or of `@local.owner`. The grammars' own `@reference.class`, `@reference.implementation`, and `@reference.interface` captures on nodes that are not calls count too. |
 | `@local.return`, `@local.result` | A function's declared return type, with the function as `@local.owner`, and a returned expression. |
 | `@export.default`, `@export.table` | The name a JavaScript module exports as default, and the table a Lua module returns. |
@@ -554,11 +592,20 @@ load. The resolver reads these captures:
 The rest of the entry is data: the receiver words (`self`, `super`), the callee
 separators (`split`), whether a call without a receiver reaches the class's
 members (`implicit`), whether methods see class-level names
-(`private_class_scope`), the package scope (`package`), constructor members
-(`constructors`), and under `modules` how an import maps to files: its
-`separator`, the `suffixes` to try, where to `search`, `relative` dots,
-`directory` packages, `anchors` such as `crate`, and the project `configs` it
-reads. The resolver is one generic function per SDK over these captures and this
+(`private_class_scope`), the package scope (`package`) and whether it shares
+top-level variables (`package_vars`), whether generic bounds and impls type
+receivers (`traits`), whether a `let` shadows an earlier one (`shadows`),
+whether bare names reach fields (`implicit_fields`), whether argument counts
+pick overloads (`overloads`), whether extension functions resolve on receivers
+(`extensions`), whether enclosing namespaces are visible (`enclosing`), whether
+a class and an object of one name share members (`companions`), whether later
+bases win (`linearized`), constructor members (`constructors`), and under `modules` how an import maps to
+files: its `separator`, the `suffixes` to try, where to `search`, `relative`
+dots, `directory` packages, `anchors` such as `crate`, a major `version` suffix
+the local name skips, and the project `configs` it reads. Outside `resolve`, a
+language's `arguments` names the argument list and trailing lambda nodes a call
+counts, a call entry's `prefix` names the unary node a callee unwraps, and
+`branches` keeps only the first branch of each `#if` block. The resolver is one generic function per SDK over these captures and this
 table, so a language gains resolution by adding queries and data. It must stay
 deterministic and identical in both SDKs, and must never pick a target by a
 name's spelling.

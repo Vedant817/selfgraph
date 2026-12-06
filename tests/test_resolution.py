@@ -4,6 +4,7 @@ import pytest
 from helpers import (
     HYDRADB,
     KUZU,
+    RAW_CYPHER,
     WORKS_AT_SPEC,
     FakeLLM,
     cli,
@@ -820,6 +821,53 @@ def test_kuzu_default_resolution_reads_no_entity_pages():
     g.store.match_nodes = spy
     run(g.insert.facts({"entities": [{"type": "Person", "name": "Someone New"}]}))
     assert read[0] == 0
+
+
+@pytest.mark.skipif(not RAW_CYPHER, reason="the _keys property is the Cypher stores'")
+def test_cypher_default_resolution_reads_no_entity_pages(monkeypatch):
+    from selfgraph.stores._cypher import CypherPrimitives
+
+    g = fresh_graph("keys", resolver="default")
+    people = ({"type": "Person", "name": f"Person {i}"} for i in range(30))
+    _seed(g, *people, {"type": "Person", "name": "Robert Smith", "aliases": ["Bob Smith"]})
+    scanned = [0]
+    real = CypherPrimitives.match_nodes
+
+    async def spy(self, ns, label, **kwargs):
+        rows = await real(self, ns, label, **kwargs)
+        scanned[0] += len(rows) if label == "Entity" and not kwargs.get("any_of") else 0
+        return rows
+
+    monkeypatch.setattr(CypherPrimitives, "match_nodes", spy)
+    merges = run(g.insert.facts(_people("bob smith", "Someone New"))).merges
+    assert scanned[0] == 0
+    assert [(m.survivor_id, m.reason) for m in merges] == [(entity_id("Person", "Robert Smith"), "alias")]
+
+
+@pytest.mark.skipif(not RAW_CYPHER, reason="the _keys property is the Cypher stores'")
+def test_cypher_entity_keys_follow_rewrites_and_entities_stored_without_keys_still_resolve():
+    g = fresh_graph("keys", resolver="default")
+    _seed(g, IBM_SEED, {"type": "Person", "name": "Robert Smith", "aliases": ["Bob Smith"]})
+    robert = entity_id("Person", "Robert Smith")
+    keys = "MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id RETURN n._keys AS keys"
+    own = {"ns": g.namespace, "id": robert}
+    assert "form:bob smith" in run(g.run_cypher(keys, own)).rows[0]["keys"]
+    assert "_keys" not in run(g.store.get_node(g.namespace, "Entity", robert))
+
+    run(g.entities.update(robert, remove_aliases=run(g.entities.get(robert)).aliases))
+    assert "form:bob smith" not in run(g.run_cypher(keys, own)).rows[0]["keys"]
+    assert run(g.insert.facts({"entities": [{"type": "Person", "name": "Bob Smith"}]})).merges == []
+
+    run(g.store.upsert_node(g.namespace, "Entity", robert, {"source_count": 5, "aliases": ["Bobby Smith"]}))
+    assert run(g.run_cypher(keys, own)).rows[0]["keys"] is None
+    assert [m.entity.id for m in run(g.entities.find("Bobby Smith"))] == [robert]
+    assert [(m.survivor_id, m.reason) for m in run(g.insert.facts(_people("bobby smith"))).merges] == [
+        (robert, "alias")
+    ]
+
+    run(g.run_cypher("MATCH (n:Entity) WHERE n.ns = $ns AND n.id = $id REMOVE n._keys", {"ns": g.namespace, "id": IBM}))
+    facts = {"entities": [{"type": "Company", "name": "IBM Corp", "external_ids": {"ticker": "IBM"}}]}
+    assert [(m.survivor_id, m.reason) for m in run(g.insert.facts(facts)).merges] == [(IBM, "external_id")]
 
 
 @pytest.mark.skipif(not KUZU, reason="the match key table is Kuzu's")
