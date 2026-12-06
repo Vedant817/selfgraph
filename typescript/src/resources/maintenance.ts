@@ -86,12 +86,11 @@ export interface DuplicateEntitiesOptions {
 
 const DEDUPE_RELATIONS_KEYS = keysOf<DedupeRelationsOptions>({ dry_run: true });
 const RENAME_TYPE_KEYS = keysOf<RenameTypeOptions>({ kind: true, dry_run: true });
-const DUPLICATE_ENTITIES_KEYS = keysOf<DuplicateEntitiesOptions>({
+const DUPLICATE_ENTITIES_KEYS = keysOf<Omit<DuplicateEntitiesOptions, "signal">>({
   type: true,
   threshold: true,
   limit: true,
   max_comparisons: true,
-  signal: true,
 });
 const SKEW_MS = 60_000;
 const UNSCORED = `no items have a relevance score yet; ${DECAY_HINT}`;
@@ -372,7 +371,8 @@ export class Maintenance extends Resource {
    * @return (DuplicateEntityGroup[]): each group's entity ids in id order, reason, and confidence; highest confidence first, then by id.
    */
   async duplicateEntities(options: DuplicateEntitiesOptions = {}): Promise<DuplicateEntityGroup[]> {
-    checkOptions("maintenance.duplicateEntities", options, DUPLICATE_ENTITIES_KEYS);
+    const { signal, ...rest } = options;
+    checkOptions("maintenance.duplicateEntities", rest, DUPLICATE_ENTITIES_KEYS);
     const type = options.type ?? null;
     requireOptionalText("type filter", type);
     const resolver = new DefaultResolver({ fuzzy: true, threshold: options.threshold ?? 0.92 });
@@ -393,7 +393,7 @@ export class Maintenance extends Resource {
         limit,
         schema,
         max_comparisons: maxComparisons,
-        signal: options.signal ?? null,
+        signal: signal ?? null,
       }),
     );
   }

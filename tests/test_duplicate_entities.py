@@ -201,6 +201,7 @@ def test_overlapping_duplicate_scans_share_two_scoring_threads(monkeypatch):
 
 
 def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
+    pytest.importorskip("kuzu")
     script = textwrap.dedent(
         """
         import asyncio, sys, time
