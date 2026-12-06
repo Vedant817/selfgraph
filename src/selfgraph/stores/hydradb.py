@@ -226,27 +226,18 @@ def _edge_write_row(ns: str, type: str, from_label: str, from_id: str, to_label:
     return row
 
 
-def _by_columns(rows: list[dict], *, keep_order: bool = False) -> list[list[dict]]:
+def _by_columns(rows: list[dict]) -> list[list[dict]]:
     """Group write rows by column set into batches, since an UNWIND write needs every row to carry the same fields.
 
     @param rows (list[dict]): the rows to group.
-    @param keep_order (bool): group only runs of adjacent rows, so the batches keep the rows in the order given.
     @return (list[list[dict]]): batches sharing one column set, each at most _WRITE_BATCH rows and _MAX_WRITE_BYTES
         bytes, in first-seen order.
     """
-    groups: list[tuple[tuple[str, ...], list[dict]]] = []
-    seen: dict[tuple[str, ...], list[dict]] = {}
+    groups: dict[tuple[str, ...], list[dict]] = {}
     for row in rows:
-        key = tuple(sorted(row))
-        if keep_order and groups and groups[-1][0] == key:
-            groups[-1][1].append(row)
-        elif keep_order or key not in seen:
-            groups.append((key, [row]))
-            seen[key] = groups[-1][1]
-        else:
-            seen[key].append(row)
+        groups.setdefault(tuple(sorted(row)), []).append(row)
     out: list[list[dict]] = []
-    for _, group in groups:
+    for group in groups.values():
         batch: list[dict] = []
         size = 0
         for row in group:
@@ -904,7 +895,8 @@ class HydraDBStore(AutoCommitStore):
                 f"(b:{to_label} {{id: row.t}}) REMOVE {_removes('r', keys)}",
                 {"rows": ends},
             )
-        for batch in _by_columns(out, keep_order=True):
+        retiring = [r for r in out if r.get("is_current") is False]
+        for batch in [*_by_columns(retiring), *_by_columns([r for r in out if r.get("is_current") is not False])]:
             await self._write(
                 f"UNWIND $rows AS row MATCH (a:{from_label} {{id: row.f}}), (b:{to_label} {{id: row.t}}) "
                 f"MERGE (a)-[r:{_EDGE} {{id: row.id}}]->(b) SET {_sets('r', batch[0], ('f', 't', 'id'))}",

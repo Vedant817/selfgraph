@@ -390,6 +390,39 @@ it("filters version reads after selecting sources", async () => {
   expect(batch).toContain("RETURN a.id AS source");
 });
 
+it("writes retirements first in one statement per column set", async () => {
+  const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+  const statements: boolean[][] = [];
+  const driver = store as unknown as {
+    exec: (query: string, params?: { rows?: Array<{ is_current: boolean }> }) => Promise<{ rows: unknown[] }>;
+  };
+  driver.exec = async (query, params) => {
+    if (query.includes("MERGE (a)-[r:")) statements.push([...new Set(params!.rows!.map((r) => r.is_current))]);
+    return { rows: [] };
+  };
+  const rows: Array<[string, string, string, Record<string, unknown>]> = [false, true].flatMap((current) =>
+    Array.from({ length: 200 }, (_, i): [string, string, string, Record<string, unknown>] => [
+      "KNOWS",
+      "x:a",
+      `x:${i}`,
+      {
+        id: `relation:${i}`,
+        ns: "edges",
+        revision: 1,
+        is_current: current,
+        ...(i % 2 ? { role: "dev" } : { since: 2020 }),
+        ...(current ? {} : { invalidated_by: `relation:${i}` }),
+      },
+    ]),
+  );
+  try {
+    await store.createEdges("edges", "Entity", "Entity", rows);
+  } finally {
+    await store.close();
+  }
+  expect(statements).toEqual([[false], [false], [true], [true]]);
+});
+
 describe("parallel reads", () => {
   it("waits for the whole group before raising a failure", async () => {
     let release!: () => void;
