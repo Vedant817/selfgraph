@@ -365,6 +365,8 @@ def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str) -
             if key is None or key[0][0] not in entry.get("env", {}):
                 preserved.extend(lines[start : n + 1])
             n += 1
+    if preserved and not preserved[-1].endswith("\n"):
+        preserved[-1] += "\n"
     if preserved and block is not None:
         header = f"[{'.'.join(_TOML_TABLE)}.env]\n"
         if header in block:

@@ -454,6 +454,14 @@ describe("selfgraph install", () => {
     expect(mergeToml(null, null, "c.toml")).toBeNull();
   });
 
+  it("ends a kept env line at the end of the file before the new ones", () => {
+    const value = { command: "selfgraph", args: ["mcp"], env: { SELFGRAPH_URI: "g.kuzu" } };
+    expect(mergeToml('[mcp_servers.selfgraph.env]\nX = "1"', value, "c.toml")).toBe(
+      '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n' +
+        'X = "1"\nSELFGRAPH_URI = "g.kuzu"\n',
+    );
+  });
+
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("fails on an unreadable file", () => {
     const where = dirs();
     mkdirSync(join(where.project, ".gemini"));

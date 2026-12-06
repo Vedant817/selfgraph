@@ -422,3 +422,11 @@ def test_toml_merge_keeps_the_rest_of_the_file():
     )
     assert _install._merge_toml("a = 1", entry, "c.toml").startswith("a = 1\n\n[mcp_servers.selfgraph]\n")
     assert _install._merge_toml(None, None, "c.toml") is None
+
+
+def test_toml_merge_ends_a_kept_env_line_at_the_end_of_the_file():
+    entry = {"command": "selfgraph", "args": ["mcp"], "env": {"SELFGRAPH_URI": "g.kuzu"}}
+    assert _install._merge_toml('[mcp_servers.selfgraph.env]\nX = "1"', entry, "c.toml") == (
+        '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n'
+        'X = "1"\nSELFGRAPH_URI = "g.kuzu"\n'
+    )
