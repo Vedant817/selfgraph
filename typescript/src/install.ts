@@ -379,6 +379,7 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
       if (key === null || !Object.hasOwn(entry.env ?? {}, key[0][0]!)) preserved.push(...lines.slice(start, n + 1));
     }
   }
+  if (preserved.length && !preserved[preserved.length - 1]!.endsWith("\n")) preserved.push("\n");
   if (preserved.length && block !== null) {
     const header = `[${TOML_TABLE}.env]\n`;
     block = block.includes(header)
