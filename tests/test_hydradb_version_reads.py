@@ -139,3 +139,33 @@ def test_filtered_source_seek_caps_history_rows_and_falls_back(monkeypatch):
             await store.close()
 
     asyncio.run(go())
+
+
+def test_create_edges_writes_retirements_first_in_one_statement_per_column_set(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1")
+        execute = AsyncMock(return_value=CypherResult())
+        monkeypatch.setattr(store, "_exec", execute)
+        rows = [
+            (
+                "KNOWS",
+                "x:a",
+                f"x:{i}",
+                {"id": f"relation:{i}", "ns": "edges", "revision": 1, "is_current": current, **extra}
+                | ({} if current else {"invalidated_by": f"relation:{i}"}),
+            )
+            for current in (False, True)
+            for i in range(200)
+            for extra in [{"role": "dev"} if i % 2 else {"since": 2020}]
+        ]
+        try:
+            await store.create_edges("edges", "Entity", "Entity", rows)
+        finally:
+            await store.close()
+        return [
+            {row["is_current"] for row in call.args[1]["rows"]}
+            for call in execute.await_args_list
+            if "MERGE (a)-[r:" in call.args[0]
+        ]
+
+    assert asyncio.run(go()) == [{False}, {False}, {True}, {True}]

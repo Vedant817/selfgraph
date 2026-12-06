@@ -326,6 +326,7 @@ class HydraDBStore(AutoCommitStore):
         self._database = database or "default"
         self._queued: list[tuple[str, dict, frozenset[int], frozenset[int]]] = []
         self._dirty: set[int] = set()
+        self._retiring: set[int] = set()
         self._pending_nodes: set[tuple[str, int]] = set()
         self._failure: BaseException | None = None
         self._draining = asyncio.Lock()
@@ -396,6 +397,8 @@ class HydraDBStore(AutoCommitStore):
         marks: Iterable[int] = (),
         *,
         after_all: bool = False,
+        retires: bool = False,
+        current: bool = False,
     ) -> None:
         """Run a write, or queue it inside a write transaction so it runs concurrently with the writes around it.
 
@@ -409,6 +412,8 @@ class HydraDBStore(AutoCommitStore):
         @param marks (Iterable[int]): further keys reads wait on, such as its label.
         @param after_all (bool): run after every write queued before it, for a write that records that they are
             done (evidence, a merge record, a retirement), so a failure never leaves it without them.
+        @param retires (bool): the write retires versions, so a current version queued after it runs after it.
+        @param current (bool): the write holds a current version, so it runs after the retirements queued before it.
         @return (None): nothing.
         """
         if _QUEUING.get() is not self:
@@ -416,7 +421,9 @@ class HydraDBStore(AutoCommitStore):
             return
         writes = frozenset(writes)
         before = (w for _, _, w, _ in self._queued) if after_all else ()
-        self._queued.append((query, params, writes, frozenset(needs).union(*before)))
+        self._queued.append((query, params, writes, frozenset(needs).union(self._retiring if current else (), *before)))
+        if retires:
+            self._retiring.update(writes)
         self._dirty.update(writes, marks)
 
     async def _drain(self) -> None:
@@ -429,6 +436,7 @@ class HydraDBStore(AutoCommitStore):
         async with self._draining:
             queued, self._queued = self._queued, []
             self._dirty.clear()
+            self._retiring.clear()
             self._pending_nodes.clear()
             waves: list[tuple[list[tuple[str, dict]], set[int], set[int]]] = []
             for query, params, writes, needs in queued:
@@ -887,14 +895,17 @@ class HydraDBStore(AutoCommitStore):
                 f"(b:{to_label} {{id: row.t}}) REMOVE {_removes('r', keys)}",
                 {"rows": ends},
             )
-        for batch in _by_columns(out):
+        retiring = [r for r in out if r.get("is_current") is False]
+        for batch in [*_by_columns(retiring), *_by_columns([r for r in out if r.get("is_current") is not False])]:
             await self._write(
                 f"UNWIND $rows AS row MATCH (a:{from_label} {{id: row.f}}), (b:{to_label} {{id: row.t}}) "
                 f"MERGE (a)-[r:{_EDGE} {{id: row.id}}]->(b) SET {_sets('r', batch[0], ('f', 't', 'id'))}",
                 {"rows": batch},
                 [*(r["id"] for r in batch), *(_sid_key(ns, r["sid"]) for r in batch if "sid" in r)],
                 [i for r in batch for i in (r["f"], r["t"])],
-                after_all=any(r.get("is_current") is False and r.get("invalidated_by") for r in batch),
+                after_all=(retires := any(r.get("is_current") is False and r.get("invalidated_by") for r in batch)),
+                retires=retires,
+                current=any(r.get("is_current") is True for r in batch),
             )
 
     async def _sid_sources(self, ns: str, id: str) -> dict:
