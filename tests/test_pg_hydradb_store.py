@@ -238,7 +238,7 @@ def test_an_edge_row_whose_kind_gives_no_type_is_left_out_and_marks_the_read_par
         _owner(
             f"CREATE TABLE {name}.ties (id bigint PRIMARY KEY, a bigint NOT NULL REFERENCES {name}.people,"
             f" b text NOT NULL REFERENCES {name}.companies, kind text NOT NULL);"
-            f"INSERT INTO {name}.ties VALUES (1, 1, 'acme', 'advises'), (2, 2, 'acme', 'prefers'), (3, 3, 'acme', '---')"
+            f"INSERT INTO {name}.ties VALUES (1, 1, 'acme', 'advises'), (2, 2, 'acme', 'prefers'), (3, 3, 'acme', '---'), (4, 1, 'acme', '')"
         )
     )
     vertices = f'[{{"label": "person", "table": "{name}.people", "key": "id"}}, {{"label": "company", "table": "{name}.companies", "key": "slug"}}]'
@@ -253,6 +253,7 @@ def test_an_edge_row_whose_kind_gives_no_type_is_left_out_and_marks_the_read_par
         assert near.truncated
         assert [n.entity.id for n in near.neighbors] == ["person:1"]
         assert run(g.relations.get("relation:ties:2")) is None
+        assert run(g.relations.get("relation:ties:4")) is None
     finally:
         run(g.close())
         run(_owner(f"SELECT hydradb.drop_graph('{name}_t')"))

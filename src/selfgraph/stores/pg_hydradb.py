@@ -648,7 +648,7 @@ class PgHydraDBStore:
             kind = "NULL" if t.kind is None else f"{t.kind}::text"
             query = t.lookup(f"{t.source}::text AS s, {t.target}::text AS t, {kind} AS kind", t.by_keys())
             for row in await self._fetch(query, json.dumps(keys)):
-                rtype = _kind_type(row["kind"]) if row["kind"] else t.type
+                rtype = t.type if row["kind"] is None else _kind_type(row["kind"])
                 if rtype is None:
                     mark_partial()
                     if flags is not None:
