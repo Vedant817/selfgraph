@@ -36,7 +36,7 @@ function bracket(body: string[], start: number): [string, number] | null {
   let first = true;
   while (i < body.length) {
     const ch = body[i]!;
-    if (ch === "]" && !first) return [`${out}]`, i + 1];
+    if (ch === "]" && !first) return [`(?!/)${out}]`, i + 1];
     if (ch === "\\" && i + 1 < body.length) {
       out += escaped(body[i + 1]!, CLASS_SPECIAL);
       i += 2;

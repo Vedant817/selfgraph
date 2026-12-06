@@ -462,6 +462,20 @@ describe("selfgraph install", () => {
     );
   });
 
+  it("merges TOML keeping arrays of tables after the selfgraph table", () => {
+    const value = { command: "selfgraph", args: ["mcp"], env: { SELFGRAPH_URI: "g.kuzu" } };
+    const arrays =
+      '[[skills.config]]\npath = "/a"\n\n[[skills.config]]\npath = "/b"\n\n[profiles.fast]\nmodel = "o4"\n';
+    const merged = mergeToml(`[mcp_servers.selfgraph]\ncommand = "old"\n\n${arrays}`, value, "c.toml");
+    expect(merged).toBe(
+      '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n' +
+        `SELFGRAPH_URI = "g.kuzu"\n\n${arrays}`,
+    );
+    expect(mergeToml(merged, null, "c.toml")).toBe(`\n${arrays}`);
+    const only = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[[skills.config]]\npath = "/a"\n';
+    expect(mergeToml(only, null, "c.toml")).toBe('\n[[skills.config]]\npath = "/a"\n');
+  });
+
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("fails on an unreadable file", () => {
     const where = dirs();
     mkdirSync(join(where.project, ".gemini"));

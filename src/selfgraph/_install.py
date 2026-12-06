@@ -307,8 +307,7 @@ def _toml_layout(lines: list[str], shown: str) -> tuple[list[tuple[int, list[str
             if array and tuple(parts[:2]) == _TOML_TABLE:
                 raise unsupported()
             table = parts
-            if not array:
-                headers.append((n, parts))
+            headers.append((n, parts))
             continue
         key = _toml_key(line, start)
         if key is None or key[1] >= len(line) or line[key[1]] != "=":

@@ -43,7 +43,7 @@ def _class(body: str, i: int) -> tuple[str, int] | None:
     while i < len(body):
         ch = body[i]
         if ch == "]" and not first:
-            return out + "]", i + 1
+            return "(?!/)" + out + "]", i + 1
         if ch == "\\" and i + 1 < len(body):
             out += _escape(body[i + 1], _CLASS_SPECIAL)
             i += 2
