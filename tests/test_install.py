@@ -422,3 +422,16 @@ def test_toml_merge_keeps_the_rest_of_the_file():
     )
     assert _install._merge_toml("a = 1", entry, "c.toml").startswith("a = 1\n\n[mcp_servers.selfgraph]\n")
     assert _install._merge_toml(None, None, "c.toml") is None
+
+
+def test_toml_merge_keeps_arrays_of_tables_after_the_selfgraph_table():
+    entry = {"command": "selfgraph", "args": ["mcp"], "env": {"SELFGRAPH_URI": "g.kuzu"}}
+    arrays = '[[skills.config]]\npath = "/a"\n\n[[skills.config]]\npath = "/b"\n\n[profiles.fast]\nmodel = "o4"\n'
+    merged = _install._merge_toml('[mcp_servers.selfgraph]\ncommand = "old"\n\n' + arrays, entry, "c.toml")
+    assert merged == (
+        '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n'
+        'SELFGRAPH_URI = "g.kuzu"\n\n' + arrays
+    )
+    assert _install._merge_toml(merged, None, "c.toml") == "\n" + arrays
+    only = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[[skills.config]]\npath = "/a"\n'
+    assert _install._merge_toml(only, None, "c.toml") == '\n[[skills.config]]\npath = "/a"\n'

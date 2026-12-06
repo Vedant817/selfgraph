@@ -305,7 +305,7 @@ function tomlLayout(lines: string[], shown: string): [Array<[number, string[]]>,
       if (rest && !rest.startsWith("#")) throw bad(n);
       if (array && isServerTable(parts)) throw unsupported();
       table = parts;
-      if (!array) headers.push([n, parts]);
+      headers.push([n, parts]);
       continue;
     }
     const key = tomlKey(line, start);
