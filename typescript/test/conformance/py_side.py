@@ -2228,9 +2228,23 @@ PG_ROWS = {
     "people": [["1", "Ann Lee"], ["2", None]],
     "companies": [["ACME Corp", "ACME Corp"], ["acme", "Acme"], ["100%", "Hundred"], ["Chloé", "Chloé"]],
     "employment": [["10", "1", "ACME Corp", None], ["11", "2", "acme", None]],
-    "ties": [["20", "1", "acme", "advises"], ["21", "2", "acme", "prefers"], ["22", "1", "100%", "---"]],
+    "ties": [
+        ["20", "1", "acme", "advises"],
+        ["21", "2", "acme", "prefers"],
+        ["22", "1", "100%", "---"],
+        ["23", "1", "acme", ""],
+        ["24", "1", "ACME Corp", None],
+    ],
 }
-PG_WALK = [["works_at", "10"], ["works_at", "11"], ["ties", "20"], ["ties", "21"], ["ties", "22"]]
+PG_WALK = [
+    ["works_at", "10"],
+    ["works_at", "11"],
+    ["ties", "20"],
+    ["ties", "21"],
+    ["ties", "22"],
+    ["ties", "23"],
+    ["ties", "24"],
+]
 
 
 class _PgPool:

@@ -2681,6 +2681,8 @@ const PG_ROWS: Record<string, Array<Array<string | null>>> = {
     ["20", "1", "acme", "advises"],
     ["21", "2", "acme", "prefers"],
     ["22", "1", "100%", "---"],
+    ["23", "1", "acme", ""],
+    ["24", "1", "ACME Corp", null],
   ],
 };
 const PG_WALK = [
@@ -2689,6 +2691,8 @@ const PG_WALK = [
   ["ties", "20"],
   ["ties", "21"],
   ["ties", "22"],
+  ["ties", "23"],
+  ["ties", "24"],
 ];
 
 type PgInternals = {

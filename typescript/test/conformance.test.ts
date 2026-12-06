@@ -137,7 +137,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result.neighbors).toEqual([
       true,
       ["company:%41%43%4d%45%20%43orp", "company:acme"],
-      ["relation:ties:20", "relation:works_at:10"],
+      ["relation:ties:20", "relation:ties:24", "relation:works_at:10"],
     ]);
   });
 
