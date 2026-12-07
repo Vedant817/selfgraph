@@ -97,9 +97,10 @@ the same distinguishing tokens (`distinct_names`). Id derivation is unaffected.
 
 | Rule | Kept apart |
 |------|------------|
-| Digit runs of the case-folded names must be identical as multisets. | `Employee1` and `Employee2`, `Project 12` and `Project 13`, `Server00` and `Server0` |
+| Digit runs of the case-folded names, each with the letters right after it, must be identical as multisets. | `Employee1` and `Employee2`, `Project 12` and `Project 13`, `Server00` and `Server0`, `GPT-4` and `GPT-4o`, `3rd Avenue` and `3 Avenue` |
 | When both names have single-letter words, those must match. | `Model A` and `Model B` (but `John F Kennedy` and `John Kennedy` can merge) |
 | Generational suffixes `Jr`, `Sr`, `II`, `III`, and `IV` must match. | `Bobby Tables Jr` and `Bobby Tables`, `Henry Ford II` and `Henry Ford III` |
+| The `+` and `#` symbols, read as the words `plus` and `sharp`, must match. | `C`, `C++`, and `C#`, `A` and `A+` (but `C++` and `C plus plus` can merge) |
 | When both names have several words, every word of the shorter one (of both, at equal length) needs a counterpart in the other. | `Katherine Zorkfuzzy` and `Katherine Zorkdefault` |
 
 A counterpart is a word it starts with or that starts with it, such as `Jon` and

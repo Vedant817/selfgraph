@@ -544,6 +544,16 @@ an LLM when the graph matters.
 Text was extracted with spaCy NER, without an LLM (Python only). Configure an
 LLM when the graph matters.
 
+#### `caseless_script`
+
+The built-in regex extractor finds names by their capital letters, so it skipped
+text in a script without them, such as Chinese, Japanese, Arabic, or Hindi.
+Configure an LLM to extract names from that text.
+
+The regex extractor adds it next to `basic_extraction` when the text holds a
+letter with no upper or lower case. Names in a cased script in the same text are
+still extracted.
+
 #### `source_skipped`
 
 `sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character,
@@ -573,4 +583,5 @@ warnings in warn mode, maintenance summaries, and schema conversion notes.
 
 Inserting text without an LLM adds an insert warning and logs it:
 `basic_extraction` for the built-in regex extractor, and `ner_extraction` (Python
-only) when spaCy NER did the extraction.
+only) when spaCy NER did the extraction. The regex extractor also adds and logs
+`caseless_script` when the text holds a script without capital letters.

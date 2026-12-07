@@ -122,7 +122,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_prompt_template",
 ]);
 const NEO4J_KEYS = ["node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes"];
-const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction"];
+const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script"];
 const QUERY_EXAMPLES = `
 examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:

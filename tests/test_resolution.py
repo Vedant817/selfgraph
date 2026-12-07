@@ -1043,6 +1043,14 @@ def test_settings_read_the_resolver_from_the_environment(monkeypatch):
         ("Bobby Tables Sr.", "Bobby Tables Jr.", (), True),
         ("Henry Ford II", "Henry Ford III", (), True),
         ("Bobby Tables Jr.", "bobby tables jr", (), False),
+        ("C", "C++", (0.5,), True),
+        ("C", "C#", (0.5,), True),
+        ("A", "A+", (0.5,), True),
+        ("C++", "C plus plus", (), False),
+        ("Disney+", "Disney Plus", (), False),
+        ("GPT-4", "GPT-4o", (), True),
+        ("Python 3.12", "Python 3.13", (), True),
+        ("Apollo 13", "Apollo 17", (), True),
     ],
 )
 def test_distinct_names(a, b, args, distinct):
@@ -1053,7 +1061,7 @@ def test_fuzzy_mode_keeps_distinct_names_apart():
     g = fresh_graph("res", resolver="fuzzy")
     _seed(g, *_people("Katherine Zorkdefault", "Jonathan Smithers", "Bobby Tables")["entities"])
     assets = [f"Employee{i}" for i in range(1, 6)] + [f"Server0{i}" for i in range(5)]
-    assets += ["Project 12", "Project 13", "Model A", "Model B", "Jonathan Smith", "Jonathon Smith"]
+    assets += ["Project 12", "Project 13", "Model A", "Model B", "Jonathan Smith", "Jonathon Smith", "GPT-4", "GPT-4o"]
     batch = _people("Katherine Zorkfuzzy", "Jonathon Smithers", "Bobby Tables Jr")
     batch["entities"] += [{"type": "Asset", "name": n} for n in assets]
     res = run(g.insert.facts(batch))

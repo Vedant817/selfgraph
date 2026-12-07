@@ -101,7 +101,7 @@ _OBJECT_TYPES = {
 _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges with no max_count (default warn)"
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
-_LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
+_LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema codegen FILE: generate Python models from schema JSON

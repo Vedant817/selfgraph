@@ -22,6 +22,7 @@ export const LETTER_CLASS = charClass(LETTER);
 export const ALNUM_CLASS = LETTER_CLASS + charClass(NUMBER);
 export const WORD_CLASS = `${ALNUM_CLASS}_`;
 export const DECIMAL_CLASS = charClass(DECIMAL);
+export const CASELESS_LETTER = `(?![${charClass(CASED)}${charClass(CASE_IGNORABLE)}])[${LETTER_CLASS}]`;
 
 const CASED_CHAR = new RegExp(`^[${charClass(CASED)}]$`, "u");
 const CASE_IGNORABLE_CHAR = new RegExp(`^[${charClass(CASE_IGNORABLE)}]$`, "u");
