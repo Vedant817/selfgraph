@@ -1227,6 +1227,23 @@ def code_hooks():
             home=Path(temp),
         )
         install["credential_preview"] = apply_changes(changes, dry_run=True)
+        home = Path(temp) / "home"
+        (home / ".codex").mkdir(parents=True)
+        (home / ".claude.json").write_text("{}")
+        (home / ".claude.json").chmod(0o644)
+        changes = plan_install(
+            ["claude", "codex"],
+            user=True,
+            remove=False,
+            command="selfgraph",
+            args=["mcp"],
+            settings={"auth": "neo4j:private-password"},
+            cwd=Path(temp),
+            home=home,
+        )
+        install["private_lines"], install["private_logs"] = captured_logs(lambda: apply_changes(changes, dry_run=False))
+        rels = (".claude.json", ".codex/config.toml")
+        install["private_modes"] = {rel: (home / rel).stat().st_mode & 0o777 for rel in rels}
     return {"blocks": blocks, "merged": merged, "skill": skill, "install": install}
 
 

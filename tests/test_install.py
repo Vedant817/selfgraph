@@ -349,6 +349,62 @@ def test_credentials_stay_out_of_project_files(capsys, dirs, argv):
     assert entry["env"][f"SELFGRAPH_{key.upper()}"] == argv[-1]
 
 
+USER_CONFIGS = (
+    ".claude.json",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+    ".codeium/windsurf/mcp_config.json",
+    ".codex/config.toml",
+)
+NEO4J = ("--store", "neo4j", "--uri", "bolt://db:7687")
+OPEN_HINT = "hint: A user config file that holds a credential can be read by other users on this machine. Run "
+
+
+def umasked(mask, capsys, *argv):
+    old = os.umask(mask)
+    try:
+        return install(capsys, *argv)
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("mask", [0o022, 0o002], ids=["umask022", "umask002"])
+def test_global_creates_user_configs_that_only_the_user_can_read(capsys, dirs, mask):
+    project, home = dirs
+    code, _, err = umasked(
+        mask, capsys, "claude", "cursor", "gemini", "windsurf", "codex", "--global", *NEO4J, "--auth", "neo4j:secret"
+    )
+    assert (code, err) == (0, [])
+    assert {rel: (home / rel).stat().st_mode & 0o777 for rel in USER_CONFIGS} == dict.fromkeys(USER_CONFIGS, 0o600)
+    skill = home / ".claude/skills/selfgraph/SKILL.md"
+    assert skill.stat().st_mode & 0o777 == 0o666 & ~mask
+    assert umasked(mask, capsys, "claude", "cursor", "vscode", "gemini", "codex", "--store", "kuzu")[0] == 0
+    for rel in (".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json", ".gemini/settings.json", ".codex/config.toml"):
+        assert (project / rel).stat().st_mode & 0o777 == 0o666 & ~mask
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_global_warns_when_a_credential_goes_into_a_config_others_can_read(capsys, dirs):
+    _, home = dirs
+    (home / ".codex").mkdir()
+    (home / ".claude.json").write_text("{}")
+    (home / ".claude.json").chmod(0o644)
+    (home / ".codex/config.toml").write_text("")
+    (home / ".codex/config.toml").chmod(0o600)
+    code, _, err = install(capsys, "claude", "codex", "--global", *NEO4J, "--auth", "neo4j:secret")
+    assert code == 0
+    assert err[0] == (
+        "selfgraph: credential_file_readable: ~/.claude.json holds a credential and other users can read it; "
+        "run chmod 600 ~/.claude.json"
+    )
+    assert err[1].startswith(OPEN_HINT) and len(err) == 2 and "secret" not in "\n".join(err)
+    assert (home / ".claude.json").stat().st_mode & 0o777 == 0o644
+    assert (home / ".codex/config.toml").stat().st_mode & 0o777 == 0o600
+    assert install(capsys, "claude", "--global", *NEO4J, "--namespace", "x")[2] == []
+    assert install(capsys, "claude", "--global", "--remove")[2] == []
+
+
 @pytest.mark.parametrize(
     ("rel", "text", "message"),
     [

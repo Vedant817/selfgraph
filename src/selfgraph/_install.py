@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import shlex
 import shutil
@@ -38,6 +40,7 @@ _HOOKS = ("post-commit", "post-merge", "post-checkout")
 _HOOK_START = "# >>> selfgraph code hook >>>"
 _HOOK_END = "# <<< selfgraph code hook <<<"
 _HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\n.*?^{re.escape(_HOOK_END)}\n?", re.M | re.S)
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,8 @@ class Change:
     text: str | None
     changed: bool
     files: Mapping[str, str] | None = None
+    private: bool = False
+    secret: bool = False
 
 
 HYDRADB_INSTALL_WARNING = "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server."
@@ -510,7 +515,8 @@ def plan_install(
                 changed = new != old or any(
                     _read(path.parent / key, shown) != value for key, value in (files or {}).items()
                 )
-                changes.append(Change(name, path, shown, new, changed, files))
+                private = scope == "user" and rel != _SKILL
+                changes.append(Change(name, path, shown, new, changed, files, private, private and bool(secret)))
     return changes
 
 
@@ -565,6 +571,20 @@ def _diff(change: Change) -> list[str]:
     ]
 
 
+def _write_private(path: Path, data: bytes) -> bool:
+    """Write a user config file, creating a new one with mode 600 and keeping the mode of an existing one.
+
+    @param path (Path): the file.
+    @param data (bytes): its new content.
+    @return (bool): whether other users can read the file.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        readable = os.name != "nt" and bool(os.fstat(fd).st_mode & 0o044)
+        f.write(data)
+    return readable
+
+
 def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
     """Write changed files, or print redacted unified diffs for a dry run.
 
@@ -598,7 +618,14 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
                 c.path.parent.rmdir()
         else:
             c.path.parent.mkdir(parents=True, exist_ok=True)
-            c.path.write_bytes(c.text.encode("utf-8"))
+            if not c.private:
+                c.path.write_bytes(c.text.encode("utf-8"))
+            elif _write_private(c.path, c.text.encode("utf-8")) and c.secret:
+                _log.warning(
+                    "credential_file_readable: %s holds a credential and other users can read it; run chmod 600 %s",
+                    c.shown,
+                    c.shown,
+                )
     if dry_run:
         lines.append("Dry run: nothing was written.")
     elif any(c.changed for c in changes):

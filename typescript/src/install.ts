@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmdirSync,
@@ -14,6 +17,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
+import { log } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { llmPackages } from "./llm/index.js";
 import { buildLlm, type GraphSettings, parseJson } from "./runtime.js";
@@ -64,6 +68,8 @@ export type Change = {
   text: string | null;
   changed: boolean;
   files?: Record<string, string>;
+  private?: boolean;
+  secret?: boolean;
 };
 
 /**
@@ -523,6 +529,7 @@ export function planInstall(
         files = skillFiles();
         text = files["SKILL.md"]!;
       }
+      const isPrivate = scope === "user" && rel !== SKILL;
       if (old !== null || text !== null)
         changes.push({
           agent: name,
@@ -530,6 +537,8 @@ export function planInstall(
           shown,
           text,
           files,
+          private: isPrivate,
+          secret: isPrivate && secret !== undefined,
           changed:
             text !== old ||
             Object.entries(files ?? {}).some(([rel, value]) => read(join(dirname(path), rel), shown) !== value),
@@ -593,6 +602,24 @@ function diff(change: Change): string[] {
 }
 
 /**
+ * Write a user config file, creating a new one with mode 600 and keeping the mode of an existing one.
+ *
+ * @param path (string): the file.
+ * @param text (string): its new content.
+ * @return (boolean): whether other users can read the file.
+ */
+function writePrivate(path: string, text: string): boolean {
+  const fd = openSync(path, "w", 0o600);
+  try {
+    const readable = process.platform !== "win32" && (fstatSync(fd).mode & 0o044) !== 0;
+    writeFileSync(fd, text, "utf8");
+    return readable;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Write changed files, or print redacted unified diffs for a dry run.
  *
  * @param changes (Change[]): the planned changes.
@@ -621,7 +648,11 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
       if (!readdirSync(dirname(c.path)).length) rmdirSync(dirname(c.path));
     } else {
       mkdirSync(dirname(c.path), { recursive: true });
-      writeFileSync(c.path, c.text, "utf8");
+      if (!c.private) writeFileSync(c.path, c.text, "utf8");
+      else if (writePrivate(c.path, c.text) && c.secret)
+        log(
+          `credential_file_readable: ${c.shown} holds a credential and other users can read it; run chmod 600 ${c.shown}`,
+        );
     }
   }
   if (dryRun) lines.push("Dry run: nothing was written.");
