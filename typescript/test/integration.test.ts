@@ -1309,6 +1309,7 @@ function suite(spec: StoreSpec) {
       ],
       ["ACME hired Ann. Acme grew.", ["thing:acme", "thing:ann"]],
       ["Apollo 13, the flight; we loved Apollo 13!", ["thing:apollo-13"]],
+      ["The 2024 report named Acme. It 3 times.", ["thing:acme"]],
     ];
     for (const [text, expected] of cases) {
       const res = await graph.insert.text(text, { source_id: "near-miss" });

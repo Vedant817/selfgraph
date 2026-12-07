@@ -12,13 +12,23 @@ const WORD = `[${WORD_CLASS}${MARK_CLASS}&.'\\-]`;
 const UPPER = `[${UPPERCASE.map((cp) => `\\u{${cp.toString(16)}}`).join("")}]`;
 const NAME = `${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}])${WORD}*)?`;
 const NUMBER = `[${DECIMAL_CLASS}]${WORD}*`;
-const CAP = new RegExp(`${NAME}(?:[${PY_WS_CLASS}]+${NAME})*(?:[${PY_WS_CLASS}]+${NUMBER})*`, "gu");
+const CAP = new RegExp(`(${NAME}(?:[${PY_WS_CLASS}]+${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`, "gu");
 const CASELESS = new RegExp(CASELESS_LETTER, "u");
 const NON_ASCII = /\P{ASCII}/u;
 const SENT = new RegExp(`(?<=[.!?])[${PY_WS_CLASS}]+`, "u");
 const STOPNAMES = new Set(
   "the a an he she it they we you i this that these those there here his her their our your its".split(" "),
 );
+
+/**
+ * Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+ *
+ * @param name (string): the matched text.
+ * @return (string): the cleaned name.
+ */
+function clean(name: string): string {
+  return pyStrip(pySplit(name).join(" "), ".,;:!?");
+}
 
 /**
  * Heuristic, LLM-free extraction: capitalised runs, with the numbers after them, become entities and neighbours in a sentence are related.
@@ -30,9 +40,9 @@ function regexExtract(text: string): { entities: RawEntity[]; relations: RawRela
   const entities: RawEntity[] = [];
   const relations: RawRelation[] = [];
   for (const sentence of text.split(SENT)) {
-    const found = pySplitLines(sentence).flatMap((line) => Array.from(line.matchAll(CAP), (m) => m[0]));
-    const raw = found.map((n) => pyStrip(pySplit(n).join(" "), ".,;:!?"));
-    const names = [...new Set(raw.filter((n) => n && !STOPNAMES.has(lower(n))))];
+    const found = pySplitLines(sentence).flatMap((line) => Array.from(line.matchAll(CAP)));
+    const kept = found.filter((m) => !STOPNAMES.has(lower(clean(m[1]!)))).map((m) => clean(m[0]));
+    const names = [...new Set(kept.filter((n) => n))];
     entities.push(...names.map((name) => ({ type: FALLBACK_TYPE, name })));
     for (let i = 0; i + 1 < names.length; i++) {
       relations.push({ from_name: names[i]!, type: "RELATED_TO", to_name: names[i + 1]! });

@@ -1031,6 +1031,7 @@ EXTRACT_TEXTS = [
     "Stroustrup made C++20 and C++. Hejlsberg made C#. Syme made F#.",
     "Python 3.12 came before Python 3.13, and GPT-4o followed GPT-4.",
     "马云 founded Alibaba. アリババ",
+    "The 2024 report named Acme. It 3 times. In 2008 Obama won.",
 ]
 
 

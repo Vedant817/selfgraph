@@ -6520,7 +6520,8 @@
    18,
    22,
    25,
-   11
+   11,
+   21
   ]
  },
  "extract": [
@@ -7750,6 +7751,50 @@
      }
     ],
     "relations": [],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "The 2024 report named Acme. It 3 times. In 2008 Obama won.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Acme",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "In 2008",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Obama",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:in-2008",
+      "type": "RELATED_TO",
+      "to_entity": "thing:obama",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
     "preferences": [],
     "decisions": []
    }

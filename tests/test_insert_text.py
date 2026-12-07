@@ -398,6 +398,7 @@ _SAME_NAME = [
     ("Apollo 13, the flight; we loved Apollo 13!", ["thing:apollo-13"]),
     ("Acme, Globex; Initech!", ["thing:acme", "thing:globex", "thing:initech"]),
     ("Acme was founded in 2019 by Jane Doe.", ["thing:acme", "thing:jane-doe"]),
+    ("The 2024 report named Acme. It 3 times.", ["thing:acme"]),
 ]
 
 

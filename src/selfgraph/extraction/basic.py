@@ -32,7 +32,7 @@ _TYPE_MAP = {
 _WORD = rf"[{WORD_CLASS}&.'\-{MARK_CLASS}]"
 _NAME = rf"[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}]){_WORD}*)?"
 _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
-_CAP = re.compile(rf"{_NAME}(?:\s+{_NAME})*(?:\s+{_NUMBER})*")
+_CAP = re.compile(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
 _CASELESS = re.compile(CASELESS_LETTER)
 _SENT = re.compile(r"(?<=[.!?])\s+")
 _STOPNAMES = frozenset(
@@ -109,12 +109,21 @@ def _spacy_extract(nlp, text: str):
     return entities, relations
 
 
+def _clean(name: str) -> str:
+    """Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+
+    @param name (str): the matched text.
+    @return (str): the cleaned name.
+    """
+    return " ".join(name.split()).strip(".,;:!?")
+
+
 def _regex_extract(text: str):
     entities, relations = [], []
     for sentence in _SENT.split(text):
-        found = (m.group(0) for line in sentence.splitlines() for m in _CAP.finditer(line))
-        raw = (" ".join(n.split()).strip(".,;:!?") for n in found)
-        names = list(dict.fromkeys(n for n in raw if n and lower(n) not in _STOPNAMES))
+        found = [m for line in sentence.splitlines() for m in _CAP.finditer(line)]
+        kept = (_clean(m.group(0)) for m in found if lower(_clean(m.group(1))) not in _STOPNAMES)
+        names = list(dict.fromkeys(n for n in kept if n))
         entities.extend(EntityInput(type=_FALLBACK_TYPE, name=name) for name in names)
         relations.extend(
             _RelOut(from_name=a, type="RELATED_TO", to_name=b) for a, b in zip(names, names[1:], strict=False)
