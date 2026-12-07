@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
 
 from ..errors import (
@@ -53,6 +53,39 @@ def _sends_temperature(model: str) -> bool:
     @return (bool): False for any Gemini model.
     """
     return "gemini" not in model.lower()
+
+
+def _rejects_forced_tools(model: str) -> bool:
+    """Report whether the routed Anthropic model rejects a forced tool_choice.
+
+    @param model (str): the litellm model id, with its provider prefix.
+    @return (bool): True when Anthropic rejects forced tools; False for other providers or an unavailable flag.
+    """
+    try:
+        import litellm
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        name, provider, *_ = litellm.get_llm_provider(model)
+        return provider == "anthropic" and AnthropicModelInfo.forced_tool_use_unsupported(name) is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _auto_tool_choice(acompletion: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
+    """Wrap litellm's acompletion so that a forced tool_choice is sent as "auto".
+
+    litellm makes the same change for these models when drop_params is set, but it logs a warning on each call.
+
+    @param acompletion (Callable[..., Awaitable[T]]): litellm's acompletion function.
+    @return (Callable[..., Awaitable[T]]): a function that sends tool_choice "auto" in place of a forced tool.
+    """
+
+    async def call(*args: object, **kwargs: object) -> T:
+        if isinstance(kwargs.get("tool_choice"), Mapping):
+            kwargs["tool_choice"] = "auto"
+        return await acompletion(*args, **kwargs)
+
+    return call
 
 
 def _causes(exc: BaseException) -> Iterator[BaseException]:
@@ -190,6 +223,8 @@ class _UnifiedLLMClient:
         self._model = config.model if prefixed else f"{config.provider}/{config.model}"
         family = self._model.split("/", 1)[0].lower()
         mode = instructor.Mode.JSON if family in _JSON_MODE_PROVIDERS else instructor.Mode.TOOLS
+        if mode is instructor.Mode.TOOLS and _rejects_forced_tools(self._model):
+            acompletion = _auto_tool_choice(acompletion)
         self._client = instructor.from_litellm(acompletion, mode=mode)
 
     async def generate(self, *, system: str, user: str, output: type[T]) -> T:

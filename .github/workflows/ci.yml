@@ -106,7 +106,7 @@ jobs:
         with:
           name: python-dist
           path: dist
-      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,kuzu,code]"
+      - run: uv pip install --system "$(ls dist/*.whl)[dev,tokenizer,kuzu,code,llm]"
       - name: Run every test on every Python version
         run: |
           cov=()
