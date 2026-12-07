@@ -36,10 +36,11 @@ The Kuzu project ([kuzudb/kuzu](https://github.com/kuzudb/kuzu)) is archived on
 GitHub. Its last release is 0.11.3, from 10 October 2025. This has these effects:
 
 - Kuzu gets no more fixes from upstream.
-- The Python SDK works only with kuzu 0.11.3. With an older kuzu, the first
-  insert fails with a Kuzu catalog error about the `JSON` function. If pip
-  keeps an older kuzu, run `pip install "kuzu==0.11.3"`. The TypeScript SDK is
-  tested with kuzu 0.11.3.
+- Both SDKs need kuzu 0.11.3. `KuzuStore` refuses an older kuzu when it
+  opens, with the code [`outdated_package`](errors.md#outdated_package). An
+  older kuzu can stay installed, for example after `pip install --no-deps` or
+  `pip install -U selfgraph` without the `[kuzu]` extra. Then run
+  `pip install "kuzu>=0.11.3"` (TypeScript: `npm install kuzu@^0.11.3`).
 - SelfGraph still supports `KuzuStore`, and CI still runs the test suites on
   it. Kuzu is also the default store of `SelfGraph.connect`, `from_env`, the
   CLI, and the MCP server when you set no store and no URI
@@ -283,6 +284,7 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | `store="neo4j"` or `cypher` pointed at a HydraDB server | the parse error from `initialize`, ending `if this is a HydraDB server use store 'hydradb'` |
 | Another process has the Kuzu database open | the Kuzu lock error, ending `Kuzu allows one process at a time` |
 | Kuzu cannot reserve memory for another database | the Kuzu mmap error, ending `pass a smaller max_db_size` |
+| A kuzu package older than 0.11.3 | `KuzuStore needs kuzu 0.11.3 or later, found <version>; pip install "kuzu>=0.11.3"` (code `outdated_package`; TypeScript ends `npm install kuzu@^0.11.3`) |
 | A second `KuzuStore` on an open path with other options | `KuzuStore('<path>') is already open with different options: <option> <open> vs <new>` (`ValidationError`) |
 | A HydraDB row over the write cap | `HydraDB rejects this write at <n> bytes; ...` |
 | A store URI whose user or password has an unencoded `/`, `?`, `#`, `@`, `[` or `]` (brackets around an IPv6 host are fine), or whose user, password or host has a lookalike such as fullwidth `＠` that NFKC turns into one of `/ ? # @ : [ ]` | `the store URI has an unencoded character in its user or password; percent-encode it (/ as %2F, ? as %3F, # as %23, @ as %40, [ as %5B, ] as %5D)` (`ValidationError`, raised before any driver reads the URI) |

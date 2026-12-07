@@ -129,6 +129,20 @@ def _without_kuzu(monkeypatch, path):
         return KuzuStore(path)
 
 
+def _old_kuzu(monkeypatch, path):
+    """Open a KuzuStore while the kuzu package reports version 0.11.2.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param path (str): the database path.
+    @return (KuzuStore): the store; raises StoreError first.
+    """
+    import kuzu
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kuzu, "__version__", "0.11.2")
+        return KuzuStore(path)
+
+
 def _unreadable_decimal(monkeypatch, path):
     """Run a statement on a KuzuStore whose driver cannot read a DECIMAL, as Kuzu 0.11.3 does for -0.05.
 
@@ -327,6 +341,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
         "missing_package": lambda: _without_kuzu(monkeypatch, str(tmp_path / "missing")),
+        "outdated_package": lambda: _old_kuzu(monkeypatch, str(tmp_path / "old")),
         "not_found": lambda: g.entities.delete("person:nobody"),
         "already_exists": lambda: g.entities.create("Ada", "Person"),
         "extraction_failed": lambda: SelfGraph(

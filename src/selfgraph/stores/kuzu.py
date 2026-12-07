@@ -167,6 +167,8 @@ def _empty_container(value: Any, path: str) -> tuple[str, str] | None:
     return None
 
 
+_MIN_KUZU = (0, 11, 3)
+_VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
 _WS_RUN = re.compile("[ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+")
 
 
@@ -187,6 +189,21 @@ def _kuzu_error(exc: BaseException, prefix: str) -> StoreError:
     if "Buffer manager exception: Mmap for size" in str(exc):
         message += "; too many Kuzu databases open in this process or max_db_size too large; pass a smaller max_db_size"
     return StoreError(message)
+
+
+def _check_kuzu_version(version: object) -> None:
+    """Refuse a kuzu older than 0.11.3, the first release whose JSON functions are built in.
+
+    @param version (object): the kuzu package's __version__, or None when it has none.
+    @return (None): nothing; raises StoreError with code outdated_package for an older kuzu.
+    """
+    match = _VERSION.match(version) if isinstance(version, str) else None
+    if match is None or tuple(int(part or 0) for part in match.groups()) >= _MIN_KUZU:
+        return
+    raise StoreError(
+        f'KuzuStore needs kuzu 0.11.3 or later, found {escape_controls(version)}; pip install "kuzu>=0.11.3"',
+        code="outdated_package",
+    )
 
 
 def _release_store(key: object) -> None:
@@ -359,6 +376,7 @@ class KuzuStore(AutoCommitStore):
             raise StoreError(
                 "the 'kuzu' package is required for KuzuStore; pip install \"selfgraph[kuzu]\"", code="missing_package"
             ) from exc
+        _check_kuzu_version(getattr(kuzu, "__version__", None))
         check_options(
             "KuzuStore",
             (key for key in db_kwargs if key not in inspect.signature(kuzu.Database).parameters),

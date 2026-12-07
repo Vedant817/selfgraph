@@ -108,7 +108,7 @@ from selfgraph.runtime import (
 )
 from selfgraph.schema import PropertySpec, validate_against_schema
 from selfgraph.schema_codegen import check_generated_properties
-from selfgraph.stores.kuzu import _kuzu_error
+from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 from selfgraph.terms import expand_tokens, schema_forms
 
@@ -2117,6 +2117,34 @@ async def kuzu_open_errors():
         holder.kill()
         holder.wait()
     return {"locked": locked, "read_only_empty": await opened(os.path.join(root, "none.kuzu"), read_only=True)}
+
+
+def kuzu_versions():
+    """Check each kuzu version string against the KuzuStore minimum, with the install command masked.
+
+    @return (list): "accepted", or [code, message, hint] of the refusal, per version.
+    """
+    out = []
+    for version in (
+        "0.6.1",
+        "0.11.2",
+        "0.11.2-dev.29",
+        "0.11",
+        "0.11.3",
+        "0.11.3-dev.52",
+        "0.11.10",
+        "0.12.0",
+        "1.0",
+        "",
+        "unknown",
+    ):
+        try:
+            _check_kuzu_version(version)
+        except SelfGraphError as exc:
+            out.append([exc.code, str(exc).replace('pip install "kuzu>=0.11.3"', "<install>"), exc.hint])
+        else:
+            out.append("accepted")
+    return out
 
 
 USES_SPEC = {
@@ -5800,6 +5828,9 @@ async def main():
         return
     if cmd == "pg_store":
         json.dump(await pg_store(), sys.stdout, sort_keys=True, ensure_ascii=False, default=str)
+        return
+    if cmd == "kuzu_versions":
+        json.dump(kuzu_versions(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "kuzu_open_errors":
         json.dump(await kuzu_open_errors(), sys.stdout, sort_keys=True, ensure_ascii=False)
