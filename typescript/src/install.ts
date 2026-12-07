@@ -99,16 +99,18 @@ function masked(value: string): string {
   const uri = maskUri(value);
   const start = uri.search(/[?#]/);
   if (start < 0) return uri;
+  const scan = (text: string): string => text.replace(/([?#&;])([^?#&;=]*)=([^#&;]*)/g, param);
   const param = (whole: string, separator: string, raw: string, secret: string): string => {
     const name = raw
       .replaceAll("+", " ")
       .replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
       .toLowerCase()
       .replace(/[^a-z0-9]/g, "");
+    if (!secret) return whole;
     const named = name === "sig" || /key|token|secret|passw|pwd|auth|credential|signature/.test(name);
-    return named && secret ? `${separator}${raw}=***` : whole;
+    return `${separator}${raw}=${named ? "***" : scan(secret)}`;
   };
-  return uri.slice(0, start) + uri.slice(start).replace(/([?#&;])([^?#&;=]*)=([^?#&;]*)/g, param);
+  return uri.slice(0, start) + scan(uri.slice(start));
 }
 
 /** Read the packaged skill directory. @return (Record<string, string>): relative paths and text. */
@@ -600,6 +602,7 @@ function diff(change: Change): string[] {
           return whole;
         }
       })
+      .replace(/'([^'\n]*)'/g, (_, inner: string) => `'${masked(inner)}'`)
       .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/\s]*@/g, "$1***@")
       .replace(
         /((?:auth|password|token|api_key)["']?\s*[:=]\s*)(?!\*\*\*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,}\]]+)/i,

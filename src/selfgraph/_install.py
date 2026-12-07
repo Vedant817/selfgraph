@@ -116,13 +116,17 @@ def _masked(value: str) -> str:
     if not start:
         return value
 
+    pattern = r"([?#&;])([^?#&;=]*)=([^#&;]*)"
+
     def param(match):
+        if not match[3]:
+            return match[0]
         name = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), match[2].replace("+", " "))
         name = re.sub(r"[^a-z0-9]", "", name.lower())
         secret = name == "sig" or re.search(r"key|token|secret|passw|pwd|auth|credential|signature", name)
-        return f"{match[1]}{match[2]}=***" if secret and match[3] else match[0]
+        return f"{match[1]}{match[2]}={'***' if secret else re.sub(pattern, param, match[3])}"
 
-    return value[: start.start()] + re.sub(r"([?#&;])([^?#&;=]*)=([^?#&;]*)", param, value[start.start() :])
+    return value[: start.start()] + re.sub(pattern, param, value[start.start() :])
 
 
 def _skill_files() -> dict[str, str]:
@@ -569,6 +573,7 @@ def _diff(change: Change) -> list[str]:
         token = r'"(?:\\.|[^"\\])*"'
         line = re.sub(f"({token})(\\s*[:=]\\s*)({token})", pair, line)
         line = re.sub(token, quoted, line)
+        line = re.sub(r"'([^'\n]*)'", lambda m: f"'{_masked(m[1])}'", line)
         line = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@", r"\1***@", line)
         value = token + r"|'[^']*'|[^\s,}\]]+"
         pattern = r"(?i)((?:auth|password|token|api_key)[\"']?\s*[:=]\s*)(?!\*\*\*)(" + value + ")"

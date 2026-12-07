@@ -1252,6 +1252,7 @@ const INSTALL_URLS = [
   "https://llm.example/v1?%61pi_key=private&x=1",
   "https://llm.example/v1?A=1;Sig=private#access_token=private",
   "https://llm.example/v1?api+key=private&redirect=https://x?token=private",
+  "https://llm.example/v1?sig=?private",
   "https://llm.example/v1?api-version=2024-01-01&api_key=",
   "https://llm.example/v1#section",
   "llm.example/v1?api_key=private",

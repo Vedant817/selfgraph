@@ -100,6 +100,8 @@ QUERY_CREDENTIALS = [
     ["--llm-base-url", "https://llm.example/v1?a=1&a=2&sig=secret"],
     ["--llm-base-url", "https://llm.example/v1#access_token=secret"],
     ["--llm-base-url", "https://llm.example/v1?X-Amz-Credential=secret"],
+    ["--llm-base-url", "https://llm.example/v1?sig=?secret"],
+    ["--llm-base-url", "https://llm.example/v1?next=https://x.example?token=secret"],
     ["--store", "neo4j", "--uri", "bolt://db:7687?password=secret"],
     ["--llm-tasks", '{"entities": {"model": {"base_url": "https://llm.example/v1?token=secret"}}}'],
 ]
@@ -135,11 +137,20 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
 
 
 def test_dry_run_masks_query_credentials(capsys, dirs):
+    project, _ = dirs
     url = "https://llm.example/v1?api-version=1&sig=private-sig#access_token=private-token"
     code, out, _ = install(capsys, "claude", "--global", "--dry-run", "--llm-base-url", url)
     assert code == 0
     assert "private-" not in "\n".join(out)
     assert any("v1?api-version=1&sig=***#access_token=***" in line for line in out)
+    (project / ".codex").mkdir()
+    (project / ".codex/config.toml").write_text(
+        f"[mcp_servers.selfgraph]\ncommand = 'x'\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_LLM_BASE_URL = '{url}'\n"
+    )
+    code, out, _ = install(capsys, "codex", "--remove", "--dry-run")
+    assert code == 0
+    assert "private-" not in "\n".join(out)
+    assert any("v1?api-version=1&sig=***#access_token=***'" in line for line in out)
 
 
 def test_llm_key_reference_resolves_at_runtime(monkeypatch):

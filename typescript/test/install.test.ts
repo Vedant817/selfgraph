@@ -138,6 +138,8 @@ it("keeps a URL query credential out of project files", () => {
     ["--llm-base-url", "https://llm.example/v1?a=1&a=2&sig=secret"],
     ["--llm-base-url", "https://llm.example/v1#access_token=secret"],
     ["--llm-base-url", "https://llm.example/v1?X-Amz-Credential=secret"],
+    ["--llm-base-url", "https://llm.example/v1?sig=?secret"],
+    ["--llm-base-url", "https://llm.example/v1?next=https://x.example?token=secret"],
     ["--store", "neo4j", "--uri", "bolt://db:7687?password=secret"],
     ["--llm-tasks", '{"entities": {"model": {"base_url": "https://llm.example/v1?token=secret"}}}'],
   ]) {
@@ -174,6 +176,15 @@ it("masks query credentials in a dry-run diff", () => {
   expect(result.code).toBe(0);
   expect(result.out.join("\n")).not.toMatch(/private-/);
   expect(result.out.some((line) => line.includes("v1?api-version=1&sig=***#access_token=***"))).toBe(true);
+  mkdirSync(join(where.project, ".codex"));
+  writeFileSync(
+    join(where.project, ".codex/config.toml"),
+    `[mcp_servers.selfgraph]\ncommand = 'x'\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_LLM_BASE_URL = '${url}'\n`,
+  );
+  const removed = install(where, ["codex", "--remove", "--dry-run"]);
+  expect(removed.code).toBe(0);
+  expect(removed.out.join("\n")).not.toMatch(/private-/);
+  expect(removed.out.some((line) => line.includes("v1?api-version=1&sig=***#access_token=***'"))).toBe(true);
 });
 
 it("resolves a named key at runtime and installs the capability launch packages", () => {
