@@ -60,15 +60,15 @@ def test_falls_back_to_a_python_that_has_selfgraph(tmp_path):
     assert json.loads(result.stdout)["reachable"] is True
 
 
-def test_falls_back_to_a_local_npm_install(tmp_path):
-    stub(tmp_path / "bin/npx", 'echo "npx $*"')
+def test_falls_back_to_a_local_npm_install_in_a_parent_directory(tmp_path):
+    stub(tmp_path / "node_modules/.bin/selfgraph", 'echo "npm $*"')
+    stub(tmp_path / "bin/python3", "exit 1")
     result = run(tmp_path, "--namespace", "n")
-    assert (result.returncode, result.stdout) == (0, "npx --no @hydradb/selfgraph readiness --namespace n\n")
+    assert (result.returncode, result.stdout) == (0, "npm readiness --namespace n\n")
 
 
 def test_reports_a_missing_command(tmp_path):
     stub(tmp_path / "bin/python3", "exit 1")
-    stub(tmp_path / "bin/npx", "exit 1")
     result = run(tmp_path)
     assert result.returncode == 127 and result.stdout == ""
     assert "no selfgraph command found" in result.stderr and "pipx install selfgraph" in result.stderr
