@@ -120,23 +120,38 @@ See [tiers](https://github.com/hydra-db/selfgraph/blob/main/docs/tiers.md).
 ## Facts that change
 
 A newer fact can retire an older one. Set `from.max_count: 1` on `WORKS_AT` in the schema
-to keep one employer per person with `supersede`:
+to keep one employer per person with `supersede`. This runs with `pip install "selfgraph[kuzu]"`:
 
 ```python
+import asyncio
+
+from selfgraph import KuzuStore, SelfGraph
+
 schema = {
     "relations": [
         {"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}},
     ],
 }
-graph = SelfGraph(store=store, schema=schema, contradiction="supersede")
-await graph.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
-await graph.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
 
-await graph.retrieve("where does Ann work")  # Globex
-await graph.retrieve("where does Ann work", as_of="2021-06-01")  # Acme
+
+async def main() -> None:
+    async with SelfGraph(store=KuzuStore(":memory:"), schema=schema, contradiction="supersede") as graph:
+        await graph.entities.create("Ann", "Person")
+        await graph.entities.create("Acme", "Company")
+        await graph.entities.create("Globex", "Company")
+        await graph.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
+        await graph.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
+
+        now = await graph.retrieve("where does Ann work")
+        then = await graph.retrieve("where does Ann work", as_of="2021-06-01")
+        print(now.subgraph.relations[0].to_entity)  # company:globex
+        print(then.subgraph.relations[0].to_entity)  # company:acme
+
+
+asyncio.run(main())
 ```
 
-The retired relation keeps its history and records what replaced it. Run the [supersede lesson](https://github.com/hydra-db/selfgraph/blob/main/docs/tutorial/index.md#supersede-an-older-fact) to create the entities and run the full example. See [contradictions](https://github.com/hydra-db/selfgraph/blob/main/docs/schema.md#contradictions). `graph.diff(since, until)` lists what the graph stored between two known times: relations added, revised, retired, and certified, preference versions, decision writes, merges and unmerges, and source versions ([changes between known times](https://github.com/hydra-db/selfgraph/blob/main/docs/retrieval.md#changes-between-known-times)).
+The retired relation keeps its history and records what replaced it. The [supersede lesson](https://github.com/hydra-db/selfgraph/blob/main/docs/tutorial/index.md#supersede-an-older-fact) has the same example in TypeScript. See [contradictions](https://github.com/hydra-db/selfgraph/blob/main/docs/schema.md#contradictions). `graph.diff(since, until)` lists what the graph stored between two known times: relations added, revised, retired, and certified, preference versions, decision writes, merges and unmerges, and source versions ([changes between known times](https://github.com/hydra-db/selfgraph/blob/main/docs/retrieval.md#changes-between-known-times)).
 
 ## Ontology
 
