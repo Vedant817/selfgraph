@@ -2199,6 +2199,9 @@ async def check_answerable(
 ) -> AnswerabilityReport:
     """Read the namespace and judge whether it holds what a question asks about; see answerability.
 
+    A store with a seed_candidates read is judged, when as_of is None, over the entities the question names and
+    those within depth hops of them, and the report has truncated set to true.
+
     @param graph (SelfGraph): the open graph to read.
     @param question (str): the question.
     @param terms (list[str] | None): the terms to check, or None to take them from the question.
@@ -2207,9 +2210,18 @@ async def check_answerable(
     @return (AnswerabilityReport): the coverage of each term, the connectivity, and the verdict.
     """
     ns = graph.namespace
-    entities = await scan_entities(graph.store, ns)
+    seeded = as_of is None and getattr(graph.store, "seed_candidates", None) is not None
+    if seeded:
+        found, _, _ = await _seed(graph, ns, " ".join([question, *(terms or [])]), _MAX_POOL, "bm25", None, None)
+        dist, relations, _ = await _traverse(graph, ns, [e.id for e, _ in found], "bfs", depth, _MAX_POOL, _MAX_POOL)
+        known = {e.id: e for e, _ in found}
+        await _load(graph, ns, known, dist)
+        entities = [known[eid] for eid in dist if eid in known]
+    else:
+        entities = await scan_entities(graph.store, ns)
     if as_of is None:
-        relations = await scan_relations(graph.store, ns)
+        if not seeded:
+            relations = await scan_relations(graph.store, ns)
         fetch = partial(_ops.list_preferences, graph.store, ns, subject_entity=None, key=None, stance=None)
         preferences = await _paged(fetch)
     else:
@@ -2219,4 +2231,6 @@ async def check_answerable(
         entities = [e for e in entities if e.id in visible]
     keys = [k for item in (*entities, *relations) for k in item.properties]
     keys += [p.key for p in preferences]
-    return answerability(question, terms, entities, relations, keys, graph.schema, depth)
+    report = answerability(question, terms, entities, relations, keys, graph.schema, depth)
+    report.truncated = seeded
+    return report

@@ -100,7 +100,12 @@ still find them by meaning. `as_of` judges the graph as it stood then, with the
 [as_of rules](retrieval.md#as-of-a-point-in-time), and `known_at` judges only what
 it held at that time ([As the graph knew it](retrieval.md#as-the-graph-knew-it)).
 The check reads every entity
-and relation in the namespace.
+and relation in the namespace. A store that cannot list every row, such as the
+[Postgres store](backends.md#postgres-tables-read-only), is judged over the
+entities whose names hold a word of the question or of `terms`, found as
+`retrieve` seeds, and the entities within `depth` hops of them. That report has
+`truncated` set to true, since a term only some unread row covers counts as
+missing. Such a store raises `unsupported_read` for `as_of` and `known_at`.
 
 ## Hubs
 

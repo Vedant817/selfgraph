@@ -888,6 +888,7 @@ export interface AnswerabilityReport {
   hub_only: string[][];
   /** Set when the check cannot rule out what embedding seeds would find. */
   note: string | null;
+  truncated?: boolean;
 }
 
 export interface LintIssue {

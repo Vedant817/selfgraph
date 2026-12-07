@@ -288,6 +288,9 @@ A store that cannot list every entity may implement `seed_candidates(ns, terms)`
 (`seedCandidates` in TypeScript). It returns the stored properties of the entities
 whose names hold one of the query words. `retrieve` and `search` then rank only
 those candidates with BM25, instead of reading every entity page.
+`check_answerable` without `as_of` judges those candidates and the entities within
+`depth` hops of them, and sets `truncated` to true on its report, which leaves
+`truncated` out when it is false.
 
 A store that cuts an edge read short, for example at an engine limit, calls
 `selfgraph.retrieval.mark_partial()` (`markPartial` in TypeScript) during the read.
@@ -436,17 +439,20 @@ namespace (`namespace=`, default `default`; the CLI and MCP pass theirs), so two
 graphs with different namespaces cannot share one store.
 
 **What works.** `retrieve` from a question or from `entity_ids`, `neighbors`,
-`find_path`, `entities.get`, `entities.find`, and `relations.get`. Each read sees
+`find_path`, `entities.get`, `entities.find`, `relations.get`, and
+`check_answerable`. `check_answerable` judges the rows whose names hold a word
+of the question, found as `retrieve` seeds them, and the rows within `depth`
+hops of them, and sets `truncated` to true on its report
+([check_answerable](trust.md#check_answerable)). Each read sees
 the rows as they are now: pg_hydradb's triggers update its link index in the same
 transaction as the application's write.
 
 **What is refused.** Every write raises `StoreError` with code `read_only_store`.
 A read that lists or counts every row (`entities.list`, `relations.list`,
-`check_answerable`, `namespaces`, `suggest_schema`) or runs Cypher raises code
+`namespaces`, `suggest_schema`) or runs Cypher raises code
 `unsupported_read`; `readiness` reports the graph ready with no counts.
-`check_answerable` is refused even when you pass a schema, because it reads every
-entity and relation to judge a question, and this store reads rows only by id,
-by name, or by a walk from known rows. A graph that is not registered, is paused for
+`check_answerable` with `as_of` or `known_at` raises `unsupported_read` too,
+because rows carry no history. A graph that is not registered, is paused for
 `hydradb.refresh_graph`, or that the login cannot read fails `initialize` with code
 `graph_unavailable`. When a registered table, column, or schema is renamed while
 the store is open, the next read reads the registration again and tries once
