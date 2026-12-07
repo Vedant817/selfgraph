@@ -222,6 +222,22 @@ def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv
     assert packages(install(capsys, "codex", *argv)[2]) == []
 
 
+def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkeypatch):
+    assert install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
+    monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
+    monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
+    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "falkordb" else real(name, *a))
+    argv = ["--store", "falkordb", "--uri", "127.0.0.1:6379", "llm", "enable", "openai/gpt-4o-mini", "cursor"]
+    assert main(argv) == 0
+    err = capsys.readouterr().err.splitlines()
+    assert [line for line in err if "package" in line] == [
+        "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
+        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+    ]
+
+
 def test_reads_the_entry_env_from_json_and_toml():
     toml = (
         '[mcp_servers.selfgraph]\ncommand = "npx"\nnote = "a\u2028b"\n\n[mcp_servers.selfgraph.env]\n'

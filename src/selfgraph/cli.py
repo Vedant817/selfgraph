@@ -20,6 +20,7 @@ from ._diff import timeline_view
 from ._install import (
     AGENTS,
     HYDRADB_INSTALL_WARNING,
+    Change,
     apply_changes,
     apply_hooks,
     install_llm,
@@ -1661,10 +1662,20 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         auth = parse_auth(settings.auth)
         if auth is None or not auth[1].strip():
             print(f"warning: {HYDRADB_INSTALL_WARNING}", file=sys.stderr)
-    for missing in dict.fromkeys(missing_store_package(c.store) for c in changes if c.store and not args.remove):
+    if not args.remove:
+        _warn_missing_store_packages(changes)
+    return 0
+
+
+def _warn_missing_store_packages(changes: list[Change]) -> None:
+    """Print one warning for each store package that an installed entry needs and the server Python does not have.
+
+    @param changes (list[Change]): the planned changes, each with the store its entry resolves to.
+    @return (None): nothing.
+    """
+    for missing in dict.fromkeys(missing_store_package(c.store) for c in changes if c.store):
         if missing:
             print(f"warning: {missing}", file=sys.stderr)
-    return 0
 
 
 def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
@@ -1694,6 +1705,7 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     if not args.dry_run:
         install_llm()
         print("\n".join(apply_changes(changes, dry_run=False)), flush=True)
+    _warn_missing_store_packages(changes)
     return 0
 
 

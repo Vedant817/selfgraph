@@ -327,6 +327,21 @@ describe("selfgraph install", () => {
       [pinned, {}, pinned],
       [dashed, {}, [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "mcp"]],
       [custom, {}, custom],
+      [[...SERVER_ARGS, "--read-only"], {}, [...KUZU_ARGS, "--read-only"]],
+      [
+        ["-y", "--", "selfgraph", "--store", "kuzu", "mcp"],
+        {},
+        ["-y", "-p", "kuzu", "--", "selfgraph", "--store", "kuzu", "mcp"],
+      ],
+      [KUZU_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
+      [
+        [...pinned, "--read-only"],
+        { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://h:7687" },
+        [...SERVER_ARGS, "--read-only"],
+      ],
+      [plus(llm, "falkordb"), {}, plus(llm, "kuzu")],
+      [SERVER_ARGS, { SELFGRAPH_STORE: "__proto__", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
+      [SERVER_ARGS, { SELFGRAPH_STORE: "constructor", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
       [llm, postgres, plus(llm, "pg")],
       [SERVER_ARGS, { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
@@ -350,7 +365,7 @@ describe("selfgraph install", () => {
       [{}, SERVER_ARGS, plus(llm, "kuzu")],
       [falkor, SERVER_ARGS, plus(llm, "falkordb")],
       [{}, pinned, [...llm.slice(0, -2), "-p", "kuzu@0.11.3", "selfgraph", "mcp"]],
-      [{}, plus(SERVER_ARGS, "falkordb"), [...llm.slice(0, -2), "-p", "falkordb", "-p", "kuzu", "selfgraph", "mcp"]],
+      [{}, plus(SERVER_ARGS, "falkordb"), plus(llm, "kuzu")],
     ] as Array<[Record<string, string>, string[], string[]]>) {
       const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before, env: prior } } };
       writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));

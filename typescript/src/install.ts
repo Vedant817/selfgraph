@@ -768,13 +768,29 @@ export function llmServerArgs(settings: GraphSettings): string[] {
 const packageName = (spec: string): string => (spec.indexOf("@", 1) < 0 ? spec : spec.slice(0, spec.indexOf("@", 1)));
 
 /**
- * List the packages that npx arguments install with -p or --package, before any -- separator.
+ * Find the selfgraph command in npx arguments, after the npx options and any -- separator.
+ *
+ * @param args (string[]): the arguments.
+ * @return (number): its index, or -1 when the first command is not selfgraph.
+ */
+function commandAt(args: string[]): number {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return args[i + 1] === "selfgraph" ? i + 1 : -1;
+    if (arg === "-p" || arg === "--package") i++;
+    else if (!arg.startsWith("-")) return arg === "selfgraph" ? i : -1;
+  }
+  return -1;
+}
+
+/**
+ * List the packages that npx arguments install with -p or --package before the selfgraph command.
  *
  * @param args (string[]): the arguments.
  * @return (string[]): the package specs.
  */
 function packagesOf(args: string[]): string[] {
-  const options = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  const options = args.slice(0, Math.max(commandAt(args), 0));
   return options.flatMap((arg, i) => {
     if ((arg === "-p" || arg === "--package") && i + 1 < options.length) return [options[i + 1]!];
     return arg.startsWith("--package=") ? [arg.slice("--package=".length)] : [];
@@ -782,46 +798,62 @@ function packagesOf(args: string[]): string[] {
 }
 
 /**
- * Add packages to npx arguments that end in selfgraph mcp, skipping each package already there in any version.
+ * Edit the packages of npx arguments that run selfgraph: drop some, then add others, keeping every other argument.
  *
  * @param args (string[]): the arguments.
- * @param packages (string[]): the package specs to add with -p.
- * @return (string[]): the arguments with the packages before selfgraph mcp and any -- before it, or the same
- *   arguments when they do not end in selfgraph mcp.
+ * @param packages (string[]): the package specs to add with -p, skipping each one already there in any version.
+ * @param keep ((spec: string) => boolean): whether an existing package stays; default every one.
+ * @return (string[]): the new arguments, or the same ones when their command is not selfgraph.
  */
-function withPackages(args: string[], packages: string[]): string[] {
-  if (args.length < 2 || args.at(-2) !== "selfgraph" || args.at(-1) !== "mcp") return args;
-  const have = new Set(packagesOf(args).map(packageName));
+function withPackages(args: string[], packages: string[], keep: (spec: string) => boolean = () => true): string[] {
+  const at = commandAt(args);
+  if (at < 0) return args;
+  const options: string[] = [];
+  for (let i = 0; i < at; i++) {
+    const arg = args[i]!;
+    const pair = (arg === "-p" || arg === "--package") && i + 1 < at;
+    const spec = pair ? args[i + 1]! : arg.startsWith("--package=") ? arg.slice("--package=".length) : null;
+    if (spec === null || keep(spec)) options.push(...(pair ? [arg, args[i + 1]!] : [arg]));
+    if (pair) i++;
+  }
+  const have = new Set(packagesOf([...options, ...args.slice(at)]).map(packageName));
   const added: string[] = [];
   for (const pkg of packages) {
     if (have.has(packageName(pkg))) continue;
     have.add(packageName(pkg));
     added.push("-p", pkg);
   }
-  const at = args.at(-3) === "--" ? -3 : -2;
-  return [...args.slice(0, at), ...added, ...args.slice(at)];
+  const end = options.at(-1) === "--" ? options.length - 1 : options.length;
+  return [...options.slice(0, end), ...added, ...options.slice(end), ...args.slice(at)];
 }
 
 /**
- * Choose the npx arguments for an existing selfgraph entry, keeping its store packages and the ones llm enable added.
+ * Whether a package spec names a package that a store loads.
+ *
+ * @param spec (string): the spec, such as kuzu@0.11.3.
+ * @return (boolean): true for kuzu, falkordb, or pg.
+ */
+const isStorePackage = (spec: string): boolean => STORE_PACKAGE_NAMES.includes(packageName(spec));
+
+/**
+ * Choose the npx arguments for an existing selfgraph entry, keeping the packages llm enable added.
  *
  * @param previous (unknown): the existing entry's arguments.
- * @param next (string[]): the new arguments; the default ones, with or without a store package, keep the existing
- *   arguments and add that package, and others replace them but keep the existing store package specs.
+ * @param next (string[]): the new arguments, with the package of the entry's store when it needs one. The default
+ *   ones keep the existing arguments, and others replace them. Either way, only the store package in next stays, and
+ *   an existing spec of it, such as a pinned version, wins.
  * @return (string[]): the arguments to write.
  */
 function keepArgs(previous: unknown, next: string[]): string[] {
   if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
+  const wanted = packagesOf(next).filter(isStorePackage);
+  const names = wanted.map(packageName);
+  const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
   const defaults = packagesOf(SERVER_ARGS);
-  const isStore = (pkg: string) => STORE_PACKAGE_NAMES.includes(packageName(pkg));
-  const extra = packagesOf(next).filter((pkg) => !defaults.includes(pkg));
-  if (extra.every(isStore)) return withPackages(previous, extra);
-  const rest = next.filter((arg, i) => {
-    const spec = arg.startsWith("--package=") ? arg.slice("--package=".length) : arg;
-    const option = ["-p", "--package"].includes(next[i - 1] ?? "") || arg.startsWith("--package=");
-    return !(option && isStore(spec)) && !(["-p", "--package"].includes(arg) && isStore(next[i + 1] ?? ""));
-  });
-  return withPackages(rest, [...packagesOf(previous), ...extra].filter(isStore));
+  if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
+    return withPackages(previous, wanted, store);
+  const pinned = packagesOf(previous).filter((pkg) => isStorePackage(pkg) && store(pkg));
+  return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
 }
 
 const TOML_STRING = /^[ \t]*=[ \t]*("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*')/;
@@ -891,7 +923,8 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
  */
 export function storePackage(env: Record<string, string>): string | null {
   const settings = { ...DEFAULT_SETTINGS, store: env.SELFGRAPH_STORE || null, uri: env.SELFGRAPH_URI || null };
-  return STORE_PACKAGES[storeKind(settings as GraphSettings)] ?? null;
+  const kind = storeKind(settings as GraphSettings);
+  return Object.hasOwn(STORE_PACKAGES, kind) ? STORE_PACKAGES[kind]! : null;
 }
 
 /** Install the LLM extra. @param settings (GraphSettings): config. @param run (Function): installer. @return (void): nothing. */
