@@ -18,7 +18,8 @@ Install `selfgraph[kuzu]` for an embedded store, and `selfgraph[llm]` for extrac
 Configure the store and namespace before writing. `selfgraph init` checks the connection.
 `selfgraph install` adds the MCP server and this directory to a supported agent config.
 Use `selfgraph readiness` to check reachability and graph contents. The helper
-`scripts/readiness.sh` forwards connection flags to that command.
+`scripts/readiness.sh` finds the installed command (on PATH, in `./.venv`, through
+`python3 -m selfgraph`, or a local npm install) and forwards connection flags to it.
 
 ## Choose a read
 
