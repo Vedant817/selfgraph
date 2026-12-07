@@ -8,7 +8,7 @@ for cmd in .venv/bin/selfgraph .venv/Scripts/selfgraph; do
   fi
 done
 for py in python3 python; do
-  if command -v "$py" >/dev/null 2>&1 && "$py" -c "import selfgraph" >/dev/null 2>&1; then
+  if command -v "$py" >/dev/null 2>&1 && "$py" -c "import selfgraph.__main__" >/dev/null 2>&1; then
     exec "$py" -m selfgraph readiness "$@"
   fi
 done

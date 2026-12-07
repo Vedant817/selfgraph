@@ -72,3 +72,10 @@ def test_reports_a_missing_command(tmp_path):
     result = run(tmp_path)
     assert result.returncode == 127 and result.stdout == ""
     assert "no selfgraph command found" in result.stderr and "pipx install selfgraph" in result.stderr
+
+
+def test_skips_a_python_that_only_sees_a_selfgraph_directory(tmp_path):
+    (tmp_path / "work/selfgraph").mkdir(parents=True)
+    stub(tmp_path / "bin/python3", f'exec "{sys.executable}" -S "$@"')
+    result = run(tmp_path)
+    assert result.returncode == 127 and "no selfgraph command found" in result.stderr
