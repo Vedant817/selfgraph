@@ -50,6 +50,7 @@ export function py(
     | "kuzu_scheme_errors"
     | "kuzu_params"
     | "kuzu_open_errors"
+    | "kuzu_versions"
     | "pg_store"
     | "kuzu_read_only"
     | "token_chunks",

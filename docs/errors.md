@@ -125,6 +125,16 @@ ask the user to.
 LLM dependency checks raise `SetupError` at client or graph construction, before
 any extraction runs. Catch it separately from runtime `ExtractionError`.
 
+#### `outdated_package`
+
+An optional package is older than SelfGraph needs. Run the upgrade command in the
+message, or ask the user to.
+
+`KuzuStore` checks the kuzu version when it opens, once per store, and refuses a
+kuzu older than 0.11.3 with this code. The message names the version it found.
+A pre-release of 0.11.3 or later passes, and so does a version string that the
+check cannot read.
+
 #### `read_only_query`
 
 `run_cypher` runs a single read. Write through the typed tools instead. Do not

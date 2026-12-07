@@ -39,7 +39,7 @@ import { parseOrThrow } from "../src/models.js";
 import { checkSettings, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
 import { kuzuError } from "../src/stores/kuzu.js";
-import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC } from "./helpers.js";
+import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, withKuzuVersion } from "./helpers.js";
 import { callProviderMessage } from "./llmServer.js";
 
 const DOCS = readFileSync(new URL("../../docs/errors.md", import.meta.url), "utf8");
@@ -289,6 +289,7 @@ describe("error codes", () => {
           user: "x",
           output: z.object({ ok: z.boolean() }),
         }),
+      outdated_package: () => withKuzuVersion("0.11.2", () => new KuzuStore(join(lockDir, "old")).initialize()),
       not_found: () => g.entities.delete("person:nobody"),
       already_exists: () => g.entities.create("Ada", "Person"),
       extraction_failed: () => new SelfGraph(g.store, { llm: failing }).insert.text("Ada."),

@@ -76,6 +76,23 @@ export async function holdKuzuLock(path: string): Promise<() => Promise<void>> {
 }
 
 /**
+ * Run a call while the installed kuzu package reports another version, as an older kuzu would.
+ *
+ * @param version (string): the version kuzu reports during the call.
+ * @param call (() => Promise<T>): the call to run.
+ * @return (Promise<T>): the call's result.
+ */
+export async function withKuzuVersion<T>(version: string, call: () => Promise<T>): Promise<T> {
+  const kuzu = (await import("kuzu")).default;
+  const spy = vi.spyOn(kuzu.Database, "getVersion").mockReturnValue(version);
+  try {
+    return await call();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+/**
  * Make a Kuzu database path in a temp directory, closed and removed after the suite.
  *
  * @param prefix (string): the directory name prefix.

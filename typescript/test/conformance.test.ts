@@ -18,6 +18,7 @@ import {
   kuzuSchemeErrors,
   kuzuStatements,
   kuzuValues,
+  kuzuVersions,
   pgStore,
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
@@ -154,6 +155,17 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         count: 1,
         sample: ['CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);'],
       },
+    ]);
+  });
+
+  it("refuses the same kuzu versions with the same code, message, and hint in both languages", () => {
+    const result = kuzuVersions();
+    expect(result).toEqual(py("kuzu_versions", "-", "-"));
+    const refused = ["outdated_package", "KuzuStore needs kuzu 0.11.3 or later, found 0.11.2; <install>"];
+    expect(result[1]).toEqual([...refused, expect.any(String)]);
+    expect(result.map((r) => (r === "accepted" ? r : (r as string[])[0]))).toEqual([
+      ...Array(4).fill("outdated_package"),
+      ...Array(7).fill("accepted"),
     ]);
   });
 

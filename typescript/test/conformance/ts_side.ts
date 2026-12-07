@@ -129,7 +129,7 @@ import {
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
-import { kuzuError } from "../../src/stores/kuzu.js";
+import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -2656,6 +2656,37 @@ async function mergeKeyOrder(graph: SelfGraph): Promise<unknown[]> {
   const records = (await g.entities.merges("person:ann-lee")).items;
   const rewrites = records.flatMap((record) => toJsonable(record.rewrites) as Array<Record<string, unknown>>);
   return rewrites.map((rw) => [Object.keys(rw), (rw.evidence as Array<Record<string, unknown>>).map(Object.keys)]);
+}
+
+/**
+ * Check each kuzu version string against the KuzuStore minimum, with the install command masked.
+ *
+ * @return (Array<string | unknown[]>): "accepted", or [code, message, hint] of the refusal, per version.
+ */
+export function kuzuVersions(): Array<string | unknown[]> {
+  const out: Array<string | unknown[]> = [];
+  for (const version of [
+    "0.6.1",
+    "0.11.2",
+    "0.11.2-dev.29",
+    "0.11",
+    "0.11.3",
+    "0.11.3-dev.52",
+    "0.11.10",
+    "0.12.0",
+    "1.0",
+    "",
+    "unknown",
+  ]) {
+    try {
+      checkKuzuVersion(version);
+      out.push("accepted");
+    } catch (exc) {
+      if (!(exc instanceof SelfGraphError)) throw exc;
+      out.push([exc.code, exc.message.replace("npm install kuzu@^0.11.3", "<install>"), exc.hint]);
+    }
+  }
+  return out;
 }
 
 /**
