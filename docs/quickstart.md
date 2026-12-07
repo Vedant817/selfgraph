@@ -58,7 +58,7 @@ These entities derive the ids `person:jane-doe` and `company:acme` from their
 ```python
 from selfgraph import KuzuStore, SyncSelfGraph
 
-with SyncSelfGraph(store=KuzuStore("graph.kuzu")) as graph:
+with SyncSelfGraph(store=KuzuStore(":memory:")) as graph:
     graph.entities.create("Acme", "Company")
 ```
 
