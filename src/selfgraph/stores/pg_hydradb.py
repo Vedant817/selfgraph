@@ -62,6 +62,14 @@ _EDGE_TABLES = _TABLES.format(
     extra="t.source_column::text AS source, t.source_label, t.target_column::text AS target, t.target_label, "
     "t.kind_column::text AS kind",
 )
+_TRIGRAM_TABLES = _TABLES.format(
+    registry="graph_vertex_tables",
+    extra="ARRAY(SELECT a.attname::text FROM pg_index i "
+    "CROSS JOIN LATERAL unnest(i.indkey::int2[], i.indclass::oid[]) AS x(attnum, opclass) "
+    "JOIN pg_opclass o ON o.oid = x.opclass JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.attnum "
+    "WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL "
+    "AND o.opcname IN ('gin_trgm_ops', 'gist_trgm_ops')) AS trigram_columns",
+)
 _WALK = (
     "SELECT w->'truncated' AS truncated, (SELECT coalesce(jsonb_agg(jsonb_build_array(i->>'label', i->>'key')), "
     "'[]') FROM jsonb_array_elements(w->'items') i) AS items FROM hydradb.reachable_edges($1, $2::jsonb, $3::jsonb) w"
@@ -290,7 +298,7 @@ class PgHydraDBStore:
             name = name or next(iter(texts), None)
             if name is not None and name not in texts:
                 raise ValidationError(f"names: {name!r} is not a text column of {row['relname']!r}", field="names")
-            table = _table(row, entity["name"], name=None if name is None else _ident(name))
+            table = _table(row, entity["name"], name=name)
             vertices[table.prefix] = table
         relations: dict[str, dict] = {}
         for row in edge_rows:
@@ -467,7 +475,7 @@ class PgHydraDBStore:
         found = []
         for prefix, keys in self._keys(self._vertices, ids).items():
             t = self._vertices[prefix]
-            query = t.lookup("NULL AS n" if t.name is None else f"{t.name}::text AS n", t.by_keys())
+            query = t.lookup("NULL AS n" if t.name is None else f"{_ident(t.name)}::text AS n", t.by_keys())
             found += [self._entity(ns, t, row["k"], row["n"]) for row in await self._fetch(query, json.dumps(keys))]
         return found
 
@@ -500,7 +508,7 @@ class PgHydraDBStore:
         """
         await self._open(ns)
         lookups = [
-            (t, t.lookup(f"{t.name}::text AS n", f"{t.name} ILIKE $1 LIMIT $2"), pattern)
+            (t, t.lookup(f"{_ident(t.name)}::text AS n", f"{_ident(t.name)} ILIKE $1 LIMIT $2"), pattern)
             for t in self._vertices.values()
             if t.name is not None
             for pattern in patterns
@@ -520,6 +528,21 @@ class PgHydraDBStore:
                 props = self._entity(ns, t, row["k"], row["n"])
                 found[props["id"]] = props
         return list(found.values())
+
+    async def missing_name_indexes(self) -> list[str]:
+        """List the CREATE INDEX that each display column without a pg_trgm index needs, since its name lookups scan.
+
+        @return (list[str]): one statement per such column, in label order.
+        """
+        missing = []
+        for row in await self._fetch(_TRIGRAM_TABLES, self._graph):
+            t = self._vertices.get(slug(row["label"]))
+            if t is None or t.name is None or t.name in row["trigram_columns"]:
+                continue
+            index = _ident(f"{row['relname']}_{t.name}_trgm")
+            table = f"{_ident(row['nspname'])}.{_ident(row['relname'])}"
+            missing.append(f"CREATE INDEX {index} ON {table} USING gin ({_ident(t.name)} gin_trgm_ops);")
+        return missing
 
     async def get_node(self, ns: str, label: str, id: str) -> dict | None:
         """Fetch one row as an entity by id.

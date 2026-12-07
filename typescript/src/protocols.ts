@@ -236,6 +236,12 @@ export interface GraphPrimitives {
    */
   seedCandidates?(ns: string, terms: readonly string[]): Promise<Props[]>;
   /**
+   * List the CREATE INDEX that each display column a name lookup reads needs, for a store whose lookups scan without one.
+   *
+   * @return (string[]): one statement per column that lacks the index.
+   */
+  missingNameIndexes?(): Promise<string[]>;
+  /**
    * Report which of some node ids exist under one label, for a store that seeks many ids in one read.
    * @param ns (string): the namespace.
    * @param label (string): the node label.

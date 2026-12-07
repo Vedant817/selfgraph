@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ids, KuzuStore, SelfGraph } from "../src/index.js";
+import { ids, KuzuStore, type Readiness, SelfGraph } from "../src/index.js";
 import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
 import {
   codeFacts,
@@ -146,6 +146,13 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       true,
       ["company:%41%43%4d%45%20%43orp", "company:acme"],
       ["relation:ties:20", "relation:ties:24", "relation:works_at:10"],
+    ]);
+    expect((result.readiness as Readiness).lint).toEqual([
+      {
+        code: "missing_trgm_index",
+        count: 1,
+        sample: ['CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);'],
+      },
     ]);
   });
 

@@ -2685,6 +2685,7 @@ const PG_ROWS: Record<string, Array<Array<string | null>>> = {
     ["24", "1", "ACME Corp", null],
   ],
 };
+const PG_TRIGRAM: Record<string, string[]> = { company: ["name"] };
 const PG_WALK = [
   ["works_at", "10"],
   ["works_at", "11"],
@@ -2715,6 +2716,9 @@ async function pgReady(vertices = PG_VERTICES): Promise<{ store: PgHydraDBStore;
   const patterns: string[][] = [];
   const answer = (query: string, args: unknown[]): Array<Record<string, unknown>> => {
     if (query.includes("FROM hydradb.graphs")) return [{ needs_refresh: null }];
+    if (query.includes("gin_trgm_ops")) {
+      return vertices.map((row) => ({ nspname: "s", trigram_columns: PG_TRIGRAM[row.label as string] ?? [], ...row }));
+    }
     if (query.includes("graph_vertex_tables")) return vertices.map((row) => ({ nspname: "s", readable: true, ...row }));
     if (query.includes("graph_edge_tables")) {
       const ends = { source: "a", source_label: "person", target: "b", target_label: "company" };
@@ -2804,7 +2808,7 @@ export async function pgStore(): Promise<object> {
     neighbors: [near.truncated, near.neighbors.map((n) => n.entity.id).sort(), near.relations.map((r) => r.id).sort()],
     answerable: toJsonable(answerable),
     relation: toJsonable(await graph.relations.get("relation:works_at:10")),
-    readiness: { ready: readiness.ready, reachable: readiness.reachable, error: readiness.error },
+    readiness: { ready: readiness.ready, reachable: readiness.reachable, error: readiness.error, lint: readiness.lint },
     draft: toJsonable(await store.draftSchema()),
     duplicate_get: (await duplicate.getNode("default", "Entity", "persons:1"))!.name,
     duplicate_draft: await errorOf(() => duplicate.draftSchema()),
