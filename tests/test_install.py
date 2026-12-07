@@ -401,8 +401,34 @@ def test_global_warns_when_a_credential_goes_into_a_config_others_can_read(capsy
     assert err[1].startswith(OPEN_HINT) and len(err) == 2 and "secret" not in "\n".join(err)
     assert (home / ".claude.json").stat().st_mode & 0o777 == 0o644
     assert (home / ".codex/config.toml").stat().st_mode & 0o777 == 0o600
-    assert install(capsys, "claude", "--global", *NEO4J, "--namespace", "x")[2] == []
+    assert install(capsys, "claude", "--global", *NEO4J, "--namespace", "x")[2][0] == err[0]
     assert install(capsys, "claude", "--global", "--remove", *NEO4J, "--auth", "neo4j:secret")[2] == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(("agent", "rel"), [("claude", ".claude.json"), ("codex", ".codex/config.toml")])
+def test_global_warns_when_a_kept_credential_is_rewritten_into_a_config_others_can_read(
+    capsys, dirs, monkeypatch, agent, rel
+):
+    _, home = dirs
+    path = home / rel
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("")
+    path.chmod(0o644)
+    warning = (
+        f"selfgraph: credential_file_readable: ~/{rel} holds a credential and other users can read it; "
+        f"run chmod 600 ~/{rel}"
+    )
+    assert install(capsys, agent, "--global", *NEO4J, "--auth", "neo4j:secret")[2][0] == warning
+    code, out, err = install(capsys, agent, "--global", *NEO4J, "--namespace", "x")
+    assert (code, out[0], err[0]) == (0, f"{agent}: wrote ~/{rel}", warning)
+    assert "neo4j:secret" in path.read_text() and path.stat().st_mode & 0o777 == 0o644
+    monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
+    assert main(["llm", "enable", "local/model", agent, "--global", "--api-key-env", "MY_KEY"]) == 0
+    assert capsys.readouterr().err.splitlines()[0] == warning
+    assert install(capsys, agent, "--global", "--remove")[2] == []
+    assert install(capsys, agent, "--global", "--store", "kuzu", "--uri", "graph.kuzu")[2] == []
+    assert install(capsys, agent, "--global", "--namespace", "y")[2] == []
 
 
 @pytest.mark.parametrize(

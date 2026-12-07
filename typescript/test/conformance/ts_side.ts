@@ -1393,6 +1393,17 @@ export function codeHooks(): {
       home,
     });
     const written = capturedLogs(() => applyChanges(privateChanges, false));
+    chmodSync(join(home, ".codex/config.toml"), 0o644);
+    const rerunChanges = planInstall(["claude", "codex"], {
+      user: true,
+      remove: false,
+      command: "selfgraph",
+      args: ["mcp"],
+      settings: { namespace: "x" },
+      cwd: temp,
+      home,
+    });
+    const rerun = capturedLogs(() => applyChanges(rerunChanges, false));
     const modes = Object.fromEntries(
       [".claude.json", ".codex/config.toml"].map((rel) => [rel, statSync(join(home, rel)).mode & 0o777]),
     );
@@ -1400,7 +1411,13 @@ export function codeHooks(): {
       blocks,
       merged,
       skill,
-      install: { ...install, private_lines: written.result, private_logs: written.logs, private_modes: modes },
+      install: {
+        ...install,
+        private_lines: written.result,
+        private_logs: written.logs,
+        private_rerun_logs: rerun.logs,
+        private_modes: modes,
+      },
     };
   } finally {
     rmSync(temp, { recursive: true });

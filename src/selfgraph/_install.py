@@ -110,6 +110,40 @@ def _secret(settings: Mapping[str, str]) -> str | None:
     return None
 
 
+def _holds_secret(text: str, key: str | None) -> bool:
+    """Check whether the selfgraph entry in a merged config holds a credential, kept or new.
+
+    @param text (str): the config text as it will be written.
+    @param key (str | None): the object that holds the servers in a JSON config, or None for TOML.
+    @return (bool): whether the entry's env holds a credential.
+    """
+    env: dict[str, str] = {}
+    if key:
+        entry = parse_json(text).get(key, {}).get(_SERVER, {})
+        env = {k: v for k, v in entry.get("env", {}).items() if isinstance(v, str)}
+    else:
+        lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
+        headers, _ = _toml_layout(lines, "")
+        for index, (n, parts) in enumerate(headers):
+            if parts != [*_TOML_TABLE, "env"]:
+                continue
+            for line in lines[n + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)]:
+                found = _toml_key(line, len(line) - len(line.lstrip()))
+                if found is None or found[1] >= len(line) or line[found[1]] != "=":
+                    continue
+                raw = line[found[1] + 1 :].strip()
+                basic, literal = re.match(r'"((?:\\.|[^"\\])*)"', raw), re.match(r"'([^']*)'", raw)
+                try:
+                    env[found[0][-1]] = json.loads(basic[0]) if basic else literal[1] if literal else raw
+                except ValueError:
+                    env[found[0][-1]] = basic[1]
+    settings = {(k[10:].lower() if k.startswith("SELFGRAPH_") else k): v for k, v in env.items()}
+    try:
+        return _secret(settings) is not None
+    except ValidationError:
+        return True
+
+
 def _skill_files() -> dict[str, str]:
     """Read the packaged skill directory. @return (dict[str, str]): relative paths and text."""
 
@@ -516,7 +550,7 @@ def plan_install(
                     _read(path.parent / key, shown) != value for key, value in (files or {}).items()
                 )
                 private = scope == "user" and rel != _SKILL
-                holds_secret = private and bool(secret) and not remove
+                holds_secret = private and new is not None and _holds_secret(new, agent.key)
                 changes.append(Change(name, path, shown, new, changed, files, private, holds_secret))
     return changes
 

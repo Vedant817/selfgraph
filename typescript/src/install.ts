@@ -95,6 +95,53 @@ function secretOf(settings: Record<string, string>): string | undefined {
   return undefined;
 }
 
+/**
+ * Check whether the selfgraph entry in a merged config holds a credential, kept or new.
+ *
+ * @param text (string): the config text as it will be written.
+ * @param key (string | null): the object that holds the servers in a JSON config, or null for TOML.
+ * @return (boolean): whether the entry's env holds a credential.
+ */
+function holdsSecret(text: string, key: string | null): boolean {
+  const env: Record<string, string> = {};
+  if (key !== null) {
+    const data = parseJson(text, "") as Record<string, Record<string, { env?: Record<string, unknown> }>>;
+    for (const [name, value] of Object.entries(data[key]?.[SERVER]?.env ?? {}))
+      if (typeof value === "string") env[name] = value;
+  } else {
+    const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    const [headers] = tomlLayout(lines, "");
+    headers.forEach(([n, parts], index) => {
+      if (parts.length !== 3 || !isServerTable(parts) || parts[2] !== "env") return;
+      for (const line of lines.slice(n + 1, index + 1 < headers.length ? headers[index + 1]![0] : lines.length)) {
+        const found = tomlKey(line, line.length - line.trimStart().length);
+        if (found === null || line[found[1]] !== "=") continue;
+        const raw = line.slice(found[1] + 1).trim();
+        const basic = /^"((?:\\.|[^"\\])*)"/.exec(raw);
+        const literal = /^'([^']*)'/.exec(raw);
+        let value = basic ? basic[1]! : literal ? literal[1]! : raw;
+        if (basic)
+          try {
+            value = JSON.parse(basic[0]) as string;
+          } catch {}
+        env[found[0].at(-1)!] = value;
+      }
+    });
+  }
+  const settings = Object.fromEntries(
+    Object.entries(env).map(([name, value]) => [
+      name.startsWith("SELFGRAPH_") ? name.slice(10).toLowerCase() : name,
+      value,
+    ]),
+  );
+  try {
+    return secretOf(settings) !== undefined;
+  } catch (exc) {
+    if (exc instanceof ValidationError) return true;
+    throw exc;
+  }
+}
+
 /** Read the packaged skill directory. @return (Record<string, string>): relative paths and text. */
 function skillFiles(): Record<string, string> {
   const collect = (root: string, prefix = ""): Record<string, string> =>
@@ -538,7 +585,7 @@ export function planInstall(
           text,
           files,
           private: isPrivate,
-          secret: isPrivate && secret !== undefined && !options.remove,
+          secret: isPrivate && text !== null && holdsSecret(text, agent.key),
           changed:
             text !== old ||
             Object.entries(files ?? {}).some(([rel, value]) => read(join(dirname(path), rel), shown) !== value),

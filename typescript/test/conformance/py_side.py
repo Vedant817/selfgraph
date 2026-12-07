@@ -1242,6 +1242,18 @@ def code_hooks():
             home=home,
         )
         install["private_lines"], install["private_logs"] = captured_logs(lambda: apply_changes(changes, dry_run=False))
+        (home / ".codex/config.toml").chmod(0o644)
+        changes = plan_install(
+            ["claude", "codex"],
+            user=True,
+            remove=False,
+            command="selfgraph",
+            args=["mcp"],
+            settings={"namespace": "x"},
+            cwd=Path(temp),
+            home=home,
+        )
+        install["private_rerun_logs"] = captured_logs(lambda: apply_changes(changes, dry_run=False))[1]
         rels = (".claude.json", ".codex/config.toml")
         install["private_modes"] = {rel: (home / rel).stat().st_mode & 0o777 for rel in rels}
     return {"blocks": blocks, "merged": merged, "skill": skill, "install": install}

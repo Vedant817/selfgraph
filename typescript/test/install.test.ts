@@ -9,12 +9,22 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { AGENTS, installLlm, llmServerArgs, mergeToml, SERVER_ARGS, SERVER_COMMAND } from "../src/install.js";
+import {
+  AGENTS,
+  applyChanges,
+  installLlm,
+  llmServerArgs,
+  mergeToml,
+  planInstall,
+  SERVER_ARGS,
+  SERVER_COMMAND,
+} from "../src/install.js";
+import { setLogger } from "../src/internal/log.js";
 import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
@@ -454,6 +464,48 @@ describe("selfgraph install", () => {
       },
     );
 
+  for (const [agent, rel] of [
+    ["claude", ".claude.json"],
+    ["codex", ".codex/config.toml"],
+  ])
+    it.skipIf(process.platform === "win32")(
+      `warns when a kept credential is rewritten into ${rel} that others can read`,
+      () => {
+        const where = dirs();
+        const path = join(where.home, rel);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, "");
+        chmodSync(path, 0o644);
+        const warning = `selfgraph: credential_file_readable: ~/${rel} holds a credential and other users can read it; run chmod 600 ~/${rel}`;
+        expect(install(where, [agent, "--global", ...neo4j, "--auth", "neo4j:secret"]).err[0]).toBe(warning);
+        const res = install(where, [agent, "--global", ...neo4j, "--namespace", "x"]);
+        expect([res.code, res.out[0], res.err[0]]).toEqual([0, `${agent}: wrote ~/${rel}`, warning]);
+        expect(readFileSync(path, "utf8")).toContain("neo4j:secret");
+        expect(mode(path)).toBe(0o644);
+        const logged: string[] = [];
+        const previous = setLogger((message) => logged.push(message));
+        try {
+          const changes = planInstall([agent], {
+            user: true,
+            remove: false,
+            command: SERVER_COMMAND,
+            args: SERVER_ARGS,
+            settings: { llm_provider: "local", llm_model: "model", llm_api_key_env: "MY_KEY" },
+            cwd: where.project,
+            home: where.home,
+            existingOnly: true,
+          });
+          applyChanges(changes, false);
+        } finally {
+          setLogger(previous);
+        }
+        expect(`selfgraph: ${logged[0]}`).toBe(warning);
+        expect(install(where, [agent, "--global", "--remove"]).err).toEqual([""]);
+        expect(install(where, [agent, "--global", "--store", "kuzu", "--uri", "graph.kuzu"]).err).toEqual([""]);
+        expect(install(where, [agent, "--global", "--namespace", "y"]).err).toEqual([""]);
+      },
+    );
+
   it.skipIf(process.platform === "win32")("warns when a credential goes into a config others can read", () => {
     const where = dirs();
     mkdirSync(join(where.home, ".codex"));
@@ -471,7 +523,7 @@ describe("selfgraph install", () => {
     expect(res.err.join("\n")).not.toContain("secret");
     expect(mode(join(where.home, ".claude.json"))).toBe(0o644);
     expect(mode(join(where.home, ".codex/config.toml"))).toBe(0o600);
-    expect(install(where, ["claude", "--global", ...neo4j, "--namespace", "x"]).err).toEqual([""]);
+    expect(install(where, ["claude", "--global", ...neo4j, "--namespace", "x"]).err[0]).toBe(res.err[0]);
     expect(install(where, ["claude", "--global", "--remove", ...neo4j, "--auth", "neo4j:secret"]).err).toEqual([""]);
   });
 
