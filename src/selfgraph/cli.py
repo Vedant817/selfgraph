@@ -23,6 +23,7 @@ from ._install import (
     apply_changes,
     apply_hooks,
     install_llm,
+    missing_store_package,
     plan_hooks,
     plan_install,
     server_command,
@@ -1660,6 +1661,9 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         auth = parse_auth(settings.auth)
         if auth is None or not auth[1].strip():
             print(f"warning: {HYDRADB_INSTALL_WARNING}", file=sys.stderr)
+    missing = missing_store_package(store_kind(GraphSettings(store=given.get("store"), uri=given.get("uri"))))
+    if changes and not args.remove and missing:
+        print(f"warning: {missing}", file=sys.stderr)
     return 0
 
 

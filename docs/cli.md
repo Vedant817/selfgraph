@@ -16,8 +16,10 @@ selfgraph --version
 ```
 
 With no `--store` and no `--uri`, it uses embedded Kuzu at
-`~/.selfgraph/default.kuzu`, which needs `pip install "selfgraph[kuzu]"`. Run any
-command with `--help` for its arguments.
+`~/.selfgraph/default.kuzu`, which needs `pip install "selfgraph[kuzu]"`. For
+TypeScript it needs `npm install kuzu`, or with npx,
+`npx -p @hydradb/selfgraph -p kuzu selfgraph`. Run any command with `--help`
+for its arguments.
 
 `selfgraph schema from-tables FILE` drafts a SelfGraph schema JSON mapping
 from a JSON list of table metadata. Use `-` for stdin. Each table has `name`,

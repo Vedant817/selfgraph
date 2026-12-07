@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import sys
@@ -185,6 +186,35 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
     assert "local-test-token" not in (project / ".mcp.json").read_text()
     monkeypatch.delenv("SELFGRAPH_AUTH")
     assert install(capsys, *args, "--remove")[2] == []
+
+
+@pytest.mark.parametrize(
+    "argv,env,module,extra",
+    [
+        ((), {}, "kuzu", "kuzu"),
+        (("--store", "kuzu", "--uri", "./g.kuzu"), {}, "kuzu", "kuzu"),
+        ((), {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:7687"}, "kuzu", "kuzu"),
+        (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, "falkordb", "falkordb"),
+        (("--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"), {}, "asyncpg", "postgres"),
+    ],
+)
+def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv, env, module, extra):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == module else real(name, *a))
+    store = argv[1] if argv else "kuzu"
+    warning = (
+        f"warning: The {store} store needs the {module} package, and this Python does not have it. "
+        f'Run pip install "selfgraph[{extra}]".'
+    )
+    packages = lambda err: [line for line in err if "package" in line]  # noqa: E731
+    code, _, err = install(capsys, "cursor", *argv)
+    assert (code, packages(err)) == (0, [warning])
+    assert packages(install(capsys, "cursor", "--remove")[2]) == []
+    assert packages(install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[2]) == []
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object())
+    assert packages(install(capsys, "cursor", *argv)[2]) == []
 
 
 def test_writes_each_agents_file_shape(capsys, dirs):

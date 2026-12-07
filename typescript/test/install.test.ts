@@ -14,7 +14,15 @@ import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { AGENTS, installLlm, llmServerArgs, mergeToml, SERVER_ARGS, SERVER_COMMAND } from "../src/install.js";
+import {
+  AGENTS,
+  installLlm,
+  llmServerArgs,
+  mergeToml,
+  SERVER_ARGS,
+  SERVER_COMMAND,
+  serverArgs,
+} from "../src/install.js";
 import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
@@ -23,6 +31,20 @@ const SKILL = readFileSync(
   existsSync(skillPath) ? skillPath : fileURLToPath(new URL("../../SKILL.md", import.meta.url)),
   "utf8",
 );
+
+const KUZU_ARGS = [
+  "-y",
+  "-p",
+  "@hydradb/selfgraph",
+  "-p",
+  "@modelcontextprotocol/sdk",
+  "-p",
+  "kuzu",
+  "selfgraph",
+  "mcp",
+];
+const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
+const entry = { command: SERVER_COMMAND, args: KUZU_ARGS };
 
 it("installs, repairs, and removes the skill directory", () => {
   const where = dirs();
@@ -175,10 +197,8 @@ it("reports a missing final newline and preserves capability arguments in a tabl
 });
 
 const CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n';
-const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${SERVER_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
 const base = tempDir("sg-install-");
 const NO_SETTINGS = Object.fromEntries(SETTING_KEYS.map((key) => [`SELFGRAPH_${key.toUpperCase()}`, undefined]));
-const entry = { command: SERVER_COMMAND, args: SERVER_ARGS };
 
 /**
  * Make an empty project folder and an empty home folder.
@@ -248,6 +268,66 @@ it("warns for HydraDB without a token", () => {
 });
 
 describe("selfgraph install", () => {
+  it.each([
+    [[], {}, KUZU_ARGS],
+    [["--store", "kuzu", "--uri", "./g.kuzu"], {}, KUZU_ARGS],
+    [[], { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://127.0.0.1:7687" }, KUZU_ARGS],
+    [["--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"], {}, SERVER_ARGS],
+    [
+      ["--store", "falkordb", "--uri", "127.0.0.1:6379"],
+      {},
+      [...SERVER_ARGS.slice(0, -2), "-p", "falkordb", "selfgraph", "mcp"],
+    ],
+    [
+      ["--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"],
+      {},
+      [...SERVER_ARGS.slice(0, -2), "-p", "pg", "selfgraph", "mcp"],
+    ],
+    [["--store", "memgraph", "--uri", "bolt://127.0.0.1:7687"], {}, SERVER_ARGS],
+    [["--uri", "bolt://127.0.0.1:7687"], { SELFGRAPH_AUTH: "t" }, SERVER_ARGS],
+  ])("writes the package the store loads into the npx entry: %j %j", (flags, env, args) => {
+    const where = dirs();
+    const res = runCli([...flags, "install", "cursor"], {
+      cwd: where.project,
+      env: { ...NO_SETTINGS, ...env, HOME: where.home, USERPROFILE: where.home },
+    });
+    expect(res.code).toBe(0);
+    expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({ mcpServers: { selfgraph: { args } } });
+  });
+
+  it("adds the kuzu package to an existing entry once and keeps the packages llm enable added", () => {
+    const where = dirs();
+    const llm = llmServerArgs({ ...DEFAULT_SETTINGS, llm_provider: "openai", llm_model: "gpt-4o-mini" });
+    const pinned = [...SERVER_ARGS.slice(0, -2), "--package=kuzu@0.11.3", "selfgraph", "mcp"];
+    const custom = ["-y", "@hydradb/selfgraph@0.2.2", "mcp"];
+    const llmKuzu = [...llm.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
+    mkdirSync(join(where.project, ".cursor"));
+    for (const [before, after] of [
+      [SERVER_ARGS, KUZU_ARGS],
+      [llm, llmKuzu],
+      [pinned, pinned],
+      [custom, custom],
+    ]) {
+      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before } } };
+      writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
+      expect(install(where, ["cursor"]).code).toBe(0);
+      expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({
+        mcpServers: { selfgraph: { args: after } },
+      });
+      const toml = mergeToml(null, { command: SERVER_COMMAND, args: before }, "c.toml");
+      expect(mergeToml(toml, { command: SERVER_COMMAND, args: KUZU_ARGS }, "c.toml")).toContain(
+        `args = [${after.map((a) => JSON.stringify(a)).join(", ")}]`,
+      );
+    }
+    const enabled = mergeToml(
+      mergeToml(null, { command: SERVER_COMMAND, args: KUZU_ARGS }, "c.toml"),
+      { command: SERVER_COMMAND, args: llm },
+      "c.toml",
+    );
+    expect(enabled).toContain(`args = [${llmKuzu.map((a) => JSON.stringify(a)).join(", ")}]`);
+    expect(serverArgs({ store: "neo4j" })).toEqual(SERVER_ARGS);
+  });
+
   it("writes each agent's file shape", () => {
     const where = dirs();
     const res = install(where, ["claude", "cursor", "vscode", "gemini", "windsurf", "codex"]);

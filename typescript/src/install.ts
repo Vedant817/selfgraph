@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { llmPackages } from "./llm/index.js";
-import { buildLlm, type GraphSettings, parseJson } from "./runtime.js";
+import { buildLlm, DEFAULT_SETTINGS, type GraphSettings, parseJson, storeKind } from "./runtime.js";
 
 const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
@@ -55,6 +55,8 @@ export const HYDRADB_INSTALL_WARNING =
 export const SERVER_COMMAND = "npx";
 export const SERVER_ARGS = ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"];
 export const HOOK_COMMAND = ["npx", "--no", "@hydradb/selfgraph"];
+const STORE_PACKAGES: Record<string, string> = { kuzu: "kuzu", falkordb: "falkordb", postgres: "pg" };
+const STORE_PACKAGE_NAMES = Object.values(STORE_PACKAGES);
 
 type ServerEntry = { command: string; args: string[]; env?: Record<string, string> };
 export type Change = {
@@ -107,9 +109,7 @@ function skillFiles(): Record<string, string> {
     try {
       readFileSync(join(path, "SKILL.md"));
       return collect(path);
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   throw new ValidationError("skill directory is missing from this install; reinstall selfgraph");
 }
@@ -149,13 +149,8 @@ function merge(text: string | null, key: string, entry: Record<string, unknown> 
       ...(previous.env as Record<string, unknown> | undefined),
       ...(entry.env as Record<string, unknown> | undefined),
     };
-    if (
-      previous.command === SERVER_COMMAND &&
-      entry.command === SERVER_COMMAND &&
-      JSON.stringify(entry.args) === JSON.stringify(SERVER_ARGS) &&
-      Array.isArray(previous.args)
-    )
-      entry = { ...entry, args: previous.args };
+    if (previous.command === SERVER_COMMAND && entry.command === SERVER_COMMAND)
+      entry = { ...entry, args: keepArgs(previous.args, entry.args as string[]) };
     data[key] = { ...servers, [SERVER]: { ...previous, ...entry, ...(Object.keys(env).length && { env }) } };
   }
   return `${JSON.stringify(data, null, 2)}\n`;
@@ -331,7 +326,7 @@ function tomlLayout(lines: string[], shown: string): [Array<[number, string[]]>,
 export function mergeToml(text: string | null, entry: ServerEntry | null, shown: string): string | null {
   const lines = (text ?? "").match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const [headers, quiet] = tomlLayout(lines, shown);
-  if (entry?.command === SERVER_COMMAND && JSON.stringify(entry.args) === JSON.stringify(SERVER_ARGS)) {
+  if (entry?.command === SERVER_COMMAND) {
     for (const [index, [first, parts]] of headers.entries()) {
       if (parts.join(".") !== TOML_TABLE) continue;
       const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
@@ -340,8 +335,7 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
       if (args) {
         try {
           const prior = parseJson(args, "");
-          if (Array.isArray(prior) && prior.every((value) => typeof value === "string"))
-            entry = { ...entry, args: prior };
+          entry = { ...entry, args: keepArgs(prior, entry.args) };
         } catch {}
       }
     }
@@ -757,7 +751,70 @@ export function applyHooks(changes: Change[]): string[] {
 export function llmServerArgs(settings: GraphSettings): string[] {
   const config = buildLlm(settings);
   if (config === null) throw new ValidationError("an LLM needs a provider and model", { code: "invalid_setting" });
-  return [...SERVER_ARGS.slice(0, -2), ...llmPackages(config).flatMap((pkg) => ["-p", pkg]), ...SERVER_ARGS.slice(-2)];
+  return withPackages(SERVER_ARGS, llmPackages(config));
+}
+
+/**
+ * Name the package in an npx package spec, without its version.
+ *
+ * @param spec (string): the spec, such as kuzu@0.11.3 or @ai-sdk/openai.
+ * @return (string): the package name.
+ */
+const packageName = (spec: string): string =>
+  spec.slice(0, spec.indexOf("@", 1) < 0 ? undefined : spec.indexOf("@", 1));
+
+/**
+ * List the packages that npx arguments install with -p or --package.
+ *
+ * @param args (string[]): the arguments.
+ * @return (string[]): the package specs.
+ */
+function packagesOf(args: string[]): string[] {
+  return args.flatMap((arg, i) => {
+    if ((arg === "-p" || arg === "--package") && i + 1 < args.length) return [args[i + 1]!];
+    return arg.startsWith("--package=") ? [arg.slice("--package=".length)] : [];
+  });
+}
+
+/**
+ * Add packages to npx arguments that end in selfgraph mcp, skipping each package already there in any version.
+ *
+ * @param args (string[]): the arguments.
+ * @param packages (string[]): the package specs to add with -p.
+ * @return (string[]): the arguments with the packages, or the same arguments when they do not end in selfgraph mcp.
+ */
+function withPackages(args: string[], packages: string[]): string[] {
+  if (args.length < 2 || args.at(-2) !== "selfgraph" || args.at(-1) !== "mcp") return args;
+  const have = packagesOf(args).map(packageName);
+  const added = packages.filter((pkg) => !have.includes(packageName(pkg))).flatMap((pkg) => ["-p", pkg]);
+  return [...args.slice(0, -2), ...added, ...args.slice(-2)];
+}
+
+/**
+ * Choose the npx arguments for an existing selfgraph entry, keeping its store package and the packages llm enable added.
+ *
+ * @param previous (unknown): the existing entry's arguments.
+ * @param next (string[]): the new arguments; the default ones keep the existing arguments, others replace them.
+ * @return (string[]): the arguments to write.
+ */
+function keepArgs(previous: unknown, next: string[]): string[] {
+  if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
+  const stores = (args: string[]) => packagesOf(args).filter((pkg) => STORE_PACKAGE_NAMES.includes(packageName(pkg)));
+  const defaults = packagesOf(SERVER_ARGS);
+  if (packagesOf(next).every((pkg) => defaults.includes(pkg) || STORE_PACKAGE_NAMES.includes(packageName(pkg))))
+    return withPackages(previous, stores(next));
+  return withPackages(next, stores(previous));
+}
+
+/**
+ * The npx arguments that start the MCP server, with the package the entry's store loads, such as kuzu.
+ *
+ * @param settings (Record<string, string>): the settings given as flags, which the entry's env holds.
+ * @return (string[]): the arguments.
+ */
+export function serverArgs(settings: Record<string, string>): string[] {
+  const pkg = STORE_PACKAGES[storeKind({ ...DEFAULT_SETTINGS, ...settings })];
+  return pkg ? withPackages(SERVER_ARGS, [pkg]) : SERVER_ARGS;
 }
 
 /** Install the LLM extra. @param settings (GraphSettings): config. @param run (Function): installer. @return (void): nothing. */

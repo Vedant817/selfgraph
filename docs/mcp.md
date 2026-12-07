@@ -6,8 +6,8 @@ library.
 
 | SDK | Needs |
 |-----|-------|
-| Python | `pip install "selfgraph[mcp]"` |
-| TypeScript | the `@modelcontextprotocol/sdk` peer package |
+| Python | `pip install "selfgraph[mcp]"`, or `"selfgraph[mcp,kuzu]"` for the default embedded Kuzu store |
+| TypeScript | the `@modelcontextprotocol/sdk` peer package, and `kuzu` for the default embedded Kuzu store |
 
 ## Quick setup
 
@@ -50,8 +50,11 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
 The Python command writes `selfgraph mcp`, or `python -m selfgraph mcp` with the
 current interpreter when the `selfgraph` on your path belongs to another
-install. The TypeScript command writes the `npx` command below. Restart or reload
-the agent afterwards.
+install. When that Python does not have the package the entry's store needs,
+such as `kuzu`, it prints a warning. The TypeScript command writes the `npx`
+command below, and adds the package the store needs: `-p kuzu` for embedded
+Kuzu (the default), `-p falkordb`, or `-p pg`. Restart or reload the agent
+afterwards.
 
 ## Client config
 
@@ -76,7 +79,12 @@ launches it from its config:
 ```
 
 For TypeScript, use `"command": "npx"` with
-`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"]`.
+`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "-p", "kuzu", "selfgraph", "mcp"]`.
+The `-p kuzu` package is for embedded Kuzu, the default store. For FalkorDB use
+`-p falkordb`, and for Postgres use `-p pg`. Neo4j, Memgraph, and HydraDB need no
+extra package. The first start downloads `kuzu`
+(about 185 MB). If the client stops the server before the download completes,
+start the server again.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
 environment, so `SELFGRAPH_*` variables exported in a terminal do not reach it.

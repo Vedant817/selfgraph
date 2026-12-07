@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shlex
@@ -26,6 +27,7 @@ __all__ = [
     "plan_hooks",
     "plan_install",
     "install_llm",
+    "missing_store_package",
     "server_command",
 ]
 
@@ -70,6 +72,22 @@ class Change:
 
 
 HYDRADB_INSTALL_WARNING = "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server."
+_STORE_PACKAGES = {"kuzu": ("kuzu", "kuzu"), "falkordb": ("falkordb", "falkordb"), "postgres": ("asyncpg", "postgres")}
+
+
+def missing_store_package(store: str) -> str | None:
+    """Say which package a store needs when this interpreter, which the installed server entry runs, lacks it.
+
+    @param store (str): the store the entry resolves to, such as kuzu.
+    @return (str | None): the install warning, or None when the store needs no package or it is installed.
+    """
+    module, extra = _STORE_PACKAGES.get(store, (None, None))
+    if module is None or importlib.util.find_spec(module) is not None:
+        return None
+    return (
+        f"The {store} store needs the {module} package, and this Python does not have it. "
+        f'Run pip install "selfgraph[{extra}]".'
+    )
 
 
 def server_command() -> tuple[str, list[str]]:

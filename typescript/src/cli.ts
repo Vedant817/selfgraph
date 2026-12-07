@@ -29,8 +29,8 @@ import {
   llmServerArgs,
   planHooks,
   planInstall,
-  SERVER_ARGS,
   SERVER_COMMAND,
+  serverArgs,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
@@ -1274,12 +1274,13 @@ export function buildParser(): Command<[], GlobalOptions> {
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
       const settings = connectSettings(cmd);
+      const given = givenSettings(cmd, settings);
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
         command: SERVER_COMMAND,
-        args: SERVER_ARGS,
-        settings: givenSettings(cmd, settings),
+        args: serverArgs(given),
+        settings: given,
         cwd: process.cwd(),
         home: homedir(),
       });
