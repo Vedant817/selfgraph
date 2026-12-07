@@ -96,7 +96,7 @@ import { generateSchemaTypes } from "./schemaCodegen.js";
 import { parseAuth } from "./stores/bolt.js";
 import { fromTables } from "./tables.js";
 import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
-import { parseTime } from "./validate.js";
+import { didYouMean, parseTime, suggestKey } from "./validate.js";
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
 const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";
@@ -1784,7 +1784,7 @@ export function buildParser(): Command<[], GlobalOptions> {
 
   const codeGroup = program.command("code").description("index source code into the graph, or follow its calls");
   const code = codeGroup
-    .command("index <directories...>")
+    .command("index <DIRECTORY...>")
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
     )
@@ -1887,15 +1887,101 @@ function stderrLogger(): (message: string) => void {
   };
 }
 
+type AnyCommand = Command<unknown[], OptionValues, OptionValues>;
+
 /**
- * Make a command and its subcommands throw instead of exiting, and record the subcommand path as it is dispatched.
+ * The required arguments and options a command did not get, positional ones first, as the Python CLI names them.
  *
- * @param cmd (Command<unknown[], OptionValues, OptionValues>): the command.
+ * @param cmd (AnyCommand): the command.
+ * @return (string[]): the missing names, such as ["--name", "--type"].
+ */
+function missingNames(cmd: AnyCommand): string[] {
+  const given = cmd.args.filter((arg) => !/^-./.test(arg)).length;
+  return [
+    ...cmd.registeredArguments.filter((arg, i) => arg.required && i >= given).map((arg) => arg.name()),
+    ...cmd.options
+      .filter((option) => option.mandatory && cmd.getOptionValue(option.attributeName()) === undefined)
+      .map((option) => option.long ?? option.flags),
+  ];
+}
+
+/**
+ * The error for a subcommand that is missing or unknown, naming the subcommands that exist.
+ *
+ * @param cmd (AnyCommand): the command whose subcommand is at fault.
+ * @param name (string | undefined): the unknown subcommand, or undefined when none was given.
+ * @return (ValidationError): the error.
+ */
+function commandError(cmd: AnyCommand, name: string | undefined): ValidationError {
+  const names = cmd.commands.flatMap((sub) => [sub.name(), ...sub.aliases()]).sort();
+  const what = name === undefined ? "missing command" : `unknown command ${pyRepr(name)}`;
+  return new ValidationError(`${what}; choose from ${names.join(", ")}`);
+}
+
+/**
+ * Turn a commander parse failure into the coded error the Python CLI gives for the same command line.
+ *
+ * @param cmd (AnyCommand): the command that failed to parse.
+ * @param err (CommanderError): commander's error.
+ * @param words (string[]): the command path, extended in place to the subcommand an unknown flag came before.
+ * @return (Error): the coded error, or commander's own error for help and version.
+ */
+function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Error {
+  switch (err.code) {
+    case "commander.unknownOption": {
+      let leaf = cmd;
+      for (const token of cmd.args) {
+        if (token.startsWith("-") || leaf.commands.length === 0) continue;
+        const sub = leaf.commands.find((c) => c.name() === token || c.aliases().includes(token));
+        if (sub === undefined) return commandError(leaf, token);
+        words.push(token);
+        leaf = sub;
+      }
+      if (leaf.commands.length > 0) return commandError(leaf, undefined);
+      const missing = leaf === cmd ? missingNames(cmd) : [];
+      if (missing.length > 0) return new ValidationError(`the following arguments are required: ${missing.join(", ")}`);
+      const flag = (/^error: unknown option '(.*)'$/m.exec(err.message)?.[1] ?? "").split("=")[0]!;
+      const flags = new Set(["--help"]);
+      for (let c: AnyCommand | null = leaf; c !== null; c = c.parent) {
+        for (const option of c.options) if (option.long) flags.add(option.long);
+      }
+      return new ValidationError(`unknown option ${pyRepr(flag)}${didYouMean(suggestKey(flag, [...flags].sort()))}`, {
+        field: flag.replace(/^-+/, "").replaceAll("-", "_"),
+      });
+    }
+    case "commander.excessArguments":
+      if (cmd.commands.length > 0) return commandError(cmd, cmd.args[0]);
+      return new ValidationError(`unexpected argument ${pyRepr(cmd.args[cmd.registeredArguments.length])}`);
+    case "commander.unknownCommand":
+      return commandError(cmd, cmd.args[0]);
+    case "commander.help":
+      return err.exitCode === 0 ? err : commandError(cmd, undefined);
+    case "commander.missingArgument":
+    case "commander.missingMandatoryOptionValue":
+      return new ValidationError(`the following arguments are required: ${missingNames(cmd).join(", ")}`);
+    case "commander.optionMissingArgument": {
+      const long = /option '(.*?)' argument missing/.exec(err.message)?.[1]?.match(/--[\w-]+/)?.[0] ?? "";
+      return new ValidationError("expected one argument", { field: long.slice(2).replaceAll("-", "_") });
+    }
+    case "commander.helpDisplayed":
+    case "commander.version":
+      return err;
+    default:
+      return new ValidationError(err.message.replace(/^error: /, ""));
+  }
+}
+
+/**
+ * Make a command and its subcommands throw coded errors instead of exiting, and record the subcommand path as it is dispatched.
+ *
+ * @param cmd (AnyCommand): the command.
  * @param words (string[]): the command path, such as ["selfgraph", "relation", "certify"], extended in place.
  */
-function prepare(cmd: Command<unknown[], OptionValues, OptionValues>, words: string[]): void {
-  cmd.exitOverride();
-  cmd.showHelpAfterError(cmd.helpInformation().split("\n")[0]);
+function prepare(cmd: AnyCommand, words: string[]): void {
+  cmd.exitOverride((err) => {
+    throw usageError(cmd, err, words);
+  });
+  cmd.configureOutput({ writeErr: () => {}, outputError: () => {} });
   cmd.hook("preSubcommand", (_cmd, sub) => {
     words.push(_cmd.args[0] ?? sub.name());
   });

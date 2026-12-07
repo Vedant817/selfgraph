@@ -2,6 +2,7 @@ import asyncio
 import base64
 import errno
 import hashlib
+import io
 import json
 import logging
 import os
@@ -45,6 +46,7 @@ from selfgraph._tracing import (
 )
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
+from selfgraph.cli import main as cli_main
 from selfgraph.code._facts import assign_ids, file_facts
 from selfgraph.code._files import check_limits, check_roots
 from selfgraph.code._files import walk as walk_code
@@ -5318,6 +5320,48 @@ def exit_codes() -> list:
     return [[code, 2 if code in _USAGE_CODES else 1] for code in sorted(HINTS)]
 
 
+CLI_USAGE_ARGV = [
+    ["relation", "list", "--from-entity", "person:ann"],
+    ["entity", "list", "--limt", "5"],
+    ["--bogus", "entity", "list"],
+    ["entity", "create"],
+    ["entity", "create", "--name", "Ann"],
+    ["entity", "get", "--bogus"],
+    ["relation", "certify"],
+    ["relation", "create", "a"],
+    ["path", "a"],
+    ["check-answerable"],
+    ["check-citations"],
+    ["code", "index"],
+    ["entity", "list", "--limit"],
+    ["entity", "list", "--limit", "abc"],
+    ["relation", "list", "extra"],
+    ["entity", "get", "a", "b"],
+    ["entity", "frobnicate"],
+    ["frobnicate"],
+    ["entity"],
+    [],
+    ["schema", "frobnicate"],
+    ["--bogus", "frobnicate"],
+]
+
+
+def cli_usage_errors() -> list:
+    """Run each bad command line through the CLI, so both SDKs compare the exit code and the error lines.
+
+    @return (list): [argv, exit code, stderr without the docs links] per command line.
+    """
+    results = []
+    for argv in CLI_USAGE_ARGV:
+        err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with patch.object(sys, "stderr", err):
+            code = cli_main(argv)
+        err.flush()
+        lines = err.buffer.getvalue().decode().splitlines()
+        results.append([argv, code, [line for line in lines if not line.startswith(("docs: ", "agent guide: "))]])
+    return results
+
+
 CUT_WRITES = (
     "upsert_node",
     "upsert_nodes",
@@ -5684,6 +5728,9 @@ async def main():
         return
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
+        return
+    if cmd == "cli_usage_errors":
+        json.dump(cli_usage_errors(), sys.stdout)
         return
     if cmd == "code_hooks":
         json.dump(code_hooks(), sys.stdout, ensure_ascii=False)

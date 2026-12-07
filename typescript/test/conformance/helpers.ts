@@ -20,6 +20,7 @@ export function py(
     | "unmerge"
     | "kuzu_isolation"
     | "exit_codes"
+    | "cli_usage_errors"
     | "hydradb_versions"
     | "code_hooks"
     | "insert_with_facts"

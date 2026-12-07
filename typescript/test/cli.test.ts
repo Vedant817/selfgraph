@@ -467,7 +467,7 @@ describe("built CLI against Kuzu", () => {
         ["entity", "create", "--name", "a", "--type", "T", "--prop", '{"x":1}'],
         `--prop expects KEY=VALUE, got '{"x":1}'`,
       ],
-      [["entity", "get", "t:a", "--bogus"], "Usage: selfgraph entity get"],
+      [["entity", "get", "t:a", "--bogus"], "error[invalid_argument]: unknown option '--bogus'"],
       [["relations"], "unknown command 'relations'"],
       [["query", "RETURN $a AS a, '$b' AS b"], "missing parameter $a"],
       [["maintenance", "decay", "--now", "soon"], "invalid now: 'soon' is not an ISO 8601 date or time"],
@@ -496,6 +496,39 @@ describe("built CLI against Kuzu", () => {
         "entities[0].name",
       ),
     );
+  });
+
+  it("reports unknown flags, missing arguments, and unknown commands with the Python CLI's coded error", () => {
+    const actions = "create, delete, evidence, find, get, list, merge, merges, unmerge, update";
+    for (const [args, message, command, field] of [
+      [
+        ["relation", "list", "--from-entity", "person:ann"],
+        "unknown option '--from-entity'",
+        "relation list",
+        "from_entity",
+      ],
+      [["entity", "list", "--limt", "5"], "unknown option '--limt'; did you mean '--limit'?", "entity list", "limt"],
+      [["--bogus=1", "entity", "list"], "unknown option '--bogus'", "entity list", "bogus"],
+      [["entity", "create"], "the following arguments are required: --name, --type", "entity create"],
+      [["entity", "get", "--bogus"], "the following arguments are required: id", "entity get"],
+      [["relation", "certify"], "the following arguments are required: id, --by", "relation certify"],
+      [["check-answerable"], "the following arguments are required: question", "check-answerable"],
+      [["code", "index"], "the following arguments are required: DIRECTORY", "code index"],
+      [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
+      [["relation", "list", "extra"], "unexpected argument 'extra'", "relation list"],
+      [["entity", "frobnicate"], `unknown command 'frobnicate'; choose from ${actions}`, "entity"],
+      [["entity"], `missing command; choose from ${actions}`, "entity"],
+    ] as Array<[string[], string, string, string?]>) {
+      const res = cli([...kuzu, ...args]);
+      expect([res.code, res.out, res.err], args.join(" ")).toEqual([
+        2,
+        "",
+        cliError("invalid_argument", message, `selfgraph ${command}`, field),
+      ]);
+    }
+    expect(cli(["--help"])).toMatchObject({ code: 0, err: "" });
+    expect(cli(["entity", "create", "--help"])).toMatchObject({ code: 0, err: "" });
+    expect(cli(["--version"])).toMatchObject({ code: 0, err: "" });
   });
 
   it("fails get of a missing id like delete", () => {
