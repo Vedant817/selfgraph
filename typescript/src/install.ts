@@ -791,25 +791,61 @@ function packagesOf(args: string[]): string[] {
  */
 function withPackages(args: string[], packages: string[]): string[] {
   if (args.length < 2 || args.at(-2) !== "selfgraph" || args.at(-1) !== "mcp") return args;
-  const have = packagesOf(args).map(packageName);
-  const added = packages.filter((pkg) => !have.includes(packageName(pkg))).flatMap((pkg) => ["-p", pkg]);
+  const have = new Set(packagesOf(args).map(packageName));
+  const added: string[] = [];
+  for (const pkg of packages) {
+    if (have.has(packageName(pkg))) continue;
+    have.add(packageName(pkg));
+    added.push("-p", pkg);
+  }
   const at = args.at(-3) === "--" ? -3 : -2;
   return [...args.slice(0, at), ...added, ...args.slice(at)];
 }
 
 /**
- * Choose the npx arguments for an existing selfgraph entry, keeping the packages llm enable added.
+ * Choose the npx arguments for an existing selfgraph entry, keeping its store packages and the ones llm enable added.
  *
  * @param previous (unknown): the existing entry's arguments.
  * @param next (string[]): the new arguments; the default ones, with or without a store package, keep the existing
- *   arguments and add that package, and others replace them.
+ *   arguments and add that package, and others replace them but keep the existing store package specs.
  * @return (string[]): the arguments to write.
  */
 function keepArgs(previous: unknown, next: string[]): string[] {
   if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
   const defaults = packagesOf(SERVER_ARGS);
+  const isStore = (pkg: string) => STORE_PACKAGE_NAMES.includes(packageName(pkg));
   const extra = packagesOf(next).filter((pkg) => !defaults.includes(pkg));
-  return extra.every((pkg) => STORE_PACKAGE_NAMES.includes(packageName(pkg))) ? withPackages(previous, extra) : next;
+  if (extra.every(isStore)) return withPackages(previous, extra);
+  const rest = next.filter((arg, i) => {
+    const spec = arg.startsWith("--package=") ? arg.slice("--package=".length) : arg;
+    const option = ["-p", "--package"].includes(next[i - 1] ?? "") || arg.startsWith("--package=");
+    return !(option && isStore(spec)) && !(["-p", "--package"].includes(arg) && isStore(next[i + 1] ?? ""));
+  });
+  return withPackages(rest, [...packagesOf(previous), ...extra].filter(isStore));
+}
+
+const TOML_STRING = /^[ \t]*=[ \t]*("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*')/;
+
+/**
+ * Decode a TOML string value: basic, literal, or either multi-line form.
+ *
+ * @param raw (string): the value with its quotes.
+ * @return (string | null): the text, or null when an escape does not decode.
+ */
+function tomlText(raw: string): string | null {
+  const triple = raw.startsWith('"""') || raw.startsWith("'''");
+  let inner = triple ? raw.slice(3, -3).replace(/^\r?\n/, "") : raw.slice(1, -1);
+  if (raw.startsWith("'")) return inner;
+  if (triple)
+    inner = inner
+      .replace(/\\\r?\n[ \t\r\n]*/g, "")
+      .replace(/\r?\n/g, "\\n")
+      .replace(/\t/g, "\\t");
+  try {
+    return JSON.parse(`"${inner}"`) as string;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -834,14 +870,14 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
   const [headers] = tomlLayout(lines, "");
   for (const [index, [first, parts]] of headers.entries()) {
     if (parts.join(".") !== `${TOML_TABLE}.env`) continue;
-    for (let n = first + 1; n < (headers[index + 1]?.[0] ?? lines.length); n++) {
-      const line = lines[n]!;
-      const name = tomlKey(line, line.length - line.trimStart().length);
-      const value = name?.[0].length === 1 ? /^\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')/.exec(line.slice(name[1])) : null;
+    const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
+    for (let at = 0; at < table.length; at = table.indexOf("\n", at) + 1 || table.length) {
+      const name = tomlKey(table, at);
+      const value = name?.[0].length === 1 ? TOML_STRING.exec(table.slice(name[1])) : null;
       if (!name || !value) continue;
-      try {
-        out[name[0][0]!] = value[1]!.startsWith('"') ? (JSON.parse(value[1]!) as string) : value[1]!.slice(1, -1);
-      } catch {}
+      const decoded = tomlText(value[1]!);
+      if (decoded !== null) out[name[0][0]!] = decoded;
+      at = name[1] + value[0].length;
     }
   }
   return out;

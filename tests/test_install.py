@@ -224,9 +224,11 @@ def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv
 
 def test_reads_the_entry_env_from_json_and_toml():
     toml = (
-        '[mcp_servers.selfgraph]\ncommand = "npx"\n\n[mcp_servers.selfgraph.env]\nA = "x \\"y\\""\nB = \'z\'\nC = 1\n'
+        '[mcp_servers.selfgraph]\ncommand = "npx"\nnote = "a\u2028b"\n\n[mcp_servers.selfgraph.env]\n'
+        'A = "x \\"y\\""\nB = \'z\'\nC = 1\nD = """\nkuzu"""\nE = \'\'\'\nfalk\nordb\'\'\'\nF = """a\\\n  b"""\n'
+        'G = "\\U0001F600"\n'
     )
-    assert _install._entry_env(toml, None) == {"A": 'x "y"', "B": "z"}
+    assert _install._entry_env(toml, None) == {"A": 'x "y"', "B": "z", "D": "kuzu", "E": "falk\nordb", "F": "ab"}
     assert _install._entry_env('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s") == {"A": "x"}
     assert _install._entry_env('{"s": []}', "s") == {}
 

@@ -298,8 +298,10 @@ describe("selfgraph install", () => {
 
   it("reads the entry env from JSON and TOML", () => {
     const toml =
-      '[mcp_servers.selfgraph]\ncommand = "npx"\n\n[mcp_servers.selfgraph.env]\nA = "x \\"y\\""\nB = \'z\'\nC = 1\n';
-    expect(entryEnv(toml, null)).toEqual({ A: 'x "y"', B: "z" });
+      '[mcp_servers.selfgraph]\ncommand = "npx"\nnote = "a\u2028b"\n\n[mcp_servers.selfgraph.env]\n' +
+      'A = "x \\"y\\""\nB = \'z\'\nC = 1\nD = """\nkuzu"""\nE = \'\'\'\nfalk\nordb\'\'\'\nF = """a\\\n  b"""\n' +
+      'G = "\\U0001F600"\n';
+    expect(entryEnv(toml, null)).toEqual({ A: 'x "y"', B: "z", D: "kuzu", E: "falk\nordb", F: "ab" });
     expect(entryEnv('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s")).toEqual({ A: "x" });
     expect(entryEnv('{"s": []}', "s")).toEqual({});
   });
@@ -344,11 +346,13 @@ describe("selfgraph install", () => {
         `args = [${after.map((a) => JSON.stringify(a)).join(", ")}]`,
       );
     }
-    for (const [prior, pkg] of [
-      [{}, "kuzu"],
-      [falkor, "falkordb"],
-    ] as const) {
-      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: SERVER_ARGS, env: prior } } };
+    for (const [prior, before, after] of [
+      [{}, SERVER_ARGS, plus(llm, "kuzu")],
+      [falkor, SERVER_ARGS, plus(llm, "falkordb")],
+      [{}, pinned, [...llm.slice(0, -2), "-p", "kuzu@0.11.3", "selfgraph", "mcp"]],
+      [{}, plus(SERVER_ARGS, "falkordb"), [...llm.slice(0, -2), "-p", "falkordb", "-p", "kuzu", "selfgraph", "mcp"]],
+    ] as Array<[Record<string, string>, string[], string[]]>) {
+      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before, env: prior } } };
       writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
       const [change] = planInstall(["cursor"], {
         user: false,
@@ -360,7 +364,7 @@ describe("selfgraph install", () => {
         home: where.home,
         existingOnly: true,
       });
-      expect(JSON.parse(change!.text!).mcpServers.selfgraph.args).toEqual(plus(llm, pkg));
+      expect(JSON.parse(change!.text!).mcpServers.selfgraph.args).toEqual(after);
     }
   });
 

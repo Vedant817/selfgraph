@@ -101,6 +101,27 @@ def missing_store_package(store: str) -> str | None:
     )
 
 
+_TOML_STRING = re.compile(r"[ \t]*=[ \t]*(\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')")
+
+
+def _toml_text(raw: str) -> str | None:
+    """Decode a TOML string value: basic, literal, or either multi-line form.
+
+    @param raw (str): the value with its quotes.
+    @return (str | None): the text, or None when an escape does not decode.
+    """
+    triple = raw.startswith(('"""', "'''"))
+    inner = re.sub(r"^\r?\n", "", raw[3:-3]) if triple else raw[1:-1]
+    if raw.startswith("'"):
+        return inner
+    if triple:
+        inner = re.sub(r"\\\r?\n[ \t\r\n]*", "", inner).replace("\r\n", "\\n").replace("\n", "\\n").replace("\t", "\\t")
+    try:
+        return json.loads(f'"{inner}"')
+    except ValueError:
+        return None
+
+
 def _entry_env(text: str, key: str | None) -> dict[str, str]:
     """Read the string values in the selfgraph entry's env from a config file's text.
 
@@ -115,20 +136,22 @@ def _entry_env(text: str, key: str | None) -> dict[str, str]:
         env = entry.get("env") if isinstance(entry, dict) else None
         return {k: v for k, v in env.items() if isinstance(v, str)} if isinstance(env, dict) else {}
     out: dict[str, str] = {}
-    lines = text.splitlines(keepends=True)
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
     headers, _ = _toml_layout(lines, "")
     for index, (first, parts) in enumerate(headers):
         if parts != [*_TOML_TABLE, "env"]:
             continue
-        for line in lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)]:
-            name = _toml_key(line, len(line) - len(line.lstrip()))
-            value = re.match(r"""\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')""", line[name[1] :]) if name else None
-            if name is None or value is None or len(name[0]) != 1:
-                continue
-            try:
-                out[name[0][0]] = json.loads(value[1]) if value[1].startswith('"') else value[1][1:-1]
-            except ValueError:
-                continue
+        table = "".join(lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)])
+        at = 0
+        while at < len(table):
+            name = _toml_key(table, at)
+            value = _TOML_STRING.match(table, name[1]) if name and len(name[0]) == 1 else None
+            if name and value:
+                decoded = _toml_text(value[1])
+                if decoded is not None:
+                    out[name[0][0]] = decoded
+                at = value.end()
+            at = table.find("\n", at) + 1 or len(table)
     return out
 
 
