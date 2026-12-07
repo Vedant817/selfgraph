@@ -33,9 +33,11 @@ function toolsTable(doc: string): string[] {
   return rows.flatMap((line) => [...line.split("|")[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]));
 }
 
-it("states the registered tool counts in the MCP docs", () => {
-  const stated = STATED_COUNTS.exec(read("docs/mcp.md"));
+it("states the registered tools in the MCP docs", () => {
+  const doc = read("docs/mcp.md");
+  const stated = STATED_COUNTS.exec(doc);
   expect([Number(stated?.[1]), Number(stated?.[2])]).toEqual([TOOLS.length, servedTools(true).length]);
+  expect(toolsTable(doc).sort()).toEqual(TOOLS.map((t) => t.name).sort());
 });
 
 it("states tool counts only in the MCP tools section", () => {
@@ -49,11 +51,6 @@ it("states tool counts only in the MCP tools section", () => {
     [...read(file).replace(STATED_COUNTS, "").matchAll(COUNT_CLAIM)].map((m) => `${file}: ${m[0]}`),
   );
   expect(claims).toEqual([]);
-});
-
-it("lists exactly the registered tools in the MCP docs tool table", () => {
-  const table = toolsTable(read("docs/mcp.md"));
-  expect([...table].sort()).toEqual(TOOLS.map((t) => t.name).sort());
 });
 
 it("names every registered tool in the MCP docs", () => {

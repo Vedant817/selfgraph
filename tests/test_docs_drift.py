@@ -25,10 +25,12 @@ def tools_table(doc):
     return [name for cell in rows for name in re.findall(r"`([^`]+)`", cell)]
 
 
-def test_mcp_docs_state_the_registered_tool_counts():
-    stated = STATED_COUNTS.search(read("docs/mcp.md"))
+def test_mcp_docs_state_the_registered_tools():
+    doc = read("docs/mcp.md")
+    stated = STATED_COUNTS.search(doc)
     assert stated is not None
     assert (int(stated.group(1)), int(stated.group(2))) == (len(srv.TOOLS), len(srv._served_tools(True)))
+    assert sorted(tools_table(doc)) == sorted(fn.__name__ for fn in srv.TOOLS)
 
 
 def test_docs_state_tool_counts_only_in_the_mcp_tools_section():
@@ -39,11 +41,6 @@ def test_docs_state_tool_counts_only_in_the_mcp_tools_section():
         for match in COUNT_CLAIM.finditer(STATED_COUNTS.sub("", path.read_text(encoding="utf-8")))
     ]
     assert claims == []
-
-
-def test_mcp_docs_tool_table_matches_the_registered_tools():
-    table = tools_table(read("docs/mcp.md"))
-    assert sorted(table) == sorted(fn.__name__ for fn in srv.TOOLS)
 
 
 def test_mcp_docs_name_every_registered_tool():
