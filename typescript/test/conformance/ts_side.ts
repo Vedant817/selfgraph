@@ -1982,6 +1982,7 @@ export const CLI_USAGE_ARGV: string[][] = [
   ["entity", "list", "--limit", "abc"],
   ["entity", "create", "--name", "--type", "T"],
   ["entity", "list", "--name=-x", "--limit=-x"],
+  ["entity", "list", "--limit", "-1x"],
   ["relation", "list", "--", "extra"],
   ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
   ["maintenance", "migrate-attributes", "Person", "drop", "extra"],

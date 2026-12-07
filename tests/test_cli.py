@@ -663,6 +663,7 @@ ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unme
         (["--bogus=1", "entity", "list"], "unknown option '--bogus'", "entity list", "bogus"),
         (["relation", "list", "extra"], "unexpected argument 'extra'", "relation list", None),
         (["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list", None),
+        (["entity", "list", "--limit", "-1x"], "expected one argument", "entity list", "limit"),
         (
             ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
             "unknown option '--bogus'",

@@ -149,6 +149,15 @@ class _Parser(argparse.ArgumentParser):
     through `error_text` like every other usage error.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Make the parser read a flag-like value the same way on every Python version and in the TypeScript CLI.
+
+        @param args (Any): the ArgumentParser arguments.
+        @param kwargs (Any): the ArgumentParser keyword arguments.
+        """
+        super().__init__(*args, **kwargs)
+        self._negative_number_matcher = _NEGATIVE_NUMBER
+
     def error(self, message: str) -> NoReturn:
         """Raise a coded error for an invalid flag value instead of printing usage.
 
@@ -230,6 +239,7 @@ def _unquote_choices(choices: str) -> str:
 
 
 _REQUIRED = "the following arguments are required: "
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
 _ARGUMENT_ERROR = re.compile(r"argument (--[\w-]+):")
 _ARGUMENT_VALUE = re.compile(r"^(?:argument --[\w-]+: )?(?:invalid \w+ value|invalid choice):? ?")
 _SETTING_FLAGS = frozenset({"--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"})
