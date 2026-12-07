@@ -56,17 +56,17 @@ def _sends_temperature(model: str) -> bool:
 
 
 def _rejects_forced_tools(model: str) -> bool:
-    """Report whether litellm marks a model as rejecting a forced tool_choice, which instructor's tool mode sends.
+    """Report whether the routed Anthropic model rejects a forced tool_choice.
 
     @param model (str): the litellm model id, with its provider prefix.
-    @return (bool): True when litellm flags the model; False when it does not, or when this litellm has no such flag.
+    @return (bool): True when Anthropic rejects forced tools; False for other providers or an unavailable flag.
     """
     try:
         import litellm
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-        name = litellm.get_llm_provider(model)[0]
-        return AnthropicModelInfo.forced_tool_use_unsupported(name) is True
+        name, provider, *_ = litellm.get_llm_provider(model)
+        return provider == "anthropic" and AnthropicModelInfo.forced_tool_use_unsupported(name) is True
     except Exception:  # noqa: BLE001
         return False
 

@@ -1365,9 +1365,24 @@ it("sends Anthropic models no parameter they reject, so the AI SDK logs no warni
   const warnings: unknown[] = [];
   const bodies: Record<string, unknown>[] = [];
   vi.stubGlobal("AI_SDK_LOG_WARNINGS", (options: { warnings: unknown[] }) => warnings.push(...options.warnings));
-  vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+  vi.stubGlobal("fetch", async (url: unknown, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as { model: string; tools?: { name: string }[] };
     bodies.push(body);
+    if (String(url).startsWith("https://gateway.example/v1"))
+      return Response.json({
+        id: "m1",
+        object: "chat.completion",
+        created: 0,
+        model: body.model,
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: JSON.stringify(REPLIES.relations) },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
     const reply = body.tools ? REPLIES.relations : REPLIES.entities;
     const content = body.tools
       ? [{ type: "tool_use", id: "t1", name: body.tools[0]!.name, input: reply }]
@@ -1382,14 +1397,29 @@ it("sends Anthropic models no parameter they reject, so the AI SDK logs no warni
       await llm.generate({ system: "s", user: "u", output: RelationsOut });
       await llm.generate({ system: "s", user: "u", output: EntitiesOut });
     }
+    expect(warnings).toEqual([]);
+    for (const model of ["claude-sonnet-5-5", "claude-opus-5-5", "anthropic/claude-sonnet-5-5"]) {
+      const llm = buildLlmClient({
+        provider: "openai",
+        model,
+        base_url: "https://gateway.example/v1",
+        api_key: "sk-test",
+        max_retries: 0,
+      });
+      expect(await llm.generate({ system: "s", user: "u", output: RelationsOut })).toEqual(
+        RelationsOut.parse(REPLIES.relations),
+      );
+    }
   } finally {
     vi.unstubAllGlobals();
   }
-  expect(warnings).toEqual([]);
   expect(bodies.map((body) => [body.tool_choice, "temperature" in body])).toEqual([
     [{ type: "auto", disable_parallel_tool_use: true }, false],
     [undefined, false],
     [{ type: "any", disable_parallel_tool_use: true }, true],
+    [undefined, true],
+    [undefined, true],
+    [undefined, true],
     [undefined, true],
   ]);
 });

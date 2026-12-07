@@ -527,3 +527,29 @@ def test_models_that_reject_a_forced_tool_get_auto_tool_choice_without_a_litellm
         {"type": "auto"},
         {"type": "tool", "name": "RelationsOut"},
     ]
+    litellm = pytest.importorskip("litellm")
+
+    async def acompletion(**kwargs):
+        assert kwargs["tool_choice"] == {"type": "function", "function": {"name": "RelationsOut"}}
+        function = {"name": "RelationsOut", "arguments": json.dumps({"relations": [relation]})}
+        message = {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": function}]}
+        return litellm.ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "tool_calls"}])
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    for provider, model in (
+        ("openai", "claude-sonnet-5-5"),
+        ("openai", "openai/claude-sonnet-5-5"),
+        ("openai", "claude-opus-5-5"),
+        ("openai", "anthropic/claude-sonnet-5-5"),
+        ("openrouter", "anthropic/claude-sonnet-5-5"),
+    ):
+        llm = resolve_llm(
+            LLMConfig(
+                provider=provider,
+                model=model,
+                base_url="https://gateway.example/v1",
+                api_key="sk-test",
+                max_retries=0,
+            )
+        )
+        assert run(llm.generate(system="s", user="u", output=_RelationsOut)).model_dump() == out.model_dump()
