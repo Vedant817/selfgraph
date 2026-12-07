@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import { ids, KuzuStore, type Readiness, SelfGraph } from "../src/index.js";
 import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
 import {
+  cliUsageErrors,
   codeFacts,
   codeHooks,
   codeIgnore,
   codeParse,
-  cliUsageErrors,
   codeWalk,
   determinism,
   exitCodes,
