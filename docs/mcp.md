@@ -197,8 +197,8 @@ default 50) and `[cursor]`.
 | `suggest_schema` | `[extend]`, `[min_count]` (default 1), `[format]` (`selfgraph` or `neo4j`) ([suggesting a schema](schema.md#suggesting-a-schema-from-the-graph)) |
 | `list_namespaces` | none ([several graphs](#several-graphs)) |
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
-| `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, see [facts with their text](inserting.md#facts-with-their-text)) |
-| `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
+| `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, see [facts with their text](inserting.md#facts-with-their-text)), `[full_result]` (default false; [result size](#result-size)) |
+| `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)), `[full_result]` (default false; [result size](#result-size)) |
 | `index_code` | `[paths]` (local directories inside the working directory or remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
 | `code_impact` | `entity_id`, `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS` and `CONSTRUCTS`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]` ([impact](code.md#impact)) |
@@ -239,7 +239,7 @@ default 50) and `[cursor]`.
 
 ### Result size
 
-A tool result goes into the agent's context, so the two tools that can return
+A tool result goes into the agent's context, so the tools that can return
 the most data return a bounded result by default.
 
 - `retrieve` returns `reason`, `query`, `strategy`, `seeds` as `{id, score}`,
@@ -251,6 +251,17 @@ the most data return a bounded result by default.
   thousands of tokens on a graph of a few thousand entities.
 - `graph_diff` returns one page of 50 changes by default, with `next_cursor`
   set while more follow. A null `limit` also gives a page of 50.
+- `insert_facts`, `insert_text`, `upsert_facts`, and `upsert_text` return the
+  first 50 items of each list: `entities`, `relations`, `preferences`,
+  `decisions`, `merges`, and `source_diff`'s `kept`, `added`, and `retired`.
+  `warnings` holds the first warning of each code, then the earliest others, up
+  to 50. `counts` gives the full length of each list (`counts.source_diff` for
+  `source_diff`), and `truncated` is true when a list was cut. Without this
+  bound, a batch of about 2,000 entities gives a result over 2 MB, which is more
+  than the 1 MiB that the MCP Python client accepts over HTTP. To read every
+  written record, read the graph (for example `graph_diff`), or pass
+  `full_result: true` to get the full SDK result without `counts` and
+  `truncated`.
 
 The SDK and the CLI still return the full result.
 

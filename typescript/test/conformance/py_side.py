@@ -2026,6 +2026,26 @@ async def mcp_argument_errors():
     return errors
 
 
+def mcp_insert_reply():
+    """Cut insert results the way both MCP servers do before they send them.
+
+    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, and 53 codes.
+    """
+    ids = [{"id": f"e{i}"} for i in range(55)]
+    warnings = [{"code": "a", "message": str(i)} for i in range(55)] + [{"code": "b", "message": "late"}]
+    diff = {"kept": [f"r{i}" for i in range(60)], "added": ["r60"], "retired": []}
+    codes = [{"code": f"c{i}", "message": ""} for i in range(53)]
+    small = {"entities": ids[:2], "relations": [], "preferences": [], "decisions": [], "warnings": [], "merges": []}
+    long = {**small, "entities": ids, "relations": ids[:3], "warnings": warnings}
+    cases = [
+        ({**small, "source_diff": None}, False),
+        ({**long, "source_diff": diff}, False),
+        ({**long, "source_diff": diff}, True),
+        ({**small, "warnings": codes, "source_diff": None}, False),
+    ]
+    return [mcp_server.bounded_insert(json.loads(json.dumps(data)), full) for data, full in cases]
+
+
 async def insert_with_facts():
     """Insert text with caller facts whose evidence partly names no source, and read them back.
 
@@ -2901,6 +2921,7 @@ async def write(graph):
     except ValidationError as exc:
         out["facts_none"] = str(exc)
     out["mcp_arguments"] = await mcp_argument_errors()
+    out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []

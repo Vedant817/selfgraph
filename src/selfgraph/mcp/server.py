@@ -390,6 +390,52 @@ async def check_answerable(
     )
 
 
+_INSERT_LISTS = ("entities", "relations", "preferences", "decisions", "warnings", "merges")
+_SOURCE_DIFF_LISTS = ("kept", "added", "retired")
+
+
+def _first_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the first warning of each code, then the earliest others, up to one page, in their order.
+
+    @param warnings (list[dict[str, Any]]): the insert result's warnings.
+    @return (list[dict[str, Any]]): at most DEFAULT_PAGE_LIMIT warnings, or one per code when there are more codes.
+    """
+    keep: set[int] = set()
+    codes: set[Any] = set()
+    for index, warning in enumerate(warnings):
+        if warning["code"] not in codes:
+            codes.add(warning["code"])
+            keep.add(index)
+    for index in range(len(warnings)):
+        if len(keep) >= DEFAULT_PAGE_LIMIT:
+            break
+        keep.add(index)
+    return [warning for index, warning in enumerate(warnings) if index in keep]
+
+
+def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str, Any]:
+    """Cut each list of an insert result to one page for an MCP reply, and count every list.
+
+    @param data (dict[str, Any]): the insert result as JSON.
+    @param full_result (bool): return the result as is.
+    @return (dict[str, Any]): the result with each list cut to DEFAULT_PAGE_LIMIT items (warnings keep one per code),
+        counts of each full list, and truncated true when a list was cut.
+    """
+    if full_result:
+        return data
+    counts: dict[str, Any] = {key: len(data[key]) for key in _INSERT_LISTS}
+    for key in _INSERT_LISTS:
+        data[key] = _first_warnings(data[key]) if key == "warnings" else data[key][:DEFAULT_PAGE_LIMIT]
+    truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
+    diff = data["source_diff"]
+    if diff is not None:
+        counts["source_diff"] = {key: len(diff[key]) for key in _SOURCE_DIFF_LISTS}
+        truncated = truncated or any(count > DEFAULT_PAGE_LIMIT for count in counts["source_diff"].values())
+        for key in _SOURCE_DIFF_LISTS:
+            diff[key] = diff[key][:DEFAULT_PAGE_LIMIT]
+    return {**data, "counts": counts, "truncated": truncated}
+
+
 async def insert_text(
     text: str,
     source_id: str | None = None,
@@ -404,6 +450,7 @@ async def insert_text(
     replace_source: StrictBool = False,
     chunking: Chunking = "tokens",
     facts: dict | None = None,
+    full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Extract and upsert facts from text; insert_text is a compatibility alias of upsert_text. Uses the
     configured LLM; with none configured, extract the entities and relations yourself and pass them as facts,
@@ -421,9 +468,12 @@ async def insert_text(
     the new content of that source: relations only its older versions stated are retired, and source_diff lists
     the kept, added, and retired relation ids. chunking markdown splits the stored text on headings and keeps each
     chunk's section, which retrieve shows above its passages.
+    The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with
+    at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets
+    truncated when a list was cut; full_result returns every record.
     """
     g = await _graph_handle()
-    return to_jsonable(
+    data = to_jsonable(
         surfaced(
             await g.insert.text(
                 text,
@@ -442,6 +492,7 @@ async def insert_text(
             )
         )
     )
+    return bounded_insert(data, full_result)
 
 
 async def insert_facts(
@@ -453,6 +504,7 @@ async def insert_facts(
     schema: dict | None = None,
     schema_mode: SchemaMode | None = None,
     placeholders: StrictBool = False,
+    full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Idempotently upsert ready facts; insert_facts is a compatibility alias of upsert_facts.
 
@@ -471,10 +523,13 @@ async def insert_facts(
     for a reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
     placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
     cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
+    The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with
+    at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets
+    truncated when a list was cut; full_result returns every record.
     """
     at = parse_time(event_time, "event_time")
     g = await _graph_handle()
-    return to_jsonable(
+    data = to_jsonable(
         surfaced(
             await g.insert.facts(
                 facts,
@@ -488,6 +543,7 @@ async def insert_facts(
             )
         )
     )
+    return bounded_insert(data, full_result)
 
 
 async def index_code(
