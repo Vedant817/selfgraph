@@ -122,6 +122,52 @@ def _toml_text(raw: str) -> str | None:
         return None
 
 
+def _entry_args(text: str, key: str | None) -> list[str]:
+    """Read the selfgraph entry's args from a config file's text.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (list[str]): the args, or none when they are not a list of strings.
+    """
+    args: Any = None
+    if key is not None:
+        data = parse_json(text)
+        servers = data.get(key) if isinstance(data, dict) else None
+        entry = servers.get(_SERVER) if isinstance(servers, dict) else None
+        args = entry.get("args") if isinstance(entry, dict) else None
+    else:
+        lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
+        headers, _ = _toml_layout(lines, "")
+        for index, (first, parts) in enumerate(headers):
+            if parts != list(_TOML_TABLE):
+                continue
+            table = "".join(lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)])
+            found = re.search(r"^args\s*=\s*(\[[^\n]*\])", table, re.M)
+            try:
+                args = parse_json(found[1]) if found else None
+            except ValidationError:
+                args = None
+    return list(args) if isinstance(args, list) and all(isinstance(a, str) for a in args) else []
+
+
+def _entry_store(text: str, key: str | None) -> str:
+    """Name the store an entry resolves to: --store and --uri in its args override its env.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (str): the lowercase store name.
+    """
+    settings = {k: v for k, v in _entry_env(text, key).items() if k in ("SELFGRAPH_STORE", "SELFGRAPH_URI")}
+    args = _entry_args(text, key)
+    for i, arg in enumerate(args):
+        name, sep, value = arg.partition("=")
+        if name in ("--store", "--uri"):
+            settings[f"SELFGRAPH_{name[2:].upper()}"] = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+    return store_kind(
+        GraphSettings(store=settings.get("SELFGRAPH_STORE") or None, uri=settings.get("SELFGRAPH_URI") or None)
+    )
+
+
 def _entry_env(text: str, key: str | None) -> dict[str, str]:
     """Read the string values in the selfgraph entry's env from a config file's text.
 
@@ -585,8 +631,7 @@ def plan_install(
             if rel != _SKILL:
                 new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
                 if entry is not None and new is not None:
-                    env = _entry_env(new, agent.key)
-                    store = store_kind(GraphSettings(store=env.get("SELFGRAPH_STORE"), uri=env.get("SELFGRAPH_URI")))
+                    store = _entry_store(new, agent.key)
             elif remove:
                 new = None
                 files = {}

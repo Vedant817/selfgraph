@@ -340,6 +340,16 @@ describe("selfgraph install", () => {
         [...SERVER_ARGS, "--read-only"],
       ],
       [plus(llm, "falkordb"), {}, plus(llm, "kuzu")],
+      [
+        [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
+        {},
+        [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
+      ],
+      [
+        ["--cache", "/tmp/c", "-y", "selfgraph", "mcp"],
+        {},
+        ["--cache", "/tmp/c", "-y", "-p", "kuzu", "selfgraph", "mcp"],
+      ],
       [SERVER_ARGS, { SELFGRAPH_STORE: "__proto__", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, { SELFGRAPH_STORE: "constructor", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],

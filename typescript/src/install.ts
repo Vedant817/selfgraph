@@ -513,7 +513,10 @@ export function planInstall(
         const write = (value: ServerEntry | null) =>
           agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
         text = write(entry);
-        const pkg = entry?.command === SERVER_COMMAND && text !== null ? storePackage(entryEnv(text, agent.key)) : null;
+        const pkg =
+          entry?.command === SERVER_COMMAND && text !== null
+            ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
+            : null;
         if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
       } else if (options.remove) {
         text = null;
@@ -768,19 +771,13 @@ export function llmServerArgs(settings: GraphSettings): string[] {
 const packageName = (spec: string): string => (spec.indexOf("@", 1) < 0 ? spec : spec.slice(0, spec.indexOf("@", 1)));
 
 /**
- * Find the selfgraph command in npx arguments, after the npx options and any -- separator.
+ * Find the selfgraph command in npx arguments: the first selfgraph that is not the value of -p or --package.
  *
  * @param args (string[]): the arguments.
- * @return (number): its index, or -1 when the first command is not selfgraph.
+ * @return (number): its index, or -1 when there is none.
  */
 function commandAt(args: string[]): number {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--") return args[i + 1] === "selfgraph" ? i + 1 : -1;
-    if (arg === "-p" || arg === "--package") i++;
-    else if (!arg.startsWith("-")) return arg === "selfgraph" ? i : -1;
-  }
-  return -1;
+  return args.findIndex((arg, i) => arg === "selfgraph" && !["-p", "--package"].includes(args[i - 1] ?? ""));
 }
 
 /**
@@ -916,13 +913,51 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
 }
 
 /**
- * Name the package that npx must add for the store an entry's env resolves to.
+ * Read the selfgraph entry's args from a config file's text.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (string[]): the args, or none when they are not a list of strings.
+ */
+export function entryArgs(text: string, key: string | null): string[] {
+  let args: unknown = null;
+  if (key !== null) {
+    const data = parseJson(text, "") as Record<string, unknown>;
+    const servers = isPlainObject(data) ? data[key] : null;
+    const entry = isPlainObject(servers) ? servers[SERVER] : null;
+    args = isPlainObject(entry) ? entry.args : null;
+  } else {
+    const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    const [headers] = tomlLayout(lines, "");
+    for (const [index, [first, parts]] of headers.entries()) {
+      if (parts.join(".") !== TOML_TABLE) continue;
+      const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
+      try {
+        args = parseJson(/^args\s*=\s*(\[[^\n]*\])/m.exec(table)?.[1] ?? "null", "");
+      } catch {}
+    }
+  }
+  return Array.isArray(args) && args.every((value) => typeof value === "string") ? args : [];
+}
+
+/**
+ * Name the package that npx must add for the store an entry resolves to, from its env and the flags in its args.
  *
  * @param env (Record<string, string>): the entry's env.
+ * @param args (string[]): the entry's args; --store and --uri after the selfgraph command override the env.
  * @return (string | null): the package, such as kuzu, or null when the store needs none.
  */
-export function storePackage(env: Record<string, string>): string | null {
-  const settings = { ...DEFAULT_SETTINGS, store: env.SELFGRAPH_STORE || null, uri: env.SELFGRAPH_URI || null };
+export function storePackage(env: Record<string, string>, args: string[] = []): string | null {
+  const flags: Record<string, string> = {};
+  for (const [i, arg] of args.slice(commandAt(args) + 1).entries()) {
+    const [name, value] = arg.includes("=")
+      ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
+      : [arg, null];
+    if (name === "--store" || name === "--uri")
+      flags[`SELFGRAPH_${name.slice(2).toUpperCase()}`] = value ?? args.slice(commandAt(args) + 1)[i + 1] ?? "";
+  }
+  const merged = { ...env, ...flags };
+  const settings = { ...DEFAULT_SETTINGS, store: merged.SELFGRAPH_STORE || null, uri: merged.SELFGRAPH_URI || null };
   const kind = storeKind(settings as GraphSettings);
   return Object.hasOwn(STORE_PACKAGES, kind) ? STORE_PACKAGES[kind]! : null;
 }

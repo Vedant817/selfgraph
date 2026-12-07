@@ -238,6 +238,18 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     ]
 
 
+def test_entry_store_takes_flags_in_args_over_env():
+    def entry(args, env):
+        return json.dumps({"s": {"selfgraph": {"command": "selfgraph", "args": args, "env": env}}})
+
+    falkor = {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "h:6379"}
+    assert _install._entry_store(entry(["mcp"], {}), "s") == "kuzu"
+    assert _install._entry_store(entry(["--store", "falkordb", "--uri", "h:6379", "mcp"], {}), "s") == "falkordb"
+    assert _install._entry_store(entry(["--store=neo4j", "--uri=bolt://h", "mcp"], falkor), "s") == "neo4j"
+    toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["--uri", "bolt://h", "mcp"]\n'
+    assert _install._entry_store(toml, None) == "hydradb"
+
+
 def test_reads_the_entry_env_from_json_and_toml():
     toml = (
         '[mcp_servers.selfgraph]\ncommand = "npx"\nnote = "a\u2028b"\n\n[mcp_servers.selfgraph.env]\n'
