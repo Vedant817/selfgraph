@@ -472,7 +472,7 @@ describe("selfgraph install", () => {
     expect(mode(join(where.home, ".claude.json"))).toBe(0o644);
     expect(mode(join(where.home, ".codex/config.toml"))).toBe(0o600);
     expect(install(where, ["claude", "--global", ...neo4j, "--namespace", "x"]).err).toEqual([""]);
-    expect(install(where, ["claude", "--global", "--remove"]).err).toEqual([""]);
+    expect(install(where, ["claude", "--global", "--remove", ...neo4j, "--auth", "neo4j:secret"]).err).toEqual([""]);
   });
 
   for (const [rel, text, message] of [

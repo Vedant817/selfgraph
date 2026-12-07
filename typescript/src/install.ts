@@ -538,7 +538,7 @@ export function planInstall(
           text,
           files,
           private: isPrivate,
-          secret: isPrivate && secret !== undefined,
+          secret: isPrivate && secret !== undefined && !options.remove,
           changed:
             text !== old ||
             Object.entries(files ?? {}).some(([rel, value]) => read(join(dirname(path), rel), shown) !== value),

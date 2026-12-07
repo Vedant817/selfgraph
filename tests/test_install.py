@@ -402,7 +402,7 @@ def test_global_warns_when_a_credential_goes_into_a_config_others_can_read(capsy
     assert (home / ".claude.json").stat().st_mode & 0o777 == 0o644
     assert (home / ".codex/config.toml").stat().st_mode & 0o777 == 0o600
     assert install(capsys, "claude", "--global", *NEO4J, "--namespace", "x")[2] == []
-    assert install(capsys, "claude", "--global", "--remove")[2] == []
+    assert install(capsys, "claude", "--global", "--remove", *NEO4J, "--auth", "neo4j:secret")[2] == []
 
 
 @pytest.mark.parametrize(
