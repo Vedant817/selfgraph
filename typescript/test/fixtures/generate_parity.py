@@ -1032,6 +1032,7 @@ EXTRACT_TEXTS = [
     "Python 3.12 came before Python 3.13, and GPT-4o followed GPT-4.",
     "马云 founded Alibaba. アリババ",
     "The 2024 report named Acme. It 3 times. In 2008 Obama won.",
+    "Borland made C++Builder, as noted in README.md##run.",
 ]
 
 

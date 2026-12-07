@@ -6521,7 +6521,8 @@
    22,
    25,
    11,
-   21
+   21,
+   16
   ]
  },
  "extract": [
@@ -7790,6 +7791,76 @@
       "from_entity": "thing:in-2008",
       "type": "RELATED_TO",
       "to_entity": "thing:obama",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "Borland made C++Builder, as noted in README.md##run.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Borland",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "C",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Builder",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "README.md",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:borland",
+      "type": "RELATED_TO",
+      "to_entity": "thing:c",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:c",
+      "type": "RELATED_TO",
+      "to_entity": "thing:builder",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:builder",
+      "type": "RELATED_TO",
+      "to_entity": "thing:readme-md",
       "properties": {},
       "event_time": null,
       "evidence": []

@@ -1307,6 +1307,10 @@ function suite(spec: StoreSpec) {
         "C++20 replaced C++17. Ritchie made C.",
         ["thing:c-plus-plus-20", "thing:c-plus-plus-17", "thing:ritchie", "thing:c"],
       ],
+      [
+        "Borland made C++Builder, as noted in README.md##run.",
+        ["thing:borland", "thing:c", "thing:builder", "thing:readme-md"],
+      ],
       ["ACME hired Ann. Acme grew.", ["thing:acme", "thing:ann"]],
       ["Apollo 13, the flight; we loved Apollo 13!", ["thing:apollo-13"]],
       ["The 2024 report named Acme. It 3 times.", ["thing:acme"]],

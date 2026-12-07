@@ -391,6 +391,10 @@ _NEAR_MISS = [
     ("Syme made F# and Hejlsberg made C#.", ["thing:syme", "thing:f-sharp", "thing:hejlsberg", "thing:c-sharp"]),
     ("C++20 replaced C++17.", ["thing:c-plus-plus-20", "thing:c-plus-plus-17"]),
     ("GPT-4o followed GPT-4.", ["thing:gpt-4o", "thing:gpt-4"]),
+    (
+        "Borland made C++Builder, as noted in README.md##run.",
+        ["thing:borland", "thing:c", "thing:builder", "thing:readme-md"],
+    ),
 ]
 _SAME_NAME = [
     ("ACME hired Ann. Acme grew.", ["thing:acme", "thing:ann"]),
