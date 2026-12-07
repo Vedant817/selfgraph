@@ -1297,6 +1297,53 @@ function suite(spec: StoreSpec) {
     await expect(graph.insert.text("bad\u0000text")).rejects.toBeInstanceOf(ValidationError);
   });
 
+  it("keeps names that differ by a number or symbol apart without an LLM", async () => {
+    const cases: [string, string[]][] = [
+      ["Apollo 13 failed. Apollo 17 landed.", ["thing:apollo-13", "thing:apollo-17"]],
+      ["Windows 10 replaced Windows 7.", ["thing:windows-10", "thing:windows-7"]],
+      ["Python 3.12 came before Python 3.13.", ["thing:python-3-12", "thing:python-3-13"]],
+      ["Syme made F# and Hejlsberg made C#.", ["thing:syme", "thing:f-sharp", "thing:hejlsberg", "thing:c-sharp"]],
+      [
+        "C++20 replaced C++17. Ritchie made C.",
+        ["thing:c-plus-plus-20", "thing:c-plus-plus-17", "thing:ritchie", "thing:c"],
+      ],
+      ["ACME hired Ann. Acme grew.", ["thing:acme", "thing:ann"]],
+      ["Apollo 13, the flight; we loved Apollo 13!", ["thing:apollo-13"]],
+    ];
+    for (const [text, expected] of cases) {
+      const res = await graph.insert.text(text, { source_id: "near-miss" });
+      expect(
+        res.entities.map((e) => e.id),
+        text,
+      ).toEqual(expected);
+    }
+  });
+
+  it("warns when the regex pass skipped text in a script without capitals", async () => {
+    for (const [text, names] of [
+      ["马云创立了阿里巴巴。", []],
+      ["يعمل أحمد في شركة أرامكو.", []],
+      ["马云 founded Alibaba.", ["Alibaba"]],
+    ] as [string, string[]][]) {
+      const res = await graph.insert.text(text, { source_id: "caseless" });
+      expect(
+        res.entities.map((e) => e.name),
+        text,
+      ).toEqual(names);
+      expect(
+        res.warnings.map((w) => w.code),
+        text,
+      ).toEqual(["basic_extraction", "caseless_script"]);
+    }
+    for (const text of ["Hawai\u02bbi joined Acme.", "Ἀθῆναι met Zoë."]) {
+      const res = await graph.insert.text(text, { source_id: "cased" });
+      expect(
+        res.warnings.map((w) => w.code),
+        text,
+      ).toEqual(["basic_extraction"]);
+    }
+  });
+
   for (const strategy of ["bfs", "dfs", "ppr"] as const) {
     for (const depth of [0, 1]) {
       it(`collects boundary relations and their decisions: ${strategy}, depth ${depth}`, async () => {

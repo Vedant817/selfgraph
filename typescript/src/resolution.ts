@@ -8,7 +8,7 @@ import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { fromIso, jsonIso, sleep, toIso } from "./internal/time.js";
 import { traced } from "./internal/tracing.js";
-import { DECIMAL_CLASS } from "./internal/unicode.js";
+import { DECIMAL_CLASS, LETTER_CLASS } from "./internal/unicode.js";
 import {
   L_ENTITY,
   L_EVIDENCE,
@@ -72,6 +72,7 @@ const PREFIX_SCALE = 0.1;
 const DUPLICATE_REASONS = ["external_id", "alias", "similarity"];
 const SCORE_SLICE_MS = 10;
 const GENERATIONAL = new Set(["jr", "sr", "ii", "iii", "iv"]);
+const SYMBOL_WORDS = new Set(ids.SYMBOL_WORDS.map(([, word]) => word.trim()));
 const LLM_SYSTEM =
   "You decide whether two mentions name the same real-world entity. Answer same=true only when you are " +
   "confident they are the same entity; different entities with similar names are not the same.";
@@ -166,20 +167,20 @@ export function nameSimilarity(a: string, b: string): number {
   return Math.max(jaroWinkler(folded(a), folded(b)), tokenJaccard(a, b));
 }
 
-const DIGITS = new RegExp(`[${DECIMAL_CLASS}]+`, "gu");
+const NUMBERS = new RegExp(`[${DECIMAL_CLASS}]+[${LETTER_CLASS}]*`, "gu");
 const DECIMAL_CHAR = new RegExp(`^[${DECIMAL_CLASS}]$`, "u");
 
 /**
- * Collect the tokens that tell apart otherwise similar names: digit runs, single-letter words, and generations.
+ * Collect the tokens that tell apart otherwise similar names: numbers, single-letter words, and suffixes.
  *
  * @param tokens (string[]): the name's folded word tokens.
- * @return ([string[], string[], string[]]): the sorted digit runs, the sorted single-letter word tokens, and the sorted generational suffixes (Jr, Sr, II, III, IV).
+ * @return ([string[], string[], string[]]): the sorted digit runs, each with the letters right after it (4o, 3rd), the sorted single-letter word tokens, and the sorted generational suffixes (Jr, Sr, II, III, IV) and spelled-out symbols (plus for +, sharp for #).
  */
 function distinguishers(tokens: string[]): [string[], string[], string[]] {
-  const digits = tokens.flatMap((t) => [...t.matchAll(DIGITS)].map((m) => m[0])).sort(comparePy);
+  const digits = tokens.flatMap((t) => [...t.matchAll(NUMBERS)].map((m) => m[0])).sort(comparePy);
   const letters = tokens.filter((t) => cpLen(t) === 1 && !DECIMAL_CHAR.test(t)).sort(comparePy);
-  const generations = tokens.filter((t) => GENERATIONAL.has(t)).sort(comparePy);
-  return [digits, letters, generations];
+  const suffixes = tokens.filter((t) => GENERATIONAL.has(t) || SYMBOL_WORDS.has(t)).sort(comparePy);
+  return [digits, letters, suffixes];
 }
 
 /**
@@ -205,7 +206,7 @@ function covered(mine: string[], others: string[], threshold: number): boolean {
 }
 
 /**
- * Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity. Names differ when their digit runs differ as multisets (Employee1 and Employee2, Project 12 and Project 13), when their generational suffixes (Jr, Sr, II, III, IV) differ (Bobby Tables Jr and Bobby Tables), when both have single-letter words and those differ (Model A and Model B), or when both have several words and a word of the shorter name (of either, at equal length) has no counterpart in the other, so Katherine Zorkfuzzy and Katherine Zorkdefault differ while Jon Smithers and Jonathan Smithers do not.
+ * Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity. Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II, III, IV) differ (Bobby Tables Jr and Bobby Tables), when their + and # symbols differ (C, C++, and C#), when both have single-letter words and those differ (Model A and Model B), or when both have several words and a word of the shorter name (of either, at equal length) has no counterpart in the other, so Katherine Zorkfuzzy and Katherine Zorkdefault differ while Jon Smithers and Jonathan Smithers do not.
  *
  * @param a (string): the first name.
  * @param b (string): the second name.
@@ -215,10 +216,10 @@ function covered(mine: string[], others: string[], threshold: number): boolean {
 export function distinctNames(a: string, b: string, threshold: number = DEFAULT_THRESHOLD): boolean {
   const wordsA = words(a);
   const wordsB = words(b);
-  const [digitsA, lettersA, generationsA] = distinguishers(wordsA);
-  const [digitsB, lettersB, generationsB] = distinguishers(wordsB);
+  const [digitsA, lettersA, suffixesA] = distinguishers(wordsA);
+  const [digitsB, lettersB, suffixesB] = distinguishers(wordsB);
   const same = (x: string[], y: string[]): boolean => x.length === y.length && x.every((t, i) => t === y[i]);
-  if (!same(digitsA, digitsB) || !same(generationsA, generationsB)) return true;
+  if (!same(digitsA, digitsB) || !same(suffixesA, suffixesB)) return true;
   if (lettersA.length > 0 && lettersB.length > 0 && !same(lettersA, lettersB)) return true;
   if (wordsA.length < 2 || wordsB.length < 2) return false;
   return (

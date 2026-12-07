@@ -19,8 +19,12 @@ ALNUM_CLASS = LETTER_CLASS + char_class(NUMBER_RANGES)
 WORD_CLASS = ALNUM_CLASS + "_"
 DECIMAL_CLASS = char_class(DECIMAL_RANGES)
 
-_CASED = re.compile(f"[{char_class(CASED_RANGES)}]")
-_CASE_IGNORABLE = re.compile(f"[{char_class(CASE_IGNORABLE_RANGES)}]")
+_CASED_CLASS = char_class(CASED_RANGES)
+_CASE_IGNORABLE_CLASS = char_class(CASE_IGNORABLE_RANGES)
+CASELESS_LETTER = f"(?![{_CASED_CLASS}{_CASE_IGNORABLE_CLASS}])[{LETTER_CLASS}]"
+
+_CASED = re.compile(f"[{_CASED_CLASS}]")
+_CASE_IGNORABLE = re.compile(f"[{_CASE_IGNORABLE_CLASS}]")
 
 
 def _decode(table: str) -> dict[int, str]:

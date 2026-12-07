@@ -25,6 +25,20 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
           );
           expect(names).toEqual(expect.arrayContaining(["Émile Zola", "Łukasz Nowak"]));
         }
+        for (const ops of [pyOps, tsOps]) {
+          const nearMiss = (ops as { near_miss_text: { entities: { id: string }[]; warnings: { code: string }[] } })
+            .near_miss_text;
+          expect(nearMiss.entities.map((entity) => entity.id)).toEqual([
+            "thing:apollo-13",
+            "thing:apollo-17",
+            "thing:stroustrup",
+            "thing:c-plus-plus-20",
+            "thing:c-plus-plus",
+            "thing:c-sharp",
+            "thing:alibaba",
+          ]);
+          expect(nearMiss.warnings.map((w) => w.code)).toEqual(["basic_extraction", "caseless_script"]);
+        }
 
         const pyReadsPy = py("dump", store, nsPy);
         const tsReadsPy = await ts(store, nsPy, (g) => dump(g, nsPy));

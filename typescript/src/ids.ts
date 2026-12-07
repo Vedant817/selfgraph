@@ -28,7 +28,7 @@ const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
 const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
 const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}]+`, "gu");
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
-const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
+export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
 ];

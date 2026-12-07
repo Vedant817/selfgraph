@@ -4,7 +4,7 @@ import logging
 import re
 
 from .._marks import MARK_CLASS, UPPERCASE_CLASS
-from .._unicode import WORD_CLASS, lower, upper
+from .._unicode import CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, lower, upper
 from ..errors import LLM_HINT
 from ..models import EntityInput, Extraction, InsertWarning, ParsedDocument
 from .extractor import _FALLBACK_TYPE, LLMExtractor, _RelOut, _WarningSink
@@ -30,7 +30,10 @@ _TYPE_MAP = {
     "LANGUAGE": "Language",
 }
 _WORD = rf"[{WORD_CLASS}&.'\-{MARK_CLASS}]"
-_CAP = re.compile(rf"[{UPPERCASE_CLASS}]{_WORD}*(?:\s+[{UPPERCASE_CLASS}]{_WORD}*)*")
+_NAME = rf"[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}]){_WORD}*)?"
+_NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
+_CAP = re.compile(rf"{_NAME}(?:\s+{_NAME})*(?:\s+{_NUMBER})*")
+_CASELESS = re.compile(CASELESS_LETTER)
 _SENT = re.compile(r"(?<=[.!?])\s+")
 _STOPNAMES = frozenset(
     {
@@ -119,6 +122,19 @@ def _regex_extract(text: str):
     return entities, relations
 
 
+def _caseless_warning() -> InsertWarning:
+    """Log and return the warning that the regex pass skipped text in a script without capital letters.
+
+    @return (InsertWarning): the caseless_script warning.
+    """
+    message = (
+        "the heuristic regex finds names by their capital letters, so it skipped text in a script without them, "
+        f"such as Chinese, Japanese, Arabic, or Hindi; for model-based extraction, {LLM_HINT}"
+    )
+    _log.warning("caseless_script: %s", message)
+    return InsertWarning(code="caseless_script", message=message)
+
+
 class NERExtractor(_WarningSink):
     def __init__(self, engine: str = "spacy") -> None:
         """An LLM-free extractor: spaCy NER when asked for and installed, else a regex pass.
@@ -148,4 +164,6 @@ class NERExtractor(_WarningSink):
         message = f"extracted without an LLM using {engine}; for model-based extraction, {LLM_HINT}"
         _log.warning("%s: %s", code, message)
         self._warnings = [InsertWarning(code=code, message=message)]
+        if nlp is None and not document.text.isascii() and _CASELESS.search(document.text):
+            self._warnings.append(_caseless_warning())
         return LLMExtractor._assemble(entities, relations, [], [], self._warnings)

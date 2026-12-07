@@ -381,6 +381,55 @@ def test_regex_extraction_still_relates_names_in_a_sentence_wrapped_across_lines
     }
 
 
+_NEAR_MISS = [
+    ("Apollo 13 failed. Apollo 17 landed.", ["thing:apollo-13", "thing:apollo-17"]),
+    ("Windows 10 replaced Windows 7.", ["thing:windows-10", "thing:windows-7"]),
+    ("Python 3.12 came before Python 3.13.", ["thing:python-3-12", "thing:python-3-13"]),
+    ("Boeing 747 and Boeing 737 fly.", ["thing:boeing-747", "thing:boeing-737"]),
+    ("Ritchie made C. Hejlsberg made C#.", ["thing:ritchie", "thing:c", "thing:hejlsberg", "thing:c-sharp"]),
+    ("Stroustrup made C++.", ["thing:stroustrup", "thing:c-plus-plus"]),
+    ("Syme made F# and Hejlsberg made C#.", ["thing:syme", "thing:f-sharp", "thing:hejlsberg", "thing:c-sharp"]),
+    ("C++20 replaced C++17.", ["thing:c-plus-plus-20", "thing:c-plus-plus-17"]),
+    ("GPT-4o followed GPT-4.", ["thing:gpt-4o", "thing:gpt-4"]),
+]
+_SAME_NAME = [
+    ("ACME hired Ann. Acme grew.", ["thing:acme", "thing:ann"]),
+    ("Jane  Doe met Jane Doe.", ["thing:jane-doe"]),
+    ("Apollo 13, the flight; we loved Apollo 13!", ["thing:apollo-13"]),
+    ("Acme, Globex; Initech!", ["thing:acme", "thing:globex", "thing:initech"]),
+    ("Acme was founded in 2019 by Jane Doe.", ["thing:acme", "thing:jane-doe"]),
+]
+
+
+def test_regex_extraction_keeps_names_that_differ_by_a_number_or_symbol_apart():
+    g = fresh_graph("near-miss", extraction="regex")
+    for text, ids in _NEAR_MISS + _SAME_NAME:
+        assert [e.id for e in run(g.insert.text(text)).entities] == ids, text
+
+
+@pytest.mark.parametrize(
+    ("text", "names"),
+    [
+        ("马云创立了阿里巴巴。", []),
+        ("トヨタは愛知県に本社がある。", []),
+        ("يعمل أحمد في شركة أرامكو.", []),
+        ("नरेंद्र मोदी दिल्ली में रहते हैं।", []),
+        ("马云 founded Alibaba.", ["Alibaba"]),
+    ],
+    ids=["chinese", "japanese", "arabic", "hindi", "mixed"],
+)
+def test_regex_extraction_warns_that_it_skipped_text_without_capitals(text, names, caplog):
+    g = fresh_graph("caseless", extraction="regex")
+    res = run(g.insert.text(text))
+    assert [e.name for e in res.entities] == names
+    assert [w.code for w in res.warnings] == ["basic_extraction", "caseless_script"]
+    message = next(w.message for w in res.warnings if w.code == "caseless_script")
+    assert message.startswith("the heuristic regex finds names by their capital letters")
+    assert any(r.getMessage() == f"caseless_script: {message}" for r in caplog.records)
+    for cased in ("Hawai\u02bbi joined Acme.", "Ἀθῆναι met Zoë.", "Acme acquired Globex."):
+        assert [w.code for w in run(g.insert.text(cased)).warnings] == ["basic_extraction"], cased
+
+
 def test_extracted_relation_with_an_invalid_endpoint_is_dropped_with_a_warning():
     g = new_graph(llm=extracting_llm([("Person", "Ann")], [("Bob\nLee", "KNOWS", "Ann")]))
     res = run(g.insert.text("Bob Lee knows Ann.", source_id="bad-endpoint"))
