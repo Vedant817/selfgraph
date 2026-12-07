@@ -1989,6 +1989,8 @@ export const CLI_USAGE_ARGV: string[][] = [
   ["entity", "list", "--store", "bogus"],
   ["entity", "list", "--schema-mode", "--limit", "1"],
   ["schema", "--bogus"],
+  ["--bogus", "entity", "create", "--name", "A"],
+  ["--bogus", "relation", "certify", "--by", "me"],
   ["relation", "list", "extra"],
   ["entity", "get", "a", "b"],
   ["entity", "frobnicate"],

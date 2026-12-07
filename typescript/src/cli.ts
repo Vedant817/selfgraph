@@ -1927,11 +1927,7 @@ function pathBefore(root: AnyCommand, args: readonly string[]): string[] {
     const arg = args[i]!;
     if (arg === "--") break;
     if (/^-./.test(arg)) {
-      let found: Option | undefined;
-      for (let c: AnyCommand | null = cur; c !== null && found === undefined; c = c.parent) {
-        found = c.options.find((option) => option.long === arg || option.short === arg);
-      }
-      if (found?.required) i++;
+      if (findOption(cur, arg)?.required) i++;
       continue;
     }
     const sub = cur.commands.find((c) => c.name() === arg || c.aliases().includes(arg));
@@ -1955,19 +1951,53 @@ function needsSubcommand(cmd: AnyCommand): boolean {
 const FLAG_LIKE = /^-(?!\d+$|\d*\.\d+$)[^ ]+$/;
 
 /**
+ * The option a flag names on a command or one of its parents.
+ *
+ * @param cmd (AnyCommand): the command.
+ * @param flag (string): the flag, such as "--limit".
+ * @return (Option | undefined): the option, or undefined for an unknown flag.
+ */
+function findOption(cmd: AnyCommand, flag: string): Option | undefined {
+  for (let c: AnyCommand | null = cmd; c !== null; c = c.parent) {
+    const found = c.options.find((option) => option.long === flag || option.short === flag);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/**
  * The required arguments and options a command did not get, positional ones first, as the Python CLI names them.
  *
  * @param cmd (AnyCommand): the command.
+ * @param args (readonly string[]): the arguments left for the command, flags and their values included.
+ * @param given ((option: Option) => boolean): whether a required option was given.
  * @return (string[]): the missing names, such as ["--name", "--type"].
  */
-function missingNames(cmd: AnyCommand): string[] {
-  const given = cmd.args.filter((arg) => !/^-./.test(arg)).length;
+function missingNames(cmd: AnyCommand, args: readonly string[], given: (option: Option) => boolean): string[] {
+  let positional = 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      positional += args.length - i - 1;
+      break;
+    }
+    if (!/^-./.test(arg)) positional++;
+    else if (findOption(cmd, arg)?.required) i++;
+  }
   return [
-    ...cmd.registeredArguments.filter((arg, i) => arg.required && i >= given).map((arg) => arg.name()),
-    ...cmd.options
-      .filter((option) => option.mandatory && cmd.getOptionValue(option.attributeName()) === undefined)
-      .map((option) => option.long ?? option.flags),
+    ...cmd.registeredArguments.filter((arg, i) => arg.required && i >= positional).map((arg) => arg.name()),
+    ...cmd.options.filter((option) => option.mandatory && !given(option)).map((option) => option.long ?? option.flags),
   ];
+}
+
+/**
+ * The required arguments and options a parsed command did not get.
+ *
+ * @param cmd (AnyCommand): the command commander parsed.
+ * @return (string[]): the missing names.
+ */
+function missingParsed(cmd: AnyCommand): string[] {
+  return missingNames(cmd, cmd.args, (option) => cmd.getOptionValue(option.attributeName()) !== undefined);
 }
 
 /**
@@ -1996,15 +2026,23 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[], argv:
   switch (err.code) {
     case "commander.unknownOption": {
       let leaf = cmd;
-      for (const token of cmd.args) {
-        if (token.startsWith("-") || leaf.commands.length === 0) continue;
+      let rest = cmd.args;
+      for (const [i, token] of cmd.args.entries()) {
+        if (token.startsWith("-")) continue;
+        if (leaf.commands.length === 0) break;
         const sub = leaf.commands.find((c) => c.name() === token || c.aliases().includes(token));
         if (sub === undefined) return commandError(leaf, token);
         words.push(token);
         leaf = sub;
+        rest = cmd.args.slice(i + 1);
       }
       if (needsSubcommand(leaf)) return commandError(leaf, undefined);
-      const missing = leaf === cmd ? missingNames(cmd) : [];
+      const missing =
+        leaf === cmd
+          ? missingParsed(cmd)
+          : missingNames(leaf, rest, (option) =>
+              rest.some((arg) => arg === option.long || arg === option.short || arg.startsWith(`${option.long}=`)),
+            );
       if (missing.length > 0) return new ValidationError(`the following arguments are required: ${missing.join(", ")}`);
       const flag = (/^error: unknown option '(.*)'$/m.exec(err.message)?.[1] ?? "").split("=")[0]!;
       const flags = new Set(["--help"]);
@@ -2024,7 +2062,7 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[], argv:
       return err.exitCode === 0 ? err : commandError(cmd, undefined);
     case "commander.missingArgument":
     case "commander.missingMandatoryOptionValue":
-      return new ValidationError(`the following arguments are required: ${missingNames(cmd).join(", ")}`);
+      return new ValidationError(`the following arguments are required: ${missingParsed(cmd).join(", ")}`);
     case "commander.optionMissingArgument": {
       const long = /option '(.*?)' argument missing/.exec(err.message)?.[1]?.match(/--[\w-]+/)?.[0];
       if (cmd.parent === null) words.push(...pathBefore(cmd, argv.slice(0, argv.length - 1)));

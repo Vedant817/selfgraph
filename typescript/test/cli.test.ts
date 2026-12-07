@@ -518,6 +518,7 @@ describe("built CLI against Kuzu", () => {
       [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
       [["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list"],
       [["schema", "--bogus"], "unknown option '--bogus'", "schema", "bogus"],
+      [["--bogus", "entity", "create", "--name", "A"], "the following arguments are required: --type", "entity create"],
       [["relation", "list", "extra"], "unexpected argument 'extra'", "relation list"],
       [["entity", "frobnicate"], `unknown command 'frobnicate'; choose from ${actions}`, "entity"],
       [["entity"], `missing command; choose from ${actions}`, "entity"],
