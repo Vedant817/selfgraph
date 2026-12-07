@@ -130,16 +130,16 @@ def _without_kuzu(monkeypatch, path):
 
 
 def _old_kuzu(monkeypatch, path):
-    """Open a KuzuStore while the kuzu package reports version 0.11.2.
+    """Open a KuzuStore while the importable kuzu package reports version 0.11.2.
 
     @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
     @param path (str): the database path.
     @return (KuzuStore): the store; raises StoreError first.
     """
-    import kuzu
-
+    old = types.ModuleType("kuzu")
+    old.__version__ = "0.11.2"
     with monkeypatch.context() as patch:
-        patch.setattr(kuzu, "__version__", "0.11.2")
+        patch.setitem(sys.modules, "kuzu", old)
         return KuzuStore(path)
 
 
