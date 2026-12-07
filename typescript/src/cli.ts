@@ -1258,8 +1258,11 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .configureHelp({ showGlobalOptions: true })
     .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
-      if (o.transport === "http") await runHttp(connectSettings(cmd), o);
-      else await runStdio(connectSettings(cmd));
+      if (o.transport !== "http") return runStdio(connectSettings(cmd));
+      const server = await runHttp(connectSettings(cmd), o);
+      const signal = await interrupted();
+      await server.close();
+      process.kill(process.pid, signal);
     });
   program
     .command("install")
@@ -1897,6 +1900,23 @@ function prepare(cmd: Command<unknown[], OptionValues, OptionValues>, words: str
     words.push(_cmd.args[0] ?? sub.name());
   });
   for (const sub of cmd.commands) prepare(sub, words);
+}
+
+/**
+ * Wait for SIGINT or SIGTERM, then stop handling both so the next one takes its default action.
+ *
+ * @return (Promise<NodeJS.Signals>): the signal that arrived.
+ */
+function interrupted(): Promise<NodeJS.Signals> {
+  return new Promise((resolve) => {
+    const stop = (signal: NodeJS.Signals) => {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+      resolve(signal);
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+  });
 }
 
 /**

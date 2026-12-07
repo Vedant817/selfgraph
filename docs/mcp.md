@@ -119,6 +119,9 @@ selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
 | `--port` | Port, default `8765`, from 1 to 65535. |
 | `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`. |
 
+The command serves until it gets SIGINT or SIGTERM, then closes the graph and
+exits with status 130 (SIGINT) or 143 (SIGTERM).
+
 - **Token.** With a token, every request needs `Authorization: Bearer <token>`,
   compared in constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to
   `--token`, which other users can see in `ps` ([secrets](cli.md#secrets)).
