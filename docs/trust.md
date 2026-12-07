@@ -26,10 +26,10 @@ report = await graph.readiness()
 | Field | Holds |
 |-------|-------|
 | `ready` | True when the store is reachable and the namespace has at least one entity. |
-| `reachable`, `error` | Whether the store answered, and its error when it did not. An unreachable store is reported, not raised. A store that refuses to read every item (`unsupported_read`) is reported ready and reachable, with that error and no counts. |
+| `reachable`, `error` | Whether the store answered, and its error when it did not. An unreachable store is reported, not raised. A store that refuses to read every item (`unsupported_read`) is reported ready and reachable, with that error, no counts, and only the `missing_trgm_index` lint. |
 | `store`, `namespace`, `has_schema` | The store class, the namespace, and whether a schema is set. |
 | `counts` | Entities, current relations, current preferences, decisions, and sources, then `entity_types` and `relation_types`: each type with its count of entities and of current relations, in type order. A placeholder counts under its type. |
-| `lint` | Each problem found, as `{code, count, sample}`, with up to five ids in id order. |
+| `lint` | Each problem found, as `{code, count, sample}`, with up to five ids in id order (for `missing_trgm_index`, up to five statements). |
 
 | Lint code | Means |
 |-----------|-------|
@@ -38,6 +38,7 @@ report = await graph.readiness()
 | `stale_decision_step` | A decision has a step whose relation is no longer current. |
 | `type_off_schema` | With a schema, an entity or relation type it does not declare. A placeholder is left out. |
 | `unresolved_placeholder` | A [placeholder](inserting.md#references-to-entities-not-yet-inserted) that no insert has filled in yet. |
+| `missing_trgm_index` | A display column that a [Postgres store](backends.md#postgres-tables-read-only) finds names in has no pg_trgm index, so each name lookup scans its table. The sample holds the `CREATE INDEX` to run for each column, naming the table and the column. |
 
 `readiness` reads every item in the namespace and writes nothing. Act on what it
 finds with [prune](maintenance.md#prune) or the typed deletes.
@@ -100,7 +101,12 @@ still find them by meaning. `as_of` judges the graph as it stood then, with the
 [as_of rules](retrieval.md#as-of-a-point-in-time), and `known_at` judges only what
 it held at that time ([As the graph knew it](retrieval.md#as-the-graph-knew-it)).
 The check reads every entity
-and relation in the namespace.
+and relation in the namespace. A store that cannot list every row, such as the
+[Postgres store](backends.md#postgres-tables-read-only), is judged over the
+entities whose names hold a word of the question or of `terms`, found as
+`retrieve` seeds, and the entities within `depth` hops of them. That report has
+`truncated` set to true, since a term only some unread row covers counts as
+missing. Such a store raises `unsupported_read` for `as_of` and `known_at`.
 
 ## Hubs
 

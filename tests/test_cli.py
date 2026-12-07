@@ -647,6 +647,40 @@ def test_typed_and_choice_flags_report_the_same_coded_error_as_typescript(capsys
     assert "usage:" not in err
 
 
+ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unmerge, update"
+
+
+@pytest.mark.parametrize(
+    ("argv", "text", "command", "field"),
+    [
+        (
+            ["relation", "list", "--from-entity", "person:ann"],
+            "unknown option '--from-entity'",
+            "relation list",
+            "from_entity",
+        ),
+        (["entity", "list", "--limt", "5"], "unknown option '--limt'; did you mean '--limit'?", "entity list", "limt"),
+        (["--bogus=1", "entity", "list"], "unknown option '--bogus'", "entity list", "bogus"),
+        (["relation", "list", "extra"], "unexpected argument 'extra'", "relation list", None),
+        (["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list", None),
+        (
+            ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
+            "unknown option '--bogus'",
+            "maintenance migrate-attributes",
+            "bogus",
+        ),
+        (["entity", "frobnicate"], f"unknown command 'frobnicate'; choose from {ENTITY_ACTIONS}", "entity", None),
+        (["entity"], f"missing command; choose from {ENTITY_ACTIONS}", "entity", None),
+    ],
+)
+def test_unknown_flags_arguments_and_commands_report_the_same_coded_error_as_typescript(
+    capsys, argv, text, command, field
+):
+    assert main(argv) == 2
+    out, err = capsys.readouterr()
+    assert (out, err) == ("", cli_error("invalid_argument", text, f"selfgraph {command}", field))
+
+
 def test_version_and_help_text(capsys):
     for flag in ("--version", "-V"):
         with pytest.raises(SystemExit) as exc:

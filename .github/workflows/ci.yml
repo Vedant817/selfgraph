@@ -217,6 +217,8 @@ jobs:
           SELFGRAPH_TEST_STORES: kuzu
           SELFGRAPH_TEST_PREBUILT: "1"
           SELFGRAPH_PY: python
+      - if: matrix.shard == 1
+        run: make probes
 
   backends-python:
     needs: [python-build]

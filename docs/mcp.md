@@ -6,8 +6,8 @@ library.
 
 | SDK | Needs |
 |-----|-------|
-| Python | `pip install "selfgraph[mcp]"` |
-| TypeScript | the `@modelcontextprotocol/sdk` peer package |
+| Python | `pip install "selfgraph[mcp]"`, or `"selfgraph[mcp,kuzu]"` for the default embedded Kuzu store |
+| TypeScript | the `@modelcontextprotocol/sdk` peer package, and `kuzu` for the default embedded Kuzu store |
 
 ## Quick setup
 
@@ -50,8 +50,11 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
 The Python command writes `selfgraph mcp`, or `python -m selfgraph mcp` with the
 current interpreter when the `selfgraph` on your path belongs to another
-install. The TypeScript command writes the `npx` command below. Restart or reload
-the agent afterwards.
+install. When that Python does not have the package the entry's store needs,
+such as `kuzu`, it prints a warning. The TypeScript command writes the `npx`
+command below, and adds the package the store needs: `-p kuzu` for embedded
+Kuzu (the default), `-p falkordb`, or `-p pg`. Restart or reload the agent
+afterwards.
 
 ## Client config
 
@@ -76,7 +79,12 @@ launches it from its config:
 ```
 
 For TypeScript, use `"command": "npx"` with
-`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"]`.
+`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "-p", "kuzu", "selfgraph", "mcp"]`.
+The `-p kuzu` package is for embedded Kuzu, the default store. For FalkorDB use
+`-p falkordb`, and for Postgres use `-p pg`. Neo4j, Memgraph, and HydraDB need no
+extra package. The first start downloads `kuzu`
+(about 185 MB). If the client stops the server before the download completes,
+start the server again.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
 environment, so `SELFGRAPH_*` variables exported in a terminal do not reach it.
@@ -119,6 +127,9 @@ selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
 | `--port` | Port, default `8765`, from 1 to 65535. |
 | `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`. |
 
+The command serves until it gets SIGINT or SIGTERM, then closes the graph and
+exits with status 130 (SIGINT) or 143 (SIGTERM).
+
 - **Token.** With a token, every request needs `Authorization: Bearer <token>`,
   compared in constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to
   `--token`, which other users can see in `ps` ([secrets](cli.md#secrets)).
@@ -156,7 +167,7 @@ server is read-only.
 
 `selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
 serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
-`use_namespace`: 30 of the 55. An agent can then read the graph but not change it.
+`use_namespace`. [Tools](#tools) gives the count. An agent can then read the graph but not change it.
 
 - `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
@@ -171,7 +182,8 @@ serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
 
 ## Tools
 
-Both servers register the same 57 tools. Arguments keep the library's names.
+Both servers register the same 57 tools. Read-only mode serves 30 of them.
+Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -186,8 +198,8 @@ default 50) and `[cursor]`.
 | `suggest_schema` | `[extend]`, `[min_count]` (default 1), `[format]` (`selfgraph` or `neo4j`) ([suggesting a schema](schema.md#suggesting-a-schema-from-the-graph)) |
 | `list_namespaces` | none ([several graphs](#several-graphs)) |
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
-| `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, see [facts with their text](inserting.md#facts-with-their-text)) |
-| `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)) |
+| `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, see [facts with their text](inserting.md#facts-with-their-text)), `[full_result]` (default false; [result size](#result-size)) |
+| `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)), `[full_result]` (default false; [result size](#result-size)) |
 | `index_code` | `[paths]` (local directories inside the working directory or remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
 | `code_impact` | `entity_id`, `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS` and `CONSTRUCTS`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]` ([impact](code.md#impact)) |
@@ -228,7 +240,7 @@ default 50) and `[cursor]`.
 
 ### Result size
 
-A tool result goes into the agent's context, so the two tools that can return
+A tool result goes into the agent's context, so the tools that can return
 the most data return a bounded result by default.
 
 - `retrieve` returns `reason`, `query`, `strategy`, `seeds` as `{id, score}`,
@@ -240,6 +252,17 @@ the most data return a bounded result by default.
   thousands of tokens on a graph of a few thousand entities.
 - `graph_diff` returns one page of 50 changes by default, with `next_cursor`
   set while more follow. A null `limit` also gives a page of 50.
+- `insert_facts`, `insert_text`, `upsert_facts`, and `upsert_text` return the
+  first 50 items of each list: `entities`, `relations`, `preferences`,
+  `decisions`, `merges`, and `source_diff`'s `kept`, `added`, and `retired`.
+  `warnings` holds the first warning of each code, then the earliest others, up
+  to 50. `counts` gives the full length of each list (`counts.source_diff` for
+  `source_diff`), and `truncated` is true when a list was cut. Without this
+  bound, a batch of about 2,000 entities gives a result over 2 MB, which is more
+  than the 1 MiB that the MCP Python client accepts over HTTP. To read every
+  written record, read the graph (for example `graph_diff`), or pass
+  `full_result: true` to get the full SDK result without `counts` and
+  `truncated`.
 
 The SDK and the CLI still return the full result.
 
@@ -365,14 +388,13 @@ graphs without a restart.
 
 ## Indexing code
 
-Table mappings and exact model access edges use the same [code conventions](code.md#table-mappings). The tool count remains 53.
-
 `index_code` runs [`graph.code.index`](code.md) on directories inside the
 server's working directory or [remote git URLs](code.md#remote-repositories). Start
 the server in the project directory. `ref` selects a branch, tag or commit for
 remote roots. Each URL is fetched at depth 1 into a fresh temporary checkout
 and cleaned up after indexing, including failures. Local containment checks
-remain in force for local paths; only URL roots fetch. The tool count stays 52.
+remain in force for local paths; only URL roots fetch. Table mappings and exact
+model access edges use the same [code conventions](code.md#table-mappings).
 
 - File URLs and local repository URL forms are decoded, resolved and checked
   against the server's working directory before any clone or temporary checkout.

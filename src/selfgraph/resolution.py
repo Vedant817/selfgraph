@@ -37,7 +37,7 @@ from ._serde import (
     to_iso,
 )
 from ._tracing import traced
-from ._unicode import DECIMAL_CLASS
+from ._unicode import DECIMAL_CLASS, LETTER_CLASS
 from .errors import ExtractionError, NotFoundError, ValidationError, needs_llm
 from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import LLMArg, resolve_llm
@@ -89,6 +89,8 @@ _PREFIX_SCALE = 0.1
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
+_NUMBERS = re.compile(f"[{DECIMAL_CLASS}]+[{LETTER_CLASS}]*")
+_SYMBOL_WORDS = frozenset(word.strip() for _, word in _ids._SYMBOL_WORDS)
 _SCAN_SLOTS = threading.BoundedSemaphore(2)
 _SCAN_POLL_S = 0.05
 _LLM_SYSTEM = (
@@ -190,16 +192,17 @@ def _words(name: str) -> list[str]:
 
 
 def _distinguishers(words: list[str]) -> tuple[list[str], list[str], list[str]]:
-    """Collect the tokens that tell apart otherwise similar names: digit runs, single-letter words, and generations.
+    """Collect the tokens that tell apart otherwise similar names: numbers, single-letter words, and suffixes.
 
     @param words (list[str]): the name's folded word tokens.
-    @return (tuple[list[str], list[str], list[str]]): the sorted digit runs, the sorted single-letter word tokens,
-        and the sorted generational suffixes (Jr, Sr, II, III, IV).
+    @return (tuple[list[str], list[str], list[str]]): the sorted digit runs, each with the letters right after it
+        (4o, 3rd), the sorted single-letter word tokens, and the sorted generational suffixes (Jr, Sr, II, III, IV)
+        and spelled-out symbols (plus for +, sharp for #).
     """
-    digits = [d for w in words for d in _DIGITS.findall(w)]
+    digits = [d for w in words for d in _NUMBERS.findall(w)]
     letters = [t for t in words if len(t) == 1 and not _DIGITS.fullmatch(t)]
-    generations = [t for t in words if t in _GENERATIONAL]
-    return sorted(digits), sorted(letters), sorted(generations)
+    suffixes = [t for t in words if t in _GENERATIONAL or t in _SYMBOL_WORDS]
+    return sorted(digits), sorted(letters), sorted(suffixes)
 
 
 def _covered(words: list[str], others: list[str], threshold: float) -> bool:
@@ -221,8 +224,9 @@ def _covered(words: list[str], others: list[str], threshold: float) -> bool:
 def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD) -> bool:
     """Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity.
 
-    Names differ when their digit runs differ as multisets (Employee1 and Employee2, Project 12 and Project 13),
-    when their generational suffixes (Jr, Sr, II, III, IV) differ (Bobby Tables Jr and Bobby Tables), when both
+    Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and
+    Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II, III, IV)
+    differ (Bobby Tables Jr and Bobby Tables), when their + and # symbols differ (C, C++, and C#), when both
     have single-letter words and those differ (Model A and Model B), or when both have several words and a word of
     the shorter name (of either, at equal length) has no counterpart in the other: no word that starts
     with it or that it starts with, and none within the threshold by Jaro-Winkler. So Katherine Zorkfuzzy and
@@ -234,9 +238,9 @@ def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD) -> boo
     @return (bool): True when a similarity or LLM merge between the names is not allowed.
     """
     words_a, words_b = _words(a), _words(b)
-    digits_a, letters_a, generations_a = _distinguishers(words_a)
-    digits_b, letters_b, generations_b = _distinguishers(words_b)
-    if digits_a != digits_b or generations_a != generations_b or (letters_a and letters_b and letters_a != letters_b):
+    digits_a, letters_a, suffixes_a = _distinguishers(words_a)
+    digits_b, letters_b, suffixes_b = _distinguishers(words_b)
+    if digits_a != digits_b or suffixes_a != suffixes_b or (letters_a and letters_b and letters_a != letters_b):
         return True
     if len(words_a) < 2 or len(words_b) < 2:
         return False

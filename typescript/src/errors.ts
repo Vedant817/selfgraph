@@ -39,6 +39,8 @@ export const HINTS = {
   scan_too_large:
     "The duplicate scan would compare more same-type entity pairs than `max_comparisons` allows, so it did not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise `max_comparisons`: the scan time grows with the square of the largest type's size.",
   missing_package: "An optional package is not installed. Run the install command in the message, or ask the user to.",
+  outdated_package:
+    "An optional package is older than SelfGraph needs. Run the upgrade command in the message, or ask the user to.",
   not_found:
     "The requested object id was not found in the active namespace. Check the id and namespace in the message; use the `did you mean` id when present, or list objects in that namespace to find the correct id. Do not create a placeholder to bypass the error.",
   already_exists: "An object with this id already exists. Update it, or insert it, which upserts.",
@@ -130,6 +132,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "Text was extracted with the built-in regex extractor, without an LLM. Configure an LLM when the graph matters.",
   ner_extraction:
     "Text was extracted with spaCy NER, without an LLM (Python only). Configure an LLM when the graph matters.",
+  caseless_script:
+    "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text.",
   source_skipped:
     "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out.",
   credential_file_readable:

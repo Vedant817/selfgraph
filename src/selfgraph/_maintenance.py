@@ -656,6 +656,15 @@ def lint(
             *(r.id for r in relations if normalize_rel_type(canonical_relation_type(r.type, schema)) not in declared),
         ]
     found["unresolved_placeholder"] = [e.id for e in entities if e.placeholder]
+    return _issues(found)
+
+
+def _issues(found: Mapping[str, list[str]]) -> list[LintIssue]:
+    """Turn each lint code's findings into an issue with their count and the first five in order, skipping empty ones.
+
+    @param found (Mapping[str, list[str]]): each lint code with what it found.
+    @return (list[LintIssue]): the issues, in code order.
+    """
     return [
         LintIssue(code=code, count=len(ids), sample=sorted(ids)[:_LINT_SAMPLE]) for code, ids in found.items() if ids
     ]
@@ -699,6 +708,17 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     supported = {row["target_id"] for row in evidence}
     merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}
     return counts, lint(entities, relations, preferences, decisions, supported, schema, merged)
+
+
+async def index_lint(runner: Any) -> list[LintIssue]:
+    """Lint a store's name lookups: display columns that have no pg_trgm index, for a store that reports them.
+
+    @param runner (Any): graph runner.
+    @return (list[LintIssue]): a missing_trgm_index issue whose sample holds the CREATE INDEX statements, or none.
+    """
+    missing = getattr(runner, "missing_name_indexes", None)
+    statements = [] if missing is None else await missing()
+    return _issues({"missing_trgm_index": statements})
 
 
 async def migrate_attributes(

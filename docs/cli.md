@@ -16,8 +16,10 @@ selfgraph --version
 ```
 
 With no `--store` and no `--uri`, it uses embedded Kuzu at
-`~/.selfgraph/default.kuzu`, which needs `pip install "selfgraph[kuzu]"`. Run any
-command with `--help` for its arguments.
+`~/.selfgraph/default.kuzu`, which needs `pip install "selfgraph[kuzu]"`. For
+TypeScript it needs `npm install kuzu`, or with npx,
+`npx -p @hydradb/selfgraph -p kuzu selfgraph`. Run any command with `--help`
+for its arguments.
 
 `selfgraph schema from-tables FILE` drafts a SelfGraph schema JSON mapping
 from a JSON list of table metadata. Use `-` for stdin. Each table has `name`,
@@ -110,7 +112,18 @@ settings from the environment are ignored silently.
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
 | `maintenance` | `decay`, `prune`, `dedupe-relations`, `migrate-attributes TYPE ACTION [--from-key KEY --to-key KEY] [--key KEY --value LITERAL]`, `rename-type OLD NEW [--relation]`, `duplicate-entities`. The five write operations print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
 
-An unknown command fails with exit code 2.
+An unknown command, an unknown flag, a missing argument, or an extra argument
+fails with exit code 2 and `error[invalid_argument]`, the same in both CLIs:
+
+| Command line | Error |
+|--------------|-------|
+| `relation list --from-entity X` | `unknown option '--from-entity'` (`field: from_entity`) |
+| `entity list --limt 5` | `unknown option '--limt'; did you mean '--limit'?` |
+| `entity create` | `the following arguments are required: --name, --type` |
+| `entity list --limit` | `expected one argument` (`field: limit`) |
+| `relation list X` | `unexpected argument 'X'` |
+| `entity frobnicate` | `unknown command 'frobnicate'; choose from create, delete, ...` |
+| `entity` | `missing command; choose from create, delete, ...` |
 
 **Insert output.** Both inserts print the result JSON on stdout. Each warning
 also goes to stderr as `selfgraph: CODE: message`. An LLM insert of more than one

@@ -21,9 +21,11 @@ from ._diff import timeline_view
 from ._install import (
     AGENTS,
     HYDRADB_INSTALL_WARNING,
+    Change,
     apply_changes,
     apply_hooks,
     install_llm,
+    missing_store_package,
     plan_hooks,
     plan_install,
     server_command,
@@ -41,7 +43,7 @@ from .errors import (
     surface_hint,
 )
 from .extraction.chunking import CHUNKINGS
-from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent
+from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
 from .retrieval import DIRECTIONS, KINDS, MAX_DEPTH, STRATEGIES
@@ -100,7 +102,7 @@ _OBJECT_TYPES = {
 _CONTRADICTION_HELP = "how to handle a contradicting relation; llm also judges with no max_count (default warn)"
 _RETIRED_HINT = "use relation versions or relation list --include-invalidated"
 _NEO4J_KEYS = ("node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes")
-_LOGGED_WARNINGS = ("basic_extraction", "ner_extraction")
+_LOGGED_WARNINGS = ("basic_extraction", "ner_extraction", "caseless_script")
 _SCHEMA_HELP = """schema: print the active schema (--schema FILE), or null
 schema import [--from neo4j] FILE: convert a Neo4j graph schema
 schema codegen FILE: generate Python models from schema JSON
@@ -150,12 +152,27 @@ class _Parser(argparse.ArgumentParser):
     through `error_text` like every other usage error.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Make the parser read a flag-like value the same way on every Python version and in the TypeScript CLI.
+
+        @param args (Any): the ArgumentParser arguments.
+        @param kwargs (Any): the ArgumentParser keyword arguments.
+        """
+        super().__init__(*args, **kwargs)
+        self._negative_number_matcher = _NEGATIVE_NUMBER
+
     def error(self, message: str) -> NoReturn:
         """Raise a coded error for an invalid flag value instead of printing usage.
 
         @param message (str): argparse's description of the bad value.
         @return (NoReturn): never returns; raises ValidationError.
         """
+        _FAILED_COMMAND[0] = self.prog
+        if message.startswith(_REQUIRED):
+            names = message.removeprefix(_REQUIRED).split(", ")
+            sub = _subparsers(self)
+            if sub is not None and argparse._get_action_name(sub) in names:
+                raise ValidationError(f"missing command; choose from {', '.join(sorted(sub.choices))}")
         match = _ARGUMENT_ERROR.search(message)
         flag = match.group(1) if match else None
         if match and "invalid int value" in message:
@@ -177,8 +194,42 @@ class _Parser(argparse.ArgumentParser):
             text = message
         field = flag.removeprefix("--").replace("-", "_") if flag else None
         code = "invalid_setting" if flag in _SETTING_FLAGS else "invalid_argument"
-        _FAILED_COMMAND[0] = self.prog
         raise ValidationError(text, code=code, field=field)
+
+    def _check_value(self, action: argparse.Action, value: Any) -> None:
+        """Name an unknown subcommand and the ones that exist, the same way on every Python version.
+
+        @param action (argparse.Action): the action the value is for.
+        @param value (Any): the converted value.
+        @return (None): nothing; raises ValidationError for an unknown subcommand.
+        """
+        if isinstance(action, argparse._SubParsersAction) and value not in action.choices:
+            _FAILED_COMMAND[0] = self.prog
+            raise ValidationError(f"unknown command {value!r}; choose from {', '.join(sorted(action.choices))}")
+        super()._check_value(action, value)
+
+    def parse_args(self, args: Any = None, namespace: Any = None) -> Any:
+        """Parse the command line, and name the first unknown flag, else the first extra argument, as a coded error.
+
+        @param args (list[str] | None): the arguments, or None for sys.argv.
+        @param namespace (argparse.Namespace | None): the namespace to fill.
+        @return (argparse.Namespace): the parsed command.
+        """
+        parsed, extras = self.parse_known_args(args, namespace)
+        cut = extras.index("--") if "--" in extras else len(extras)
+        options, rest = extras[:cut], extras[:cut] + extras[cut + 1 :]
+        if not rest:
+            return parsed
+        leaf, words = _subcommand(self, parsed)
+        _FAILED_COMMAND[0] = " ".join(words)
+        flag = next((extra.partition("=")[0] for extra in options if extra.startswith("-") and len(extra) > 1), None)
+        if flag is None:
+            raise ValidationError(f"unexpected argument {rest[0]!r}")
+        flags = sorted({name for action in leaf._actions for name in action.option_strings if name.startswith("--")})
+        raise ValidationError(
+            f"unknown option {flag!r}{did_you_mean(suggest_key(flag, flags))}",
+            field=flag.lstrip("-").replace("-", "_"),
+        )
 
 
 def _unquote_choices(choices: str) -> str:
@@ -190,6 +241,8 @@ def _unquote_choices(choices: str) -> str:
     return ", ".join(part.strip().strip("'\"") for part in choices.split(","))
 
 
+_REQUIRED = "the following arguments are required: "
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
 _ARGUMENT_ERROR = re.compile(r"argument (--[\w-]+):")
 _ARGUMENT_VALUE = re.compile(r"^(?:argument --[\w-]+: )?(?:invalid \w+ value|invalid choice):? ?")
 _SETTING_FLAGS = frozenset({"--store", "--schema-mode", "--resolver", "--contradiction", "--level", "--max-tier"})
@@ -1046,7 +1099,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     mt = sub.add_parser("maintenance", help="decay (score relevance), prune, or deduplicate relations")
-    mta = mt.add_subparsers(dest="action", required=True)
+    mta = mt.add_subparsers(dest="maintenance_action", required=True)
     md = mta.add_parser(
         "decay", help="score every entity and relation by recency and frequency; prints them unless --apply"
     )
@@ -1606,6 +1659,34 @@ class _StderrHandler(logging.Handler):
         print(f"selfgraph: {surface_hint(message)}{hint}", file=sys.stderr, flush=True)
 
 
+def _subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction | None:
+    """The action that holds a parser's subcommands.
+
+    @param parser (argparse.ArgumentParser): the parser.
+    @return (argparse._SubParsersAction | None): the action, or None when the parser has no subcommands.
+    """
+    return next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+
+
+def _subcommand(
+    parser: argparse.ArgumentParser, args: argparse.Namespace | None
+) -> tuple[argparse.ArgumentParser, list[str]]:
+    """Find the deepest subcommand parsed, and the words that name it, such as ["selfgraph", "relation", "certify"].
+
+    @param parser (argparse.ArgumentParser): the CLI parser.
+    @param args (argparse.Namespace | None): the parsed command, or None when parsing itself failed.
+    @return (tuple[argparse.ArgumentParser, list[str]]): the subcommand's parser and its words.
+    """
+    words = ["selfgraph"]
+    while sub := _subparsers(parser):
+        name = getattr(args, sub.dest, None) if args is not None else None
+        if name is None:
+            break
+        words.append(name)
+        parser = sub.choices[name]
+    return parser, words
+
+
 def _command_path(parser: argparse.ArgumentParser, args: argparse.Namespace | None) -> str:
     """Name the subcommand that ran, such as "selfgraph relation certify".
 
@@ -1613,14 +1694,7 @@ def _command_path(parser: argparse.ArgumentParser, args: argparse.Namespace | No
     @param args (argparse.Namespace | None): the parsed command, or None when parsing itself failed.
     @return (str): the command.
     """
-    words = ["selfgraph"]
-    while sub := next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None):
-        name = getattr(args, sub.dest, None) if args is not None else None
-        if name is None:
-            break
-        words.append(name)
-        parser = sub.choices[name]
-    return " ".join(words)
+    return " ".join(_subcommand(parser, args)[1])
 
 
 def error_text(exc: SelfGraphError, command: str) -> str:
@@ -1661,7 +1735,20 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         auth = parse_auth(settings.auth)
         if auth is None or not auth[1].strip():
             print(f"warning: {HYDRADB_INSTALL_WARNING}", file=sys.stderr)
+    if not args.remove:
+        _warn_missing_store_packages(changes)
     return 0
+
+
+def _warn_missing_store_packages(changes: list[Change]) -> None:
+    """Print one warning for each store package that an installed entry needs and the server Python does not have.
+
+    @param changes (list[Change]): the planned changes, each with the store its entry resolves to.
+    @return (None): nothing.
+    """
+    for missing in dict.fromkeys(missing_store_package(c.store) for c in changes if c.store):
+        if missing:
+            print(f"warning: {missing}", file=sys.stderr)
 
 
 def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
@@ -1691,6 +1778,7 @@ def _enable_llm(args: argparse.Namespace, settings: dict[str, str]) -> int:
     if not args.dry_run:
         install_llm()
         print("\n".join(apply_changes(changes, dry_run=False)), flush=True)
+    _warn_missing_store_packages(changes)
     return 0
 
 

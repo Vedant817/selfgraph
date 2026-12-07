@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { ids, KuzuStore, SelfGraph } from "../src/index.js";
+import { ids, KuzuStore, type Readiness, SelfGraph } from "../src/index.js";
 import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
 import {
+  cliUsageErrors,
   codeFacts,
   codeHooks,
   codeIgnore,
@@ -17,6 +18,7 @@ import {
   kuzuSchemeErrors,
   kuzuStatements,
   kuzuValues,
+  kuzuVersions,
   pgStore,
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
@@ -134,10 +136,36 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result).toEqual(py("pg_store", "-", "-"));
     expect(result.keys).toEqual({ company: ["", "acme", "ACME Corp", "100%"], person: ["12"], project: [PROJECT_ID] });
     expect(result.found).toEqual(["company:%41%43%4d%45%20%43orp", "company:%43hlo%c3%a9", "company:100%25"]);
+    const [asked, termed, past] = result.answerable as Array<Record<string, unknown>>;
+    expect([asked!.verdict, asked!.truncated, termed!.verdict, termed!.truncated, past!.code]).toEqual([
+      "answerable",
+      true,
+      "partial",
+      true,
+      "unsupported_read",
+    ]);
     expect(result.neighbors).toEqual([
       true,
       ["company:%41%43%4d%45%20%43orp", "company:acme"],
       ["relation:ties:20", "relation:ties:24", "relation:works_at:10"],
+    ]);
+    expect((result.readiness as Readiness).lint).toEqual([
+      {
+        code: "missing_trgm_index",
+        count: 1,
+        sample: ['CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);'],
+      },
+    ]);
+  });
+
+  it("refuses the same kuzu versions with the same code, message, and hint in both languages", () => {
+    const result = kuzuVersions();
+    expect(result).toEqual(py("kuzu_versions", "-", "-"));
+    const refused = ["outdated_package", "KuzuStore needs kuzu 0.11.3 or later, found 0.11.2; <install>"];
+    expect(result[1]).toEqual([...refused, expect.any(String)]);
+    expect(result.map((r) => (r === "accepted" ? r : (r as string[])[0]))).toEqual([
+      ...Array(4).fill("outdated_package"),
+      ...Array(7).fill("accepted"),
     ]);
   });
 
@@ -217,6 +245,19 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
 
   it("gives every error code the same CLI exit code in both languages", () => {
     expect(exitCodes()).toEqual(py("exit_codes", "-", "-"));
+  });
+
+  it("reports an unknown flag, a missing argument, or an unknown command with the same CLI error in both languages", async () => {
+    const result = await cliUsageErrors();
+    expect(result).toEqual(py("cli_usage_errors", "-", "-"));
+    expect(result[0]).toEqual([
+      ["relation", "list", "--from-entity", "person:ann"],
+      2,
+      expect.arrayContaining([
+        "error[invalid_argument]: unknown option '--from-entity'",
+        "command: selfgraph relation list",
+      ]),
+    ]);
   });
 
   it.skipIf(!live.get("kuzu"))("rejects a multi-statement run_cypher identically in both languages", async () => {

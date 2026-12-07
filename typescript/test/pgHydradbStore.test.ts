@@ -104,6 +104,48 @@ it("the postgres store needs a postgresql uri and a graph name", () => {
   expect(store).toBeInstanceOf(PgHydraDBStore);
 });
 
+it("readiness lints each display column without a trigram index with the index to create", async () => {
+  const vertices = [
+    { label: "company", relname: "companies", key: "slug", key_type: "text", text_columns: ["slug", "name"] },
+    { label: "odd", relname: 'Odd "T"', key: "id", key_type: "bigint", text_columns: ['say "hi"'] },
+    { label: "person", relname: "people", key: "id", key_type: "bigint", text_columns: ["full_name"] },
+    { label: "project", relname: "projects", key: "id", key_type: "uuid", text_columns: [] },
+  ];
+  const indexed: Record<string, string[]> = { company: ["slug", "name"], person: ["id"] };
+  const answer = (query: string): Record<string, unknown>[] => {
+    if (query.includes("FROM hydradb.graphs")) return [{ needs_refresh: null }];
+    if (query.includes("gin_trgm_ops")) {
+      return vertices.map((r) => ({ nspname: "s", trigram_columns: indexed[r.label] ?? [], ...r }));
+    }
+    if (query.includes("graph_vertex_tables")) return vertices.map((r) => ({ nspname: "s", readable: true, ...r }));
+    return [];
+  };
+  const store = new PgHydraDBStore("postgresql://reader:secret@127.0.0.1:1/app", { graph: "work" });
+  const internals = store as unknown as {
+    pool: unknown;
+    ready: boolean;
+    starting: Promise<void>;
+    loadRegistry: () => Promise<void>;
+  };
+  internals.pool = { query: async (query: string) => ({ rows: answer(query) }), end: async () => {} };
+  await internals.loadRegistry();
+  internals.ready = true;
+  internals.starting = Promise.resolve();
+  const ready = await new SelfGraph(store).readiness();
+  expect([ready.ready, ready.reachable, ready.counts]).toEqual([true, true, {}]);
+  expect(ready.lint).toEqual([
+    {
+      code: "missing_trgm_index",
+      count: 2,
+      sample: [
+        'CREATE INDEX "Odd ""T""_say ""hi""_trgm" ON "s"."Odd ""T""" USING gin ("say ""hi""" gin_trgm_ops);',
+        'CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);',
+      ],
+    },
+  ]);
+  await store.close();
+});
+
 describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
   let name = "";
   let reader = "";
@@ -169,6 +211,21 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     expect((await g.retrieve("who works at Globex")).context).toContain("GRAPH | Dana Wu -[WORKS_AT]-> Globex");
   });
 
+  it("check answerable judges the rows a question names and their walk", async () => {
+    const g = open();
+    const report = await g.checkAnswerable("does Ann Lee work at Acme");
+    expect(report.verdict).toBe("answerable");
+    expect(report.terms.find((t) => t.term === "acme")!.matches).toEqual(["company:acme"]);
+    expect(report.truncated).toBe(true);
+    const terms = ["Bob Stone", "Graph Engine"];
+    const near = await g.checkAnswerable("Bob and the engine", { terms, depth: 1 });
+    expect([near.verdict, near.connected, near.truncated]).toEqual(["uncertain", false, true]);
+    expect((await g.checkAnswerable("Bob and the engine", { terms, depth: 2 })).connected).toBe(true);
+    expect(await codeOf(() => g.checkAnswerable("does Ann Lee work at Acme", { as_of: "2024-01-01" }))).toBe(
+      "unsupported_read",
+    );
+  });
+
   it("writes and full scans are refused with a code", async () => {
     const g = open();
     expect(await codeOf(() => g.entities.create("Eve", "Person"))).toBe("read_only_store");
@@ -181,6 +238,23 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
       [name],
     );
     expect(grants.map((row) => row.privilege_type)).toEqual(["SELECT"]);
+  });
+
+  it("readiness lints each display column without a trigram index", async () => {
+    const g = open();
+    const statements = [
+      ["companies", "name"],
+      ["people", "full_name"],
+      ["projects", "title"],
+    ].map(
+      ([table, column]) =>
+        `CREATE INDEX "${table}_${column}_trgm" ON "${name}"."${table}" USING gin ("${column}" gin_trgm_ops);`,
+    );
+    const ready = await g.readiness();
+    expect([ready.ready, ready.reachable]).toEqual([true, true]);
+    expect(ready.lint).toEqual([{ code: "missing_trgm_index", count: 3, sample: statements }]);
+    await owner(`CREATE EXTENSION IF NOT EXISTS pg_trgm; ${statements[1]}`);
+    expect((await g.readiness()).lint[0]!.sample).toEqual([statements[0], statements[2]]);
   });
 
   it("a missing, paused, or unreadable graph fails to connect", async () => {

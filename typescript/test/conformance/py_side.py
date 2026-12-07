@@ -2,6 +2,7 @@ import asyncio
 import base64
 import errno
 import hashlib
+import io
 import json
 import logging
 import os
@@ -45,6 +46,7 @@ from selfgraph._tracing import (
 )
 from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
+from selfgraph.cli import main as cli_main
 from selfgraph.code._facts import assign_ids, file_facts
 from selfgraph.code._files import check_limits, check_roots
 from selfgraph.code._files import walk as walk_code
@@ -108,7 +110,7 @@ from selfgraph.runtime import (
 )
 from selfgraph.schema import PropertySpec, validate_against_schema
 from selfgraph.schema_codegen import check_generated_properties
-from selfgraph.stores.kuzu import _kuzu_error
+from selfgraph.stores.kuzu import _check_kuzu_version, _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 from selfgraph.terms import expand_tokens, schema_forms
 
@@ -1099,6 +1101,7 @@ def schema_warnings():
         "dropped_extracted_items": dropped_extracted_items(),
         "credential_masking": credential_masking(),
         "refused_connection_reasons": refused_connection_reasons(),
+        "install_url_credentials": install_url_credentials(),
     }
 
 
@@ -1133,6 +1136,40 @@ def credential_masking():
         "redact_many": redact_uris(f"call to {uri} and {base} failed", uri, base),
         "internal": str(internal_error(Error(f"boom at {uri} and {base}"), uri, base)),
     }
+
+
+INSTALL_URLS = [
+    "https://llm.example/v1?api_key=private",
+    "https://llm.example/v1?%61pi_key=private&x=1",
+    "https://llm.example/v1?A=1;Sig=private#access_token=private",
+    "https://llm.example/v1?api+key=private&redirect=https://x?token=private",
+    "https://llm.example/v1?sig=?private",
+    "https://llm.example/v1?api-version=2024-01-01&api_key=",
+    "https://llm.example/v1#section",
+    "llm.example/v1?api_key=private",
+]
+
+
+def install_url_credentials():
+    """Plan a project install and a user dry run for LLM base URLs with and without a credential in the query.
+
+    @return (list[dict]): per URL, the project refusal code and field (or None) and the user dry-run diff.
+    """
+    import tempfile
+
+    out = []
+    for url in INSTALL_URLS:
+        with tempfile.TemporaryDirectory() as temp:
+            plan = {"remove": False, "command": "selfgraph", "args": ["mcp"], "cwd": Path(temp), "home": Path(temp)}
+            settings = {"llm_base_url": url}
+            try:
+                plan_install(["cursor"], **plan, user=False, settings=settings)
+                refused = None
+            except ValidationError as exc:
+                refused = [exc.code, exc.field]
+            changes = plan_install(["cursor"], **plan, user=True, settings=settings)
+            out.append({"refused": refused, "preview": apply_changes(changes, dry_run=True)})
+    return out
 
 
 CODE_IGNORE_CASES = [
@@ -2018,6 +2055,26 @@ async def mcp_argument_errors():
     return errors
 
 
+def mcp_insert_reply():
+    """Cut insert results the way both MCP servers do before they send them.
+
+    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, and 53 codes.
+    """
+    ids = [{"id": f"e{i}"} for i in range(55)]
+    warnings = [{"code": "a", "message": str(i)} for i in range(55)] + [{"code": "b", "message": "late"}]
+    diff = {"kept": [f"r{i}" for i in range(60)], "added": ["r60"], "retired": []}
+    codes = [{"code": f"c{i}", "message": ""} for i in range(53)]
+    small = {"entities": ids[:2], "relations": [], "preferences": [], "decisions": [], "warnings": [], "merges": []}
+    long = {**small, "entities": ids, "relations": ids[:3], "warnings": warnings}
+    cases = [
+        ({**small, "source_diff": None}, False),
+        ({**long, "source_diff": diff}, False),
+        ({**long, "source_diff": diff}, True),
+        ({**small, "warnings": codes, "source_diff": None}, False),
+    ]
+    return [mcp_server.bounded_insert(json.loads(json.dumps(data)), full) for data, full in cases]
+
+
 async def insert_with_facts():
     """Insert text with caller facts whose evidence partly names no source, and read them back.
 
@@ -2148,6 +2205,34 @@ async def kuzu_open_errors():
     return {"locked": locked, "read_only_empty": await opened(os.path.join(root, "none.kuzu"), read_only=True)}
 
 
+def kuzu_versions():
+    """Check each kuzu version string against the KuzuStore minimum, with the install command masked.
+
+    @return (list): "accepted", or [code, message, hint] of the refusal, per version.
+    """
+    out = []
+    for version in (
+        "0.6.1",
+        "0.11.2",
+        "0.11.2-dev.29",
+        "0.11",
+        "0.11.3",
+        "0.11.3-dev.52",
+        "0.11.10",
+        "0.12.0",
+        "1.0",
+        "",
+        "unknown",
+    ):
+        try:
+            _check_kuzu_version(version)
+        except SelfGraphError as exc:
+            out.append([exc.code, str(exc).replace('pip install "kuzu>=0.11.3"', "<install>"), exc.hint])
+        else:
+            out.append("accepted")
+    return out
+
+
 USES_SPEC = {
     "entities": [{"name": "Person"}, {"name": "Tool"}],
     "relations": [{"type": "USES", "from": {"types": ["Person"], "max_count": 2}}],
@@ -2265,6 +2350,7 @@ PG_ROWS = {
         ["24", "1", "ACME Corp", None],
     ],
 }
+PG_TRIGRAM = {"company": ["name"]}
 PG_WALK = [
     ["works_at", "10"],
     ["works_at", "11"],
@@ -2289,6 +2375,10 @@ class _PgPool:
         """
         if "FROM hydradb.graphs" in query:
             return [{"needs_refresh": None}]
+        if "gin_trgm_ops" in query:
+            return [
+                {"nspname": "s", "trigram_columns": PG_TRIGRAM.get(row["label"], []), **row} for row in self.vertices
+            ]
         if "graph_vertex_tables" in query:
             return [{"nspname": "s", "readable": True, **row} for row in self.vertices]
         if "graph_edge_tables" in query:
@@ -2327,7 +2417,7 @@ async def pg_store():
     """Drive the postgres store over a fake pool and report what both SDKs must agree on.
 
     @return (dict): error mapping and redaction, key parsing, ids of escaped keys, the seed-term cap, partial reads,
-        readiness, and the schema draft.
+        the seeded answerability check, readiness, and the schema draft.
     """
     errors = []
     for ready in (False, True):
@@ -2361,6 +2451,11 @@ async def pg_store():
     seeded = store._pool.patterns[:]
     found = sorted(p["id"] for p in await store.seed_candidates("default", ["chlo", "corp", "hundred"]))
     near = await graph.neighbors("person:1")
+    answerable = [
+        await graph.check_answerable("does Ann Lee work at Acme"),
+        await graph.check_answerable("x", terms=["Ann Lee", "Hundred", "Zed"], depth=1),
+        await error_of(graph.check_answerable("does Ann Lee work at Acme", as_of="2024-01-01")),
+    ]
     readiness = await graph.readiness()
     duplicate = await _pg_ready([*PG_VERTICES, {**PG_VERTICES[0], "label": "persons"}])
     return {
@@ -2374,8 +2469,9 @@ async def pg_store():
             sorted([n.entity.id for n in near.neighbors]),
             sorted(r.id for r in near.relations),
         ],
+        "answerable": to_jsonable(answerable),
         "relation": to_jsonable(await graph.relations.get("relation:works_at:10")),
-        "readiness": readiness.model_dump(include={"ready", "reachable", "error"}),
+        "readiness": readiness.model_dump(include={"ready", "reachable", "error", "lint"}),
         "draft": to_jsonable(await store.draft_schema()),
         "duplicate_get": (await duplicate.get_node("default", "Entity", "persons:1"))["name"],
         "duplicate_draft": await error_of(duplicate.draft_schema()),
@@ -2732,6 +2828,11 @@ async def write(graph):
         await graph.insert.text(TEXT, source_id="notes", metadata={"author": "conformance", "n": 1, "f": 0.5})
     )
     out["unicode_text"] = to_jsonable(await graph.insert.text("Émile Zola met Łukasz Nowak.", source_id="unicode"))
+    out["near_miss_text"] = to_jsonable(
+        await graph.insert.text(
+            "Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", source_id="near-miss"
+        )
+    )
     works_at = ids.relation_id("person:jane-doe", "WORKS_AT", "company:acme")
     out["rel_update"] = to_jsonable(
         await graph.relations.update(
@@ -2849,6 +2950,7 @@ async def write(graph):
     except ValidationError as exc:
         out["facts_none"] = str(exc)
     out["mcp_arguments"] = await mcp_argument_errors()
+    out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
@@ -5336,6 +5438,60 @@ def exit_codes() -> list:
     return [[code, 2 if code in _USAGE_CODES else 1] for code in sorted(HINTS)]
 
 
+CLI_USAGE_ARGV = [
+    ["relation", "list", "--from-entity", "person:ann"],
+    ["entity", "list", "--limt", "5"],
+    ["--bogus", "entity", "list"],
+    ["entity", "create"],
+    ["entity", "create", "--name", "Ann"],
+    ["entity", "get", "--bogus"],
+    ["relation", "certify"],
+    ["relation", "create", "a"],
+    ["path", "a"],
+    ["check-answerable"],
+    ["check-citations"],
+    ["code", "index"],
+    ["entity", "list", "--limit"],
+    ["entity", "list", "--limit", "abc"],
+    ["entity", "create", "--name", "--type", "T"],
+    ["entity", "list", "--name=-x", "--limit=-x"],
+    ["entity", "list", "--limit", "-1x"],
+    ["relation", "list", "--", "extra"],
+    ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
+    ["maintenance", "migrate-attributes", "Person", "drop", "extra"],
+    ["entity", "list", "--store"],
+    ["entity", "list", "--store", "bogus"],
+    ["entity", "list", "--schema-mode", "--limit", "1"],
+    ["schema", "--bogus"],
+    ["--bogus", "entity", "create", "--name", "A"],
+    ["--bogus", "relation", "certify", "--by", "me"],
+    ["relation", "list", "extra"],
+    ["entity", "get", "a", "b"],
+    ["entity", "frobnicate"],
+    ["frobnicate"],
+    ["entity"],
+    [],
+    ["schema", "frobnicate"],
+    ["--bogus", "frobnicate"],
+]
+
+
+def cli_usage_errors() -> list:
+    """Run each bad command line through the CLI, so both SDKs compare the exit code and the error lines.
+
+    @return (list): [argv, exit code, stderr without the docs links] per command line.
+    """
+    results = []
+    for argv in CLI_USAGE_ARGV:
+        err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with patch.object(sys, "stderr", err):
+            code = cli_main(argv)
+        err.flush()
+        lines = err.buffer.getvalue().decode().splitlines()
+        results.append([argv, code, [line for line in lines if not line.startswith(("docs: ", "agent guide: "))]])
+    return results
+
+
 CUT_WRITES = (
     "upsert_node",
     "upsert_nodes",
@@ -5703,6 +5859,9 @@ async def main():
     if cmd == "exit_codes":
         json.dump(exit_codes(), sys.stdout)
         return
+    if cmd == "cli_usage_errors":
+        json.dump(cli_usage_errors(), sys.stdout)
+        return
     if cmd == "code_hooks":
         json.dump(code_hooks(), sys.stdout, ensure_ascii=False)
         return
@@ -5818,6 +5977,9 @@ async def main():
         return
     if cmd == "pg_store":
         json.dump(await pg_store(), sys.stdout, sort_keys=True, ensure_ascii=False, default=str)
+        return
+    if cmd == "kuzu_versions":
+        json.dump(kuzu_versions(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "kuzu_open_errors":
         json.dump(await kuzu_open_errors(), sys.stdout, sort_keys=True, ensure_ascii=False)

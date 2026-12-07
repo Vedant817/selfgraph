@@ -88,6 +88,18 @@ def test_a_row_the_application_writes_shows_up_on_the_next_read(work):
     assert "GRAPH | Dana Wu -[WORKS_AT]-> Globex" in run(g.retrieve("who works at Globex")).context
 
 
+def test_check_answerable_judges_the_rows_a_question_names_and_their_walk(work):
+    g = _graph(work)
+    report = run(g.check_answerable("does Ann Lee work at Acme"))
+    assert report.verdict == "answerable"
+    assert {t.term: t.matches for t in report.terms}["acme"] == ["company:acme"]
+    assert report.model_dump()["truncated"] is True
+    near = run(g.check_answerable("Bob and the engine", terms=["Bob Stone", "Graph Engine"], depth=1))
+    assert (near.verdict, near.connected, near.truncated) == ("uncertain", False, True)
+    assert run(g.check_answerable("Bob and the engine", terms=["Bob Stone", "Graph Engine"], depth=2)).connected
+    assert _code(lambda: g.check_answerable("does Ann Lee work at Acme", as_of="2024-01-01")) == "unsupported_read"
+
+
 def test_writes_and_full_scans_are_refused_with_a_code(work):
     g = _graph(work)
     assert _code(lambda: g.entities.create("Eve", "Person")) == "read_only_store"
@@ -97,6 +109,22 @@ def test_writes_and_full_scans_are_refused_with_a_code(work):
     assert _code(lambda: g.run_cypher("MATCH (n) RETURN n")) == "unsupported_read"
     grants = run(_owner("SELECT privilege_type FROM information_schema.role_table_grants WHERE grantee = $1", work[0]))
     assert {row["privilege_type"] for row in grants} == {"SELECT"}
+
+
+def test_readiness_lints_each_display_column_without_a_trigram_index(work):
+    name = work[0]
+    g = _graph(work)
+    statements = [
+        f'CREATE INDEX "{table}_{column}_trgm" ON "{name}"."{table}" USING gin ("{column}" gin_trgm_ops);'
+        for table, column in (("companies", "name"), ("people", "full_name"), ("projects", "title"))
+    ]
+    ready = run(g.readiness())
+    assert (ready.ready, ready.reachable) == (True, True)
+    assert [issue.model_dump() for issue in ready.lint] == [
+        {"code": "missing_trgm_index", "count": 3, "sample": statements}
+    ]
+    run(_owner(f"CREATE EXTENSION IF NOT EXISTS pg_trgm; {statements[1]}"))
+    assert run(g.readiness()).lint[0].sample == [statements[0], statements[2]]
 
 
 def test_a_missing_paused_or_unreadable_graph_fails_to_connect(work):

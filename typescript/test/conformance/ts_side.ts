@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Driver } from "neo4j-driver";
 import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
-import { exitCodeFor, kv } from "../../src/cli.js";
+import { main as cliMain, exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
@@ -99,7 +99,7 @@ import {
 } from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
 import { modelShorthand } from "../../src/llm/index.js";
-import { callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
+import { boundedInsert, callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -131,7 +131,7 @@ import {
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
-import { kuzuError } from "../../src/stores/kuzu.js";
+import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
 import { parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
@@ -965,6 +965,7 @@ export function schemaWarnings(): {
   dropped_extracted_items: { extraction: unknown; warnings: unknown };
   credential_masking: { mask: string; redact: string; redact_many: string; internal: string };
   refused_connection_reasons: string[];
+  install_url_credentials: Array<{ refused: Array<string | null> | null; preview: string[] }>;
 } {
   const consistencyErrors: Array<{ code: string; field: string | null; message: string }> = [];
   const neo4jDescriptionErrors: Array<{ code: string; field: string | null; message: string }> = [];
@@ -1244,7 +1245,45 @@ export function schemaWarnings(): {
     }),
     credential_masking: credentialMasking(),
     refused_connection_reasons: refusedConnectionReasons(),
+    install_url_credentials: installUrlCredentials(),
   };
+}
+
+const INSTALL_URLS = [
+  "https://llm.example/v1?api_key=private",
+  "https://llm.example/v1?%61pi_key=private&x=1",
+  "https://llm.example/v1?A=1;Sig=private#access_token=private",
+  "https://llm.example/v1?api+key=private&redirect=https://x?token=private",
+  "https://llm.example/v1?sig=?private",
+  "https://llm.example/v1?api-version=2024-01-01&api_key=",
+  "https://llm.example/v1#section",
+  "llm.example/v1?api_key=private",
+];
+
+/**
+ * Plan a project install and a user dry run for LLM base URLs with and without a credential in the query.
+ *
+ * @return (Array<{ refused: Array<string | null> | null; preview: string[] }>): per URL, the project refusal code and field (or null) and the user dry-run diff.
+ */
+function installUrlCredentials(): Array<{ refused: Array<string | null> | null; preview: string[] }> {
+  return INSTALL_URLS.map((url) => {
+    const temp = mkdtempSync(join(tmpdir(), "sg-conf-url-"));
+    try {
+      const plan = { remove: false, command: "selfgraph", args: ["mcp"], cwd: temp, home: temp };
+      const settings = { llm_base_url: url };
+      let refused: Array<string | null> | null = null;
+      try {
+        planInstall(["cursor"], { ...plan, user: false, settings });
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+        refused = [error.code, error.field ?? null];
+      }
+      const changes = planInstall(["cursor"], { ...plan, user: true, settings });
+      return { refused, preview: applyChanges(changes, true) };
+    } finally {
+      rmSync(temp, { recursive: true });
+    }
+  });
 }
 
 /**
@@ -2006,6 +2045,69 @@ export function exitCodes(): Array<[string, number]> {
     .map((code) => [code, exitCodeFor(new SelfGraphError("", { code: code as keyof typeof HINTS }))]);
 }
 
+export const CLI_USAGE_ARGV: string[][] = [
+  ["relation", "list", "--from-entity", "person:ann"],
+  ["entity", "list", "--limt", "5"],
+  ["--bogus", "entity", "list"],
+  ["entity", "create"],
+  ["entity", "create", "--name", "Ann"],
+  ["entity", "get", "--bogus"],
+  ["relation", "certify"],
+  ["relation", "create", "a"],
+  ["path", "a"],
+  ["check-answerable"],
+  ["check-citations"],
+  ["code", "index"],
+  ["entity", "list", "--limit"],
+  ["entity", "list", "--limit", "abc"],
+  ["entity", "create", "--name", "--type", "T"],
+  ["entity", "list", "--name=-x", "--limit=-x"],
+  ["entity", "list", "--limit", "-1x"],
+  ["relation", "list", "--", "extra"],
+  ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
+  ["maintenance", "migrate-attributes", "Person", "drop", "extra"],
+  ["entity", "list", "--store"],
+  ["entity", "list", "--store", "bogus"],
+  ["entity", "list", "--schema-mode", "--limit", "1"],
+  ["schema", "--bogus"],
+  ["--bogus", "entity", "create", "--name", "A"],
+  ["--bogus", "relation", "certify", "--by", "me"],
+  ["relation", "list", "extra"],
+  ["entity", "get", "a", "b"],
+  ["entity", "frobnicate"],
+  ["frobnicate"],
+  ["entity"],
+  [],
+  ["schema", "frobnicate"],
+  ["--bogus", "frobnicate"],
+];
+
+/**
+ * Run each bad command line through the CLI, so both SDKs compare the exit code and the error lines.
+ *
+ * @return (Promise<Array<[string[], number, string[]]>>): [argv, exit code, stderr without the docs links] per command line.
+ */
+export async function cliUsageErrors(): Promise<Array<[string[], number, string[]]>> {
+  const results: Array<[string[], number, string[]]> = [];
+  const write = process.stderr.write;
+  for (const argv of CLI_USAGE_ARGV) {
+    let err = "";
+    process.stderr.write = ((chunk: string) => {
+      err += chunk;
+      return true;
+    }) as typeof process.stderr.write;
+    let code: number;
+    try {
+      code = await cliMain(argv);
+    } finally {
+      process.stderr.write = write;
+    }
+    const lines = err.split("\n").filter((line) => line !== "");
+    results.push([argv, code, lines.filter((line) => !line.startsWith("docs: ") && !line.startsWith("agent guide: "))]);
+  }
+  return results;
+}
+
 /**
  * A store pointed at the same database the Python side uses for a backend.
  *
@@ -2598,6 +2700,37 @@ async function mergeKeyOrder(graph: SelfGraph): Promise<unknown[]> {
 }
 
 /**
+ * Check each kuzu version string against the KuzuStore minimum, with the install command masked.
+ *
+ * @return (Array<string | unknown[]>): "accepted", or [code, message, hint] of the refusal, per version.
+ */
+export function kuzuVersions(): Array<string | unknown[]> {
+  const out: Array<string | unknown[]> = [];
+  for (const version of [
+    "0.6.1",
+    "0.11.2",
+    "0.11.2-dev.29",
+    "0.11",
+    "0.11.3",
+    "0.11.3-dev.52",
+    "0.11.10",
+    "0.12.0",
+    "1.0",
+    "",
+    "unknown",
+  ]) {
+    try {
+      checkKuzuVersion(version);
+      out.push("accepted");
+    } catch (exc) {
+      if (!(exc instanceof SelfGraphError)) throw exc;
+      out.push([exc.code, exc.message.replace("npm install kuzu@^0.11.3", "<install>"), exc.hint]);
+    }
+  }
+  return out;
+}
+
+/**
  * Open a Kuzu database another process holds, then a path with no database read-only, and report each error.
  *
  * @return (Promise<object>): the code and message of each failed open, with the temporary directory masked.
@@ -2674,6 +2807,31 @@ async function mcpArgumentErrors(): Promise<(object | string)[]> {
   return errors;
 }
 
+/**
+ * Cut insert results the way both MCP servers do before they send them.
+ *
+ * @return (Record<string, unknown>[]): the sent result for a small result, a long one, a long one with full_result, and 53
+ *   codes.
+ */
+function mcpInsertReply(): Record<string, unknown>[] {
+  const ids = Array.from({ length: 55 }, (_, i) => ({ id: `e${i}` }));
+  const warnings = [
+    ...Array.from({ length: 55 }, (_, i) => ({ code: "a", message: String(i) })),
+    { code: "b", message: "late" },
+  ];
+  const diff = { kept: Array.from({ length: 60 }, (_, i) => `r${i}`), added: ["r60"], retired: [] };
+  const codes = Array.from({ length: 53 }, (_, i) => ({ code: `c${i}`, message: "" }));
+  const small = { entities: ids.slice(0, 2), relations: [], preferences: [], decisions: [], warnings: [], merges: [] };
+  const long = { ...small, entities: ids, relations: ids.slice(0, 3), warnings };
+  const cases: Array<[Record<string, unknown>, boolean]> = [
+    [{ ...small, source_diff: null }, false],
+    [{ ...long, source_diff: diff }, false],
+    [{ ...long, source_diff: diff }, true],
+    [{ ...small, warnings: codes, source_diff: null }, false],
+  ];
+  return cases.map(([data, full]) => boundedInsert(JSON.parse(JSON.stringify(data)), full));
+}
+
 const USES_SPEC = {
   entities: [{ name: "Person" }, { name: "Tool" }],
   relations: [{ type: "USES", from: { types: ["Person"], max_count: 2 } }],
@@ -2726,6 +2884,7 @@ const PG_ROWS: Record<string, Array<Array<string | null>>> = {
     ["24", "1", "ACME Corp", null],
   ],
 };
+const PG_TRIGRAM: Record<string, string[]> = { company: ["name"] };
 const PG_WALK = [
   ["works_at", "10"],
   ["works_at", "11"],
@@ -2756,6 +2915,9 @@ async function pgReady(vertices = PG_VERTICES): Promise<{ store: PgHydraDBStore;
   const patterns: string[][] = [];
   const answer = (query: string, args: unknown[]): Array<Record<string, unknown>> => {
     if (query.includes("FROM hydradb.graphs")) return [{ needs_refresh: null }];
+    if (query.includes("gin_trgm_ops")) {
+      return vertices.map((row) => ({ nspname: "s", trigram_columns: PG_TRIGRAM[row.label as string] ?? [], ...row }));
+    }
     if (query.includes("graph_vertex_tables")) return vertices.map((row) => ({ nspname: "s", readable: true, ...row }));
     if (query.includes("graph_edge_tables")) {
       const ends = { source: "a", source_label: "person", target: "b", target_label: "company" };
@@ -2788,7 +2950,7 @@ async function pgReady(vertices = PG_VERTICES): Promise<{ store: PgHydraDBStore;
 /**
  * Drive the postgres store over a fake pool and report what both SDKs must agree on.
  *
- * @return (Promise<object>): error mapping and redaction, key parsing, ids of escaped keys, the seed-term cap, partial reads, readiness, and the schema draft.
+ * @return (Promise<object>): error mapping and redaction, key parsing, ids of escaped keys, the seed-term cap, partial reads, the seeded answerability check, readiness, and the schema draft.
  */
 export async function pgStore(): Promise<object> {
   const errors: unknown[] = [];
@@ -2829,6 +2991,11 @@ export async function pgStore(): Promise<object> {
   const seeded = patterns.slice();
   const found = (await store.seedCandidates("default", ["chlo", "corp", "hundred"])).map((p) => p.id as string).sort();
   const near = await graph.neighbors("person:1");
+  const answerable = [
+    await graph.checkAnswerable("does Ann Lee work at Acme"),
+    await graph.checkAnswerable("x", { terms: ["Ann Lee", "Hundred", "Zed"], depth: 1 }),
+    await errorOf(() => graph.checkAnswerable("does Ann Lee work at Acme", { as_of: "2024-01-01" })),
+  ];
   const readiness = await graph.readiness();
   const duplicate = (await pgReady([...PG_VERTICES, { ...PG_VERTICES[0], label: "persons" }])).store;
   return {
@@ -2838,8 +3005,9 @@ export async function pgStore(): Promise<object> {
     found,
     seed_patterns: seeded,
     neighbors: [near.truncated, near.neighbors.map((n) => n.entity.id).sort(), near.relations.map((r) => r.id).sort()],
+    answerable: toJsonable(answerable),
     relation: toJsonable(await graph.relations.get("relation:works_at:10")),
-    readiness: { ready: readiness.ready, reachable: readiness.reachable, error: readiness.error },
+    readiness: { ready: readiness.ready, reachable: readiness.reachable, error: readiness.error, lint: readiness.lint },
     draft: toJsonable(await store.draftSchema()),
     duplicate_get: (await duplicate.getNode("default", "Entity", "persons:1"))!.name,
     duplicate_draft: await errorOf(() => duplicate.draftSchema()),
@@ -3228,6 +3396,11 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     await graph.insert.text(TEXT, { source_id: "notes", metadata: { author: "conformance", n: 1, f: 0.5 } }),
   );
   out.unicode_text = toJsonable(await graph.insert.text("Émile Zola met Łukasz Nowak.", { source_id: "unicode" }));
+  out.near_miss_text = toJsonable(
+    await graph.insert.text("Apollo 13 met Apollo 17. Stroustrup made C++20, C++ and C#. 马云 founded Alibaba.", {
+      source_id: "near-miss",
+    }),
+  );
   const worksAt = ids.relationId("person:jane-doe", "WORKS_AT", "company:acme");
   out.rel_update = toJsonable(
     await graph.relations.update(worksAt, {
@@ -3329,6 +3502,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     out.facts_none = exc.message;
   }
   out.mcp_arguments = await mcpArgumentErrors();
+  out.mcp_insert_reply = mcpInsertReply();
   out.synced_folder = await syncedFolder(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];

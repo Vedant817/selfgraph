@@ -6516,7 +6516,13 @@
    10,
    45,
    13,
-   38
+   38,
+   18,
+   22,
+   25,
+   11,
+   21,
+   16
   ]
  },
  "extract": [
@@ -6706,7 +6712,7 @@
      {
       "id": null,
       "type": "Thing",
-      "name": "Apollo",
+      "name": "Apollo 11",
       "aliases": [],
       "external_ids": {},
       "properties": {}
@@ -6717,7 +6723,7 @@
       "id": null,
       "from_entity": "thing:nasa",
       "type": "RELATED_TO",
-      "to_entity": "thing:apollo",
+      "to_entity": "thing:apollo-11",
       "properties": {},
       "event_time": null,
       "evidence": []
@@ -7498,6 +7504,363 @@
       "from_entity": "thing:umbrella",
       "type": "RELATED_TO",
       "to_entity": "thing:stark",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "Apollo 13 failed. Apollo 17 landed. Windows 10 replaced Windows 7.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Apollo 13",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Apollo 17",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Windows 10",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Windows 7",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:windows-10",
+      "type": "RELATED_TO",
+      "to_entity": "thing:windows-7",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "Stroustrup made C++20 and C++. Hejlsberg made C#. Syme made F#.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Stroustrup",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "C++20",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "C++",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Hejlsberg",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "C#",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Syme",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "F#",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:stroustrup",
+      "type": "RELATED_TO",
+      "to_entity": "thing:c-plus-plus-20",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:c-plus-plus-20",
+      "type": "RELATED_TO",
+      "to_entity": "thing:c-plus-plus",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:hejlsberg",
+      "type": "RELATED_TO",
+      "to_entity": "thing:c-sharp",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:syme",
+      "type": "RELATED_TO",
+      "to_entity": "thing:f-sharp",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "Python 3.12 came before Python 3.13, and GPT-4o followed GPT-4.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Python 3.12",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Python 3.13",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "GPT-4o",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "GPT-4",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:python-3-12",
+      "type": "RELATED_TO",
+      "to_entity": "thing:python-3-13",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:python-3-13",
+      "type": "RELATED_TO",
+      "to_entity": "thing:gpt-4o",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:gpt-4o",
+      "type": "RELATED_TO",
+      "to_entity": "thing:gpt-4",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "\u9a6c\u4e91 founded Alibaba. \u30a2\u30ea\u30d0\u30d0",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Alibaba",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "The 2024 report named Acme. It 3 times. In 2008 Obama won.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Acme",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "In 2008",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Obama",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:in-2008",
+      "type": "RELATED_TO",
+      "to_entity": "thing:obama",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     }
+    ],
+    "preferences": [],
+    "decisions": []
+   }
+  },
+  {
+   "text": "Borland made C++Builder, as noted in README.md##run.",
+   "facts": {
+    "entities": [
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Borland",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "C",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "Builder",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     },
+     {
+      "id": null,
+      "type": "Thing",
+      "name": "README.md",
+      "aliases": [],
+      "external_ids": {},
+      "properties": {}
+     }
+    ],
+    "relations": [
+     {
+      "id": null,
+      "from_entity": "thing:borland",
+      "type": "RELATED_TO",
+      "to_entity": "thing:c",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:c",
+      "type": "RELATED_TO",
+      "to_entity": "thing:builder",
+      "properties": {},
+      "event_time": null,
+      "evidence": []
+     },
+     {
+      "id": null,
+      "from_entity": "thing:builder",
+      "type": "RELATED_TO",
+      "to_entity": "thing:readme-md",
       "properties": {},
       "event_time": null,
       "evidence": []
@@ -9481,6 +9844,51 @@
     true
    ],
    [
+    "C",
+    "C++",
+    true
+   ],
+   [
+    "C",
+    "C#",
+    true
+   ],
+   [
+    "C#",
+    "F#",
+    true
+   ],
+   [
+    "A",
+    "A+",
+    true
+   ],
+   [
+    "C++",
+    "C plus plus",
+    false
+   ],
+   [
+    "Disney+",
+    "Disney Plus",
+    false
+   ],
+   [
+    "GPT-4",
+    "GPT-4o",
+    true
+   ],
+   [
+    "Python 3.12",
+    "Python 3.13",
+    true
+   ],
+   [
+    "3rd Avenue",
+    "3 Avenue",
+    true
+   ],
+   [
     "",
     "",
     false
@@ -9595,6 +10003,51 @@
    [
     "John Smith Sr",
     "John Smith IV",
+    true
+   ],
+   [
+    "C",
+    "C++",
+    true
+   ],
+   [
+    "C",
+    "C#",
+    true
+   ],
+   [
+    "C#",
+    "F#",
+    true
+   ],
+   [
+    "A",
+    "A+",
+    true
+   ],
+   [
+    "C++",
+    "C plus plus",
+    false
+   ],
+   [
+    "Disney+",
+    "Disney Plus",
+    false
+   ],
+   [
+    "GPT-4",
+    "GPT-4o",
+    true
+   ],
+   [
+    "Python 3.12",
+    "Python 3.13",
+    true
+   ],
+   [
+    "3rd Avenue",
+    "3 Avenue",
     true
    ],
    [

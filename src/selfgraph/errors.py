@@ -43,6 +43,7 @@ ErrorCode = Literal[
     "cypher_query_limit",
     "scan_too_large",
     "missing_package",
+    "outdated_package",
     "not_found",
     "already_exists",
     "extraction_failed",
@@ -150,6 +151,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "missing_package": (
         "An optional package is not installed. Run the install command in the message, or ask the user to."
+    ),
+    "outdated_package": (
+        "An optional package is older than SelfGraph needs. Run the upgrade command in the message, or ask the user to."
     ),
     "not_found": (
         "The requested object id was not found in the active namespace. Check the id and namespace in the "
@@ -324,6 +328,10 @@ WARNING_HINTS: dict[str, str] = {
     ),
     "ner_extraction": (
         "Text was extracted with spaCy NER, without an LLM (Python only). Configure an LLM when the graph matters."
+    ),
+    "caseless_script": (
+        "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without "
+        "them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text."
     ),
     "source_skipped": (
         "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and "

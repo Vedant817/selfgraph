@@ -125,6 +125,16 @@ ask the user to.
 LLM dependency checks raise `SetupError` at client or graph construction, before
 any extraction runs. Catch it separately from runtime `ExtractionError`.
 
+#### `outdated_package`
+
+An optional package is older than SelfGraph needs. Run the upgrade command in the
+message, or ask the user to.
+
+`KuzuStore` checks the kuzu version when it opens, once per store, and refuses a
+kuzu older than 0.11.3 with this code. The message names the version it found.
+A pre-release of 0.11.3 or later passes, and so does a version string that the
+check cannot read.
+
 #### `read_only_query`
 
 `run_cypher` runs a single read. Write through the typed tools instead. Do not
@@ -544,6 +554,16 @@ an LLM when the graph matters.
 Text was extracted with spaCy NER, without an LLM (Python only). Configure an
 LLM when the graph matters.
 
+#### `caseless_script`
+
+The built-in regex extractor finds names by their capital letters, so it skipped
+text in a script without them, such as Chinese, Japanese, Arabic, or Hindi.
+Configure an LLM to extract names from that text.
+
+The regex extractor adds it next to `basic_extraction` when the text holds a
+letter with no upper or lower case. Names in a cased script in the same text are
+still extracted.
+
 #### `source_skipped`
 
 `sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character,
@@ -584,4 +604,5 @@ warnings in warn mode, maintenance summaries, and schema conversion notes.
 
 Inserting text without an LLM adds an insert warning and logs it:
 `basic_extraction` for the built-in regex extractor, and `ner_extraction` (Python
-only) when spaCy NER did the extraction.
+only) when spaCy NER did the extraction. The regex extractor also adds and logs
+`caseless_script` when the text holds a script without capital letters.

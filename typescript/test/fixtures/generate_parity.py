@@ -1022,13 +1022,23 @@ def chunk_cases():
         "by_tokens": by_tokens,
         "split_text": split_text,
         "split_by_tokens": [c.__dict__ for c in chunking.chunk_text(split_text, max_tokens=7, overlap_tokens=2)],
-        "count_tokens": [chunking.count_tokens(t) for t in TEXTS],
+        "count_tokens": [chunking.count_tokens(t) for t in TEXTS + EXTRACT_TEXTS],
     }
+
+
+EXTRACT_TEXTS = [
+    "Apollo 13 failed. Apollo 17 landed. Windows 10 replaced Windows 7.",
+    "Stroustrup made C++20 and C++. Hejlsberg made C#. Syme made F#.",
+    "Python 3.12 came before Python 3.13, and GPT-4o followed GPT-4.",
+    "马云 founded Alibaba. アリババ",
+    "The 2024 report named Acme. It 3 times. In 2008 Obama won.",
+    "Borland made C++Builder, as noted in README.md##run.",
+]
 
 
 def extract_cases():
     out = []
-    for text in TEXTS:
+    for text in TEXTS + EXTRACT_TEXTS:
         entities, relations = _regex_extract(text)
         facts = LLMExtractor._assemble(entities, relations, [], [])
         out.append({"text": text, "facts": facts.model_dump(mode="json")})
@@ -1146,6 +1156,15 @@ DISTINCT_PAIRS = [
     ("Bobby Tables Jr.", "bobby tables jr"),
     ("Henry Ford II", "Henry Ford III"),
     ("John Smith Sr", "John Smith IV"),
+    ("C", "C++"),
+    ("C", "C#"),
+    ("C#", "F#"),
+    ("A", "A+"),
+    ("C++", "C plus plus"),
+    ("Disney+", "Disney Plus"),
+    ("GPT-4", "GPT-4o"),
+    ("Python 3.12", "Python 3.13"),
+    ("3rd Avenue", "3 Avenue"),
     ("", ""),
 ]
 

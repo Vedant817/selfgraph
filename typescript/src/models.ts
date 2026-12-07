@@ -888,10 +888,17 @@ export interface AnswerabilityReport {
   hub_only: string[][];
   /** Set when the check cannot rule out what embedding seeds would find. */
   note: string | null;
+  truncated?: boolean;
 }
 
 export interface LintIssue {
-  code: "orphan_entity" | "unsupported_fact" | "stale_decision_step" | "type_off_schema" | "unresolved_placeholder";
+  code:
+    | "orphan_entity"
+    | "unsupported_fact"
+    | "stale_decision_step"
+    | "type_off_schema"
+    | "unresolved_placeholder"
+    | "missing_trgm_index";
   count: number;
   sample: string[];
 }

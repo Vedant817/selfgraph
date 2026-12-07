@@ -20,7 +20,7 @@ import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { llmPackages } from "./llm/index.js";
-import { buildLlm, type GraphSettings, parseJson } from "./runtime.js";
+import { buildLlm, DEFAULT_SETTINGS, type GraphSettings, parseJson, storeKind } from "./runtime.js";
 
 const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
@@ -59,6 +59,8 @@ export const HYDRADB_INSTALL_WARNING =
 export const SERVER_COMMAND = "npx";
 export const SERVER_ARGS = ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"];
 export const HOOK_COMMAND = ["npx", "--no", "@hydradb/selfgraph"];
+const STORE_PACKAGES: Record<string, string> = { kuzu: "kuzu", falkordb: "falkordb", postgres: "pg" };
+const STORE_PACKAGE_NAMES = Object.values(STORE_PACKAGES);
 
 type ServerEntry = { command: string; args: string[]; env?: Record<string, string> };
 export type Change = {
@@ -80,14 +82,14 @@ export type Change = {
  */
 function secretOf(settings: Record<string, string>): string | undefined {
   for (const [key, value] of Object.entries(settings)) {
-    if (SECRETS.includes(key) || maskUri(value) !== value) return key;
+    if (SECRETS.includes(key) || masked(value) !== value) return key;
     if (key !== "llm_tasks" || !value.trimStart().startsWith("{")) continue;
     const tasks = parseJson(value, " in --llm-tasks", key) as Record<string, unknown>;
     for (const task of Object.values(tasks)) {
       const model = isPlainObject(task) ? task.model : null;
       if (
         isPlainObject(model) &&
-        (model.api_key || (typeof model.base_url === "string" && maskUri(model.base_url) !== model.base_url))
+        (model.api_key || (typeof model.base_url === "string" && masked(model.base_url) !== model.base_url))
       )
         return key;
     }
@@ -103,42 +105,8 @@ function secretOf(settings: Record<string, string>): string | undefined {
  * @return (boolean): whether the entry's env holds a credential.
  */
 function holdsSecret(text: string, key: string | null): boolean {
-  const env: Record<string, string> = {};
-  if (key !== null) {
-    const data = parseJson(text, "") as Record<string, Record<string, { env?: Record<string, unknown> }>>;
-    for (const [name, value] of Object.entries(data[key]?.[SERVER]?.env ?? {}))
-      if (typeof value === "string") env[name] = value;
-  } else {
-    const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-    const [headers] = tomlLayout(lines, "");
-    headers.forEach(([n, parts], index) => {
-      if (parts.length !== 3 || !isServerTable(parts) || parts[2] !== "env") return;
-      const end = index + 1 < headers.length ? headers[index + 1]![0] : lines.length;
-      for (let i = n + 1; i < end; ) {
-        const line = lines[i++]!;
-        const found = tomlKey(line, line.length - line.trimStart().length);
-        if (found === null || line[found[1]] !== "=") continue;
-        const raw = line.slice(found[1] + 1).trim();
-        const delim = raw.startsWith('"""') || raw.startsWith("'''") ? raw.slice(0, 3) : null;
-        if (delim) {
-          let body = raw.slice(3);
-          while (!body.includes(delim) && i < end) body += lines[i++]!;
-          env[found[0].at(-1)!] = body.split(delim)[0]!;
-          continue;
-        }
-        const basic = /^"((?:\\.|[^"\\])*)"/.exec(raw);
-        const literal = /^'([^']*)'/.exec(raw);
-        let value = basic ? basic[1]! : literal ? literal[1]! : raw;
-        if (basic)
-          try {
-            value = JSON.parse(basic[0]) as string;
-          } catch {}
-        env[found[0].at(-1)!] = value;
-      }
-    });
-  }
   const settings = Object.fromEntries(
-    Object.entries(env).map(([name, value]) => [
+    Object.entries(entryEnv(text, key)).map(([name, value]) => [
       name.startsWith("SELFGRAPH_") ? name.slice(10).toLowerCase() : name,
       value,
     ]),
@@ -149,6 +117,30 @@ function holdsSecret(text: string, key: string | null): boolean {
     if (exc instanceof ValidationError) return true;
     throw exc;
   }
+}
+
+/**
+ * Hide the userinfo of a URI and each query or fragment parameter value whose name looks like a credential.
+ *
+ * @param value (string): a setting value, such as a URL that ends in ?api_key=sk-1.
+ * @return (string): the value with each credential replaced by ***, so that URL ends in ?api_key=***.
+ */
+function masked(value: string): string {
+  const uri = maskUri(value);
+  const start = uri.search(/[?#]/);
+  if (start < 0) return uri;
+  const scan = (text: string): string => text.replace(/([?#&;])([^?#&;=]*)=([^#&;]*)/g, param);
+  const param = (whole: string, separator: string, raw: string, secret: string): string => {
+    const name = raw
+      .replaceAll("+", " ")
+      .replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    if (!secret) return whole;
+    const named = name === "sig" || /key|token|secret|passw|pwd|auth|credential|signature/.test(name);
+    return `${separator}${raw}=${named ? "***" : scan(secret)}`;
+  };
+  return uri.slice(0, start) + scan(uri.slice(start));
 }
 
 /** Read the packaged skill directory. @return (Record<string, string>): relative paths and text. */
@@ -169,9 +161,7 @@ function skillFiles(): Record<string, string> {
     try {
       readFileSync(join(path, "SKILL.md"));
       return collect(path);
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   throw new ValidationError("skill directory is missing from this install; reinstall selfgraph");
 }
@@ -211,13 +201,8 @@ function merge(text: string | null, key: string, entry: Record<string, unknown> 
       ...(previous.env as Record<string, unknown> | undefined),
       ...(entry.env as Record<string, unknown> | undefined),
     };
-    if (
-      previous.command === SERVER_COMMAND &&
-      entry.command === SERVER_COMMAND &&
-      JSON.stringify(entry.args) === JSON.stringify(SERVER_ARGS) &&
-      Array.isArray(previous.args)
-    )
-      entry = { ...entry, args: previous.args };
+    if (previous.command === SERVER_COMMAND && entry.command === SERVER_COMMAND)
+      entry = { ...entry, args: keepArgs(previous.args, entry.args as string[]) };
     data[key] = { ...servers, [SERVER]: { ...previous, ...entry, ...(Object.keys(env).length && { env }) } };
   }
   return `${JSON.stringify(data, null, 2)}\n`;
@@ -393,7 +378,7 @@ function tomlLayout(lines: string[], shown: string): [Array<[number, string[]]>,
 export function mergeToml(text: string | null, entry: ServerEntry | null, shown: string): string | null {
   const lines = (text ?? "").match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const [headers, quiet] = tomlLayout(lines, shown);
-  if (entry?.command === SERVER_COMMAND && JSON.stringify(entry.args) === JSON.stringify(SERVER_ARGS)) {
+  if (entry?.command === SERVER_COMMAND) {
     for (const [index, [first, parts]] of headers.entries()) {
       if (parts.join(".") !== TOML_TABLE) continue;
       const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
@@ -402,8 +387,7 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
       if (args) {
         try {
           const prior = parseJson(args, "");
-          if (Array.isArray(prior) && prior.every((value) => typeof value === "string"))
-            entry = { ...entry, args: prior };
+          entry = { ...entry, args: keepArgs(prior, entry.args) };
         } catch {}
       }
     }
@@ -577,8 +561,16 @@ export function planInstall(
       const old = read(path, shown);
       let text: string | null;
       let files: Record<string, string> | undefined;
-      if (rel !== SKILL) text = agent.key === null ? mergeToml(old, entry, shown) : merge(old, agent.key, entry, shown);
-      else if (options.remove) {
+      if (rel !== SKILL) {
+        const write = (value: ServerEntry | null) =>
+          agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
+        text = write(entry);
+        const pkg =
+          entry?.command === SERVER_COMMAND && text !== null
+            ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
+            : null;
+        if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
+      } else if (options.remove) {
         text = null;
         files = {};
       } else {
@@ -637,14 +629,18 @@ function diff(change: Change): string[] {
       .replace(token, (whole) => {
         try {
           const value = JSON.parse(whole) as string;
-          const masked = maskUri(value);
-          return masked === value ? whole : JSON.stringify(masked);
+          const hidden = masked(value);
+          return hidden === value ? whole : JSON.stringify(hidden);
         } catch {
           return whole;
         }
       })
+      .replace(/'([^'\n]*)'/g, (_, inner: string) => `'${masked(inner)}'`)
       .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/\s]*@/g, "$1***@")
-      .replace(/((?:auth|password|token|api_key)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,}\]]+)/i, '$1"***"');
+      .replace(
+        /((?:auth|password|token|api_key)["']?\s*[:=]\s*)(?!\*\*\*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,}\]]+)/i,
+        '$1"***"',
+      );
 
   return [
     `--- a/${change.shown}`,
@@ -844,7 +840,207 @@ export function applyHooks(changes: Change[]): string[] {
 export function llmServerArgs(settings: GraphSettings): string[] {
   const config = buildLlm(settings);
   if (config === null) throw new ValidationError("an LLM needs a provider and model", { code: "invalid_setting" });
-  return [...SERVER_ARGS.slice(0, -2), ...llmPackages(config).flatMap((pkg) => ["-p", pkg]), ...SERVER_ARGS.slice(-2)];
+  return withPackages(SERVER_ARGS, llmPackages(config));
+}
+
+/**
+ * Name the package in an npx package spec, without its version.
+ *
+ * @param spec (string): the spec, such as kuzu@0.11.3 or @ai-sdk/openai.
+ * @return (string): the package name.
+ */
+const packageName = (spec: string): string => (spec.indexOf("@", 1) < 0 ? spec : spec.slice(0, spec.indexOf("@", 1)));
+
+/**
+ * Find the selfgraph command in npx arguments: the first selfgraph that is not the value of -p or --package.
+ *
+ * @param args (string[]): the arguments.
+ * @return (number): its index, or -1 when there is none.
+ */
+function commandAt(args: string[]): number {
+  return args.findIndex((arg, i) => arg === "selfgraph" && !["-p", "--package"].includes(args[i - 1] ?? ""));
+}
+
+/**
+ * List the packages that npx arguments install with -p or --package before the selfgraph command.
+ *
+ * @param args (string[]): the arguments.
+ * @return (string[]): the package specs.
+ */
+function packagesOf(args: string[]): string[] {
+  const options = args.slice(0, Math.max(commandAt(args), 0));
+  return options.flatMap((arg, i) => {
+    if ((arg === "-p" || arg === "--package") && i + 1 < options.length) return [options[i + 1]!];
+    return arg.startsWith("--package=") ? [arg.slice("--package=".length)] : [];
+  });
+}
+
+/**
+ * Edit the packages of npx arguments that run selfgraph: drop some, then add others, keeping every other argument.
+ *
+ * @param args (string[]): the arguments.
+ * @param packages (string[]): the package specs to add with -p, skipping each one already there in any version.
+ * @param keep ((spec: string) => boolean): whether an existing package stays; default every one.
+ * @return (string[]): the new arguments, or the same ones when their command is not selfgraph.
+ */
+function withPackages(args: string[], packages: string[], keep: (spec: string) => boolean = () => true): string[] {
+  const at = commandAt(args);
+  if (at < 0) return args;
+  const options: string[] = [];
+  for (let i = 0; i < at; i++) {
+    const arg = args[i]!;
+    const pair = (arg === "-p" || arg === "--package") && i + 1 < at;
+    const spec = pair ? args[i + 1]! : arg.startsWith("--package=") ? arg.slice("--package=".length) : null;
+    if (spec === null || keep(spec)) options.push(...(pair ? [arg, args[i + 1]!] : [arg]));
+    if (pair) i++;
+  }
+  const have = new Set(packagesOf([...options, ...args.slice(at)]).map(packageName));
+  const added: string[] = [];
+  for (const pkg of packages) {
+    if (have.has(packageName(pkg))) continue;
+    have.add(packageName(pkg));
+    added.push("-p", pkg);
+  }
+  const end = options.at(-1) === "--" ? options.length - 1 : options.length;
+  return [...options.slice(0, end), ...added, ...options.slice(end), ...args.slice(at)];
+}
+
+/**
+ * Whether a package spec names a package that a store loads.
+ *
+ * @param spec (string): the spec, such as kuzu@0.11.3.
+ * @return (boolean): true for kuzu, falkordb, or pg.
+ */
+const isStorePackage = (spec: string): boolean => STORE_PACKAGE_NAMES.includes(packageName(spec));
+
+/**
+ * Choose the npx arguments for an existing selfgraph entry, keeping the packages llm enable added.
+ *
+ * @param previous (unknown): the existing entry's arguments.
+ * @param next (string[]): the new arguments, with the package of the entry's store when it needs one. The default
+ *   ones keep the existing arguments, and others replace them. Either way, only the store package in next stays, and
+ *   an existing spec of it, such as a pinned version, wins.
+ * @return (string[]): the arguments to write.
+ */
+function keepArgs(previous: unknown, next: string[]): string[] {
+  if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
+  const wanted = packagesOf(next).filter(isStorePackage);
+  const names = wanted.map(packageName);
+  const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
+  const defaults = packagesOf(SERVER_ARGS);
+  if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
+    return withPackages(previous, wanted, store);
+  const pinned = packagesOf(previous).filter((pkg) => isStorePackage(pkg) && store(pkg));
+  return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
+}
+
+const TOML_STRING = /^[ \t]*=[ \t]*("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*')/;
+
+/**
+ * Decode a TOML string value: basic, literal, or either multi-line form.
+ *
+ * @param raw (string): the value with its quotes.
+ * @return (string | null): the text, or null when an escape does not decode.
+ */
+function tomlText(raw: string): string | null {
+  const triple = raw.startsWith('"""') || raw.startsWith("'''");
+  let inner = triple ? raw.slice(3, -3).replace(/^\r?\n/, "") : raw.slice(1, -1);
+  if (raw.startsWith("'")) return inner;
+  if (triple)
+    inner = inner
+      .replace(/\\\r?\n[ \t\r\n]*/g, "")
+      .replace(/\r?\n/g, "\\n")
+      .replace(/\t/g, "\\t");
+  try {
+    return JSON.parse(`"${inner}"`) as string;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read the string values in the selfgraph entry's env from a config file's text.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (Record<string, string>): each variable name and its value.
+ */
+export function entryEnv(text: string, key: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (key !== null) {
+    const data = parseJson(text, "") as Record<string, unknown>;
+    const servers = isPlainObject(data) ? data[key] : null;
+    const entry = isPlainObject(servers) ? servers[SERVER] : null;
+    const env = isPlainObject(entry) ? entry.env : null;
+    for (const [name, value] of Object.entries(isPlainObject(env) ? env : {}))
+      if (typeof value === "string") out[name] = value;
+    return out;
+  }
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const [headers] = tomlLayout(lines, "");
+  for (const [index, [first, parts]] of headers.entries()) {
+    if (parts.join(".") !== `${TOML_TABLE}.env`) continue;
+    const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
+    for (let at = 0; at < table.length; at = table.indexOf("\n", at) + 1 || table.length) {
+      const name = tomlKey(table, at);
+      const value = name?.[0].length === 1 ? TOML_STRING.exec(table.slice(name[1])) : null;
+      if (!name || !value) continue;
+      const decoded = tomlText(value[1]!);
+      if (decoded !== null) out[name[0][0]!] = decoded;
+      at = name[1] + value[0].length;
+    }
+  }
+  return out;
+}
+
+/**
+ * Read the selfgraph entry's args from a config file's text.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (string[]): the args, or none when they are not a list of strings.
+ */
+export function entryArgs(text: string, key: string | null): string[] {
+  let args: unknown = null;
+  if (key !== null) {
+    const data = parseJson(text, "") as Record<string, unknown>;
+    const servers = isPlainObject(data) ? data[key] : null;
+    const entry = isPlainObject(servers) ? servers[SERVER] : null;
+    args = isPlainObject(entry) ? entry.args : null;
+  } else {
+    const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    const [headers] = tomlLayout(lines, "");
+    for (const [index, [first, parts]] of headers.entries()) {
+      if (parts.join(".") !== TOML_TABLE) continue;
+      const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
+      try {
+        args = parseJson(/^args\s*=\s*(\[[^\n]*\])/m.exec(table)?.[1] ?? "null", "");
+      } catch {}
+    }
+  }
+  return Array.isArray(args) && args.every((value) => typeof value === "string") ? args : [];
+}
+
+/**
+ * Name the package that npx must add for the store an entry resolves to, from its env and the flags in its args.
+ *
+ * @param env (Record<string, string>): the entry's env.
+ * @param args (string[]): the entry's args; --store and --uri after the selfgraph command override the env.
+ * @return (string | null): the package, such as kuzu, or null when the store needs none.
+ */
+export function storePackage(env: Record<string, string>, args: string[] = []): string | null {
+  const flags: Record<string, string> = {};
+  for (const [i, arg] of args.slice(commandAt(args) + 1).entries()) {
+    const [name, value] = arg.includes("=")
+      ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
+      : [arg, null];
+    if (name === "--store" || name === "--uri")
+      flags[`SELFGRAPH_${name.slice(2).toUpperCase()}`] = value ?? args.slice(commandAt(args) + 1)[i + 1] ?? "";
+  }
+  const merged = { ...env, ...flags };
+  const settings = { ...DEFAULT_SETTINGS, store: merged.SELFGRAPH_STORE || null, uri: merged.SELFGRAPH_URI || null };
+  const kind = storeKind(settings as GraphSettings);
+  return Object.hasOwn(STORE_PACKAGES, kind) ? STORE_PACKAGES[kind]! : null;
 }
 
 /** Install the LLM extra. @param settings (GraphSettings): config. @param run (Function): installer. @return (void): nothing. */

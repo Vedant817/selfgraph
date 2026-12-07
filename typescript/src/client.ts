@@ -20,7 +20,7 @@ import {
 import { L_EVIDENCE } from "./labels.js";
 import { buildEmbedder, type EmbedderArg, type LLMArg, resolveLlm } from "./llm/index.js";
 import { checkLlmTasks, type LLMTasks, PASSES, resolvedPasses, taskCap, taskDefault, taskModel } from "./llm/tasks.js";
-import { inspect, scanEntities, scanRelations } from "./maintenance.js";
+import { indexLint, inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
   asInput,
@@ -473,7 +473,7 @@ export class SelfGraph {
     if (depth < 1) throw new ValidationError(`depth must be >= 1, got ${depth}`, { field: "depth" });
     const asOf = ops.parseAsOf(options.as_of, options.known_at);
     const report = await this.graph.read((store, ns) =>
-      checkAnswerable(store, ns, this.schema, question, terms, asOf, depth),
+      checkAnswerable(this.graph, store, ns, question, terms, asOf, depth),
     );
     if (report.missing.length && this.graph.tiers.seeds === "embeddings") report.note = LEXICAL_NOTE;
     return report;
@@ -527,9 +527,9 @@ export class SelfGraph {
   }
 
   /**
-   * Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types, unresolved placeholders).
+   * Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types, unresolved placeholders, display columns a Postgres store finds names in without a pg_trgm index).
    *
-   * An unreachable store is reported, not thrown. This reads every item in the namespace and writes nothing. A store that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts.
+   * An unreachable store is reported, not thrown. This reads every item in the namespace and writes nothing. A store that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts and only the index lint.
    *
    * @return (Readiness): ready, reachable, any connection error, the counts, and the lint issues.
    */
@@ -538,8 +538,12 @@ export class SelfGraph {
     const hasSchema = this.schema !== null;
     let counts: ReadinessCounts;
     let lint: LintIssue[];
+    let indexes: LintIssue[] = [];
     try {
-      [counts, lint] = await this.graph.read((store, ns) => inspect(store, ns, this.schema));
+      [counts, lint] = await this.graph.read(async (store, ns) => {
+        indexes = await indexLint(store);
+        return inspect(store, ns, this.schema);
+      });
     } catch (exc) {
       if (!(exc instanceof StoreError)) throw exc;
       const scans = exc.code === "unsupported_read";
@@ -550,7 +554,7 @@ export class SelfGraph {
         error: exc.message,
         has_schema: hasSchema,
         counts: {},
-        lint: [],
+        lint: indexes,
       };
     }
     return {
@@ -560,7 +564,7 @@ export class SelfGraph {
       error: null,
       has_schema: hasSchema,
       counts,
-      lint,
+      lint: [...lint, ...indexes],
     };
   }
 

@@ -109,6 +109,7 @@ interface KuzuModule {
     checkpointThreshold?: number,
   ) => KuzuDatabase;
   Connection: new (db: KuzuDatabase) => KuzuConnection;
+  readonly VERSION?: unknown;
 }
 
 interface KuzuDatabaseOptions {
@@ -130,6 +131,8 @@ const CHECKPOINT_POOL_DIVISOR = 512;
 const MAX_DB_SIZE_DEFAULT = 8_796_093_022_208;
 const NOW = "RETURN current_timestamp() AS now";
 const CLOCK_TICK_MS = 20;
+const MIN_KUZU = [0, 11, 3];
+const KUZU_VERSION = /^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?/;
 const MULTI_STATEMENT = "Kuzu runs one statement per query; pass one statement, not several joined by ';'";
 
 /**
@@ -244,6 +247,38 @@ export function kuzuError(exc: unknown, prefix: string): StoreError {
   return new StoreError(message, { cause: exc });
 }
 
+/**
+ * Refuse a kuzu older than 0.11.3, the first release whose JSON functions are built in.
+ *
+ * @param version (unknown): the kuzu package's VERSION, or undefined when it has none.
+ * @return (void): nothing; throws StoreError with code outdated_package for an older kuzu.
+ */
+export function checkKuzuVersion(version: unknown): void {
+  const match = typeof version === "string" ? KUZU_VERSION.exec(version) : null;
+  if (match === null) return;
+  const found = match.slice(1).map((part) => Number(part ?? 0));
+  const diff = found.findIndex((part, i) => part !== MIN_KUZU[i]);
+  if (diff === -1 || found[diff]! > MIN_KUZU[diff]!) return;
+  throw new StoreError(
+    `KuzuStore needs kuzu 0.11.3 or later, found ${escapeControls(version as string)}; npm install kuzu@^0.11.3`,
+    { code: "outdated_package" },
+  );
+}
+
+/**
+ * Read the VERSION of a loaded kuzu module, which older packages compute in native code.
+ *
+ * @param kuzu (KuzuModule): the loaded kuzu module.
+ * @return (unknown): the version string, or undefined when the module cannot report one.
+ */
+function kuzuVersion(kuzu: KuzuModule): unknown {
+  try {
+    return kuzu.VERSION;
+  } catch {
+    return undefined;
+  }
+}
+
 const pk = (ns: string, id: string): string => `${ns}\x00${id}`;
 
 /**
@@ -345,10 +380,11 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   private readonly conn = new Lazy<KuzuConnection>(async () => {
     const mod = await loadOptional<KuzuModule & { default?: KuzuModule }>(
       "kuzu",
-      "the 'kuzu' package is required for KuzuStore; npm install kuzu",
+      "the 'kuzu' package is required for KuzuStore; npm install kuzu, or add -p kuzu to the npx arguments",
       StoreError,
     );
     const kuzu = mod.default ?? mod;
+    checkKuzuVersion(kuzuVersion(kuzu));
     const o = this.options;
     const opening = `could not open Kuzu database ${pyRepr(this.path)}`;
     const options: KuzuDatabaseOptions = {

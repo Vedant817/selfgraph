@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError, mask_uri
-from .runtime import parse_json
+from .runtime import GraphSettings, parse_json, store_kind
 
 __all__ = [
     "AGENTS",
@@ -28,6 +29,7 @@ __all__ = [
     "plan_hooks",
     "plan_install",
     "install_llm",
+    "missing_store_package",
     "server_command",
 ]
 
@@ -70,11 +72,138 @@ class Change:
     text: str | None
     changed: bool
     files: Mapping[str, str] | None = None
+    store: str | None = None
     private: bool = False
     secret: bool = False
 
 
 HYDRADB_INSTALL_WARNING = "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server."
+_STORE_PACKAGES = {"kuzu": ("kuzu", "kuzu"), "falkordb": ("falkordb", "falkordb"), "postgres": ("asyncpg", "postgres")}
+
+
+def _pip_command() -> list[str]:
+    """The command that installs packages into this interpreter, through uv when it is on the path.
+
+    @return (list[str]): the command, before the package specs.
+    """
+    uv = shutil.which("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+
+
+def missing_store_package(store: str) -> str | None:
+    """Say which package a store needs when this interpreter, which the installed server entry runs, lacks it.
+
+    @param store (str): the store the entry resolves to, such as kuzu.
+    @return (str | None): the install warning, or None when the store needs no package or it is installed.
+    """
+    module, extra = _STORE_PACKAGES.get(store, (None, None))
+    if module is None or importlib.util.find_spec(module) is not None:
+        return None
+    command = " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
+    return (
+        f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
+        f'Run {command} "selfgraph[{extra}]".'
+    )
+
+
+_TOML_STRING = re.compile(r"[ \t]*=[ \t]*(\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')")
+
+
+def _toml_text(raw: str) -> str | None:
+    """Decode a TOML string value: basic, literal, or either multi-line form.
+
+    @param raw (str): the value with its quotes.
+    @return (str | None): the text, or None when an escape does not decode.
+    """
+    triple = raw.startswith(('"""', "'''"))
+    inner = re.sub(r"^\r?\n", "", raw[3:-3]) if triple else raw[1:-1]
+    if raw.startswith("'"):
+        return inner
+    if triple:
+        inner = re.sub(r"\\\r?\n[ \t\r\n]*", "", inner).replace("\r\n", "\\n").replace("\n", "\\n").replace("\t", "\\t")
+    try:
+        return json.loads(f'"{inner}"')
+    except ValueError:
+        return None
+
+
+def _entry_args(text: str, key: str | None) -> list[str]:
+    """Read the selfgraph entry's args from a config file's text.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (list[str]): the args, or none when they are not a list of strings.
+    """
+    args: Any = None
+    if key is not None:
+        data = parse_json(text)
+        servers = data.get(key) if isinstance(data, dict) else None
+        entry = servers.get(_SERVER) if isinstance(servers, dict) else None
+        args = entry.get("args") if isinstance(entry, dict) else None
+    else:
+        lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
+        headers, _ = _toml_layout(lines, "")
+        for index, (first, parts) in enumerate(headers):
+            if parts != list(_TOML_TABLE):
+                continue
+            table = "".join(lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)])
+            found = re.search(r"^args\s*=\s*(\[[^\n]*\])", table, re.M)
+            try:
+                args = parse_json(found[1]) if found else None
+            except ValidationError:
+                args = None
+    return list(args) if isinstance(args, list) and all(isinstance(a, str) for a in args) else []
+
+
+def _entry_store(text: str, key: str | None) -> str:
+    """Name the store an entry resolves to: --store and --uri in its args override its env.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (str): the lowercase store name.
+    """
+    settings = {k: v for k, v in _entry_env(text, key).items() if k in ("SELFGRAPH_STORE", "SELFGRAPH_URI")}
+    args = _entry_args(text, key)
+    for i, arg in enumerate(args):
+        name, sep, value = arg.partition("=")
+        if name in ("--store", "--uri"):
+            settings[f"SELFGRAPH_{name[2:].upper()}"] = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+    return store_kind(
+        GraphSettings(store=settings.get("SELFGRAPH_STORE") or None, uri=settings.get("SELFGRAPH_URI") or None)
+    )
+
+
+def _entry_env(text: str, key: str | None) -> dict[str, str]:
+    """Read the string values in the selfgraph entry's env from a config file's text.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (dict[str, str]): each variable name and its value.
+    """
+    if key is not None:
+        data = parse_json(text)
+        servers = data.get(key) if isinstance(data, dict) else None
+        entry = servers.get(_SERVER) if isinstance(servers, dict) else None
+        env = entry.get("env") if isinstance(entry, dict) else None
+        return {k: v for k, v in env.items() if isinstance(v, str)} if isinstance(env, dict) else {}
+    out: dict[str, str] = {}
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
+    headers, _ = _toml_layout(lines, "")
+    for index, (first, parts) in enumerate(headers):
+        if parts != [*_TOML_TABLE, "env"]:
+            continue
+        table = "".join(lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)])
+        at = 0
+        while at < len(table):
+            name = _toml_key(table, at)
+            value = _TOML_STRING.match(table, name[1]) if name and len(name[0]) == 1 else None
+            if name and value:
+                decoded = _toml_text(value[1])
+                if decoded is not None:
+                    out[name[0][0]] = decoded
+                at = value.end()
+            at = table.find("\n", at) + 1 or len(table)
+    return out
 
 
 def server_command() -> tuple[str, list[str]]:
@@ -97,7 +226,7 @@ def _secret(settings: Mapping[str, str]) -> str | None:
     @return (str | None): its key, or None when none does.
     """
     for key, value in settings.items():
-        if key in _SECRETS or mask_uri(value) != value:
+        if key in _SECRETS or _masked(value) != value:
             return key
         if key == "llm_tasks" and value.lstrip().startswith("{"):
             tasks = parse_json(value, " in --llm-tasks", key)
@@ -105,7 +234,7 @@ def _secret(settings: Mapping[str, str]) -> str | None:
                 model = task.get("model") if isinstance(task, dict) else None
                 if isinstance(model, dict):
                     base = model.get("base_url")
-                    if model.get("api_key") or (isinstance(base, str) and mask_uri(base) != base):
+                    if model.get("api_key") or (isinstance(base, str) and _masked(base) != base):
                         return key
     return None
 
@@ -117,40 +246,38 @@ def _holds_secret(text: str, key: str | None) -> bool:
     @param key (str | None): the object that holds the servers in a JSON config, or None for TOML.
     @return (bool): whether the entry's env holds a credential.
     """
-    env: dict[str, str] = {}
-    if key:
-        entry = (parse_json(text).get(key) or {}).get(_SERVER) or {}
-        env = {k: v for k, v in (entry.get("env") or {}).items() if isinstance(v, str)}
-    else:
-        lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
-        headers, _ = _toml_layout(lines, "")
-        for index, (n, parts) in enumerate(headers):
-            if parts != [*_TOML_TABLE, "env"]:
-                continue
-            end, i = headers[index + 1][0] if index + 1 < len(headers) else len(lines), n + 1
-            while i < end:
-                line, i = lines[i], i + 1
-                found = _toml_key(line, len(line) - len(line.lstrip()))
-                if found is None or found[1] >= len(line) or line[found[1]] != "=":
-                    continue
-                raw = line[found[1] + 1 :].strip()
-                delim = raw[:3] if raw[:3] in ('"""', "'''") else None
-                if delim:
-                    body = raw[3:]
-                    while delim not in body and i < end:
-                        body, i = body + lines[i], i + 1
-                    env[found[0][-1]] = body.split(delim)[0]
-                    continue
-                basic, literal = re.match(r'"((?:\\.|[^"\\])*)"', raw), re.match(r"'([^']*)'", raw)
-                try:
-                    env[found[0][-1]] = json.loads(basic[0]) if basic else literal[1] if literal else raw
-                except ValueError:
-                    env[found[0][-1]] = basic[1]
-    settings = {(k[10:].lower() if k.startswith("SELFGRAPH_") else k): v for k, v in env.items()}
+    settings = {
+        (name[10:].lower() if name.startswith("SELFGRAPH_") else name): value
+        for name, value in _entry_env(text, key).items()
+    }
     try:
         return _secret(settings) is not None
     except ValidationError:
         return True
+
+
+def _masked(value: str) -> str:
+    """Hide the userinfo of a URI and each query or fragment parameter value whose name looks like a credential.
+
+    @param value (str): a setting value, such as a URL that ends in ?api_key=sk-1.
+    @return (str): the value with each credential replaced by ***, so that URL ends in ?api_key=***.
+    """
+    value = mask_uri(value)
+    start = re.search(r"[?#]", value)
+    if not start:
+        return value
+
+    pattern = r"([?#&;])([^?#&;=]*)=([^#&;]*)"
+
+    def param(match):
+        if not match[3]:
+            return match[0]
+        name = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), match[2].replace("+", " "))
+        name = re.sub(r"[^a-z0-9]", "", name.lower())
+        secret = name == "sig" or re.search(r"key|token|secret|passw|pwd|auth|credential|signature", name)
+        return f"{match[1]}{match[2]}={'***' if secret else re.sub(pattern, param, match[3])}"
+
+    return value[: start.start()] + re.sub(pattern, param, value[start.start() :])
 
 
 def _skill_files() -> dict[str, str]:
@@ -546,8 +673,11 @@ def plan_install(
             shown = rel if scope == "project" else f"~/{rel}"
             old = _read(path, shown)
             files = None
+            store = None
             if rel != _SKILL:
                 new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
+                if entry is not None and new is not None:
+                    store = _entry_store(new, agent.key)
             elif remove:
                 new = None
                 files = {}
@@ -560,7 +690,7 @@ def plan_install(
                 )
                 private = scope == "user" and rel != _SKILL
                 holds_secret = private and not remove and new is not None and _holds_secret(new, agent.key)
-                changes.append(Change(name, path, shown, new, changed, files, private, holds_secret))
+                changes.append(Change(name, path, shown, new, changed, files, store, private, holds_secret))
     return changes
 
 
@@ -585,7 +715,7 @@ def _diff(change: Change) -> list[str]:
             value = json.loads(match[0])
         except ValueError:
             return match[0]
-        masked = mask_uri(value)
+        masked = _masked(value)
         return json.dumps(masked, ensure_ascii=False) if masked != value else match[0]
 
     def pair(match):
@@ -599,9 +729,10 @@ def _diff(change: Change) -> list[str]:
         token = r'"(?:\\.|[^"\\])*"'
         line = re.sub(f"({token})(\\s*[:=]\\s*)({token})", pair, line)
         line = re.sub(token, quoted, line)
+        line = re.sub(r"'([^'\n]*)'", lambda m: f"'{_masked(m[1])}'", line)
         line = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@", r"\1***@", line)
         value = token + r"|'[^']*'|[^\s,}\]]+"
-        pattern = r"(?i)((?:auth|password|token|api_key)[\"']?\s*[:=]\s*)(" + value + ")"
+        pattern = r"(?i)((?:auth|password|token|api_key)[\"']?\s*[:=]\s*)(?!\*\*\*)(" + value + ")"
         return re.sub(pattern, r'\1"***"', line)
 
     return [
@@ -791,10 +922,8 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 
 def install_llm() -> None:
     """Install the LLM extra into this interpreter. @return (None): nothing."""
-    uv = shutil.which("uv")
-    command = [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
     try:
-        subprocess.run([*command, "selfgraph[llm]"], check=True)
+        subprocess.run([*_pip_command(), "selfgraph[llm]"], check=True)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"

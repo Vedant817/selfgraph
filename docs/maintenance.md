@@ -243,8 +243,8 @@ would merge one into the other.
 
 - Only entities whose types may merge pair: the same type ignoring case, or
   types related through the schema's `parent` or aliases, as in resolution.
-- `distinct_names` keeps names with different numbers, generational suffixes, or
-  single letters apart, so `Project 12` and `Project 13` never pair at any
+- `distinct_names` keeps names with different numbers, generational suffixes,
+  `+` or `#` symbols, or single letters apart, so `Project 12` and `Project 13` never pair at any
   threshold.
 - [Placeholders](inserting.md#references-to-entities-not-yet-inserted) are
   skipped, since the resolver never offers them.

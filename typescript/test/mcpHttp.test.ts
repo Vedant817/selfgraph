@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { request } from "node:http";
 import { createServer } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -6,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ValidationError } from "../src/errors.js";
 import { DEFAULT_SETTINGS } from "../src/index.js";
 import { runHttp } from "../src/mcp.js";
-import { tempKuzu } from "./helpers.js";
+import { CLI, tempKuzu } from "./helpers.js";
 
 const FACTS = {
   entities: [
@@ -112,6 +113,43 @@ describe("MCP over HTTP", () => {
       expect(evidence(second[1])[0]!.n).toBe(1);
     } finally {
       await server.close();
+    }
+  });
+
+  it.each(["SIGINT", "SIGTERM"] as const)("keeps the CLI server up until %s, then closes it", async (signal) => {
+    const port = await freePort();
+    const url = `http://127.0.0.1:${port}/mcp`;
+    const child = spawn(
+      process.execPath,
+      [
+        CLI,
+        "--store",
+        "kuzu",
+        "--uri",
+        tempKuzu("selfgraph-mcp-cli-"),
+        "mcp",
+        "--transport",
+        "http",
+        "--port",
+        `${port}`,
+      ],
+      { env: { ...process.env, SELFGRAPH_MCP_TOKEN: "s3cret" }, stdio: "ignore" },
+    );
+    const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) =>
+      child.once("exit", (code, sig) => resolve([code, sig])),
+    );
+    try {
+      let listed: Record<string, unknown> | undefined;
+      for (let tries = 0; listed === undefined && child.exitCode === null && tries < 200; tries++) {
+        listed = (await sessionCalls(url, [["list_namespaces", {}]]).catch(() => []))[0];
+        if (listed === undefined) await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect([child.exitCode, listed?.active]).toEqual([null, "default"]);
+      child.kill(signal);
+      expect(await exited).toEqual([null, signal]);
+      expect(await post(url, {}).catch((exc: NodeJS.ErrnoException) => exc.code)).toBe("ECONNREFUSED");
+    } finally {
+      child.kill("SIGKILL");
     }
   });
 

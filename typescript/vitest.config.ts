@@ -1,16 +1,16 @@
 import { availableParallelism } from "node:os";
 
-import { defineConfig } from "vitest/config";
+import { defineConfig, type Plugin } from "vitest/config";
+
+export const scmText: Plugin = {
+  name: "scm-text",
+  transform(code: string, id: string) {
+    return id.endsWith(".scm") ? { code: `export default ${JSON.stringify(code)};`, map: null } : null;
+  },
+};
 
 export default defineConfig({
-  plugins: [
-    {
-      name: "scm-text",
-      transform(code: string, id: string) {
-        return id.endsWith(".scm") ? { code: `export default ${JSON.stringify(code)};`, map: null } : null;
-      },
-    },
-  ],
+  plugins: [scmText],
   test: {
     include: ["test/**/*.test.ts"],
     testTimeout: 120_000,

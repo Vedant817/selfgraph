@@ -96,7 +96,7 @@ import { generateSchemaTypes } from "./schemaCodegen.js";
 import { parseAuth } from "./stores/bolt.js";
 import { fromTables } from "./tables.js";
 import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
-import { parseTime } from "./validate.js";
+import { didYouMean, parseTime, suggestKey } from "./validate.js";
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
 const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";
@@ -122,7 +122,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_prompt_template",
 ]);
 const NEO4J_KEYS = ["node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes"];
-const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction"];
+const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script"];
 const QUERY_EXAMPLES = `
 examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
@@ -1258,8 +1258,11 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .configureHelp({ showGlobalOptions: true })
     .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
-      if (o.transport === "http") await runHttp(connectSettings(cmd), o);
-      else await runStdio(connectSettings(cmd));
+      if (o.transport !== "http") return runStdio(connectSettings(cmd));
+      const server = await runHttp(connectSettings(cmd), o);
+      const signal = await interrupted();
+      await server.close();
+      process.kill(process.pid, signal);
     });
   program
     .command("install")
@@ -1781,7 +1784,7 @@ export function buildParser(): Command<[], GlobalOptions> {
 
   const codeGroup = program.command("code").description("index source code into the graph, or follow its calls");
   const code = codeGroup
-    .command("index <directories...>")
+    .command("index <DIRECTORY...>")
     .description(
       "parse source files into files, declarations, module references, and call sites; unchanged files cost no write",
     )
@@ -1884,19 +1887,248 @@ function stderrLogger(): (message: string) => void {
   };
 }
 
+type AnyCommand = Command<unknown[], OptionValues, OptionValues>;
+
 /**
- * Make a command and its subcommands throw instead of exiting, and record the subcommand path as it is dispatched.
+ * The field a flag names in an error, as the Python CLI derives it: "--from-entity" gives "from_entity".
  *
- * @param cmd (Command<unknown[], OptionValues, OptionValues>): the command.
- * @param words (string[]): the command path, such as ["selfgraph", "relation", "certify"], extended in place.
+ * @param flag (string | undefined): the flag.
+ * @return (string): the field.
  */
-function prepare(cmd: Command<unknown[], OptionValues, OptionValues>, words: string[]): void {
-  cmd.exitOverride();
-  cmd.showHelpAfterError(cmd.helpInformation().split("\n")[0]);
+function flagField(flag: string | undefined): string {
+  return (flag ?? "").replace(/^-+/, "").replaceAll("-", "_");
+}
+
+/**
+ * The error for a flag given without a value, coded invalid_setting for a setting flag, as in the Python CLI.
+ *
+ * @param flag (string | undefined): the long flag.
+ * @return (ValidationError): the error.
+ */
+function missingValue(flag: string | undefined): ValidationError {
+  const setting = flag !== undefined && SETTING_CHOICES.has(flag);
+  return new ValidationError("expected one argument", {
+    ...(setting ? { code: "invalid_setting" as const } : {}),
+    field: flagField(flag),
+  });
+}
+
+/**
+ * The subcommands typed in some arguments, skipping each flag and the value it takes, as argparse reads them.
+ *
+ * @param root (AnyCommand): the command the arguments start at.
+ * @param args (readonly string[]): the arguments.
+ * @return (string[]): the subcommand words, such as ["entity", "list"].
+ */
+function pathBefore(root: AnyCommand, args: readonly string[]): string[] {
+  const names: string[] = [];
+  let cur = root;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (/^-./.test(arg)) {
+      if (findOption(cur, arg)?.required) i++;
+      continue;
+    }
+    const sub = cur.commands.find((c) => c.name() === arg || c.aliases().includes(arg));
+    if (sub === undefined) break;
+    names.push(arg);
+    cur = sub;
+  }
+  return names;
+}
+
+/**
+ * Whether a command needs one of its subcommands, because it has no action of its own.
+ *
+ * @param cmd (AnyCommand): the command.
+ * @return (boolean): true for a group such as entity, false for schema or a leaf.
+ */
+function needsSubcommand(cmd: AnyCommand): boolean {
+  return cmd.commands.length > 0 && !(cmd as unknown as { _actionHandler: unknown })._actionHandler;
+}
+
+const FLAG_LIKE = /^-(?!\d+$|\d*\.\d+$)[^ ]+$/;
+
+/**
+ * The option a flag names on a command or one of its parents.
+ *
+ * @param cmd (AnyCommand): the command.
+ * @param flag (string): the flag, such as "--limit".
+ * @return (Option | undefined): the option, or undefined for an unknown flag.
+ */
+function findOption(cmd: AnyCommand, flag: string): Option | undefined {
+  for (let c: AnyCommand | null = cmd; c !== null; c = c.parent) {
+    const found = c.options.find((option) => option.long === flag || option.short === flag);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/**
+ * The required arguments and options a command did not get, positional ones first, as the Python CLI names them.
+ *
+ * @param cmd (AnyCommand): the command.
+ * @param args (readonly string[]): the arguments left for the command, flags and their values included.
+ * @param given ((option: Option) => boolean): whether a required option was given.
+ * @return (string[]): the missing names, such as ["--name", "--type"].
+ */
+function missingNames(cmd: AnyCommand, args: readonly string[], given: (option: Option) => boolean): string[] {
+  let positional = 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      positional += args.length - i - 1;
+      break;
+    }
+    if (!/^-./.test(arg)) positional++;
+    else if (findOption(cmd, arg)?.required) i++;
+  }
+  return [
+    ...cmd.registeredArguments.filter((arg, i) => arg.required && i >= positional).map((arg) => arg.name()),
+    ...cmd.options.filter((option) => option.mandatory && !given(option)).map((option) => option.long ?? option.flags),
+  ];
+}
+
+/**
+ * The required arguments and options a parsed command did not get.
+ *
+ * @param cmd (AnyCommand): the command commander parsed.
+ * @return (string[]): the missing names.
+ */
+function missingParsed(cmd: AnyCommand): string[] {
+  return missingNames(cmd, cmd.args, (option) => cmd.getOptionValue(option.attributeName()) !== undefined);
+}
+
+/**
+ * The error for a subcommand that is missing or unknown, naming the subcommands that exist.
+ *
+ * @param cmd (AnyCommand): the command whose subcommand is at fault.
+ * @param name (string | undefined): the unknown subcommand, or undefined when none was given.
+ * @return (ValidationError): the error.
+ */
+function commandError(cmd: AnyCommand, name: string | undefined): ValidationError {
+  const names = cmd.commands.flatMap((sub) => [sub.name(), ...sub.aliases()]).sort();
+  const what = name === undefined ? "missing command" : `unknown command ${pyRepr(name)}`;
+  return new ValidationError(`${what}; choose from ${names.join(", ")}`);
+}
+
+/**
+ * Turn a commander parse failure into the coded error the Python CLI gives for the same command line.
+ *
+ * @param cmd (AnyCommand): the command that failed to parse.
+ * @param err (CommanderError): commander's error.
+ * @param words (string[]): the command path, extended in place to the subcommand an unknown flag came before.
+ * @param argv (readonly string[]): the arguments, to find the subcommand typed before a bad root flag.
+ * @return (Error): the coded error, or commander's own error for help and version.
+ */
+function usageError(cmd: AnyCommand, err: CommanderError, words: string[], argv: readonly string[]): Error {
+  switch (err.code) {
+    case "commander.unknownOption": {
+      let leaf = cmd;
+      let rest = cmd.args;
+      for (const [i, token] of cmd.args.entries()) {
+        if (token.startsWith("-")) continue;
+        if (leaf.commands.length === 0) break;
+        const sub = leaf.commands.find((c) => c.name() === token || c.aliases().includes(token));
+        if (sub === undefined) return commandError(leaf, token);
+        words.push(token);
+        leaf = sub;
+        rest = cmd.args.slice(i + 1);
+      }
+      if (needsSubcommand(leaf)) return commandError(leaf, undefined);
+      const missing =
+        leaf === cmd
+          ? missingParsed(cmd)
+          : missingNames(leaf, rest, (option) =>
+              rest.some((arg) => arg === option.long || arg === option.short || arg.startsWith(`${option.long}=`)),
+            );
+      if (missing.length > 0) return new ValidationError(`the following arguments are required: ${missing.join(", ")}`);
+      const flag = (/^error: unknown option '(.*)'$/m.exec(err.message)?.[1] ?? "").split("=")[0]!;
+      const flags = new Set(["--help"]);
+      for (let c: AnyCommand | null = leaf; c !== null; c = c.parent) {
+        for (const option of c.options) if (option.long) flags.add(option.long);
+      }
+      return new ValidationError(`unknown option ${pyRepr(flag)}${didYouMean(suggestKey(flag, [...flags].sort()))}`, {
+        field: flagField(flag),
+      });
+    }
+    case "commander.excessArguments":
+      if (cmd.commands.length > 0) return commandError(cmd, cmd.args[0]);
+      return new ValidationError(`unexpected argument ${pyRepr(cmd.args[cmd.registeredArguments.length])}`);
+    case "commander.unknownCommand":
+      return commandError(cmd, cmd.args[0]);
+    case "commander.help":
+      return err.exitCode === 0 ? err : commandError(cmd, undefined);
+    case "commander.missingArgument":
+    case "commander.missingMandatoryOptionValue":
+      return new ValidationError(`the following arguments are required: ${missingParsed(cmd).join(", ")}`);
+    case "commander.optionMissingArgument": {
+      const long = /option '(.*?)' argument missing/.exec(err.message)?.[1]?.match(/--[\w-]+/)?.[0];
+      if (cmd.parent === null) words.push(...pathBefore(cmd, argv.slice(0, argv.length - 1)));
+      return missingValue(long);
+    }
+    case "commander.helpDisplayed":
+    case "commander.version":
+      return err;
+    default:
+      return new ValidationError(err.message.replace(/^error: /, ""));
+  }
+}
+
+/**
+ * Make a command and its subcommands throw coded errors instead of exiting, and record the subcommand path as it is dispatched.
+ *
+ * @param cmd (AnyCommand): the command.
+ * @param words (string[]): the command path, such as ["selfgraph", "relation", "certify"], extended in place.
+ * @param argv (readonly string[]): the arguments, so a flag-like value is allowed only in the --flag=value form, as in Python.
+ */
+function prepare(cmd: AnyCommand, words: string[], argv: readonly string[]): void {
+  cmd.exitOverride((err) => {
+    throw usageError(cmd, err, words, argv);
+  });
+  for (const option of cmd.options) {
+    if (!option.required || option.variadic) continue;
+    const parse = option.parseArg;
+    option.argParser((value: string, previous: unknown) => {
+      try {
+        if (FLAG_LIKE.test(value) && !argv.includes(`${option.long}=${value}`)) throw missingValue(option.long);
+        return parse === undefined ? value : parse(value, previous);
+      } catch (exc) {
+        if (cmd.parent === null) {
+          const at = argv.findIndex(
+            (arg, i) =>
+              arg === `${option.long}=${value}` ||
+              ((option.long === arg || option.short === arg) && argv[i + 1] === value),
+          );
+          words.push(...pathBefore(cmd, argv.slice(0, at)));
+        }
+        throw exc;
+      }
+    });
+  }
+  cmd.configureOutput({ writeErr: () => {}, outputError: () => {} });
   cmd.hook("preSubcommand", (_cmd, sub) => {
     words.push(_cmd.args[0] ?? sub.name());
   });
-  for (const sub of cmd.commands) prepare(sub, words);
+  for (const sub of cmd.commands) prepare(sub, words, argv);
+}
+
+/**
+ * Wait for SIGINT or SIGTERM, then stop handling both so the next one takes its default action.
+ *
+ * @return (Promise<NodeJS.Signals>): the signal that arrived.
+ */
+function interrupted(): Promise<NodeJS.Signals> {
+  return new Promise((resolve) => {
+    const stop = (signal: NodeJS.Signals) => {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+      resolve(signal);
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+  });
 }
 
 /**
@@ -1908,7 +2140,7 @@ function prepare(cmd: Command<unknown[], OptionValues, OptionValues>, words: str
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const program = buildParser();
   const words = ["selfgraph"];
-  prepare(program, words);
+  prepare(program, words, argv);
   const previous = setLogger(stderrLogger());
   try {
     await program.parseAsync(argv, { from: "user" });

@@ -1300,11 +1300,29 @@ class AnswerabilityReport(BaseModel):
     connected: bool
     hub_only: list[list[str]] = Field(default_factory=list)
     note: str | None = None
+    truncated: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_whole(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize the report, leaving out truncated unless it judged only the rows a question names.
+
+        @param handler (SerializerFunctionWrapHandler): pydantic's default serializer.
+        @return (dict[str, Any]): the serialized report.
+        """
+        data = handler(self)
+        if not self.truncated:
+            data.pop("truncated", None)
+        return data
 
 
 class LintIssue(BaseModel):
     code: Literal[
-        "orphan_entity", "unsupported_fact", "stale_decision_step", "type_off_schema", "unresolved_placeholder"
+        "orphan_entity",
+        "unsupported_fact",
+        "stale_decision_step",
+        "type_off_schema",
+        "unresolved_placeholder",
+        "missing_trgm_index",
     ]
     count: int
     sample: list[str] = Field(default_factory=list)
