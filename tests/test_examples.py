@@ -29,18 +29,17 @@ def run_example(path, cwd):
     )
 
 
-def test_kuzu_examples_are_found():
-    assert "sync_quickstart.py" in [p.name for p in KUZU_EXAMPLES]
-
-
-@pytest.mark.parametrize("path", KUZU_EXAMPLES, ids=lambda p: p.name)
-def test_kuzu_example_runs_twice_in_one_directory(path, tmp_path):
+def test_kuzu_examples_run_twice_in_one_directory(tmp_path):
     pytest.importorskip("kuzu")
-    first = run_example(path, tmp_path)
-    assert first.returncode == 0, first.stderr
-    second = run_example(path, tmp_path)
-    assert second.returncode == 0, second.stderr
-    assert second.stdout == first.stdout
+    assert "sync_quickstart.py" in [p.name for p in KUZU_EXAMPLES]
+    for path in KUZU_EXAMPLES:
+        cwd = tmp_path / path.stem
+        cwd.mkdir()
+        first = run_example(path, cwd)
+        assert first.returncode == 0, f"{path.name}: {first.stderr}"
+        second = run_example(path, cwd)
+        assert second.returncode == 0, f"{path.name}: {second.stderr}"
+        assert second.stdout == first.stdout, path.name
 
 
 def test_quickstart_doc_kuzu_snippets_run_in_order_twice(tmp_path):
