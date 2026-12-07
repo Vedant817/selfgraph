@@ -14,7 +14,16 @@ import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { AGENTS, installLlm, llmServerArgs, mergeToml, SERVER_ARGS, SERVER_COMMAND } from "../src/install.js";
+import {
+  AGENTS,
+  entryEnv,
+  installLlm,
+  llmServerArgs,
+  mergeToml,
+  planInstall,
+  SERVER_ARGS,
+  SERVER_COMMAND,
+} from "../src/install.js";
 import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
@@ -23,6 +32,20 @@ const SKILL = readFileSync(
   existsSync(skillPath) ? skillPath : fileURLToPath(new URL("../../SKILL.md", import.meta.url)),
   "utf8",
 );
+
+const KUZU_ARGS = [
+  "-y",
+  "-p",
+  "@hydradb/selfgraph",
+  "-p",
+  "@modelcontextprotocol/sdk",
+  "-p",
+  "kuzu",
+  "selfgraph",
+  "mcp",
+];
+const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
+const entry = { command: SERVER_COMMAND, args: KUZU_ARGS };
 
 it("installs, repairs, and removes the skill directory", () => {
   const where = dirs();
@@ -175,10 +198,8 @@ it("reports a missing final newline and preserves capability arguments in a tabl
 });
 
 const CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n';
-const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${SERVER_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
 const base = tempDir("sg-install-");
 const NO_SETTINGS = Object.fromEntries(SETTING_KEYS.map((key) => [`SELFGRAPH_${key.toUpperCase()}`, undefined]));
-const entry = { command: SERVER_COMMAND, args: SERVER_ARGS };
 
 /**
  * Make an empty project folder and an empty home folder.
@@ -248,6 +269,130 @@ it("warns for HydraDB without a token", () => {
 });
 
 describe("selfgraph install", () => {
+  it.each([
+    [[], {}, KUZU_ARGS],
+    [["--store", "kuzu", "--uri", "./g.kuzu"], {}, KUZU_ARGS],
+    [[], { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://127.0.0.1:7687" }, KUZU_ARGS],
+    [["--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"], {}, SERVER_ARGS],
+    [
+      ["--store", "falkordb", "--uri", "127.0.0.1:6379"],
+      {},
+      [...SERVER_ARGS.slice(0, -2), "-p", "falkordb", "selfgraph", "mcp"],
+    ],
+    [
+      ["--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"],
+      {},
+      [...SERVER_ARGS.slice(0, -2), "-p", "pg", "selfgraph", "mcp"],
+    ],
+    [["--store", "memgraph", "--uri", "bolt://127.0.0.1:7687"], {}, SERVER_ARGS],
+    [["--uri", "bolt://127.0.0.1:7687"], { SELFGRAPH_AUTH: "t" }, SERVER_ARGS],
+  ])("writes the package the store loads into the npx entry: %j %j", (flags, env, args) => {
+    const where = dirs();
+    const res = runCli([...flags, "install", "cursor"], {
+      cwd: where.project,
+      env: { ...NO_SETTINGS, ...env, HOME: where.home, USERPROFILE: where.home },
+    });
+    expect(res.code).toBe(0);
+    expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({ mcpServers: { selfgraph: { args } } });
+  });
+
+  it("reads the entry env from JSON and TOML", () => {
+    const toml =
+      '[mcp_servers.selfgraph]\ncommand = "npx"\nnote = "a\u2028b"\n\n[mcp_servers.selfgraph.env]\n' +
+      'A = "x \\"y\\""\nB = \'z\'\nC = 1\nD = """\nkuzu"""\nE = \'\'\'\nfalk\nordb\'\'\'\nF = """a\\\n  b"""\n' +
+      'G = "\\U0001F600"\n';
+    expect(entryEnv(toml, null)).toEqual({ A: 'x "y"', B: "z", D: "kuzu", E: "falk\nordb", F: "ab" });
+    expect(entryEnv('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s")).toEqual({ A: "x" });
+    expect(entryEnv('{"s": []}', "s")).toEqual({});
+  });
+
+  it("adds the store package of each existing entry on a flagless rerun and keeps llm enable packages", () => {
+    const where = dirs();
+    const llm = llmServerArgs({ ...DEFAULT_SETTINGS, llm_provider: "openai", llm_model: "gpt-4o-mini" });
+    const plus = (args: string[], pkg: string) => [...args.slice(0, -2), "-p", pkg, "selfgraph", "mcp"];
+    const pinned = [...SERVER_ARGS.slice(0, -2), "--package=kuzu@0.11.3", "selfgraph", "mcp"];
+    const dashed = [...SERVER_ARGS.slice(0, -2), "--", "selfgraph", "mcp"];
+    const custom = ["-y", "@hydradb/selfgraph@0.2.2", "mcp"];
+    const falkor = { SELFGRAPH_STORE: "falkordb", SELFGRAPH_URI: "127.0.0.1:6379" };
+    const postgres = { SELFGRAPH_STORE: "postgres", SELFGRAPH_URI: "postgresql://h/db", SELFGRAPH_DATABASE: "g" };
+    const tomlEnv = (env: Record<string, string>) =>
+      Object.entries(env)
+        .map(([name, value]) => `${name} = '${value}'\n`)
+        .join("");
+    mkdirSync(join(where.project, ".cursor"));
+    mkdirSync(join(where.project, ".codex"));
+    for (const [before, env, after] of [
+      [SERVER_ARGS, {}, KUZU_ARGS],
+      [llm, {}, plus(llm, "kuzu")],
+      [pinned, {}, pinned],
+      [dashed, {}, [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "mcp"]],
+      [custom, {}, custom],
+      [[...SERVER_ARGS, "--read-only"], {}, [...KUZU_ARGS, "--read-only"]],
+      [
+        ["-y", "--", "selfgraph", "--store", "kuzu", "mcp"],
+        {},
+        ["-y", "-p", "kuzu", "--", "selfgraph", "--store", "kuzu", "mcp"],
+      ],
+      [KUZU_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
+      [
+        [...pinned, "--read-only"],
+        { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://h:7687" },
+        [...SERVER_ARGS, "--read-only"],
+      ],
+      [plus(llm, "falkordb"), {}, plus(llm, "kuzu")],
+      [
+        [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
+        {},
+        [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
+      ],
+      [
+        ["--cache", "/tmp/c", "-y", "selfgraph", "mcp"],
+        {},
+        ["--cache", "/tmp/c", "-y", "-p", "kuzu", "selfgraph", "mcp"],
+      ],
+      [SERVER_ARGS, { SELFGRAPH_STORE: "__proto__", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
+      [SERVER_ARGS, { SELFGRAPH_STORE: "constructor", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
+      [SERVER_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
+      [llm, postgres, plus(llm, "pg")],
+      [SERVER_ARGS, { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
+    ] as Array<[string[], Record<string, string>, string[]]>) {
+      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before, env } } };
+      writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
+      const table = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = ${JSON.stringify(before)}\n`;
+      writeFileSync(
+        join(where.project, ".codex/config.toml"),
+        `${table}\n[mcp_servers.selfgraph.env]\n${tomlEnv(env)}`,
+      );
+      expect(install(where, ["cursor", "codex"]).code).toBe(0);
+      expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({
+        mcpServers: { selfgraph: { args: after } },
+      });
+      expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toContain(
+        `args = [${after.map((a) => JSON.stringify(a)).join(", ")}]`,
+      );
+    }
+    for (const [prior, before, after] of [
+      [{}, SERVER_ARGS, plus(llm, "kuzu")],
+      [falkor, SERVER_ARGS, plus(llm, "falkordb")],
+      [{}, pinned, [...llm.slice(0, -2), "-p", "kuzu@0.11.3", "selfgraph", "mcp"]],
+      [{}, plus(SERVER_ARGS, "falkordb"), plus(llm, "kuzu")],
+    ] as Array<[Record<string, string>, string[], string[]]>) {
+      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before, env: prior } } };
+      writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
+      const [change] = planInstall(["cursor"], {
+        user: false,
+        remove: false,
+        command: SERVER_COMMAND,
+        args: llm,
+        settings: { llm_provider: "openai", llm_model: "gpt-4o-mini" },
+        cwd: where.project,
+        home: where.home,
+        existingOnly: true,
+      });
+      expect(JSON.parse(change!.text!).mcpServers.selfgraph.args).toEqual(after);
+    }
+  });
+
   it("writes each agent's file shape", () => {
     const where = dirs();
     const res = install(where, ["claude", "cursor", "vscode", "gemini", "windsurf", "codex"]);

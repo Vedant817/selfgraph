@@ -345,7 +345,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   private readonly conn = new Lazy<KuzuConnection>(async () => {
     const mod = await loadOptional<KuzuModule & { default?: KuzuModule }>(
       "kuzu",
-      "the 'kuzu' package is required for KuzuStore; npm install kuzu",
+      "the 'kuzu' package is required for KuzuStore; npm install kuzu, or add -p kuzu to the npx arguments",
       StoreError,
     );
     const kuzu = mod.default ?? mod;

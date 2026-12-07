@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import sys
@@ -161,6 +162,7 @@ def dirs(tmp_path, monkeypatch):
     for key in SETTING_KEYS:
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}", raising=False)
     monkeypatch.setattr("selfgraph.cli.server_command", lambda: ("selfgraph", ["mcp"]))
+    monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
     return project, home
 
 
@@ -185,6 +187,78 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
     assert "local-test-token" not in (project / ".mcp.json").read_text()
     monkeypatch.delenv("SELFGRAPH_AUTH")
     assert install(capsys, *args, "--remove")[2] == []
+
+
+@pytest.mark.parametrize(
+    "argv,env,module,extra",
+    [
+        ((), {}, "kuzu", "kuzu"),
+        (("--store", "kuzu", "--uri", "./g.kuzu"), {}, "kuzu", "kuzu"),
+        ((), {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:7687"}, "kuzu", "kuzu"),
+        (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, "falkordb", "falkordb"),
+        (("--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"), {}, "asyncpg", "postgres"),
+    ],
+)
+def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv, env, module, extra):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
+    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == module else real(name, *a))
+    store = argv[1] if argv else "kuzu"
+    python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+    warning = (
+        f"warning: The {store} store needs the {module} package, and the Python that runs the server does not "
+        f'have it. Run {python} -m pip install "selfgraph[{extra}]".'
+    )
+    packages = lambda err: [line for line in err if "package" in line]  # noqa: E731
+    code, _, err = install(capsys, "cursor", "codex", *argv)
+    assert (code, packages(err)) == (0, [warning])
+    assert packages(install(capsys, "cursor", "codex")[2]) == [warning]
+    assert packages(install(capsys, "cursor", "--remove")[2]) == []
+    assert packages(install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[2]) == []
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object())
+    assert packages(install(capsys, "codex", *argv)[2]) == []
+
+
+def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkeypatch):
+    assert install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
+    monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
+    monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
+    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "falkordb" else real(name, *a))
+    argv = ["--store", "falkordb", "--uri", "127.0.0.1:6379", "llm", "enable", "openai/gpt-4o-mini", "cursor"]
+    assert main(argv) == 0
+    err = capsys.readouterr().err.splitlines()
+    assert [line for line in err if "package" in line] == [
+        "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
+        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+    ]
+
+
+def test_entry_store_takes_flags_in_args_over_env():
+    def entry(args, env):
+        return json.dumps({"s": {"selfgraph": {"command": "selfgraph", "args": args, "env": env}}})
+
+    falkor = {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "h:6379"}
+    assert _install._entry_store(entry(["mcp"], {}), "s") == "kuzu"
+    assert _install._entry_store(entry(["--store", "falkordb", "--uri", "h:6379", "mcp"], {}), "s") == "falkordb"
+    assert _install._entry_store(entry(["--store=neo4j", "--uri=bolt://h", "mcp"], falkor), "s") == "neo4j"
+    toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["--uri", "bolt://h", "mcp"]\n'
+    assert _install._entry_store(toml, None) == "hydradb"
+
+
+def test_reads_the_entry_env_from_json_and_toml():
+    toml = (
+        '[mcp_servers.selfgraph]\ncommand = "npx"\nnote = "a\u2028b"\n\n[mcp_servers.selfgraph.env]\n'
+        'A = "x \\"y\\""\nB = \'z\'\nC = 1\nD = """\nkuzu"""\nE = \'\'\'\nfalk\nordb\'\'\'\nF = """a\\\n  b"""\n'
+        'G = "\\U0001F600"\n'
+    )
+    assert _install._entry_env(toml, None) == {"A": 'x "y"', "B": "z", "D": "kuzu", "E": "falk\nordb", "F": "ab"}
+    assert _install._entry_env('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s") == {"A": "x"}
+    assert _install._entry_env('{"s": []}', "s") == {}
 
 
 def test_writes_each_agents_file_shape(capsys, dirs):

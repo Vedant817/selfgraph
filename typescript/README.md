@@ -97,7 +97,7 @@ npx @hydradb/selfgraph --store neo4j --uri bolt://localhost:7687 insert text "Ja
 npx @hydradb/selfgraph --store neo4j --uri bolt://localhost:7687 mcp
 ```
 
-The CLI and MCP server match the Python ones. Stdio MCP clients do not pass your shell environment, so set the connection in `env`:
+The CLI and MCP server match the Python ones. Stdio MCP clients do not pass your shell environment, so set the connection in `env`. This entry uses Neo4j; for embedded Kuzu, the default store, add `"-p", "kuzu"` before `"selfgraph"` (or run `selfgraph install`, which does it):
 
 ```json
 {
