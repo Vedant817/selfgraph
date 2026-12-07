@@ -71,6 +71,7 @@ describe("kuzu version check", () => {
     const store = new KuzuStore(path);
     try {
       await store.initialize();
+      expect(spy).toHaveBeenCalled();
     } finally {
       spy.mockRestore();
     }
