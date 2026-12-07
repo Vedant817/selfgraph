@@ -162,6 +162,7 @@ def dirs(tmp_path, monkeypatch):
     for key in SETTING_KEYS:
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}", raising=False)
     monkeypatch.setattr("selfgraph.cli.server_command", lambda: ("selfgraph", ["mcp"]))
+    monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
     return project, home
 
 
@@ -201,6 +202,7 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
 def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv, env, module, extra):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == module else real(name, *a))
     store = argv[1] if argv else "kuzu"
