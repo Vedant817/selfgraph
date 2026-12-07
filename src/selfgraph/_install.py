@@ -119,19 +119,28 @@ def _holds_secret(text: str, key: str | None) -> bool:
     """
     env: dict[str, str] = {}
     if key:
-        entry = parse_json(text).get(key, {}).get(_SERVER, {})
-        env = {k: v for k, v in entry.get("env", {}).items() if isinstance(v, str)}
+        entry = (parse_json(text).get(key) or {}).get(_SERVER) or {}
+        env = {k: v for k, v in (entry.get("env") or {}).items() if isinstance(v, str)}
     else:
         lines = re.findall(r"[^\n]*\n|[^\n]+$", text)
         headers, _ = _toml_layout(lines, "")
         for index, (n, parts) in enumerate(headers):
             if parts != [*_TOML_TABLE, "env"]:
                 continue
-            for line in lines[n + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)]:
+            end, i = headers[index + 1][0] if index + 1 < len(headers) else len(lines), n + 1
+            while i < end:
+                line, i = lines[i], i + 1
                 found = _toml_key(line, len(line) - len(line.lstrip()))
                 if found is None or found[1] >= len(line) or line[found[1]] != "=":
                     continue
                 raw = line[found[1] + 1 :].strip()
+                delim = raw[:3] if raw[:3] in ('"""', "'''") else None
+                if delim:
+                    body = raw[3:]
+                    while delim not in body and i < end:
+                        body, i = body + lines[i], i + 1
+                    env[found[0][-1]] = body.split(delim)[0]
+                    continue
                 basic, literal = re.match(r'"((?:\\.|[^"\\])*)"', raw), re.match(r"'([^']*)'", raw)
                 try:
                     env[found[0][-1]] = json.loads(basic[0]) if basic else literal[1] if literal else raw
@@ -550,7 +559,7 @@ def plan_install(
                     _read(path.parent / key, shown) != value for key, value in (files or {}).items()
                 )
                 private = scope == "user" and rel != _SKILL
-                holds_secret = private and new is not None and _holds_secret(new, agent.key)
+                holds_secret = private and not remove and new is not None and _holds_secret(new, agent.key)
                 changes.append(Change(name, path, shown, new, changed, files, private, holds_secret))
     return changes
 

@@ -403,6 +403,15 @@ def test_global_warns_when_a_credential_goes_into_a_config_others_can_read(capsy
     assert (home / ".codex/config.toml").stat().st_mode & 0o777 == 0o600
     assert install(capsys, "claude", "--global", *NEO4J, "--namespace", "x")[2][0] == err[0]
     assert install(capsys, "claude", "--global", "--remove", *NEO4J, "--auth", "neo4j:secret")[2] == []
+    for text in ("", "  \n", '{"mcpServers": null}'):
+        (home / ".claude.json").write_text(text)
+        code, out, err = install(capsys, "claude", "--global", "--remove")
+        assert (code, out[0], err, (home / ".claude.json").read_text()) == (
+            0,
+            "claude: unchanged ~/.claude.json",
+            [],
+            text,
+        )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
@@ -429,6 +438,23 @@ def test_global_warns_when_a_kept_credential_is_rewritten_into_a_config_others_c
     assert install(capsys, agent, "--global", "--remove")[2] == []
     assert install(capsys, agent, "--global", "--store", "kuzu", "--uri", "graph.kuzu")[2] == []
     assert install(capsys, agent, "--global", "--namespace", "y")[2] == []
+
+
+TRIPLE_QUOTED = ["'''https://user:secret@example.com/v1'''", '"""\nhttps://user:secret@example.com/v1"""']
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("value", TRIPLE_QUOTED, ids=["literal", "basic"])
+def test_global_warns_for_a_kept_credential_in_a_multi_line_toml_string(capsys, dirs, value):
+    _, home = dirs
+    path = home / ".codex/config.toml"
+    path.parent.mkdir()
+    table = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n'
+    path.write_text(f"{table}SELFGRAPH_LLM_BASE_URL = {value}\n")
+    path.chmod(0o644)
+    code, _, err = install(capsys, "codex", "--global", "--namespace", "x")
+    assert code == 0 and err[0].startswith("selfgraph: credential_file_readable: ~/.codex/config.toml holds")
+    assert "user:secret@example.com" in path.read_text()
 
 
 @pytest.mark.parametrize(

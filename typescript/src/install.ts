@@ -113,10 +113,19 @@ function holdsSecret(text: string, key: string | null): boolean {
     const [headers] = tomlLayout(lines, "");
     headers.forEach(([n, parts], index) => {
       if (parts.length !== 3 || !isServerTable(parts) || parts[2] !== "env") return;
-      for (const line of lines.slice(n + 1, index + 1 < headers.length ? headers[index + 1]![0] : lines.length)) {
+      const end = index + 1 < headers.length ? headers[index + 1]![0] : lines.length;
+      for (let i = n + 1; i < end; ) {
+        const line = lines[i++]!;
         const found = tomlKey(line, line.length - line.trimStart().length);
         if (found === null || line[found[1]] !== "=") continue;
         const raw = line.slice(found[1] + 1).trim();
+        const delim = raw.startsWith('"""') || raw.startsWith("'''") ? raw.slice(0, 3) : null;
+        if (delim) {
+          let body = raw.slice(3);
+          while (!body.includes(delim) && i < end) body += lines[i++]!;
+          env[found[0].at(-1)!] = body.split(delim)[0]!;
+          continue;
+        }
         const basic = /^"((?:\\.|[^"\\])*)"/.exec(raw);
         const literal = /^'([^']*)'/.exec(raw);
         let value = basic ? basic[1]! : literal ? literal[1]! : raw;
@@ -585,7 +594,7 @@ export function planInstall(
           text,
           files,
           private: isPrivate,
-          secret: isPrivate && text !== null && holdsSecret(text, agent.key),
+          secret: isPrivate && !options.remove && text !== null && holdsSecret(text, agent.key),
           changed:
             text !== old ||
             Object.entries(files ?? {}).some(([rel, value]) => read(join(dirname(path), rel), shown) !== value),

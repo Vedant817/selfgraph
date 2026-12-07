@@ -464,6 +464,23 @@ describe("selfgraph install", () => {
       },
     );
 
+  for (const [form, value] of [
+    ["literal", "'''https://user:secret@example.com/v1'''"],
+    ["basic", '"""\nhttps://user:secret@example.com/v1"""'],
+  ])
+    it.skipIf(process.platform === "win32")(`warns for a kept credential in a multi-line ${form} TOML string`, () => {
+      const where = dirs();
+      const path = join(where.home, ".codex/config.toml");
+      mkdirSync(dirname(path));
+      const table = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n';
+      writeFileSync(path, `${table}SELFGRAPH_LLM_BASE_URL = ${value}\n`);
+      chmodSync(path, 0o644);
+      const res = install(where, ["codex", "--global", "--namespace", "x"]);
+      expect(res.code).toBe(0);
+      expect(res.err[0]).toMatch(/^selfgraph: credential_file_readable: ~\/\.codex\/config\.toml holds/);
+      expect(readFileSync(path, "utf8")).toContain("user:secret@example.com");
+    });
+
   for (const [agent, rel] of [
     ["claude", ".claude.json"],
     ["codex", ".codex/config.toml"],
@@ -525,6 +542,12 @@ describe("selfgraph install", () => {
     expect(mode(join(where.home, ".codex/config.toml"))).toBe(0o600);
     expect(install(where, ["claude", "--global", ...neo4j, "--namespace", "x"]).err[0]).toBe(res.err[0]);
     expect(install(where, ["claude", "--global", "--remove", ...neo4j, "--auth", "neo4j:secret"]).err).toEqual([""]);
+    for (const text of ["", "  \n", '{"mcpServers": null}']) {
+      writeFileSync(join(where.home, ".claude.json"), text);
+      const removed = install(where, ["claude", "--global", "--remove"]);
+      expect([removed.code, removed.out[0], removed.err]).toEqual([0, "claude: unchanged ~/.claude.json", [""]]);
+      expect(readFileSync(join(where.home, ".claude.json"), "utf8")).toBe(text);
+    }
   });
 
   for (const [rel, text, message] of [
