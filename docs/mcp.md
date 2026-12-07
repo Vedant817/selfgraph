@@ -159,7 +159,7 @@ server is read-only.
 
 `selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
 serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
-`use_namespace`: 30 of the 55. An agent can then read the graph but not change it.
+`use_namespace`. [Tools](#tools) gives the count. An agent can then read the graph but not change it.
 
 - `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
@@ -174,7 +174,8 @@ serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
 
 ## Tools
 
-Both servers register the same 57 tools. Arguments keep the library's names.
+Both servers register the same 57 tools. Read-only mode serves 30 of them.
+Arguments keep the library's names.
 Optional ones are in brackets.
 
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
@@ -368,14 +369,13 @@ graphs without a restart.
 
 ## Indexing code
 
-Table mappings and exact model access edges use the same [code conventions](code.md#table-mappings). The tool count remains 53.
-
 `index_code` runs [`graph.code.index`](code.md) on directories inside the
 server's working directory or [remote git URLs](code.md#remote-repositories). Start
 the server in the project directory. `ref` selects a branch, tag or commit for
 remote roots. Each URL is fetched at depth 1 into a fresh temporary checkout
 and cleaned up after indexing, including failures. Local containment checks
-remain in force for local paths; only URL roots fetch. The tool count stays 52.
+remain in force for local paths; only URL roots fetch. Table mappings and exact
+model access edges use the same [code conventions](code.md#table-mappings).
 
 - File URLs and local repository URL forms are decoded, resolved and checked
   against the server's working directory before any clone or temporary checkout.
