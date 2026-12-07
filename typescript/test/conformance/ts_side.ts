@@ -2636,7 +2636,8 @@ async function mcpArgumentErrors(): Promise<(object | string)[]> {
 /**
  * Cut insert results the way both MCP servers do before they send them.
  *
- * @return (Record<string, unknown>[]): the sent result for a small result, a long one, and a long one with full_result.
+ * @return (Record<string, unknown>[]): the sent result for a small result, a long one, a long one with full_result, and 53
+ *   codes.
  */
 function mcpInsertReply(): Record<string, unknown>[] {
   const ids = Array.from({ length: 55 }, (_, i) => ({ id: `e${i}` }));
@@ -2645,12 +2646,14 @@ function mcpInsertReply(): Record<string, unknown>[] {
     { code: "b", message: "late" },
   ];
   const diff = { kept: Array.from({ length: 60 }, (_, i) => `r${i}`), added: ["r60"], retired: [] };
+  const codes = Array.from({ length: 53 }, (_, i) => ({ code: `c${i}`, message: "" }));
   const small = { entities: ids.slice(0, 2), relations: [], preferences: [], decisions: [], warnings: [], merges: [] };
   const long = { ...small, entities: ids, relations: ids.slice(0, 3), warnings };
   const cases: Array<[Record<string, unknown>, boolean]> = [
     [{ ...small, source_diff: null }, false],
     [{ ...long, source_diff: diff }, false],
     [{ ...long, source_diff: diff }, true],
+    [{ ...small, warnings: codes, source_diff: null }, false],
   ];
   return cases.map(([data, full]) => boundedInsert(JSON.parse(JSON.stringify(data)), full));
 }

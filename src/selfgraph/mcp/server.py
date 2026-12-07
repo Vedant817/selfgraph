@@ -424,16 +424,16 @@ def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str,
     if full_result:
         return data
     counts: dict[str, Any] = {key: len(data[key]) for key in _INSERT_LISTS}
-    sizes = list(counts.values())
     for key in _INSERT_LISTS:
         data[key] = _first_warnings(data[key]) if key == "warnings" else data[key][:DEFAULT_PAGE_LIMIT]
+    truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
     diff = data["source_diff"]
     if diff is not None:
         counts["source_diff"] = {key: len(diff[key]) for key in _SOURCE_DIFF_LISTS}
-        sizes += counts["source_diff"].values()
+        truncated = truncated or any(count > DEFAULT_PAGE_LIMIT for count in counts["source_diff"].values())
         for key in _SOURCE_DIFF_LISTS:
             diff[key] = diff[key][:DEFAULT_PAGE_LIMIT]
-    return {**data, "counts": counts, "truncated": max(sizes) > DEFAULT_PAGE_LIMIT}
+    return {**data, "counts": counts, "truncated": truncated}
 
 
 async def insert_text(

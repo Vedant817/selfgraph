@@ -181,24 +181,25 @@ function firstWarnings(warnings: JsonList): JsonList {
 export function boundedInsert(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
   if (fullResult) return data;
   const counts: Record<string, unknown> = {};
-  const sizes: number[] = [];
+  let truncated = false;
   for (const key of INSERT_LISTS) {
     const list = data[key] as JsonList;
+    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT);
     counts[key] = list.length;
-    sizes.push(list.length);
-    data[key] = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT);
+    truncated ||= kept.length < list.length;
+    data[key] = kept;
   }
   const diff = data.source_diff as Record<string, string[]> | null;
   if (diff !== null) {
     const diffCounts: Record<string, number> = {};
     for (const key of SOURCE_DIFF_LISTS) {
       diffCounts[key] = diff[key]!.length;
-      sizes.push(diff[key]!.length);
+      truncated ||= diff[key]!.length > DEFAULT_PAGE_LIMIT;
       diff[key] = diff[key]!.slice(0, DEFAULT_PAGE_LIMIT);
     }
     counts.source_diff = diffCounts;
   }
-  return { ...data, counts, truncated: Math.max(...sizes) > DEFAULT_PAGE_LIMIT };
+  return { ...data, counts, truncated };
 }
 
 const EVIDENCE_ARG =

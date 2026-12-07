@@ -765,7 +765,8 @@ def test_insert_reply_keeps_one_warning_of_each_code():
     assert [w["message"] for w in kept["warnings"]] == [str(i) for i in range(page - 1)] + ["last"]
     assert (kept["counts"]["warnings"], kept["truncated"]) == (page + 11, True)
     many = [{"code": f"c{i}", "message": ""} for i in range(page + 3)]
-    assert len(srv.bounded_insert({**kept, "warnings": many, "source_diff": None})["warnings"]) == page + 3
+    every_code = srv.bounded_insert({**kept, "warnings": many, "source_diff": None})
+    assert (len(every_code["warnings"]), every_code["truncated"]) == (page + 3, False)
     assert srv.bounded_insert({**kept, "warnings": warnings}, full_result=True)["warnings"] == warnings
 
 

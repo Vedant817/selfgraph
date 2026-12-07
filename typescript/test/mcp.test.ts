@@ -302,7 +302,8 @@ it("insert reply keeps one warning of each code", () => {
   ]);
   expect([kept.counts.warnings, kept.truncated]).toEqual([page + 11, true]);
   const many = Array.from({ length: page + 3 }, (_, i) => ({ code: `c${i}`, message: "" }));
-  expect((boundedInsert({ ...empty, warnings: many }).warnings as unknown[]).length).toBe(page + 3);
+  const everyCode = boundedInsert({ ...empty, warnings: many });
+  expect([(everyCode.warnings as unknown[]).length, everyCode.truncated]).toEqual([page + 3, false]);
   expect(boundedInsert({ ...empty, warnings }, true).warnings).toEqual(warnings);
 });
 
