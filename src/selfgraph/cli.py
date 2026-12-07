@@ -204,13 +204,15 @@ class _Parser(argparse.ArgumentParser):
         @return (argparse.Namespace): the parsed command.
         """
         parsed, extras = self.parse_known_args(args, namespace)
-        if not extras:
+        cut = extras.index("--") if "--" in extras else len(extras)
+        options, rest = extras[:cut], extras[:cut] + extras[cut + 1 :]
+        if not rest:
             return parsed
         leaf, words = _subcommand(self, parsed)
         _FAILED_COMMAND[0] = " ".join(words)
-        flag = next((extra.partition("=")[0] for extra in extras if extra.startswith("-") and len(extra) > 1), None)
+        flag = next((extra.partition("=")[0] for extra in options if extra.startswith("-") and len(extra) > 1), None)
         if flag is None:
-            raise ValidationError(f"unexpected argument {extras[0]!r}")
+            raise ValidationError(f"unexpected argument {rest[0]!r}")
         flags = sorted({name for action in leaf._actions for name in action.option_strings if name.startswith("--")})
         raise ValidationError(
             f"unknown option {flag!r}{did_you_mean(suggest_key(flag, flags))}",

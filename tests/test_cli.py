@@ -662,6 +662,7 @@ ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unme
         (["entity", "list", "--limt", "5"], "unknown option '--limt'; did you mean '--limit'?", "entity list", "limt"),
         (["--bogus=1", "entity", "list"], "unknown option '--bogus'", "entity list", "bogus"),
         (["relation", "list", "extra"], "unexpected argument 'extra'", "relation list", None),
+        (["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list", None),
         (["entity", "frobnicate"], f"unknown command 'frobnicate'; choose from {ENTITY_ACTIONS}", "entity", None),
         (["entity"], f"missing command; choose from {ENTITY_ACTIONS}", "entity", None),
     ],

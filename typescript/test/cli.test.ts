@@ -515,6 +515,8 @@ describe("built CLI against Kuzu", () => {
       [["check-answerable"], "the following arguments are required: question", "check-answerable"],
       [["code", "index"], "the following arguments are required: DIRECTORY", "code index"],
       [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
+      [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
+      [["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list"],
       [["relation", "list", "extra"], "unexpected argument 'extra'", "relation list"],
       [["entity", "frobnicate"], `unknown command 'frobnicate'; choose from ${actions}`, "entity"],
       [["entity"], `missing command; choose from ${actions}`, "entity"],

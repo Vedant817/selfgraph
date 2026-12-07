@@ -1890,6 +1890,18 @@ function stderrLogger(): (message: string) => void {
 type AnyCommand = Command<unknown[], OptionValues, OptionValues>;
 
 /**
+ * The field a flag names in an error, as the Python CLI derives it: "--from-entity" gives "from_entity".
+ *
+ * @param flag (string | undefined): the flag.
+ * @return (string): the field.
+ */
+function flagField(flag: string | undefined): string {
+  return (flag ?? "").replace(/^-+/, "").replaceAll("-", "_");
+}
+
+const FLAG_LIKE = /^-(?!\d+$|\d*\.\d+$)[^ ]+$/;
+
+/**
  * The required arguments and options a command did not get, positional ones first, as the Python CLI names them.
  *
  * @param cmd (AnyCommand): the command.
@@ -1946,7 +1958,7 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Erro
         for (const option of c.options) if (option.long) flags.add(option.long);
       }
       return new ValidationError(`unknown option ${pyRepr(flag)}${didYouMean(suggestKey(flag, [...flags].sort()))}`, {
-        field: flag.replace(/^-+/, "").replaceAll("-", "_"),
+        field: flagField(flag),
       });
     }
     case "commander.excessArguments":
@@ -1960,8 +1972,8 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Erro
     case "commander.missingMandatoryOptionValue":
       return new ValidationError(`the following arguments are required: ${missingNames(cmd).join(", ")}`);
     case "commander.optionMissingArgument": {
-      const long = /option '(.*?)' argument missing/.exec(err.message)?.[1]?.match(/--[\w-]+/)?.[0] ?? "";
-      return new ValidationError("expected one argument", { field: long.slice(2).replaceAll("-", "_") });
+      const long = /option '(.*?)' argument missing/.exec(err.message)?.[1]?.match(/--[\w-]+/)?.[0];
+      return new ValidationError("expected one argument", { field: flagField(long) });
     }
     case "commander.helpDisplayed":
     case "commander.version":
@@ -1976,16 +1988,27 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Erro
  *
  * @param cmd (AnyCommand): the command.
  * @param words (string[]): the command path, such as ["selfgraph", "relation", "certify"], extended in place.
+ * @param argv (readonly string[]): the arguments, so a flag-like value is allowed only in the --flag=value form, as in Python.
  */
-function prepare(cmd: AnyCommand, words: string[]): void {
+function prepare(cmd: AnyCommand, words: string[], argv: readonly string[]): void {
   cmd.exitOverride((err) => {
     throw usageError(cmd, err, words);
   });
+  for (const option of cmd.options) {
+    if (!option.required || option.variadic) continue;
+    const parse = option.parseArg;
+    option.argParser((value: string, previous: unknown) => {
+      if (FLAG_LIKE.test(value) && !argv.includes(`${option.long}=${value}`)) {
+        throw new ValidationError("expected one argument", { field: flagField(option.long) });
+      }
+      return parse === undefined ? value : parse(value, previous);
+    });
+  }
   cmd.configureOutput({ writeErr: () => {}, outputError: () => {} });
   cmd.hook("preSubcommand", (_cmd, sub) => {
     words.push(_cmd.args[0] ?? sub.name());
   });
-  for (const sub of cmd.commands) prepare(sub, words);
+  for (const sub of cmd.commands) prepare(sub, words, argv);
 }
 
 /**
@@ -2014,7 +2037,7 @@ function interrupted(): Promise<NodeJS.Signals> {
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const program = buildParser();
   const words = ["selfgraph"];
-  prepare(program, words);
+  prepare(program, words, argv);
   const previous = setLogger(stderrLogger());
   try {
     await program.parseAsync(argv, { from: "user" });
