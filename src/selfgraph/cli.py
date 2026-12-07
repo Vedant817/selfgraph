@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import errno
 import logging
@@ -9,7 +10,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import AsyncIterator, Callable, Collection, Iterable
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
@@ -1796,18 +1797,31 @@ def _code_hook(args: argparse.Namespace, settings: dict[str, str]) -> int:
     return 0
 
 
-async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSettings) -> int:
-    """Run a command showing the library's warnings and progress (such as 'extracting chunk 3/12') on stderr.
+@contextlib.contextmanager
+def _diagnostics() -> Iterator[None]:
+    """Show the library's warnings and progress (such as 'extracting chunk 3/12') on stderr while the block runs.
 
-    @param args (argparse.Namespace): the parsed command.
-    @param settings (GraphSettings): the resolved settings.
-    @return (int): the process exit code.
+    @return (Iterator[None]): the context.
     """
     logger = logging.getLogger("selfgraph")
     handler, level = _StderrHandler(logging.INFO), logger.level
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+
+
+async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSettings) -> int:
+    """Run a command showing the library's warnings and progress on stderr.
+
+    @param args (argparse.Namespace): the parsed command.
+    @param settings (GraphSettings): the resolved settings.
+    @return (int): the process exit code.
+    """
+    with _diagnostics():
         if args.command in ("version", "check-citations") or args.func in (_schema_from_tables, _schema_codegen):
             return await dispatch(None, args)
         graph = build_graph(settings)
@@ -1815,9 +1829,6 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
             return await dispatch(graph, args)
         finally:
             await graph.close()
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(level)
 
 
 def _utf8_stdio() -> None:
@@ -1860,10 +1871,9 @@ def main(argv: list[str] | None = None) -> int:
                 run_stdio(settings)
             return 0
         given = {key: v for key, v in flags.items() if v is not None and key not in ignored}
-        if args.command == "llm":
-            return _enable_llm(args, given)
-        if args.command == "install":
-            return _install(args, given, settings)
+        if args.command in ("llm", "install"):
+            with _diagnostics():
+                return _enable_llm(args, given) if args.command == "llm" else _install(args, given, settings)
         if args.command == "code" and args.action == "hook":
             return _code_hook(args, given)
         return asyncio.run(_run_with_diagnostics(args, settings))

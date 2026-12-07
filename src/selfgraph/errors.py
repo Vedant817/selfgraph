@@ -337,6 +337,10 @@ WARNING_HINTS: dict[str, str] = {
         "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and "
         "left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out."
     ),
+    "credential_file_readable": (
+        "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on "
+        "the file the warning names."
+    ),
 }
 DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/v{version}/docs/errors.md"
 AGENT_GUIDE = "site-packages/selfgraph/errors.md"

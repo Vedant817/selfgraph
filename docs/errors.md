@@ -573,6 +573,17 @@ narrow `--glob` to leave it out.
 The MCP `sync_folder` tool also skips a linked file that leads outside the
 server's working directory.
 
+#### `credential_file_readable`
+
+A user config file that holds a credential can be read by other users on this
+machine. Run `chmod 600` on the file the warning names.
+
+`install --global` creates a new user config file with mode 600. It does not
+change the mode of a file that already exists. Install checks the selfgraph
+entry as it writes it, so a credential kept from an earlier install also gives
+the warning. On Windows, file modes do not apply and install gives no such
+warning.
+
 ## Warnings and logging
 
 Warnings that are not errors go to a logger, never straight to stdout or stderr.

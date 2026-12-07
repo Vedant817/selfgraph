@@ -483,6 +483,114 @@ def test_credentials_stay_out_of_project_files(capsys, dirs, argv):
     assert entry["env"][f"SELFGRAPH_{key.upper()}"] == argv[-1]
 
 
+USER_CONFIGS = (
+    ".claude.json",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+    ".codeium/windsurf/mcp_config.json",
+    ".codex/config.toml",
+)
+NEO4J = ("--store", "neo4j", "--uri", "bolt://db:7687")
+OPEN_HINT = "hint: A user config file that holds a credential can be read by other users on this machine. Run "
+
+
+def umasked(mask, capsys, *argv):
+    old = os.umask(mask)
+    try:
+        return install(capsys, *argv)
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("mask", [0o022, 0o002], ids=["umask022", "umask002"])
+def test_global_creates_user_configs_that_only_the_user_can_read(capsys, dirs, mask):
+    project, home = dirs
+    code, _, err = umasked(
+        mask, capsys, "claude", "cursor", "gemini", "windsurf", "codex", "--global", *NEO4J, "--auth", "neo4j:secret"
+    )
+    assert (code, err) == (0, [])
+    assert {rel: (home / rel).stat().st_mode & 0o777 for rel in USER_CONFIGS} == dict.fromkeys(USER_CONFIGS, 0o600)
+    skill = home / ".claude/skills/selfgraph/SKILL.md"
+    assert skill.stat().st_mode & 0o777 == 0o666 & ~mask
+    assert umasked(mask, capsys, "claude", "cursor", "vscode", "gemini", "codex", "--store", "kuzu")[0] == 0
+    for rel in (".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json", ".gemini/settings.json", ".codex/config.toml"):
+        assert (project / rel).stat().st_mode & 0o777 == 0o666 & ~mask
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_global_warns_when_a_credential_goes_into_a_config_others_can_read(capsys, dirs):
+    _, home = dirs
+    (home / ".codex").mkdir()
+    (home / ".claude.json").write_text("{}")
+    (home / ".claude.json").chmod(0o644)
+    (home / ".codex/config.toml").write_text("")
+    (home / ".codex/config.toml").chmod(0o600)
+    code, _, err = install(capsys, "claude", "codex", "--global", *NEO4J, "--auth", "neo4j:secret")
+    assert code == 0
+    assert err[0] == (
+        "selfgraph: credential_file_readable: ~/.claude.json holds a credential and other users can read it; "
+        "run chmod 600 ~/.claude.json"
+    )
+    assert err[1].startswith(OPEN_HINT) and len(err) == 2 and "secret" not in "\n".join(err)
+    assert (home / ".claude.json").stat().st_mode & 0o777 == 0o644
+    assert (home / ".codex/config.toml").stat().st_mode & 0o777 == 0o600
+    assert install(capsys, "claude", "--global", *NEO4J, "--namespace", "x")[2][0] == err[0]
+    assert install(capsys, "claude", "--global", "--remove", *NEO4J, "--auth", "neo4j:secret")[2] == []
+    for text in ("", "  \n", '{"mcpServers": null}'):
+        (home / ".claude.json").write_text(text)
+        code, out, err = install(capsys, "claude", "--global", "--remove")
+        assert (code, out[0], err, (home / ".claude.json").read_text()) == (
+            0,
+            "claude: unchanged ~/.claude.json",
+            [],
+            text,
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(("agent", "rel"), [("claude", ".claude.json"), ("codex", ".codex/config.toml")])
+def test_global_warns_when_a_kept_credential_is_rewritten_into_a_config_others_can_read(
+    capsys, dirs, monkeypatch, agent, rel
+):
+    _, home = dirs
+    path = home / rel
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("")
+    path.chmod(0o644)
+    warning = (
+        f"selfgraph: credential_file_readable: ~/{rel} holds a credential and other users can read it; "
+        f"run chmod 600 ~/{rel}"
+    )
+    assert install(capsys, agent, "--global", *NEO4J, "--auth", "neo4j:secret")[2][0] == warning
+    code, out, err = install(capsys, agent, "--global", *NEO4J, "--namespace", "x")
+    assert (code, out[0], err[0]) == (0, f"{agent}: wrote ~/{rel}", warning)
+    assert "neo4j:secret" in path.read_text() and path.stat().st_mode & 0o777 == 0o644
+    monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
+    assert main(["llm", "enable", "local/model", agent, "--global", "--api-key-env", "MY_KEY"]) == 0
+    assert capsys.readouterr().err.splitlines()[0] == warning
+    assert install(capsys, agent, "--global", "--remove")[2] == []
+    assert install(capsys, agent, "--global", "--store", "kuzu", "--uri", "graph.kuzu")[2] == []
+    assert install(capsys, agent, "--global", "--namespace", "y")[2] == []
+
+
+TRIPLE_QUOTED = ["'''https://user:secret@example.com/v1'''", '"""\nhttps://user:secret@example.com/v1"""']
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("value", TRIPLE_QUOTED, ids=["literal", "basic"])
+def test_global_warns_for_a_kept_credential_in_a_multi_line_toml_string(capsys, dirs, value):
+    _, home = dirs
+    path = home / ".codex/config.toml"
+    path.parent.mkdir()
+    table = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n'
+    path.write_text(f"{table}SELFGRAPH_LLM_BASE_URL = {value}\n")
+    path.chmod(0o644)
+    code, _, err = install(capsys, "codex", "--global", "--namespace", "x")
+    assert code == 0 and err[0].startswith("selfgraph: credential_file_readable: ~/.codex/config.toml holds")
+    assert "user:secret@example.com" in path.read_text()
+
+
 @pytest.mark.parametrize(
     ("rel", "text", "message"),
     [

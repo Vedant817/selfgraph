@@ -136,6 +136,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text.",
   source_skipped:
     "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out.",
+  credential_file_readable:
+    "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
 };
 const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md`;
 const AGENT_GUIDE = "node_modules/@hydradb/selfgraph/errors.md";

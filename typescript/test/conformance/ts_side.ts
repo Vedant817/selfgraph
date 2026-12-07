@@ -2,12 +2,14 @@ import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1416,7 +1418,46 @@ export function codeHooks(): {
       home: temp,
     });
     install.credential_preview = applyChanges(secretChanges, true);
-    return { blocks, merged, skill, install };
+    const home = join(temp, "home");
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(join(home, ".claude.json"), "{}");
+    chmodSync(join(home, ".claude.json"), 0o644);
+    const privateChanges = planInstall(["claude", "codex"], {
+      user: true,
+      remove: false,
+      command: "selfgraph",
+      args: ["mcp"],
+      settings: { auth: "neo4j:private-password" },
+      cwd: temp,
+      home,
+    });
+    const written = capturedLogs(() => applyChanges(privateChanges, false));
+    chmodSync(join(home, ".codex/config.toml"), 0o644);
+    const rerunChanges = planInstall(["claude", "codex"], {
+      user: true,
+      remove: false,
+      command: "selfgraph",
+      args: ["mcp"],
+      settings: { namespace: "x" },
+      cwd: temp,
+      home,
+    });
+    const rerun = capturedLogs(() => applyChanges(rerunChanges, false));
+    const modes = Object.fromEntries(
+      [".claude.json", ".codex/config.toml"].map((rel) => [rel, statSync(join(home, rel)).mode & 0o777]),
+    );
+    return {
+      blocks,
+      merged,
+      skill,
+      install: {
+        ...install,
+        private_lines: written.result,
+        private_logs: written.logs,
+        private_rerun_logs: rerun.logs,
+        private_modes: modes,
+      },
+    };
   } finally {
     rmSync(temp, { recursive: true });
   }

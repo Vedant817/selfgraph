@@ -9,13 +9,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
 import {
   AGENTS,
+  applyChanges,
   entryEnv,
   installLlm,
   llmServerArgs,
@@ -24,6 +25,7 @@ import {
   SERVER_ARGS,
   SERVER_COMMAND,
 } from "../src/install.js";
+import { setLogger } from "../src/internal/log.js";
 import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
@@ -614,6 +616,134 @@ describe("selfgraph install", () => {
       expect(written.mcpServers.selfgraph.env).toMatchObject({ [`SELFGRAPH_${key.toUpperCase()}`]: args.at(-1) });
     });
   }
+
+  const userConfigs = [
+    ".claude.json",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+    ".codeium/windsurf/mcp_config.json",
+    ".codex/config.toml",
+  ];
+  const neo4j = ["--store", "neo4j", "--uri", "bolt://db:7687"];
+  const mode = (path: string): number => statSync(path).mode & 0o777;
+  const umasked = (mask: number, where: { project: string; home: string }, args: string[]) => {
+    const old = process.umask(mask);
+    try {
+      return install(where, args);
+    } finally {
+      process.umask(old);
+    }
+  };
+
+  for (const mask of [0o022, 0o002])
+    it.skipIf(process.platform === "win32")(
+      `creates user configs that only the user can read under umask ${mask.toString(8).padStart(3, "0")}`,
+      () => {
+        const where = dirs();
+        const res = umasked(mask, where, [
+          ...["claude", "cursor", "gemini", "windsurf", "codex", "--global"],
+          ...[...neo4j, "--auth", "neo4j:secret"],
+        ]);
+        expect([res.code, res.err]).toEqual([0, [""]]);
+        expect(userConfigs.map((rel) => mode(join(where.home, rel)))).toEqual(userConfigs.map(() => 0o600));
+        expect(mode(join(where.home, ".claude/skills/selfgraph/SKILL.md"))).toBe(0o666 & ~mask);
+        expect(umasked(mask, where, ["claude", "cursor", "vscode", "gemini", "codex", "--store", "kuzu"]).code).toBe(0);
+        for (const rel of [
+          ".mcp.json",
+          ".cursor/mcp.json",
+          ".vscode/mcp.json",
+          ".gemini/settings.json",
+          ".codex/config.toml",
+        ])
+          expect(mode(join(where.project, rel))).toBe(0o666 & ~mask);
+      },
+    );
+
+  for (const [form, value] of [
+    ["literal", "'''https://user:secret@example.com/v1'''"],
+    ["basic", '"""\nhttps://user:secret@example.com/v1"""'],
+  ])
+    it.skipIf(process.platform === "win32")(`warns for a kept credential in a multi-line ${form} TOML string`, () => {
+      const where = dirs();
+      const path = join(where.home, ".codex/config.toml");
+      mkdirSync(dirname(path));
+      const table = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\n';
+      writeFileSync(path, `${table}SELFGRAPH_LLM_BASE_URL = ${value}\n`);
+      chmodSync(path, 0o644);
+      const res = install(where, ["codex", "--global", "--namespace", "x"]);
+      expect(res.code).toBe(0);
+      expect(res.err[0]).toMatch(/^selfgraph: credential_file_readable: ~\/\.codex\/config\.toml holds/);
+      expect(readFileSync(path, "utf8")).toContain("user:secret@example.com");
+    });
+
+  for (const [agent, rel] of [
+    ["claude", ".claude.json"],
+    ["codex", ".codex/config.toml"],
+  ])
+    it.skipIf(process.platform === "win32")(
+      `warns when a kept credential is rewritten into ${rel} that others can read`,
+      () => {
+        const where = dirs();
+        const path = join(where.home, rel);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, "");
+        chmodSync(path, 0o644);
+        const warning = `selfgraph: credential_file_readable: ~/${rel} holds a credential and other users can read it; run chmod 600 ~/${rel}`;
+        expect(install(where, [agent, "--global", ...neo4j, "--auth", "neo4j:secret"]).err[0]).toBe(warning);
+        const res = install(where, [agent, "--global", ...neo4j, "--namespace", "x"]);
+        expect([res.code, res.out[0], res.err[0]]).toEqual([0, `${agent}: wrote ~/${rel}`, warning]);
+        expect(readFileSync(path, "utf8")).toContain("neo4j:secret");
+        expect(mode(path)).toBe(0o644);
+        const logged: string[] = [];
+        const previous = setLogger((message) => logged.push(message));
+        try {
+          const changes = planInstall([agent], {
+            user: true,
+            remove: false,
+            command: SERVER_COMMAND,
+            args: SERVER_ARGS,
+            settings: { llm_provider: "local", llm_model: "model", llm_api_key_env: "MY_KEY" },
+            cwd: where.project,
+            home: where.home,
+            existingOnly: true,
+          });
+          applyChanges(changes, false);
+        } finally {
+          setLogger(previous);
+        }
+        expect(`selfgraph: ${logged[0]}`).toBe(warning);
+        expect(install(where, [agent, "--global", "--remove"]).err).toEqual([""]);
+        expect(install(where, [agent, "--global", "--store", "kuzu", "--uri", "graph.kuzu"]).err).toEqual([""]);
+        expect(install(where, [agent, "--global", "--namespace", "y"]).err).toEqual([""]);
+      },
+    );
+
+  it.skipIf(process.platform === "win32")("warns when a credential goes into a config others can read", () => {
+    const where = dirs();
+    mkdirSync(join(where.home, ".codex"));
+    writeFileSync(join(where.home, ".claude.json"), "{}");
+    chmodSync(join(where.home, ".claude.json"), 0o644);
+    writeFileSync(join(where.home, ".codex/config.toml"), "");
+    chmodSync(join(where.home, ".codex/config.toml"), 0o600);
+    const res = install(where, ["claude", "codex", "--global", ...neo4j, "--auth", "neo4j:secret"]);
+    expect(res.code).toBe(0);
+    expect(res.err[0]).toBe(
+      "selfgraph: credential_file_readable: ~/.claude.json holds a credential and other users can read it; run chmod 600 ~/.claude.json",
+    );
+    expect(res.err[1]).toMatch(/^hint: A user config file that holds a credential can be read by other users/);
+    expect(res.err.length).toBe(3);
+    expect(res.err.join("\n")).not.toContain("secret");
+    expect(mode(join(where.home, ".claude.json"))).toBe(0o644);
+    expect(mode(join(where.home, ".codex/config.toml"))).toBe(0o600);
+    expect(install(where, ["claude", "--global", ...neo4j, "--namespace", "x"]).err[0]).toBe(res.err[0]);
+    expect(install(where, ["claude", "--global", "--remove", ...neo4j, "--auth", "neo4j:secret"]).err).toEqual([""]);
+    for (const text of ["", "  \n", '{"mcpServers": null}']) {
+      writeFileSync(join(where.home, ".claude.json"), text);
+      const removed = install(where, ["claude", "--global", "--remove"]);
+      expect([removed.code, removed.out[0], removed.err]).toEqual([0, "claude: unchanged ~/.claude.json", [""]]);
+      expect(readFileSync(join(where.home, ".claude.json"), "utf8")).toBe(text);
+    }
+  });
 
   for (const [rel, text, message] of [
     [".cursor/mcp.json", "{nope", "cannot update '.cursor/mcp.json': not valid JSON"],
