@@ -516,7 +516,8 @@ def plan_install(
                     _read(path.parent / key, shown) != value for key, value in (files or {}).items()
                 )
                 private = scope == "user" and rel != _SKILL
-                changes.append(Change(name, path, shown, new, changed, files, private, private and bool(secret) and not remove))
+                holds_secret = private and bool(secret) and not remove
+                changes.append(Change(name, path, shown, new, changed, files, private, holds_secret))
     return changes
 
 
