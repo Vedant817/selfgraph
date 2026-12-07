@@ -517,6 +517,7 @@ describe("built CLI against Kuzu", () => {
       [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
       [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
       [["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list"],
+      [["schema", "--bogus"], "unknown option '--bogus'", "schema", "bogus"],
       [["relation", "list", "extra"], "unexpected argument 'extra'", "relation list"],
       [["entity", "frobnicate"], `unknown command 'frobnicate'; choose from ${actions}`, "entity"],
       [["entity"], `missing command; choose from ${actions}`, "entity"],
@@ -528,6 +529,9 @@ describe("built CLI against Kuzu", () => {
         cliError("invalid_argument", message, `selfgraph ${command}`, field),
       ]);
     }
+    expect(cli([...kuzu, "entity", "list", "--store"]).err).toBe(
+      cliError("invalid_setting", "expected one argument", "selfgraph entity list", "store"),
+    );
     expect(cli(["--help"])).toMatchObject({ code: 0, err: "" });
     expect(cli(["entity", "create", "--help"])).toMatchObject({ code: 0, err: "" });
     expect(cli(["--version"])).toMatchObject({ code: 0, err: "" });

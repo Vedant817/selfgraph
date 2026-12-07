@@ -1086,7 +1086,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     mt = sub.add_parser("maintenance", help="decay (score relevance), prune, or deduplicate relations")
-    mta = mt.add_subparsers(dest="action", required=True)
+    mta = mt.add_subparsers(dest="maintenance_action", required=True)
     md = mta.add_parser(
         "decay", help="score every entity and relation by recency and frequency; prints them unless --apply"
     )

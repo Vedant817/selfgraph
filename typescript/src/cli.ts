@@ -1899,6 +1899,59 @@ function flagField(flag: string | undefined): string {
   return (flag ?? "").replace(/^-+/, "").replaceAll("-", "_");
 }
 
+/**
+ * The error for a flag given without a value, coded invalid_setting for a setting flag, as in the Python CLI.
+ *
+ * @param flag (string | undefined): the long flag.
+ * @return (ValidationError): the error.
+ */
+function missingValue(flag: string | undefined): ValidationError {
+  const setting = flag !== undefined && SETTING_CHOICES.has(flag);
+  return new ValidationError("expected one argument", {
+    ...(setting ? { code: "invalid_setting" as const } : {}),
+    field: flagField(flag),
+  });
+}
+
+/**
+ * The subcommands typed in some arguments, skipping each flag and the value it takes, as argparse reads them.
+ *
+ * @param root (AnyCommand): the command the arguments start at.
+ * @param args (readonly string[]): the arguments.
+ * @return (string[]): the subcommand words, such as ["entity", "list"].
+ */
+function pathBefore(root: AnyCommand, args: readonly string[]): string[] {
+  const names: string[] = [];
+  let cur = root;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (/^-./.test(arg)) {
+      let found: Option | undefined;
+      for (let c: AnyCommand | null = cur; c !== null && found === undefined; c = c.parent) {
+        found = c.options.find((option) => option.long === arg || option.short === arg);
+      }
+      if (found?.required) i++;
+      continue;
+    }
+    const sub = cur.commands.find((c) => c.name() === arg || c.aliases().includes(arg));
+    if (sub === undefined) break;
+    names.push(arg);
+    cur = sub;
+  }
+  return names;
+}
+
+/**
+ * Whether a command needs one of its subcommands, because it has no action of its own.
+ *
+ * @param cmd (AnyCommand): the command.
+ * @return (boolean): true for a group such as entity, false for schema or a leaf.
+ */
+function needsSubcommand(cmd: AnyCommand): boolean {
+  return cmd.commands.length > 0 && !(cmd as unknown as { _actionHandler: unknown })._actionHandler;
+}
+
 const FLAG_LIKE = /^-(?!\d+$|\d*\.\d+$)[^ ]+$/;
 
 /**
@@ -1936,9 +1989,10 @@ function commandError(cmd: AnyCommand, name: string | undefined): ValidationErro
  * @param cmd (AnyCommand): the command that failed to parse.
  * @param err (CommanderError): commander's error.
  * @param words (string[]): the command path, extended in place to the subcommand an unknown flag came before.
+ * @param argv (readonly string[]): the arguments, to find the subcommand typed before a bad root flag.
  * @return (Error): the coded error, or commander's own error for help and version.
  */
-function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Error {
+function usageError(cmd: AnyCommand, err: CommanderError, words: string[], argv: readonly string[]): Error {
   switch (err.code) {
     case "commander.unknownOption": {
       let leaf = cmd;
@@ -1949,7 +2003,7 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Erro
         words.push(token);
         leaf = sub;
       }
-      if (leaf.commands.length > 0) return commandError(leaf, undefined);
+      if (needsSubcommand(leaf)) return commandError(leaf, undefined);
       const missing = leaf === cmd ? missingNames(cmd) : [];
       if (missing.length > 0) return new ValidationError(`the following arguments are required: ${missing.join(", ")}`);
       const flag = (/^error: unknown option '(.*)'$/m.exec(err.message)?.[1] ?? "").split("=")[0]!;
@@ -1973,7 +2027,8 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Erro
       return new ValidationError(`the following arguments are required: ${missingNames(cmd).join(", ")}`);
     case "commander.optionMissingArgument": {
       const long = /option '(.*?)' argument missing/.exec(err.message)?.[1]?.match(/--[\w-]+/)?.[0];
-      return new ValidationError("expected one argument", { field: flagField(long) });
+      if (cmd.parent === null) words.push(...pathBefore(cmd, argv.slice(0, argv.length - 1)));
+      return missingValue(long);
     }
     case "commander.helpDisplayed":
     case "commander.version":
@@ -1992,16 +2047,26 @@ function usageError(cmd: AnyCommand, err: CommanderError, words: string[]): Erro
  */
 function prepare(cmd: AnyCommand, words: string[], argv: readonly string[]): void {
   cmd.exitOverride((err) => {
-    throw usageError(cmd, err, words);
+    throw usageError(cmd, err, words, argv);
   });
   for (const option of cmd.options) {
     if (!option.required || option.variadic) continue;
     const parse = option.parseArg;
     option.argParser((value: string, previous: unknown) => {
-      if (FLAG_LIKE.test(value) && !argv.includes(`${option.long}=${value}`)) {
-        throw new ValidationError("expected one argument", { field: flagField(option.long) });
+      try {
+        if (FLAG_LIKE.test(value) && !argv.includes(`${option.long}=${value}`)) throw missingValue(option.long);
+        return parse === undefined ? value : parse(value, previous);
+      } catch (exc) {
+        if (cmd.parent === null) {
+          const at = argv.findIndex(
+            (arg, i) =>
+              arg === `${option.long}=${value}` ||
+              ((option.long === arg || option.short === arg) && argv[i + 1] === value),
+          );
+          words.push(...pathBefore(cmd, argv.slice(0, at)));
+        }
+        throw exc;
       }
-      return parse === undefined ? value : parse(value, previous);
     });
   }
   cmd.configureOutput({ writeErr: () => {}, outputError: () => {} });

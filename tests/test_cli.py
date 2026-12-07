@@ -663,6 +663,12 @@ ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unme
         (["--bogus=1", "entity", "list"], "unknown option '--bogus'", "entity list", "bogus"),
         (["relation", "list", "extra"], "unexpected argument 'extra'", "relation list", None),
         (["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list", None),
+        (
+            ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
+            "unknown option '--bogus'",
+            "maintenance migrate-attributes",
+            "bogus",
+        ),
         (["entity", "frobnicate"], f"unknown command 'frobnicate'; choose from {ENTITY_ACTIONS}", "entity", None),
         (["entity"], f"missing command; choose from {ENTITY_ACTIONS}", "entity", None),
     ],
