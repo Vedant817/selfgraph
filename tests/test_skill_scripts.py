@@ -44,7 +44,7 @@ def test_runs_the_selfgraph_command_on_path(tmp_path):
     assert (result.returncode, result.stdout) == (0, "command readiness --store kuzu --uri g.kuzu\n")
 
 
-@pytest.mark.parametrize("rel", [".venv/bin/selfgraph", ".venv/Scripts/selfgraph"])
+@pytest.mark.parametrize("rel", [".venv/bin/selfgraph", ".venv/Scripts/selfgraph", ".venv/Scripts/selfgraph.exe"])
 def test_uses_a_project_venv_that_is_not_active(tmp_path, rel):
     stub(tmp_path / "work" / rel, 'echo "venv $*"')
     result = run(tmp_path, "--namespace", "n")
