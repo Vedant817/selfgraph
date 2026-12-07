@@ -2594,11 +2594,11 @@ export function answerability(
 }
 
 /**
- * Read the namespace and judge whether it holds what a question asks about; see answerability.
+ * Read the namespace and judge whether it holds what a question asks about; see answerability. A store with a seedCandidates read is judged, when asOf is null, over the entities the question names and those within depth hops of them, and the report has truncated set to true.
  *
+ * @param graph (GraphAccess): the graph, for its schema.
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
- * @param schema (ParsedSchema | null): the graph's schema.
  * @param question (string): the question.
  * @param terms (string[] | null): the terms to check, or null to take them from the question.
  * @param asOf (AsOf | null): judge the graph as it stood at this time, or null for now.
@@ -2606,19 +2606,31 @@ export function answerability(
  * @return (AnswerabilityReport): the coverage of each term, the connectivity, and the verdict.
  */
 export async function checkAnswerable(
+  graph: GraphAccess,
   store: GraphPrimitives,
   ns: string,
-  schema: ParsedSchema | null,
   question: string,
   terms: string[] | null,
   asOf: ops.AsOf | null,
   depth: number,
 ): Promise<AnswerabilityReport> {
-  let entities = await scanEntities(store, ns);
-  let relations: Relation[];
+  const seeded = asOf === null && store.seedCandidates !== undefined;
+  let entities: Entity[];
+  let relations: Relation[] = [];
+  if (seeded) {
+    const [found] = await seed(graph, store, ns, [question, ...(terms ?? [])].join(" "), MAX_POOL, "bm25", null, null);
+    const seedIds = found.map(([e]) => e.id);
+    const [dist, walked] = await traverse(store, ns, seedIds, "bfs", depth, MAX_POOL, MAX_POOL);
+    relations = walked;
+    const known = new Map(found.map(([e]) => [e.id, e]));
+    await load(store, ns, known, dist.keys());
+    entities = [...dist.keys()].flatMap((eid) => known.get(eid) ?? []);
+  } else {
+    entities = await scanEntities(store, ns);
+  }
   let preferences: Preference[];
   if (asOf === null) {
-    relations = await scanRelations(store, ns);
+    if (!seeded) relations = await scanRelations(store, ns);
     preferences = await ops.scan((skip, limit) => ops.listPreferences(store, ns, { skip, limit }));
   } else {
     relations = await ops.relationsAsOf(store, ns, asOf, {});
@@ -2628,5 +2640,7 @@ export async function checkAnswerable(
   }
   const keys = [...entities, ...relations].flatMap((item) => Object.keys(item.properties));
   keys.push(...preferences.map((p) => p.key));
-  return answerability(question, terms, entities, relations, keys, schema, depth);
+  const report = answerability(question, terms, entities, relations, keys, graph.schema, depth);
+  if (seeded) report.truncated = true;
+  return report;
 }

@@ -134,6 +134,14 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(result).toEqual(py("pg_store", "-", "-"));
     expect(result.keys).toEqual({ company: ["", "acme", "ACME Corp", "100%"], person: ["12"], project: [PROJECT_ID] });
     expect(result.found).toEqual(["company:%41%43%4d%45%20%43orp", "company:%43hlo%c3%a9", "company:100%25"]);
+    const [asked, termed, past] = result.answerable as Array<Record<string, unknown>>;
+    expect([asked!.verdict, asked!.truncated, termed!.verdict, termed!.truncated, past!.code]).toEqual([
+      "answerable",
+      true,
+      "partial",
+      true,
+      "unsupported_read",
+    ]);
     expect(result.neighbors).toEqual([
       true,
       ["company:%41%43%4d%45%20%43orp", "company:acme"],

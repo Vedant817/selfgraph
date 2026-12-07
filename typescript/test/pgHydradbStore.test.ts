@@ -211,6 +211,21 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     expect((await g.retrieve("who works at Globex")).context).toContain("GRAPH | Dana Wu -[WORKS_AT]-> Globex");
   });
 
+  it("check answerable judges the rows a question names and their walk", async () => {
+    const g = open();
+    const report = await g.checkAnswerable("does Ann Lee work at Acme");
+    expect(report.verdict).toBe("answerable");
+    expect(report.terms.find((t) => t.term === "acme")!.matches).toEqual(["company:acme"]);
+    expect(report.truncated).toBe(true);
+    const terms = ["Bob Stone", "Graph Engine"];
+    const near = await g.checkAnswerable("Bob and the engine", { terms, depth: 1 });
+    expect([near.verdict, near.connected, near.truncated]).toEqual(["uncertain", false, true]);
+    expect((await g.checkAnswerable("Bob and the engine", { terms, depth: 2 })).connected).toBe(true);
+    expect(await codeOf(() => g.checkAnswerable("does Ann Lee work at Acme", { as_of: "2024-01-01" }))).toBe(
+      "unsupported_read",
+    );
+  });
+
   it("writes and full scans are refused with a code", async () => {
     const g = open();
     expect(await codeOf(() => g.entities.create("Eve", "Person"))).toBe("read_only_store");

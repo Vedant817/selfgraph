@@ -88,6 +88,18 @@ def test_a_row_the_application_writes_shows_up_on_the_next_read(work):
     assert "GRAPH | Dana Wu -[WORKS_AT]-> Globex" in run(g.retrieve("who works at Globex")).context
 
 
+def test_check_answerable_judges_the_rows_a_question_names_and_their_walk(work):
+    g = _graph(work)
+    report = run(g.check_answerable("does Ann Lee work at Acme"))
+    assert report.verdict == "answerable"
+    assert {t.term: t.matches for t in report.terms}["acme"] == ["company:acme"]
+    assert report.model_dump()["truncated"] is True
+    near = run(g.check_answerable("Bob and the engine", terms=["Bob Stone", "Graph Engine"], depth=1))
+    assert (near.verdict, near.connected, near.truncated) == ("uncertain", False, True)
+    assert run(g.check_answerable("Bob and the engine", terms=["Bob Stone", "Graph Engine"], depth=2)).connected
+    assert _code(lambda: g.check_answerable("does Ann Lee work at Acme", as_of="2024-01-01")) == "unsupported_read"
+
+
 def test_writes_and_full_scans_are_refused_with_a_code(work):
     g = _graph(work)
     assert _code(lambda: g.entities.create("Eve", "Person")) == "read_only_store"

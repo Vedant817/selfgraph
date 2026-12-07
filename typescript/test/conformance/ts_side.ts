@@ -2751,7 +2751,7 @@ async function pgReady(vertices = PG_VERTICES): Promise<{ store: PgHydraDBStore;
 /**
  * Drive the postgres store over a fake pool and report what both SDKs must agree on.
  *
- * @return (Promise<object>): error mapping and redaction, key parsing, ids of escaped keys, the seed-term cap, partial reads, readiness, and the schema draft.
+ * @return (Promise<object>): error mapping and redaction, key parsing, ids of escaped keys, the seed-term cap, partial reads, the seeded answerability check, readiness, and the schema draft.
  */
 export async function pgStore(): Promise<object> {
   const errors: unknown[] = [];
@@ -2792,6 +2792,11 @@ export async function pgStore(): Promise<object> {
   const seeded = patterns.slice();
   const found = (await store.seedCandidates("default", ["chlo", "corp", "hundred"])).map((p) => p.id as string).sort();
   const near = await graph.neighbors("person:1");
+  const answerable = [
+    await graph.checkAnswerable("does Ann Lee work at Acme"),
+    await graph.checkAnswerable("x", { terms: ["Ann Lee", "Hundred", "Zed"], depth: 1 }),
+    await errorOf(() => graph.checkAnswerable("does Ann Lee work at Acme", { as_of: "2024-01-01" })),
+  ];
   const readiness = await graph.readiness();
   const duplicate = (await pgReady([...PG_VERTICES, { ...PG_VERTICES[0], label: "persons" }])).store;
   return {
@@ -2801,6 +2806,7 @@ export async function pgStore(): Promise<object> {
     found,
     seed_patterns: seeded,
     neighbors: [near.truncated, near.neighbors.map((n) => n.entity.id).sort(), near.relations.map((r) => r.id).sort()],
+    answerable: toJsonable(answerable),
     relation: toJsonable(await graph.relations.get("relation:works_at:10")),
     readiness: { ready: readiness.ready, reachable: readiness.reachable, error: readiness.error, lint: readiness.lint },
     draft: toJsonable(await store.draftSchema()),

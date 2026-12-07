@@ -2303,7 +2303,7 @@ async def pg_store():
     """Drive the postgres store over a fake pool and report what both SDKs must agree on.
 
     @return (dict): error mapping and redaction, key parsing, ids of escaped keys, the seed-term cap, partial reads,
-        readiness, and the schema draft.
+        the seeded answerability check, readiness, and the schema draft.
     """
     errors = []
     for ready in (False, True):
@@ -2337,6 +2337,11 @@ async def pg_store():
     seeded = store._pool.patterns[:]
     found = sorted(p["id"] for p in await store.seed_candidates("default", ["chlo", "corp", "hundred"]))
     near = await graph.neighbors("person:1")
+    answerable = [
+        await graph.check_answerable("does Ann Lee work at Acme"),
+        await graph.check_answerable("x", terms=["Ann Lee", "Hundred", "Zed"], depth=1),
+        await error_of(graph.check_answerable("does Ann Lee work at Acme", as_of="2024-01-01")),
+    ]
     readiness = await graph.readiness()
     duplicate = await _pg_ready([*PG_VERTICES, {**PG_VERTICES[0], "label": "persons"}])
     return {
@@ -2350,6 +2355,7 @@ async def pg_store():
             sorted([n.entity.id for n in near.neighbors]),
             sorted(r.id for r in near.relations),
         ],
+        "answerable": to_jsonable(answerable),
         "relation": to_jsonable(await graph.relations.get("relation:works_at:10")),
         "readiness": readiness.model_dump(include={"ready", "reachable", "error", "lint"}),
         "draft": to_jsonable(await store.draft_schema()),
