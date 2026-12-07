@@ -269,7 +269,54 @@ async function resolveModel(
   if (provider === "openai" && config.base_url != null && typeof instance.chat === "function") {
     return instance.chat(modelId);
   }
-  return instance(modelId);
+  return provider === "anthropic" ? withoutRejectedParams(instance(modelId), modelId) : instance(modelId);
+}
+
+type AnthropicCapabilities = { rejectsSamplingParameters: boolean; rejectsForcedToolUse: boolean };
+
+type ModelWarning = { type: string; feature?: string };
+
+/**
+ * Wrap an Anthropic model so that it is not sent what it rejects: no temperature when it takes no sampling parameters, and no warning when the provider sends a forced tool call as "auto", the only tool choice such a model takes.
+ *
+ * @param model (unknown): the AI SDK language model.
+ * @param modelId (string): the Anthropic model id.
+ * @return (Promise<unknown>): the wrapped model, or the same model when it rejects neither or this AI SDK has no capability table.
+ */
+async function withoutRejectedParams(model: unknown, modelId: string): Promise<unknown> {
+  let capabilities: AnthropicCapabilities;
+  let wrapLanguageModel: (options: { model: unknown; middleware: object }) => unknown;
+  try {
+    const internal = await loadOptional<{ getModelCapabilities?: (id: string) => AnthropicCapabilities }>(
+      "@ai-sdk/anthropic/internal",
+      "",
+      SetupError,
+    );
+    const ai = await loadOptional<{ wrapLanguageModel?: typeof wrapLanguageModel }>("ai", "", SetupError);
+    if (typeof internal.getModelCapabilities !== "function" || typeof ai.wrapLanguageModel !== "function") return model;
+    capabilities = internal.getModelCapabilities(modelId);
+    wrapLanguageModel = ai.wrapLanguageModel;
+  } catch {
+    return model;
+  }
+  const { rejectsSamplingParameters, rejectsForcedToolUse } = capabilities;
+  if (!rejectsSamplingParameters && !rejectsForcedToolUse) return model;
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      transformParams: async ({ params }: { params: Record<string, unknown> }) => {
+        if (!rejectsSamplingParameters) return params;
+        const { temperature: _, ...rest } = params;
+        return rest;
+      },
+      wrapGenerate: async ({ doGenerate }: { doGenerate: () => Promise<{ warnings?: ModelWarning[] }> }) => {
+        const result = await doGenerate();
+        if (!rejectsForcedToolUse || result.warnings === undefined) return result;
+        const kept = result.warnings.filter((w) => !(w.type === "unsupported" && w.feature === "toolChoice"));
+        return { ...result, warnings: kept };
+      },
+    },
+  });
 }
 
 class AISDKClient implements LLMClient {

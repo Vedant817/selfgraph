@@ -1,5 +1,7 @@
 import asyncio
 import errno
+import json
+import logging
 import re
 from dataclasses import replace
 from functools import partial
@@ -12,7 +14,7 @@ from selfgraph._ops import _require_text
 from selfgraph.errors import error_reason, surface_hint
 from selfgraph.extraction import chunking
 from selfgraph.extraction.chunking import _chunk_by_chars, chunk_text, count_tokens
-from selfgraph.extraction.extractor import LLMExtractor, _EntitiesOut, _EntityOut
+from selfgraph.extraction.extractor import LLMExtractor, _EntitiesOut, _EntityOut, _RelationsOut
 from selfgraph.llm.base import _fatal, _require_provider, _sends_temperature, resolve_llm, summarize_error
 from selfgraph.models import ParsedDocument
 from selfgraph.runtime import GraphSettings, _build_llm, check_settings, settings_from_env
@@ -481,3 +483,47 @@ def test_reply_quoting_invalid_api_key_is_not_an_auth_failure(wrapped):
         "LLM authentication failed for provider openai: check the API key, set by "
         "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
     )
+
+
+def _fake_anthropic(monkeypatch, reply: dict) -> tuple[list[dict], list[str]]:
+    pytest.importorskip("instructor")
+    httpx = pytest.importorskip("httpx")
+    http_handler = pytest.importorskip("litellm.llms.custom_httpx.http_handler")
+    common_utils = pytest.importorskip("litellm.llms.anthropic.common_utils")
+    if not hasattr(common_utils.AnthropicModelInfo, "forced_tool_use_unsupported"):
+        pytest.skip("this litellm has no forced tool use flag")
+    sent, warnings = [], []
+
+    async def post(self, url, data=None, **kwargs):
+        body = json.loads(data) if data is not None else kwargs["json"]
+        sent.append(body)
+        content = [{"type": "tool_use", "id": "t1", "name": body["tools"][0]["name"], "input": reply}]
+        usage = {"input_tokens": 1, "output_tokens": 1}
+        message = {"id": "m1", "type": "message", "role": "assistant", "model": body["model"], "content": content}
+        message |= {"stop_reason": "tool_use", "usage": usage}
+        return httpx.Response(200, json=message, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(http_handler.AsyncHTTPHandler, "post", post)
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = lambda record: warnings.append(record.getMessage())
+    logger = logging.getLogger("LiteLLM")
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, handler])
+    return sent, warnings
+
+
+def test_models_that_reject_a_forced_tool_get_auto_tool_choice_without_a_litellm_warning(monkeypatch):
+    relation = {"from_entity": "Soham", "type": "KNOWS", "to_entity": "Vyom", "properties": {"since": "2020"}}
+    sent, warnings = _fake_anthropic(monkeypatch, {"relations": [relation]})
+    for model in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-4-5"):
+        llm = resolve_llm(LLMConfig(provider="anthropic", model=model, api_key="sk-test", max_retries=0))
+        out = run(llm.generate(system="s", user="u", output=_RelationsOut))
+        assert [r.model_dump(exclude={"type", "event_time"}) for r in out.relations] == [
+            {"from_entity": "Soham", "to_entity": "Vyom", "properties": {"since": "2020"}}
+        ]
+    assert [w for w in warnings if "tool_choice" in w] == []
+    assert [body["tool_choice"] for body in sent] == [
+        {"type": "auto"},
+        {"type": "auto"},
+        {"type": "tool", "name": "RelationsOut"},
+    ]

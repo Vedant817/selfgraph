@@ -166,7 +166,9 @@ The API key comes from one of:
 | `concurrency` | 4 chunks at once, each running four calls. | `--llm-concurrency` |
 
 The CLI options also read their `SELFGRAPH_*` variables. Gemini models extract in
-JSON mode and are sent no `temperature`.
+JSON mode and are sent no `temperature`. Models that reject a forced tool call, such
+as `claude-sonnet-5-5`, are sent `tool_choice` `auto` in place of a forced tool, and
+models that take no sampling parameters are sent no `temperature`.
 
 The config is checked when it is built. These raise `ValidationError`:
 

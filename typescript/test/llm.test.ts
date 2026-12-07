@@ -5,7 +5,13 @@ import { MockLanguageModelV4 } from "ai/test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { loadTokenizer } from "../src/chunking.js";
-import { assembleExtraction, LLMExtractor, type RawEntity } from "../src/extraction/extractor.js";
+import {
+  assembleExtraction,
+  EntitiesOut,
+  LLMExtractor,
+  type RawEntity,
+  RelationsOut,
+} from "../src/extraction/extractor.js";
 import { render } from "../src/extraction/prompts.js";
 import * as idsModule from "../src/ids.js";
 import {
@@ -1353,6 +1359,39 @@ it("issue 362 drops only bad extracted alias", async () => {
       "entity alias cannot contain",
     );
   }
+});
+
+it("sends Anthropic models no parameter they reject, so the AI SDK logs no warning per call", async () => {
+  const warnings: unknown[] = [];
+  const bodies: Record<string, unknown>[] = [];
+  vi.stubGlobal("AI_SDK_LOG_WARNINGS", (options: { warnings: unknown[] }) => warnings.push(...options.warnings));
+  vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { model: string; tools?: { name: string }[] };
+    bodies.push(body);
+    const reply = body.tools ? REPLIES.relations : REPLIES.entities;
+    const content = body.tools
+      ? [{ type: "tool_use", id: "t1", name: body.tools[0]!.name, input: reply }]
+      : [{ type: "text", text: JSON.stringify(reply) }];
+    const message = { id: "m1", type: "message", role: "assistant", model: body.model, content };
+    const usage = { input_tokens: 1, output_tokens: 1 };
+    return Response.json({ ...message, stop_reason: body.tools ? "tool_use" : "end_turn", usage });
+  });
+  try {
+    for (const model of ["claude-sonnet-5-5", "claude-sonnet-4-5"]) {
+      const llm = buildLlmClient({ provider: "anthropic", model, api_key: "sk-test", max_retries: 0 });
+      await llm.generate({ system: "s", user: "u", output: RelationsOut });
+      await llm.generate({ system: "s", user: "u", output: EntitiesOut });
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(warnings).toEqual([]);
+  expect(bodies.map((body) => [body.tool_choice, "temperature" in body])).toEqual([
+    [{ type: "auto", disable_parallel_tool_use: true }, false],
+    [undefined, false],
+    [{ type: "any", disable_parallel_tool_use: true }, true],
+    [undefined, true],
+  ]);
 });
 
 it("issue 363 discards out of range extracted time", async () => {
