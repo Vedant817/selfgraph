@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Driver } from "neo4j-driver";
 import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
-import { exitCodeFor, kv } from "../../src/cli.js";
+import { main as cliMain, exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
 import { checkRoots, limitsOf, walk } from "../../src/code/files.js";
 import { ignored, parseRules } from "../../src/code/ignore.js";
@@ -2002,6 +2002,69 @@ export function exitCodes(): Array<[string, number]> {
   return Object.keys(HINTS)
     .sort()
     .map((code) => [code, exitCodeFor(new SelfGraphError("", { code: code as keyof typeof HINTS }))]);
+}
+
+export const CLI_USAGE_ARGV: string[][] = [
+  ["relation", "list", "--from-entity", "person:ann"],
+  ["entity", "list", "--limt", "5"],
+  ["--bogus", "entity", "list"],
+  ["entity", "create"],
+  ["entity", "create", "--name", "Ann"],
+  ["entity", "get", "--bogus"],
+  ["relation", "certify"],
+  ["relation", "create", "a"],
+  ["path", "a"],
+  ["check-answerable"],
+  ["check-citations"],
+  ["code", "index"],
+  ["entity", "list", "--limit"],
+  ["entity", "list", "--limit", "abc"],
+  ["entity", "create", "--name", "--type", "T"],
+  ["entity", "list", "--name=-x", "--limit=-x"],
+  ["entity", "list", "--limit", "-1x"],
+  ["relation", "list", "--", "extra"],
+  ["maintenance", "migrate-attributes", "Person", "drop", "--bogus"],
+  ["maintenance", "migrate-attributes", "Person", "drop", "extra"],
+  ["entity", "list", "--store"],
+  ["entity", "list", "--store", "bogus"],
+  ["entity", "list", "--schema-mode", "--limit", "1"],
+  ["schema", "--bogus"],
+  ["--bogus", "entity", "create", "--name", "A"],
+  ["--bogus", "relation", "certify", "--by", "me"],
+  ["relation", "list", "extra"],
+  ["entity", "get", "a", "b"],
+  ["entity", "frobnicate"],
+  ["frobnicate"],
+  ["entity"],
+  [],
+  ["schema", "frobnicate"],
+  ["--bogus", "frobnicate"],
+];
+
+/**
+ * Run each bad command line through the CLI, so both SDKs compare the exit code and the error lines.
+ *
+ * @return (Promise<Array<[string[], number, string[]]>>): [argv, exit code, stderr without the docs links] per command line.
+ */
+export async function cliUsageErrors(): Promise<Array<[string[], number, string[]]>> {
+  const results: Array<[string[], number, string[]]> = [];
+  const write = process.stderr.write;
+  for (const argv of CLI_USAGE_ARGV) {
+    let err = "";
+    process.stderr.write = ((chunk: string) => {
+      err += chunk;
+      return true;
+    }) as typeof process.stderr.write;
+    let code: number;
+    try {
+      code = await cliMain(argv);
+    } finally {
+      process.stderr.write = write;
+    }
+    const lines = err.split("\n").filter((line) => line !== "");
+    results.push([argv, code, lines.filter((line) => !line.startsWith("docs: ") && !line.startsWith("agent guide: "))]);
+  }
+  return results;
 }
 
 /**

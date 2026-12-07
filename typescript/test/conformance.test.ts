@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ids, KuzuStore, type Readiness, SelfGraph } from "../src/index.js";
 import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
 import {
+  cliUsageErrors,
   codeFacts,
   codeHooks,
   codeIgnore,
@@ -232,6 +233,19 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
 
   it("gives every error code the same CLI exit code in both languages", () => {
     expect(exitCodes()).toEqual(py("exit_codes", "-", "-"));
+  });
+
+  it("reports an unknown flag, a missing argument, or an unknown command with the same CLI error in both languages", async () => {
+    const result = await cliUsageErrors();
+    expect(result).toEqual(py("cli_usage_errors", "-", "-"));
+    expect(result[0]).toEqual([
+      ["relation", "list", "--from-entity", "person:ann"],
+      2,
+      expect.arrayContaining([
+        "error[invalid_argument]: unknown option '--from-entity'",
+        "command: selfgraph relation list",
+      ]),
+    ]);
   });
 
   it.skipIf(!live.get("kuzu"))("rejects a multi-statement run_cypher identically in both languages", async () => {
