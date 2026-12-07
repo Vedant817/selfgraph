@@ -30,6 +30,28 @@ Build a new store for each `SelfGraph` ([errors](errors.md#messages)). In
 TypeScript, an unclosed graph on a server store keeps the Node process alive
 ([differences](typescript.md#differences)).
 
+## Kuzu is archived upstream
+
+The Kuzu project ([kuzudb/kuzu](https://github.com/kuzudb/kuzu)) is archived on
+GitHub. Its last release is 0.11.3, from 10 October 2025. This has these effects:
+
+- Kuzu gets no more fixes from upstream.
+- The Python SDK works only with kuzu 0.11.3. With an older kuzu, the first
+  insert fails with `function JSON is not defined`. The TypeScript SDK is
+  tested with kuzu 0.11.3.
+- SelfGraph still supports `KuzuStore`, and CI still runs the test suites on
+  it. Kuzu is also the default store of `SelfGraph.connect`, `from_env`, the
+  CLI, and the MCP server when you set no store and no URI
+  ([from settings](#from-settings)).
+
+Use Kuzu for tests, demos, and local work. For data that you must keep for a
+long time, use a server store: `Neo4jStore`, `CypherStore` with Memgraph,
+`FalkorDBStore`, or `HydraDBStore`. `PgHydraDBStore` is read-only, so it cannot
+hold a graph that SelfGraph writes.
+
+The embedded default after Kuzu is an open decision. SelfGraph has no
+replacement for Kuzu yet.
+
 ## Store options
 
 **Bolt stores** take `auth` as any of:
@@ -106,7 +128,7 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 
 | Setting | Rules |
 |---------|-------|
-| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), or `kuzu`. Unset: embedded Kuzu at `~/.selfgraph/default.kuzu` when there is no URI (needs the `kuzu` extra), and HydraDB when there is one. |
+| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), or `kuzu`. Unset: embedded Kuzu at `~/.selfgraph/default.kuzu` when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
 | `uri` | Kuzu: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
