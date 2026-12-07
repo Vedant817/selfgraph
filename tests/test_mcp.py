@@ -692,6 +692,83 @@ def test_graph_diff_tool_pages_by_default(server):
     assert len(rest.structured_content["entities_created"]) == 5 and rest.structured_content["next_cursor"] is None
 
 
+def _people_at_missing_companies(count, prefix="p"):
+    """Facts with count people, each working at a company the facts do not hold.
+
+    @param count (int): the number of people.
+    @param prefix (str): the start of each name.
+    @return (dict): the facts.
+    """
+    people = [{"type": "Person", "name": f"{prefix}{i}"} for i in range(count)]
+    works = [
+        {"from_entity": f"person:{prefix}{i}", "type": "WORKS_AT", "to_entity": f"company:{prefix}-c{i}"}
+        for i in range(count)
+    ]
+    return {"entities": people, "relations": works}
+
+
+@needs_mcp
+def test_insert_tools_send_one_page_of_each_list_with_counts(server):
+    small = run(server.call_tool("insert_facts", {"facts": AB_FACTS})).structured_content
+    assert (small["counts"], small["truncated"]) == (
+        {"entities": 2, "relations": 1, "preferences": 0, "decisions": 0, "warnings": 0, "merges": 0},
+        False,
+    )
+    assert [e["id"] for e in small["entities"]] == ["t:a", "t:b"]
+    assert [r["id"] for r in small["relations"]] == ["relation:ab"]
+    count = srv.DEFAULT_PAGE_LIMIT + 5
+    hinted = None
+    for tool in ("insert_facts", "upsert_facts"):
+        facts = _people_at_missing_companies(count, tool)
+        args = {"facts": facts, "placeholders": True}
+        lean = run(server.call_tool(tool, args))
+        assert json.loads(lean.content[0].text) == lean.structured_content
+        lean = lean.structured_content
+        hinted = lean.get("warning_hints", hinted)
+        full = run(server.call_tool(tool, {**args, "full_result": True})).structured_content
+        assert "counts" not in full and "truncated" not in full
+        assert lean["truncated"] is True
+        for key in ("entities", "relations"):
+            assert lean["counts"][key] == len(full[key]) >= count
+            assert [r["id"] for r in lean[key]] == [r["id"] for r in full[key][: srv.DEFAULT_PAGE_LIMIT]]
+        assert lean["counts"]["warnings"] == count and len(lean["warnings"]) == srv.DEFAULT_PAGE_LIMIT
+        assert {w["code"] for w in lean["warnings"]} == {"placeholder_created"}
+    assert hinted == {"placeholder_created": WARNING_HINTS["placeholder_created"]}
+
+
+@needs_mcp
+def test_insert_text_cuts_the_source_diff_and_counts_it(server):
+    facts = _people_at_missing_companies(srv.DEFAULT_PAGE_LIMIT + 5)
+    run(server.call_tool("insert_facts", {"facts": facts, "placeholders": True}))
+    added = run(server.call_tool("insert_text", {"text": "staff list", "source_id": "staff", "facts": facts}))
+    assert added.structured_content["counts"]["relations"] == srv.DEFAULT_PAGE_LIMIT + 5
+    args = {"text": "nobody", "source_id": "staff", "replace_source": True, "facts": {"entities": []}}
+    replaced = run(server.call_tool("insert_text", args)).structured_content
+    assert replaced["counts"]["source_diff"] == {"kept": 0, "added": 0, "retired": srv.DEFAULT_PAGE_LIMIT + 5}
+    assert len(replaced["source_diff"]["retired"]) == srv.DEFAULT_PAGE_LIMIT and replaced["truncated"] is True
+
+
+def test_insert_reply_keeps_one_warning_of_each_code():
+    page = srv.DEFAULT_PAGE_LIMIT
+    warnings = [{"code": "a", "message": str(i)} for i in range(page + 10)] + [{"code": "b", "message": "last"}]
+    kept = srv.bounded_insert(
+        {
+            "entities": [],
+            "relations": [],
+            "preferences": [],
+            "decisions": [],
+            "warnings": warnings,
+            "merges": [],
+            "source_diff": None,
+        }
+    )
+    assert [w["message"] for w in kept["warnings"]] == [str(i) for i in range(page - 1)] + ["last"]
+    assert (kept["counts"]["warnings"], kept["truncated"]) == (page + 11, True)
+    many = [{"code": f"c{i}", "message": ""} for i in range(page + 3)]
+    assert len(srv.bounded_insert({**kept, "warnings": many, "source_diff": None})["warnings"]) == page + 3
+    assert srv.bounded_insert({**kept, "warnings": warnings}, full_result=True)["warnings"] == warnings
+
+
 def test_proto_keys_are_rejected_by_mcp():
     with mcp_session(namespace="proto_mcp"):
         for fields in [{"properties": {"__proto__": "x"}}, {"external_ids": {"__proto__": "x"}}]:

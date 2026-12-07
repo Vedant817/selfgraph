@@ -97,7 +97,7 @@ import {
 } from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
 import { modelShorthand } from "../../src/llm/index.js";
-import { callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
+import { boundedInsert, callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -2633,6 +2633,28 @@ async function mcpArgumentErrors(): Promise<(object | string)[]> {
   return errors;
 }
 
+/**
+ * Cut insert results the way both MCP servers do before they send them.
+ *
+ * @return (Record<string, unknown>[]): the sent result for a small result, a long one, and a long one with full_result.
+ */
+function mcpInsertReply(): Record<string, unknown>[] {
+  const ids = Array.from({ length: 55 }, (_, i) => ({ id: `e${i}` }));
+  const warnings = [
+    ...Array.from({ length: 55 }, (_, i) => ({ code: "a", message: String(i) })),
+    { code: "b", message: "late" },
+  ];
+  const diff = { kept: Array.from({ length: 60 }, (_, i) => `r${i}`), added: ["r60"], retired: [] };
+  const small = { entities: ids.slice(0, 2), relations: [], preferences: [], decisions: [], warnings: [], merges: [] };
+  const long = { ...small, entities: ids, relations: ids.slice(0, 3), warnings };
+  const cases: Array<[Record<string, unknown>, boolean]> = [
+    [{ ...small, source_diff: null }, false],
+    [{ ...long, source_diff: diff }, false],
+    [{ ...long, source_diff: diff }, true],
+  ];
+  return cases.map(([data, full]) => boundedInsert(JSON.parse(JSON.stringify(data)), full));
+}
+
 const USES_SPEC = {
   entities: [{ name: "Person" }, { name: "Tool" }],
   relations: [{ type: "USES", from: { types: ["Person"], max_count: 2 } }],
@@ -3298,6 +3320,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     out.facts_none = exc.message;
   }
   out.mcp_arguments = await mcpArgumentErrors();
+  out.mcp_insert_reply = mcpInsertReply();
   out.synced_folder = await syncedFolder(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];

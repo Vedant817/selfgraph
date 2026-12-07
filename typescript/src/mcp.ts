@@ -143,6 +143,64 @@ const schemaMode = z.enum(SCHEMA_MODES).nullish();
 const evidence = z.array(z.record(z.string(), z.any())).nullish();
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call.";
+const INSERT_REPLY =
+  " The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with" +
+  " at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets" +
+  " truncated when a list was cut; full_result returns every record.";
+const INSERT_LISTS = ["entities", "relations", "preferences", "decisions", "warnings", "merges"] as const;
+const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
+type JsonList = Record<string, unknown>[];
+
+/**
+ * Keep the first warning of each code, then the earliest others, up to one page, in their order.
+ *
+ * @param warnings (Record<string, unknown>[]): the insert result's warnings.
+ * @return (Record<string, unknown>[]): at most DEFAULT_PAGE_LIMIT warnings, or one per code when there are more codes.
+ */
+function firstWarnings(warnings: JsonList): JsonList {
+  const keep = new Set<number>();
+  const codes = new Set<unknown>();
+  warnings.forEach((warning, index) => {
+    if (!codes.has(warning.code)) {
+      codes.add(warning.code);
+      keep.add(index);
+    }
+  });
+  for (let index = 0; index < warnings.length && keep.size < DEFAULT_PAGE_LIMIT; index++) keep.add(index);
+  return warnings.filter((_, index) => keep.has(index));
+}
+
+/**
+ * Cut each list of an insert result to one page for an MCP reply, and count every list.
+ *
+ * @param data (Record<string, unknown>): the insert result as JSON.
+ * @param fullResult (boolean): return the result as is.
+ * @return (Record<string, unknown>): the result with each list cut to DEFAULT_PAGE_LIMIT items (warnings keep one
+ *   per code), counts of each full list, and truncated true when a list was cut.
+ */
+export function boundedInsert(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
+  if (fullResult) return data;
+  const counts: Record<string, unknown> = {};
+  const sizes: number[] = [];
+  for (const key of INSERT_LISTS) {
+    const list = data[key] as JsonList;
+    counts[key] = list.length;
+    sizes.push(list.length);
+    data[key] = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT);
+  }
+  const diff = data.source_diff as Record<string, string[]> | null;
+  if (diff !== null) {
+    const diffCounts: Record<string, number> = {};
+    for (const key of SOURCE_DIFF_LISTS) {
+      diffCounts[key] = diff[key]!.length;
+      sizes.push(diff[key]!.length);
+      diff[key] = diff[key]!.slice(0, DEFAULT_PAGE_LIMIT);
+    }
+    counts.source_diff = diffCounts;
+  }
+  return { ...data, counts, truncated: Math.max(...sizes) > DEFAULT_PAGE_LIMIT };
+}
+
 const EVIDENCE_ARG =
   " evidence lists records {source_id, chunk_id?, quote?, start_offset?, end_offset?, confidence?} supporting it.";
 
@@ -327,7 +385,8 @@ export const TOOLS: Tool[] = [
       " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
       " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
       " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
-      " above its passages.",
+      " above its passages." +
+      INSERT_REPLY,
     input: {
       text: str,
       source_id: optStr,
@@ -342,23 +401,29 @@ export const TOOLS: Tool[] = [
       replace_source: z.boolean().default(false),
       chunking: z.enum(CHUNKINGS).default("tokens"),
       facts: optObj,
+      full_result: z.boolean().default(false),
     },
     run: async (g, a) =>
-      surfaced(
-        await g.insert.text(a.text, {
-          replace_source: a.replace_source,
-          chunking: a.chunking,
-          source_id: a.source_id,
-          event_time: time(a.event_time, "event_time"),
-          metadata: a.metadata,
-          resolver: a.resolver,
-          contradiction: a.contradiction,
-          schema: a.schema as Schema | null | undefined,
-          schema_mode: a.schema_mode,
-          instructions: a.instructions as ExtractionInstructions | null | undefined,
-          prompts: a.prompts as ExtractionPrompts | null | undefined,
-          facts: a.facts as FactsInput | null | undefined,
-        }),
+      boundedInsert(
+        toJsonable(
+          surfaced(
+            await g.insert.text(a.text, {
+              replace_source: a.replace_source,
+              chunking: a.chunking,
+              source_id: a.source_id,
+              event_time: time(a.event_time, "event_time"),
+              metadata: a.metadata,
+              resolver: a.resolver,
+              contradiction: a.contradiction,
+              schema: a.schema as Schema | null | undefined,
+              schema_mode: a.schema_mode,
+              instructions: a.instructions as ExtractionInstructions | null | undefined,
+              prompts: a.prompts as ExtractionPrompts | null | undefined,
+              facts: a.facts as FactsInput | null | undefined,
+            }),
+          ),
+        ) as Record<string, unknown>,
+        a.full_result,
       ),
   }),
   tool({
@@ -379,7 +444,8 @@ export const TOOLS: Tool[] = [
       " placeholders stores a placeholder entity for a reference that is neither in the facts nor in the graph, " +
       "instead of failing, and reports each one as a placeholder_created warning; inserting an entity with that id " +
       "later fills it in. Evidence without a source_id cites source_id. To keep the source text for passages and " +
-      "citations, pass it with these facts to insert_text.",
+      "citations, pass it with these facts to insert_text." +
+      INSERT_REPLY,
     input: {
       facts: z.record(z.string(), z.any()),
       source_id: optStr,
@@ -389,18 +455,24 @@ export const TOOLS: Tool[] = [
       schema: optObj,
       schema_mode: schemaMode,
       placeholders: z.boolean().default(false),
+      full_result: z.boolean().default(false),
     },
     run: async (g, a) =>
-      surfaced(
-        await g.insert.facts(a.facts, {
-          source_id: a.source_id,
-          event_time: time(a.event_time, "event_time"),
-          resolver: a.resolver,
-          contradiction: a.contradiction,
-          schema: a.schema as Schema | null | undefined,
-          schema_mode: a.schema_mode,
-          placeholders: a.placeholders,
-        }),
+      boundedInsert(
+        toJsonable(
+          surfaced(
+            await g.insert.facts(a.facts, {
+              source_id: a.source_id,
+              event_time: time(a.event_time, "event_time"),
+              resolver: a.resolver,
+              contradiction: a.contradiction,
+              schema: a.schema as Schema | null | undefined,
+              schema_mode: a.schema_mode,
+              placeholders: a.placeholders,
+            }),
+          ),
+        ) as Record<string, unknown>,
+        a.full_result,
       ),
   }),
   tool({
