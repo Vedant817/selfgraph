@@ -76,3 +76,8 @@ For a manual install, `--llm-api-key-env MY_KEY` writes
 `SELFGRAPH_LLM_API_KEY_ENV=MY_KEY` to the entry. At startup, the runtime reads the named
 variable for the key; this reference takes precedence over `--llm-api-key`.
 Raw credentials in project flags raise `credential_in_project` with a specific hint.
+A credential is `--auth`, `--llm-api-key`, a user or password in a URI, or a URI query or
+fragment parameter that has a value and a name that contains `key`, `token`, `secret`,
+`passw`, `pwd`, `auth`, `credential`, or `signature`, or is `sig`. The check ignores case,
+`-`, `_`, and percent encoding in the name. For example, `?api_key=...` is refused and
+`?api-version=2024-01-01` is not.

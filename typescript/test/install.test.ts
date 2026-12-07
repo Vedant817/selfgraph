@@ -129,6 +129,53 @@ it("masks credentials in a dry-run diff", () => {
   expect(result.out.some((line) => line.startsWith("-") && line.includes("host:7687"))).toBe(true);
 });
 
+it("keeps a URL query credential out of project files", () => {
+  const where = dirs();
+  for (const args of [
+    ["--llm-base-url", "https://llm.example/v1?api_key=secret"],
+    ["--llm-base-url", "https://llm.example/v1?%61pi_key=secret"],
+    ["--llm-base-url", "https://llm.example/v1?API-KEY=secret"],
+    ["--llm-base-url", "https://llm.example/v1?a=1&a=2&sig=secret"],
+    ["--llm-base-url", "https://llm.example/v1#access_token=secret"],
+    ["--llm-base-url", "https://llm.example/v1?X-Amz-Credential=secret"],
+    ["--store", "neo4j", "--uri", "bolt://db:7687?password=secret"],
+    ["--llm-tasks", '{"entities": {"model": {"base_url": "https://llm.example/v1?token=secret"}}}'],
+  ]) {
+    const flag = args.at(-2)!;
+    const key = flag.slice(2).replaceAll("-", "_");
+    const res = install(where, ["claude", ...args]);
+    expect([res.code, res.err[0]]).toEqual([
+      2,
+      `error[credential_in_project]: ${flag} holds a credential and .mcp.json may be committed; pass --global to write the user config, or keep the credential in the agent's environment`,
+    ]);
+    expect(res.err).toContain(`field: ${key}`);
+    expect([...res.out, ...res.err].join("\n")).not.toContain("secret");
+    expect(snapshot(where.project)).toEqual({});
+    expect(install(where, ["claude", "--global", ...args]).code).toBe(0);
+    const written = json(join(where.home, ".claude.json")) as { mcpServers: { selfgraph: { env: object } } };
+    expect(written.mcpServers.selfgraph.env).toMatchObject({ [`SELFGRAPH_${key.toUpperCase()}`]: args.at(-1) });
+  }
+  for (const url of [
+    "https://my.openai.azure.com/openai?api-version=2024-01-01",
+    "https://llm.example/v1",
+    "https://llm.example/v1?api_key=",
+    "https://llm.example/v1?model=gpt#section",
+  ]) {
+    expect(install(where, ["claude", "--llm-base-url", url]).code).toBe(0);
+    const written = json(join(where.project, ".mcp.json")) as { mcpServers: { selfgraph: { env: object } } };
+    expect(written.mcpServers.selfgraph.env).toMatchObject({ SELFGRAPH_LLM_BASE_URL: url });
+  }
+});
+
+it("masks query credentials in a dry-run diff", () => {
+  const where = dirs();
+  const url = "https://llm.example/v1?api-version=1&sig=private-sig#access_token=private-token";
+  const result = install(where, ["claude", "--global", "--dry-run", "--llm-base-url", url]);
+  expect(result.code).toBe(0);
+  expect(result.out.join("\n")).not.toMatch(/private-/);
+  expect(result.out.some((line) => line.includes("v1?api-version=1&sig=***#access_token=***"))).toBe(true);
+});
+
 it("resolves a named key at runtime and installs the capability launch packages", () => {
   const settings = {
     ...DEFAULT_SETTINGS,

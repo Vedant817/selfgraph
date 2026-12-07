@@ -963,6 +963,7 @@ export function schemaWarnings(): {
   dropped_extracted_items: { extraction: unknown; warnings: unknown };
   credential_masking: { mask: string; redact: string; redact_many: string; internal: string };
   refused_connection_reasons: string[];
+  install_url_credentials: Array<{ refused: Array<string | null> | null; preview: string[] }>;
 } {
   const consistencyErrors: Array<{ code: string; field: string | null; message: string }> = [];
   const neo4jDescriptionErrors: Array<{ code: string; field: string | null; message: string }> = [];
@@ -1242,7 +1243,44 @@ export function schemaWarnings(): {
     }),
     credential_masking: credentialMasking(),
     refused_connection_reasons: refusedConnectionReasons(),
+    install_url_credentials: installUrlCredentials(),
   };
+}
+
+const INSTALL_URLS = [
+  "https://llm.example/v1?api_key=private",
+  "https://llm.example/v1?%61pi_key=private&x=1",
+  "https://llm.example/v1?A=1;Sig=private#access_token=private",
+  "https://llm.example/v1?api+key=private&redirect=https://x?token=private",
+  "https://llm.example/v1?api-version=2024-01-01&api_key=",
+  "https://llm.example/v1#section",
+  "llm.example/v1?api_key=private",
+];
+
+/**
+ * Plan a project install and a user dry run for LLM base URLs with and without a credential in the query.
+ *
+ * @return (Array<{ refused: Array<string | null> | null; preview: string[] }>): per URL, the project refusal code and field (or null) and the user dry-run diff.
+ */
+function installUrlCredentials(): Array<{ refused: Array<string | null> | null; preview: string[] }> {
+  return INSTALL_URLS.map((url) => {
+    const temp = mkdtempSync(join(tmpdir(), "sg-conf-url-"));
+    try {
+      const plan = { remove: false, command: "selfgraph", args: ["mcp"], cwd: temp, home: temp };
+      const settings = { llm_base_url: url };
+      let refused: Array<string | null> | null = null;
+      try {
+        planInstall(["cursor"], { ...plan, user: false, settings });
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+        refused = [error.code, error.field ?? null];
+      }
+      const changes = planInstall(["cursor"], { ...plan, user: true, settings });
+      return { refused, preview: applyChanges(changes, true) };
+    } finally {
+      rmSync(temp, { recursive: true });
+    }
+  });
 }
 
 /**

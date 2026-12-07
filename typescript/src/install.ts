@@ -74,19 +74,41 @@ export type Change = {
  */
 function secretOf(settings: Record<string, string>): string | undefined {
   for (const [key, value] of Object.entries(settings)) {
-    if (SECRETS.includes(key) || maskUri(value) !== value) return key;
+    if (SECRETS.includes(key) || masked(value) !== value) return key;
     if (key !== "llm_tasks" || !value.trimStart().startsWith("{")) continue;
     const tasks = parseJson(value, " in --llm-tasks", key) as Record<string, unknown>;
     for (const task of Object.values(tasks)) {
       const model = isPlainObject(task) ? task.model : null;
       if (
         isPlainObject(model) &&
-        (model.api_key || (typeof model.base_url === "string" && maskUri(model.base_url) !== model.base_url))
+        (model.api_key || (typeof model.base_url === "string" && masked(model.base_url) !== model.base_url))
       )
         return key;
     }
   }
   return undefined;
+}
+
+/**
+ * Hide the userinfo of a URI and each query or fragment parameter value whose name looks like a credential.
+ *
+ * @param value (string): a setting value, such as a URL that ends in ?api_key=sk-1.
+ * @return (string): the value with each credential replaced by ***, so that URL ends in ?api_key=***.
+ */
+function masked(value: string): string {
+  const uri = maskUri(value);
+  const start = uri.search(/[?#]/);
+  if (start < 0) return uri;
+  const param = (whole: string, separator: string, raw: string, secret: string): string => {
+    const name = raw
+      .replaceAll("+", " ")
+      .replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    const named = name === "sig" || /key|token|secret|passw|pwd|auth|credential|signature/.test(name);
+    return named && secret ? `${separator}${raw}=***` : whole;
+  };
+  return uri.slice(0, start) + uri.slice(start).replace(/([?#&;])([^?#&;=]*)=([^?#&;]*)/g, param);
 }
 
 /** Read the packaged skill directory. @return (Record<string, string>): relative paths and text. */
@@ -572,14 +594,17 @@ function diff(change: Change): string[] {
       .replace(token, (whole) => {
         try {
           const value = JSON.parse(whole) as string;
-          const masked = maskUri(value);
-          return masked === value ? whole : JSON.stringify(masked);
+          const hidden = masked(value);
+          return hidden === value ? whole : JSON.stringify(hidden);
         } catch {
           return whole;
         }
       })
       .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/\s]*@/g, "$1***@")
-      .replace(/((?:auth|password|token|api_key)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,}\]]+)/i, '$1"***"');
+      .replace(
+        /((?:auth|password|token|api_key)["']?\s*[:=]\s*)(?!\*\*\*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,}\]]+)/i,
+        '$1"***"',
+      );
 
   return [
     `--- a/${change.shown}`,

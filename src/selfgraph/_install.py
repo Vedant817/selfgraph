@@ -92,7 +92,7 @@ def _secret(settings: Mapping[str, str]) -> str | None:
     @return (str | None): its key, or None when none does.
     """
     for key, value in settings.items():
-        if key in _SECRETS or mask_uri(value) != value:
+        if key in _SECRETS or _masked(value) != value:
             return key
         if key == "llm_tasks" and value.lstrip().startswith("{"):
             tasks = parse_json(value, " in --llm-tasks", key)
@@ -100,9 +100,29 @@ def _secret(settings: Mapping[str, str]) -> str | None:
                 model = task.get("model") if isinstance(task, dict) else None
                 if isinstance(model, dict):
                     base = model.get("base_url")
-                    if model.get("api_key") or (isinstance(base, str) and mask_uri(base) != base):
+                    if model.get("api_key") or (isinstance(base, str) and _masked(base) != base):
                         return key
     return None
+
+
+def _masked(value: str) -> str:
+    """Hide the userinfo of a URI and each query or fragment parameter value whose name looks like a credential.
+
+    @param value (str): a setting value, such as a URL that ends in ?api_key=sk-1.
+    @return (str): the value with each credential replaced by ***, so that URL ends in ?api_key=***.
+    """
+    value = mask_uri(value)
+    start = re.search(r"[?#]", value)
+    if not start:
+        return value
+
+    def param(match):
+        name = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), match[2].replace("+", " "))
+        name = re.sub(r"[^a-z0-9]", "", name.lower())
+        secret = name == "sig" or re.search(r"key|token|secret|passw|pwd|auth|credential|signature", name)
+        return f"{match[1]}{match[2]}=***" if secret and match[3] else match[0]
+
+    return value[: start.start()] + re.sub(r"([?#&;])([^?#&;=]*)=([^?#&;]*)", param, value[start.start() :])
 
 
 def _skill_files() -> dict[str, str]:
@@ -535,7 +555,7 @@ def _diff(change: Change) -> list[str]:
             value = json.loads(match[0])
         except ValueError:
             return match[0]
-        masked = mask_uri(value)
+        masked = _masked(value)
         return json.dumps(masked, ensure_ascii=False) if masked != value else match[0]
 
     def pair(match):
@@ -551,7 +571,7 @@ def _diff(change: Change) -> list[str]:
         line = re.sub(token, quoted, line)
         line = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@", r"\1***@", line)
         value = token + r"|'[^']*'|[^\s,}\]]+"
-        pattern = r"(?i)((?:auth|password|token|api_key)[\"']?\s*[:=]\s*)(" + value + ")"
+        pattern = r"(?i)((?:auth|password|token|api_key)[\"']?\s*[:=]\s*)(?!\*\*\*)(" + value + ")"
         return re.sub(pattern, r'\1"***"', line)
 
     return [

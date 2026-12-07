@@ -93,6 +93,55 @@ def test_dry_run_masks_existing_credentials(capsys, dirs):
     assert any(line.startswith("-") and "host:7687" in line for line in out)
 
 
+QUERY_CREDENTIALS = [
+    ["--llm-base-url", "https://llm.example/v1?api_key=secret"],
+    ["--llm-base-url", "https://llm.example/v1?%61pi_key=secret"],
+    ["--llm-base-url", "https://llm.example/v1?API-KEY=secret"],
+    ["--llm-base-url", "https://llm.example/v1?a=1&a=2&sig=secret"],
+    ["--llm-base-url", "https://llm.example/v1#access_token=secret"],
+    ["--llm-base-url", "https://llm.example/v1?X-Amz-Credential=secret"],
+    ["--store", "neo4j", "--uri", "bolt://db:7687?password=secret"],
+    ["--llm-tasks", '{"entities": {"model": {"base_url": "https://llm.example/v1?token=secret"}}}'],
+]
+PLAIN_URLS = [
+    "https://my.openai.azure.com/openai?api-version=2024-01-01",
+    "https://llm.example/v1",
+    "https://llm.example/v1?api_key=",
+    "https://llm.example/v1?model=gpt#section",
+]
+
+
+def test_query_credentials_stay_out_of_project_files(capsys, dirs):
+    project, home = dirs
+    for argv in QUERY_CREDENTIALS:
+        flag = argv[-2]
+        key = flag[2:].replace("-", "_")
+        code, out, err = install(capsys, "claude", *argv)
+        assert (code, err[0]) == (
+            2,
+            f"error[credential_in_project]: {flag} holds a credential and .mcp.json may be committed; pass --global "
+            "to write the user config, or keep the credential in the agent's environment",
+        )
+        assert f"field: {key}" in err
+        assert "secret" not in "\n".join(out + err)
+        assert snapshot(project) == {}
+        assert install(capsys, "claude", "--global", *argv)[0] == 0
+        entry = json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]
+        assert entry["env"][f"SELFGRAPH_{key.upper()}"] == argv[-1]
+    for url in PLAIN_URLS:
+        assert install(capsys, "claude", "--llm-base-url", url)[0] == 0
+        entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+        assert entry["env"]["SELFGRAPH_LLM_BASE_URL"] == url
+
+
+def test_dry_run_masks_query_credentials(capsys, dirs):
+    url = "https://llm.example/v1?api-version=1&sig=private-sig#access_token=private-token"
+    code, out, _ = install(capsys, "claude", "--global", "--dry-run", "--llm-base-url", url)
+    assert code == 0
+    assert "private-" not in "\n".join(out)
+    assert any("v1?api-version=1&sig=***#access_token=***" in line for line in out)
+
+
 def test_llm_key_reference_resolves_at_runtime(monkeypatch):
     from selfgraph.runtime import GraphSettings, _build_llm
 

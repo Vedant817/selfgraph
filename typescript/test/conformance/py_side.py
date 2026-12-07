@@ -1099,6 +1099,7 @@ def schema_warnings():
         "dropped_extracted_items": dropped_extracted_items(),
         "credential_masking": credential_masking(),
         "refused_connection_reasons": refused_connection_reasons(),
+        "install_url_credentials": install_url_credentials(),
     }
 
 
@@ -1133,6 +1134,39 @@ def credential_masking():
         "redact_many": redact_uris(f"call to {uri} and {base} failed", uri, base),
         "internal": str(internal_error(Error(f"boom at {uri} and {base}"), uri, base)),
     }
+
+
+INSTALL_URLS = [
+    "https://llm.example/v1?api_key=private",
+    "https://llm.example/v1?%61pi_key=private&x=1",
+    "https://llm.example/v1?A=1;Sig=private#access_token=private",
+    "https://llm.example/v1?api+key=private&redirect=https://x?token=private",
+    "https://llm.example/v1?api-version=2024-01-01&api_key=",
+    "https://llm.example/v1#section",
+    "llm.example/v1?api_key=private",
+]
+
+
+def install_url_credentials():
+    """Plan a project install and a user dry run for LLM base URLs with and without a credential in the query.
+
+    @return (list[dict]): per URL, the project refusal code and field (or None) and the user dry-run diff.
+    """
+    import tempfile
+
+    out = []
+    for url in INSTALL_URLS:
+        with tempfile.TemporaryDirectory() as temp:
+            plan = {"remove": False, "command": "selfgraph", "args": ["mcp"], "cwd": Path(temp), "home": Path(temp)}
+            settings = {"llm_base_url": url}
+            try:
+                plan_install(["cursor"], **plan, user=False, settings=settings)
+                refused = None
+            except ValidationError as exc:
+                refused = [exc.code, exc.field]
+            changes = plan_install(["cursor"], **plan, user=True, settings=settings)
+            out.append({"refused": refused, "preview": apply_changes(changes, dry_run=True)})
+    return out
 
 
 CODE_IGNORE_CASES = [
