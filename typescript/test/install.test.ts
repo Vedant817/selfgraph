@@ -16,12 +16,13 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import {
   AGENTS,
+  entryEnv,
   installLlm,
   llmServerArgs,
   mergeToml,
+  planInstall,
   SERVER_ARGS,
   SERVER_COMMAND,
-  serverArgs,
 } from "../src/install.js";
 import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
@@ -295,37 +296,72 @@ describe("selfgraph install", () => {
     expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({ mcpServers: { selfgraph: { args } } });
   });
 
-  it("adds the kuzu package to an existing entry once and keeps the packages llm enable added", () => {
+  it("reads the entry env from JSON and TOML", () => {
+    const toml =
+      '[mcp_servers.selfgraph]\ncommand = "npx"\n\n[mcp_servers.selfgraph.env]\nA = "x \\"y\\""\nB = \'z\'\nC = 1\n';
+    expect(entryEnv(toml, null)).toEqual({ A: 'x "y"', B: "z" });
+    expect(entryEnv('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s")).toEqual({ A: "x" });
+    expect(entryEnv('{"s": []}', "s")).toEqual({});
+  });
+
+  it("adds the store package of each existing entry on a flagless rerun and keeps llm enable packages", () => {
     const where = dirs();
     const llm = llmServerArgs({ ...DEFAULT_SETTINGS, llm_provider: "openai", llm_model: "gpt-4o-mini" });
+    const plus = (args: string[], pkg: string) => [...args.slice(0, -2), "-p", pkg, "selfgraph", "mcp"];
     const pinned = [...SERVER_ARGS.slice(0, -2), "--package=kuzu@0.11.3", "selfgraph", "mcp"];
+    const dashed = [...SERVER_ARGS.slice(0, -2), "--", "selfgraph", "mcp"];
     const custom = ["-y", "@hydradb/selfgraph@0.2.2", "mcp"];
-    const llmKuzu = [...llm.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
+    const falkor = { SELFGRAPH_STORE: "falkordb", SELFGRAPH_URI: "127.0.0.1:6379" };
+    const postgres = { SELFGRAPH_STORE: "postgres", SELFGRAPH_URI: "postgresql://h/db", SELFGRAPH_DATABASE: "g" };
+    const tomlEnv = (env: Record<string, string>) =>
+      Object.entries(env)
+        .map(([name, value]) => `${name} = '${value}'\n`)
+        .join("");
     mkdirSync(join(where.project, ".cursor"));
-    for (const [before, after] of [
-      [SERVER_ARGS, KUZU_ARGS],
-      [llm, llmKuzu],
-      [pinned, pinned],
-      [custom, custom],
-    ]) {
-      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before } } };
+    mkdirSync(join(where.project, ".codex"));
+    for (const [before, env, after] of [
+      [SERVER_ARGS, {}, KUZU_ARGS],
+      [llm, {}, plus(llm, "kuzu")],
+      [pinned, {}, pinned],
+      [dashed, {}, [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "mcp"]],
+      [custom, {}, custom],
+      [SERVER_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
+      [llm, postgres, plus(llm, "pg")],
+      [SERVER_ARGS, { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
+    ] as Array<[string[], Record<string, string>, string[]]>) {
+      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before, env } } };
       writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
-      expect(install(where, ["cursor"]).code).toBe(0);
+      const table = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = ${JSON.stringify(before)}\n`;
+      writeFileSync(
+        join(where.project, ".codex/config.toml"),
+        `${table}\n[mcp_servers.selfgraph.env]\n${tomlEnv(env)}`,
+      );
+      expect(install(where, ["cursor", "codex"]).code).toBe(0);
       expect(json(join(where.project, ".cursor/mcp.json"))).toMatchObject({
         mcpServers: { selfgraph: { args: after } },
       });
-      const toml = mergeToml(null, { command: SERVER_COMMAND, args: before }, "c.toml");
-      expect(mergeToml(toml, { command: SERVER_COMMAND, args: KUZU_ARGS }, "c.toml")).toContain(
+      expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toContain(
         `args = [${after.map((a) => JSON.stringify(a)).join(", ")}]`,
       );
     }
-    const enabled = mergeToml(
-      mergeToml(null, { command: SERVER_COMMAND, args: KUZU_ARGS }, "c.toml"),
-      { command: SERVER_COMMAND, args: llm },
-      "c.toml",
-    );
-    expect(enabled).toContain(`args = [${llmKuzu.map((a) => JSON.stringify(a)).join(", ")}]`);
-    expect(serverArgs({ store: "neo4j" })).toEqual(SERVER_ARGS);
+    for (const [prior, pkg] of [
+      [{}, "kuzu"],
+      [falkor, "falkordb"],
+    ] as const) {
+      const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: SERVER_ARGS, env: prior } } };
+      writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
+      const [change] = planInstall(["cursor"], {
+        user: false,
+        remove: false,
+        command: SERVER_COMMAND,
+        args: llm,
+        settings: { llm_provider: "openai", llm_model: "gpt-4o-mini" },
+        cwd: where.project,
+        home: where.home,
+        existingOnly: true,
+      });
+      expect(JSON.parse(change!.text!).mcpServers.selfgraph.args).toEqual(plus(llm, pkg));
+    }
   });
 
   it("writes each agent's file shape", () => {

@@ -509,8 +509,13 @@ export function planInstall(
       const old = read(path, shown);
       let text: string | null;
       let files: Record<string, string> | undefined;
-      if (rel !== SKILL) text = agent.key === null ? mergeToml(old, entry, shown) : merge(old, agent.key, entry, shown);
-      else if (options.remove) {
+      if (rel !== SKILL) {
+        const write = (value: ServerEntry | null) =>
+          agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
+        text = write(entry);
+        const pkg = entry?.command === SERVER_COMMAND && text !== null ? storePackage(entryEnv(text, agent.key)) : null;
+        if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
+      } else if (options.remove) {
         text = null;
         files = {};
       } else {
@@ -760,18 +765,18 @@ export function llmServerArgs(settings: GraphSettings): string[] {
  * @param spec (string): the spec, such as kuzu@0.11.3 or @ai-sdk/openai.
  * @return (string): the package name.
  */
-const packageName = (spec: string): string =>
-  spec.slice(0, spec.indexOf("@", 1) < 0 ? undefined : spec.indexOf("@", 1));
+const packageName = (spec: string): string => (spec.indexOf("@", 1) < 0 ? spec : spec.slice(0, spec.indexOf("@", 1)));
 
 /**
- * List the packages that npx arguments install with -p or --package.
+ * List the packages that npx arguments install with -p or --package, before any -- separator.
  *
  * @param args (string[]): the arguments.
  * @return (string[]): the package specs.
  */
 function packagesOf(args: string[]): string[] {
-  return args.flatMap((arg, i) => {
-    if ((arg === "-p" || arg === "--package") && i + 1 < args.length) return [args[i + 1]!];
+  const options = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  return options.flatMap((arg, i) => {
+    if ((arg === "-p" || arg === "--package") && i + 1 < options.length) return [options[i + 1]!];
     return arg.startsWith("--package=") ? [arg.slice("--package=".length)] : [];
   });
 }
@@ -781,40 +786,76 @@ function packagesOf(args: string[]): string[] {
  *
  * @param args (string[]): the arguments.
  * @param packages (string[]): the package specs to add with -p.
- * @return (string[]): the arguments with the packages, or the same arguments when they do not end in selfgraph mcp.
+ * @return (string[]): the arguments with the packages before selfgraph mcp and any -- before it, or the same
+ *   arguments when they do not end in selfgraph mcp.
  */
 function withPackages(args: string[], packages: string[]): string[] {
   if (args.length < 2 || args.at(-2) !== "selfgraph" || args.at(-1) !== "mcp") return args;
   const have = packagesOf(args).map(packageName);
   const added = packages.filter((pkg) => !have.includes(packageName(pkg))).flatMap((pkg) => ["-p", pkg]);
-  return [...args.slice(0, -2), ...added, ...args.slice(-2)];
+  const at = args.at(-3) === "--" ? -3 : -2;
+  return [...args.slice(0, at), ...added, ...args.slice(at)];
 }
 
 /**
- * Choose the npx arguments for an existing selfgraph entry, keeping its store package and the packages llm enable added.
+ * Choose the npx arguments for an existing selfgraph entry, keeping the packages llm enable added.
  *
  * @param previous (unknown): the existing entry's arguments.
- * @param next (string[]): the new arguments; the default ones keep the existing arguments, others replace them.
+ * @param next (string[]): the new arguments; the default ones, with or without a store package, keep the existing
+ *   arguments and add that package, and others replace them.
  * @return (string[]): the arguments to write.
  */
 function keepArgs(previous: unknown, next: string[]): string[] {
   if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
-  const stores = (args: string[]) => packagesOf(args).filter((pkg) => STORE_PACKAGE_NAMES.includes(packageName(pkg)));
   const defaults = packagesOf(SERVER_ARGS);
-  if (packagesOf(next).every((pkg) => defaults.includes(pkg) || STORE_PACKAGE_NAMES.includes(packageName(pkg))))
-    return withPackages(previous, stores(next));
-  return withPackages(next, stores(previous));
+  const extra = packagesOf(next).filter((pkg) => !defaults.includes(pkg));
+  return extra.every((pkg) => STORE_PACKAGE_NAMES.includes(packageName(pkg))) ? withPackages(previous, extra) : next;
 }
 
 /**
- * The npx arguments that start the MCP server, with the package the entry's store loads, such as kuzu.
+ * Read the string values in the selfgraph entry's env from a config file's text.
  *
- * @param settings (Record<string, string>): the settings given as flags, which the entry's env holds.
- * @return (string[]): the arguments.
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (Record<string, string>): each variable name and its value.
  */
-export function serverArgs(settings: Record<string, string>): string[] {
-  const pkg = STORE_PACKAGES[storeKind({ ...DEFAULT_SETTINGS, ...settings })];
-  return pkg ? withPackages(SERVER_ARGS, [pkg]) : SERVER_ARGS;
+export function entryEnv(text: string, key: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (key !== null) {
+    const data = parseJson(text, "") as Record<string, unknown>;
+    const servers = isPlainObject(data) ? data[key] : null;
+    const entry = isPlainObject(servers) ? servers[SERVER] : null;
+    const env = isPlainObject(entry) ? entry.env : null;
+    for (const [name, value] of Object.entries(isPlainObject(env) ? env : {}))
+      if (typeof value === "string") out[name] = value;
+    return out;
+  }
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const [headers] = tomlLayout(lines, "");
+  for (const [index, [first, parts]] of headers.entries()) {
+    if (parts.join(".") !== `${TOML_TABLE}.env`) continue;
+    for (let n = first + 1; n < (headers[index + 1]?.[0] ?? lines.length); n++) {
+      const line = lines[n]!;
+      const name = tomlKey(line, line.length - line.trimStart().length);
+      const value = name?.[0].length === 1 ? /^\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')/.exec(line.slice(name[1])) : null;
+      if (!name || !value) continue;
+      try {
+        out[name[0][0]!] = value[1]!.startsWith('"') ? (JSON.parse(value[1]!) as string) : value[1]!.slice(1, -1);
+      } catch {}
+    }
+  }
+  return out;
+}
+
+/**
+ * Name the package that npx must add for the store an entry's env resolves to.
+ *
+ * @param env (Record<string, string>): the entry's env.
+ * @return (string | null): the package, such as kuzu, or null when the store needs none.
+ */
+export function storePackage(env: Record<string, string>): string | null {
+  const settings = { ...DEFAULT_SETTINGS, store: env.SELFGRAPH_STORE || null, uri: env.SELFGRAPH_URI || null };
+  return STORE_PACKAGES[storeKind(settings as GraphSettings)] ?? null;
 }
 
 /** Install the LLM extra. @param settings (GraphSettings): config. @param run (Function): installer. @return (void): nothing. */

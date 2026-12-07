@@ -1661,9 +1661,9 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         auth = parse_auth(settings.auth)
         if auth is None or not auth[1].strip():
             print(f"warning: {HYDRADB_INSTALL_WARNING}", file=sys.stderr)
-    missing = missing_store_package(store_kind(GraphSettings(store=given.get("store"), uri=given.get("uri"))))
-    if changes and not args.remove and missing:
-        print(f"warning: {missing}", file=sys.stderr)
+    for missing in dict.fromkeys(missing_store_package(c.store) for c in changes if c.store and not args.remove):
+        if missing:
+            print(f"warning: {missing}", file=sys.stderr)
     return 0
 
 

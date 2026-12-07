@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError, mask_uri
-from .runtime import parse_json
+from .runtime import GraphSettings, parse_json, store_kind
 
 __all__ = [
     "AGENTS",
@@ -69,10 +69,20 @@ class Change:
     text: str | None
     changed: bool
     files: Mapping[str, str] | None = None
+    store: str | None = None
 
 
 HYDRADB_INSTALL_WARNING = "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server."
 _STORE_PACKAGES = {"kuzu": ("kuzu", "kuzu"), "falkordb": ("falkordb", "falkordb"), "postgres": ("asyncpg", "postgres")}
+
+
+def _pip_command() -> list[str]:
+    """The command that installs packages into this interpreter, through uv when it is on the path.
+
+    @return (list[str]): the command, before the package specs.
+    """
+    uv = shutil.which("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
 
 
 def missing_store_package(store: str) -> str | None:
@@ -84,10 +94,42 @@ def missing_store_package(store: str) -> str | None:
     module, extra = _STORE_PACKAGES.get(store, (None, None))
     if module is None or importlib.util.find_spec(module) is not None:
         return None
+    command = " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
     return (
-        f"The {store} store needs the {module} package, and this Python does not have it. "
-        f'Run pip install "selfgraph[{extra}]".'
+        f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
+        f'Run {command} "selfgraph[{extra}]".'
     )
+
+
+def _entry_env(text: str, key: str | None) -> dict[str, str]:
+    """Read the string values in the selfgraph entry's env from a config file's text.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (dict[str, str]): each variable name and its value.
+    """
+    if key is not None:
+        data = parse_json(text)
+        servers = data.get(key) if isinstance(data, dict) else None
+        entry = servers.get(_SERVER) if isinstance(servers, dict) else None
+        env = entry.get("env") if isinstance(entry, dict) else None
+        return {k: v for k, v in env.items() if isinstance(v, str)} if isinstance(env, dict) else {}
+    out: dict[str, str] = {}
+    lines = text.splitlines(keepends=True)
+    headers, _ = _toml_layout(lines, "")
+    for index, (first, parts) in enumerate(headers):
+        if parts != [*_TOML_TABLE, "env"]:
+            continue
+        for line in lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)]:
+            name = _toml_key(line, len(line) - len(line.lstrip()))
+            value = re.match(r"""\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')""", line[name[1] :]) if name else None
+            if name is None or value is None or len(name[0]) != 1:
+                continue
+            try:
+                out[name[0][0]] = json.loads(value[1]) if value[1].startswith('"') else value[1][1:-1]
+            except ValueError:
+                continue
+    return out
 
 
 def server_command() -> tuple[str, list[str]]:
@@ -516,8 +558,12 @@ def plan_install(
             shown = rel if scope == "project" else f"~/{rel}"
             old = _read(path, shown)
             files = None
+            store = None
             if rel != _SKILL:
                 new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
+                if entry is not None and new is not None:
+                    env = _entry_env(new, agent.key)
+                    store = store_kind(GraphSettings(store=env.get("SELFGRAPH_STORE"), uri=env.get("SELFGRAPH_URI")))
             elif remove:
                 new = None
                 files = {}
@@ -528,7 +574,7 @@ def plan_install(
                 changed = new != old or any(
                     _read(path.parent / key, shown) != value for key, value in (files or {}).items()
                 )
-                changes.append(Change(name, path, shown, new, changed, files))
+                changes.append(Change(name, path, shown, new, changed, files, store))
     return changes
 
 
@@ -738,10 +784,8 @@ def apply_hooks(changes: Sequence[Change]) -> list[str]:
 
 def install_llm() -> None:
     """Install the LLM extra into this interpreter. @return (None): nothing."""
-    uv = shutil.which("uv")
-    command = [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
     try:
-        subprocess.run([*command, "selfgraph[llm]"], check=True)
+        subprocess.run([*_pip_command(), "selfgraph[llm]"], check=True)
     except (OSError, subprocess.CalledProcessError):
         raise ValidationError(
             "could not install the LLM extra; check the package installer and retry", code="missing_package"

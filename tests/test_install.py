@@ -203,20 +203,32 @@ def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
+    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == module else real(name, *a))
     store = argv[1] if argv else "kuzu"
+    python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
     warning = (
-        f"warning: The {store} store needs the {module} package, and this Python does not have it. "
-        f'Run pip install "selfgraph[{extra}]".'
+        f"warning: The {store} store needs the {module} package, and the Python that runs the server does not "
+        f'have it. Run {python} -m pip install "selfgraph[{extra}]".'
     )
     packages = lambda err: [line for line in err if "package" in line]  # noqa: E731
-    code, _, err = install(capsys, "cursor", *argv)
+    code, _, err = install(capsys, "cursor", "codex", *argv)
     assert (code, packages(err)) == (0, [warning])
+    assert packages(install(capsys, "cursor", "codex")[2]) == [warning]
     assert packages(install(capsys, "cursor", "--remove")[2]) == []
     assert packages(install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[2]) == []
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object())
-    assert packages(install(capsys, "cursor", *argv)[2]) == []
+    assert packages(install(capsys, "codex", *argv)[2]) == []
+
+
+def test_reads_the_entry_env_from_json_and_toml():
+    toml = (
+        '[mcp_servers.selfgraph]\ncommand = "npx"\n\n[mcp_servers.selfgraph.env]\nA = "x \\"y\\""\nB = \'z\'\nC = 1\n'
+    )
+    assert _install._entry_env(toml, None) == {"A": 'x "y"', "B": "z"}
+    assert _install._entry_env('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s") == {"A": "x"}
+    assert _install._entry_env('{"s": []}', "s") == {}
 
 
 def test_writes_each_agents_file_shape(capsys, dirs):
