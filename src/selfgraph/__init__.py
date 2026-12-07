@@ -111,7 +111,7 @@ from .schema import Definition, EntityType, PropertySpec, RelationEndpoint, Rela
 from .sync import SyncSelfGraph
 from .tiers import Level
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 if TYPE_CHECKING:
     from .stores.cypher import CypherStore, Neo4jStore
