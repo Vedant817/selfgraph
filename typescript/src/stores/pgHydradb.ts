@@ -67,6 +67,14 @@ const EDGE_TABLES = tables(
   "t.source_column::text AS source, t.source_label, t.target_column::text AS target, t.target_label, " +
     "t.kind_column::text AS kind",
 );
+const TRIGRAM_TABLES = tables(
+  "graph_vertex_tables",
+  "ARRAY(SELECT a.attname::text FROM pg_index i " +
+    "CROSS JOIN LATERAL unnest(i.indkey::int2[], i.indclass::oid[]) AS x(attnum, opclass) " +
+    "JOIN pg_opclass o ON o.oid = x.opclass JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = x.attnum " +
+    "WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL " +
+    "AND o.opcname IN ('gin_trgm_ops', 'gist_trgm_ops')) AS trigram_columns",
+);
 const WALK =
   "SELECT w->'truncated' AS truncated, (SELECT coalesce(jsonb_agg(jsonb_build_array(i->>'label', i->>'key')), " +
   "'[]') FROM jsonb_array_elements(w->'items') i) AS items FROM hydradb.reachable_edges($1, $2::jsonb, $3::jsonb) w";
@@ -442,7 +450,7 @@ export class PgHydraDBStore implements GraphStore {
     const entities = draft.entities.map((entity, i) => {
       const row = vertexRows[i]!;
       const texts = row.text_columns as string[];
-      let name =
+      const name =
         (Object.hasOwn(this.names, row.label as string) && this.names[row.label as string]) ||
         NAME_COLUMNS.find((c) => texts.includes(c)) ||
         texts[0] ||
@@ -452,7 +460,6 @@ export class PgHydraDBStore implements GraphStore {
           field: "names",
         });
       }
-      name = name === null ? null : ident(name);
       const table = describe(row, entity.name, { name });
       vertices.set(table.prefix, table);
       const synonyms = [...new Set([...entity.synonyms, words(row.relname as string).join(" ")])];
@@ -660,7 +667,7 @@ export class PgHydraDBStore implements GraphStore {
     const found: Props[] = [];
     for (const [prefix, keys] of this.keys(this.vertices, ids)) {
       const t = this.vertices.get(prefix)!;
-      const query = lookup(t, t.name === null ? "NULL AS n" : `${t.name}::text AS n`, byKeys(t));
+      const query = lookup(t, t.name == null ? "NULL AS n" : `${ident(t.name)}::text AS n`, byKeys(t));
       for (const row of await this.fetch(query, JSON.stringify(keys.map(String)))) {
         found.push(this.entity(ns, t, row.k as string, row.n as string | null));
       }
@@ -709,9 +716,10 @@ export class PgHydraDBStore implements GraphStore {
   private async named(ns: string, patterns: string[]): Promise<Props[]> {
     await this.open(ns);
     const lookups = [...this.vertices.values()]
-      .filter((t) => t.name !== null)
+      .filter((t) => t.name != null)
       .flatMap((t) => {
-        const query = lookup(t, `${t.name}::text AS n`, `${t.name} ILIKE $1 LIMIT $2`);
+        const column = ident(t.name!);
+        const query = lookup(t, `${column}::text AS n`, `${column} ILIKE $1 LIMIT $2`);
         return patterns.map((pattern) => ({ t, query, pattern }));
       });
     const results: Array<Row[] | { failed: unknown }> = [];
@@ -732,6 +740,22 @@ export class PgHydraDBStore implements GraphStore {
       }
     }
     return [...found.values()];
+  }
+
+  /**
+   * List the CREATE INDEX that each display column without a pg_trgm index needs, since its name lookups scan.
+   * @return (string[]): one statement per such column, in label order.
+   */
+  async missingNameIndexes(): Promise<string[]> {
+    const missing: string[] = [];
+    for (const row of await this.fetch(TRIGRAM_TABLES, this.graph)) {
+      const t = this.vertices.get(slug(row.label as string));
+      if (t?.name == null || (row.trigram_columns as string[]).includes(t.name)) continue;
+      const index = ident(`${row.relname}_${t.name}_trgm`);
+      const table = `${ident(row.nspname as string)}.${ident(row.relname as string)}`;
+      missing.push(`CREATE INDEX ${index} ON ${table} USING gin (${ident(t.name)} gin_trgm_ops);`);
+    }
+    return missing;
   }
 
   /**

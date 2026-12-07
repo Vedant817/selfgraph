@@ -16,7 +16,7 @@ from ._cypher_guard import check_cypher_limits
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._execution import _WRITE_WARNINGS, _store_call
 from ._export import facts_document, obsidian_vault
-from ._maintenance import inspect, scan_entities, scan_relations
+from ._maintenance import index_lint, inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import CitationEvidence, check_citations
@@ -51,6 +51,7 @@ from .models import (
     InsertResult,
     InsertWarning,
     JsonValue,
+    LintIssue,
     NamespaceInfo,
     NeighborsResult,
     PathResult,
@@ -936,10 +937,11 @@ class SelfGraph:
     async def readiness(self) -> Readiness:
         """Report whether the graph can answer: the store is reachable and the namespace holds entities, with counts
         and lint (orphan entities, relations without evidence, decisions with a retired step, off-schema types,
-        unresolved placeholders).
+        unresolved placeholders, display columns a Postgres store finds names in without a pg_trgm index).
 
         An unreachable store is reported, not raised. This reads every item in the namespace and writes nothing. A store
-        that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts.
+        that refuses to read every item (unsupported_read) is reported ready and reachable, with no counts and only the
+        index lint.
 
         @return (Readiness): ready, reachable, any connection error, the counts, and the lint issues.
         """
@@ -948,13 +950,16 @@ class SelfGraph:
             "namespace": self.namespace,
             "has_schema": self._schema is not None,
         }
+        indexes: list[LintIssue] = []
         try:
             reader = await self._reader()
+            indexes = await index_lint(reader)
             counts, issues = await inspect(reader, self.namespace, self._schema)
         except StoreError as exc:
             scans = exc.code == "unsupported_read"
-            return Readiness(ready=scans, reachable=scans, error=str(exc), **fields)
-        return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=issues, **fields)
+            return Readiness(ready=scans, reachable=scans, error=str(exc), lint=indexes, **fields)
+        lint = [*issues, *indexes]
+        return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=lint, **fields)
 
     @_store_call
     async def suggest_schema(self, *, extend: bool = False, min_count: int = 1) -> Schema:

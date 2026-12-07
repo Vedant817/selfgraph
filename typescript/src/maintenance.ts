@@ -706,9 +706,29 @@ export function lint(
     ];
   }
   found.push(["unresolved_placeholder", entities.filter((e) => e.placeholder).map((e) => e.id)]);
+  return issues(found);
+}
+
+/**
+ * Turn each lint code's findings into an issue with their count and the first five in order, skipping empty ones.
+ *
+ * @param found (Array<[LintIssue["code"], string[]]>): each lint code with what it found.
+ * @return (LintIssue[]): the issues, in code order.
+ */
+function issues(found: Array<[LintIssue["code"], string[]]>): LintIssue[] {
   return found
     .filter(([, ids]) => ids.length)
     .map(([code, ids]) => ({ code, count: ids.length, sample: [...ids].sort(comparePy).slice(0, LINT_SAMPLE) }));
+}
+
+/**
+ * Lint a store's name lookups: display columns that have no pg_trgm index, for a store that reports them.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @return (LintIssue[]): a missing_trgm_index issue whose sample holds the CREATE INDEX statements, or none.
+ */
+export async function indexLint(runner: GraphPrimitives): Promise<LintIssue[]> {
+  return issues([["missing_trgm_index", (await runner.missingNameIndexes?.()) ?? []]]);
 }
 
 /**

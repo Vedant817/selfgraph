@@ -443,7 +443,8 @@ transaction as the application's write.
 **What is refused.** Every write raises `StoreError` with code `read_only_store`.
 A read that lists or counts every row (`entities.list`, `relations.list`,
 `check_answerable`, `namespaces`, `suggest_schema`) or runs Cypher raises code
-`unsupported_read`; `readiness` reports the graph ready with no counts.
+`unsupported_read`; `readiness` reports the graph ready with no counts, and lints
+only the name lookup indexes (below).
 `check_answerable` is refused even when you pass a schema, because it reads every
 entity and relation to judge a question, and this store reads rows only by id,
 by name, or by a walk from known rows. A graph that is not registered, is paused for
@@ -465,7 +466,7 @@ are:
 
 - reads of `hydradb.graphs`, `hydradb.graph_vertex_tables`, and
   `hydradb.graph_edge_tables`, with the catalog rows that name their tables and
-  columns;
+  columns and, for `readiness`, their pg_trgm indexes;
 - `hydradb.reachable_edges(graph, seeds, options)` for one hop at a time;
 - `SELECT <key>, <columns> FROM <registered table> WHERE <key> = ANY(...)`;
 - `SELECT <key>, <name> FROM <registered table> WHERE <name> ILIKE $1 LIMIT $2`,
@@ -479,6 +480,12 @@ trigram index makes it fast on a large table:
 CREATE EXTENSION pg_trgm;
 CREATE INDEX people_full_name_trgm ON people USING gin (full_name gin_trgm_ops);
 ```
+
+`readiness` reports each display column with no pg_trgm index (`gin_trgm_ops` or
+`gist_trgm_ops`, valid and not partial) as a [`missing_trgm_index`](trust.md#readiness)
+lint, whose sample holds the statement to run for that column:
+`CREATE INDEX "people_full_name_trgm" ON "public"."people" USING gin ("full_name" gin_trgm_ops);`.
+Create the extension first.
 
 **Limits.** One hop reads at most 5,000 edges per row, pg_hydradb's limit; a row
 with more edges is read partially and the result has `truncated` set to true.

@@ -95,3 +95,53 @@ def test_a_read_that_fails_during_a_reload_joins_it_and_tries_again():
     store._reload = reload
     assert run(_reloading(read)(store, "ns")) == "rows"
     assert calls == ["ns", "ns"]
+
+
+class _Catalog:
+    VERTICES = [
+        {
+            "label": "company",
+            "relname": "companies",
+            "key": "slug",
+            "key_type": "text",
+            "text_columns": ["slug", "name"],
+        },
+        {"label": "odd", "relname": 'Odd "T"', "key": "id", "key_type": "bigint", "text_columns": ['say "hi"']},
+        {"label": "person", "relname": "people", "key": "id", "key_type": "bigint", "text_columns": ["full_name"]},
+        {"label": "project", "relname": "projects", "key": "id", "key_type": "uuid", "text_columns": []},
+    ]
+
+    async def fetch(self, query, *args):
+        if "FROM hydradb.graphs" in query:
+            return [{"needs_refresh": None}]
+        if "gin_trgm_ops" in query:
+            indexed = {"company": ["slug", "name"], "person": ["id"]}
+            return [{"nspname": "s", "trigram_columns": indexed.get(r["label"], []), **r} for r in self.VERTICES]
+        if "graph_vertex_tables" in query:
+            return [{"nspname": "s", "readable": True, **r} for r in self.VERTICES]
+        return []
+
+    async def close(self):
+        pass
+
+
+def test_readiness_lints_each_display_column_without_a_trigram_index_with_the_index_to_create():
+    from selfgraph import SelfGraph
+
+    store = PgHydraDBStore(URI, graph="work")
+    store._pool = _Catalog()
+    run(store._load_registry())
+    store._ready = True
+    ready = run(SelfGraph(store).readiness())
+    assert (ready.ready, ready.reachable, ready.counts) == (True, True, {})
+    assert [issue.model_dump() for issue in ready.lint] == [
+        {
+            "code": "missing_trgm_index",
+            "count": 2,
+            "sample": [
+                'CREATE INDEX "Odd ""T""_say ""hi""_trgm" ON "s"."Odd ""T""" USING gin ("say ""hi""" gin_trgm_ops);',
+                'CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);',
+            ],
+        }
+    ]
+    run(store.close())

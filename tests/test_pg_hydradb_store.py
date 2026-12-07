@@ -99,6 +99,22 @@ def test_writes_and_full_scans_are_refused_with_a_code(work):
     assert {row["privilege_type"] for row in grants} == {"SELECT"}
 
 
+def test_readiness_lints_each_display_column_without_a_trigram_index(work):
+    name = work[0]
+    g = _graph(work)
+    statements = [
+        f'CREATE INDEX "{table}_{column}_trgm" ON "{name}"."{table}" USING gin ("{column}" gin_trgm_ops);'
+        for table, column in (("companies", "name"), ("people", "full_name"), ("projects", "title"))
+    ]
+    ready = run(g.readiness())
+    assert (ready.ready, ready.reachable) == (True, True)
+    assert [issue.model_dump() for issue in ready.lint] == [
+        {"code": "missing_trgm_index", "count": 3, "sample": statements}
+    ]
+    run(_owner(f"CREATE EXTENSION IF NOT EXISTS pg_trgm; {statements[1]}"))
+    assert run(g.readiness()).lint[0].sample == [statements[0], statements[2]]
+
+
 def test_a_missing_paused_or_unreadable_graph_fails_to_connect(work):
     name, reader = work
     from selfgraph.stores.pg_hydradb import PgHydraDBStore
