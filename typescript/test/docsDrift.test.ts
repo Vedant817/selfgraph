@@ -22,20 +22,29 @@ const STATED_COUNTS = /Both servers register the same (\d+) tools\. Read-only mo
 const read = (path: string): string => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 
 /**
+ * Cut the "Tools" section out of the MCP docs.
+ *
+ * @param doc (string): the text of docs/mcp.md.
+ * @return (string): the section text, up to the next heading.
+ */
+const toolsSection = (doc: string): string => doc.split("\n## Tools\n")[1].split("\n#")[0];
+
+/**
  * List the tool names in the first column of the MCP docs tool table.
  *
  * @param doc (string): the text of docs/mcp.md.
  * @return (string[]): every backticked name in the first column, in table order.
  */
 function toolsTable(doc: string): string[] {
-  const section = doc.split("\n## Tools\n")[1].split("\n#")[0];
-  const rows = section.split("\n").filter((line) => line.startsWith("| `"));
+  const rows = toolsSection(doc)
+    .split("\n")
+    .filter((line) => line.startsWith("| `"));
   return rows.flatMap((line) => [...line.split("|")[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]));
 }
 
 it("states the registered tools in the MCP docs", () => {
   const doc = read("docs/mcp.md");
-  const stated = STATED_COUNTS.exec(doc);
+  const stated = STATED_COUNTS.exec(toolsSection(doc));
   expect([Number(stated?.[1]), Number(stated?.[2])]).toEqual([TOOLS.length, servedTools(true).length]);
   expect(toolsTable(doc).sort()).toEqual(TOOLS.map((t) => t.name).sort());
 });
@@ -47,8 +56,13 @@ it("states tool counts only in the MCP tools section", () => {
       .filter((f) => f.endsWith(".md"))
       .map((f) => (dir ? `${dir}/${f}` : f)),
   ).sort();
+  const strip = (file: string, text: string): string => {
+    if (file !== "docs/mcp.md") return text;
+    const section = toolsSection(text);
+    return text.replace(section, section.replace(STATED_COUNTS, ""));
+  };
   const claims = files.flatMap((file) =>
-    [...read(file).replace(STATED_COUNTS, "").matchAll(COUNT_CLAIM)].map((m) => `${file}: ${m[0]}`),
+    [...strip(file, read(file)).matchAll(COUNT_CLAIM)].map((m) => `${file}: ${m[0]}`),
   );
   expect(claims).toEqual([]);
 });
