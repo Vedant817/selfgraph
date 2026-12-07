@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { HINTS } from "../src/errors.js";
 import { KuzuStore, StoreError } from "../src/index.js";
 import { checkKuzuVersion } from "../src/stores/kuzu.js";
@@ -60,6 +60,22 @@ describe("kuzu version check", () => {
     expect((error as StoreError).code).toBe("outdated_package");
     expect((error as StoreError).message).toContain("found 0.11.2");
     expect(existsSync(join(root, "old"))).toBe(false);
+  });
+
+  it("opens when reading the kuzu version throws", async () => {
+    const kuzu = (await import("kuzu")).default;
+    const spy = vi.spyOn(kuzu.Database, "getVersion").mockImplementation(() => {
+      throw new Error("native getVersion failed");
+    });
+    const path = join(root, "broken", "graph.kuzu");
+    const store = new KuzuStore(path);
+    try {
+      await store.initialize();
+    } finally {
+      spy.mockRestore();
+    }
+    await store.close();
+    await KuzuStore.closeDatabase(path);
   });
 
   it("opens when kuzu reports no readable version", async () => {

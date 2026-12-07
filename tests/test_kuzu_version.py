@@ -61,8 +61,17 @@ def _no_version(name):
     raise AttributeError(name)
 
 
-def test_a_kuzu_store_opens_when_kuzu_has_no_version(monkeypatch, tmp_path):
-    monkeypatch.setattr(kuzu, "__getattr__", _no_version)
-    assert not hasattr(kuzu, "__version__")
+def _broken_version(name):
+    """Stand in for a kuzu module __getattr__ whose native version call fails.
+
+    @param name (str): the attribute name.
+    @return (None): never; raises RuntimeError.
+    """
+    raise RuntimeError(f"native {name} failed")
+
+
+@pytest.mark.parametrize("getattr_", [_no_version, _broken_version])
+def test_a_kuzu_store_opens_when_kuzu_cannot_report_its_version(monkeypatch, tmp_path, getattr_):
+    monkeypatch.setattr(kuzu, "__getattr__", getattr_)
     store = KuzuStore(str(tmp_path / "graph.kuzu"))
     asyncio.run(store.close())

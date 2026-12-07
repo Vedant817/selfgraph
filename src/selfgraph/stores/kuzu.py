@@ -206,6 +206,18 @@ def _check_kuzu_version(version: object) -> None:
     )
 
 
+def _kuzu_version(kuzu: Any) -> object:
+    """Read the version of a loaded kuzu module, which kuzu computes in native code.
+
+    @param kuzu (Any): the loaded kuzu module.
+    @return (object): the version string, or None when the module cannot report one.
+    """
+    try:
+        return kuzu.__version__
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _release_store(key: object) -> None:
     """Release one open-store reference, closing the cached database once the last store lets it go.
 
@@ -376,7 +388,7 @@ class KuzuStore(AutoCommitStore):
             raise StoreError(
                 "the 'kuzu' package is required for KuzuStore; pip install \"selfgraph[kuzu]\"", code="missing_package"
             ) from exc
-        _check_kuzu_version(getattr(kuzu, "__version__", None))
+        _check_kuzu_version(_kuzu_version(kuzu))
         check_options(
             "KuzuStore",
             (key for key in db_kwargs if key not in inspect.signature(kuzu.Database).parameters),
