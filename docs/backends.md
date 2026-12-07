@@ -37,7 +37,8 @@ GitHub. Its last release is 0.11.3, from 10 October 2025. This has these effects
 
 - Kuzu gets no more fixes from upstream.
 - The Python SDK works only with kuzu 0.11.3. With an older kuzu, the first
-  insert fails with `function JSON is not defined`. The TypeScript SDK is
+  insert fails with a Kuzu catalog error about the `JSON` function. If pip
+  keeps an older kuzu, run `pip install "kuzu==0.11.3"`. The TypeScript SDK is
   tested with kuzu 0.11.3.
 - SelfGraph still supports `KuzuStore`, and CI still runs the test suites on
   it. Kuzu is also the default store of `SelfGraph.connect`, `from_env`, the
