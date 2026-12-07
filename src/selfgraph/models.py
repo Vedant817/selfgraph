@@ -1304,7 +1304,12 @@ class AnswerabilityReport(BaseModel):
 
 class LintIssue(BaseModel):
     code: Literal[
-        "orphan_entity", "unsupported_fact", "stale_decision_step", "type_off_schema", "unresolved_placeholder"
+        "orphan_entity",
+        "unsupported_fact",
+        "stale_decision_step",
+        "type_off_schema",
+        "unresolved_placeholder",
+        "missing_trgm_index",
     ]
     count: int
     sample: list[str] = Field(default_factory=list)

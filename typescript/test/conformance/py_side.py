@@ -2236,6 +2236,7 @@ PG_ROWS = {
         ["24", "1", "ACME Corp", None],
     ],
 }
+PG_TRIGRAM = {"company": ["name"]}
 PG_WALK = [
     ["works_at", "10"],
     ["works_at", "11"],
@@ -2260,6 +2261,10 @@ class _PgPool:
         """
         if "FROM hydradb.graphs" in query:
             return [{"needs_refresh": None}]
+        if "gin_trgm_ops" in query:
+            return [
+                {"nspname": "s", "trigram_columns": PG_TRIGRAM.get(row["label"], []), **row} for row in self.vertices
+            ]
         if "graph_vertex_tables" in query:
             return [{"nspname": "s", "readable": True, **row} for row in self.vertices]
         if "graph_edge_tables" in query:
@@ -2346,7 +2351,7 @@ async def pg_store():
             sorted(r.id for r in near.relations),
         ],
         "relation": to_jsonable(await graph.relations.get("relation:works_at:10")),
-        "readiness": readiness.model_dump(include={"ready", "reachable", "error"}),
+        "readiness": readiness.model_dump(include={"ready", "reachable", "error", "lint"}),
         "draft": to_jsonable(await store.draft_schema()),
         "duplicate_get": (await duplicate.get_node("default", "Entity", "persons:1"))["name"],
         "duplicate_draft": await error_of(duplicate.draft_schema()),
