@@ -256,7 +256,7 @@ _FORMAT = re.compile(f"[{FORMAT_CLASS}]")
 _PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}]+")
 _NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
-_LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}])\.(?=[{ALNUM_CLASS}])")
+_LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
 _DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_LETTER = re.compile(r"(?<=[0-9])(?=[A-Z])")

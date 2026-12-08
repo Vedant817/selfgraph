@@ -99,8 +99,8 @@ A derived entity id slugs both the type and name:
   `i` and a combining dot that can land out of order;
 - whitespace runs turned into one hyphen;
 - `+` and `#` spelled out as the words `plus` and `sharp`;
-- a dot that starts a word, before a letter or a digit, spelled out as the word
-  `dot`;
+- a single dot that starts a word, before a letter or a digit, spelled out as
+  the word `dot`;
 - other punctuation, symbols, and emoji dropped from the name. Combining marks,
   such as the vowel signs of Devanagari or Thai, are part of the word and stay.
 
@@ -110,7 +110,8 @@ type `Per son` gives `per-son:bob`, and `राम` and `रीमा` stay apar
 `language:c-sharp`, and `language:c`, and `Disney+` gives `service:disney-plus`,
 so `C++` and `C plus plus` share an id. `.NET` gives `language:dot-net` and `NET`
 gives `language:net`. A dot inside a word is dropped as before, so `ASP.NET`
-gives `language:asp-net` and `Node.js` gives `language:node-js`. A name with
+gives `language:asp-net` and `Node.js` gives `language:node-js`. A dot after
+another dot, as in `..NET` or `...Then`, is dropped too. A name with
 nothing else left keeps its symbols (`person:😀`).
 
 A graph written before `+` and `#` were spelled out holds `C++` under

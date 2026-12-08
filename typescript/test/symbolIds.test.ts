@@ -83,7 +83,9 @@ it("does not read a word after a leading dot as a legal suffix", () => {
 
 it("keeps the ids of names with inner or bare dots", () => {
   expect(
-    ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "..."].map((n) => entityId("Thing", n)),
+    ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "...", "..NET", "...Then"].map((n) =>
+      entityId("Thing", n),
+    ),
   ).toEqual([
     "thing:asp-net",
     "thing:node-js",
@@ -94,6 +96,8 @@ it("keeps the ids of names with inner or bare dots", () => {
     "thing:net",
     "thing:.",
     "thing:...",
+    "thing:net",
+    "thing:then",
   ]);
   expect(entityId("Company", "Acme, Inc.")).toBe("company:acme");
 });

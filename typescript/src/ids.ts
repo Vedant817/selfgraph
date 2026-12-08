@@ -32,7 +32,7 @@ export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
 ];
-const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}])\\.(?=[${ALNUM_CLASS}])`, "gu");
+const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}.])\\.(?=[${ALNUM_CLASS}])`, "gu");
 export const DOT_WORD = " dot ";
 const CAMEL = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
 const DIGIT_LETTER = /(?<=[0-9])(?=[A-Z])/g;

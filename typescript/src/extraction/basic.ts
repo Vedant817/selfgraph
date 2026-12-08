@@ -10,7 +10,7 @@ import { assembleExtraction, FALLBACK_TYPE, type RawEntity, type RawRelation, Wa
 
 const WORD = `[${WORD_CLASS}${MARK_CLASS}&.'\\-]`;
 const UPPER = `[${UPPERCASE.map((cp) => `\\u{${cp.toString(16)}}`).join("")}]`;
-const NAME = `(?:(?<![${WORD_CLASS}${MARK_CLASS}.])\\.+)?${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
+const NAME = `(?:(?<![${WORD_CLASS}${MARK_CLASS}.])\\.)?${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
 const NUMBER = `[${DECIMAL_CLASS}]${WORD}*`;
 const CAP = new RegExp(`(${NAME}(?:[${PY_WS_CLASS}]+${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`, "gu");
 const CASELESS = new RegExp(CASELESS_LETTER, "u");

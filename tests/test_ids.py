@@ -181,7 +181,7 @@ def test_leading_dot_word_is_not_a_legal_suffix():
 
 
 def test_inner_and_bare_dots_keep_their_ids():
-    names = ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "..."]
+    names = ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "...", "..NET", "...Then"]
     assert [ids.entity_id("Thing", name) for name in names] == [
         "thing:asp-net",
         "thing:node-js",
@@ -192,6 +192,8 @@ def test_inner_and_bare_dots_keep_their_ids():
         "thing:net",
         "thing:.",
         "thing:...",
+        "thing:net",
+        "thing:then",
     ]
     assert ids.entity_id("Company", "Acme, Inc.") == "company:acme"
 
