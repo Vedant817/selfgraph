@@ -157,7 +157,10 @@ export async function writeEntityRelevance(
   let written = 0;
   for (const [eid, props] of await ops.nodesById(runner, ns, L_ENTITY, [...scores.keys()])) {
     const e = decodeEntity(props);
-    const encoded = encodeEntityProps({ ns, ...e, relevance: scores.get(eid)!, relevance_at: at });
+    const encoded = {
+      ...encodeEntityProps({ ns, ...e, relevance: scores.get(eid)!, relevance_at: at }),
+      ...ops.propertyHistory(props),
+    };
     byType.set(e.type, [...(byType.get(e.type) ?? []), [eid, encoded]]);
     written++;
   }
@@ -577,7 +580,16 @@ export async function renameEntityType(
   if (!apply) return result;
   if (result.conflicts.length) throw new ConflictError("Entity", result.conflicts[0]!);
   for (const e of entities) if (!moved.has(e.id)) await runner.removeNodeLabel(ns, L_ENTITY, e.id, e.type);
-  const rows: NodeRow[] = entities.map((e) => [swap(e.id), encodeEntityProps({ ...e, ns, id: swap(e.id), type })]);
+  const stored = await ops.nodesById(
+    runner,
+    ns,
+    L_ENTITY,
+    entities.map((e) => e.id),
+  );
+  const rows: NodeRow[] = entities.map((e) => [
+    swap(e.id),
+    { ...encodeEntityProps({ ...e, ns, id: swap(e.id), type }), ...ops.propertyHistory(stored.get(e.id)) },
+  ]);
   ops.precheckNodes(runner, ns, L_ENTITY, rows);
   await runner.upsertNodes(ns, L_ENTITY, rows, { extra_label: type });
   rids = await moveRelations(runner, ns, edges, moved);
@@ -799,10 +811,12 @@ export async function migrateAttributes(
   const planned: Array<{ id: string; updates: JsonObject; removes: string[]; row: NodeRow; type: string }> = [];
   for (let entity of await scanEntities(runner, ns)) {
     if (ops.entityTypeKey(entity.type) !== type) continue;
+    let stored: Props | undefined;
     if (apply) {
       await runner.lockNode(ns, L_ENTITY, entity.id);
-      const current = await ops.getEntity(runner, ns, entity.id);
-      if (current === null || ops.entityTypeKey(current.type) !== type) continue;
+      stored = (await runner.getNode(ns, L_ENTITY, entity.id)) ?? undefined;
+      const current = stored && decodeEntity(stored);
+      if (!current || ops.entityTypeKey(current.type) !== type) continue;
       entity = current;
     }
     const props = entity.properties;
@@ -827,7 +841,11 @@ export async function migrateAttributes(
     if (apply) {
       const properties = { ...props, ...updates };
       for (const k of removes) delete properties[k];
-      const encoded = encodeEntityProps({ ...entity, ns, properties, updated_at: new Date() });
+      const ts = new Date();
+      const encoded = {
+        ...encodeEntityProps({ ...entity, ns, properties, updated_at: ts }),
+        ...ops.propertyHistory(stored, properties, ts),
+      };
       planned.push({ id: entity.id, updates, removes, row: [entity.id, encoded], type: entity.type });
     }
   }

@@ -151,7 +151,9 @@ async def write_entity_relevance(runner: Any, ns: str, scores: dict[str, float],
     for eid, props in (await _ops._nodes_by_id(runner, ns, L_ENTITY, list(scores))).items():
         e = decode_entity(props)
         fields = e.model_dump(exclude={"relevance", "relevance_at", "warnings"})
-        encoded = encode_entity_props(ns=ns, **fields, relevance=scores[eid], relevance_at=at)
+        encoded = encode_entity_props(ns=ns, **fields, relevance=scores[eid], relevance_at=at) | _ops.property_history(
+            props
+        )
         by_type.setdefault(e.type, []).append((eid, encoded))
     await _ops._precheck_nodes(runner, ns, L_ENTITY, [row for rows in by_type.values() for row in rows])
     for etype, rows in by_type.items():
@@ -533,10 +535,12 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     for e in entities:
         if e.id not in moved:
             await runner.remove_node_label(ns, L_ENTITY, e.id, e.type)
+    stored = await _ops._nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
     rows = [
         (
             swap(e.id),
-            encode_entity_props(ns=ns, **{**e.model_dump(exclude={"warnings"}), "id": swap(e.id), "type": new}),
+            encode_entity_props(ns=ns, **{**e.model_dump(exclude={"warnings"}), "id": swap(e.id), "type": new})
+            | _ops.property_history(stored.get(e.id)),
         )
         for e in entities
     ]
@@ -745,7 +749,8 @@ async def migrate_attributes(
             continue
         if apply:
             await runner.lock_node(ns, L_ENTITY, entity.id)
-            entity = await _ops.get_entity(runner, ns, entity.id)
+            stored = await runner.get_node(ns, L_ENTITY, entity.id)
+            entity = decode_entity(stored) if stored else None
             if entity is None or _ops.entity_type_key(entity.type) != type:
                 continue
         props = entity.properties
@@ -772,7 +777,9 @@ async def migrate_attributes(
             fields = entity.model_dump(exclude={"warnings"})
             fields["properties"] = {k: v for k, v in props.items() if k not in removes} | updates
             fields["updated_at"] = _ops.now()
-            encoded = encode_entity_props(ns=ns, **fields)
+            encoded = encode_entity_props(ns=ns, **fields) | _ops.property_history(
+                stored, fields["properties"], fields["updated_at"]
+            )
             planned.append((entity.id, updates, removes, encoded, entity.type))
     result.conflicts.sort()
     if not apply:

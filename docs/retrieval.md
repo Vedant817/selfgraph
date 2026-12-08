@@ -382,6 +382,7 @@ CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
 | Preferences (also) | Left out when the subject or value entity no longer exists. |
 | Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. |
 | Entities | First stored by T, or an endpoint, subject, value, or about entity of a relation or preference version valid at T. |
+| Entity properties | The properties stored at T. A property change takes effect when it is written, so it has no `event_time`. |
 | Passages | Their source version's effective time (the insert's `event_time`, else when it was stored) is at or before T, and no [replacing version](inserting.md#replacing-a-source) took effect by T. |
 
 What follows from these rules:
@@ -416,11 +417,12 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | A certification | The one in force at `known_at`, from the relation's `certifications`; one made later reads as uncertified, and one removed later as still certified. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
+| Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
 undone: a delete, a merge or unmerge, a decay score, a decision update, or an
-entity's changed properties read as they are now.
+entity's changed name, aliases, or external ids read as they are now.
 
 ## How it works
 

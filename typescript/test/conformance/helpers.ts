@@ -107,6 +107,7 @@ export function mask(value: unknown): unknown {
         if (k === "sync_folder") return [k, "<folder>"];
         if (k === "message") return [k, "<message>"];
         if (k === "evidence_json" && typeof v === "string") return [k, mask(v)];
+        if (k === "history_json" && typeof v === "string") return [k, mask(JSON.parse(v))];
         return [mask(k) as string, mask(v)];
       }),
     );

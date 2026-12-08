@@ -523,3 +523,30 @@ def test_from_iso_reads_stored_times_with_the_parse_time_grammar():
     assert from_iso("2024-01-01T00:00:59.1Z") == datetime(2024, 1, 1, 0, 0, 59, 100000, tzinfo=timezone.utc)
     assert from_iso("2024-01-01T00:00:00") == utc(2024)
     assert from_iso("2024-01-01 05:30+05:30") == utc(2024)
+
+
+def test_entity_property_edits_read_as_of_and_known_at():
+    g = fresh_graph("asof")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "Engineer"}}]}))
+    first = instant()
+    run(g.entities.update("person:ann", properties={"title": "CTO"}))
+    second = instant()
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "CEO"}}]}))
+    third = instant()
+    run(g.maintenance.migrate_attributes("Person", "rename", from_key="title", to_key="role", dry_run=False))
+    run(g.maintenance.decay(dry_run=False))
+    run(g.maintenance.rename_type("Person", "Human", dry_run=False))
+
+    def props(**at):
+        result = run(g.retrieve("Ann", **at))
+        assert result.seeds[0].entity.properties == result.subgraph.entities[0].properties
+        return result.subgraph.entities[0].properties
+
+    assert props(as_of=first) == {"title": "Engineer"}
+    assert props(as_of=second) == {"title": "CTO"}
+    assert "Ann [Human] {title=CTO}" in run(g.retrieve("Ann", as_of=second)).context
+    assert props(as_of=third) == {"title": "CEO"}
+    assert props() == {"role": "CEO"}
+    assert props(as_of=third, known_at=first) == {"title": "Engineer"}
+    assert run(g.neighbors("human:ann", as_of=first)).start.properties == {"title": "Engineer"}
+    assert run(g.search("Ann", as_of=second)).hits[0].entity.properties == {"title": "CTO"}
