@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import WORD_CLASS, lower, upper
+from ._unicode import SYMBOL_CLASS, WORD_CLASS, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -253,7 +253,9 @@ _WS = re.compile(r"\s+")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MARK = re.compile(f"[{MARK_CLASS}]")
 _FORMAT = re.compile(f"[{FORMAT_CLASS}]")
-_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}]+")
+_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
+_SYMBOL = re.compile(f"[{SYMBOL_CLASS}]+")
+_TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
 _NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -349,6 +351,24 @@ def normalize_text(value: str) -> str:
     return unicodedata.normalize("NFC", value)
 
 
+def _fold_name(value: str) -> str:
+    """NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
+
+    @param value (str): the text to fold.
+    @return (str): the NFKC-normalized, casefolded text.
+    """
+    return unicodedata.normalize("NFKC", casefold(unicodedata.normalize("NFKC", value).replace("\u0130", "i")))
+
+
+def _name_slug(text: str) -> str:
+    """Fold a name with _fold_name, strip it, and turn runs of whitespace into single hyphens.
+
+    @param text (str): the name to slugify.
+    @return (str): the folded, hyphenated name.
+    """
+    return _WS.sub("-", _fold_name(text).strip())
+
+
 def slug(text: str) -> str:
     """Lowercase ``text``, turn runs of whitespace into single hyphens, and NFC-normalize the result.
 
@@ -385,13 +405,15 @@ def _canonical_name(type: str, name: str) -> str:
     @param name (str): the raw entity name.
     @return (str): the canonical hyphenated form.
     """
-    words = _PUNCT.sub(" ", _spell_symbols(normalize_text(lower(_FORMAT.sub("", name).strip())))).split()
+    name = _FORMAT.sub("", name)
+    folded = _fold_name(_TRADE_MARKS.sub("", name).strip())
+    words = _PUNCT.sub(" ", _SYMBOL.sub(r" \g<0> ", _spell_symbols(folded))).split()
     if _is_org_type(type):
         if words and words[0] == "the":
             words = words[1:]
         while len(words) > 1 and words[-1] in _ENTITY_SUFFIXES:
             words = words[:-1]
-    return "-".join(words) if words else slug(name)
+    return "-".join(words) if words else _name_slug(name)
 
 
 def _reject_type_colon(type: str) -> None:
@@ -425,7 +447,7 @@ def _canonical_id(eid: Any) -> Any:
     if not isinstance(eid, str) or ":" not in eid:
         return eid
     prefix, name = eid.split(":", 1)
-    return f"{slug(prefix)}:{slug(name)}"
+    return f"{slug(prefix)}:{_name_slug(name)}"
 
 
 def _require_entity_shape(eid: str) -> None:
@@ -444,8 +466,8 @@ def _require_entity_shape(eid: str) -> None:
 def canonical_entity_id(eid: str) -> str:
     """Canonicalise an explicit entity id the way entity_id shapes a derived one, so case and spacing variants match.
 
-    The type prefix and the name part, split at the first colon, are each NFC-normalized, lowercased, stripped,
-    and have whitespace runs turned into single hyphens.
+    The type prefix and the name part, split at the first colon, are each stripped and have whitespace runs turned
+    into single hyphens. The prefix is lowercased and NFC-normalized, the name NFKC-normalized and casefolded.
 
     @param eid (str): the entity id as given.
     @return (str): the canonical entity id; raises ValidationError when it is not a 'type:name' string with a

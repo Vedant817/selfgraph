@@ -2,9 +2,10 @@ import { blake2b } from "@noble/hashes/blake2.js";
 import { bytesToHex, concatBytes } from "@noble/hashes/utils.js";
 
 import { ValidationError } from "./errors.js";
+import { casefold } from "./internal/casefold.js";
 import { FORMAT_CLASS, MARK_CLASS } from "./internal/marks.js";
 import { cpLen, PY_WS_CLASS, pyCollapseWs, pyRepr, pySplit, pyStrip, utf8 } from "./internal/py.js";
-import { lower, upper, WORD_CLASS } from "./internal/unicode.js";
+import { lower, SYMBOL_CLASS, upper, WORD_CLASS } from "./internal/unicode.js";
 import type { Evidence } from "./models.js";
 import { requireStr } from "./validate.js";
 
@@ -26,7 +27,9 @@ const tagged = (prefix: (typeof ID_PREFIXES)[number], rest: string): string => `
 
 const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
 const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
-const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}]+`, "gu");
+const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLASS}]+`, "gu");
+const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
+const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
 export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
@@ -123,6 +126,26 @@ export function normalizeText(value: string): string {
 }
 
 /**
+ * NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
+ *
+ * @param value (string): the text to fold.
+ * @return (string): the NFKC-normalized, casefolded text.
+ */
+function foldName(value: string): string {
+  return casefold(value.normalize("NFKC").replaceAll("\u0130", "i")).normalize("NFKC");
+}
+
+/**
+ * Fold a name with foldName, strip it, and turn runs of whitespace into single hyphens.
+ *
+ * @param text (string): the name to slugify.
+ * @return (string): the folded, hyphenated name.
+ */
+function nameSlug(text: string): string {
+  return pyCollapseWs(pyStrip(foldName(text)), "-");
+}
+
+/**
  * Lowercase text, turn runs of whitespace into single hyphens, and NFC-normalize the result.
  *
  * @param text (string): the text to slugify.
@@ -160,12 +183,14 @@ export function spellSymbols(text: string): string {
  * @return (string): the canonical hyphenated form.
  */
 export function canonicalName(type: string, rawName: string): string {
-  let words = pySplit(spellSymbols(normalizeText(lower(pyStrip(rawName.replace(FORMAT, ""))))).replace(PUNCT, " "));
+  const name = rawName.replace(FORMAT, "");
+  const folded = foldName(pyStrip(name.replace(TRADE_MARKS, "")));
+  let words = pySplit(spellSymbols(folded).replace(SYMBOL, " $& ").replace(PUNCT, " "));
   if (isOrgType(type)) {
     if (words.length > 0 && words[0] === "the") words = words.slice(1);
     while (words.length > 1 && ENTITY_SUFFIXES.has(words[words.length - 1]!)) words = words.slice(0, -1);
   }
-  return words.length > 0 ? words.join("-") : slug(rawName);
+  return words.length > 0 ? words.join("-") : nameSlug(name);
 }
 
 /** Reject the id separator in a type. @param type (string): entity type. @return (void): nothing. */
@@ -179,7 +204,7 @@ export function rejectTypeColon(type: string): void {
 }
 
 /**
- * Derive an entity id "<type>:<canonical-name>", dropping punctuation but spelling out + and #, keeping combining marks, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
+ * Derive an entity id "<type>:<canonical-name>", NFKC-normalizing and casefolding the name, dropping punctuation but spelling out + and #, keeping combining marks and symbol runs, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
  *
  * @param type (string): the entity type.
  * @param name (string): the entity name.
@@ -197,12 +222,12 @@ export function entityId(type: string, name: string): string {
  * Canonicalise an entity id without validating it.
  *
  * @param eid (T): the entity id as given; text without a colon, or a non-string, is returned as is.
- * @return (T): the type prefix and the name part, each NFC-normalized and slugified.
+ * @return (T): the slugified type prefix and the NFKC-normalized, casefolded, hyphenated name part.
  */
 export function canonicalId<T>(eid: T): T {
   if (typeof eid !== "string" || !eid.includes(":")) return eid;
   const at = eid.indexOf(":");
-  return `${slug(eid.slice(0, at))}:${slug(eid.slice(at + 1))}` as T;
+  return `${slug(eid.slice(0, at))}:${nameSlug(eid.slice(at + 1))}` as T;
 }
 
 /**
@@ -223,8 +248,8 @@ export function requireEntityShape(eid: string): void {
  * Canonicalise an explicit entity id the way entityId shapes a derived one, so case and spacing variants match.
  *
  * @param eid (unknown): the entity id as given.
- * @return (string): the type prefix and the name part, each NFC-normalized and slugified; throws ValidationError when
- *   it is not a "type:name" string with a non-empty type and name.
+ * @return (string): the slugified type prefix and the NFKC-normalized, casefolded, hyphenated name part; throws
+ *   ValidationError when it is not a "type:name" string with a non-empty type and name.
  */
 export function canonicalEntityId(eid: unknown): string {
   requireStr("entity id", eid);
