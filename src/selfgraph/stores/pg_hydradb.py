@@ -770,7 +770,7 @@ class PgHydraDBStore:
     async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
         raise unsupported_read("count every row")
 
-    async def run_cypher(self, query: str, params: Mapping[str, Any] | None = None) -> Any:
+    async def run_cypher(self, query: str, params: Mapping[str, Any] | None = None, **limits: Any) -> Any:
         raise unsupported_read("run Cypher")
 
     @asynccontextmanager

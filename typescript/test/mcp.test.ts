@@ -363,7 +363,7 @@ it("enforces raw Cypher limits before store dispatch", async () => {
     `RETURN '${ignored}' AS \`${ignored}\` /* ${ignored} */`,
   ]) {
     await expect(graph.runCypher(query)).resolves.toEqual(result);
-    expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined);
+    expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined, { timeout: 30, max_rows: 10_000 });
   }
 });
 

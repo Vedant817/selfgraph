@@ -1,5 +1,5 @@
 import type { z } from "zod";
-
+import type { CypherLimits } from "./internal/cypherGuard.js";
 import type { CypherResult, Extraction, InsertWarning, JsonValue, ParsedDocument } from "./models.js";
 
 export type Props = Record<string, unknown>;
@@ -108,7 +108,15 @@ export interface Provider extends LLMClient, Embedder {
 
 export interface GraphPrimitives {
   readonly parallelReads?: number;
-  runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult>;
+  /**
+   * Run a single Cypher statement and return its rows, stopping it at the timeout or row cap the store supports.
+   *
+   * @param query (string): the Cypher statement.
+   * @param params (Record<string, JsonValue> | null): the query parameters.
+   * @param limits (CypherLimits): timeout, the seconds it may run, and max_rows, the most rows it may return.
+   * @return (Promise<CypherResult>): the rows.
+   */
+  runCypher(query: string, params?: Record<string, JsonValue> | null, limits?: CypherLimits): Promise<CypherResult>;
   getNode(ns: string, label: string, id: string): Promise<Props | null>;
   nodeExists(ns: string, label: string, id: string): Promise<boolean>;
   /**

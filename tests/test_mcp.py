@@ -260,7 +260,7 @@ def test_raw_cypher_limits_before_store_dispatch():
         f"RETURN '{ignored}' AS `{ignored}` /* {ignored} */",
     ):
         assert run(graph.run_cypher(query)) == CypherResult()
-        store.run_cypher.assert_awaited_with(query, None)
+        store.run_cypher.assert_awaited_with(query, None, timeout=30.0, max_rows=10_000)
 
 
 def test_event_time_and_metadata_reach_the_sdk_and_empty_updates_fail():

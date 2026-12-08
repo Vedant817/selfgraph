@@ -11,7 +11,14 @@ import {
   splitScheme,
   ValidationError,
 } from "../errors.js";
-import { BLANK, blankLexicalTokens } from "../internal/cypherGuard.js";
+import {
+  BLANK,
+  blankLexicalTokens,
+  type CypherLimits,
+  cypherRowsError,
+  cypherTimeoutError,
+  timeoutMs,
+} from "../internal/cypherGuard.js";
 import { activeStores } from "../internal/execution.js";
 import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
@@ -60,6 +67,7 @@ interface KuzuQueryResult {
   getAll(): Promise<Array<Record<string, unknown>>>;
   getColumnNames(): Promise<string[]> | string[];
   getColumnDataTypes(): Promise<string[]> | string[];
+  getNumTuples(): number;
   close?(): void;
 }
 
@@ -76,6 +84,8 @@ interface KuzuConnection {
     params: Record<string, unknown>,
   ): Promise<KuzuQueryResult | KuzuQueryResult[]>;
   close?(): Promise<void> | void;
+  setQueryTimeout(timeoutInMs: number): void;
+  _connection?: { setQueryTimeout(timeoutInMs: number): void };
 }
 
 export interface KuzuStoreOptions {
@@ -501,7 +511,22 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     this.cacheKey = this.path === "" || this.path === ":memory:" ? Symbol() : this.path;
   }
 
-  private async exec(query: string, params?: Record<string, unknown> | null, raw = false): Promise<CypherResult> {
+  /**
+   * Run one statement on the shared connection, setting the query timeout for it alone and checking the row cap before any row is read.
+   *
+   * @param query (string): the statement.
+   * @param params (Record<string, unknown> | null): its parameters.
+   * @param raw (boolean): the statement is a caller's raw Cypher.
+   * @param limits (CypherLimits): timeout, the seconds it may run, and max_rows, the most rows it may return.
+   * @return (CypherResult): the rows.
+   */
+  private async exec(
+    query: string,
+    params?: Record<string, unknown> | null,
+    raw = false,
+    limits: CypherLimits = {},
+  ): Promise<CypherResult> {
+    const { timeout, max_rows } = limits;
     let conn = await this.conn.get();
     const box = activeStores.getStore()?.get(this);
     const pinned = this.leases > 0;
@@ -520,15 +545,28 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       this.leases += 1;
     }
     this.raw ||= raw;
-    const res =
-      params && Object.keys(params).length
-        ? await conn.execute(await conn.prepare(query), params)
-        : await conn.query(query);
+    let res: KuzuQueryResult | KuzuQueryResult[];
+    if (timeout != null) {
+      await conn.init();
+      conn.setQueryTimeout(timeoutMs(timeout));
+    }
+    try {
+      res =
+        params && Object.keys(params).length
+          ? await conn.execute(await conn.prepare(query), params)
+          : await conn.query(query);
+    } catch (exc) {
+      if (timeout != null && errorMessage(exc) === "Interrupted.") throw cypherTimeoutError(timeout, exc);
+      throw exc;
+    } finally {
+      if (timeout != null) conn._connection?.setQueryTimeout(0);
+    }
     if (Array.isArray(res)) {
       for (const r of res) r.close?.();
       throw new StoreError(MULTI_STATEMENT);
     }
     try {
+      if (max_rows != null && res.getNumTuples() > max_rows) throw cypherRowsError(max_rows);
       const columns = await res.getColumnNames();
       const types = await res.getColumnDataTypes();
       const all = await res.getAll();
@@ -570,10 +608,15 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     return (await now()) === first;
   }
 
-  override async runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult> {
+  override async runCypher(
+    query: string,
+    params?: Record<string, JsonValue> | null,
+    limits: CypherLimits = {},
+  ): Promise<CypherResult> {
     if (nonEmptyStatements(query) > 1) throw new StoreError(MULTI_STATEMENT);
     requireTypedParams(params);
-    return this._run(query, params, true);
+    await this.flushWrites();
+    return this.executeQuery(query, params, true, limits);
   }
 
   /**
@@ -596,10 +639,11 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     query: string,
     params?: Record<string, unknown> | null,
     raw = false,
+    limits: CypherLimits = {},
   ): Promise<CypherResult> {
     this.requireOpen();
     try {
-      return await this.onPath(() => this.exec(query, params, raw));
+      return await this.onPath(() => this.exec(query, params, raw, limits));
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
       throw kuzuError(exc, "Kuzu query failed");

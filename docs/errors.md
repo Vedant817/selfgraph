@@ -159,6 +159,16 @@ Shorten the Cypher statement or reduce its delimiter nesting before trying again
 Raw Cypher is limited to 65,536 UTF-8 bytes and 32 nested delimiters. The
 error identifies which limit the `query` exceeded.
 
+#### `cypher_run_limit`
+
+The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.
+
+`run_cypher` runs each query with a timeout of 30 seconds and a cap of
+10,000 rows unless the graph's `cypher_timeout` and `cypher_max_rows`
+options or the call's own `timeout` and `max_rows` set others. The `field` is `timeout` or `max_rows`, naming the limit that stopped
+the query. See [backends](backends.md#raw-cypher-limits) for which stores
+apply the timeout.
+
 #### `scan_too_large`
 
 The duplicate scan would compare more same-type entity pairs than

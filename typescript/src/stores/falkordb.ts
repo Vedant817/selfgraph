@@ -1,6 +1,7 @@
 import type { FalkorDB, FalkorDBOptions, Graph, GraphReply, QueryParams } from "falkordb";
 
 import { connectionReason, errorMessage, escapeControls, StoreError, TransientError } from "../errors.js";
+import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
 import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
 import { L_EVIDENCE, LABELS } from "../labels.js";
@@ -126,7 +127,19 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     this.clientOptions = clientOptions;
   }
 
-  protected async _run(query: string, params?: Record<string, unknown> | null): Promise<CypherResult> {
+  /**
+   * Run one statement, with FalkorDB's per-query timeout when one is given.
+   *
+   * @param query (string): the statement.
+   * @param params (Record<string, unknown> | null): its parameters.
+   * @param timeout (number | null): seconds it may run, or null for the server default.
+   * @return (CypherResult): the rows.
+   */
+  protected async _run(
+    query: string,
+    params?: Record<string, unknown> | null,
+    timeout: number | null = null,
+  ): Promise<CypherResult> {
     this.requireOpen();
     let graph: Graph;
     try {
@@ -141,9 +154,13 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     }
     let res: GraphReply<Record<string, unknown>>;
     try {
-      res = await graph.query<Record<string, unknown>>(query, { params: (params ?? {}) as QueryParams });
+      res = await graph.query<Record<string, unknown>>(query, {
+        params: (params ?? {}) as QueryParams,
+        ...(timeout === null ? {} : { TIMEOUT: timeoutMs(timeout) }),
+      });
     } catch (exc) {
       const message = errorMessage(exc);
+      if (timeout !== null && message.toLowerCase().includes("timed out")) throw cypherTimeoutError(timeout, exc);
       if (TRANSIENT_MARKERS.some((k) => message.toLowerCase().includes(k))) {
         throw new TransientError(`FalkorDB transient error: ${message}`, { cause: exc, code: "store_busy" });
       }
@@ -162,6 +179,14 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     }
     checkResultDepth(rows);
     return { columns, rows, counters, warnings: [] };
+  }
+
+  override async runCypher(
+    query: string,
+    params?: Record<string, JsonValue> | null,
+    limits: CypherLimits = {},
+  ): Promise<CypherResult> {
+    return this._run(query, params, limits.timeout ?? null);
   }
 
   /** Create the graph key, then the id and evidence target indexes, so lookups by id skip a label scan. */
