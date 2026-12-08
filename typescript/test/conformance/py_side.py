@@ -2092,6 +2092,28 @@ async def synced_folder(graph):
         shutil.rmtree(base, ignore_errors=True)
 
 
+async def failed_sync(graph):
+    """Sync three sources where the middle one fails to extract, with remove_missing, as the TypeScript side does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): each source's id and status, and each warning's code, source, and message.
+    """
+
+    class Extractor:
+        async def extract(self, document):
+            if "BOOM" in document.text:
+                raise RuntimeError("provider 500")
+            return Extraction.model_validate({"entities": [{"type": "Person", "name": document.text}]})
+
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_failsync", extractor=Extractor())
+    await g.insert.sync({"old.md": "Olga"})
+    result = await g.insert.sync({"a.md": "Ann", "b.md": "BOOM", "c.md": "Cid"}, remove_missing=True)
+    return {
+        "sources": [[s.source_id, s.status] for s in result.sources],
+        "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
+    }
+
+
 async def mcp_argument_errors():
     """Check MCP tool arguments that both servers must reject, with the pydantic rules the Python server applies.
 
@@ -3007,6 +3029,7 @@ async def write(graph):
     out["mcp_arguments"] = await mcp_argument_errors()
     out["mcp_insert_reply"] = mcp_insert_reply()
     out["synced_folder"] = await synced_folder(graph)
+    out["failed_sync"] = await failed_sync(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
     for bad in ({"crm": ""}, {"crm": " \t"}):

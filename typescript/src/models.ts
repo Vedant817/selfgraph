@@ -340,7 +340,7 @@ export interface InsertResult {
   source_diff: SourceDiff | null;
 }
 
-export type SyncStatus = "unchanged" | "added" | "updated" | "removed";
+export type SyncStatus = "unchanged" | "added" | "updated" | "removed" | "failed";
 
 export interface SyncedSource {
   source_id: string;

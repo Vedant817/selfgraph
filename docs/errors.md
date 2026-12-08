@@ -595,6 +595,14 @@ narrow `--glob` to leave it out.
 The MCP `sync_folder` tool also skips a linked file that leads outside the
 server's working directory.
 
+#### `source_failed`
+
+`insert.sync` could not sync a source, so it was left as it is and
+`remove_missing` retired nothing in that call. The message names the source and
+the failure. Sync again once the cause is fixed.
+
+The source gets the status `failed`, and the sources after it still run.
+
 #### `credential_file_readable`
 
 A user config file that holds a credential can be read by other users on this

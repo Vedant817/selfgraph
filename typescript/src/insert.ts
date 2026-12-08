@@ -8,6 +8,7 @@ import * as ids from "./ids.js";
 import { comparePy, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
 import { L_SOURCE_VERSION, L_TRACE } from "./labels.js";
+import { summarizeError } from "./llm/index.js";
 import { type ExtractionTasks, taskCap } from "./llm/tasks.js";
 import {
   asInput,
@@ -605,7 +606,8 @@ export class Insert {
    * A source whose only current version already has this exact text is unchanged and costs no extraction and no
    * write, unless a chunk of that version failed extraction and marked it incomplete. Any other source goes through
    * insert.text with replace_source. With remove_missing, every other source in the namespace is retired as
-   * replace_source would retire it (invalidated_at set, nothing deleted).
+   * replace_source would retire it (invalidated_at set, nothing deleted). A source that throws is reported as failed
+   * with a source_failed warning, the rest still run, and remove_missing then retires nothing.
    *
    * @param sources (Record<string, string | null>): each source id with its full text; null leaves that source as it is.
    * @param options (SyncOptions): remove_missing, and the extraction, schema, resolver, contradiction, and chunking options of insert.text.
@@ -661,7 +663,15 @@ export class Insert {
         });
         continue;
       }
-      const result = await this.text(text, { ...textOptions, source_id: sourceId, replace_source: true });
+      let result: InsertResult;
+      try {
+        result = await this.text(text, { ...textOptions, source_id: sourceId, replace_source: true });
+      } catch (exc) {
+        synced.push({ source_id: sourceId, status: "failed", source_version: null, source_diff: null, result: null });
+        const message = `${sourceId} failed: ${summarizeError(exc)}`;
+        warnings.push({ ...insertWarning("source_failed", message), source_id: sourceId });
+        continue;
+      }
       synced.push({
         source_id: sourceId,
         status: current.length ? "updated" : "added",
@@ -671,7 +681,7 @@ export class Insert {
       });
       warnings.push(...result.warnings);
     }
-    if (removeMissing) {
+    if (removeMissing && !synced.some((s) => s.status === "failed")) {
       for (const sourceId of await this.graph.read((store, ns) => ops.sourceIds(store, ns))) {
         if (Object.hasOwn(sources, sourceId)) continue;
         const at = new Date();

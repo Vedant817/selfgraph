@@ -656,7 +656,7 @@ class InsertResult(BaseModel):
     source_diff: SourceDiff | None = None
 
 
-SyncStatus = Literal["unchanged", "added", "updated", "removed"]
+SyncStatus = Literal["unchanged", "added", "updated", "removed", "failed"]
 
 
 class SyncedSource(BaseModel):

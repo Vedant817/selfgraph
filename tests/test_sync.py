@@ -149,6 +149,33 @@ def test_a_source_with_a_failed_chunk_is_extracted_again_on_the_next_sync():
     assert statuses(run(g.insert.sync(sources))) == {"notes.md": "unchanged"}
 
 
+class FailingExtractor(CountingExtractor):
+    async def extract(self, document):
+        """Fail on a text that says BOOM, and read the others as CountingExtractor does.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        if "BOOM" in document.text:
+            raise RuntimeError("provider 500")
+        return await super().extract(document)
+
+
+def test_a_failing_source_is_reported_and_the_rest_still_sync():
+    g = fresh_graph("sync-fail", extractor=FailingExtractor())
+    old = run(g.insert.sync({"old.md": "olga KNOWS oleg"})).sources[0].result.relations[0].id
+    result = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "BOOM", "c.md": "cid LIKES tea"}, remove_missing=True))
+    assert statuses(result) == {"a.md": "added", "b.md": "failed", "c.md": "added"}
+    failed = result.sources[1]
+    assert (failed.source_version, failed.source_diff, failed.result) == (None, None, None)
+    assert [(w.code, w.source_id, w.message) for w in result.warnings] == [
+        ("source_failed", "b.md", "b.md failed: ExtractionError: extraction failed: provider 500")
+    ]
+    assert run(g.relations.get(old)).is_current
+    again = run(g.insert.sync({"a.md": "ann KNOWS bob", "c.md": "cid LIKES tea"}, remove_missing=True))
+    assert statuses(again) == {"a.md": "unchanged", "c.md": "unchanged", "old.md": "removed"}
+
+
 @pytest.mark.parametrize(
     ("sources", "message"),
     [

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, expect, it } from "vitest";
@@ -6,7 +6,7 @@ import { beforeAll, expect, it } from "vitest";
 import { watchFolder } from "../src/cli.js";
 import type { SyncResult } from "../src/index.js";
 import { globPattern } from "../src/runtime.js";
-import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir } from "./helpers.js";
+import { buildCli, captureLog, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir } from "./helpers.js";
 
 const dir = tempDir("sg-sync-cli-");
 const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu"), "--namespace", "cli_sync"];
@@ -66,6 +66,54 @@ it("rejects a missing directory and a bad interval", () => {
     2,
     cliError("invalid_argument", "--watch expects a positive number of seconds, got '0'", "selfgraph sync", "watch"),
   ]);
+});
+
+it("logs a failed sync while watching and keeps going", async () => {
+  const folder = join(dir, "watch-fail");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  const g = open({ extraction: "regex" });
+  const sync = g.insert.sync.bind(g.insert);
+  let calls = 0;
+  g.insert.sync = async (sources, options) => {
+    calls += 1;
+    if (calls === 1) throw new Error("store hiccup");
+    return sync(sources, options);
+  };
+  const lines = watchFolder(g, folder, { glob: [], watch: 0.01 });
+  try {
+    const { result, logged } = await captureLog(() => lines.next());
+    expect(result.value).toBe("added a.md (1 added, 0 kept, 0 retired)");
+    expect(logged).toContain("warning: sync failed: Error: store hiccup");
+  } finally {
+    await lines.return(undefined);
+  }
+});
+
+it("retires a file deleted while another failed", async () => {
+  const folder = join(dir, "watch-gone");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
+  const g = open({ extraction: "regex" });
+  const text = g.insert.text.bind(g.insert);
+  g.insert.text = async (body, options) => {
+    if (body.includes("BOOM")) throw new Error("provider 500");
+    return text(body, options);
+  };
+  const lines = watchFolder(g, folder, { glob: [], watch: 0.01, removeMissing: true });
+  try {
+    expect([(await lines.next()).value, (await lines.next()).value]).toEqual([
+      "added a.md (1 added, 0 kept, 0 retired)",
+      "added b.md (1 added, 0 kept, 0 retired)",
+    ]);
+    rmSync(join(folder, "b.md"));
+    writeFileSync(join(folder, "a.md"), "BOOM");
+    expect((await lines.next()).value).toBe("failed a.md");
+    expect((await lines.next()).value).toMatch(/^removed b\.md/);
+  } finally {
+    await lines.return(undefined);
+  }
 });
 
 it("watches a folder and syncs a changed file", async () => {

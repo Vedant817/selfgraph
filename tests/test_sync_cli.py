@@ -63,3 +63,43 @@ def test_watch_syncs_a_changed_file(tmp_path):
     (tmp_path / "a.md").write_text("Alice works at Globex.", encoding="utf-8")
     assert run(asyncio.wait_for(anext(lines), 10)) == "updated a.md (1 added, 0 kept, 1 retired)"
     run(lines.aclose())
+
+
+def test_watch_logs_a_failed_sync_and_keeps_going(tmp_path, caplog, monkeypatch):
+    (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    g = fresh_graph("sync-watch-fail", extraction="regex")
+    sync, calls = g.insert.sync, []
+
+    async def flaky(sources, **options):
+        calls.append(sources)
+        if len(calls) == 1:
+            raise RuntimeError("store hiccup")
+        return await sync(sources, **options)
+
+    monkeypatch.setattr(g.insert, "sync", flaky)
+    lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01"]))
+    assert run(asyncio.wait_for(anext(lines), 10)) == "added a.md (1 added, 0 kept, 0 retired)"
+    run(lines.aclose())
+    assert "sync failed: RuntimeError: store hiccup" in caplog.messages
+
+
+def test_watch_retires_a_file_deleted_while_another_failed(tmp_path, monkeypatch):
+    (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    (tmp_path / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
+    g = fresh_graph("sync-watch-gone", extraction="regex")
+    text = g.insert.text
+
+    async def flaky(body, **options):
+        if "BOOM" in body:
+            raise RuntimeError("provider 500")
+        return await text(body, **options)
+
+    monkeypatch.setattr(g.insert, "text", flaky)
+    lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01", "--remove-missing"]))
+    assert run(asyncio.wait_for(anext(lines), 10)) == "added a.md (1 added, 0 kept, 0 retired)"
+    assert run(asyncio.wait_for(anext(lines), 10)) == "added b.md (1 added, 0 kept, 0 retired)"
+    (tmp_path / "b.md").unlink()
+    (tmp_path / "a.md").write_text("BOOM", encoding="utf-8")
+    assert run(asyncio.wait_for(anext(lines), 10)) == "failed a.md"
+    assert run(asyncio.wait_for(anext(lines), 10)).startswith("removed b.md")
+    run(lines.aclose())

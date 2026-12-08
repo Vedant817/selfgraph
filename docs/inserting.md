@@ -113,6 +113,7 @@ Each source gets one status:
 | `added` | The source has no current version. | One `insert.text` with `replace_source`. |
 | `updated` | The source has a current version with other text, or an incomplete one. | One `insert.text` with `replace_source`, which retires what the new text no longer says. |
 | `removed` | `remove_missing` is set, and the mapping does not name a source the namespace holds. | Its relations are retired. Nothing is extracted. |
+| `failed` | Syncing the source raised, for example when extraction failed. | It is left as it is. |
 
 - Every entry has `source_id`, `status`, and `source_version`. An `added` or
   `updated` entry also has the `InsertResult` as `result` and its
@@ -137,6 +138,10 @@ Each source gets one status:
   with no failed chunk marks the version complete.
 - Sources run one at a time in source id order, each in its own transaction. If
   a sync stops partway, run it again: the sources it finished are unchanged.
+- A source that fails gets the status `failed` and a
+  [`source_failed`](errors.md#source_failed) warning, and the sources after it
+  still run. When any source failed, `remove_missing` retires nothing in that
+  call, so a failure never retires a source by mistake.
 - The mapping is checked before any write. Each key must be a non-empty source
   id, and each text non-empty, without NUL characters, or `None`.
 - `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,
