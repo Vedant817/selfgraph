@@ -133,14 +133,15 @@ rather than library settings ([errors](errors.md#messages)).
 ### `install`
 
 `install [AGENT ...] [--global] [--dry-run] [--remove]` writes the `selfgraph`
-server entry into each agent's MCP config.
+server entry into each agent's MCP config, and a memory block into its
+instructions file.
 
 | Argument | Meaning |
 |----------|---------|
 | `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope. |
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
-| `--remove` | Delete the `selfgraph` entry, and the Claude Code skill, keeping the rest. |
+| `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. |
 
 The connection flags you pass go into the entry's `env` as `SELFGRAPH_*`
 variables. It prints one line per file, such as `claude: wrote .mcp.json`, then

@@ -34,6 +34,19 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   the user file, and `vscode --global` fails.
 - For `claude`, it also copies the SelfGraph skill to
   the `.claude/skills/selfgraph/` directory, or under `~/.claude/` with `--global`.
+- For the other agents, it adds a memory block to the agent's instructions file:
+  when to call `retrieve`, what to save with `upsert_text`, and how to keep one
+  namespace per project. The block sits between
+  `<!-- >>> selfgraph memory >>> -->` markers; the rest of the file is kept as is.
+
+  | Agent | Project file | User file (`--global`) |
+  |-------|--------------|------------------------|
+  | `cursor` | `.cursor/rules/selfgraph.mdc` | none |
+  | `vscode` | `.github/copilot-instructions.md` | none |
+  | `gemini` | `GEMINI.md` | `~/.gemini/GEMINI.md` |
+  | `windsurf` | none | `~/.codeium/windsurf/memories/global_rules.md` |
+  | `codex` | `AGENTS.md` | `~/.codex/AGENTS.md` |
+
 - Connection flags you pass, such as `--store`, `--uri`, `--namespace`, and
   `--schema`, go into the entry's `env` as `SELFGRAPH_*` variables, as written.
   Variables set only in your shell are not copied.
@@ -45,8 +58,8 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   its subtables are rewritten; comments and the rest of the file stay byte for
   byte. A file that does not parse is left alone, and the command fails before
   writing any file.
-- `--dry-run` prints what would change. `--remove` deletes the `selfgraph` entry
-  and the skill.
+- `--dry-run` prints what would change. `--remove` deletes the `selfgraph` entry,
+  the skill, and the memory block, and deletes a file that is left empty.
 
 The Python command writes `selfgraph mcp`, or `python -m selfgraph mcp` with the
 current interpreter when the `selfgraph` on your path belongs to another

@@ -30,10 +30,9 @@ import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
 const skillPath = fileURLToPath(new URL("../../skill/SKILL.md", import.meta.url));
-const SKILL = readFileSync(
-  existsSync(skillPath) ? skillPath : fileURLToPath(new URL("../../SKILL.md", import.meta.url)),
-  "utf8",
-);
+const skillFile = existsSync(skillPath) ? skillPath : fileURLToPath(new URL("../../SKILL.md", import.meta.url));
+const SKILL = readFileSync(skillFile, "utf8");
+const MEMORY = readFileSync(join(dirname(skillFile), "references/memory.md"), "utf8");
 
 const NATIVE_READER = ["darwin", "win32"].includes(process.platform);
 const KUZU_ARGS = [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
@@ -452,10 +451,15 @@ describe("selfgraph install", () => {
       "claude: wrote .mcp.json",
       "claude: wrote .claude/skills/selfgraph/SKILL.md",
       "cursor: wrote .cursor/mcp.json",
+      "cursor: wrote .cursor/rules/selfgraph.mdc",
       "vscode: wrote .vscode/mcp.json",
+      "vscode: wrote .github/copilot-instructions.md",
       "gemini: wrote .gemini/settings.json",
+      "gemini: wrote GEMINI.md",
       "windsurf: wrote ~/.codeium/windsurf/mcp_config.json",
+      "windsurf: wrote ~/.codeium/windsurf/memories/global_rules.md",
       "codex: wrote .codex/config.toml",
+      "codex: wrote AGENTS.md",
       "Restart or reload the agent to pick up the change.",
     ]);
     const stdio = { type: "stdio", ...entry };
@@ -503,19 +507,53 @@ describe("selfgraph install", () => {
     expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe(
       `${CODEX}\n${TOML}\n[mcp_servers.selfgraph.env]\nSELFGRAPH_STORE = "kuzu"\n`,
     );
-    const unchanged = ["cursor: unchanged .cursor/mcp.json", "codex: unchanged .codex/config.toml"];
+    const unchanged = [
+      "cursor: unchanged .cursor/mcp.json",
+      "cursor: unchanged .cursor/rules/selfgraph.mdc",
+      "codex: unchanged .codex/config.toml",
+      "codex: unchanged AGENTS.md",
+    ];
     expect(install(where, ["--store", "kuzu"]).out).toEqual(unchanged);
     expect(snapshot(where.project)).toEqual(first);
 
     expect(install(where, ["--remove"]).out).toEqual([
       "cursor: wrote .cursor/mcp.json",
+      "cursor: removed .cursor/rules/selfgraph.mdc",
       "codex: wrote .codex/config.toml",
+      "codex: removed AGENTS.md",
       "Restart or reload the agent to pick up the change.",
     ]);
     expect(json(join(where.project, ".cursor/mcp.json"))).toEqual(cursor);
     expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe(CODEX);
-    expect(install(where, ["--remove"]).out).toEqual(unchanged);
+    expect(install(where, ["--remove"]).out).toEqual(unchanged.filter((_, i) => i % 2 === 0));
   });
+
+  for (const [agent, rel, head] of [
+    ["codex", "AGENTS.md", ""],
+    ["gemini", "GEMINI.md", ""],
+    ["vscode", ".github/copilot-instructions.md", ""],
+    ["cursor", ".cursor/rules/selfgraph.mdc", "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n"],
+  ] as const) {
+    it(`adds, replaces, and removes only the memory block in ${rel}`, () => {
+      const where = dirs();
+      const path = join(where.project, rel);
+      const block = `<!-- >>> selfgraph memory >>> -->\n${MEMORY}<!-- <<< selfgraph memory <<< -->\n`;
+      expect(install(where, [agent]).code).toBe(0);
+      expect(readFileSync(path, "utf8")).toBe(head + block);
+      expect(install(where, [agent, "--remove"]).code).toBe(0);
+      expect(() => readFileSync(path, "utf8")).toThrow();
+      const mine = "# Rules\n\nUse tabs.\n";
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${mine}\nMore rules.`);
+      expect(install(where, [agent]).code).toBe(0);
+      expect(readFileSync(path, "utf8")).toBe(`${mine}\nMore rules.\n${block}`);
+      writeFileSync(path, `${mine}${block.replace("selfgraph`", "old`")}\nMore rules.\n`);
+      expect(install(where, [agent]).out[1]).toBe(`${agent}: wrote ${rel}`);
+      expect(readFileSync(path, "utf8")).toBe(`${mine}${block}\nMore rules.\n`);
+      expect(install(where, [agent, "--remove"]).code).toBe(0);
+      expect(readFileSync(path, "utf8")).toBe(`${mine}\nMore rules.\n`);
+    });
+  }
 
   it("removes the Claude Code skill", () => {
     const where = dirs();
@@ -538,6 +576,7 @@ describe("selfgraph install", () => {
       "claude: would write .mcp.json",
       "claude: would write .claude/skills/selfgraph/SKILL.md",
       "gemini: would write .gemini/settings.json",
+      "gemini: would write GEMINI.md",
       "Dry run: nothing was written.",
     ]);
     expect(snapshot(where.project, where.home)).toEqual({});
@@ -563,10 +602,13 @@ describe("selfgraph install", () => {
       "claude",
       "claude",
       "vscode",
+      "vscode",
     ]);
     expect(install(where, ["--dry-run", "--global"]).out.filter((line) => line.includes(": would "))).toEqual([
       "gemini: would write ~/.gemini/settings.json",
+      "gemini: would write ~/.gemini/GEMINI.md",
       "windsurf: would write ~/.codeium/windsurf/mcp_config.json",
+      "windsurf: would write ~/.codeium/windsurf/memories/global_rules.md",
     ]);
   });
 

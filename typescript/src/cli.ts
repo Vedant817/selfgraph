@@ -1267,12 +1267,12 @@ export function buildParser(): Command<[], GlobalOptions> {
     .command("install")
     .summary("add the MCP server to an agent's config")
     .description(
-      "add the MCP server to an agent's config; the global options given here go into its env as SELFGRAPH_* variables",
+      "add the MCP server and memory instructions to an agent's config; the global options given here go into its env as SELFGRAPH_* variables",
     )
     .argument("[AGENT...]", `${AGENTS.join(", ")} (default: every agent whose config folder exists)`)
     .option("--global", "write the user-level config")
     .option("--dry-run", "print what would change and write nothing")
-    .option("--remove", "remove the selfgraph server, and the Claude Code skill")
+    .option("--remove", "remove the selfgraph server, the Claude Code skill, and the memory instructions")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
       const settings = connectSettings(cmd);
