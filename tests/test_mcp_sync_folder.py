@@ -25,8 +25,7 @@ def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, m
             ("b.txt", "added"),
             ("inner.md", "added"),
         ]
-        assert [(w["code"], w["source_id"], w["message"]) for w in out["warnings"][:2]] == [
-            ("source_skipped", "empty.md", "empty.md was skipped: it is empty"),
+        assert [(w["code"], w["source_id"], w["message"]) for w in out["warnings"][:1]] == [
             ("source_skipped", "outer.md", "outer.md was skipped: it leads outside the server's working directory"),
         ]
         out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))

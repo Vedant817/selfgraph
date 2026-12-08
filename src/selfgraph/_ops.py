@@ -4492,17 +4492,34 @@ async def retired_entities(runner: Any, ns: str, ids: list[str]) -> set[str]:
     return set(stale) - linked
 
 
-async def source_ids(runner: Any, ns: str) -> list[str]:
-    """List every source id recorded in a namespace.
+async def source_ids(runner: Any, ns: str, folder: str) -> list[str]:
+    """List the source ids a sync of one folder recorded in a namespace.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
+    @param folder (str): the folder key the sync stored on each source.
     @return (list[str]): the source ids, sorted.
     """
     out: list[str] = []
-    async for page in scan_nodes(runner, ns, L_SOURCE):
+    fetch = partial(runner.match_nodes, ns, L_SOURCE, equals={"sync_folder": folder})
+    async for page in _keyset(lambda after, limit: fetch(id_gt=after, limit=limit)):
         out.extend(row["source_id"] for row in page)
     return sorted(out)
+
+
+async def mark_synced(runner: Any, ns: str, source_id: str, folder: str) -> None:
+    """Store the folder key of the sync that wrote a source, unless the source already holds it.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param folder (str): the folder key.
+    @return (None): nothing.
+    """
+    node_id = _ids.source_node_id(source_id)
+    node = await runner.get_node(ns, L_SOURCE, node_id)
+    if node is not None and node.get("sync_folder") != folder:
+        await runner.upsert_node(ns, L_SOURCE, node_id, {**node, "sync_folder": folder})
 
 
 async def replace_source(

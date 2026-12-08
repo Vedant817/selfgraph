@@ -511,10 +511,10 @@ export const TOOLS: Tool[] = [
       "is its path relative to directory, and only the files whose text changed are extracted again. directory is " +
       "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
       "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
-      "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
-      "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
-      "changed file on headings, as insert_text does. Returns each source's status " +
-      "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
+      "are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now gone, so " +
+      "relations only they stated are invalidated. resolver and contradiction override the server's for this " +
+      "call. chunking markdown splits each changed file on headings, as insert_text does. Returns each source's " +
+      "status (added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
       "is; full_result returns every full record.",
     input: {

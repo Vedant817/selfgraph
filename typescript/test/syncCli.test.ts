@@ -42,16 +42,33 @@ it("syncs a folder of text files, skipping hidden folders and files that are not
     ["a.md", "added"],
     ["deep/b.txt", "added"],
   ]);
-  expect(out.warnings.slice(0, 2).map((w) => [w.code, w.source_id, w.message])).toEqual([
+  expect(out.warnings.slice(0, 1).map((w) => [w.code, w.source_id, w.message])).toEqual([
     ["source_skipped", "bad.md", "bad.md was skipped: it is not valid UTF-8 text"],
-    ["source_skipped", "empty.md", "empty.md was skipped: it is empty"],
   ]);
+  expect(out.warnings.map((w) => w.source_id)).not.toContain("empty.md");
   expect(first.err).toContain("selfgraph: source_skipped: bad.md was skipped: it is not valid UTF-8 text\n");
   const again = cli(["sync", folder, "--glob", "*.md", "--remove-missing"]);
   expect((again.out as SyncResult).sources.map((s) => [s.source_id, s.status])).toEqual([
     ["a.md", "unchanged"],
     ["deep/b.txt", "removed"],
   ]);
+});
+
+it("retires an emptied file and leaves sources the folder did not sync", () => {
+  const [notes, other] = [join(dir, "scoped"), join(dir, "other")];
+  mkdirSync(notes);
+  mkdirSync(other);
+  writeFileSync(join(notes, "a.md"), "Ann Lee works at Acme Corp.");
+  writeFileSync(join(other, "b.md"), "Cy Fox works at Initech.");
+  const scoped = ["--namespace", "cli_sync_scope"];
+  cli([...scoped, "insert", "text", "Bob Ray works at Globex Inc.", "--source-id", "elsewhere/manual.txt"]);
+  cli([...scoped, "sync", notes]);
+  cli([...scoped, "sync", other]);
+  writeFileSync(join(notes, "a.md"), "");
+  const out = cli([...scoped, "sync", notes, "--remove-missing"]).out as SyncResult;
+  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["a.md", "removed"]]);
+  const listed = cli([...scoped, "relation", "list"]).out as { items: Array<{ from_entity: string }> };
+  expect(listed.items.map((r) => r.from_entity).sort()).toEqual(["thing:bob-ray", "thing:cy-fox"]);
 });
 
 it("rejects a missing directory and a bad interval", () => {

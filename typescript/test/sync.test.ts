@@ -183,14 +183,50 @@ function suite(spec: StoreSpec): void {
     const cases: Array<[unknown, string]> = [
       [["a.md"], "sources must be a mapping of source id to text, got array"],
       [{ " ": "x" }, "source_id cannot be empty"],
-      [{ "a.md": " " }, "sources['a.md'] must be non-empty text without NUL characters"],
-      [{ "a.md": 3 }, "sources['a.md'] must be non-empty text without NUL characters"],
+      [{ "a.md": "a\u0000b" }, "sources['a.md'] must be text without NUL characters"],
+      [{ "a.md": 3 }, "sources['a.md'] must be text without NUL characters"],
+      [{}, "folder cannot be empty"],
     ];
     for (const [sources, message] of cases) {
       const given = Array.isArray(sources) ? sources : { "z.md": "ann KNOWS bob", ...(sources as object) };
-      await expect(g.insert.sync(given as Record<string, string>)).rejects.toThrow(new ValidationError(message));
+      const folder = message.startsWith("folder") ? " " : null;
+      await expect(g.insert.sync(given as Record<string, string>, { folder })).rejects.toThrow(
+        new ValidationError(message),
+      );
     }
     expect(counter.calls).toBe(0);
+  });
+
+  it("retires a source whose text is empty", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const first = await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "bob LIKES tea" });
+    const [knows, likes] = first.sources.map((s) => s.result!.relations[0]!.id);
+    const emptied = await g.insert.sync({ "a.md": " \n", "b.md": "bob LIKES tea", "c.md": "" });
+    expect(statuses(emptied)).toEqual({ "a.md": "removed", "b.md": "unchanged" });
+    expect(emptied.sources[0]!.source_diff!.retired).toEqual([knows]);
+    expect(await g.relations.get(knows!)).toBeNull();
+    expect((await g.relations.get(likes!))!.is_current).toBe(true);
+    expect(statuses(await g.insert.sync({ "a.md": "" }))).toEqual({});
+  });
+
+  it("retires only the sources of the same folder with remove_missing", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const manual = (await g.insert.text("eve KNOWS fay", { source_id: "elsewhere/manual.txt" })).relations[0]!.id;
+    await g.insert.sync({ "a.md": "ann KNOWS bob" }, { folder: "/notes" });
+    const other = (await g.insert.sync({ "b.md": "bob LIKES tea" }, { folder: "/other" })).sources[0]!.result!
+      .relations[0]!.id;
+    const plain = (await g.insert.sync({ "c.md": "cy LIKES tea" })).sources[0]!.result!.relations[0]!.id;
+    const removed = await g.insert.sync({}, { folder: "/notes", remove_missing: true });
+    expect(statuses(removed)).toEqual({ "a.md": "removed" });
+    for (const id of [manual, other, plain]) expect((await g.relations.get(id))!.is_current).toBe(true);
+    expect(statuses(await g.insert.sync({}, { remove_missing: true }))).toEqual({ "c.md": "removed" });
+    const moved = await g.insert.sync({ "b.md": "bob LIKES tea" }, { folder: "/notes" });
+    expect(statuses(moved)).toEqual({ "b.md": "unchanged" });
+    expect(statuses(await g.insert.sync({}, { folder: "/other", remove_missing: true }))).toEqual({});
+    expect(statuses(await g.insert.sync({}, { folder: "/notes", remove_missing: true }))).toEqual({
+      "b.md": "removed",
+    });
+    expect((await g.relations.get(manual))!.is_current).toBe(true);
   });
 }
 

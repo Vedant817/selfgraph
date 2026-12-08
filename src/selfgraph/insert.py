@@ -201,6 +201,7 @@ class Insert:
         sources: Mapping[str, str | None],
         *,
         remove_missing: bool = False,
+        folder: str | None = None,
         instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
         prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
         schema: Schema | Mapping[str, Any] | None = None,
@@ -214,13 +215,15 @@ class Insert:
 
         A source whose only current version already has this exact text is unchanged and costs no extraction and no
         write, unless a chunk of that version failed extraction and marked it incomplete. Any other source goes through
-        insert.text with replace_source. With remove_missing, every other source in the namespace is retired as
-        replace_source would retire it (invalidated_at set, nothing deleted). A source that raises is reported as failed
-        with a source_failed warning, the rest still run, and remove_missing then retires nothing.
+        insert.text with replace_source. An empty text, or one of only whitespace, retires its source as replace_source
+        would retire it (invalidated_at set, nothing deleted). With remove_missing, every other source an earlier sync
+        with the same folder wrote is retired the same way. A source that raises is reported as failed with a
+        source_failed warning, the rest still run, and remove_missing then retires nothing.
 
         Args:
-            sources: each source id with its full text; None leaves that source as it is.
-            remove_missing: retire the namespace's sources that sources does not name.
+            sources: each source id with its full text, empty to retire it; None leaves that source as it is.
+            remove_missing: retire the sources an earlier sync with the same folder wrote that sources does not name.
+            folder: the folder the sources come from, which scopes remove_missing; None is a folder of its own.
             instructions: Domain guidance for extraction, defaulting to the graph's guidance.
             prompts: Extraction template overrides, defaulting to the graph's templates.
             schema: The schema for this call, defaulting to the graph's schema.
@@ -237,6 +240,7 @@ class Insert:
             options,
             [
                 "remove_missing",
+                "folder",
                 "instructions",
                 "prompts",
                 "schema",
@@ -249,17 +253,22 @@ class Insert:
         if not isinstance(sources, Mapping):
             raise ValidationError(f"sources must be a mapping of source id to text, got {type_name(sources)}")
         _require_bool("remove_missing", remove_missing)
+        if folder is not None:
+            _require_str("folder", folder)
         require_chunking(chunking)
         for source_id, text in sources.items():
             _require_str("source_id", source_id)
-            if text is not None and (not isinstance(text, str) or _unstorable(text) or not text.strip()):
-                raise ValidationError(f"sources[{source_id!r}] must be non-empty text without NUL characters")
+            if text is not None and (not isinstance(text, str) or _unstorable(text)):
+                raise ValidationError(f"sources[{source_id!r}] must be text without NUL characters")
         ns = self._c.namespace
         synced: list[SyncedSource] = []
         warnings: list[InsertWarning] = []
         for source_id in sorted(sources):
             text = sources[source_id]
             if text is None:
+                continue
+            if not text.strip():
+                await self._remove(source_id, synced, warnings)
                 continue
             version = source_version_id(source_id, content_hash(text.encode("utf-8")))
             reader = await self._c._reader()
@@ -297,19 +306,31 @@ class Insert:
                 )
             )
             warnings.extend(result.warnings)
+        key = folder or ""
+        for source in [s for s in synced if s.status not in ("removed", "failed")]:
+            await self._c._in_tx(partial(_ops.mark_synced, ns=ns, source_id=source.source_id, folder=key))
         if remove_missing and not any(s.status == "failed" for s in synced):
-            for source_id in await _ops.source_ids(await self._c._reader(), ns):
-                if source_id in sources:
-                    continue
-                at = now()
-                removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at))
-                if removed is None:
-                    continue
-                retired, notes = removed
-                diff = SourceDiff(retired=retired)
-                synced.append(SyncedSource(source_id=source_id, status="removed", source_diff=diff))
-                warnings.extend(w.model_copy(update={"source_id": source_id}) for w in notes)
+            for source_id in await _ops.source_ids(await self._c._reader(), ns, key):
+                if source_id not in sources:
+                    await self._remove(source_id, synced, warnings)
         return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
+
+    async def _remove(self, source_id: str, synced: list[SyncedSource], warnings: list[InsertWarning]) -> None:
+        """Retire a source as replace_source would, with a removed status and its warnings when a version was current.
+
+        @param source_id (str): the source id.
+        @param synced (list[SyncedSource]): the sync's statuses, appended to.
+        @param warnings (list[InsertWarning]): the sync's warnings, appended to.
+        @return (None): nothing.
+        """
+        at = now()
+        ns = self._c.namespace
+        removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at))
+        if removed is None:
+            return
+        retired, notes = removed
+        synced.append(SyncedSource(source_id=source_id, status="removed", source_diff=SourceDiff(retired=retired)))
+        warnings.extend(w.model_copy(update={"source_id": source_id}) for w in notes)
 
     @traced_method("selfgraph.insert.facts", insert_attributes)
     async def facts(

@@ -104,6 +104,7 @@ export function mask(value: unknown): unknown {
         )
           return [k, "<ts>"];
         if (k === "ns") return [k, "<ns>"];
+        if (k === "sync_folder") return [k, "<folder>"];
         if (k === "message") return [k, "<message>"];
         if (k === "evidence_json" && typeof v === "string") return [k, mask(v)];
         return [mask(k) as string, mask(v)];

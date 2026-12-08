@@ -4731,18 +4731,36 @@ export async function retiredEntities(runner: Runner, ns: string, entityIds: rea
 }
 
 /**
- * List every source id recorded in a namespace.
+ * List the source ids a sync of one folder recorded in a namespace.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
+ * @param folder (string): the folder key the sync stored on each source.
  * @return (string[]): the source ids, sorted.
  */
-export async function sourceIds(runner: Runner, ns: string): Promise<string[]> {
+export async function sourceIds(runner: Runner, ns: string, folder: string): Promise<string[]> {
   const out: string[] = [];
-  for await (const page of scanNodes(runner, ns, L_SOURCE)) {
+  const equals = { sync_folder: folder };
+  for await (const page of keyset((after, limit) => runner.matchNodes(ns, L_SOURCE, { equals, id_gt: after, limit }))) {
     out.push(...page.map((row) => row.source_id as string));
   }
   return out.sort(comparePy);
+}
+
+/**
+ * Store the folder key of the sync that wrote a source, unless the source already holds it.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param folder (string): the folder key.
+ */
+export async function markSynced(runner: Runner, ns: string, sourceId: string, folder: string): Promise<void> {
+  const nodeId = ids.sourceNodeId(sourceId);
+  const node = await runner.getNode(ns, L_SOURCE, nodeId);
+  if (node !== null && node.sync_folder !== folder) {
+    await runner.upsertNode(ns, L_SOURCE, nodeId, { ...node, sync_folder: folder });
+  }
 }
 
 /**

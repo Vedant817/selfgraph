@@ -243,7 +243,7 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
-| `--remove-missing` | | Retire every other source in the namespace, such as a deleted file. |
+| `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
@@ -251,9 +251,11 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 - Hidden directories, whose names start with `.`, are skipped. A link to a file
   is followed, a link to a directory is not.
 - Files are read as UTF-8 text; other formats are not parsed. A file that is not
-  valid UTF-8, is empty, holds a NUL character, or cannot be read is skipped with
-  a [`source_skipped`](errors.md#source_skipped) warning, and its source is left
+  valid UTF-8, holds a NUL character, or cannot be read is skipped with a
+  [`source_skipped`](errors.md#source_skipped) warning, and its source is left
   as it is, even with `--remove-missing`.
+- A file that is empty, or holds only whitespace, retires its source, so the
+  relations only it stated are invalidated and it reports `removed`.
 - Without `--watch`, it prints the sync result as JSON and each warning on
   stderr as `selfgraph: CODE: message`, like the inserts.
 - With `--watch`, it syncs once, then checks each file's modification time and
@@ -268,9 +270,9 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 - A `DIR` that is not a directory, or a `SECONDS` that is not a positive number,
   fails with exit code 2.
 
-`--remove-missing` retires every source in the namespace that is not a file
-under `DIR`, including ones written by `insert text` or `insert facts`. Give a
-synced folder its own `--namespace` when the graph holds other sources.
+`--remove-missing` retires only the sources an earlier sync of the same `DIR`
+wrote. Sources written by `insert text`, `insert facts`, `code index`, or a sync
+of another folder stay as they are. The folder is matched by its real path.
 
 The MCP [`sync_folder`](mcp.md#syncing-a-folder) tool runs the same sync without
 `--watch`, on a directory inside the server's working directory.
@@ -499,7 +501,7 @@ methods (`runCypher`) and options in a trailing object
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=, chunking=)` | `sync DIR --remove-missing --chunking` (reads the files) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]` (reads the files) |
+| `insert.sync(sources, remove_missing=, folder=, chunking=)` | `sync DIR --remove-missing --chunking` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]` (reads the files, `directory` is the folder) |
 | `insert.text(..., chunking=)` | `insert text --chunking` | `insert_text` `chunking` |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |

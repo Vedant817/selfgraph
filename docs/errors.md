@@ -588,8 +588,8 @@ still extracted.
 
 #### `source_skipped`
 
-`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character,
-or cannot be read, and left its source as it is. Save the file as UTF-8 text, or
+`sync` skipped a file that is not valid UTF-8, holds a NUL character, or cannot
+be read, and left its source as it is. Save the file as UTF-8 text, or
 narrow `--glob` to leave it out.
 
 The MCP `sync_folder` tool also skips a linked file that leads outside the

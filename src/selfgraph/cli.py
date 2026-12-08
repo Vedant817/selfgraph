@@ -1363,7 +1363,10 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument(
         "--remove-missing",
         action="store_true",
-        help="retire every other source in the namespace: relations only it stated are invalidated",
+        help=(
+            "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are "
+            "invalidated"
+        ),
     )
     sy.add_argument(
         "--watch",
