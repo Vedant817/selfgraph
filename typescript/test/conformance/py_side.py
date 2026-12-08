@@ -2776,6 +2776,8 @@ async def choice_errors(graph):
         "prune_relevance_whole": await error_of(graph.maintenance.prune(min_relevance=2.0)),
         "prune_relevance_fraction": await error_of(graph.maintenance.prune(min_relevance=1.5)),
         "prune_older_than_text": await error_of(graph.maintenance.prune(older_than="soon")),
+        "prune_retired_before_text": await error_of(graph.maintenance.prune(retired_before="soon")),
+        "prune_needs_criterion": await error_of(graph.maintenance.prune(types=["Person"])),
         "pref_strength_whole": await error_of(
             graph.preferences.create("person:jane-doe", "database", "database:hydradb", strength=2.0)
         ),

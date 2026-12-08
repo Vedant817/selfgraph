@@ -348,9 +348,31 @@ async function currentTouching(
 }
 
 /**
+ * Read the ids of the relations with any version, current or retired, that starts or ends at some entities.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @return (Set<string>): the relation ids.
+ */
+export async function relationsTouching(
+  runner: GraphPrimitives,
+  ns: string,
+  eids: readonly string[],
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const side of ["from_in", "to_in"] as const) {
+    for (const edge of await ops.edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, eids)) {
+      if (!EDGE_TYPES.has(edge.type)) found.add(edge.props.id as string);
+    }
+  }
+  return found;
+}
+
+/**
  * Delete the entities a prune planned, after checking the plan again under their locks.
  *
- * Each entity is read again with the current relations that touch it, and those relations' source entities are locked too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity that no longer matches, or that a certified relation now connects (unless includeCertified), is kept. The relations listed are the current ones the deleted entities took with them, including any created since the scan, and the merges listed are the live merge records they took with them, including any made since the scan.
+ * Each entity is read again with the current relations that touch it, and those relations' source entities are locked too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity that no longer matches, or that a certified relation now connects (unless includeCertified), is kept. The relations listed are those with a current or retired version the deleted entities took with them, including any created since the scan, and the merges listed are the live merge records they took with them, including any made since the scan.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -358,6 +380,7 @@ async function currentTouching(
  * @param stillMatches ((e: Entity) => boolean): the prune criteria, applied to the entity as stored now.
  * @param includeCertified (boolean): also delete entities a certified relation connects.
  * @param caps (ReadonlyMap<string, ops.RelationCap>): the schema's max_count limits, to settle endpoints after deletes.
+ * @param orphaned (boolean): also keep an entity that a current relation or an evidence record now references.
  * @return (PruneBatch): the delete counts, the entities, relations, and live merge records deleted, and the certified relations kept.
  */
 export async function pruneEntities(
@@ -367,6 +390,7 @@ export async function pruneEntities(
   stillMatches: (e: Entity) => boolean,
   includeCertified: boolean,
   caps: ReadonlyMap<string, ops.RelationCap>,
+  orphaned = false,
 ): Promise<PruneBatch> {
   for (const eid of eids) await runner.lockNode(ns, L_ENTITY, eid);
   const planned = new Set(eids);
@@ -374,19 +398,16 @@ export async function pruneEntities(
   for (const source of [...sources].filter((s) => !planned.has(s)).sort(comparePy)) {
     await runner.lockNode(ns, L_ENTITY, source);
   }
-  const live: string[] = [];
+  let live: string[] = [];
   for (const [eid, props] of await ops.nodesById(runner, ns, L_ENTITY, [...eids])) {
     if (stillMatches(decodeEntity(props))) live.push(eid);
   }
+  if (orphaned) live = await unreferenced(runner, ns, live);
   const touching = await currentTouching(runner, ns, live);
   const certified = includeCertified ? [] : [...touching.values()].filter((r) => r.certified_at !== null);
   const held = new Set(certified.flatMap((r) => [r.from_entity, r.to_entity]));
   const doomed = live.filter((eid) => !held.has(eid)).sort(comparePy);
-  const gone = new Set(doomed);
-  const taken = [...touching.values()]
-    .filter((r) => gone.has(r.from_entity) || gone.has(r.to_entity))
-    .map((r) => r.id)
-    .sort(comparePy);
+  const taken = [...(await relationsTouching(runner, ns, doomed))].sort(comparePy);
   const merges = new Set<string>();
   for (const side of ["survivor_id", "absorbed_id"]) {
     for (const row of await ops.nodesWhere(runner, ns, L_MERGE, side, doomed)) {
@@ -401,6 +422,149 @@ export async function pruneEntities(
     certified: certified.map((r) => r.id).sort(comparePy),
     merge_ids: [...merges].sort(comparePy),
   };
+}
+
+/**
+ * Keep the entities that no current relation touches and no evidence record supports.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @return (string[]): the ids still orphaned, in the given order.
+ */
+async function unreferenced(runner: GraphPrimitives, ns: string, eids: readonly string[]): Promise<string[]> {
+  const used = new Set(
+    [...(await currentTouching(runner, ns, eids)).values()].flatMap((r) => [r.from_entity, r.to_entity]),
+  );
+  for (const row of await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", eids)) used.add(row.target_id as string);
+  return eids.filter((eid) => !used.has(eid));
+}
+
+/**
+ * Read which entities a current relation, current preference, decision, live merge record, or evidence references.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param relations (Relation[]): every current relation.
+ * @return (Set<string>): the referenced entity ids; every other entity is orphaned.
+ */
+export async function referencedEntities(
+  runner: GraphPrimitives,
+  ns: string,
+  relations: Relation[],
+): Promise<Set<string>> {
+  const preferences = await ops.scan((skip, limit) => ops.listPreferences(runner, ns, { skip, limit }));
+  const decisions = await ops.scan((skip, limit) => ops.listTraces(runner, ns, { skip, limit }));
+  const evidence = await ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, {}));
+  const merged = (await scanLiveMerges(runner, ns)).flatMap((m) => [m.survivor_id as string, m.absorbed_id as string]);
+  const used = referenced(relations, preferences, decisions, merged);
+  for (const row of evidence) used.add(row.target_id as string);
+  return used;
+}
+
+/**
+ * Pick the versions of one relation that left the graph before a time.
+ *
+ * A relation whose newest version a contradiction retired before the time loses every version. Otherwise each older version goes when the version after it was written before the time, so the newest one always stays.
+ *
+ * @param edges (readonly EdgeRow[]): every version of the relation.
+ * @param before (Date): the cutoff.
+ * @return (EdgeRow[]): the versions to remove, oldest first.
+ */
+export function retiredVersions(edges: readonly EdgeRow[], before: Date): EdgeRow[] {
+  const sorted = [...edges].sort((a, b) => ops.revisionOf(a) - ops.revisionOf(b));
+  const newest = ops.relationOf(sorted[sorted.length - 1]!);
+  const ended = newest.invalidated_known_at ?? newest.invalidated_at;
+  const cutoff = before.getTime();
+  if (!newest.is_current && ended !== null && ended.getTime() < cutoff) return sorted;
+  return sorted.filter((_, i) => i + 1 < sorted.length && ops.relationOf(sorted[i + 1]!).created_at.getTime() < cutoff);
+}
+
+/**
+ * Split relations into those a history compaction deletes whole and those it trims to their later versions.
+ *
+ * @param versions (ReadonlyMap<string, EdgeRow[]>): every version of each relation, by id.
+ * @param before (Date): the cutoff.
+ * @param includeCertified (boolean): also delete a retired relation that is certified.
+ * @return ([string[], string[], Map<string, EdgeRow[]>]): the relations deleted whole, the certified ones kept, and each trimmed relation with the versions it keeps.
+ */
+export function planHistory(
+  versions: ReadonlyMap<string, EdgeRow[]>,
+  before: Date,
+  includeCertified: boolean,
+): [string[], string[], Map<string, EdgeRow[]>] {
+  const whole: string[] = [];
+  const certified: string[] = [];
+  const keep = new Map<string, EdgeRow[]>();
+  for (const [rid, edges] of versions) {
+    const doomed = retiredVersions(edges, before);
+    if (!doomed.length) continue;
+    const gone = new Set(doomed.map(ops.revisionOf));
+    if (doomed.length < edges.length)
+      keep.set(
+        rid,
+        edges.filter((e) => !gone.has(ops.revisionOf(e))),
+      );
+    else if (includeCertified || ops.relationOf(doomed.at(-1)!).certified_at === null) whole.push(rid);
+    else certified.push(rid);
+  }
+  return [whole, certified, keep];
+}
+
+/**
+ * Read every version of every relation in the namespace, a page at a time.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @return (Map<string, EdgeRow[]>): the versions of each relation, by id in id order.
+ */
+export async function scanHistory(runner: GraphPrimitives, ns: string): Promise<Map<string, EdgeRow[]>> {
+  const found = new Map<string, EdgeRow[]>();
+  for (const edge of await ops.allEdges(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY })) {
+    if (!ops.isRelationType(edge.type)) continue;
+    const rid = edge.props.id as string;
+    found.set(rid, [...(found.get(rid) ?? []), edge]);
+  }
+  return new Map([...found].sort(([a], [b]) => comparePy(a, b)));
+}
+
+/**
+ * Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
+ *
+ * A relation deleted whole goes through the normal delete. A trimmed relation is rewritten with only the versions it keeps, each under its own revision.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rids (readonly string[]): the planned relation ids.
+ * @param before (Date): the cutoff.
+ * @param includeCertified (boolean): also delete a retired relation that is certified.
+ * @param caps (ReadonlyMap<string, ops.RelationCap>): the schema's max_count limits, to settle endpoints after deletes.
+ * @return ([PruneBatch, Map<string, number>]): the delete counts, the relations deleted whole, and the certified ones kept, then each trimmed relation with how many versions it lost.
+ */
+export async function compactHistory(
+  runner: GraphPrimitives,
+  ns: string,
+  rids: readonly string[],
+  before: Date,
+  includeCertified: boolean,
+  caps: ReadonlyMap<string, ops.RelationCap>,
+): Promise<[PruneBatch, Map<string, number>]> {
+  const found = await ops.relationVersions(runner, ns, rids);
+  const sources = new Set([...found.values()].flatMap((edges) => edges.map((e) => e.from_id)));
+  await ops.lockNodes(runner, ns, L_ENTITY, [...sources].sort(comparePy));
+  const [whole, certified, keep] = planHistory(await ops.relationVersions(runner, ns, rids), before, includeCertified);
+  const rows: EdgeWrite[] = [...keep.values()].flatMap((edges) =>
+    edges.map((e) => [e.type, e.from_id, e.to_id, e.props] as EdgeWrite),
+  );
+  ops.precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
+  const counts = await ops.deleteRelations(runner, ns, whole, caps);
+  const trimmed = new Map<string, number>();
+  for (const [rid, edges] of keep) {
+    trimmed.set(rid, (await runner.deleteEdges(ns, rid)) - edges.length);
+    counts.deleted_relation_versions += trimmed.get(rid)!;
+  }
+  if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
+  return [{ counts, entity_ids: [], relation_ids: whole, certified, merge_ids: [] }, trimmed];
 }
 
 /**
@@ -677,6 +841,32 @@ export async function renameRelationType(
 }
 
 /**
+ * Collect the entity ids that current relations, current preferences, decisions, and live merges reference.
+ *
+ * @param relations (Relation[]): every current relation.
+ * @param preferences (Preference[]): every current preference.
+ * @param decisions (DecisionTrace[]): every decision.
+ * @param merged (Iterable<string>): the entity ids a live merge record references.
+ * @return (Set<string>): the referenced entity ids.
+ */
+export function referenced(
+  relations: Relation[],
+  preferences: Preference[],
+  decisions: DecisionTrace[],
+  merged: Iterable<string>,
+): Set<string> {
+  const used = new Set<string>(merged);
+  for (const r of relations) used.add(r.from_entity).add(r.to_entity);
+  for (const p of preferences)
+    for (const eid of [p.subject_entity, p.value_entity, p.about_entity]) if (eid) used.add(eid);
+  for (const d of decisions) {
+    for (const eid of [d.actor_entity, d.outcome_entity, ...d.alternative_entities]) if (eid) used.add(eid);
+    for (const step of d.steps) used.add(step.from_entity).add(step.to_entity);
+  }
+  return used;
+}
+
+/**
  * Find what makes a graph a weak source of answers, without changing it.
  *
  * orphan_entity: an entity no current relation, preference, decision, or live merge record references; a merge survivor is kept off it, since deleting it would delete the merge and lose its unmerge. unsupported_fact: a current relation with no evidence record. stale_decision_step: a decision with a step whose relation is no longer current. type_off_schema: with a schema, an entity other than a placeholder, or a relation, whose type it does not declare. unresolved_placeholder: a placeholder entity that no insert has filled in yet.
@@ -699,14 +889,7 @@ export function lint(
   schema: ParsedSchema | null,
   merged: Iterable<string> = [],
 ): LintIssue[] {
-  const used = new Set<string>(merged);
-  for (const r of relations) used.add(r.from_entity).add(r.to_entity);
-  for (const p of preferences)
-    for (const eid of [p.subject_entity, p.value_entity, p.about_entity]) if (eid) used.add(eid);
-  for (const d of decisions) {
-    for (const eid of [d.actor_entity, d.outcome_entity, ...d.alternative_entities]) if (eid) used.add(eid);
-    for (const step of d.steps) used.add(step.from_entity).add(step.to_entity);
-  }
+  const used = referenced(relations, preferences, decisions, merged);
   const current = new Set(relations.map((r) => r.id));
   const found: Array<[LintIssue["code"], string[]]> = [
     ["orphan_entity", entities.filter((e) => !used.has(e.id)).map((e) => e.id)],

@@ -524,7 +524,7 @@ describe("built CLI against Kuzu", () => {
       [["relations"], "unknown command 'relations'"],
       [["query", "RETURN $a AS a, '$b' AS b"], "missing parameter $a"],
       [["maintenance", "decay", "--now", "soon"], "invalid now: 'soon' is not an ISO 8601 date or time"],
-      [["maintenance", "prune"], "prune needs min_relevance or older_than"],
+      [["maintenance", "prune"], "prune needs min_relevance, older_than, orphaned, or retired_before"],
       [["maintenance", "prune", "--older-than", "2999-01-01"], "older_than 2999-01-01T00:00:00Z is in the future"],
       [["schema", "export", "--to", "neo4j"], "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"],
       [["--schema-mode", "strict", "entity", "list"], "schema_mode 'strict' needs a schema"],

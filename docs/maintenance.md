@@ -5,7 +5,7 @@
 | Operation | Does |
 |-----------|------|
 | [`decay`](#decay) | Scores how relevant each entity and relation still is. |
-| [`prune`](#prune) | Removes what falls below a bar. |
+| [`prune`](#prune) | Removes what falls below a bar, orphaned entities, and old history. |
 | [`dedupe_relations`](#dedupe_relations) | Merges duplicate relations. |
 | [`migrate_attributes`](#migrate_attributes) | Renames, drops, or defaults entity properties. |
 | [`rename_type`](#rename_type) | Renames an entity or relation type and moves its ids. |
@@ -58,14 +58,16 @@ scores.
 
 ## prune
 
-`prune(min_relevance=None, older_than=None, types=None, relation_types=None, include_certified=False, dry_run=True)`
-removes entities and current relations that match every criterion given. At
-least one of `min_relevance` or `older_than` is required.
+`prune(min_relevance=None, older_than=None, types=None, relation_types=None, orphaned=False, retired_before=None, include_certified=False, dry_run=True)`
+removes entities and current relations that match every criterion given, and
+compacts history with `retired_before`. At least one of `min_relevance`,
+`older_than`, `orphaned`, or `retired_before` is required.
 
 | Argument | Matches |
 |----------|---------|
 | `min_relevance` | Items whose `relevance` is below this, a number in `[0, 1]`. Items never scored do not match. |
 | `older_than` | Items whose latest timestamp is before this time. A time more than one minute ahead raises `ValidationError`. |
+| `orphaned` | Entities that no current relation, current preference, decision, live merge record, or evidence record references. No relation matches. |
 | `types` | Narrows the entities to these entity types, ignoring letter case; with a schema, an alias matches its type. Not a criterion on its own. |
 | `relation_types` | Narrows the relations to these relation types, normalized like any relation type. Not a criterion on its own. |
 
@@ -85,11 +87,29 @@ relations.
 Removal goes through the normal deletes, so a pruned entity takes what
 [`entities.delete`](resources.md#updating-and-deleting) takes. A relation a
 [contradiction](schema.md#contradictions) retired is never matched or scored. It
-stays as history until an endpoint is pruned. Pruning a relation settles its
+stays as history until an endpoint is pruned or `retired_before` passes it. Pruning a relation settles its
 `max_count` endpoints again as a delete does, and `deleted.restored_relations`
 counts the relations that came back. Each pruned entity and relation leaves a
 tombstone with cause `prune`, which [`diff`](retrieval.md#changes-between-known-times)
 lists.
+
+`retired_before` compacts relation history and needs no other criterion.
+`min_relevance`, `older_than`, and `orphaned` do not apply to it, and
+`relation_types` narrows it as it narrows current relations. A time more than
+one minute ahead raises `ValidationError`.
+
+- A relation whose newest version a contradiction retired before the time is
+  deleted with every version, through the normal delete, and listed in
+  `relation_ids`. The time is `invalidated_known_at`, when the graph learned of
+  the retirement.
+- Every other relation loses each older version whose next version was written
+  before the time. Its newest version always stays, so a current relation keeps
+  its state, evidence, and certification. `retired_versions` maps each such
+  relation id to the number of versions it loses.
+- `relations.versions` and `as_of` reads no longer see a removed version.
+
+An applied prune with `orphaned` reads each entity again under its lock and
+keeps it when a current relation or an evidence record now references it.
 
 A [certified](trust.md#certification) relation is kept, and so is each entity it
 connects, since removing the entity would take the relation with it. The plan
@@ -101,7 +121,7 @@ so the merge can no longer be undone. The plan lists those records in
 `merge_ids`; review them in the dry run.
 
 The `PruneResult` lists `entity_ids` and `relation_ids`, including relations
-removed with an endpoint. Once applied, it adds `deleted` counts, and one line is
+removed with an endpoint, current or retired. Once applied, it adds `deleted` counts, and one line is
 logged at INFO on the `selfgraph` logger.
 
 An applied prune checks its plan again in each write transaction, under the
@@ -308,6 +328,7 @@ selfgraph maintenance decay --half-life-days 14 --apply
 selfgraph maintenance prune --older-than 2025-01-01 --type Session
 selfgraph maintenance prune --older-than 2025-01-01 --relation-type VISITED
 selfgraph maintenance prune --min-relevance 0.05 --apply
+selfgraph maintenance prune --orphaned --retired-before 2025-01-01 --apply
 selfgraph maintenance dedupe-relations --apply
 selfgraph maintenance rename-type Company Organization --apply
 selfgraph maintenance rename-type WORKS_AT EMPLOYED_BY --relation --apply
@@ -327,6 +348,7 @@ selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit
 ```ts
 await graph.maintenance.decay({ half_life_days: 30, dry_run: false });
 await graph.maintenance.prune({ older_than: "2025-01-01", dry_run: false });
+await graph.maintenance.prune({ orphaned: true, retired_before: "2025-01-01", dry_run: false });
 await graph.maintenance.dedupeRelations({ dry_run: false });
 await graph.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation", dry_run: false });
 await graph.maintenance.duplicateEntities({ type: "Company", threshold: 0.95 });

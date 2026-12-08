@@ -2255,7 +2255,11 @@ export async function deleteRelations(
  * @param rids (readonly string[]): the relation ids.
  * @return (Map<string, EdgeRow[]>): the versions of each stored relation by id, in the order the ids were given; ids with no relation are left out.
  */
-async function relationVersions(runner: Runner, ns: string, rids: readonly string[]): Promise<Map<string, EdgeRow[]>> {
+export async function relationVersions(
+  runner: Runner,
+  ns: string,
+  rids: readonly string[],
+): Promise<Map<string, EdgeRow[]>> {
   const found = new Map<string, EdgeRow[]>();
   for (const batch of batches(rids, RELATION_ID_BATCH)) {
     let rows = runner.edgeVersions ? await runner.edgeVersions(ns, L_ENTITY, L_ENTITY, batch) : null;
@@ -2432,7 +2436,7 @@ async function throwMissingEndpoints(runner: Runner, ns: string, fromId: string,
   );
 }
 
-const revisionOf = (e: EdgeRow): number => Math.trunc(Number(e.props.revision));
+export const revisionOf = (e: EdgeRow): number => Math.trunc(Number(e.props.revision));
 
 /**
  * Every stored version of a relation as an edge row, oldest first.

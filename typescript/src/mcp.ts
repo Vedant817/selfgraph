@@ -1162,7 +1162,9 @@ export const TOOLS: Tool[] = [
     description:
       "Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched " +
       "before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only one, the other " +
-      "kind is not matched). Needs min_relevance or older_than. Certified relations and the entities they connect are " +
+      "kind is not matched). orphaned keeps only entities nothing references. retired_before also drops relation " +
+      "versions retired before that time (retired_versions counts them per relation). Needs min_relevance, " +
+      "older_than, orphaned, or retired_before. Certified relations and the entities they connect are " +
       "kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a " +
       "removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like " +
       "delete_entity.",
@@ -1171,6 +1173,8 @@ export const TOOLS: Tool[] = [
       older_than: optStr,
       types: optList,
       relation_types: optList,
+      orphaned: z.boolean().default(false),
+      retired_before: optStr,
       include_certified: z.boolean().default(false),
       dry_run: z.boolean().default(true),
     },
@@ -1181,6 +1185,8 @@ export const TOOLS: Tool[] = [
           older_than: time(a.older_than, "older_than"),
           types: a.types,
           relation_types: a.relation_types,
+          orphaned: a.orphaned,
+          retired_before: time(a.retired_before, "retired_before"),
           include_certified: a.include_certified,
           dry_run: a.dry_run,
         }),

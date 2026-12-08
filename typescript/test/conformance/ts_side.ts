@@ -3355,6 +3355,8 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     prune_relevance_whole: await errorOf(() => graph.maintenance.prune({ min_relevance: 2 })),
     prune_relevance_fraction: await errorOf(() => graph.maintenance.prune({ min_relevance: 1.5 })),
     prune_older_than_text: await errorOf(() => graph.maintenance.prune({ older_than: "soon" })),
+    prune_retired_before_text: await errorOf(() => graph.maintenance.prune({ retired_before: "soon" })),
+    prune_needs_criterion: await errorOf(() => graph.maintenance.prune({ types: ["Person"] })),
     pref_strength_whole: await errorOf(() =>
       graph.preferences.create("person:jane-doe", "database", "database:hydradb", { strength: 2 }),
     ),

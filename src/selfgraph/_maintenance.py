@@ -212,6 +212,22 @@ async def _current_touching(runner: Any, ns: str, eids: list[str]) -> dict[str, 
     return found
 
 
+async def relations_touching(runner: Any, ns: str, eids: list[str]) -> set[str]:
+    """Read the ids of the relations with any version, current or retired, that starts or ends at some entities.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): the entity ids.
+    @return (set[str]): the relation ids.
+    """
+    return {
+        edge["props"]["id"]
+        for side in ("from_in", "to_in")
+        for edge in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, side, eids)
+        if _ops._is_relation_type(edge["type"])
+    }
+
+
 async def prune_entities(
     runner: Any,
     ns: str,
@@ -219,14 +235,16 @@ async def prune_entities(
     still_matches: Callable[[Entity], bool],
     include_certified: bool,
     caps: Mapping[str, _ops.RelationCap],
+    orphaned: bool = False,
 ) -> PruneBatch:
     """Delete the entities a prune planned, after checking the plan again under their locks.
 
     Each entity is read again with the current relations that touch it, and those relations' source entities are
     locked too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity
     that no longer matches, or that a certified relation now connects (unless include_certified), is kept. The
-    relations listed are the current ones the deleted entities took with them, including any created since the scan,
-    and the merges listed are the live merge records they took with them, including any made since the scan.
+    relations listed are those with a current or retired version the deleted entities took with them, including any
+    created since the scan, and the merges listed are the live merge records they took with them, including any made
+    since the scan.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -234,6 +252,7 @@ async def prune_entities(
     @param still_matches (Callable[[Entity], bool]): the prune criteria, applied to the entity as stored now.
     @param include_certified (bool): also delete entities a certified relation connects.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
+    @param orphaned (bool): also keep an entity that a current relation or an evidence record now references.
     @return (PruneBatch): the delete counts, the entities, relations, and live merge records deleted, and the
         certified relations kept.
     """
@@ -244,12 +263,13 @@ async def prune_entities(
         await runner.lock_node(ns, L_ENTITY, source)
     stored = await _ops._nodes_by_id(runner, ns, L_ENTITY, list(eids))
     live = [eid for eid, props in stored.items() if still_matches(decode_entity(props))]
+    if orphaned:
+        live = await _unreferenced(runner, ns, live)
     touching = await _current_touching(runner, ns, live)
     certified = [] if include_certified else [r for r in touching.values() if r.certified_at is not None]
     held = {eid for r in certified for eid in (r.from_entity, r.to_entity)}
     doomed = sorted(eid for eid in live if eid not in held)
-    gone = set(doomed)
-    taken = sorted(rid for rid, r in touching.items() if r.from_entity in gone or r.to_entity in gone)
+    taken = sorted(await relations_touching(runner, ns, doomed))
     merges = {
         row["id"]
         for side in ("survivor_id", "absorbed_id")
@@ -258,6 +278,138 @@ async def prune_entities(
     }
     counts = await _ops.delete_entities(runner, ns, doomed, caps, "prune")
     return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges))
+
+
+async def _unreferenced(runner: Any, ns: str, eids: list[str]) -> list[str]:
+    """Keep the entities that no current relation touches and no evidence record supports.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): the entity ids.
+    @return (list[str]): the ids still orphaned, in the given order.
+    """
+    used = {eid for r in (await _current_touching(runner, ns, eids)).values() for eid in (r.from_entity, r.to_entity)}
+    used.update(row["target_id"] for row in await _ops._nodes_where(runner, ns, L_EVIDENCE, "target_id", eids))
+    return [eid for eid in eids if eid not in used]
+
+
+async def referenced_entities(runner: Any, ns: str, relations: list[Relation]) -> set[str]:
+    """Read which entities a current relation, current preference, decision, live merge record, or evidence references.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param relations (list[Relation]): every current relation.
+    @return (set[str]): the referenced entity ids; every other entity is orphaned.
+    """
+    preferences = await _ops._paged(
+        partial(_ops.list_preferences, runner, ns, subject_entity=None, key=None, stance=None)
+    )
+    decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
+    evidence = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, order_by="id"))
+    merged = {m[side] for m in await scan_live_merges(runner, ns) for side in ("survivor_id", "absorbed_id")}
+    return referenced(relations, preferences, decisions, merged) | {row["target_id"] for row in evidence}
+
+
+def retired_versions(edges: list[dict], before: datetime) -> list[dict]:
+    """Pick the versions of one relation that left the graph before a time.
+
+    A relation whose newest version a contradiction retired before the time loses every version. Otherwise each
+    older version goes when the version after it was written before the time, so the newest one always stays.
+
+    @param edges (list[dict]): every version of the relation.
+    @param before (datetime): the cutoff.
+    @return (list[dict]): the versions to remove, oldest first.
+    """
+    edges = sorted(edges, key=_ops._revision)
+    newest = _ops._relation_of(edges[-1])
+    ended = newest.invalidated_known_at or newest.invalidated_at
+    cutoff = epoch_ms(before)
+    if not newest.is_current and ended is not None and epoch_ms(ended) < cutoff:
+        return edges
+    return [
+        old for old, new in zip(edges, edges[1:], strict=False) if epoch_ms(_ops._relation_of(new).created_at) < cutoff
+    ]
+
+
+def plan_history(
+    versions: Mapping[str, list[dict]], before: datetime, include_certified: bool
+) -> tuple[list[str], list[str], dict[str, list[dict]]]:
+    """Split relations into those a history compaction deletes whole and those it trims to their later versions.
+
+    @param versions (Mapping[str, list[dict]]): every version of each relation, by id.
+    @param before (datetime): the cutoff.
+    @param include_certified (bool): also delete a retired relation that is certified.
+    @return (tuple[list[str], list[str], dict[str, list[dict]]]): the relations deleted whole, the certified ones
+        kept, and each trimmed relation with the versions it keeps.
+    """
+    whole: list[str] = []
+    certified: list[str] = []
+    keep: dict[str, list[dict]] = {}
+    for rid, edges in versions.items():
+        doomed = retired_versions(edges, before)
+        if not doomed:
+            continue
+        gone = {_ops._revision(e) for e in doomed}
+        if len(doomed) < len(edges):
+            keep[rid] = [e for e in edges if _ops._revision(e) not in gone]
+        elif include_certified or _ops._relation_of(doomed[-1]).certified_at is None:
+            whole.append(rid)
+        else:
+            certified.append(rid)
+    return whole, certified, keep
+
+
+async def scan_history(runner: Any, ns: str) -> dict[str, list[dict]]:
+    """Read every version of every relation in the namespace, a page at a time.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @return (dict[str, list[dict]]): the versions of each relation, by id in id order.
+    """
+    fetch = partial(runner.match_edges, ns, from_label=L_ENTITY, to_label=L_ENTITY)
+    found: dict[str, list[dict]] = {}
+    for edge in await _ops._paged(fetch, page=_ops._BATCH):
+        if _ops._is_relation_type(edge["type"]):
+            found.setdefault(edge["props"]["id"], []).append(edge)
+    return dict(sorted(found.items()))
+
+
+async def compact_history(
+    runner: Any,
+    ns: str,
+    rids: list[str],
+    before: datetime,
+    include_certified: bool,
+    caps: Mapping[str, _ops.RelationCap],
+) -> tuple[PruneBatch, dict[str, int]]:
+    """Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
+
+    A relation deleted whole goes through the normal delete. A trimmed relation is rewritten with only the versions
+    it keeps, each under its own revision.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rids (list[str]): the planned relation ids.
+    @param before (datetime): the cutoff.
+    @param include_certified (bool): also delete a retired relation that is certified.
+    @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
+    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, and the certified
+        ones kept, then each trimmed relation with how many versions it lost.
+    """
+    found = await _ops._relation_versions(runner, ns, rids)
+    await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
+    versions = await _ops._relation_versions(runner, ns, rids)
+    whole, certified, keep = plan_history(versions, before, include_certified)
+    rows = [(e["type"], e["from_id"], e["to_id"], e["props"]) for edges in keep.values() for e in edges]
+    await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
+    counts = await _ops.delete_relations(runner, ns, whole, caps)
+    trimmed: dict[str, int] = {}
+    for rid, edges in keep.items():
+        trimmed[rid] = await runner.delete_edges(ns, rid) - len(edges)
+        counts["deleted_relation_versions"] += trimmed[rid]
+    if rows:
+        await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
+    return PruneBatch(counts, [], whole, certified, []), trimmed
 
 
 async def prune_relations(
@@ -619,6 +771,25 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     return result
 
 
+def referenced(
+    relations: list[Relation], preferences: list[Preference], decisions: list[DecisionTrace], merged: Iterable[str]
+) -> set[str]:
+    """Collect the entity ids that current relations, current preferences, decisions, and live merges reference.
+
+    @param relations (list[Relation]): every current relation.
+    @param preferences (list[Preference]): every current preference.
+    @param decisions (list[DecisionTrace]): every decision.
+    @param merged (Iterable[str]): the entity ids a live merge record references.
+    @return (set[str]): the referenced entity ids.
+    """
+    used = {*merged, *(eid for r in relations for eid in (r.from_entity, r.to_entity))}
+    used.update(eid for p in preferences for eid in (p.subject_entity, p.value_entity, p.about_entity) if eid)
+    for d in decisions:
+        used.update(eid for eid in (d.actor_entity, d.outcome_entity, *d.alternative_entities) if eid)
+        used.update(eid for step in d.steps for eid in (step.from_entity, step.to_entity))
+    return used
+
+
 def lint(
     entities: list[Entity],
     relations: list[Relation],
@@ -645,11 +816,7 @@ def lint(
     @param merged (Iterable[str]): the entity ids a live merge record references.
     @return (list[LintIssue]): each problem found, with its count and the first ids in id order.
     """
-    used = {*merged, *(eid for r in relations for eid in (r.from_entity, r.to_entity))}
-    used.update(eid for p in preferences for eid in (p.subject_entity, p.value_entity, p.about_entity) if eid)
-    for d in decisions:
-        used.update(eid for eid in (d.actor_entity, d.outcome_entity, *d.alternative_entities) if eid)
-        used.update(eid for step in d.steps for eid in (step.from_entity, step.to_entity))
+    used = referenced(relations, preferences, decisions, merged)
     current = {r.id for r in relations}
     found = {
         "orphan_entity": [e.id for e in entities if e.id not in used],

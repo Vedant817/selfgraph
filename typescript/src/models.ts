@@ -446,6 +446,8 @@ export interface PruneResult {
   certified: string[];
   /** The live merge records a removed entity takes with it, whose unmerge is then lost. */
   merge_ids: string[];
+  /** Each relation that keeps its newest version with how many older versions retired_before removes. */
+  retired_versions: Record<string, number>;
   /** The delete counts; absent on a dry run. */
   deleted?: DeleteResult;
   note: string | null;

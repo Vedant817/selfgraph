@@ -324,6 +324,60 @@ function suite(spec: StoreSpec) {
     expect((await g.relations.list({ include_invalidated: true })).items.map((r) => r.id)).toEqual([acme]);
   });
 
+  it("compacts history retired before a time and prunes orphaned entities", async () => {
+    const g = open({ contradiction: "supersede", schema: SINGLE_EMPLOYER });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    const ids: string[] = [];
+    for (const [company, year] of [
+      ["acme", 2020],
+      ["globex", 2021],
+    ] as const) {
+      const res = await g.insert.facts({ relations: [worksAt("person:ann", `company:${company}`, year)] });
+      ids.push(res.relations[0]!.id);
+    }
+    const [acme, globex] = ids as [string, string];
+    for (const v of [1, 2]) await g.relations.update(globex, { set_properties: { v } });
+    await g.entities.create("Lonely", "Person");
+    await g.entities.create("Liked", "Company");
+    await g.preferences.create("person:ann", "tool", "company:liked");
+    const cutoff = later(0.0005);
+    const plan = await g.maintenance.prune({ retired_before: cutoff });
+    expect([plan.entity_ids, plan.relation_ids, plan.retired_versions]).toEqual([[], [acme], { [globex]: 2 }]);
+    expect((await g.maintenance.prune({ retired_before: T0 })).retired_versions).toEqual({});
+    expect((await g.maintenance.prune({ retired_before: cutoff, relation_types: ["KNOWS"] })).relation_ids).toEqual([]);
+    const orphans = await g.maintenance.prune({ orphaned: true });
+    expect([orphans.entity_ids, orphans.relation_ids]).toEqual([["company:acme", "person:lonely"], [acme]]);
+    expect((await g.maintenance.prune({ orphaned: true, older_than: T0 })).entity_ids).toEqual([]);
+    const done = await g.maintenance.prune({ retired_before: cutoff, dry_run: false });
+    expect([done.relation_ids, done.retired_versions, done.deleted!.deleted_relation_versions]).toEqual([
+      [acme],
+      { [globex]: 2 },
+      3,
+    ]);
+    expect((await g.relations.list({ include_invalidated: true })).items.map((r) => r.id)).toEqual([globex]);
+    expect((await g.relations.versions(globex)).map((v) => [v.revision, v.properties])).toEqual([[3, { v: 2 }]]);
+    const pruned = await g.maintenance.prune({ orphaned: true, dry_run: false });
+    expect(pruned.entity_ids).toEqual(["company:acme", "person:lonely"]);
+    expect(await g.entities.get("company:liked")).not.toBeNull();
+    await expect(g.maintenance.prune({ types: ["Person"] })).rejects.toThrow(
+      "prune needs min_relevance, older_than, orphaned, or retired_before",
+    );
+  });
+
+  it("lists retired relations an orphaned endpoint takes with it", async () => {
+    const g = open({ contradiction: "supersede", schema: SINGLE_EMPLOYER });
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    const acme = (await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2020)] })).relations[0]!.id;
+    await g.insert.facts({ relations: [worksAt("person:ann", "company:globex", 2021)] });
+    const cutoff = later(0.0005);
+    const plan = await g.maintenance.prune({ retired_before: cutoff, orphaned: true });
+    const done = await g.maintenance.prune({ retired_before: cutoff, orphaned: true, dry_run: false });
+    for (const result of [plan, done]) {
+      expect([result.entity_ids, result.relation_ids, result.retired_versions]).toEqual([["company:acme"], [acme], {}]);
+    }
+    expect(done.deleted!.deleted_relation_versions).toBe(1);
+  });
+
   it("repoints every step on dedupeRelations and never deletes a decision", async () => {
     const g = open();
     for (const n of ["a", "b", "c"]) await g.entities.create(n.toUpperCase(), "T", { id: `t:${n}` });
