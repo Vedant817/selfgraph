@@ -126,7 +126,7 @@ balanced ceiling, even when a per-call option asks for its model-backed tier.
 | `entities`, `relations`, `preferences`, `decisions` | One per chunk per enabled pass. Disabling two yields two calls per chunk. At the default concurrency of four, two enabled passes allow up to eight calls in flight. |
 | `resolution` | At most three per candidate by default, only for unresolved matches in the similarity band. An explicit resolver can set `max_questions`. |
 | `contradiction` | At most one per new or changed relation with eligible rivals, and zero for unchanged relations. |
-| `seeds` | One query embedding plus batches of up to 64 stale or uncached entity texts per scanned page. |
+| `seeds` | One query embedding plus batches of up to 64 entity texts with no stored vector for the current text and model per scanned page. |
 | `rerank` | One query embedding plus batches of up to 64 candidate context records whenever embedding reranking runs. |
 
 These counts apply per SDK attempt. The underlying libraries may retry

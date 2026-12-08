@@ -274,6 +274,7 @@ def model_shorthand(value: str) -> LLMConfig:
 class _LibraryEmbedder:
     def __init__(self, config: LLMConfig) -> None:
         self._config = config
+        self.model = config.model
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts.

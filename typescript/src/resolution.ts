@@ -1971,7 +1971,7 @@ export async function mergeEntities(
   for (const tid of [...tids].sort(comparePy)) await ops.deleteTraceQuietly(runner, ns, tid);
   await runner.deleteNodes(ns, L_PROFILE, [profile]);
   await ops.deleteEvidence(runner, ns, absorbedId);
-  await runner.deleteNodes(ns, L_ENTITY, [absorbedId]);
+  await ops.deleteEntityNodes(runner, ns, [absorbedId]);
 
   const at = new Date();
   const candidate = parseOrThrow(

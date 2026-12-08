@@ -32,7 +32,7 @@ from ._serde import (
 from ._unicode import WORD_CLASS, casefold
 from .errors import NotFoundError, ValidationError
 from .extraction.chunking import count_tokens
-from .ids import _word_runs, content_hash, normalize_rel_type, normalize_text, profile_id
+from .ids import _word_runs, content_hash, embedding_key, normalize_rel_type, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
     ContextData,
@@ -693,8 +693,8 @@ async def _embedding_seeds(
 ) -> list[tuple[Entity, float]]:
     """Rank every entity by the embedder's similarity between its text and the query, best first.
 
-    An entity's vector is kept in memory on the graph and reused while its text is unchanged, so each entity is
-    embedded once per process.
+    An entity's vector is stored in the graph and kept in memory, keyed by the embedder model and the entity's text,
+    so an entity is embedded again only when either changes.
 
     @param graph (SelfGraph): the open graph, with an embedder.
     @param ns (str): the namespace to read.
@@ -707,19 +707,25 @@ async def _embedding_seeds(
     """
     embedder, cache = graph._embedder, graph._embeddings
     (target,) = await embedder.embed([query])
+    model = getattr(embedder, "model", None)
+    model = model if isinstance(model, str) else None
     best: list[tuple[Entity, float]] = []
     async for page in _entity_pages(graph, ns, as_of, valid, keep, _tokens(query) | _short_tokens(query)):
         texts = {e.id: _entity_text(e) for e in page}
-        found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == texts[e.id]}
-        stale = [e.id for e in page if e.id not in found]
+        keys = {eid: embedding_key(model, text) for eid, text in texts.items()}
+        found = {e.id: cache[(ns, e.id)][1] for e in page if cache.get((ns, e.id), ("", []))[0] == keys[e.id]}
+        missing = {eid: key for eid, key in keys.items() if eid not in found}
+        found.update(await _ops.stored_embeddings(graph.store, ns, missing, len(target)))
+        stale = [eid for eid in missing if eid not in found]
         for start in range(0, len(stale), _EMBED_BATCH):
             chunk = stale[start : start + _EMBED_BATCH]
             vectors = await _embed(embedder, [texts[eid] for eid in chunk])
             found.update((eid, list(vector)) for eid, vector in zip(chunk, vectors, strict=True))
         scored = [(e, _cosine(target, found[e.id])) for e in page]
-        if len(cache) + len(stale) > _EMBED_CACHE:
+        await _ops.store_embeddings(graph.store, ns, {eid: (keys[eid], found[eid]) for eid in stale})
+        if len(cache) + len(missing) > _EMBED_CACHE:
             cache.clear()
-        cache.update(((ns, eid), (texts[eid], found[eid])) for eid in stale)
+        cache.update(((ns, eid), (key, found[eid])) for eid, key in missing.items())
         found = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of)
         best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
     return best

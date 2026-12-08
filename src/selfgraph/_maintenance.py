@@ -579,7 +579,7 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
     await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
     await runner.delete_nodes(ns, L_PROFILE, profiles)
-    await runner.delete_nodes(ns, L_ENTITY, eids)
+    await _ops.delete_entity_nodes(runner, ns, eids)
     return result
 
 

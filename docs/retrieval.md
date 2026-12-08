@@ -254,7 +254,8 @@ Reading `as_of` a time keeps such entities, and `entity_ids` seeds whatever it
 names.
 
 **Embeddings.** Pass any object with an async `embed(texts)` that returns one
-vector per text. SelfGraph ships no embedder and stores no vectors.
+vector per text. SelfGraph ships no embedder. It stores each entity's vector in
+the graph so a new process does not embed the graph again.
 
 ```python
 class MyEmbedder:
@@ -264,14 +265,23 @@ class MyEmbedder:
 graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 ```
 
-- Each entity's text is embedded once per process and reused until the text
-  changes. The cache lives in memory on the graph object.
+- Each entity's vector is stored in an `EntityEmbedding` node with a digest of
+  the embedder's `model` name (when it has a string `model` attribute) and the
+  entity's text. It is reused, by any process, until either changes, so an edit
+  re-embeds only the edited entities. Vectors read are also kept in memory on
+  the graph object. Deleting an entity deletes its vector.
+- A stored vector whose length differs from the query vector is embedded again.
+  Give a custom embedder a `model` attribute so that switching to another model
+  of the same length re-embeds the graph.
+- A store that refuses the write, such as the read-only `PgHydraDBStore`, keeps
+  the vectors in memory only.
 - Every entity is scored by cosine similarity to the query, and the top `k`
   join the BM25 seeds by reciprocal rank fusion.
-- The first query embeds the whole namespace, so cost grows with the graph.
+- The first query embeds every entity without a stored vector. Every query
+  still scores every entity by brute force, so cost grows with the graph.
 - Every vector must have the same length as the query vector. A mismatch raises
   `ValidationError` (`embedding vectors must have the same dimensions`) and
-  caches nothing.
+  stores nothing.
 
 ## Reranking
 

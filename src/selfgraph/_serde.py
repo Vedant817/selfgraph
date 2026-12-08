@@ -34,6 +34,7 @@ L_EVIDENCE = "Evidence"
 L_MERGE = "EntityMerge"
 L_MERGE_ENTRY = "EntityMergeEntry"
 L_TOMBSTONE = "Tombstone"
+L_EMBEDDING = "EntityEmbedding"
 ABOUT_DROPPED = "about_dropped"
 
 R_HAS_PROFILE = "HAS_PROFILE"
@@ -60,6 +61,7 @@ LABELS = (
     L_MERGE,
     L_MERGE_ENTRY,
     L_TOMBSTONE,
+    L_EMBEDDING,
 )
 EDGE_TYPES = frozenset(
     {

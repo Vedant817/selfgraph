@@ -13,6 +13,7 @@ export const L_EVIDENCE = "Evidence";
 export const L_MERGE = "EntityMerge";
 export const L_MERGE_ENTRY = "EntityMergeEntry";
 export const L_TOMBSTONE = "Tombstone";
+export const L_EMBEDDING = "EntityEmbedding";
 
 export const R_HAS_PROFILE = "HAS_PROFILE";
 export const R_PREFERS = "PREFERS";
@@ -38,6 +39,7 @@ export const LABELS: readonly string[] = [
   L_MERGE,
   L_MERGE_ENTRY,
   L_TOMBSTONE,
+  L_EMBEDDING,
 ];
 
 export const EDGE_TYPES: ReadonlySet<string> = new Set([

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { ConflictError, NotFoundError, TransientError, ValidationError } from "./errors.js";
+import { ConflictError, NotFoundError, StoreError, TransientError, ValidationError } from "./errors.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { dumps, loads } from "./internal/json.js";
@@ -10,6 +10,7 @@ import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
   childEdgeId,
   EDGE_TYPES,
+  L_EMBEDDING,
   L_ENTITY,
   L_EVIDENCE,
   L_MERGE,
@@ -507,6 +508,67 @@ export async function nodesById(
     }
   }
   return found;
+}
+
+/**
+ * Read the stored vectors of entities whose embedded text and model are unchanged and whose length matches.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param keys (ReadonlyMap<string, string>): entity id to the embedding key of its current text.
+ * @param size (number): the query vector's length.
+ * @return (Map<string, number[]>): entity id to its stored vector, for the entities that have a usable one.
+ */
+export async function storedEmbeddings(
+  runner: Runner,
+  ns: string,
+  keys: ReadonlyMap<string, string>,
+  size: number,
+): Promise<Map<string, number[]>> {
+  const rows = await nodesById(runner, ns, L_EMBEDDING, [...keys.keys()].map(ids.embeddingId));
+  const found = new Map<string, number[]>();
+  for (const [eid, key] of keys) {
+    const row = rows.get(ids.embeddingId(eid));
+    if (row?.key === key && Array.isArray(row.vector) && row.vector.length === size) found.set(eid, [...row.vector]);
+  }
+  return found;
+}
+
+/**
+ * Store entity vectors with their embedding keys; a store that refuses the write keeps none of them.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param vectors (ReadonlyMap<string, readonly [string, number[]]>): entity id to its embedding key and vector.
+ * @return (Promise<void>): resolves when written.
+ */
+export async function storeEmbeddings(
+  runner: Runner,
+  ns: string,
+  vectors: ReadonlyMap<string, readonly [string, number[]]>,
+): Promise<void> {
+  const rows: Array<[string, Props]> = [...vectors].map(([eid, [key, vector]]) => {
+    const id = ids.embeddingId(eid);
+    return [id, { id, entity_id: eid, key, vector }];
+  });
+  try {
+    for (const batch of batches(rows)) await runner.upsertNodes(ns, L_EMBEDDING, batch);
+  } catch (exc) {
+    if (!(exc instanceof StoreError)) throw exc;
+  }
+}
+
+/**
+ * Delete entity nodes and their stored embedding vectors.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @return (Promise<void>): resolves when deleted.
+ */
+export async function deleteEntityNodes(runner: Runner, ns: string, eids: readonly string[]): Promise<void> {
+  await runner.deleteNodes(ns, L_EMBEDDING, eids.map(ids.embeddingId));
+  await runner.deleteNodes(ns, L_ENTITY, [...eids]);
 }
 
 /**
@@ -2085,7 +2147,7 @@ export async function deleteEntities(
   );
   for (const batch of batches(profiles)) await runner.deleteNodes(ns, L_PROFILE, batch);
   for (const batch of batches(evidence.map(idOf))) await runner.deleteNodes(ns, L_EVIDENCE, batch);
-  for (const batch of batches(eids)) await runner.deleteNodes(ns, L_ENTITY, batch);
+  for (const batch of batches(eids)) await deleteEntityNodes(runner, ns, batch);
   for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
   for (const batch of batches(merges)) await runner.deleteNodes(ns, L_MERGE, batch);
   counts.deleted_entities = eids.length;

@@ -2068,6 +2068,7 @@ const FACTS_TYPE_CASES: unknown[] = [
   { relations: [{ ...JOINED, event_time: "2021-02-29" }] },
   { relations: [{ ...JOINED, event_time: "2021-01-01T00:00:00+05:60" }] },
   { preferences: [{ ...LIKES, event_time: "9999-12-31T23:59:59-05:00" }] },
+  { entities: [{ type: "EntityEmbedding", name: "x" }] },
 ];
 
 export const TEXT =
@@ -3633,6 +3634,11 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     }
   }
   out.facts_types = factsTypes;
+  out.embedding_ids = [
+    ids.embeddingId("animal:cat"),
+    ids.embeddingKey(null, "Cat Animal"),
+    ids.embeddingKey("m", "Cat Animal"),
+  ];
   try {
     await graph.entities.create("Unsafe", "Thing", { properties: { n: 2 ** 53 } } as never);
     out.unsafe_integer = "accepted";

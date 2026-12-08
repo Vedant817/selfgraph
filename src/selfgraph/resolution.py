@@ -1759,7 +1759,7 @@ async def merge_entities(
         await _ops._delete_trace_quietly(runner, ns, tid)
     await runner.delete_nodes(ns, L_PROFILE, [profile])
     await _ops._delete_evidence(runner, ns, absorbed_id)
-    await runner.delete_nodes(ns, L_ENTITY, [absorbed_id])
+    await _ops.delete_entity_nodes(runner, ns, [absorbed_id])
 
     at = now()
     candidate = EntityInput(**absorbed.model_dump(include={"type", "name", "aliases", "external_ids", "properties"}))

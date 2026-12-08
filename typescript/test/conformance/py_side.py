@@ -1927,6 +1927,7 @@ FACTS_TYPE_CASES = [
     {"relations": [{**_JOINED, "event_time": "2021-02-29"}]},
     {"relations": [{**_JOINED, "event_time": "2021-01-01T00:00:00+05:60"}]},
     {"preferences": [{**_LIKES, "event_time": "9999-12-31T23:59:59-05:00"}]},
+    {"entities": [{"type": "EntityEmbedding", "name": "x"}]},
 ]
 
 STATEMENT_QUERIES = [
@@ -3063,6 +3064,11 @@ async def write(graph):
             out["facts_types"].append("accepted")
         except ValidationError as exc:
             out["facts_types"].append(str(exc))
+    out["embedding_ids"] = [
+        ids.embedding_id("animal:cat"),
+        ids.embedding_key(None, "Cat Animal"),
+        ids.embedding_key("m", "Cat Animal"),
+    ]
     try:
         await graph.entities.create("Unsafe", "Thing", properties={"n": 2**53})
         out["unsafe_integer"] = "accepted"

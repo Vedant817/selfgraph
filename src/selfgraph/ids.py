@@ -641,6 +641,25 @@ def tombstone_id(kind: str, target_id: str, deleted_at: str) -> str:
     return f"tombstone:{_hash(kind, target_id, deleted_at)}"
 
 
+def embedding_id(entity_id: str) -> str:
+    """The id of the node that stores an entity's embedding vector.
+
+    @param entity_id (str): the entity id.
+    @return (str): the embedding node id.
+    """
+    return f"entityembedding:{entity_id}"
+
+
+def embedding_key(model: str | None, text: str) -> str:
+    """A digest of the embedder model and the embedded text, so a stored vector is reused only for both unchanged.
+
+    @param model (str | None): the embedder's model name, or None when it names none.
+    @param text (str): the embedded text.
+    @return (str): the digest.
+    """
+    return _hash(model, text)
+
+
 RESERVED_ID_PREFIXES = frozenset(
     {
         "relation",
@@ -653,6 +672,7 @@ RESERVED_ID_PREFIXES = frozenset(
         "evidence",
         "entitymerge",
         "tombstone",
+        "entityembedding",
     }
 )
 

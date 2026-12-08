@@ -75,6 +75,7 @@ export type EmbeddingVectors = number[][];
 export type RerankScores = number[];
 
 export interface Embedder {
+  model?: string;
   /**
    * Return one vector per text, in order, all of one length.
    *
