@@ -5266,6 +5266,23 @@ async def dump(graph, ns):
             await explicit_terms.check_answerable("A and it"),
         ]
     )
+    nearby = SelfGraph(store=store, namespace=f"{ns}_nearby")
+    await nearby.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Joanne Smith"},
+                {"type": "Company", "name": "Acme"},
+                {"type": "Person", "name": "Tim"},
+                {"type": "City", "name": "Berlin"},
+            ],
+            "relations": [
+                {"from_entity": "person:joanne-smith", "type": "WORKS_AT", "to_entity": "company:acme"},
+                {"from_entity": "person:tim", "type": "LIVES_IN", "to_entity": "city:berlin"},
+            ],
+        }
+    )
+    for question in ("Where does Ann work?", "Where does Smith live?", "Where does Smith work?", "who lives here"):
+        answerable.append(await nearby.check_answerable(question))
     seeded = {
         tier: await termed.retrieve("which employers hired staff members named Hopper", seeds=tier, depth=0)
         for tier in ("bm25", "synonyms")

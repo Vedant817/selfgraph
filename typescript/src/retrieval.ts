@@ -2418,16 +2418,35 @@ function questionTerms(question: string, names: Iterable<string>): string[] {
 }
 
 /**
- * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough, as a substring.
+ * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring.
  *
  * @param words (string[]): the term's content tokens.
  * @param text (string): the name, type, or key to match.
+ * @param substring (boolean): also accept a token found inside a longer word.
  * @return (boolean): true when the text covers the term.
  */
-function covers(words: string[], text: string): boolean {
+function covers(words: string[], text: string, substring = true): boolean {
   const folded = fold(text);
   const stems = new Set([...tokens(text)].map(stem));
-  return words.every((t) => stems.has(stem(t)) || grepScore(new Set([t]), folded) > 0);
+  return words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
+}
+
+/**
+ * Collect the entities at most hops away from a set of entities.
+ *
+ * @param start (Set<string>): the entities to walk from.
+ * @param adjacency (Map<string, Set<string>>): the undirected neighbours of each entity.
+ * @param hops (number): the most hops.
+ * @return (Set<string>): the start entities and every entity reached.
+ */
+function near(start: Set<string>, adjacency: Map<string, Set<string>>, hops: number): Set<string> {
+  const seen = new Set(start);
+  let level = [...start];
+  for (let hop = 0; hop < hops; hop++) {
+    level = level.flatMap((node) => [...(adjacency.get(node) ?? [])].filter((other) => !seen.has(other)));
+    for (const node of level) seen.add(node);
+  }
+  return seen;
 }
 
 /**
@@ -2513,7 +2532,7 @@ export function answerability(
     ["relation", new Map([...own(relations.map((r) => r.type)), ...found.relation])],
     ["property", own(keys)],
   ];
-  const coverage: TermCoverage[] = [];
+  const matches = new Map<string, readonly [string[], boolean, string[]]>();
   const linked = new Map<string, Set<string>>();
   for (const term of asked) {
     const folded = pyStrip(fold(term));
@@ -2527,17 +2546,34 @@ export function answerability(
         .map((e) => e.id);
     } else {
       matched = words.length
-        ? entities.filter((e) => [e.name, ...e.aliases].some((n) => covers(words, n))).map((e) => e.id)
+        ? entities.filter((e) => [e.name, ...e.aliases].some((n) => covers(words, n, false))).map((e) => e.id)
         : [];
     }
-    let status: TermCoverage["status"] = "entity";
+    matches.set(term, [words, exact, matched]);
+    if (matched.length) linked.set(term, new Set(matched));
+  }
+  const adjacency = new Map<string, Set<string>>();
+  const degree = new Map<string, number>();
+  const link = (a: string, b: string) => adjacency.set(a, (adjacency.get(a) ?? new Set<string>()).add(b));
+  for (const r of relations) {
+    link(r.from_entity, r.to_entity);
+    link(r.to_entity, r.from_entity);
+    for (const eid of new Set([r.from_entity, r.to_entity])) degree.set(eid, (degree.get(eid) ?? 0) + 1);
+  }
+  const hubs = new Set([...degree].filter(([, n]) => n >= HUB_DEGREE).map(([eid]) => eid));
+  const stored = held.relation;
+  if (linked.size) {
+    const around = near(new Set([...linked.values()].flatMap((ids) => [...ids])), adjacency, depth - 1);
+    const close = relations.filter((r) => around.has(r.from_entity) || around.has(r.to_entity)).map((r) => r.type);
+    held.relation = groundedTerms(schema, [], close).relation;
+  }
+  const coverage: TermCoverage[] = [];
+  for (const term of asked) {
+    const [words, exact, entityIds] = matches.get(term)!;
+    let matched = entityIds;
+    let status: TermCoverage["status"] = matched.length ? "entity" : "missing";
     let certified = false;
-    if (matched.length) {
-      linked.set(term, new Set(matched));
-    } else if (exact) {
-      status = "missing";
-    } else {
-      status = "missing";
+    if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
       for (const [kind, named] of kinds) {
         const covered = words.length ? [...named.keys()].filter((form) => covers(words, form)) : [];
@@ -2558,7 +2594,7 @@ export function answerability(
           certified = live.some(([, c]) => c);
           break;
         }
-        if (!declared.length) declared = hits;
+        if (!declared.length) declared = hits.filter(([t]) => kind !== "relation" || !stored.has(t));
       }
       if (status === "missing" && declared.length) {
         status = "schema_only";
@@ -2568,15 +2604,6 @@ export function answerability(
     }
     coverage.push({ term, status, matches: [...new Set(matched)].sort(comparePy).slice(0, MAX_MATCHES), certified });
   }
-  const adjacency = new Map<string, Set<string>>();
-  const degree = new Map<string, number>();
-  const link = (a: string, b: string) => adjacency.set(a, (adjacency.get(a) ?? new Set<string>()).add(b));
-  for (const r of relations) {
-    link(r.from_entity, r.to_entity);
-    link(r.to_entity, r.from_entity);
-    for (const eid of new Set([r.from_entity, r.to_entity])) degree.set(eid, (degree.get(eid) ?? 0) + 1);
-  }
-  const hubs = new Set([...degree].filter(([, n]) => n >= HUB_DEGREE).map(([eid]) => eid));
   const named = [...linked.keys()];
   const pairs = named.flatMap((a, i) => named.slice(i + 1).map((b) => [a, b] as const));
   const none = new Set<string>();
