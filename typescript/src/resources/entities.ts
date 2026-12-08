@@ -71,6 +71,7 @@ export class Entities extends Resource {
    */
   async create(name: string, type: string, options: EntityCreateOptions = {}): Promise<Entity> {
     checkOptions("entities.create", options, CREATE_KEYS);
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     const cleaned = typeof type === "string" ? ops.cleanText(type) : type;
     const canonical = typeof cleaned === "string" ? canonicalEntityType(cleaned, schema) : cleaned;
@@ -92,6 +93,7 @@ export class Entities extends Resource {
    */
   async list(options: EntityListOptions = {}): Promise<Page<Entity>> {
     checkOptions("entities.list", options, LIST_KEYS);
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     return this.pageById("entity", options, (store, ns, window) =>
       ops.listEntities(store, ns, {
@@ -140,6 +142,7 @@ export class Entities extends Resource {
     const limit: unknown = options.limit ?? 10;
     requireInt("limit", limit);
     if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     return this.graph.read((store, ns) =>
       findEntities(store, ns, name === null ? null : ops.cleanText(name), {
@@ -225,6 +228,7 @@ export class Entities extends Resource {
    * @return (Entity): the updated entity.
    */
   async update(id: string, fields: EntityUpdateFields): Promise<Entity> {
+    await this.graph.ensureReady();
     const given = this.canonicalType(fields);
     const types = this.schemaTypes();
     return this.graph.write((tx, ns) => ops.updateEntity(tx, ns, id, given, this.graph.schemaCheck, [], types));
@@ -241,6 +245,7 @@ export class Entities extends Resource {
    * @return (Entity[]): the updated entities, in the order given.
    */
   async updateMany(updates: ReadonlyArray<EntityUpdateFields & { id: string }>): Promise<Entity[]> {
+    await this.graph.ensureReady();
     const pairs = ops.splitUpdates(updates).map(([id, fields]) => {
       checkOptions("entities.updateMany", fields, ops.ENTITY_UPDATE_FIELDS);
       return [id as string, this.canonicalType(fields as EntityUpdateFields)] as const;

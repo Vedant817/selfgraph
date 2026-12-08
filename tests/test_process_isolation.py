@@ -24,6 +24,9 @@ class _Store:
     async def initialize(self) -> None:
         return None
 
+    async def get_node(self, ns: str, label: str, node_id: str) -> None:
+        return None
+
 
 def _warnings(caplog, store: _Store) -> list[str]:
     caplog.clear()

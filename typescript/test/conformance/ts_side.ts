@@ -118,7 +118,9 @@ import {
   parseOrThrow,
   RelationInput,
 } from "../../src/models.js";
+import { storedSchema, storeSchema } from "../../src/ops.js";
 import { dumps } from "../../src/output.js";
+import type { GraphPrimitives, Props } from "../../src/protocols.js";
 import { tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
@@ -137,7 +139,7 @@ import {
   switchSetting,
   syncFiles,
 } from "../../src/runtime.js";
-import { Schema, validateAgainstSchema } from "../../src/schema.js";
+import { asSchema, Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
@@ -228,6 +230,36 @@ const SHARED_DEFINITION_SPEC = {
     },
   ],
 };
+const STORED_SCHEMA_SPEC = {
+  name: "hr",
+  version: "2",
+  entities: [
+    {
+      name: "Person",
+      description: "A human \u00e9",
+      synonyms: ["employee"],
+      properties: [{ name: "born", type: "datetime", required: true }],
+      definitions: [{ name: "active", expression: "status = 'on'", synonyms: ["live"] }],
+    },
+    {
+      name: "Company",
+      aliases: ["org", "Soci\u00e9t\u00e9"],
+      mappings: [{ source: "crm", table: "accounts", column: "name" }],
+      certified: true,
+    },
+    { name: "Startup", parent: "Company" },
+  ],
+  relations: [
+    {
+      type: "WORKS_AT",
+      aliases: ["employed_by"],
+      from: { types: ["Person"], max_count: 1 },
+      to: { types: ["Company"], min_count: 0 },
+      properties: [{ name: "since", type: "datetime" }],
+    },
+  ],
+};
+
 const SHARED_SYNONYM_SPEC = {
   entities: [
     { name: "Employee", definitions: [{ name: "status", expression: "active", synonyms: ["state"], certified: true }] },
@@ -2696,6 +2728,24 @@ export async function insertWithFacts(): Promise<object> {
   } finally {
     await graph.close();
   }
+}
+
+/**
+ * Store a schema through the namespace schema ops on an in-memory runner and read it back.
+ *
+ * @return (Promise<object>): the stored schema_json text and the schema loaded back from it.
+ */
+export async function storedSchemaBytes(): Promise<object> {
+  const nodes = new Map<string, Props>();
+  const runner = {
+    upsertNode: async (ns: string, label: string, id: string, props: Props) => {
+      nodes.set(`${ns}/${label}/${id}`, props);
+    },
+    getNode: async (ns: string, label: string, id: string) => nodes.get(`${ns}/${label}/${id}`) ?? null,
+  } as unknown as GraphPrimitives;
+  await storeSchema(runner, "ns", asSchema(STORED_SCHEMA_SPEC as Schema)!);
+  const loaded = asSchema((await storedSchema(runner, "ns")) as Schema);
+  return { schema_json: nodes.get("ns/GraphSchema/GraphSchema")!.schema_json, loaded: toJsonable(loaded) };
 }
 
 /**

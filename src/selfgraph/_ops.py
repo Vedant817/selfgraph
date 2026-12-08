@@ -20,6 +20,7 @@ from ._serde import (
     L_MERGE,
     L_MERGE_ENTRY,
     L_PROFILE,
+    L_SCHEMA,
     L_SOURCE,
     L_SOURCE_VERSION,
     L_STEP,
@@ -4586,6 +4587,29 @@ async def mark_synced(runner: Any, ns: str, source_id: str, folder: str) -> None
     node = await runner.get_node(ns, L_SOURCE, node_id)
     if node is not None and node.get("sync_folder") != folder:
         await runner.upsert_node(ns, L_SOURCE, node_id, {**node, "sync_folder": folder})
+
+
+async def stored_schema(runner: Any, ns: str) -> dict | None:
+    """Read the schema stored for a namespace.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @return (dict | None): the stored schema document, or None when the namespace stores none.
+    """
+    props = await runner.get_node(ns, L_SCHEMA, L_SCHEMA)
+    return None if props is None else _loads(props.get("schema_json"), None)
+
+
+async def store_schema(runner: Any, ns: str, schema: Any) -> None:
+    """Store a namespace's schema, replacing the one stored before.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param schema (Schema): the schema.
+    @return (None): nothing.
+    """
+    document = schema.model_dump(mode="json", by_alias=True)
+    await runner.upsert_node(ns, L_SCHEMA, L_SCHEMA, {"id": L_SCHEMA, "schema_json": _dumps(document)})
 
 
 async def replace_source(

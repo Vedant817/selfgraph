@@ -74,7 +74,7 @@ function suite(spec: StoreSpec) {
     const held = await fill(g);
     const rows = await g.exportSnapshot();
     const back = employer();
-    expect(await back.importSnapshot(rows)).toEqual({ nodes: rows.length - 5, edges: 4 });
+    expect(await back.importSnapshot(rows)).toEqual({ nodes: rows.length - 6, edges: 4 });
     const again = await back.exportSnapshot();
     expect(again[0]).toEqual({ kind: "snapshot", version: 1, namespace: back.namespace });
     expect(again.slice(1)).toEqual(rows.slice(1));

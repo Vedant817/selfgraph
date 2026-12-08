@@ -16,6 +16,7 @@ import {
   L_MERGE,
   L_MERGE_ENTRY,
   L_PROFILE,
+  L_SCHEMA,
   L_SOURCE,
   L_SOURCE_VERSION,
   L_STEP,
@@ -66,7 +67,7 @@ import type {
   NodeRow,
   Props,
 } from "./protocols.js";
-import { type SchemaSubject, warnSchema } from "./schema.js";
+import { type ParsedSchema, type SchemaSubject, warnSchema } from "./schema.js";
 import {
   ABOUT_DROPPED,
   decodeEntity,
@@ -4825,6 +4826,29 @@ export async function markSynced(runner: Runner, ns: string, sourceId: string, f
   if (node !== null && node.sync_folder !== folder) {
     await runner.upsertNode(ns, L_SOURCE, nodeId, { ...node, sync_folder: folder });
   }
+}
+
+/**
+ * Read the schema stored for a namespace.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @return (JsonObject | null): the stored schema document, or null when the namespace stores none.
+ */
+export async function storedSchema(runner: Runner, ns: string): Promise<JsonObject | null> {
+  const props = await runner.getNode(ns, L_SCHEMA, L_SCHEMA);
+  return props === null ? null : loads<JsonObject | null>(props.schema_json, null);
+}
+
+/**
+ * Store a namespace's schema, replacing the one stored before.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param schema (ParsedSchema): the schema.
+ */
+export async function storeSchema(runner: Runner, ns: string, schema: ParsedSchema): Promise<void> {
+  await runner.upsertNode(ns, L_SCHEMA, L_SCHEMA, { id: L_SCHEMA, schema_json: dumps(schema) });
 }
 
 /**

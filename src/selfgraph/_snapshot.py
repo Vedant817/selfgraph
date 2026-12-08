@@ -4,7 +4,7 @@ from functools import partial
 from typing import Any
 
 from . import _ops
-from ._serde import L_ENTITY, LABELS
+from ._serde import L_ENTITY, L_SCHEMA, LABELS
 from .errors import ValidationError
 from .ids import type_name
 
@@ -103,7 +103,7 @@ def check_snapshot(rows: Any) -> list[dict[str, Any]]:
 
 
 async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict[str, int]:
-    """Write checked snapshot rows into an empty namespace as stored, keeping ids, versions, and timestamps.
+    """Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
 
     @param runner (Any): graph runner, inside a transaction.
     @param ns (str): the namespace to restore into.
@@ -111,7 +111,7 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
     @return (dict[str, int]): the nodes and edges written.
     """
     for label in LABELS:
-        if await runner.match_nodes(ns, label, limit=1):
+        if label != L_SCHEMA and await runner.match_nodes(ns, label, limit=1):
             raise ValidationError(
                 f"cannot import a snapshot into namespace {ns!r}: it already holds data; "
                 "import into an empty namespace",
@@ -119,6 +119,8 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
             )
     nodes: dict[tuple[str, str | None], list[tuple[str, dict]]] = {}
     edges: dict[tuple[str, str], list[tuple[str, str, str, dict]]] = {}
+    if await runner.get_node(ns, L_SCHEMA, L_SCHEMA) is not None:
+        rows = [row for row in rows if row.get("label") != L_SCHEMA]
     for row in rows:
         props = {**row["props"], "ns": ns}
         if row["kind"] == "node":

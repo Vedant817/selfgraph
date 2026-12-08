@@ -129,6 +129,7 @@ class Insert:
         event_time = parse_time(event_time, "event_time")
         if not text.strip():
             raise ValidationError("text cannot be empty or whitespace")
+        await self._c._ensure_ready()
         active_schema = as_schema(schema)
         require_schema_for_mode(
             self._c._schema_mode if schema_mode is None else schema_mode,

@@ -42,7 +42,7 @@ def test_snapshot_restores_sources_passages_versions_merges_and_timestamps():
     g, held = _filled()
     rows = run(g.export_snapshot())
     back = _graph()
-    assert run(back.import_snapshot(rows)) == {"nodes": len(rows) - 1 - 4, "edges": 4}
+    assert run(back.import_snapshot(rows)) == {"nodes": len(rows) - 1 - 4 - 1, "edges": 4}
     again = run(back.export_snapshot())
     assert again[0] == {"kind": "snapshot", "version": 1, "namespace": back.namespace}
     assert again[1:] == rows[1:]
@@ -100,5 +100,5 @@ def test_cli_exports_snapshot_jsonl_that_import_snapshot_restores(capsys, tmp_pa
     counts = {"nodes": len(rows) - 5, "edges": 4}
     assert cli(g, ["export", "snapshot", path], capsys) == {"file": path, **counts}
     back = _graph()
-    assert cli(back, ["import", "snapshot", path], capsys) == {"file": path, **counts}
+    assert cli(back, ["import", "snapshot", path], capsys) == {"file": path, **counts, "nodes": len(rows) - 6}
     assert run(back.export_snapshot())[1:] == rows[1:]

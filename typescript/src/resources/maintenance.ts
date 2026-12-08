@@ -200,6 +200,7 @@ export class Maintenance extends Resource {
       throw new ValidationError("prune needs min_relevance or older_than; types and relation_types only narrow them");
     }
     const narrowed = types !== null || relTypes !== null;
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     const typeKey = (etype: string): string => ops.entityTypeKey(etype, (type) => canonicalEntityType(type, schema));
     const entityTypes = narrowed ? new Set((types ?? []).map(typeKey)) : null;
@@ -386,6 +387,7 @@ export class Maintenance extends Resource {
         throw new ValidationError(`max_comparisons must be >= 1, got ${maxComparisons}`, { field: "max_comparisons" });
       }
     }
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     return this.graph.read((store, ns) =>
       duplicateEntities(store, ns, resolver, {
@@ -416,6 +418,7 @@ export class Maintenance extends Resource {
     ops.requireChoice("kind", kind, ["entity", "relation"]);
     const dryRun = options.dry_run ?? true;
     requireBool("dry_run", dryRun);
+    await this.graph.ensureReady();
     const { schema, schemaMode } = this.graph;
     let renamed: string;
     let declared: boolean;
@@ -469,6 +472,7 @@ export class Maintenance extends Resource {
         throw new ValidationError("drop and default take key, with value only for default");
       requireJsonMapping("properties", { [key!]: value });
     }
+    await this.graph.ensureReady();
     const normalized = ops.entityTypeKey(type, (t) => canonicalEntityType(t, this.graph.schema));
     if (this.graph.schema !== null && !this.graph.schema.entities.some((t) => ops.entityTypeKey(t.name) === normalized))
       throw new ValidationError(`entity type ${pyRepr(normalized)} is not in the schema`, {

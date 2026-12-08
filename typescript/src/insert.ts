@@ -282,6 +282,7 @@ export class Insert {
     placeholders = false,
   ): Promise<InsertResult> {
     const createdAt = new Date();
+    await this.graph.ensureReady();
     const activeSchema = schema ?? this.graph.schema;
     const mode = schemaMode ?? this.graph.schemaMode;
     requireSchemaMode(mode);
@@ -528,6 +529,7 @@ export class Insert {
     if (options.resolver != null) this.resolverFor(options.resolver);
     const eventTime = parseTime(options.event_time, "event_time");
     if (!pyStrip(text)) throw new ValidationError("text cannot be empty or whitespace");
+    await this.graph.ensureReady();
     const activeSchema = asSchema(options.schema);
     requireSchemaForMode(options.schema_mode ?? this.graph.schemaMode, activeSchema ?? this.graph.schema);
     const callInstructions = asInput(ExtractionInstructions, options.instructions, "instructions");

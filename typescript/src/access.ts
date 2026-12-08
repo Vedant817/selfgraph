@@ -9,12 +9,14 @@ import {
 import { activeStores, activeWriteWarnings } from "./internal/execution.js";
 import { Lazy } from "./internal/lazy.js";
 import { log } from "./internal/log.js";
+import { deepEqual, pyRepr } from "./internal/py.js";
 import { sleep } from "./internal/time.js";
 import { type LLMTasks, taskCap } from "./llm/tasks.js";
 import type { InsertWarning } from "./models.js";
-import { type RelationCap, type SchemaCheck, withClaims } from "./ops.js";
+import { type RelationCap, type SchemaCheck, storedSchema, storeSchema, withClaims } from "./ops.js";
 import type { Embedder, GraphPrimitives, GraphStore, LLMClient, Reranker } from "./protocols.js";
 import {
+  asSchema,
   type ContradictionMode,
   contradictionCaps,
   enforceSchema,
@@ -118,13 +120,14 @@ export type GraphOp<T> = (store: GraphPrimitives, ns: string) => Promise<T>;
 export class GraphAccess {
   private readonly ready: Lazy<void>;
   private closed = false;
+  private schemaUnsaved: boolean;
 
   /**
    * One namespace of a store, initialized on first use, with reads and retried transactional writes.
    *
    * @param store (GraphStore): the graph store.
    * @param namespace (string): the namespace every read and write is scoped to.
-   * @param schema (ParsedSchema | null): the graph-level schema every write is checked against.
+   * @param schema (ParsedSchema | null): the graph-level schema every write is checked against; with none, the namespace's stored schema is loaded on first use.
    * @param schemaMode (SchemaMode): how schema violations are handled: off, warn, or strict.
    * @param contradiction (ContradictionMode): how a contradicting relation is handled: off, warn, supersede, or llm.
    * @param tiers (TierSetup): the LLM, the cost cap, the default seeding tier and traversal, and the embedder with its vector cache.
@@ -132,7 +135,7 @@ export class GraphAccess {
   constructor(
     readonly store: GraphStore,
     readonly namespace: string,
-    readonly schema: ParsedSchema | null = null,
+    public schema: ParsedSchema | null = null,
     readonly schemaMode: SchemaMode = "warn",
     readonly contradiction: ContradictionMode = "warn",
     readonly tiers: TierSetup = {
@@ -148,10 +151,8 @@ export class GraphAccess {
       reranker: null,
     },
   ) {
-    this.ready = new Lazy(async () => {
-      await store.initialize();
-      warnUnisolated(store);
-    });
+    this.schemaUnsaved = schema !== null;
+    this.ready = new Lazy(() => this.prepare());
   }
 
   /**
@@ -159,9 +160,40 @@ export class GraphAccess {
    */
   async initialize(): Promise<void> {
     this.requireOpen();
+    await this.prepare();
+    this.ready.set(undefined);
+  }
+
+  /**
+   * Initialize the store once on first use, so the stored schema is loaded before anything reads it.
+   */
+  async ensureReady(): Promise<void> {
+    this.requireOpen();
+    await this.ready.get();
+  }
+
+  /**
+   * Initialize the store and load the namespace's stored schema.
+   */
+  private async prepare(): Promise<void> {
     await this.store.initialize();
     warnUnisolated(this.store);
-    this.ready.set(undefined);
+    await this.loadSchema();
+  }
+
+  /**
+   * Adopt the namespace's stored schema when none was passed, warning when the passed one differs.
+   */
+  async loadSchema(): Promise<void> {
+    const stored = asSchema(await this.readNow((store, ns) => storedSchema(store, ns)));
+    if (this.schema === null) {
+      this.schema = stored;
+    } else if (stored !== null && !deepEqual(stored, this.schema)) {
+      log(
+        `namespace ${pyRepr(this.namespace)} stores a different schema; this graph uses the one passed and stores it on its next write`,
+      );
+    }
+    this.schemaUnsaved = !deepEqual(stored, this.schema);
   }
 
   /**
@@ -220,8 +252,17 @@ export class GraphAccess {
    * @return (T): the read's result.
    */
   async read<T>(op: GraphOp<T>): Promise<T> {
-    this.requireOpen();
-    await this.ready.get();
+    await this.ensureReady();
+    return this.readNow(op);
+  }
+
+  /**
+   * Run a read against the store as it is, scoped to the namespace.
+   *
+   * @param op (GraphOp<T>): the read.
+   * @return (T): the read's result.
+   */
+  private async readNow<T>(op: GraphOp<T>): Promise<T> {
     const current = activeStores.getStore();
     const outer = !current?.has(this.store);
     const active = new Map(current);
@@ -241,14 +282,14 @@ export class GraphAccess {
    * @return (T): the write's result.
    */
   async write<T>(op: GraphOp<T>): Promise<T> {
-    this.requireOpen();
-    await this.ready.get();
+    await this.ensureReady();
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.store.transaction((tx) =>
+        const written = await this.store.transaction((tx) =>
           withClaims(() => {
             const found: InsertWarning[] = [];
             return activeWriteWarnings.run(found, async () => {
+              if (this.schemaUnsaved && this.schema !== null) await storeSchema(tx, this.namespace, this.schema);
               const result = await op(tx, this.namespace);
               for (const record of Array.isArray(result) ? result : [result]) {
                 if (record && typeof record === "object" && "warnings" in record && Array.isArray(record.warnings)) {
@@ -274,6 +315,8 @@ export class GraphAccess {
             });
           }),
         );
+        this.schemaUnsaved = false;
+        return written;
       } catch (exc) {
         if (!(exc instanceof TransientError)) throw exc;
         if (attempt === MAX_TX_RETRIES - 1) {

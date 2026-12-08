@@ -253,6 +253,7 @@ class Code:
         entity_id = canonical_entity_id(entity_id)
         if direction not in ("in", "out"):
             raise ValidationError(f"direction must be one of in, out, got {direction!r}", field="direction")
+        await self._c._ensure_ready()
         follow = followed(direction, list(IMPACT_TYPES) if types is None else types, self._c.schema)
         if max_depth is not None:
             _ops._require_int("max_depth", max_depth)

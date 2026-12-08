@@ -341,7 +341,11 @@ describe("MCP run_cypher guard", () => {
 
 it("enforces raw Cypher limits before store dispatch", async () => {
   const result = { columns: [], rows: [], counters: {}, warnings: [] };
-  const store = { initialize: vi.fn().mockResolvedValue(undefined), runCypher: vi.fn().mockResolvedValue(result) };
+  const store = {
+    initialize: vi.fn().mockResolvedValue(undefined),
+    getNode: vi.fn().mockResolvedValue(null),
+    runCypher: vi.fn().mockResolvedValue(result),
+  };
   const graph = new SelfGraph(store as unknown as GraphStore);
   const prefix = "RETURN 1 // ";
   const exactBytes = prefix + "é".repeat((65_536 - prefix.length) / 2);
@@ -366,6 +370,7 @@ it("enforces raw Cypher limits before store dispatch", async () => {
     await expect(graph.runCypher(query)).resolves.toEqual(result);
     expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined, { timeout: 30, max_rows: 10_000 });
   }
+  expect(store.getNode).toHaveBeenCalledWith("default", "GraphSchema", "GraphSchema");
 });
 
 /**
