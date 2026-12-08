@@ -640,8 +640,9 @@ async def _entity_pages(
     if seek is not None:
         pages = _one_page(sorted(map(decode_entity, await seek(ns, sorted(terms or ()))), key=lambda e: e.id))
     else:
-        fetch = partial(_ops.list_entities, graph.store, ns, type=None, name=None, skip=0)
-        pages = _ops._keyset(lambda after, limit: fetch(limit=limit, after=after), page=_SEED_PAGE)
+        pages = (
+            list(map(decode_entity, rows)) async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE)
+        )
     async for page in pages:
         if keep is not None:
             page = [e for e in page if keep(e)]
@@ -1652,8 +1653,7 @@ async def _passage_hits(
     terms, stats = _stems(query_tokens), None
     found: dict[str, tuple[str, SearchPassage, list[str]]] = {}
     seen_texts: set[str] = set()
-    fetch = partial(graph.store.match_nodes, ns, L_SOURCE_VERSION)
-    async for page in _ops._keyset(lambda after, limit: fetch(id_gt=after, limit=limit)):
+    async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}
         docs = []
         for sv, chunks in (await _chunk_texts(graph, ns, list(versions))).items():

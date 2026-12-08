@@ -102,13 +102,13 @@ def require_number(field: str, value: Any, *, positive: bool = False, upper: flo
 
 
 async def scan_entities(runner: Any, ns: str) -> list[Entity]:
-    """Read every entity in the namespace, a page at a time.
+    """Read every entity in the namespace, in one store read when the store has iter_nodes.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @return (list[Entity]): the entities in id order.
     """
-    return await _ops._paged(partial(_ops.list_entities, runner, ns, type=None, name=None))
+    return [decode_entity(row) async for rows in _ops.scan_nodes(runner, ns, L_ENTITY) for row in rows]
 
 
 async def scan_live_merges(runner: Any, ns: str) -> list[dict]:
@@ -123,13 +123,17 @@ async def scan_live_merges(runner: Any, ns: str) -> list[dict]:
 
 
 async def scan_relations(runner: Any, ns: str) -> list[Relation]:
-    """Read the current version of every relation in the namespace, a page at a time.
+    """Read the current version of every relation in the namespace, in one store read when the store has iter_edges.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @return (list[Relation]): the current relations in id order.
     """
-    return await _ops._paged(partial(_ops.list_relations, runner, ns, from_entity=None, type=None, to_entity=None))
+    stream = getattr(runner, "iter_edges", None)
+    if stream is None:
+        return await _ops._paged(partial(_ops.list_relations, runner, ns, from_entity=None, type=None, to_entity=None))
+    pages = stream(ns, from_label=L_ENTITY, to_label=L_ENTITY, current_only=True)
+    return [_ops._relation_of(edge) async for edges in pages for edge in edges]
 
 
 async def write_entity_relevance(runner: Any, ns: str, scores: dict[str, float], at: datetime) -> int:

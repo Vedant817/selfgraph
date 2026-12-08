@@ -345,6 +345,15 @@ after acquiring a lock. Stores whose lock is a no-op declare
 `lock_refreshes_reads = False` (`lockRefreshesReads = false`); other stores keep
 the read after locking.
 
+A store whose keyset page reads are slow may implement `iter_nodes(ns, label, *, page)`
+(`iterNodes` in TypeScript) and `iter_edges(ns, *, from_label, to_label, current_only, page)`
+(`iterEdges`). Each yields every matching row in the order `match_nodes` and
+`match_edges` read it by id, in pages of at most `page` rows. Whole-namespace scans
+(`retrieve` and `search` seeding, `check_answerable`, `diff`, export, maintenance,
+and entity resolution) then read through them instead of one `id_gt` query per page.
+`KuzuStore` implements both with one query each, since Kuzu re-sorts the table for
+every page; other stores page by id.
+
 A store that cannot list every entity may implement `seed_candidates(ns, terms)`
 (`seedCandidates` in TypeScript). It returns the stored properties of the entities
 whose names hold one of the query words. `retrieve` and `search` then rank only

@@ -683,6 +683,26 @@ async def _keyset(fetch: Callable[[str | None, int], Awaitable[list]], page: int
         after = last["id"] if isinstance(last, dict) else last.id
 
 
+async def scan_nodes(runner: Any, ns: str, label: str, page: int = _PAGE) -> AsyncIterator[list[dict]]:
+    """Yield every node of one label in id-ordered pages, from one store read when the store has iter_nodes.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param label (str): node label.
+    @param page (int): the most rows per page.
+    @return (AsyncIterator[list[dict]]): each non-empty page of node properties, in id order.
+    """
+    stream = getattr(runner, "iter_nodes", None)
+    if stream is not None:
+        pages = stream(ns, label, page=page)
+    else:
+        pages = _keyset(
+            lambda after, limit: runner.match_nodes(ns, label, order_by="id", id_gt=after, limit=limit), page=page
+        )
+    async for rows in pages:
+        yield rows
+
+
 def _batches(items: list, size: int = _BATCH) -> list[list]:
     """Split a list into consecutive batches of at most size items.
 
@@ -4391,7 +4411,7 @@ async def source_ids(runner: Any, ns: str) -> list[str]:
     @return (list[str]): the source ids, sorted.
     """
     out: list[str] = []
-    async for page in _keyset(lambda after, limit: runner.match_nodes(ns, L_SOURCE, id_gt=after, limit=limit)):
+    async for page in scan_nodes(runner, ns, L_SOURCE):
         out.extend(row["source_id"] for row in page)
     return sorted(out)
 
