@@ -235,7 +235,7 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. |
+| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
 | `--remove-missing` | | Retire every other source in the namespace, such as a deleted file. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |

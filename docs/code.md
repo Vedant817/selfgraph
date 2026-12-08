@@ -485,7 +485,8 @@ Hidden files and folders, dependency and build folders such as `node_modules`,
 `vendor`, and `target`, and symbolic links are never read. Neither are paths
 matched by a `.gitignore` or `.selfgraphignore` file in a root or below it, or by
 the `ignore` option: the last matching pattern wins, `!` keeps a path again, and
-a file under an ignored directory cannot be kept again.
+a file under an ignored directory cannot be kept again. Patterns are matched without backtracking, so
+a long line of `*` wildcards costs time linear in the path length.
 
 ## Grammars
 
