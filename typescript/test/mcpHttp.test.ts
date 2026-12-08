@@ -58,6 +58,64 @@ function post(url: string, headers: Record<string, string>): Promise<[number, st
 }
 
 /**
+ * Send one JSON-RPC message the way an MCP client does and return the status, session id, and body.
+ *
+ * @param url (string): the endpoint.
+ * @param body (unknown): the JSON-RPC message.
+ * @param session (string | undefined): the session id to send, if any.
+ * @param method (string): the HTTP method.
+ * @return (Promise<[number, string | undefined, string]>): the status, the mcp-session-id header, and the response text.
+ */
+function rpc(
+  url: string,
+  body: unknown,
+  session?: string,
+  method = "POST",
+): Promise<[number, string | undefined, string]> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    authorization: "Bearer s3cret",
+    ...(session === undefined ? {} : { "mcp-session-id": session, "mcp-protocol-version": "2025-06-18" }),
+  };
+  return new Promise((resolve, reject) => {
+    const req = request(url, { method, headers }, (res) => {
+      let text = "";
+      res.on("data", (chunk) => {
+        text += chunk;
+      });
+      res.on("end", () => resolve([res.statusCode ?? 0, res.headers["mcp-session-id"] as string | undefined, text]));
+    });
+    req.on("error", reject);
+    req.end(method === "POST" ? JSON.stringify(body) : undefined);
+  });
+}
+
+const INITIALIZE = {
+  jsonrpc: "2.0",
+  id: 1,
+  method: "initialize",
+  params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
+};
+const PING = { jsonrpc: "2.0", id: 2, method: "ping" };
+const NOT_FOUND = '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session not found"}}';
+const TOO_MANY = '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Too many open sessions"}}';
+
+/**
+ * Open a session with a bare initialize request and return its id.
+ *
+ * @param url (string): the endpoint.
+ * @return (Promise<string>): the session id.
+ */
+async function openSession(url: string): Promise<string> {
+  const [status, session] = await rpc(url, INITIALIZE);
+  expect(status).toBe(200);
+  return session!;
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
  * Open one MCP session over HTTP with the bearer token and call tools in order.
  *
  * @param url (string): the endpoint.
@@ -111,6 +169,52 @@ describe("MCP over HTTP", () => {
       expect(held).toBeGreaterThan(0);
       expect(evidence(first[5])[0]!.n).toBe(held + 1);
       expect(evidence(second[1])[0]!.n).toBe(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("expires an idle session, closes it, and answers its id as the Python server does", async () => {
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "s3cret");
+    const server = await runHttp(settings, { port: await freePort() }, { idleMs: 300, maxSessions: 10 });
+    try {
+      const session = await openSession(server.url);
+      expect((await rpc(server.url, PING, session))[0]).toBe(200);
+      await pause(700);
+      expect(await rpc(server.url, PING, session)).toEqual([404, undefined, NOT_FOUND]);
+      expect(await rpc(server.url, PING, "no-such-session")).toEqual([404, undefined, NOT_FOUND]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("keeps a session that stays active past the idle timeout", async () => {
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "s3cret");
+    const server = await runHttp(settings, { port: await freePort() }, { idleMs: 400, maxSessions: 10 });
+    try {
+      const session = await openSession(server.url);
+      for (let beat = 0; beat < 6; beat++) {
+        await pause(150);
+        expect((await rpc(server.url, PING, session))[0]).toBe(200);
+      }
+      await pause(800);
+      expect(await rpc(server.url, PING, session)).toEqual([404, undefined, NOT_FOUND]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("refuses a new session over the cap with 503 until one closes", async () => {
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "s3cret");
+    const server = await runHttp(settings, { port: await freePort() }, { idleMs: 60_000, maxSessions: 2 });
+    try {
+      const first = await openSession(server.url);
+      const second = await openSession(server.url);
+      expect(await rpc(server.url, INITIALIZE)).toEqual([503, undefined, TOO_MANY]);
+      expect((await rpc(server.url, PING, second))[0]).toBe(200);
+      expect((await rpc(server.url, null, first, "DELETE"))[0]).toBe(200);
+      expect(await rpc(server.url, PING, first)).toEqual([404, undefined, NOT_FOUND]);
+      await openSession(server.url);
     } finally {
       await server.close();
     }
