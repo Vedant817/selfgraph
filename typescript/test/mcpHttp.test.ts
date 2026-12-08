@@ -120,11 +120,12 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  *
  * @param url (string): the endpoint.
  * @param calls ([string, Record<string, unknown>][]): the tool names and arguments.
+ * @param token (string): the bearer token to send.
  * @return (Promise<Record<string, unknown>[]>): each call's structured content.
  */
-async function sessionCalls(url: string, calls: [string, Record<string, unknown>][]) {
+async function sessionCalls(url: string, calls: [string, Record<string, unknown>][], token = "s3cret") {
   const client = new Client({ name: "test", version: "0" });
-  const headers = { Authorization: "Bearer s3cret" };
+  const headers = { Authorization: `Bearer ${token}` };
   await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
   const out: Record<string, unknown>[] = [];
   for (const [name, args] of calls) {
@@ -217,6 +218,40 @@ describe("MCP over HTTP", () => {
       await openSession(server.url);
     } finally {
       await server.close();
+    }
+  });
+
+  it("always needs a token on loopback and logs refusals, with a token given or made", async () => {
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "");
+    const lines: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      lines.push(String(chunk));
+      return true;
+    });
+    try {
+      for (const fixed of [null, "fixed-token"]) {
+        lines.length = 0;
+        const server = await runHttp(settings, { port: await freePort(), token: fixed ?? undefined });
+        try {
+          const banner = lines
+            .join("")
+            .match(
+              /^selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ([A-Za-z0-9_-]{43})'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n$/,
+            );
+          expect(banner === null).toBe(fixed !== null);
+          const token = fixed ?? banner![1]!;
+          lines.length = 0;
+          expect(await post(server.url, {})).toEqual([401, '{"error":"a valid bearer token is required"}']);
+          expect(lines).toEqual([
+            "selfgraph mcp: refused a request from 127.0.0.1 with 401: a valid bearer token is required\n",
+          ]);
+          expect((await sessionCalls(server.url, [["list_namespaces", {}]], token))[0]!.active).toBe("default");
+        } finally {
+          await server.close();
+        }
+      }
+    } finally {
+      spy.mockRestore();
     }
   });
 

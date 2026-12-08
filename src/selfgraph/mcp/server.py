@@ -9,6 +9,8 @@ import json
 import logging
 import os
 import re
+import secrets
+import sys
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import replace
@@ -1692,12 +1694,12 @@ def _http_refusal(headers: dict[str, str], loopback: bool, token: str | None) ->
     return None
 
 
-def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
-    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first.
+def _guarded(app: Any, loopback: bool, token: str) -> Any:
+    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first, logging each refusal.
 
     @param app (Any): the MCP ASGI app.
     @param loopback (bool): whether the server is bound to a loopback host.
-    @param token (str | None): the bearer token the server needs, or None.
+    @param token (str): the bearer token the server needs.
     @return (Any): the guarded ASGI app.
     """
     from starlette.responses import JSONResponse
@@ -1708,6 +1710,8 @@ def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
             refusal = _http_refusal(headers, loopback, token)
             if refusal is not None:
                 status, message = refusal
+                client = (scope.get("client") or ("unknown",))[0]
+                print(f"selfgraph mcp: refused a request from {client} with {status}: {message}", file=sys.stderr)
                 extra = {"WWW-Authenticate": "Bearer"} if status == 401 else None
                 return await JSONResponse({"error": message}, status, extra)(scope, receive, send)
         await app(scope, receive, send)
@@ -1715,13 +1719,31 @@ def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
     return guarded
 
 
-async def _serve_http(settings: GraphSettings, host: str, port: int, token: str | None) -> None:
+def _http_token(token: str | None) -> str:
+    """The checked token, or a fresh random one announced once on stderr when none was set.
+
+    @param token (str | None): the token from --token or SELFGRAPH_MCP_TOKEN, or None.
+    @return (str): the bearer token every request must send.
+    """
+    if token is not None:
+        return token
+    made = secrets.token_urlsafe(32)
+    print(
+        f"selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer {made}'; "
+        "set a fixed token with --token or SELFGRAPH_MCP_TOKEN",
+        file=sys.stderr,
+        flush=True,
+    )
+    return made
+
+
+async def _serve_http(settings: GraphSettings, host: str, port: int, token: str) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, then close the graph.
 
     @param settings (GraphSettings): the checked backend settings.
     @param host (str): the address to bind.
     @param port (int): the port.
-    @param token (str | None): the bearer token the server needs, or None.
+    @param token (str): the bearer token the server needs.
     @return (None): nothing.
     """
     import uvicorn
@@ -1744,7 +1766,9 @@ def run_http(
     @param settings (GraphSettings | None): the backend settings, or None to read the environment.
     @param host (str): the address to bind; a host that is not loopback needs a token.
     @param port (int | str): the port.
-    @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN.
+    @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN; with
+        neither on a loopback host, a random token is made and printed once on stderr.
     """
     checked = check_settings(settings or settings_from_env())
-    asyncio.run(_serve_http(checked, *_http_options(host, port, token)))
+    host, number, token = _http_options(host, port, token)
+    asyncio.run(_serve_http(checked, host, number, _http_token(token)))
