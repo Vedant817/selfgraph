@@ -5404,6 +5404,27 @@ export async function dump(graph: SelfGraph, ns: string): Promise<unknown> {
     await explicitTerms.checkAnswerable("question", { terms: ["B", "On", "who", "R"] }),
     await explicitTerms.checkAnswerable("A and it"),
   );
+  const nearby = new SelfGraph(store, { namespace: `${ns}_nearby` });
+  await nearby.insert.facts({
+    entities: [
+      { type: "Person", name: "Joanne Smith" },
+      { type: "Company", name: "Acme" },
+      { type: "Person", name: "Tim" },
+      { type: "City", name: "Berlin" },
+    ],
+    relations: [
+      { from_entity: "person:joanne-smith", type: "WORKS_AT", to_entity: "company:acme" },
+      { from_entity: "person:tim", type: "LIVES_IN", to_entity: "city:berlin" },
+    ],
+  });
+  for (const question of [
+    "Where does Ann work?",
+    "Where does Smith live?",
+    "Where does Smith work?",
+    "who lives here",
+  ]) {
+    answerable.push(await nearby.checkAnswerable(question));
+  }
   const seeded: Record<string, unknown> = {};
   for (const tier of ["bm25", "synonyms"] as const) {
     const r = await termed.retrieve("which employers hired staff members named Hopper", { seeds: tier, depth: 0 });

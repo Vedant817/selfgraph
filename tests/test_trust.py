@@ -119,6 +119,35 @@ def test_answerability_matches_terms_by_kind_and_judges_connectivity():
     assert (apart.verdict, apart.connected, apart.hub_only) == ("uncertain", False, [])
 
 
+def test_answerability_matches_names_on_whole_tokens_and_relations_near_the_named_entities():
+    entities = [
+        _entity("person:joanne", "Joanne Smith", "Person"),
+        _entity("company:acme", "Acme", "Company"),
+        _entity("person:tim", "Tim", "Person"),
+        _entity("city:berlin", "Berlin", "City"),
+        _entity("city:paris", "Paris", "City"),
+    ]
+    relations = [
+        _relation("r1", "person:joanne", "WORKS_AT", "company:acme"),
+        _relation("r2", "person:tim", "LIVES_IN", "city:berlin"),
+        _relation("r3", "company:acme", "BASED_IN", "city:paris"),
+    ]
+
+    def judge(question, depth=3):
+        report = answerability(question, None, entities, relations, [], None, depth)
+        return report.verdict, [(t.term, t.status, t.matches) for t in report.terms]
+
+    assert judge("Where does Ann work?") == ("partial", [("ann", "missing", []), ("work", "relation", ["WORKS_AT"])])
+    assert judge("Where does Smith live?") == (
+        "partial",
+        [("smith", "entity", ["person:joanne"]), ("live", "missing", [])],
+    )
+    assert judge("Where does Smith work?")[0] == "answerable"
+    assert judge("Where is Smith based?")[0] == "answerable"
+    assert judge("Where is Smith based?", depth=1)[0] == "partial"
+    assert judge("who lives here") == ("partial", [("lives", "relation", ["LIVES_IN"]), ("here", "missing", [])])
+
+
 def test_check_answerable_matches_explicit_stopword_and_single_char_entity_names_and_aliases():
     schema = Schema.model_validate(
         {

@@ -121,6 +121,49 @@ function suite(spec: StoreSpec): void {
     await expect(g.checkAnswerable("  ")).rejects.toThrow("question must be a non-empty string");
   });
 
+  it("matches names on whole tokens and relation terms near the named entities", () => {
+    const entities = [
+      entity("person:joanne", "Joanne Smith", "Person"),
+      entity("company:acme", "Acme", "Company"),
+      entity("person:tim", "Tim", "Person"),
+      entity("city:berlin", "Berlin", "City"),
+      entity("city:paris", "Paris", "City"),
+    ];
+    const relations = [
+      { ...relation("r1", "person:joanne", "company:acme"), type: "WORKS_AT" },
+      { ...relation("r2", "person:tim", "city:berlin"), type: "LIVES_IN" },
+      { ...relation("r3", "company:acme", "city:paris"), type: "BASED_IN" },
+    ];
+    const judge = (question: string, depth = 3) => {
+      const report = answerability(question, null, entities, relations, [], null, depth);
+      return [report.verdict, report.terms.map((t) => [t.term, t.status, t.matches])];
+    };
+    expect(judge("Where does Ann work?")).toEqual([
+      "partial",
+      [
+        ["ann", "missing", []],
+        ["work", "relation", ["WORKS_AT"]],
+      ],
+    ]);
+    expect(judge("Where does Smith live?")).toEqual([
+      "partial",
+      [
+        ["smith", "entity", ["person:joanne"]],
+        ["live", "missing", []],
+      ],
+    ]);
+    expect(judge("Where does Smith work?")[0]).toBe("answerable");
+    expect(judge("Where is Smith based?")[0]).toBe("answerable");
+    expect(judge("Where is Smith based?", 1)[0]).toBe("partial");
+    expect(judge("who lives here")).toEqual([
+      "partial",
+      [
+        ["lives", "relation", ["LIVES_IN"]],
+        ["here", "missing", []],
+      ],
+    ]);
+  });
+
   it("keeps definition terms scoped to their entity owners", () => {
     const schema = asSchema({
       entities: [

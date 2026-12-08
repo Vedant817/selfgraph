@@ -2050,17 +2050,34 @@ def _question_terms(question: str, names: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(terms))
 
 
-def _covers(words: list[str], text: str) -> bool:
+def _covers(words: list[str], text: str, substring: bool = True) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
-    enough, as a substring.
+    enough and substring is set, as a substring.
 
     @param words (list[str]): the term's content tokens.
     @param text (str): the name, type, or key to match.
+    @param substring (bool): also accept a token found inside a longer word.
     @return (bool): True when the text covers the term.
     """
     folded = _fold(text)
     stems = {stem(t) for t in _tokens(text)}
-    return all(stem(t) in stems or _grep_score({t}, folded) for t in words)
+    return all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
+
+
+def _near(start: set[str], adjacency: dict[str, set[str]], hops: int) -> set[str]:
+    """Collect the entities at most hops away from a set of entities.
+
+    @param start (set[str]): the entities to walk from.
+    @param adjacency (dict[str, set[str]]): the undirected neighbours of each entity.
+    @param hops (int): the most hops.
+    @return (set[str]): the start entities and every entity reached.
+    """
+    seen = set(start)
+    level = list(start)
+    for _ in range(hops):
+        level = [other for node in level for other in adjacency.get(node, ()) if other not in seen]
+        seen.update(level)
+    return seen
 
 
 def _reaches(
@@ -2129,7 +2146,7 @@ def answerability(
         ("relation", {**{r.type: [(r.type, False)] for r in relations}, **forms["relation"]}),
         ("property", {k: [(k, False)] for k in keys}),
     )
-    coverage: list[TermCoverage] = []
+    matched: dict[str, tuple[list[str], bool, set[str]]] = {}
     linked: dict[str, set[str]] = {}
     for term in terms:
         folded = _fold(term).strip()
@@ -2139,14 +2156,29 @@ def answerability(
         if exact:
             found = {e.id for e in entities if any(_fold(n).strip() == folded for n in (e.name, *e.aliases))}
         else:
-            found = {e.id for e in entities if words and any(_covers(words, n) for n in (e.name, *e.aliases))}
-        status, certified = "entity", False
+            found = {e.id for e in entities if words and any(_covers(words, n, False) for n in (e.name, *e.aliases))}
+        matched[term] = (words, exact, found)
         if found:
             linked[term] = found
-        elif exact:
-            status = "missing"
-        else:
-            status, declared = "missing", []
+    adjacency: dict[str, set[str]] = {}
+    degree: dict[str, int] = {}
+    for r in relations:
+        adjacency.setdefault(r.from_entity, set()).add(r.to_entity)
+        adjacency.setdefault(r.to_entity, set()).add(r.from_entity)
+        for eid in {r.from_entity, r.to_entity}:
+            degree[eid] = degree.get(eid, 0) + 1
+    hubs = {eid for eid, n in degree.items() if n >= HUB_DEGREE}
+    stored = held["relation"]
+    if linked:
+        around = _near(set().union(*linked.values()), adjacency, depth - 1)
+        near = (r.type for r in relations if r.from_entity in around or r.to_entity in around)
+        held["relation"] = grounded_terms(schema, (), near)["relation"]
+    coverage: list[TermCoverage] = []
+    for term in terms:
+        words, exact, found = matched[term]
+        status, certified = "entity" if found else "missing", False
+        if not found and not exact:
+            declared: list[tuple[str, bool]] = []
             for kind, named in kinds:
                 covered = [form for form in named if words and _covers(words, form)]
                 hits = [hit for form in covered for hit in named[form]]
@@ -2162,20 +2194,12 @@ def answerability(
                 if live:
                     status, found, certified = kind, {t for t, _ in live}, any(c for _, c in live)
                     break
-                declared = declared or hits
+                declared = declared or [(t, c) for t, c in hits if kind != "relation" or t not in stored]
             if status == "missing" and declared:
                 status, found, certified = "schema_only", {t for t, _ in declared}, any(c for _, c in declared)
         coverage.append(
             TermCoverage(term=term, status=status, matches=sorted(found)[:_MAX_MATCHES], certified=certified)
         )
-    adjacency: dict[str, set[str]] = {}
-    degree: dict[str, int] = {}
-    for r in relations:
-        adjacency.setdefault(r.from_entity, set()).add(r.to_entity)
-        adjacency.setdefault(r.to_entity, set()).add(r.from_entity)
-        for eid in {r.from_entity, r.to_entity}:
-            degree[eid] = degree.get(eid, 0) + 1
-    hubs = {eid for eid, n in degree.items() if n >= HUB_DEGREE}
     pairs = [(a, b) for i, a in enumerate(linked) for b in list(linked)[i + 1 :]]
     joined = [(a, b) for a, b in pairs if _reaches(linked[a], linked[b], adjacency, depth, ())]
     hub_only = [[a, b] for a, b in joined if not _reaches(linked[a], linked[b], adjacency, depth, hubs)]
