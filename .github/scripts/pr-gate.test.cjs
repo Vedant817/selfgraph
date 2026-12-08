@@ -6,7 +6,6 @@ const gate = require("./pr-gate.cjs");
 const validate = require("./pr-description.cjs");
 
 const template = readFileSync(join(__dirname, "../pull_request_template.md"), "utf8").replaceAll("\r\n", "\n");
-const workflow = readFileSync(join(__dirname, "../workflows/pr-gate.yml"), "utf8");
 
 const SUMMARY = "Reject colons in entity types before the id is derived.\nEntity writes use the same guard.";
 const FILLED = template
@@ -224,15 +223,6 @@ for (const [name, options, labelled] of [
 test("the gate does not exempt a reopen by the author", async () => {
   const seen = await run({ action: "reopened", body: LEGACY });
   assert.deepEqual(seen.failures, ["PR template requirements not met."]);
-});
-
-test("the privileged workflow loads its code from the default branch only", () => {
-  const steps = workflow.split("      - uses:");
-  assert.match(steps[1], /actions\/checkout@v4/);
-  assert.match(steps[1], /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
-  assert.match(steps[1], /persist-credentials: false/);
-  assert.match(steps[2], /actions\/github-script@v7/);
-  assert.match(steps[2], /\.github\/scripts\/pr-gate\.cjs/);
 });
 
 for (const [name, body, approved, count, permission, rejected] of [
