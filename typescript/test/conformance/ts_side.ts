@@ -4019,6 +4019,36 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     v.revision,
     v.invalidated_at ? jsonIso(v.invalidated_at) : null,
   ]);
+  const restatedSupersede: Record<string, unknown> = {};
+  for (const [name, schema] of [
+    ["plain", undefined],
+    ["capped", SUPERSEDE_SCHEMA],
+  ] as const) {
+    const restating = new SelfGraph(graph.store, {
+      namespace: `${graph.namespace}_restate_${name}`,
+      contradiction: "supersede",
+      ...(schema ? { schema } : {}),
+    });
+    let last = null;
+    for (const [step, company] of ["Acme", "Globex", "Acme"].entries()) {
+      last = await restating.insert.text(`Ann works at ${company} v${step}.`, {
+        source_id: "note",
+        replace_source: true,
+        facts: {
+          entities: [
+            { type: "Person", name: "Ann" },
+            { type: "Company", name: company },
+          ],
+          relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company.toLowerCase()}` }],
+        },
+      });
+    }
+    restatedSupersede[name] = {
+      written: last!.relations.map((r) => [r.id, r.revision, r.is_current]),
+      current: (await restating.relations.list()).items.map((r) => r.id),
+    };
+  }
+  out.restated_source_supersede = restatedSupersede;
   const restoredSrc = new SelfGraph(graph.store, {
     namespace: `${graph.namespace}_restore_src`,
     extraction: "regex",

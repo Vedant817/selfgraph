@@ -3413,6 +3413,27 @@ async def write(graph):
         [v.revision, _serde.json_iso(v.invalidated_at) if v.invalidated_at else None]
         for v in await stored_src.relations.versions(stored_first.relations[0].id)
     ]
+    out["restated_source_supersede"] = {}
+    for name, schema in (("plain", None), ("capped", SUPERSEDE_SCHEMA)):
+        restating = SelfGraph(
+            store=graph.store, namespace=f"{graph.namespace}_restate_{name}", schema=schema, contradiction="supersede"
+        )
+        for step, company in enumerate(("Acme", "Globex", "Acme")):
+            last = await restating.insert.text(
+                f"Ann works at {company} v{step}.",
+                source_id="note",
+                replace_source=True,
+                facts={
+                    "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": company}],
+                    "relations": [
+                        {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": f"company:{company.lower()}"}
+                    ],
+                },
+            )
+        out["restated_source_supersede"][name] = {
+            "written": [[r.id, r.revision, r.is_current] for r in last.relations],
+            "current": [r.id for r in (await restating.relations.list()).items],
+        }
     restored_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_restore_src", extraction="regex")
     berlin, paris = "Ann works at Acme in Berlin.", "Ann works at Acme in Paris."
     await restored_src.insert.text(berlin, source_id="note", event_time="2020-01-01T00:00:00Z")

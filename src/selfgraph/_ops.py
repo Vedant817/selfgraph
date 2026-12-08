@@ -2652,6 +2652,15 @@ def _reasserts(prev: Relation, effective: datetime) -> bool:
     return not prev.is_current and (prev.invalidated_at is None or effective >= prev.invalidated_at)
 
 
+def _by_source(by: str | None) -> bool:
+    """Tell whether a retirement was by a source version that stopped stating the relation, not by a rival.
+
+    @param by (str | None): the retired version's invalidated_by.
+    @return (bool): True when a source version retired it.
+    """
+    return (by or "").startswith("sv:")
+
+
 def _run_start(versions: Iterable[Relation]) -> datetime:
     """When a relation's latest unbroken stretch of validity began; a reassertion after a retirement starts a new one.
 
@@ -3172,7 +3181,7 @@ async def _contradiction_check(
         for e in found.values()
         if not e["props"]["is_current"]
         and e["props"].get("invalidated_at")
-        and not (e["props"].get("invalidated_by") or "").startswith("sv:")
+        and not _by_source(e["props"].get("invalidated_by"))
     ]
     versions = {rid: [_relation_of(e) for e in edges] for rid, edges in every.items()}
     return Contradictions(caps, contradiction, current, history, versions), found
@@ -3277,6 +3286,7 @@ async def resettle_endpoints(
     at: datetime,
     *,
     in_place: bool = False,
+    only: Collection[str] | None = None,
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
@@ -3290,6 +3300,7 @@ async def resettle_endpoints(
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param at (datetime): the write's timestamp, the created_at of each restored revision.
     @param in_place (bool): undo a retirement inside the version list instead of adding a revision, as unmerge does.
+    @param only (Collection[str] | None): the ids that may come back, or None for any.
     @return (int): how many relations came back.
     """
     caps = caps or {}
@@ -3310,6 +3321,7 @@ async def resettle_endpoints(
         edge
         for edge in found.values()
         if edge["props"]["id"] not in moved_ids
+        and (only is None or edge["props"]["id"] in only)
         and not edge["props"]["is_current"]
         and edge["props"].get("invalidated_at")
         and any(
@@ -3364,6 +3376,31 @@ async def resettle_endpoints(
     if rows:
         await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
     return restored
+
+
+async def restore_stated(
+    runner: Any,
+    ns: str,
+    retired: Iterable[str],
+    written: list[Relation],
+    caps: Mapping[str, RelationCap] | None,
+    at: datetime,
+) -> list[Relation]:
+    """Settle again the max_count endpoints of relations a source version retired, bringing back what it reasserts.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param retired (Iterable[str]): the ids of the relations the source version retired.
+    @param written (list[Relation]): the relations the insert wrote from the source version, in input order.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param at (datetime): the write's timestamp, the created_at of each restored revision.
+    @return (list[Relation]): the written relations, each read again when it came back.
+    """
+    edges = [await _newest_edge(runner, ns, rid, _is_relation_type) for rid in retired]
+    only = {r.id for r in written if r.invalidated_known_at == at or _reasserts(r, aware(r.event_time or at))}
+    if not await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only):
+        return written
+    return [rel if rel.is_current else await _newest_relation(runner, ns, rel.id) for rel in written]
 
 
 async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: Mapping[str, str]) -> None:
@@ -3546,6 +3583,7 @@ async def upsert_relations(
             if (
                 unchanged
                 and prev.invalidated_at is not None
+                and not _by_source(prev.invalidated_by)
                 and contradiction == "supersede"
                 and (named is None or effective == prev.invalidated_at)
             ):

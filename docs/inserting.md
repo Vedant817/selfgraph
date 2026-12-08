@@ -83,6 +83,11 @@ print(result.source_diff)  # kept, added, and retired relation ids
   [readiness](trust.md#readiness) as `orphan_entity`. When all its evidence is
   from replaced versions and no current relation names it, `search` and
   `retrieve` no longer seed from it (see [seeding](retrieval.md#seeding-tiers)).
+- A retired relation the new text states again comes back as its next
+  revision, under `contradiction="supersede"` too. There, a relation the new
+  text states that a retired relation had displaced at a `max_count` endpoint
+  comes back as well, so text that goes from A to B and back to A ends with A
+  current.
 
 `replace_source` needs a `source_id`. Preferences carry no evidence, so they are
 not retired.
