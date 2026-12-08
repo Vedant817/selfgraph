@@ -99,7 +99,15 @@ import {
 } from "../../src/internal/tracing.js";
 import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } from "../../src/internal/unicode.js";
 import { modelShorthand } from "../../src/llm/index.js";
-import { boundedInsert, callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
+import {
+  boundedInsert,
+  callTool,
+  compact,
+  httpOptions,
+  httpRefusal,
+  isBlockedQuery,
+  servedTools,
+} from "../../src/mcp.js";
 import {
   EntityInput,
   Extraction,
@@ -2892,12 +2900,12 @@ async function mcpArgumentErrors(): Promise<(object | string)[]> {
 }
 
 /**
- * Cut insert results the way both MCP servers do before they send them.
+ * Cut and compact insert results the way both MCP servers do before they send them.
  *
- * @return (Record<string, unknown>[]): the sent result for a small result, a long one, a long one with full_result, and 53
- *   codes.
+ * @return (unknown[]): the sent result for a small result, a long one, a long one with full_result, 53 codes, and a
+ *   value with null and empty fields.
  */
-function mcpInsertReply(): Record<string, unknown>[] {
+function mcpInsertReply(): unknown[] {
   const ids = Array.from({ length: 55 }, (_, i) => ({ id: `e${i}` }));
   const warnings = [
     ...Array.from({ length: 55 }, (_, i) => ({ code: "a", message: String(i) })),
@@ -2913,7 +2921,8 @@ function mcpInsertReply(): Record<string, unknown>[] {
     [{ ...long, source_diff: diff }, true],
     [{ ...small, warnings: codes, source_diff: null }, false],
   ];
-  return cases.map(([data, full]) => boundedInsert(JSON.parse(JSON.stringify(data)), full));
+  const sent = cases.map(([data, full]) => compact(boundedInsert(JSON.parse(JSON.stringify(data)), full)));
+  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] })];
 }
 
 const USES_SPEC = {

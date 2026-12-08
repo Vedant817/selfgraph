@@ -48,3 +48,16 @@ def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, m
         monkeypatch.chdir(os.path.expanduser("~"))
         with pytest.raises(ValidationError, match="^sync_folder reads only .* the home or filesystem root here"):
             run(srv.sync_folder("."))
+
+
+def test_mcp_sync_folder_sends_insert_ids_and_counts_unless_full_result(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    with mcp_session(prefix="mcp-sync-ids") as srv:
+        lean = run(srv.sync_folder("notes"))["sources"][0]["result"]
+        assert lean["entities"] and all(isinstance(e, str) for e in lean["entities"])
+        assert lean["counts"]["entities"] == len(lean["entities"]) and lean["truncated"] is False
+        (tmp_path / "notes" / "a.md").write_text("Bob works at Acme.", encoding="utf-8")
+        full = run(srv.sync_folder("notes", full_result=True))["sources"][0]["result"]
+        assert full["entities"] and all(isinstance(e, dict) for e in full["entities"]) and "counts" not in full

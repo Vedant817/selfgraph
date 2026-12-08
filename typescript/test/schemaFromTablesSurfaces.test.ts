@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { buildServer, close, configure } from "../src/mcp.js";
+import { buildServer, close, compact, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
@@ -64,7 +64,7 @@ it.each([false, true])("drafts through read-only MCP without a connection (read_
     expect(registered?.annotations).toMatchObject({ readOnlyHint: true });
     const result = await client.callTool({ name: "draft_schema_from_tables", arguments: { tables, name: "Sales" } });
     expect(result.isError).not.toBe(true);
-    expect(result.structuredContent).toMatchObject({ name: "Sales", ...expected });
+    expect(result.structuredContent).toMatchObject(compact({ name: "Sales", ...expected }) as object);
   } finally {
     await client.close();
     await server.close();

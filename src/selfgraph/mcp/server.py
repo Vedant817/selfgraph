@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from types import FunctionType
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_type_hints
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
@@ -114,17 +114,38 @@ def _is_blocked_query(query: str) -> bool:
     return any(head and _READ_OPENERS.match(head) is None for head in heads)
 
 
-def _json_result(result: Any, *, error: bool = False) -> Any:
-    """Send a result as one JSON text content alongside its structured form: an object as is, else {"result": ...}.
+_VERBATIM_FIELDS = {"run_cypher": ("rows",)}
+
+
+def compact(value: Any, keep: tuple[str, ...] = ()) -> Any:
+    """Drop every null, empty list, and empty object field from the objects in a JSON value, keeping list items.
+
+    @param value (Any): the JSON-ready value.
+    @param keep (tuple[str, ...]): top-level fields sent as they are, such as run_cypher's query rows.
+    @return (Any): the value without null or empty fields.
+    """
+    if isinstance(value, dict):
+        kept = ((key, item if key in keep else compact(item)) for key, item in value.items())
+        return {key: item for key, item in kept if key in keep or item not in (None, [], {})}
+    if isinstance(value, list):
+        return [compact(item) for item in value]
+    return value
+
+
+def _json_result(result: Any, *, error: bool = False, wrap: bool = False, keep: tuple[str, ...] = ()) -> Any:
+    """Send a result as one compact JSON text content alongside its structured form, without null or empty fields.
 
     @param result (Any): the JSON-ready result.
     @param error (bool): whether the call failed.
+    @param wrap (bool): put an object in {"result": ...} too, as for any other value.
+    @param keep (tuple[str, ...]): top-level fields sent as they are.
     @return (CallToolResult): the tool result.
     """
     from mcp.types import CallToolResult
 
-    text = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
-    structured = result if isinstance(result, dict) else {"result": result}
+    result = compact(result, keep)
+    text = json.dumps(result, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    structured = result if isinstance(result, dict) and not wrap else {"result": result}
     return CallToolResult.model_validate(
         {"content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": error}
     )
@@ -163,12 +184,13 @@ def _with_warning_hints(result: dict[str, Any], hinted: set[str]) -> dict[str, A
 
 
 def _tool(fn: Callable[..., Awaitable[Any]], hinted: set[str]) -> Callable[..., Awaitable[Any]]:
-    """Wrap a tool so an error fails the call with a structured error result and a null or list result is sent as JSON.
+    """Wrap a tool so an error fails the call with a structured error result and every result is sent as compact JSON.
 
     @param fn (Callable[..., Awaitable[Any]]): the tool coroutine to wrap.
     @param hinted (set[str]): the codes the server's session has seen.
     @return (Callable[..., Awaitable[Any]]): the wrapped tool.
     """
+    wrap = get_type_hints(fn).get("return", dict[str, Any]) != dict[str, Any]
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -180,9 +202,8 @@ def _tool(fn: Callable[..., Awaitable[Any]], hinted: set[str]) -> Callable[..., 
             uri = _settings.uri if _settings is not None else None
             base_url = _settings.llm_base_url if _settings is not None else None
             return _error_result(internal_error(exc, uri, base_url), fn.__name__, hinted)
-        if result is None or isinstance(result, list):
-            return _json_result(result)
-        return _with_warning_hints(result, hinted) if isinstance(result, dict) else result
+        hinted_result = _with_warning_hints(result, hinted) if isinstance(result, dict) else result
+        return _json_result(hinted_result, wrap=wrap, keep=_VERBATIM_FIELDS.get(fn.__name__, ()))
 
     return wrapper
 
@@ -402,7 +423,8 @@ async def check_answerable(
     )
 
 
-_INSERT_LISTS = ("entities", "relations", "preferences", "decisions", "warnings", "merges")
+_INSERT_RECORDS = ("entities", "relations", "preferences", "decisions", "merges")
+_INSERT_LISTS = (*_INSERT_RECORDS, "warnings")
 _SOURCE_DIFF_LISTS = ("kept", "added", "retired")
 
 
@@ -426,18 +448,19 @@ def _first_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str, Any]:
-    """Cut each list of an insert result to one page for an MCP reply, and count every list.
+    """Reduce each insert record to its id for an MCP reply, cut each list to one page, and count every list.
 
     @param data (dict[str, Any]): the insert result as JSON.
     @param full_result (bool): return the result as is.
-    @return (dict[str, Any]): the result with each list cut to DEFAULT_PAGE_LIMIT items (warnings keep one per code),
-        counts of each full list, and truncated true when a list was cut.
+    @return (dict[str, Any]): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
+        warnings (one per code), counts of each full list, and truncated true when a list was cut.
     """
     if full_result:
         return data
     counts: dict[str, Any] = {key: len(data[key]) for key in _INSERT_LISTS}
-    for key in _INSERT_LISTS:
-        data[key] = _first_warnings(data[key]) if key == "warnings" else data[key][:DEFAULT_PAGE_LIMIT]
+    for key in _INSERT_RECORDS:
+        data[key] = [record["id"] for record in data[key][:DEFAULT_PAGE_LIMIT]]
+    data["warnings"] = _first_warnings(data["warnings"])
     truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
     diff = data["source_diff"]
     if diff is not None:
@@ -480,9 +503,9 @@ async def insert_text(
     the new content of that source: relations only its older versions stated are retired, and source_diff lists
     the kept, added, and retired relation ids. chunking markdown splits the stored text on headings and keeps each
     chunk's section, which retrieve shows above its passages.
-    The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with
-    at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets
-    truncated when a list was cut; full_result returns every record.
+    The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
+    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
+    list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     g = await _graph_handle()
     data = to_jsonable(
@@ -535,9 +558,9 @@ async def insert_facts(
     for a reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
     placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
     cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
-    The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with
-    at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets
-    truncated when a list was cut; full_result returns every record.
+    The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
+    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
+    list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     at = parse_time(event_time, "event_time")
     g = await _graph_handle()
@@ -592,6 +615,7 @@ async def sync_folder(
     resolver: ResolverMode | None = None,
     contradiction: ContradictionMode | None = None,
     chunking: Chunking = "tokens",
+    full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
     its path relative to directory, and only the files whose text changed are extracted again. directory is inside the
@@ -601,7 +625,7 @@ async def sync_folder(
     contradiction override the server's for this call. chunking markdown splits each changed file on headings, as
     insert_text does. Returns each source's status (added, updated, unchanged,
     removed) with its insert result or source diff, and every warning, with a source_skipped warning per file that
-    could not be read as text.
+    could not be read as text. Each insert result is cut as insert_text's is; full_result returns every full record.
     """
     folder = Path(code_roots([directory], "sync_folder")[0])
     if not folder.is_dir():
@@ -615,7 +639,11 @@ async def sync_folder(
         "chunking": chunking,
     }
     result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
-    return to_jsonable(surfaced(result))
+    data = to_jsonable(surfaced(result))
+    for source in data["sources"]:
+        if source["result"] is not None:
+            source["result"] = bounded_insert(source["result"], full_result)
+    return data
 
 
 async def code_impact(
