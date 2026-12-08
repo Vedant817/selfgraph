@@ -99,32 +99,46 @@ still applies. An id without a non-empty prefix and slug is rejected.
 
 A derived entity id slugs both the type and name:
 
-- lowercased and stripped, then NFC-normalized, since lowercasing `İ` gives
-  `i` and a combining dot that can land out of order;
+- the type lowercased and stripped, then NFC-normalized, since lowercasing `İ`
+  gives `i` and a combining dot that can land out of order;
+- the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,
+  so full-width, ligature, and case variants (`Ａｃｍｅ`, `Straße`, `STRASSE`,
+  `İstanbul`) share one form;
 - whitespace runs turned into one hyphen;
 - `+` and `#` spelled out as the words `plus` and `sharp`;
-- other punctuation, symbols, and emoji dropped from the name. Combining marks,
-  such as the vowel signs of Devanagari or Thai, are part of the word and stay.
+- each run of symbols and emoji kept as a word of its own, except the marks
+  `©`, `®`, `℠`, and `™`, which are dropped;
+- other punctuation dropped from the name. Combining marks, such as the vowel
+  signs of Devanagari or Thai, are part of the word and stay.
 
-So `Acme` and `ACME` share an id, `Bob 😀` and `Bob` both become `person:bob`,
+So `Acme`, `ACME`, and `Acme™` share an id, `Straße` and `STRASSE` both become
+`person:strasse`, `Bob 😀` becomes `person:bob-😀` and stays apart from `Bob`,
 type `Per son` gives `per-son:bob`, and `राम` and `रीमा` stay apart as
 `person:राम` and `person:रीमा`. `C++`, `C#`, and `C` give `language:c-plus-plus`,
 `language:c-sharp`, and `language:c`, and `Disney+` gives `service:disney-plus`,
 so `C++` and `C plus plus` share an id. A name with nothing else left keeps its
-symbols (`person:😀`).
+punctuation (`person:!!!`).
+
+**Migration.** A graph written before names were NFKC-normalized and casefolded
+holds `Straße` under `person:straße` and `Bob 😀` under `person:bob`, and keeps
+those ids. An id call canonicalizes its argument first, so
+`entities.get("person:straße")` now looks for `person:strasse` and finds nothing.
+Ids made only of lowercase ASCII letters, digits, and hyphens do not move. To move the
+others, reinsert the sources into a fresh namespace, or rewrite the stored ids
+with raw Cypher.
 
 A graph written before `+` and `#` were spelled out holds `C++` under
 `language:c`, and keeps that id. `entities.get(entity_id("Language", "C++"))` now
 looks for `language:c-plus-plus` and finds nothing, while an insert still lands on
 the old entity by name in every mode but `exact`.
 
-Both SDKs take what counts as a letter, a digit, or a combining mark, and the
-lowercase, uppercase, and case-folding mappings, from fixed tables of Unicode
-15.0, so none of them depends on the Python or Node version. A character added
+Both SDKs take what counts as a letter, a digit, a symbol, or a combining mark,
+and the lowercase, uppercase, and case-folding mappings, from fixed tables of
+Unicode 15.0, so none of them depends on the Python or Node version. A character added
 after 15.0, such as a CJK Extension I ideograph (15.1) or the Cyrillic capital
 Tje (16.0), is not a letter to the SDK and is dropped like punctuation on every
-runtime, so `王𮯰` and `王` share the id `person:王`. NFC normalization is the one
-step that still follows the runtime's Unicode data. Relation types and the
+runtime, so `王𮯰` and `王` share the id `person:王`. NFC and NFKC normalization
+are the steps that still follow the runtime's Unicode data. Relation types and the
 retrieval tokens use the same tables.
 
 **Organization names.** For organization-like types, the name also drops a
@@ -141,9 +155,11 @@ So `Acme Group` and `Acme Holdings` both become `company:acme` and merge. Pass a
 explicit `id` to keep them apart.
 
 **Explicit ids.** An explicit entity id is canonicalized wherever one is
-accepted. It is split at the first colon, and each part is NFC-normalized,
-lowercased, stripped, and has whitespace runs turned into one hyphen. So
-`Person:Jane Doe` names `person:jane-doe`. Punctuation is kept (`doc:v1.2`).
+accepted. It is split at the first colon, and each part is stripped and has
+whitespace runs turned into one hyphen. The type is lowercased and
+NFC-normalized, and the name NFKC-normalized and casefolded like a derived name.
+So `Person:Jane Doe` names `person:jane-doe` and `Person:Straße` names
+`person:strasse`. Punctuation is kept (`doc:v1.2`).
 `ids.canonical_entity_id(id)` (`ids.canonicalEntityId`) returns that form.
 
 | Explicit id | Result |

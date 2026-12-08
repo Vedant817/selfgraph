@@ -1842,7 +1842,7 @@ function suite(spec: StoreSpec) {
   it("matches queries across case folding, NFC, and CJK", async () => {
     await graph.entities.create("Hauptstraße", "Place", { properties: { city: "Berlin" } });
     await graph.entities.create("東京タワー", "Place");
-    expect((await graph.retrieve("HAUPTSTRASSE", { depth: 0 })).seeds[0]!.id).toBe("place:hauptstraße");
+    expect((await graph.retrieve("HAUPTSTRASSE", { depth: 0 })).seeds[0]!.id).toBe("place:hauptstrasse");
     expect((await graph.retrieve("東京", { depth: 0 })).seeds[0]!.id).toBe("place:東京タワー");
   });
 

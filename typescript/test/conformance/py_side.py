@@ -44,7 +44,7 @@ from selfgraph._tracing import (
     retrieve_attributes,
     sync_attributes,
 )
-from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, casefold, lower, upper
+from selfgraph._unicode import ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, SYMBOL_CLASS, casefold, lower, upper
 from selfgraph.cli import _USAGE_CODES, _kv
 from selfgraph.cli import main as cli_main
 from selfgraph.code._facts import assign_ids, file_facts
@@ -1662,6 +1662,15 @@ PINNED_UNICODE_TEXTS = [
     "\U00002c2f\U0000a7c0",
     "ΟΔΥΣΣΕΥΣ Σ",
     "Straße ǰ İstanbul",
+    "Ａｃｍｅ Inc.",
+    "Acme Inc.",
+    "STRASSE",
+    "İstanbul",
+    "istanbul",
+    "👩\u200d💻 dev",
+    "dev",
+    "Acme™ ®",
+    "$100 ＋ ½",
 ]
 
 
@@ -1669,13 +1678,13 @@ def pinned_unicode():
     """Derive ids, relation types, and tokens from code points that differ across Unicode versions.
 
     @return (dict): the entity ids, relation types, lowercased texts, and tokens of each text, and one digest of the
-        lowercase, uppercase, and casefold mapping and the letter, alphanumeric, and decimal class of every code point.
+        lowercase, uppercase, and casefold mapping and the letter, alphanumeric, decimal, and symbol class of every code point.
     """
     every = "".join(f"{chr(cp)}\n" for cp in [*range(0xD800), *range(0xE000, 0x110000)])
     digest = hashlib.sha256()
     for mapped in (lower(every), upper(every), casefold(every)):
         digest.update(mapped.encode())
-    for body in (LETTER_CLASS, ALNUM_CLASS, DECIMAL_CLASS):
+    for body in (LETTER_CLASS, ALNUM_CLASS, DECIMAL_CLASS, SYMBOL_CLASS):
         digest.update("".join(re.findall(f"[{body}]", every)).encode())
     return {
         "digest": digest.hexdigest(),

@@ -97,7 +97,7 @@ import {
   retrieveAttributes,
   syncAttributes,
 } from "../../src/internal/tracing.js";
-import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, upper } from "../../src/internal/unicode.js";
+import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } from "../../src/internal/unicode.js";
 import { modelShorthand } from "../../src/llm/index.js";
 import { boundedInsert, callTool, httpOptions, httpRefusal, isBlockedQuery, servedTools } from "../../src/mcp.js";
 import {
@@ -1861,12 +1861,21 @@ const PINNED_UNICODE_TEXTS = [
   "\u{2c2f}\u{a7c0}",
   "ΟΔΥΣΣΕΥΣ Σ",
   "Straße ǰ İstanbul",
+  "Ａｃｍｅ Inc.",
+  "Acme Inc.",
+  "STRASSE",
+  "İstanbul",
+  "istanbul",
+  "👩\u{200d}💻 dev",
+  "dev",
+  "Acme™ ®",
+  "$100 ＋ ½",
 ];
 
 /**
  * Derive ids, relation types, and tokens from code points that differ across Unicode versions.
  *
- * @return ({ digest: string; entity_ids: string[]; relation_types: string[]; lowered: string[]; tokens: string[][] }): the entity ids, relation types, lowercased texts, and tokens of each text, and one digest of the lowercase, uppercase, and casefold mapping and the letter, alphanumeric, and decimal class of every code point.
+ * @return ({ digest: string; entity_ids: string[]; relation_types: string[]; lowered: string[]; tokens: string[][] }): the entity ids, relation types, lowercased texts, and tokens of each text, and one digest of the lowercase, uppercase, and casefold mapping and the letter, alphanumeric, decimal, and symbol class of every code point.
  */
 export function pinnedUnicode(): {
   digest: string;
@@ -1881,7 +1890,7 @@ export function pinnedUnicode(): {
   }
   const digest = createHash("sha256");
   for (const mapped of [lower(every), upper(every), casefold(every)]) digest.update(mapped);
-  for (const body of [LETTER_CLASS, ALNUM_CLASS, DECIMAL_CLASS]) {
+  for (const body of [LETTER_CLASS, ALNUM_CLASS, DECIMAL_CLASS, SYMBOL_CLASS]) {
     digest.update((every.match(new RegExp(`[${body}]`, "gu")) ?? []).join(""));
   }
   return {
