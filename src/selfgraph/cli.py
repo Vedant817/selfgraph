@@ -935,7 +935,13 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
                 "(default $SELFGRAPH_STORE, else embedded kuzu, or hydradb with --uri)",
             },
         ),
-        ("--uri", {"help": "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu"}),
+        (
+            "--uri",
+            {
+                "help": "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu "
+                "(default: one per project under ~/.selfgraph/projects)"
+            },
+        ),
         (
             "--auth",
             {

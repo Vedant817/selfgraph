@@ -186,10 +186,44 @@ def _kuzu_error(exc: BaseException, prefix: str) -> StoreError:
             "process at a time",
             code="store_locked",
         )
+    if "Cannot execute write operations in a read-only database" in str(exc):
+        return StoreError(f"{prefix}: this Kuzu database is open read-only and refuses writes", code="read_only_store")
     message = f"{prefix}: {_WS_RUN.sub(' ', escape_controls(str(exc))).strip()}"
     if "Buffer manager exception: Mmap for size" in str(exc):
         message += "; too many Kuzu databases open in this process or max_db_size too large; pass a smaller max_db_size"
     return StoreError(message)
+
+
+def _open_database(kuzu: Any, path: str, options: dict[str, Any], *, fallback: bool) -> Any:
+    """Open a Kuzu database, read-only when another process holds it and the caller left read_only unset.
+
+    @param kuzu (Any): the loaded kuzu module.
+    @param path (str): the database path.
+    @param options (dict[str, Any]): the kuzu.Database options; read_only is set to True on a fallback.
+    @param fallback (bool): whether a locked database may be opened read-only.
+    @return (Any): the database; raises StoreError with code store_locked when no open succeeds.
+    """
+    try:
+        return kuzu.Database(path, **options)
+    except Exception as exc:  # noqa: BLE001
+        error = _kuzu_error(exc, f"could not open Kuzu database {path!r}")
+        if not fallback or error.code != "store_locked":
+            raise error from exc
+    options["read_only"] = True
+    try:
+        return kuzu.Database(path, **options)
+    except Exception as exc:  # noqa: BLE001
+        raise _kuzu_error(exc, f"could not open Kuzu database {path!r}") from exc
+
+
+def _open_here(path: str) -> bool:
+    """Report whether this process already holds the Kuzu database at a path.
+
+    @param path (str): the database path.
+    @return (bool): True when a store in this process has it open.
+    """
+    with _CACHE_LOCK:
+        return os.path.abspath(os.path.expanduser(path)) in _DATABASES
 
 
 def _check_kuzu_version(version: object) -> None:
@@ -424,10 +458,7 @@ class KuzuStore(AutoCommitStore):
                         "checkpoint_threshold",
                         min(_DEFAULT_CHECKPOINT_THRESHOLD, max(1, pool_size // _CHECKPOINT_POOL_DIVISOR)),
                     )
-                try:
-                    db = _DATABASES[key] = kuzu.Database(path, **options)
-                except Exception as exc:  # noqa: BLE001
-                    raise _kuzu_error(exc, f"could not open Kuzu database {path!r}") from exc
+                db = _DATABASES[key] = _open_database(kuzu, path, options, fallback="read_only" not in db_kwargs)
                 _DATABASE_OPTIONS[key] = _db_options(kuzu, options)
             else:
                 open_options = _DATABASE_OPTIONS[key]

@@ -110,7 +110,11 @@ The `env` block also keeps secrets out of `args`.
 `args` before `mcp`, as in `["--store", "kuzu", "--uri", "graph.kuzu", "mcp"]`.
 
 **Default store.** With no store and no URI from either, the server uses embedded
-Kuzu at `~/.selfgraph/default.kuzu`, not the backend your shell points at.
+Kuzu, not the backend your shell points at. Each project gets its own file, named
+from the server's working directory as [Backends](backends.md#from-settings)
+describes, so agents in separate projects never share a graph or a lock. A
+read-only server opens an existing file read-only, so several of them, and the
+CLI, can read one graph at once.
 
 **Startup.** The server [validates every setting](cli.md#validation) before it
 serves, as the CLI does. The backend need not be reachable until the first tool

@@ -16,7 +16,7 @@ selfgraph --version
 ```
 
 With no `--store` and no `--uri`, it uses embedded Kuzu at
-`~/.selfgraph/default.kuzu`, which needs `pip install "selfgraph[kuzu]"`. For
+[one file per project](backends.md#from-settings), which needs `pip install "selfgraph[kuzu]"`. For
 TypeScript it needs `npm install kuzu`, or with npx,
 `npx -p @hydradb/selfgraph -p kuzu selfgraph`. Run any command with `--help`
 for its arguments.
@@ -42,7 +42,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 
 | Flag | Meaning |
 |------|---------|
-| `--store` | `hydradb`, `neo4j`, `cypher`, `memgraph`, `falkordb`, `postgres` (read-only Postgres tables, see [Backends](backends.md#postgres-tables-read-only)), or `kuzu`. Default: embedded `kuzu` at `~/.selfgraph/default.kuzu`, or `hydradb` when `--uri` is given. So a Kuzu path needs `--store kuzu --uri graph.kuzu`. |
+| `--store` | `hydradb`, `neo4j`, `cypher`, `memgraph`, `falkordb`, `postgres` (read-only Postgres tables, see [Backends](backends.md#postgres-tables-read-only)), or `kuzu`. Default: embedded `kuzu` at [one file per project](backends.md#from-settings), or `hydradb` when `--uri` is given. So a Kuzu path needs `--store kuzu --uri graph.kuzu`. |
 | `--uri` | Bolt URI for the Bolt stores. File path for `kuzu`. `host:port` or a `redis://`, `rediss://`, `falkor://`, or `falkors://` URL for `falkordb` ([details](backends.md#from-settings)). A `postgresql://` URI with the login for `postgres`. |
 | `--auth` | `user:password`, or a bare token with user `neo4j`. For `falkordb`, `user:password` or a bare password for the default user; it wins over credentials in the URI. |
 | `--database` | Bolt: database name (default: the server default). FalkorDB: graph name (default `selfgraph`). Postgres: the pg_hydradb graph name, required. |

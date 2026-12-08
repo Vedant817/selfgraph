@@ -134,6 +134,7 @@ const DATABASE_OPTIONS = new Map<string | symbol, KuzuDatabaseOptions>();
 const OPEN_STORES = new Map<string | symbol, number>();
 const WRITE_QUEUES = new Map<string | symbol, object>();
 const PATH_QUEUES = new Map<string | symbol, Promise<unknown>>();
+const OPENING = new Map<string | symbol, Promise<unknown>>();
 const MAX_SKIP = 10_000_000;
 const RECONNECT_EVERY = 500;
 const DEFAULT_CHECKPOINT_THRESHOLD = 16 * 1024 ** 2;
@@ -210,13 +211,23 @@ function requireTypedParams(params: Record<string, unknown> | null | undefined):
  * @param path (string): the path.
  * @return (string): the database path used to open and cache the store.
  */
-function databasePath(path: string): string {
+export function databasePath(path: string): string {
   if (path === "" || path === ":memory:") return path;
   return resolve(
     path === "~" || path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))
       ? join(homedir(), path.slice(1))
       : path,
   );
+}
+
+/**
+ * Report whether this process already holds the Kuzu database at a path.
+ *
+ * @param path (string): the database path.
+ * @return (boolean): true when a store in this process has it open.
+ */
+export function openHere(path: string): boolean {
+  return DATABASES.has(databasePath(path));
 }
 
 /**
@@ -249,6 +260,12 @@ export function kuzuError(exc: unknown, prefix: string): StoreError {
       `${prefix}: another process (an MCP server or script) has this Kuzu database open; Kuzu allows one process at a time`,
       { cause: exc, code: "store_locked" },
     );
+  }
+  if (detail.includes("Cannot execute write operations in a read-only database")) {
+    return new StoreError(`${prefix}: this Kuzu database is open read-only and refuses writes`, {
+      cause: exc,
+      code: "read_only_store",
+    });
   }
   let message = `${prefix}: ${detail}`;
   if (detail.includes("Buffer manager exception: Mmap for size")) {
@@ -404,9 +421,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       read_only: o.read_only ?? false,
       max_db_size: o.max_db_size ?? MAX_DB_SIZE_DEFAULT,
     };
-    let db = DATABASES.get(this.cacheKey);
-    if (db === undefined) {
-      mkdirSync(dirname(this.path), { recursive: true });
+    const openDatabase = (): KuzuDatabase => {
       const checkpointThreshold =
         typeof this.cacheKey === "string" && options.buffer_pool_size > 0
           ? Math.min(
@@ -414,8 +429,9 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
               Math.max(1, Math.floor(options.buffer_pool_size / CHECKPOINT_POOL_DIVISOR)),
             )
           : -1;
+      let opened: KuzuDatabase;
       try {
-        db = new kuzu.Database(
+        opened = new kuzu.Database(
           this.path,
           options.buffer_pool_size,
           options.compression,
@@ -427,8 +443,15 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       } catch (exc) {
         throw kuzuError(exc, opening);
       }
-      DATABASES.set(this.cacheKey, db);
+      DATABASES.set(this.cacheKey, opened);
       DATABASE_OPTIONS.set(this.cacheKey, options);
+      return opened;
+    };
+    let db = DATABASES.get(this.cacheKey);
+    const created = db === undefined;
+    if (db === undefined) {
+      mkdirSync(dirname(this.path), { recursive: true });
+      db = openDatabase();
     } else {
       const open = DATABASE_OPTIONS.get(this.cacheKey);
       const diffs = (Object.keys(options) as (keyof KuzuDatabaseOptions)[])
@@ -441,16 +464,37 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       }
     }
     OPEN_STORES.set(this.cacheKey, (OPEN_STORES.get(this.cacheKey) ?? 0) + 1);
-    this.connect = () => new kuzu.Connection(db);
-    try {
+    this.connect = () => new kuzu.Connection(db as KuzuDatabase);
+    const init = async (): Promise<KuzuConnection> => {
       const conn = this.connect();
       await conn.init().catch((exc) => {
         throw kuzuError(exc, opening);
       });
       return conn;
+    };
+    const connected = init().catch(async (exc: StoreError) => {
+      if (o.read_only !== undefined || exc.code !== "store_locked") throw exc;
+      if (created) {
+        await KuzuStore.closeCachedDatabase(this.cacheKey).catch(() => undefined);
+        options.read_only = true;
+        db = openDatabase();
+      } else {
+        await OPENING.get(this.cacheKey);
+        const current = DATABASES.get(this.cacheKey);
+        if (current === undefined || current === db) throw exc;
+        db = current;
+      }
+      return init();
+    });
+    const settled = connected.catch(() => undefined);
+    if (created) OPENING.set(this.cacheKey, settled);
+    try {
+      return await connected;
     } catch (exc) {
       await KuzuStore.releaseStore(this.cacheKey).catch(() => undefined);
       throw exc;
+    } finally {
+      if (OPENING.get(this.cacheKey) === settled) OPENING.delete(this.cacheKey);
     }
   });
   private connect!: () => KuzuConnection;

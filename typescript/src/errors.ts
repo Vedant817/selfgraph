@@ -79,7 +79,7 @@ export const HINTS = {
   wrong_engine:
     "The server does not match the configured store backend. Check which engine is running at the configured host and port, then correct the `store` setting or server address before reconnecting.",
   read_only_store:
-    "This store reads tables that the application owns, so it refuses every write. Change the rows through the application; the next read sees them.",
+    "This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu database opens read-only when `read_only` is set or another process holds it: stop that process, then open the store again to write.",
   unsupported_read:
     "This store reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
   graph_unavailable:
