@@ -342,7 +342,7 @@ WARNING_HINTS: dict[str, str] = {
         "the file the warning names."
     ),
 }
-DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/v{version}/docs/errors.md"
+DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/{ref}/docs/errors.md"
 AGENT_GUIDE = "site-packages/selfgraph/errors.md"
 
 
@@ -381,13 +381,14 @@ class SelfGraphError(Exception):
 
     @property
     def docs(self) -> str:
-        """The docs section for this error's code, at the installed release.
+        """The docs section for this error's code, at the installed release (main for a dev build).
 
         @return (str): the URL.
         """
         from . import __version__
 
-        return f"{DOCS_URL.format(version=__version__)}#{self.code}"
+        ref = "main" if "dev" in __version__ else f"v{__version__}"
+        return f"{DOCS_URL.format(ref=ref)}#{self.code}"
 
     @property
     def agent_guide(self) -> str:

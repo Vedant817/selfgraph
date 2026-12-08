@@ -350,7 +350,7 @@ def error_links(code: str) -> dict[str, str]:
     """
     return {
         "hint": HINTS[code],
-        "docs": f"https://github.com/hydra-db/selfgraph/blob/v{selfgraph.__version__}/docs/errors.md#{code}",
+        "docs": f"https://github.com/hydra-db/selfgraph/blob/{'main' if 'dev' in selfgraph.__version__ else 'v' + selfgraph.__version__}/docs/errors.md#{code}",
         "agent_guide": f"site-packages/selfgraph/errors.md#{code}",
     }
 
