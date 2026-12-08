@@ -45,7 +45,8 @@ jobs:
             }).then(r => r.data.permission, () => 'none');
             if (pr.user.type === 'Bot' || roster.maintainers.includes(pr.user.login) ||
                 ['admin', 'write'].includes(permission) || pr.labels.some(l => l.name === 'gate-override') || pr.draft) return;
-            const max = 10; // max-open-prs default of the shared pr-gate in hydra-db/.github
+            const workflow = readFileSync(path.join(root, 'workflows/pr-limit.yml'), 'utf8');
+            const max = Number(workflow.match(/MAX_OPEN: (\d+)/)[1]);
             const open = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
             const count = open.filter(p => p.user.login === pr.user.login && !p.draft).length;
             if (count > max) core.setFailed(`You have ${count} open PRs; the limit is ${max}. Close or finish an existing PR.`);

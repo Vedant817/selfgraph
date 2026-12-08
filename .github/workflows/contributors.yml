@@ -1,15 +1,15 @@
 name: Contributors
 
-# Calls the shared contribution workflows in hydra-db/.github.
+# Calls the shared contribution workflows in hydra-db/.github for triage, the
+# first-issue welcome, stale labels and release credits. The PR gate, the
+# open-PR cap, /approved and /take stay in this repository's own workflows.
 # See https://github.com/hydra-db/.github for what each job does.
 
 on:
   pull_request_target:
-    types: [opened, edited, reopened, synchronize, ready_for_review, review_requested]
+    types: [opened]
   issues:
     types: [opened]
-  issue_comment:
-    types: [created]
   release:
     types: [published]
   schedule:
@@ -20,20 +20,9 @@ on:
 permissions: {}
 
 jobs:
-  pr-gate:
-    if: github.event_name == 'pull_request_target'
-    uses: hydra-db/.github/.github/workflows/pr-gate.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
-    with:
-      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
-      gate-start: "2026-10-08T11:57:53Z"
-    permissions:
-      contents: read
-      issues: write
-      pull-requests: write
 
   pr-triage:
-    needs: pr-gate
-    if: ${{ !cancelled() && github.event_name == 'pull_request_target' && github.event.action == 'opened' && needs.pr-gate.outputs.open == 'true' }}
+    if: github.event_name == 'pull_request_target' && github.event.action == 'opened'
     uses: hydra-db/.github/.github/workflows/triage.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
     with:
       tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
@@ -62,24 +51,6 @@ jobs:
       issues: write
       pull-requests: write
     secrets: inherit
-
-  approve-issue:
-    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/approved')
-    uses: hydra-db/.github/.github/workflows/approve-issue.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
-    with:
-      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
-    permissions:
-      contents: read
-      issues: write
-
-  self-assign:
-    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && startsWith(github.event.comment.body, '/take')
-    uses: hydra-db/.github/.github/workflows/self-assign.yml@50607253a5c6a299d88ce8656d4bc852b5dd0f41 # main
-    with:
-      tools-ref: 50607253a5c6a299d88ce8656d4bc852b5dd0f41
-    permissions:
-      contents: read
-      issues: write
 
   stale:
     if: (github.event_name == 'schedule' && github.event.schedule == '23 * * * *') || github.event_name == 'workflow_dispatch'
