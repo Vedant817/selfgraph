@@ -256,6 +256,12 @@ Every SelfGraph node carries a kind label: `Entity`, `Profile`, `DecisionTrace`,
 `DecisionStep`, `Source`, `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`,
 `EntityMergeEntry` (one source or rewrite of a merge record, so a record stays small when a merge repeats),
 `Tombstone` (the record of one entity or relation delete), or `EntityEmbedding` (an entity's stored embedding vector, written only by `seeds="embeddings"`).
+Neo4j, Memgraph, and FalkorDB also keep one `EdgeKey` node per relationship id, holding the
+label and id of its source node in `k.label` and `k.src`; Kuzu keeps the same in table `E`. A
+lookup by relationship id reads that key and expands only the source node, instead of
+scanning every relationship. A relationship written with raw Cypher has no key, so a lookup
+by its id does not find it. The first writable open of a graph stored before edge keys writes
+the missing keys once, then records a marker so later opens skip it.
 The entity type is the `type` property. Neo4j, Memgraph, and FalkorDB also add it
 as a second label. HydraDB adds it only when HydraDB accepts it as a label, that is
 when it uses ASCII letters, digits, `_`, `.`, or `-`.

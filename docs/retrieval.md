@@ -614,6 +614,8 @@ for moving a namespace to another store.
   extraction, merging, or schema checks. The namespace must hold no data, and
   may differ from the one in the header. Every edge row's endpoints must be
   node rows in the same snapshot, or nothing is written.
+- Edge keys (`EdgeKey` nodes, Kuzu table `E`) are not exported; `import_snapshot`
+  writes them again as it writes the edges.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it

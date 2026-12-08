@@ -302,7 +302,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       one({ a: "9007199254740993" }),
       one({ 1: "9007199254740993" }),
       one("9007199254740993"),
-      { rows: [{ w: { pk: 1, big: "9007199254740993", u: 1.5, _label: "W", _id: { offset: 0, table: 7 } } }] },
+      { rows: [{ w: { pk: 1, big: "9007199254740993", u: 1.5, _label: "W", _id: { offset: 0, table: 8 } } }] },
       one(1.5),
     ]);
     expect(fromTs.wide.map((outcome) => (outcome as { code: string }).code)).toEqual(

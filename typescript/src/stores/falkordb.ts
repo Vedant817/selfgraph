@@ -189,7 +189,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     return this._run(query, params, limits.timeout ?? null);
   }
 
-  /** Create the graph key, then the id and evidence target indexes, so lookups by id skip a label scan. */
+  /** Create the graph key and the id and evidence target indexes, then backfill missing edge keys. */
   async initialize(): Promise<void> {
     await this._run("CREATE (n:_SgInit) DELETE n");
     for (const [label, prop] of [...LABELS.map((label) => [label, "id"]), [L_EVIDENCE, "target_id"]]) {
@@ -204,6 +204,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
         }
       }
     }
+    await this.backfillEdgeKeys();
   }
 
   async close(): Promise<void> {

@@ -179,7 +179,7 @@ are reserved in any case and raise `ValidationError`:
 
 - entity types `Entity`, `Profile`, `DecisionTrace`, `DecisionStep`, `Source`,
   `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, `EntityMergeEntry`,
-  `Tombstone`, and `EntityEmbedding`;
+  `Tombstone`, `EntityEmbedding`, and `EdgeKey`;
 - entity id prefixes `relation:`, `preference:`, `decision:`, `decisionstep:`, `profile:`,
   `source:`, `sv:`, `evidence:`, `entitymerge:`, `tombstone:`, and `entityembedding:`.
 

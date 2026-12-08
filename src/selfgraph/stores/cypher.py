@@ -246,7 +246,7 @@ class CypherStore(CypherPrimitives):
         return None
 
     async def initialize(self) -> None:
-        """Create the id and namespace uniqueness constraints on the versioned node labels unless they exist."""
+        """Create the uniqueness constraints unless they exist, then backfill edge keys; a busy store skips both."""
         self._require_open()
         self._memgraph = False
         constraints_exist = await self._constraints_exist()
@@ -288,6 +288,7 @@ class CypherStore(CypherPrimitives):
                     if attempt == _INIT_RETRIES - 1:
                         raise
                     await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
+        await self._backfill_edge_keys()
 
     async def _initialize_indexes(self) -> None:
         """Create missing Memgraph lookup indexes, retrying exclusive-access conflicts.

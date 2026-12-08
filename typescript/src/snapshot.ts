@@ -1,11 +1,12 @@
 import { ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
-import { L_ENTITY, L_SCHEMA, LABELS } from "./labels.js";
+import { L_EDGE_KEY, L_ENTITY, L_SCHEMA, LABELS } from "./labels.js";
 import * as ops from "./ops.js";
 import type { EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { typeName } from "./validate.js";
 
 export const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY);
 
 export type SnapshotRow = Record<string, unknown>;
 
@@ -30,7 +31,7 @@ function local(props: Props): Props {
 export async function snapshotRows(reader: GraphPrimitives, ns: string): Promise<SnapshotRow[]> {
   const rows: SnapshotRow[] = [{ kind: "snapshot", version: SNAPSHOT_VERSION, namespace: ns }];
   const held: string[] = [];
-  for (const label of LABELS) {
+  for (const label of SNAPSHOT_LABELS) {
     const nodes = await ops.scan(ops.nodeListing(reader, ns, label, {}));
     if (nodes.length) held.push(label);
     for (const props of nodes) rows.push({ kind: "node", label, props: local(props) });
@@ -55,13 +56,13 @@ export async function snapshotRows(reader: GraphPrimitives, ns: string): Promise
  */
 function validRow(row: unknown): boolean {
   if (!isPlainObject(row) || !isPlainObject(row.props)) return false;
-  if (row.kind === "node") return LABELS.includes(row.label as string) && typeof row.props.id === "string";
+  if (row.kind === "node") return SNAPSHOT_LABELS.includes(row.label as string) && typeof row.props.id === "string";
   return (
     row.kind === "edge" &&
     typeof row.type === "string" &&
     row.type !== "" &&
-    LABELS.includes(row.from_label as string) &&
-    LABELS.includes(row.to_label as string) &&
+    SNAPSHOT_LABELS.includes(row.from_label as string) &&
+    SNAPSHOT_LABELS.includes(row.to_label as string) &&
     typeof row.from_id === "string" &&
     typeof row.to_id === "string"
   );
@@ -120,7 +121,7 @@ export async function restoreRows(
   ns: string,
   rows: SnapshotRow[],
 ): Promise<{ nodes: number; edges: number }> {
-  for (const label of LABELS) {
+  for (const label of SNAPSHOT_LABELS) {
     if (label !== L_SCHEMA && (await runner.matchNodes(ns, label, { limit: 1 })).length) {
       throw new ValidationError(
         `cannot import a snapshot into namespace ${pyRepr(ns)}: it already holds data; import into an empty namespace`,
