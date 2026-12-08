@@ -5,12 +5,13 @@ only implements a small set of graph primitives, so the same graph runs on any
 backend.
 
 ```python
-from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore
+from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore, SQLiteStore
 
 Neo4jStore("bolt://localhost:7687", auth=("neo4j", "password"))
 CypherStore("bolt://localhost:7687", auth=("user", "password"))
 FalkorDBStore(host="localhost", port=6379)
 KuzuStore("graph.kuzu")
+SQLiteStore("graph.sqlite")
 HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 ```
 
@@ -20,6 +21,7 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 | `CypherStore` | Any Bolt and openCypher database, Memgraph included. Creates the id uniqueness constraints on `initialize()`. | core |
 | `FalkorDBStore` | FalkorDB over its Redis protocol. | `falkordb` |
 | `KuzuStore` | Embedded Kuzu, in process, no server. | `kuzu` |
+| `SQLiteStore` | Embedded SQLite, in process, no server ([details](#sqlite)). | core |
 | `HydraDBStore` | HydraDB 0.5.0 or newer. | core |
 | `PgHydraDBStore` | Postgres tables that a pg_hydradb graph registers, read-only ([details](#postgres-tables-read-only)). | `postgres` |
 
@@ -51,8 +53,34 @@ long time, use a server store: `Neo4jStore`, `CypherStore` with Memgraph,
 `FalkorDBStore`, or `HydraDBStore`. `PgHydraDBStore` is read-only, so it cannot
 hold a graph that SelfGraph writes.
 
-The embedded default after Kuzu is an open decision. SelfGraph has no
-replacement for Kuzu yet.
+`SQLiteStore` is a maintained embedded store that can replace Kuzu. It is not
+the default yet, and SelfGraph does not copy a Kuzu graph into it.
+
+## SQLite
+
+`SQLiteStore` keeps the graph in one SQLite file: a `nodes` table and an
+`edges` table that hold each record's JSON, with indexes on namespace, id,
+relation id, and endpoints. It writes the same ids and records as every other
+store.
+
+- It is in the Python SDK only for now, as a class you pass to
+  `SelfGraph(store=...)`. The `store` setting, the CLI, and the MCP server do not
+  name it yet.
+- Download size: none. It uses the standard library `sqlite3` module, so it
+  needs no extra. Kuzu, by contrast, is about 12 MB as a Python wheel and
+  downloads about 185 MB for Node, which unpacks to about 530 MB.
+- Disk size: about 0.8 MB for 1,000 entities and 1,000 relations, where Kuzu
+  takes about 11 MB for the same graph.
+- It runs in write-ahead log mode, so other processes can read the file while
+  one writes. A second writer waits up to 5 seconds for the first, then the
+  write retries and finally raises [`write_conflict`](errors.md#write_conflict)
+  naming the file.
+- `transaction()` is a SQLite transaction, so a failed insert rolls back as one
+  unit. Write groups in one process run one at a time.
+- It has no Cypher engine. `run_cypher` raises
+  [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
+- It expands a leading `~` and creates the file's folder if needed. `:memory:`
+  opens a database that lives only in that store.
 
 ## Store options
 

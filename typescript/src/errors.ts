@@ -81,7 +81,7 @@ export const HINTS = {
   read_only_store:
     "This store reads tables that the application owns, so it refuses every write. Change the rows through the application; the next read sees them.",
   unsupported_read:
-    "This store reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
+    "This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
   graph_unavailable:
     "The pg_hydradb graph is not registered, is paused, or this login cannot read its tables. Do what the message says, or ask the database owner to register the graph, refresh it, or grant SELECT.",
   write_too_large:
