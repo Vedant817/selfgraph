@@ -245,6 +245,7 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 |------|---------|---------|
 | `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
 | `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. |
+| `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
@@ -502,7 +503,7 @@ methods (`runCypher`) and options in a trailing object
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=, folder=, chunking=)` | `sync DIR --remove-missing --chunking` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]` (reads the files, `directory` is the folder) |
+| `insert.sync(sources, remove_missing=, folder=, chunking=, force=)` | `sync DIR --remove-missing --chunking --force` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]` (reads the files, `directory` is the folder) |
 | `insert.text(..., chunking=)` | `insert text --chunking` | `insert_text` `chunking` |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |

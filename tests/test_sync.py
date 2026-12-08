@@ -1,5 +1,5 @@
 import pytest
-from helpers import AUTO_COMMIT, FakeLLM, fresh_graph, run
+from helpers import AUTO_COMMIT, FakeLLM, extracting_llm, fresh_graph, new_graph, run
 
 from selfgraph import EntityInput, Extraction, RelationInput, ValidationError, _ops
 
@@ -222,6 +222,60 @@ def test_a_failing_source_is_reported_and_the_rest_still_sync():
     assert run(g.relations.get(old)).is_current
     again = run(g.insert.sync({"a.md": "ann KNOWS bob", "c.md": "cid LIKES tea"}, remove_missing=True))
     assert statuses(again) == {"a.md": "unchanged", "c.md": "unchanged", "old.md": "removed"}
+
+
+def test_a_changed_extraction_extracts_an_unchanged_text_again():
+    g = fresh_graph("sync-reextract", extraction="regex")
+    sources = {"a.md": "Ann Lee works at Acme Corp."}
+    run(g.insert.sync(sources))
+    llm = extracting_llm([("Person", "Ann Lee"), ("Company", "Acme Corp")], [("Ann Lee", "WORKS_AT", "Acme Corp")])
+    upgraded = new_graph(store=g.store, namespace=g.namespace, llm=llm)
+    first = run(upgraded.insert.sync(sources))
+    assert statuses(first) == {"a.md": "updated"}
+    calls = len(llm.calls)
+    assert calls > 0
+    relations = run(upgraded.relations.list()).items
+    assert [(r.from_entity, r.type, r.to_entity) for r in relations] == [("person:ann-lee", "WORKS_AT", "company:acme")]
+    assert statuses(run(upgraded.insert.sync(sources))) == {"a.md": "unchanged"} and len(llm.calls) == calls
+    guided = run(upgraded.insert.sync(sources, instructions={"entities": "Only people."}))
+    assert statuses(guided) == {"a.md": "updated"} and len(llm.calls) == 2 * calls
+
+
+def test_force_extracts_again_and_retires_what_the_text_no_longer_yields():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-force", extractor=counter)
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    knows = first.sources[0].result.relations[0].id
+    assert statuses(run(g.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "unchanged"}
+    counter.extract = _yields_likes(counter.extract)
+    forced = run(g.insert.sync({"a.md": "ann KNOWS bob"}, force=True))
+    assert statuses(forced) == {"a.md": "updated"} and counter.calls == 2
+    assert forced.sources[0].source_diff.retired == [knows]
+    assert run(g.relations.get(knows)) is None
+    with pytest.raises(ValidationError, match="^force must be a boolean"):
+        run(g.insert.sync({"a.md": "ann KNOWS bob"}, force="yes"))
+
+
+def test_a_re_extraction_that_failed_mid_write_is_extracted_again(monkeypatch):
+    g = fresh_graph("sync-crash-reextract", extraction="regex")
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    custom = new_graph(store=g.store, namespace=g.namespace, extractor=CountingExtractor())
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(custom.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    assert statuses(run(custom.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "updated"}
+
+
+def _yields_likes(extract):
+    async def run_it(document):
+        """Extract as before, from the text with KNOWS read as LIKES.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        return await extract(document.model_copy(update={"text": document.text.replace("KNOWS", "LIKES")}))
+
+    return run_it
 
 
 @pytest.mark.parametrize(

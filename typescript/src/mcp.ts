@@ -510,13 +510,14 @@ export const TOOLS: Tool[] = [
     name: "sync_folder",
     description:
       "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
-      "is its path relative to directory, and only the files whose text changed are extracted again. directory is " +
-      "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
-      "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
-      "are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now gone, so " +
-      "relations only they stated are invalidated. resolver and contradiction override the server's for this " +
-      "call. chunking markdown splits each changed file on headings, as insert_text does. Returns each source's " +
-      "status (added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
+      "is its path relative to directory, and only the files whose text or extraction settings changed are extracted " +
+      "again. directory is inside the server's working directory; nothing outside it is read, and a linked file that " +
+      "leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden " +
+      "directories are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now " +
+      "gone, so relations only they stated are invalidated. resolver and contradiction override the server's for " +
+      "this call. chunking markdown splits each changed file on headings, as insert_text does. force extracts every " +
+      "file again. Returns each source's status (added, updated, unchanged, removed) with its insert result or " +
+      "source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
       "is; full_result returns every full record.",
     input: {
@@ -526,6 +527,7 @@ export const TOOLS: Tool[] = [
       resolver,
       contradiction,
       chunking: z.enum(CHUNKINGS).default("tokens"),
+      force: z.boolean().default(false),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
@@ -542,6 +544,7 @@ export const TOOLS: Tool[] = [
         resolver: a.resolver,
         contradiction: a.contradiction,
         chunking: a.chunking,
+        force: a.force,
       };
       const data = toJsonable(
         surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside)),

@@ -1309,6 +1309,7 @@ class SelfGraph:
         placeholders: bool = False,
         restated: bool = False,
         chunking: Chunking = "tokens",
+        fingerprint: str | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1330,6 +1331,7 @@ class SelfGraph:
         @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
             what it no longer yields even when the text is unchanged.
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
+        @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1522,7 +1524,7 @@ class SelfGraph:
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:
-                await link_version(tx, ns, source_id, source_version)
+                await link_version(tx, ns, source_id, source_version, fingerprint)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),

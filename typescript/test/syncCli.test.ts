@@ -113,10 +113,11 @@ it("retires a file deleted while another failed", async () => {
   writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
   writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
   const g = open({ extraction: "regex" });
-  const text = g.insert.text.bind(g.insert);
-  g.insert.text = async (body, options) => {
+  const insert = g.insert as unknown as { tracedText(body: string, options: object, restated: boolean): unknown };
+  const text = insert.tracedText.bind(insert);
+  insert.tracedText = async (body, options, restated) => {
     if (body.includes("BOOM")) throw new Error("provider 500");
-    return text(body, options);
+    return text(body, options, restated);
   };
   const lines = watchFolder(g, folder, { glob: [], watch: 0.01, removeMissing: true });
   try {

@@ -79,19 +79,27 @@ export async function recordSource(
 }
 
 /**
- * Link a recorded version to its source as the insert's last write, so a failed insert leaves it unlisted.
+ * Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the stable id of the source.
  * @param version (string): the source version id recordSource returned.
+ * @param fingerprint (string | null): the extraction settings that produced the facts, stored on the version when set.
  */
 export async function linkVersion(
   runner: GraphPrimitives,
   ns: string,
   sourceId: string,
   version: string,
+  fingerprint: string | null = null,
 ): Promise<void> {
+  if (fingerprint !== null) {
+    const stored = await runner.getNode(ns, L_SOURCE_VERSION, version);
+    if (stored !== null && stored.extraction_fingerprint !== fingerprint) {
+      await runner.upsertNode(ns, L_SOURCE_VERSION, version, { ...stored, extraction_fingerprint: fingerprint });
+    }
+  }
   await runner.createEdge(ns, R_HAS_VERSION, L_SOURCE, ids.sourceNodeId(sourceId), L_SOURCE_VERSION, version, {
     ns,
     id: childEdgeId(R_HAS_VERSION, version),

@@ -97,14 +97,19 @@ async def record_source(
     return sv, [Evidence(source_id=source_id, source_version=sv, chunk_id=None)]
 
 
-async def link_version(runner: Any, ns: str, source_id: str, version: str) -> None:
-    """Link a recorded version to its source as the insert's last write, so a failed insert leaves it unlisted.
+async def link_version(runner: Any, ns: str, source_id: str, version: str, fingerprint: str | None = None) -> None:
+    """Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
 
     @param runner (Any): the graph runner used to write the relationship.
     @param ns (str): the namespace the source belongs to.
     @param source_id (str): the stable id of the source.
     @param version (str): the source version id record_source returned.
+    @param fingerprint (str | None): the extraction settings that produced the facts, stored on the version when set.
     """
+    if fingerprint is not None:
+        stored = await runner.get_node(ns, L_SOURCE_VERSION, version)
+        if stored is not None and stored.get("extraction_fingerprint") != fingerprint:
+            await runner.upsert_node(ns, L_SOURCE_VERSION, version, {**stored, "extraction_fingerprint": fingerprint})
     await runner.create_edge(
         ns,
         R_HAS_VERSION,
