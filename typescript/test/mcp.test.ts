@@ -902,3 +902,43 @@ it("rejects proto keys before MCP argument parsing drops them", async () => {
     });
   }
 });
+it("keeps namespace selection independent across connected clients", async () => {
+  const base = uniqueNs("mcp_session_base");
+  await configure({ namespace: base });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const clients = [];
+  const servers = [];
+  try {
+    for (let i = 0; i < 2; i++) {
+      const server = await buildServer();
+      servers.push(server);
+      const client = new Client({ name: `namespace-${i}`, version: "0" });
+      clients.push(client);
+      const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+      await server.connect(serverSide);
+      await client.connect(clientSide);
+    }
+    const namespaces = [uniqueNs("mcp_session_first"), uniqueNs("mcp_session_second")];
+    for (const [i, client] of clients.entries()) {
+      const switched = await client.callTool({ name: "use_namespace", arguments: { namespace: namespaces[i] } });
+      expect(switched.isError).not.toBe(true);
+      await client.callTool({
+        name: "insert_facts",
+        arguments: { facts: { entities: [{ type: "T", name: `n${i}` }] } },
+      });
+    }
+    for (const [i, client] of clients.entries()) {
+      const listed = await client.callTool({ name: "list_namespaces", arguments: {} });
+      expect(listed.structuredContent).toHaveProperty("active", namespaces[i]);
+      const own = await client.callTool({ name: "get_entity", arguments: { id: `t:n${i}` } });
+      expect(own.structuredContent).toHaveProperty("result.id", `t:n${i}`);
+      const other = await client.callTool({ name: "get_entity", arguments: { id: `t:n${1 - i}` } });
+      expect(other.structuredContent).toEqual({ result: null });
+    }
+    expect((await callTool("list_namespaces")).result).toHaveProperty("active", base);
+  } finally {
+    for (const client of clients) await client.close();
+    for (const server of servers) await server.close();
+  }
+});

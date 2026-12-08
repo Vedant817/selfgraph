@@ -797,3 +797,40 @@ def test_unexpected_tool_errors_come_back_coded_and_mask_credentials(monkeypatch
     assert "store-secret" not in error["error"] and "llm-secret" not in error["error"]
     assert "bolt://***@db.example:7687" in error["error"]
     assert "https://***@llm.example/v1" in error["error"]
+
+
+@needs_mcp
+def test_namespace_selection_is_scoped_to_each_client(monkeypatch):
+    from types import SimpleNamespace
+
+    from selfgraph.runtime import GraphSettings
+
+    class Graph:
+        def __init__(self, namespace="default"):
+            self.namespace = namespace
+            self.store = object()
+
+        async def namespaces(self):
+            return []
+
+    class Client:
+        pass
+
+    monkeypatch.setattr(srv, "_graph", Graph())
+    monkeypatch.setattr(srv, "_settings", GraphSettings(namespace="default"))
+    monkeypatch.setattr(srv, "build_graph", lambda settings, store: Graph(settings.namespace))
+    server = srv.build_server()
+    first = SimpleNamespace(_request_context=SimpleNamespace(session=Client()))
+    second = SimpleNamespace(_request_context=SimpleNamespace(session=Client()))
+
+    async def exercise():
+        await server.call_tool("use_namespace", {"namespace": "first"}, context=first)
+        other = await server.call_tool("list_namespaces", {}, context=second)
+        assert other.structured_content["active"] == "default"
+        await server.call_tool("use_namespace", {"namespace": "second"}, context=second)
+        for context, expected in ((first, "first"), (second, "second")):
+            result = await server.call_tool("list_namespaces", {}, context=context)
+            assert result.structured_content["active"] == expected
+        assert srv._graph.namespace == "default"
+
+    run(exercise())

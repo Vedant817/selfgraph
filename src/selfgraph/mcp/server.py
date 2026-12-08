@@ -68,6 +68,8 @@ _evidence: list[ContextEvidence] = []
 _session_hints: ContextVar[set[str]] = ContextVar("selfgraph_session_hints")
 _session_evidence: ContextVar[list[ContextEvidence]] = ContextVar("selfgraph_session_evidence")
 _client_evidence: WeakKeyDictionary[Any, list[ContextEvidence]] = WeakKeyDictionary()
+_client_graphs: WeakKeyDictionary[Any, list[SelfGraph | None]] = WeakKeyDictionary()
+_session_graph: ContextVar[list[SelfGraph | None] | None] = ContextVar("selfgraph_session_graph", default=None)
 
 _WRITE_CLAUSE = re.compile(
     r"\b(CREATE|INSERT|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|RENAME|TRUNCATE|FOREACH|COPY|LOAD|IMPORT|"
@@ -227,6 +229,7 @@ async def configure(settings: GraphSettings | None = None) -> None:
     _settings = settings or settings_from_env()
     _evidence.clear()
     _client_evidence.clear()
+    _client_graphs.clear()
     await close()
 
 
@@ -277,6 +280,9 @@ async def _graph_handle() -> SelfGraph:
     @return (SelfGraph): the shared, initialised graph.
     """
     global _graph, _opening, _settings
+    selected = _session_graph.get()
+    if selected is not None and selected[0] is not None:
+        return selected[0]
     if _graph is not None:
         return _graph
     if _opening is None:
@@ -340,7 +346,11 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
     g = await _graph_handle()
     settings = replace(_settings or settings_from_env(), namespace=namespace)
     switched = build_graph(settings, store=g.store)
-    _graph, _settings = switched, settings
+    selected = _session_graph.get()
+    if selected is None:
+        _graph, _settings = switched, settings
+    else:
+        selected[0] = switched
     _session_evidence.get(_evidence).clear()
     held = {n.namespace: n for n in await switched.namespaces()}.get(namespace)
     return {
@@ -1554,12 +1564,14 @@ def _check_tool_name(server: Any, hinted: set[str]) -> None:
         session = getattr(getattr(context, "_request_context", None), "session", None)
         client = getattr(session, "_connection", session)
         scope = _session_hints.set(hinted if client is None else sessions.setdefault(client, set()))
+        selected = _session_graph.set(None if client is None else _client_graphs.setdefault(client, [None]))
         held = _session_evidence.set(_evidence if client is None else _client_evidence.setdefault(client, []))
         try:
             if server._tool_manager.get_tool(name) is None:
                 return _error_result(ValidationError(f"unknown tool {name!r}"), name, hinted)
             return await call_tool(name, arguments, *args, **kwargs)
         finally:
+            _session_graph.reset(selected)
             _session_evidence.reset(held)
             _session_hints.reset(scope)
 

@@ -356,8 +356,11 @@ export const TOOLS: Tool[] = [
       requireNamespace(a.namespace);
       const next = { ...(settings ?? settingsFromEnv()), namespace: a.namespace };
       const switched = buildGraph(next, g.store);
-      settings = next;
-      graph.set(switched);
+      const selected = graphScope.getStore();
+      if (selected === undefined) {
+        settings = next;
+        graph.set(switched);
+      } else selected.graph = switched;
       heldEvidence().length = 0;
       const held = (await switched.namespaces()).find((n) => n.namespace === a.namespace);
       return {
@@ -1252,6 +1255,8 @@ let settings: GraphSettings | null = null;
 const sessionEvidence: ContextEvidence[] = [];
 let serverEvidence = new WeakMap<Set<string>, ContextEvidence[]>();
 const evidenceScope = new AsyncLocalStorage<ContextEvidence[]>();
+let serverGraphs = new WeakMap<Set<string>, { graph: SelfGraph | null }>();
+const graphScope = new AsyncLocalStorage<{ graph: SelfGraph | null }>();
 
 /**
  * The evidence of the server session running the current call, or the shared list for a call made without a server.
@@ -1282,6 +1287,7 @@ export async function configure(value: GraphSettings | null = null): Promise<voi
   settings = value ?? settingsFromEnv();
   sessionEvidence.length = 0;
   serverEvidence = new WeakMap();
+  serverGraphs = new WeakMap();
   await close();
 }
 
@@ -1356,7 +1362,11 @@ export async function callTool(
     if (!parsed.success) throw validationError("invalid arguments", parsed.error, args);
     return {
       result: withWarningHints(
-        toJsonable(await (t.standalone ? t.standalone(parsed.data) : t.run(await graph.get(), parsed.data, signal))),
+        toJsonable(
+          await (t.standalone
+            ? t.standalone(parsed.data)
+            : t.run(graphScope.getStore()?.graph ?? (await graph.get()), parsed.data, signal)),
+        ),
         hinted,
       ),
       isError: false,
@@ -1479,8 +1489,9 @@ async function respond(
   signal?: AbortSignal,
 ) {
   if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, []);
-  const { result, isError } = await evidenceScope.run(serverEvidence.get(hinted)!, () =>
-    callTool(target, args, hinted, tools, signal),
+  if (!serverGraphs.has(hinted)) serverGraphs.set(hinted, { graph: null });
+  const { result, isError } = await graphScope.run(serverGraphs.get(hinted)!, () =>
+    evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal)),
   );
   const content = [{ type: "text", text: JSON.stringify(result, null, 2) }];
   const nullable = !isError && NULLABLE.includes(typeof target === "string" ? target : target.name);
