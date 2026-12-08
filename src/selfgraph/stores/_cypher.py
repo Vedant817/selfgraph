@@ -399,6 +399,7 @@ class CypherRunner:
 
 class AutoCommitStore(CypherRunner):
     lock_refreshes_reads = False
+    isolates_processes = False
 
     async def lock_node(self, ns: str, label: str, id: str) -> None:
         """No-op: writes are already serialized per store by transaction, so a read after it sees nothing new.

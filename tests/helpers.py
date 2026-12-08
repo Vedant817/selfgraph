@@ -14,6 +14,7 @@ import pytest
 
 import selfgraph
 from selfgraph import Neo4jStore, SelfGraph
+from selfgraph.client import _UNISOLATED_WARNED
 from selfgraph.errors import HINTS
 
 
@@ -117,6 +118,8 @@ def make_store():
     else:
         store = Neo4jStore(NEO4J_URI, auth=neo4j_auth())
     OPEN_STORES.append(store)
+    if getattr(store, "isolates_processes", True) is False:
+        _UNISOLATED_WARNED[id(store)] = store
     return store
 
 

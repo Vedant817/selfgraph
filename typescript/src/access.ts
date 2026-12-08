@@ -8,6 +8,7 @@ import {
 } from "./errors.js";
 import { activeStores, activeWriteWarnings } from "./internal/execution.js";
 import { Lazy } from "./internal/lazy.js";
+import { log } from "./internal/log.js";
 import { sleep } from "./internal/time.js";
 import { type LLMTasks, taskCap } from "./llm/tasks.js";
 import type { InsertWarning } from "./models.js";
@@ -27,6 +28,23 @@ import { clamp, type Level, type RerankTier, requireTier, type SeedTier } from "
 const MAX_TX_RETRIES = 12;
 const TX_RETRY_BASE_DELAY_MS = 20;
 const TX_RETRY_MAX_DELAY_MS = 1000;
+const unisolatedWarned = new WeakSet<GraphStore>();
+
+/**
+ * Warn once per store object whose writes other processes or store objects on its graph can interleave.
+ *
+ * @param store (GraphStore): the graph store.
+ */
+function warnUnisolated(store: GraphStore): void {
+  if (store.isolatesProcesses !== false || unisolatedWarned.has(store)) return;
+  unisolatedWarned.add(store);
+  log(
+    `${store.constructor.name} isolates writes only within one store object in one process; writers in other processes or ` +
+      "on other store objects for the same graph can exceed max_count and lose merges, so route writes " +
+      "through one store object (docs/backends.md#concurrency)",
+  );
+}
+
 const CLOSED_MESSAGE = "this SelfGraph is closed; create a new SelfGraph to keep using the store";
 
 export interface TierSetup {
@@ -130,7 +148,10 @@ export class GraphAccess {
       reranker: null,
     },
   ) {
-    this.ready = new Lazy(() => store.initialize());
+    this.ready = new Lazy(async () => {
+      await store.initialize();
+      warnUnisolated(store);
+    });
   }
 
   /**
@@ -139,6 +160,7 @@ export class GraphAccess {
   async initialize(): Promise<void> {
     this.requireOpen();
     await this.store.initialize();
+    warnUnisolated(this.store);
     this.ready.set(undefined);
   }
 

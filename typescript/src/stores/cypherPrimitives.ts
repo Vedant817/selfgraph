@@ -266,6 +266,7 @@ type AbstractConstructor<T> = abstract new (...args: any[]) => T;
 
 export interface AutoCommit {
   readonly lockRefreshesReads: boolean;
+  readonly isolatesProcesses: boolean;
   lockNode(ns: string, label: string, id: string): Promise<void>;
   transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T>;
   writeQueueKey(): object;
@@ -282,6 +283,7 @@ const writeQueues = new WeakMap<object, Promise<unknown>>();
 export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & AbstractConstructor<AutoCommit> {
   abstract class AutoCommitted extends Base implements AutoCommit {
     readonly lockRefreshesReads = false;
+    readonly isolatesProcesses: boolean = false;
 
     async lockNode(_ns: string, _label: string, _id: string): Promise<void> {}
 
