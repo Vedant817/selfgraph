@@ -16,6 +16,7 @@ from decimal import InvalidOperation
 from functools import partial
 from typing import Any
 
+from .._cypher_guard import cypher_rows_error, cypher_timeout_error, timeout_ms
 from .._execution import _ACTIVE
 from .._ops import _batches
 from .._serde import L_ENTITY
@@ -528,8 +529,24 @@ class KuzuStore(AutoCommitStore):
         """
         self._leases -= 1
 
-    async def _execute(self, query: str, params: Mapping[str, Any] | None = None, *, raw: bool = False) -> CypherResult:
-        """Execute one statement on the shared connection and normalize its result."""
+    async def _execute(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        raw: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Execute one statement on the shared connection and normalize its result, within any timeout and row cap.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, Any] | None): its parameters.
+        @param raw (bool): the statement is a caller's raw Cypher.
+        @param timeout (float | None): seconds the statement may run, set on the connection for it alone.
+        @param max_rows (int | None): most rows it may return, checked before any row is read.
+        @return (CypherResult): the rows.
+        """
 
         def _exec(conn: Any) -> tuple[list[str], list[dict]]:
             if raw:
@@ -541,9 +558,21 @@ class KuzuStore(AutoCommitStore):
             else:
                 target = query
             try:
-                qr = conn.execute(target, parameters=dict(params or {}))
+                if timeout is not None:
+                    conn.set_query_timeout(timeout_ms(timeout))
+                try:
+                    qr = conn.execute(target, parameters=dict(params or {}))
+                except RuntimeError as exc:
+                    if timeout is not None and str(exc) == "Interrupted.":
+                        raise cypher_timeout_error(timeout) from exc
+                    raise
+                finally:
+                    if timeout is not None:
+                        conn.set_query_timeout(0)
                 if isinstance(qr, list):
                     raise StoreError(_MULTI_STATEMENT)
+                if max_rows is not None and qr.get_num_tuples() > max_rows:
+                    raise cypher_rows_error(max_rows)
                 columns = qr.get_column_names()
                 rows = []
                 while qr.has_next():
@@ -648,11 +677,27 @@ class KuzuStore(AutoCommitStore):
         time.sleep(_CLOCK_TICK)
         return conn.execute(_NOW).get_next() == first
 
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw statement, stopping it at the Kuzu query timeout and checking the row cap before reading rows.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, JsonValue] | None): its parameters.
+        @param timeout (float | None): seconds it may run, or None for no limit.
+        @param max_rows (int | None): most rows it may return, or None for no cap.
+        @return (CypherResult): the rows.
+        """
         if _non_empty_statements(query) > 1:
             raise StoreError(_MULTI_STATEMENT)
         _require_typed_params(params)
-        return await self._run(query, params, raw=True)
+        await self._flush_writes()
+        return await self._execute(query, params, raw=True, timeout=timeout, max_rows=max_rows)
 
     async def initialize(self) -> None:
         """Create the node, relationship, and entity key tables if they do not exist, and index entities stored

@@ -555,7 +555,7 @@ export async function checkedCypher(
   try {
     result = await graph.runCypher(query, params);
   } catch (exc) {
-    if (!(exc instanceof StoreError)) throw exc;
+    if (!(exc instanceof StoreError) || exc.code === "cypher_run_limit") throw exc;
     const notes = await cypherNotes(graph, query);
     if (notes.length) {
       const Same = exc.constructor as typeof StoreError;

@@ -339,6 +339,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         ),
         "read_only_query": lambda: run_cypher("CREATE (n)"),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
+        "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
         "missing_package": lambda: _without_kuzu(monkeypatch, str(tmp_path / "missing")),
         "outdated_package": lambda: _old_kuzu(monkeypatch, str(tmp_path / "old")),

@@ -36,6 +36,8 @@ export const HINTS = {
   read_only_query:
     "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to get a write past the guard.",
   cypher_query_limit: "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
+  cypher_run_limit:
+    "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
   scan_too_large:
     "The duplicate scan would compare more same-type entity pairs than `max_comparisons` allows, so it did not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise `max_comparisons`: the scan time grows with the square of the largest type's size.",
   missing_package: "An optional package is not installed. Run the install command in the message, or ask the user to.",

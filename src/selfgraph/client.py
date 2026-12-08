@@ -12,7 +12,13 @@ from typing_extensions import Unpack
 
 from . import _ops, tiers
 from ._context import ContextFormat, ContextRenderer, validate_context_format
-from ._cypher_guard import check_cypher_limits
+from ._cypher_guard import (
+    CYPHER_MAX_ROWS,
+    CYPHER_TIMEOUT,
+    check_cypher_limits,
+    check_run_limits,
+    cypher_rows_error,
+)
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._execution import _WRITE_WARNINGS, _store_call
 from ._export import facts_document, obsidian_vault
@@ -177,6 +183,8 @@ class _GraphOptions(TypedDict, total=False):
     rerank: tiers.RerankTier | None
     reranker: Reranker | None
     provider: Provider | None
+    cypher_timeout: float
+    cypher_max_rows: int
 
 
 class _RetrieveOptions(TypedDict, total=False):
@@ -225,6 +233,8 @@ class SelfGraph:
         rerank: tiers.RerankTier | None = None,
         reranker: Reranker | None = None,
         provider: Provider | None = None,
+        cypher_timeout: float = CYPHER_TIMEOUT,
+        cypher_max_rows: int = CYPHER_MAX_ROWS,
         **options: Unpack[_NoOptions],
     ) -> None:
         """Configure the graph and its defaults for inserts and queries.
@@ -251,6 +261,8 @@ class SelfGraph:
             reranker: Custom context reranker.
             provider: One object with generate, embed, and rerank that supplies llm, embedder, and reranking
                 when those are not given.
+            cypher_timeout: Default seconds a run_cypher query may run, 30 unless set.
+            cypher_max_rows: Default most rows a run_cypher query may return, 10000 unless set.
         """
         check_options(
             "SelfGraph",
@@ -274,12 +286,16 @@ class SelfGraph:
                 "rerank",
                 "reranker",
                 "provider",
+                "cypher_timeout",
+                "cypher_max_rows",
             ],
         )
         _require_namespace(namespace)
         require_schema_mode(schema_mode)
         tiers.require_level("level", level)
         tiers.require_level("max_tier", max_tier)
+        check_run_limits(cypher_timeout, cypher_max_rows, "cypher_")
+        self._cypher_limits = (cypher_timeout, cypher_max_rows)
         self.store = store
         self.namespace = namespace
         if provider is not None:
@@ -539,18 +555,28 @@ class SelfGraph:
         await self.close()
 
     @_store_call
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
-        """Run one raw Cypher statement directly against the store, subject to size and nesting limits.
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw Cypher statement directly against the store, subject to size, nesting, time, and row limits.
 
         This runs the query verbatim: it can write, it is not scoped to the namespace, and it
         bypasses id derivation, versioning, and provenance. Prefer the typed resources for managed
         writes. The MCP run_cypher tool, by contrast, rejects write clauses. The query sees each
         backend's physical storage, including internal fields, and what it accepts differs per
-        backend; see docs/backends.md.
+        backend; see docs/backends.md. A query that runs past `timeout` or returns more than
+        `max_rows` rows raises StoreError with code cypher_run_limit.
 
         Args:
             query: the Cypher statement.
             params: query parameters.
+            timeout: seconds the query may run, or None for the graph's cypher_timeout.
+            max_rows: most rows the query may return, or None for the graph's cypher_max_rows.
 
         Returns:
             the resulting rows and counters.
@@ -561,8 +587,14 @@ class SelfGraph:
         if not query.strip():
             raise ValidationError("query cannot be empty")
         _ops._require_json_mapping("params", params, safe_ints=False)
+        timeout = self._cypher_limits[0] if timeout is None else timeout
+        max_rows = self._cypher_limits[1] if max_rows is None else max_rows
+        check_run_limits(timeout, max_rows)
         await self._ensure_ready()
-        return await self.store.run_cypher(query, params)
+        result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+        if len(result.rows) > max_rows:
+            raise cypher_rows_error(max_rows)
+        return result
 
     @overload
     async def retrieve(

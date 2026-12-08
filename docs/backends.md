@@ -165,7 +165,10 @@ writes through one process.
 Implement the `GraphStore` primitives (`upsert_node`, `create_edge`, `get_node`,
 `match_nodes`, `match_edges`, `update_current_edge`, and the rest) and pass your
 store to `SelfGraph`. Keep the dialect inside the store. In TypeScript, a Cypher
-engine can instead extend `CypherPrimitives` and implement `_run`.
+engine can instead extend `CypherPrimitives` and implement `_run`. A custom
+`run_cypher` takes keyword arguments `timeout` (seconds) and `max_rows`
+(a third `{ timeout, max_rows }` argument in TypeScript); apply the timeout when
+the engine has one.
 
 Property keys and `order_by` columns reach the primitives as plain identifiers
 (letters, digits, and underscores); the built-in stores reject anything else with
@@ -245,6 +248,27 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
   reading every entity. They are not SelfGraph records, but carry the entity's
   `ns`. An entity written with raw Cypher is not indexed, so resolution does
   not see it.
+
+### Raw Cypher limits
+
+Every `run_cypher` call, and so `selfgraph query` and the MCP `run_cypher` tool, runs
+with a timeout and a row cap. A query that runs past the timeout or returns more rows
+than the cap raises [`cypher_run_limit`](errors.md#cypher_run_limit) instead of holding
+the store. The defaults are 30 seconds and 10,000 rows. Change them for a graph with
+the `cypher_timeout` and `cypher_max_rows` options, or for one call with `timeout` and
+`max_rows` (`{ timeout, max_rows }` in TypeScript). The CLI and MCP server use the
+defaults. The cap raises; it never truncates.
+
+| Store | Timeout | Row cap |
+|-------|---------|---------|
+| Kuzu | The connection's query timeout, set for the raw query alone and cleared after it. | Checked before any row is read. |
+| Neo4j, Memgraph | The Bolt transaction timeout of the query's auto-commit transaction. Neo4j checks it periodically, so a query can finish or run a little past a very short timeout. Memgraph applies it only where its server honors the client timeout. | Checked after the rows are read. |
+| FalkorDB | FalkorDB's per-query `TIMEOUT`. The server may apply it to reads only. | Checked after the rows are read. |
+| HydraDB | None: the store sends no timeout. | Checked after the rows are read. |
+| A custom store | Whatever its `run_cypher` does with `timeout`. | Checked after the rows are read. |
+
+On Kuzu every statement waits on one lock per database, so the timeout also bounds how
+long a raw query can hold up other calls and `close()`.
 
 These list current `WORKS_AT` edges in the graph's namespace, one per backend
 family:

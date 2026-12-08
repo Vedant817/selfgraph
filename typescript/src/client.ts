@@ -7,7 +7,14 @@ import { factsDocument, obsidianVault } from "./export.js";
 import { checkPrompts } from "./extraction/prompts.js";
 import { canonicalEntityId } from "./ids.js";
 import { Insert } from "./insert.js";
-import { checkCypherLimits } from "./internal/cypherGuard.js";
+import {
+  CYPHER_MAX_ROWS,
+  CYPHER_TIMEOUT,
+  type CypherLimits,
+  checkCypherLimits,
+  checkRunLimits,
+  cypherRowsError,
+} from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
 import { epochMicros } from "./internal/time.js";
 import {
@@ -145,6 +152,8 @@ export interface SelfGraphOptions {
   rerank?: RerankTier | null;
   reranker?: Reranker | null;
   provider?: Provider | null;
+  cypher_timeout?: number;
+  cypher_max_rows?: number;
 }
 
 const OPTION_KEYS = keysOf<SelfGraphOptions>({
@@ -166,7 +175,10 @@ const OPTION_KEYS = keysOf<SelfGraphOptions>({
   rerank: true,
   reranker: true,
   provider: true,
+  cypher_timeout: true,
+  cypher_max_rows: true,
 });
+const CYPHER_KEYS = keysOf<CypherLimits>({ timeout: true, max_rows: true });
 
 const asyncDispose: typeof Symbol.asyncDispose =
   (Symbol as { asyncDispose?: typeof Symbol.asyncDispose }).asyncDispose ??
@@ -196,6 +208,7 @@ export class SelfGraph {
   private readonly level: Level;
   private readonly extraction: string | null;
   private readonly resolution: string;
+  private readonly cypherLimits: readonly [number, number];
 
   /**
    * A knowledge graph over any GraphStore, initialized lazily on first use.
@@ -219,6 +232,11 @@ export class SelfGraph {
     const maxTier = options.max_tier ?? "max";
     requireLevel("level", level);
     requireLevel("max_tier", maxTier);
+    const cypherLimits = [
+      options.cypher_timeout ?? CYPHER_TIMEOUT,
+      options.cypher_max_rows ?? CYPHER_MAX_ROWS,
+    ] as const;
+    checkRunLimits(...cypherLimits, "cypher_");
     const provider = options.provider ?? null;
     if (
       provider !== null &&
@@ -283,6 +301,7 @@ export class SelfGraph {
     const prompts = asInput(ExtractionPrompts, options.prompts, "prompts");
     checkPrompts(prompts);
     this.level = level;
+    this.cypherLimits = cypherLimits;
     this.resolution = resolution;
     this.store = store;
     this.namespace = namespace;
@@ -378,18 +397,29 @@ export class SelfGraph {
   }
 
   /**
-   * Run one raw Cypher statement subject to size and nesting limits, without restricting writes or namespaces.
+   * Run one raw Cypher statement subject to size, nesting, time, and row limits, without restricting writes or namespaces; a query that runs past timeout or returns more than max_rows rows throws StoreError with code cypher_run_limit.
    *
    * @param query (string): the Cypher statement.
    * @param params (Record<string, JsonValue> | null): the query parameters.
+   * @param options (CypherLimits): timeout, the seconds the query may run, and max_rows, the most rows it may return; each defaults to the graph's cypher_timeout or cypher_max_rows.
    * @return (CypherResult): the rows and counters.
    */
-  async runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult> {
+  async runCypher(
+    query: string,
+    params?: Record<string, JsonValue> | null,
+    options: CypherLimits = {},
+  ): Promise<CypherResult> {
     if (typeof query !== "string") throw new ValidationError(`query must be a string, got ${typeName(query)}`);
     checkCypherLimits(query);
     if (!pyStrip(query)) throw new ValidationError("query cannot be empty");
     requireJsonMapping("params", params, false);
-    return this.graph.read((store) => store.runCypher(query, params));
+    checkOptions("run_cypher", options, CYPHER_KEYS);
+    const timeout = options.timeout ?? this.cypherLimits[0];
+    const max_rows = options.max_rows ?? this.cypherLimits[1];
+    checkRunLimits(timeout, max_rows);
+    const result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+    if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
+    return result;
   }
 
   /**

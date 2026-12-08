@@ -5,9 +5,10 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from .._cypher_guard import cypher_timeout_error, timeout_ms
 from .._serde import L_EVIDENCE, LABELS
 from ..errors import StoreError, TransientError, connection_reason, escape_controls
-from ..models import CypherResult, check_options
+from ..models import CypherResult, JsonValue, check_options
 from ._cypher import WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
 
 __all__ = ["FalkorDBStore"]
@@ -91,11 +92,23 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
                     code="store_unreachable",
                 ) from exc
 
-    async def _run(self, query: str, params: Mapping[str, Any] | None = None) -> CypherResult:
+    async def _run(
+        self, query: str, params: Mapping[str, Any] | None = None, *, timeout: float | None = None
+    ) -> CypherResult:
+        """Run one statement, with FalkorDB's per-query timeout when one is given.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, Any] | None): its parameters.
+        @param timeout (float | None): seconds it may run, or None for the server default.
+        @return (CypherResult): the rows.
+        """
         self._require_open()
         self._ensure_connected()
         try:
-            res = await self._graph.query(query, dict(params or {}))
+            if timeout is None:
+                res = await self._graph.query(query, dict(params or {}))
+            else:
+                res = await self._graph.query(query, dict(params or {}), timeout=timeout_ms(timeout))
         except Exception as exc:  # noqa: BLE001
             lowered = str(exc).lower()
             if any(k in lowered for k in _TRANSIENT_MARKERS):
@@ -105,6 +118,29 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         rows = [{col: _to_json(val) for col, val in zip(columns, row, strict=False)} for row in (res.result_set or [])]
         counters = {name: int(getattr(res, name, 0) or 0) for name in WRITE_COUNTERS}
         return CypherResult(columns=columns, rows=rows, counters={k: v for k, v in counters.items() if v})
+
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw statement with FalkorDB's per-query timeout.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, JsonValue] | None): its parameters.
+        @param timeout (float | None): seconds it may run, or None for the server default.
+        @param max_rows (int | None): most rows it may return, which the graph checks on the result.
+        @return (CypherResult): the rows.
+        """
+        try:
+            return await self._run(query, params, timeout=timeout)
+        except TransientError as exc:
+            if timeout is not None and "timed out" in str(exc).lower():
+                raise cypher_timeout_error(timeout) from exc
+            raise
 
     async def initialize(self) -> None:
         """Create the FalkorDB graph key, then the id and evidence target indexes, so lookups by id skip a label scan.

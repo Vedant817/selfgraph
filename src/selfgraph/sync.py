@@ -212,9 +212,16 @@ class SyncSelfGraph:
                 if not self._loop.is_closed():
                     self._loop.close()
 
-    def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
-        """Run one raw Cypher statement directly against the store."""
-        return self._run(self._async.run_cypher(query, params))
+    def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw Cypher statement directly against the store, within its timeout and row cap."""
+        return self._run(self._async.run_cypher(query, params, timeout=timeout, max_rows=max_rows))
 
     @overload
     def retrieve(

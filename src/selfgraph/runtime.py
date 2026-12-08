@@ -337,6 +337,8 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     try:
         result = await graph.run_cypher(query, params)
     except StoreError as exc:
+        if exc.code == "cypher_run_limit":
+            raise
         notes = await _cypher_notes(graph, query)
         if notes:
             raise type(exc)(f"{exc}; {'; '.join(notes)}", code=exc.code) from exc
