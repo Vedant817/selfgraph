@@ -12,7 +12,7 @@ import { evidenceOf } from "./serde.js";
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, and "markdown" chunking to split on headings and store each chunk's section.
+ * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, and whether a chunk failed extraction, which marks the version incomplete until a full extraction.
  * @return ([string, Evidence[]]): the source version id and the base evidence.
  */
 export async function recordSource(
@@ -26,6 +26,7 @@ export async function recordSource(
     created_at: Date;
     event_time?: Date | null;
     chunking?: Chunking;
+    incomplete?: boolean;
   },
 ): Promise<[string, Evidence[]]> {
   const { source_id: sourceId, parsed_text: text } = args;
@@ -33,7 +34,9 @@ export async function recordSource(
   const sourceNode = ids.sourceNodeId(sourceId);
 
   await runner.upsertNode(ns, L_SOURCE, sourceNode, { id: sourceNode, ns, source_id: sourceId });
-  if ((await runner.getNode(ns, L_SOURCE_VERSION, sv)) === null) {
+  const incomplete = args.incomplete ?? false;
+  const stored = await runner.getNode(ns, L_SOURCE_VERSION, sv);
+  if (stored === null) {
     await runner.upsertNode(ns, L_SOURCE_VERSION, sv, {
       id: sv,
       ns,
@@ -42,7 +45,10 @@ export async function recordSource(
       created_at: toIso(args.created_at),
       event_time: toIso(args.event_time),
       metadata_json: pyJsonDumps(args.metadata ?? {}, { sortKeys: true, default: pyStr }),
+      ...(incomplete ? { incomplete: true } : {}),
     });
+  } else if (Boolean(stored.incomplete) !== incomplete) {
+    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, incomplete: incomplete || null });
   }
   await runner.createEdge(ns, R_HAS_VERSION, L_SOURCE, sourceNode, L_SOURCE_VERSION, sv, {
     ns,

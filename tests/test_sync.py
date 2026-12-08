@@ -1,5 +1,5 @@
 import pytest
-from helpers import fresh_graph, run
+from helpers import FakeLLM, fresh_graph, run
 
 from selfgraph import EntityInput, Extraction, RelationInput, ValidationError
 
@@ -107,6 +107,31 @@ def test_a_none_text_leaves_its_source_as_it_is():
     result = run(g.insert.sync({"a.md": None, "b.md": "bob LIKES tea"}, remove_missing=True))
     assert statuses(result) == {"b.md": "added"}
     assert counter.calls == 2
+
+
+def test_a_source_with_a_failed_chunk_is_extracted_again_on_the_next_sync():
+    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut, _RelationsOut
+
+    failing = [True]
+
+    def entities(system, user):
+        if failing[0] and "Bob" in user:
+            raise RuntimeError("provider 500")
+        return _EntitiesOut(entities=[_EntityOut(type="Person", name=n) for n in ("Ann", "Bob") if n in user])
+
+    g = fresh_graph("sync-partial", llm=FakeLLM({"_EntitiesOut": entities, "_RelationsOut": _RelationsOut()}))
+    sources = {"notes.md": "Ann likes tea. " * 400 + "\n\n" + "Bob likes coffee. " * 400}
+    first = run(g.insert.sync(sources))
+    assert statuses(first) == {"notes.md": "added"}
+    assert "extraction_partial_failure" in [w.code for w in first.warnings]
+    assert [e.name for e in run(g.entities.list()).items] == ["Ann"]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "updated"}
+    failing[0] = False
+    retried = run(g.insert.sync(sources))
+    assert statuses(retried) == {"notes.md": "updated"}
+    assert retried.warnings == []
+    assert sorted(e.name for e in run(g.entities.list()).items) == ["Ann", "Bob"]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "unchanged"}
 
 
 @pytest.mark.parametrize(
