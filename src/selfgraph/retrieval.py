@@ -365,7 +365,7 @@ def _seed_corpus(
 
 
 def _format_props(props: dict) -> str:
-    """Render relation properties as a compact brace-wrapped string.
+    """Render entity or relation properties as a compact brace-wrapped string.
 
     @param props (dict): the properties to render.
     @return (str): the rendered string, or empty when there are none.
@@ -377,6 +377,19 @@ def _format_props(props: dict) -> str:
         + ", ".join(f"{k}={v}" for k, v in sorted(_ops._canon_props(_ops._whole_floats_as_ints(props)).items()))
         + "}"
     )
+
+
+def _entity_line(entity: Entity) -> str:
+    """Render an entity context line with its type, aliases, and properties.
+
+    @param entity (Entity): the entity to render.
+    @return (str): the line, as in "Ann [Person] (aka Annie) {title=CTO}".
+    """
+    line = f"{entity.name} [{entity.type}]"
+    if entity.aliases:
+        line += f" (aka {', '.join(entity.aliases)})"
+    props = _format_props(entity.properties)
+    return f"{line} {props}" if props else line
 
 
 def _term_counts(query: set[str], doc: list[str]) -> dict[str, int]:
@@ -1367,9 +1380,7 @@ async def _assemble(
         records.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts)))
 
     entities = sorted(entities, key=lambda e: dist.get(e.id, far))
-    records.extend(
-        ContextRecord(kind="entity", id=e.id, text=f"{e.name} [{e.type}]") for e in entities if not e.placeholder
-    )
+    records.extend(ContextRecord(kind="entity", id=e.id, text=_entity_line(e)) for e in entities if not e.placeholder)
     if rerank is not None and records:
         records = await rerank(records)
     cut = False

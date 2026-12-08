@@ -4068,7 +4068,12 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
     entities: [
-      { type: "Person", name: "Ada" },
+      {
+        type: "Person",
+        name: "Ada",
+        aliases: ["Augusta", "Ada Lovelace"],
+        properties: { title: "Countess", born: 1815, score: 2.0, tags: ["math", "poetry"] },
+      },
       { type: "Machine", name: "Engine" },
     ],
     relations: [
@@ -4081,6 +4086,9 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     ],
   });
   out.retrieval_property_order = (await propertyOrder.retrieve("Ada")).context;
+  const entityDetails: string[] = [];
+  for (const b of [12, 20, 40]) entityDetails.push((await propertyOrder.retrieve("Ada", { budget_tokens: b })).context);
+  out.retrieval_entity_details = entityDetails;
   out.vault_names = await vaultNames(graph);
   out.export_facts = await exportRoundTrip(graph);
   out.suggest_schema = await suggestedSchemas(graph);

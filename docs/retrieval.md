@@ -92,7 +92,12 @@ SOURCE | GRAPH [certified] | Ann -[CEO_OF]-> Acme
 GRAPH | Ann -[WORKS_AT]-> Acme {note=[certified]}
 GRAPH [certified] (via hub) | Ann -[WORKS_AT]-> Acme
 GRAPH | Acme [Company]
+GRAPH | Ann [Person] (aka Annie) {title=CTO}
 ```
+
+An entity record names the entity and its type, then its aliases after `aka`
+and its properties in braces, as a relation record shows its properties.
+Each part appears only when present and counts toward `budget_tokens`.
 
 With [`numbered`](#citing-the-context), every header ends with ` #n` before the
 ` | `, as in `SOURCE #1 | ` on each line of the first passage and
