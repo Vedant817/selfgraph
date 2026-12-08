@@ -40,6 +40,7 @@ ErrorCode = Literal[
     "invalid_cursor",
     "invalid_resolver_decision",
     "read_only_query",
+    "remote_code_disabled",
     "cypher_query_limit",
     "scan_too_large",
     "missing_package",
@@ -142,6 +143,10 @@ HINTS: dict[ErrorCode, str] = {
     "read_only_query": (
         "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to "
         "get a write past the guard."
+    ),
+    "remote_code_disabled": (
+        "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory "
+        "instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`."
     ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
     "scan_too_large": (

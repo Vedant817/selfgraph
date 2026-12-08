@@ -72,6 +72,13 @@ and commit SHAs. The temporary directory is removed after success or failure.
 The project is never run, built, or installed. Git must be installed; authentication
 uses the user's existing git configuration. There is no checkout cache.
 
+Git never prompts for credentials (`GIT_TERMINAL_PROMPT=0`). Each git command
+gets 300 seconds, and an HTTP fetch that moves under 1000 bytes a second for 60
+seconds stops. A command that runs out of time is killed with every helper it
+started, and the call raises `invalid_argument` with `field="roots"` and a message
+saying git did not finish in time. The MCP server fetches remote roots only when
+it is [started with the opt-in](mcp.md#indexing-code).
+
 Remote source paths always start with the last URL path segment without `.git`,
 so `app.git` produces `app/src/main.py` even for a single root. Result `roots`
 uses that repository name rather than the temporary path or a credentialed URL.
@@ -461,7 +468,8 @@ From the command line, `selfgraph code index DIR --watch` indexes again each tim
 a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
 writes git hooks that index again after each commit, merge, and checkout
 ([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
-index on local directories inside the server's working directory or remote git URLs ([MCP](mcp.md#indexing-code)).
+index on local directories inside the server's working directory or, when the server is started with
+`--allow-remote-code`, remote git URLs ([MCP](mcp.md#indexing-code)).
 
 ## Several roots
 

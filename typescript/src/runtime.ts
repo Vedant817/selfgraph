@@ -91,6 +91,7 @@ export interface GraphSettings {
   level: string | null;
   max_tier: string | null;
   read_only: boolean | string | null;
+  allow_remote_code: boolean | string | null;
 }
 
 export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
@@ -116,6 +117,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   level: null,
   max_tier: null,
   read_only: null,
+  allow_remote_code: null,
 });
 
 const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = {
@@ -165,9 +167,14 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
  *
  * @param paths (readonly string[] | null | undefined): directories relative to the working directory, or null for the directory itself.
  * @param tool (string): the tool name the error messages start with.
+ * @param allowRemote (boolean): whether index_code may fetch network git URLs.
  * @return (string[]): the real paths; throws ValidationError when the working directory is the home or filesystem root, or a path leads outside it.
  */
-export function codeRoots(paths: readonly string[] | null | undefined, tool = "index_code"): string[] {
+export function codeRoots(
+  paths: readonly string[] | null | undefined,
+  tool = "index_code",
+  allowRemote = false,
+): string[] {
   const base = realPath(process.cwd());
   if (base === realPath(homedir()) || dirname(base) === base) {
     throw new ValidationError(
@@ -178,7 +185,16 @@ export function codeRoots(paths: readonly string[] | null | undefined, tool = "i
   return (paths ?? ["."]).map((path) => {
     if (tool === "index_code") {
       path = checkedSource(path);
-      if (remoteName(path) !== null) return path;
+      if (remoteName(path) !== null) {
+        if (!allowRemote && !path.toLowerCase().startsWith("file:")) {
+          throw new ValidationError(
+            `${tool} fetches remote git URLs only when the server is started with --allow-remote-code; ` +
+              `${pyRepr(maskUri(path))} is a remote URL`,
+            { code: "remote_code_disabled", field: "paths" },
+          );
+        }
+        return path;
+      }
     }
     let real = resolve(base, path);
     try {
@@ -814,18 +830,19 @@ const READ_ONLY_WORDS = new Map<string, boolean>([
 ]);
 
 /**
- * Parse the MCP read-only setting: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
+ * Parse an MCP switch such as read_only: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
  *
  * @param value (boolean | string | null): the setting, or null or empty for off.
- * @return (boolean): whether the MCP server serves only the read tools.
+ * @param field (string): the setting's name for the error.
+ * @return (boolean): whether the switch is on.
  */
-export function readOnlySetting(value: boolean | string | null): boolean {
+export function switchSetting(value: boolean | string | null, field = "read_only"): boolean {
   if (value == null || typeof value === "boolean") return value === true;
   const parsed = typeof value === "string" ? READ_ONLY_WORDS.get(pyStrip(value).toLowerCase()) : undefined;
   if (parsed === undefined) {
     throw new ValidationError(
-      `read_only must be true or false (1, true, yes, on, 0, false, no, off), got ${pyRepr(value)}`,
-      { code: "invalid_setting", field: "read_only" },
+      `${field} must be true or false (1, true, yes, on, 0, false, no, off), got ${pyRepr(value)}`,
+      { code: "invalid_setting", field },
     );
   }
   return parsed;
@@ -930,7 +947,8 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (settings.resolver != null) requireResolver(settings.resolver);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
-  const read_only = readOnlySetting(settings.read_only);
+  const read_only = switchSetting(settings.read_only);
+  const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));
   const llm = buildLlm(settings);
   if (llm === null && !Object.keys(tasks).length) {
@@ -954,5 +972,5 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   );
   const prompts = asInput(ExtractionPrompts, jsonSetting(settings.prompts, "prompts"), "prompts");
   checkPrompts(prompts);
-  return { ...settings, schema, instructions, prompts, read_only, llm_tasks: tasks };
+  return { ...settings, schema, instructions, prompts, read_only, allow_remote_code, llm_tasks: tasks };
 }

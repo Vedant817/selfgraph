@@ -115,6 +115,7 @@ import { tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
   checkSettings,
+  codeRoots,
   DEFAULT_SETTINGS,
   falkorCredentials,
   globPattern,
@@ -122,10 +123,10 @@ import {
   llmTimeout,
   namespaceListing,
   parseJson,
-  readOnlySetting,
   SYNC_GLOBS,
   scanFolder,
   settingsFromEnv,
+  switchSetting,
   syncFiles,
 } from "../../src/runtime.js";
 import { Schema, validateAgainstSchema } from "../../src/schema.js";
@@ -656,24 +657,41 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
- * Parse the read_only setting and list the tools a read-only MCP server serves.
+ * Parse the read_only and allow_remote_code settings, list the read-only tools, and refuse remote index_code roots.
  *
- * @return ({ settings: unknown[]; tools: string[] }): each value's parsed flag or error, and the sorted read-only tool names.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[] }): each value's parsed flag or error, the sorted read-only tool names, and each remote root's outcome.
  */
-function mcpReadOnly(): { settings: unknown[]; tools: string[] } {
-  const settings = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].map((value) => {
-    try {
-      return readOnlySetting(value);
-    } catch (exc) {
-      if (!(exc instanceof ValidationError)) throw exc;
-      return [exc.code, exc.field, surfaceHint(exc.message)];
-    }
-  });
+function mcpReadOnly(): { settings: unknown[]; tools: string[]; remote: unknown[] } {
+  const settings = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].flatMap((value) =>
+    ["read_only", "allow_remote_code"].map((field) => {
+      try {
+        return switchSetting(value, field);
+      } catch (exc) {
+        if (!(exc instanceof ValidationError)) throw exc;
+        return [exc.code, exc.field, surfaceHint(exc.message)];
+      }
+    }),
+  );
+  const remote = [
+    "https://user:secret@example.test/team/app.git",
+    "git@example.test:team/app.git",
+    "ssh://h/a.git",
+  ].flatMap((url) =>
+    [false, true].map((allowed) => {
+      try {
+        return codeRoots([url], "index_code", allowed);
+      } catch (exc) {
+        if (!(exc instanceof ValidationError)) throw exc;
+        return [exc.code, exc.field, exc.message];
+      }
+    }),
+  );
   return {
     settings,
     tools: servedTools(true)
       .map((t) => t.name)
       .sort(),
+    remote,
   };
 }
 
@@ -958,7 +976,7 @@ export function schemaWarnings(): {
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
   llm_task_settings: unknown[];
-  mcp_read_only: { settings: unknown[]; tools: string[] };
+  mcp_read_only: { settings: unknown[]; tools: string[]; remote: unknown[] };
   iso_times: string[];
   relative_times: string[];
   terms_subtypes: unknown[];

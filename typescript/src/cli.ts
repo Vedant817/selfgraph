@@ -1255,6 +1255,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--read-only",
       "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",
     )
+    .option(
+      "--allow-remote-code",
+      "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)",
+    )
     .configureHelp({ showGlobalOptions: true })
     .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
       if (o.transport !== "http") return runStdio(connectSettings(cmd));

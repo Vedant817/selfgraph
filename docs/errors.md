@@ -140,6 +140,18 @@ check cannot read.
 `run_cypher` runs a single read. Write through the typed tools instead. Do not
 reword the query to get a write past the guard.
 
+#### `remote_code_disabled`
+
+This MCP server does not fetch remote git URLs. Index a directory inside the
+server's working directory instead, or ask the user to restart the server with
+`--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.
+
+`index_code` raises it with `field="paths"` for an `http://`, `https://`,
+`ssh://`, or `git://` URL or an SSH path such as `git@example.test:team/app.git`,
+before git runs, unless the server was started with
+[the opt-in](mcp.md#indexing-code). `file:` URLs inside the working directory
+are local and stay allowed. The SDK and CLI `code index` are not affected.
+
 #### `cypher_query_limit`
 
 Shorten the Cypher statement or reduce its delimiter nesting before trying again.
