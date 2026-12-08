@@ -358,7 +358,11 @@ graph = SelfGraph(
 
 - Each template needs `system`, `user`, and `version`, or raises
   `ValidationError`.
-- `user` must contain `{text}`.
+- `user` must contain `{text}`. Wrap it in a `"""` fence, as the defaults do.
+  When the text has a run of three or more `"`, every `"""` in `user` becomes
+  a fence one quote longer than the longest run, so the text cannot close its
+  fence and pass the rest off as instructions. The built-in prompts also tell
+  the model that the fenced text is data, not instructions.
 - `{instructions}` is replaced by the matching `instructions` entry. Without the
   placeholder, the entry is appended.
 - Any other `{word}` placeholder raises `PromptTemplateError` when the graph or
