@@ -2,16 +2,63 @@ name: Review precheck
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
 
 concurrency:
   group: review-precheck-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
+  contributor-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { readFileSync } = require('node:fs');
+            const path = require('node:path');
+            const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number })).data;
+            context.payload.pull_request = pr;
+            const report = async ({ body }) => core.warning(body);
+            const readOnly = {
+              ...github,
+              rest: {
+                ...github.rest,
+                issues: { ...github.rest.issues, createComment: report, addLabels: async () => {} },
+                pulls: { ...github.rest.pulls, update: async () => {} },
+              },
+            };
+            const root = path.join(process.env.GITHUB_WORKSPACE, '.github');
+            await require(path.join(root, 'scripts/pr-gate.cjs'))({ github: readOnly, context, core });
+            const roster = JSON.parse(readFileSync(path.join(root, 'vouched.json'), 'utf8'));
+            const permission = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: pr.user.login,
+            }).then(r => r.data.permission, () => 'none');
+            if (pr.user.type === 'Bot' || roster.maintainers.includes(pr.user.login) ||
+                ['admin', 'write'].includes(permission) || pr.labels.some(l => l.name === 'gate-override') || pr.draft) return;
+            const workflow = readFileSync(path.join(root, 'workflows/pr-limit.yml'), 'utf8');
+            const max = Number(workflow.match(/MAX_OPEN: (\d+)/)[1]);
+            const open = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
+            const count = open.filter(p => p.user.login === pr.user.login && !p.draft).length;
+            if (count > max) core.setFailed(`You have ${count} open PRs; the limit is ${max}. Close or finish an existing PR.`);
+
   review-precheck:
+    if: always()
+    needs: contributor-check
     runs-on: ubuntu-latest
     steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.contributor-check.result }}
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}

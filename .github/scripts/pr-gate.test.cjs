@@ -234,3 +234,63 @@ test("the privileged workflow loads its code from the default branch only", () =
   assert.match(steps[2], /actions\/github-script@v7/);
   assert.match(steps[2], /\.github\/scripts\/pr-gate\.cjs/);
 });
+
+for (const [name, body, approved, count, permission, rejected] of [
+  ["accepts a compliant contributor", FILLED, true, 1, "read", false],
+  ["rejects a missing template", LEGACY, true, 1, "read", true],
+  ["rejects an unapproved issue", FILLED, false, 1, "read", true],
+  ["rejects eleven open PRs", FILLED, true, 11, "read", true],
+  ["keeps the maintainer exemption", LEGACY, false, 11, "write", false],
+]) {
+  test(`the required contributor check ${name} without writes`, async () => {
+    const source = readFileSync(join(__dirname, "../workflows/review-precheck.yml"), "utf8");
+    assert.match(source, /review-precheck:\n    if: always\(\)\n    needs: contributor-check/);
+    assert.match(source, /ref: \$\{\{ github.event.repository.default_branch \}\}/);
+    const script = source.split("          script: |\n")[1].split("\n\n  review-precheck:")[0]
+      .split("\n").map(line => line.slice(12)).join("\n");
+    const failures = [];
+    const pr = { number: 7, body, user: { login: "contributor", type: "User" }, labels: [], created_at: "2026-12-08T00:00:00Z", draft: false };
+    const noWrites = async () => { assert.fail("the required check attempted a GitHub write"); };
+    const github = {
+      paginate: async () => Array.from({ length: count }, () => pr),
+      rest: {
+        repos: {
+          getContent: async () => ({ data: { content: Buffer.from(JSON.stringify({ maintainers: [] })).toString("base64") } }),
+          getCollaboratorPermissionLevel: async () => ({ data: { permission } }),
+        },
+        pulls: { get: async () => ({ data: pr }), list: () => {}, update: noWrites },
+        issues: {
+          get: async () => ({ data: { user: pr.user, labels: approved ? [{ name: "approved-for-pr" }] : [] } }),
+          createComment: noWrites,
+          addLabels: noWrites,
+        },
+      },
+    };
+    const context = { repo: { owner: "hydra-db", repo: "selfgraph" }, issue: { number: 7 }, payload: { action: "opened", repository: { default_branch: "main" }, sender: pr.user, pull_request: pr } };
+    const core = { info() {}, warning() {}, setFailed(message) { failures.push(message); } };
+    const root = process.env.GITHUB_WORKSPACE;
+    process.env.GITHUB_WORKSPACE = join(__dirname, "../..");
+    try {
+      const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+      await new AsyncFunction("require", "github", "context", "core", script)(require, github, context, core);
+    } finally {
+      if (root === undefined) delete process.env.GITHUB_WORKSPACE;
+      else process.env.GITHUB_WORKSPACE = root;
+    }
+    assert.equal(failures.length > 0, rejected, failures.join("\n"));
+  });
+}
+
+
+test("the required job fails when contributor validation fails or is cancelled", () => {
+  const { spawnSync } = require("node:child_process");
+  const source = readFileSync(join(__dirname, "../workflows/review-precheck.yml"), "utf8");
+  const required = source.split("  review-precheck:\n")[1];
+  assert.match(required, /if: always\(\)/);
+  assert.match(required, /RESULT: \$\{\{ needs.contributor-check.result \}\}/);
+  const command = required.match(/- run: (test "\$RESULT" = success)/)[1];
+  for (const result of ["success", "failure", "cancelled", "skipped"]) {
+    const ran = spawnSync("sh", ["-c", command], { env: { ...process.env, RESULT: result } });
+    assert.equal(ran.status === 0, result === "success");
+  }
+});
