@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from functools import partial
@@ -113,6 +114,24 @@ _TX_RETRY_MAX_DELAY = 1.0
 _LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the missing terms ask about"
 
 _log = logging.getLogger("selfgraph")
+_UNISOLATED_WARNED: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+
+
+def _warn_unisolated(store: Any) -> None:
+    """Warn once per store object whose writes other processes or store objects on its graph can interleave.
+
+    @param store (Any): the graph store.
+    @return (None): nothing.
+    """
+    if getattr(store, "isolates_processes", True) is not False or _UNISOLATED_WARNED.get(id(store)) is store:
+        return
+    _UNISOLATED_WARNED[id(store)] = store
+    _log.warning(
+        "%s isolates writes only within one store object in one process; writers in other processes or "
+        "on other store objects for the same graph can exceed max_count and lose merges, so route writes "
+        "through one store object (docs/backends.md#concurrency)",
+        type(store).__name__,
+    )
 
 
 def _restated(
@@ -513,6 +532,7 @@ class SelfGraph:
         if self._closed:
             raise StoreError(CLOSED_MESSAGE, code="graph_closed")
         await self.store.initialize()
+        _warn_unisolated(self.store)
         self._ready = True
 
     async def _ensure_ready(self) -> None:

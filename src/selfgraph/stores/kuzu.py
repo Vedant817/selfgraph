@@ -374,6 +374,7 @@ _SCHEME_STORES = {
 
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
+    isolates_processes = True
 
     def __init__(self, path: str = "selfgraph_kuzu", **db_kwargs: Any) -> None:
         """Open a Kuzu store on a path, sharing one cached database per path in this process.

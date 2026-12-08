@@ -152,13 +152,22 @@ before writing anything.
 |---|---|---|
 | A failed batch | Rolls back as one unit. | Can leave some of its writes in place. HydraDB runs writes that do not depend on each other concurrently, so they need not be the earlier ones. An update cut off between retiring a relation's or preference's current version and writing the next leaves no current version, and the next update or insert of it completes the write. One that finds a write of it still running in the same process, in a task that shares its outer transaction, raises `TransientError` instead. A decision update leaves the steps alone when they are unchanged, and writes new steps before it deletes stale ones, so a cut off update never loses a step. |
 | A supersede write cut off by a crash | Rolls back as one unit. | Writes the retirements ahead of the new versions, so a cut off write can leave a `max_count` endpoint with fewer current relations than before, never with more than `max_count`. Run the same insert again to complete it. |
-| Writers in one process | Serialized per subject node. | One write at a time per graph object. |
-| Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | Not serialized. Concurrent creates of one id can all report success with one write kept, and concurrent updates collapse to last-writer-wins, as when one completes an update another process is still writing. |
+| Writers in one process | Serialized per subject node. | One write at a time per store object. Kuzu shares one queue across every store object on the same path. FalkorDB and HydraDB do not, so two store objects on one graph behave like separate processes. |
+| Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | Kuzu lets only one process open a database for writing. FalkorDB and HydraDB do not serialize them: concurrent writers can leave more current relations than `max_count` allows, lose alias and `source_count` merges, and collapse concurrent updates to last-writer-wins. Concurrent creates of one id can all report success with one write kept. |
 
 Within one process, one concurrent `create` of an id wins and the rest raise
 `ConflictError`. Every backend keeps exactly one current version per relation or
-preference. For strict multi-writer workloads on the auto-commit backends, route
-writes through one process.
+preference. For strict multi-writer workloads on FalkorDB or HydraDB, route
+writes through one store object in one process, or use Neo4j or Memgraph.
+When a graph on FalkorDB or HydraDB starts, SelfGraph logs this warning once
+per store object:
+
+```text
+FalkorDBStore isolates writes only within one store object in one process; writers in other processes or on other store objects for the same graph can exceed max_count and lose merges, so route writes through one store object (docs/backends.md#concurrency)
+```
+
+Once writes go through one store object, silence it as
+[Warnings and logging](errors.md#warnings-and-logging) shows.
 
 ## A custom backend
 
@@ -176,6 +185,9 @@ Property keys and `order_by` columns reach the primitives as plain identifiers
 `check_node_writes(ns, label, rows)` and `check_edge_writes(ns, from_label, to_label, rows)`
 (`checkNodeWrites` and `checkEdgeWrites` in TypeScript). SelfGraph calls them
 before each write, so a raise leaves that write undone.
+A store whose writes other processes can interleave sets
+`isolates_processes = False` (`isolatesProcesses` in TypeScript), so SelfGraph
+logs the warning above.
 
 ## Raw Cypher
 
