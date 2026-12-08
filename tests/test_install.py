@@ -13,6 +13,7 @@ from selfgraph.runtime import SETTING_KEYS
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = (ROOT / ("skill/SKILL.md" if (ROOT / "skill/SKILL.md").is_file() else "SKILL.md")).read_text(encoding="utf-8")
+MEMORY = (ROOT / ("skill/" if (ROOT / "skill").is_dir() else "") / "references/memory.md").read_text(encoding="utf-8")
 CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n'
 
 
@@ -329,10 +330,15 @@ def test_writes_each_agents_file_shape(capsys, dirs):
         "claude: wrote .mcp.json",
         "claude: wrote .claude/skills/selfgraph/SKILL.md",
         "cursor: wrote .cursor/mcp.json",
+        "cursor: wrote .cursor/rules/selfgraph.mdc",
         "vscode: wrote .vscode/mcp.json",
+        "vscode: wrote .github/copilot-instructions.md",
         "gemini: wrote .gemini/settings.json",
+        "gemini: wrote GEMINI.md",
         "windsurf: wrote ~/.codeium/windsurf/mcp_config.json",
+        "windsurf: wrote ~/.codeium/windsurf/memories/global_rules.md",
         "codex: wrote .codex/config.toml",
+        "codex: wrote AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
     stdio = {"type": "stdio", "command": "selfgraph", "args": ["mcp"]}
@@ -386,18 +392,25 @@ def test_merges_with_other_servers_idempotently_and_removes(capsys, dirs):
         '\n[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n'
         '[mcp_servers.selfgraph.env]\nSELFGRAPH_STORE = "kuzu"\n'
     )
-    unchanged = ["cursor: unchanged .cursor/mcp.json", "codex: unchanged .codex/config.toml"]
+    unchanged = [
+        "cursor: unchanged .cursor/mcp.json",
+        "cursor: unchanged .cursor/rules/selfgraph.mdc",
+        "codex: unchanged .codex/config.toml",
+        "codex: unchanged AGENTS.md",
+    ]
     assert install(capsys, "--store", "kuzu")[1] == unchanged
     assert snapshot(project) == first
 
     assert install(capsys, "--remove")[1] == [
         "cursor: wrote .cursor/mcp.json",
+        "cursor: removed .cursor/rules/selfgraph.mdc",
         "codex: wrote .codex/config.toml",
+        "codex: removed AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
     assert json.loads((project / ".cursor/mcp.json").read_text()) == cursor
     assert (project / ".codex/config.toml").read_bytes() == CODEX.encode()
-    assert install(capsys, "--remove")[1] == unchanged
+    assert install(capsys, "--remove")[1] == unchanged[::2]
 
 
 def test_remove_drops_the_skill(capsys, dirs):
@@ -410,6 +423,34 @@ def test_remove_drops_the_skill(capsys, dirs):
     assert not (project / ".claude/skills/selfgraph").exists()
 
 
+@pytest.mark.parametrize(
+    "agent,rel,head",
+    [
+        ("codex", "AGENTS.md", ""),
+        ("gemini", "GEMINI.md", ""),
+        ("vscode", ".github/copilot-instructions.md", ""),
+        ("cursor", ".cursor/rules/selfgraph.mdc", "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n"),
+    ],
+)
+def test_memory_instructions_keep_the_users_text(capsys, dirs, agent, rel, head):
+    project, _ = dirs
+    block = f"<!-- >>> selfgraph memory >>> -->\n{MEMORY}<!-- <<< selfgraph memory <<< -->\n"
+    assert install(capsys, agent)[0] == 0
+    assert (project / rel).read_text() == head + block
+    assert install(capsys, agent, "--remove")[0] == 0
+    assert not (project / rel).exists()
+    mine = "# Rules\n\nUse tabs.\n"
+    (project / rel).parent.mkdir(parents=True, exist_ok=True)
+    (project / rel).write_text(mine + "\nMore rules.")
+    assert install(capsys, agent)[0] == 0
+    assert (project / rel).read_text() == mine + "\nMore rules.\n" + block
+    (project / rel).write_text(mine + block.replace("selfgraph`", "old`") + "\nMore rules.\n")
+    assert install(capsys, agent)[1][1] == f"{agent}: wrote {rel}"
+    assert (project / rel).read_text() == mine + block + "\nMore rules.\n"
+    assert install(capsys, agent, "--remove")[0] == 0
+    assert (project / rel).read_text() == mine + "\nMore rules.\n"
+
+
 def test_dry_run_writes_nothing(capsys, dirs):
     project, home = dirs
     (project / ".gemini").mkdir()
@@ -420,6 +461,7 @@ def test_dry_run_writes_nothing(capsys, dirs):
         "claude: would write .mcp.json",
         "claude: would write .claude/skills/selfgraph/SKILL.md",
         "gemini: would write .gemini/settings.json",
+        "gemini: would write GEMINI.md",
         "Dry run: nothing was written.",
     ]
     assert snapshot(project, home) == {}
@@ -437,10 +479,12 @@ def test_detects_agents_by_config_folder(capsys, dirs):
         folder.mkdir(parents=True)
     out = install(capsys, "--dry-run")[1]
     assert "+++ b/.vscode/mcp.json" in out
-    assert [line.split(":")[0] for line in out if ": would " in line] == ["claude", "claude", "vscode"]
+    assert [line.split(":")[0] for line in out if ": would " in line] == ["claude", "claude", "vscode", "vscode"]
     assert [line for line in install(capsys, "--dry-run", "--global")[1] if ": would " in line] == [
         "gemini: would write ~/.gemini/settings.json",
+        "gemini: would write ~/.gemini/GEMINI.md",
         "windsurf: would write ~/.codeium/windsurf/mcp_config.json",
+        "windsurf: would write ~/.codeium/windsurf/memories/global_rules.md",
     ]
 
 

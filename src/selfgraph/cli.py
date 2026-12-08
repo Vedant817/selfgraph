@@ -923,15 +923,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (
-        "add the MCP server to an agent's config; the global options given here go into its env as SELFGRAPH_* "
-        "variables"
+        "add the MCP server and memory instructions to an agent's config; the global options given here go into "
+        "its env as SELFGRAPH_* variables"
     )
     ins = sub.add_parser("install", help="add the MCP server to an agent's config", description=install_help)
     agents_help = f"{', '.join(AGENTS)} (default: every agent whose config folder exists)"
     ins.add_argument("agents", nargs="*", metavar="AGENT", help=agents_help)
     ins.add_argument("--global", dest="user", action="store_true", help="write the user-level config")
     ins.add_argument("--dry-run", action="store_true", help="print what would change and write nothing")
-    ins.add_argument("--remove", action="store_true", help="remove the selfgraph server, and the Claude Code skill")
+    ins.add_argument(
+        "--remove",
+        action="store_true",
+        help="remove the selfgraph server, the Claude Code skill, and the memory instructions",
+    )
     _add_globals(ins, nested=True, listed=True)
     ins.set_defaults(func=None)
     llm = sub.add_parser("llm", help="configure LLM extraction").add_subparsers(dest="llm_action", required=True)

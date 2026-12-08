@@ -17,6 +17,15 @@
   <a href="https://discord.gg/HcBKJHXmnu"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
 </p>
 
+## Use as memory for your coding agent
+
+```bash
+pip install "selfgraph[mcp,kuzu]"
+selfgraph install            # or name agents: selfgraph install claude cursor codex
+```
+
+Then restart the agent. Install adds the MCP server and a short block that tells the agent when to recall and what to save. See [MCP quick setup](https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md#quick-setup).
+
 ## Why SelfGraph
 
 - **Text in, graph out.** Extract entities and relations with any LLM, or without one.
