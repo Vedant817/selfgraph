@@ -382,8 +382,9 @@ describe("selfgraph install", () => {
       [
         ["-y", "--", "selfgraph", "--store", "kuzu", "mcp"],
         {},
-        ["-y", "-p", "kuzu", "--", "selfgraph", "--store", "kuzu", "mcp"],
+        [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "--store", "kuzu", "mcp"],
       ],
+      [["-y", "-p", "@hydradb/selfgraph@0.2.2", "selfgraph", "mcp"], {}, KUZU_ARGS.with(2, "@hydradb/selfgraph@0.2.2")],
       [KUZU_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
       [
         [...pinned, "--read-only"],
@@ -396,11 +397,7 @@ describe("selfgraph install", () => {
         {},
         [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
       ],
-      [
-        ["--cache", "/tmp/c", "-y", "selfgraph", "mcp"],
-        {},
-        ["--cache", "/tmp/c", "-y", "-p", "kuzu", "selfgraph", "mcp"],
-      ],
+      [["--cache", "/tmp/c", "-y", "selfgraph", "mcp"], {}, ["--cache", "/tmp/c", ...KUZU_ARGS]],
       [SERVER_ARGS, { SELFGRAPH_STORE: "__proto__", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, { SELFGRAPH_STORE: "constructor", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],

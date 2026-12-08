@@ -29,6 +29,7 @@ __all__ = [
     "plan_hooks",
     "plan_install",
     "install_llm",
+    "missing_server_packages",
     "missing_store_package",
     "server_command",
 ]
@@ -90,6 +91,24 @@ def _pip_command() -> list[str]:
     return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
 
 
+def _pip_text() -> str:
+    """Show the install command for this interpreter as a shell line.
+
+    @return (str): the command, quoted.
+    """
+    return " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
+
+
+def _has_package(module: str) -> bool:
+    """Report whether this interpreter can import a module from a real package, not a bare namespace folder.
+
+    @param module (str): the top-level module name, such as kuzu.
+    @return (bool): True when the module resolves to a file or a built-in.
+    """
+    spec = importlib.util.find_spec(module)
+    return spec is not None and spec.origin not in (None, "namespace")
+
+
 def missing_store_package(store: str) -> str | None:
     """Say which package a store needs when this interpreter, which the installed server entry runs, lacks it.
 
@@ -97,12 +116,29 @@ def missing_store_package(store: str) -> str | None:
     @return (str | None): the install warning, or None when the store needs no package or it is installed.
     """
     module, extra = _STORE_PACKAGES.get(store, (None, None))
-    if module is None or importlib.util.find_spec(module) is not None:
+    if module is None or _has_package(module):
         return None
-    command = " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
     return (
         f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
-        f'Run {command} "selfgraph[{extra}]".'
+        f'Run {_pip_text()} "selfgraph[{extra}]".'
+    )
+
+
+def missing_server_packages(stores: Sequence[str]) -> str | None:
+    """Say what to install when this interpreter, which the installed server entry runs, lacks mcp or a store package.
+
+    @param stores (Sequence[str]): the stores the entries resolve to, such as kuzu.
+    @return (str | None): the error message, or None when the server has every package it needs.
+    """
+    needed = [("mcp", "mcp"), *(_STORE_PACKAGES[s] for s in dict.fromkeys(stores) if s in _STORE_PACKAGES)]
+    missing = [(module, extra) for module, extra in needed if not _has_package(module)]
+    if not missing:
+        return None
+    modules = " and ".join(module for module, _ in missing)
+    extras = ",".join(extra for _, extra in missing)
+    return (
+        f"the Python that runs the MCP server does not have the {modules} package{'s' if len(missing) > 1 else ''}; "
+        f'run {_pip_text()} "selfgraph[{extras}]", then run install again'
     )
 
 

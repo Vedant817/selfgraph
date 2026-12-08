@@ -223,6 +223,7 @@ def dirs(tmp_path, monkeypatch):
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}", raising=False)
     monkeypatch.setattr("selfgraph.cli.server_command", lambda: ("selfgraph", ["mcp"]))
     monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: None)
     return project, home
 
 
@@ -250,36 +251,44 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "argv,env,module,extra",
+    "argv,env,absent,what,extras",
     [
-        ((), {}, "kuzu", "kuzu"),
-        (("--store", "kuzu", "--uri", "./g.kuzu"), {}, "kuzu", "kuzu"),
-        ((), {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:7687"}, "kuzu", "kuzu"),
-        (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, "falkordb", "falkordb"),
-        (("--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"), {}, "asyncpg", "postgres"),
+        ((), {}, {"kuzu"}, "kuzu package", "kuzu"),
+        (("--store", "kuzu", "--uri", "./g.kuzu"), {}, {"mcp", "kuzu"}, "mcp and kuzu packages", "mcp,kuzu"),
+        ((), {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:7687"}, {"kuzu"}, "kuzu package", "kuzu"),
+        (("--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"), {}, {"mcp", "kuzu"}, "mcp package", "mcp"),
+        (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, {"falkordb"}, "falkordb package", "falkordb"),
+        (
+            ("--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"),
+            {},
+            {"asyncpg"},
+            "asyncpg package",
+            "postgres",
+        ),
     ],
 )
-def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv, env, module, extra):
+def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv, env, absent, what, extras):
+    project, home = dirs
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", _install.missing_server_packages)
     monkeypatch.setattr(_install.shutil, "which", lambda name: None)
     real = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == module else real(name, *a))
-    store = argv[1] if argv else "kuzu"
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else real(name, *a))
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
-    warning = (
-        f"warning: The {store} store needs the {module} package, and the Python that runs the server does not "
-        f'have it. Run {python} -m pip install "selfgraph[{extra}]".'
+    error = (
+        f"error[missing_package]: the Python that runs the MCP server does not have the {what}; "
+        f'run {python} -m pip install "selfgraph[{extras}]", then run install again'
     )
-    packages = lambda err: [line for line in err if "package" in line]  # noqa: E731
-    code, _, err = install(capsys, "cursor", "codex", *argv)
-    assert (code, packages(err)) == (0, [warning])
-    assert packages(install(capsys, "cursor", "codex")[2]) == [warning]
-    assert packages(install(capsys, "cursor", "--remove")[2]) == []
-    assert packages(install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[2]) == []
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object())
-    assert packages(install(capsys, "codex", *argv)[2]) == []
+    for agents in (("cursor", "codex"), ("cursor", "--dry-run")):
+        code, out, err = install(capsys, *agents, *argv)
+        assert (code, out, err[0]) == (1, [], error)
+    assert snapshot(project, home) == {}
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: real("json"))
+    assert install(capsys, "cursor", "codex", *argv)[0] == 0
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None)
+    assert install(capsys, "cursor", "codex", "--remove")[0] == 0
+    assert "selfgraph" not in (project / ".cursor/mcp.json").read_text()
 
 
 def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkeypatch):
@@ -296,6 +305,24 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
         "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
         f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
     ]
+
+
+def test_a_bare_folder_in_the_working_directory_does_not_count_as_a_package(monkeypatch, tmp_path):
+    for name in ("kuzu", "mcp"):
+        (tmp_path / name).mkdir()
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [""])
+    pip = _install._pip_text()
+
+    assert _install.missing_store_package("kuzu") == (
+        "The kuzu store needs the kuzu package, and the Python that runs the server does not have it. "
+        f'Run {pip} "selfgraph[kuzu]".'
+    )
+    assert _install.missing_server_packages(["kuzu"]) == (
+        "the Python that runs the MCP server does not have the mcp and kuzu packages; "
+        f'run {pip} "selfgraph[mcp,kuzu]", then run install again'
+    )
 
 
 def test_entry_store_takes_flags_in_args_over_env():

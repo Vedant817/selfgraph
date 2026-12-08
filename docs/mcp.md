@@ -50,11 +50,14 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
 
 The Python command writes `selfgraph mcp`, or `python -m selfgraph mcp` with the
 current interpreter when the `selfgraph` on your path belongs to another
-install. When that Python does not have the package the entry's store needs,
-such as `kuzu`, it prints a warning. The TypeScript command writes the `npx`
-command below, and adds the package the store needs: `-p kuzu` for embedded
-Kuzu (the default), `-p falkordb`, or `-p pg`. Restart or reload the agent
-afterwards.
+install. When that Python does not have `mcp` or the package the entry's store
+needs, such as `kuzu`, it fails with code `missing_package` before writing any
+file, and names the command that installs them. The TypeScript command writes
+the `npx` command below, and adds the package the store needs: `-p kuzu` for
+embedded Kuzu (the default), `-p falkordb`, or `-p pg`. Run again over an
+existing `npx` entry, it keeps its arguments and adds whichever of
+`@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
+lack. Restart or reload the agent afterwards.
 
 ## Client config
 
