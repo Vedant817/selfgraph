@@ -3408,7 +3408,15 @@ async def write(graph):
     property_order = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_property_order")
     await property_order.insert.facts(
         {
-            "entities": [{"type": "Person", "name": "Ada"}, {"type": "Machine", "name": "Engine"}],
+            "entities": [
+                {
+                    "type": "Person",
+                    "name": "Ada",
+                    "aliases": ["Augusta", "Ada Lovelace"],
+                    "properties": {"title": "Countess", "born": 1815, "score": 2.0, "tags": ["math", "poetry"]},
+                },
+                {"type": "Machine", "name": "Engine"},
+            ],
             "relations": [
                 {
                     "from_entity": "person:ada",
@@ -3420,6 +3428,9 @@ async def write(graph):
         }
     )
     out["retrieval_property_order"] = (await property_order.retrieve("Ada")).context
+    out["retrieval_entity_details"] = [
+        (await property_order.retrieve("Ada", budget_tokens=b)).context for b in (12, 20, 40)
+    ]
     out["vault_names"] = await vault_names(graph)
     out["export_facts"] = await export_round_trip(graph)
     out["suggest_schema"] = await suggested_schemas(graph)

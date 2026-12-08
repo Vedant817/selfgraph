@@ -1,11 +1,25 @@
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, type RetrieveOptions } from "../src/index.js";
+import { countTokens, DEFAULT_SETTINGS, type RetrieveOptions } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { buildCli, forEachStore, freshGraphs, runCli, tempDir, tempKuzu } from "./helpers.js";
 
 await forEachStore("context formats", (spec) => {
   const open = freshGraphs(spec, "context_formats");
+  it("renders entity aliases and properties within the budget", async () => {
+    const graph = open();
+    await graph.insert.facts({
+      entities: [{ type: "Person", name: "Ann", aliases: ["Annie"], properties: { title: "CTO" } }],
+    });
+    const line = "Ann [Person] (aka Annie) {title=CTO}";
+    expect((await graph.retrieve("what is Ann's title")).context).toBe(`GRAPH | ${line}`);
+    const json = await graph.retrieve("what is Ann's title", { context_format: "json" });
+    expect(JSON.parse(json.context)).toEqual([{ kind: "entity", id: "person:ann", text: line, labels: [], n: null }]);
+    const tight = await graph.retrieve("what is Ann's title", { budget_tokens: 5 });
+    expect(countTokens(tight.context)).toBeLessThanOrEqual(5);
+    expect(tight.context_records).toEqual([]);
+  });
+
   it("renders the same records and trust labels in every format", async () => {
     const graph = open();
     const names = ["Ada", ...Array.from({ length: 49 }, (_, i) => `Leaf ${i}`)];

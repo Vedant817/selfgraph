@@ -294,7 +294,7 @@ function seedCorpus(
 }
 
 /**
- * Render relation properties as a compact brace-wrapped string, values rendered by pyStr.
+ * Render entity or relation properties as a compact brace-wrapped string, values rendered by pyStr.
  *
  * @param props (JsonObject): the properties.
  * @return (string): the rendered text, or empty when there are none.
@@ -303,6 +303,19 @@ export function formatProps(props: JsonObject): string {
   const entries = Object.entries(props).sort(([a], [b]) => comparePy(a, b));
   if (!entries.length) return "";
   return `{${entries.map(([k, v]) => `${k}=${typeof v === "string" ? v : pyRepr(v, true)}`).join(", ")}}`;
+}
+
+/**
+ * Render an entity context line with its type, aliases, and properties.
+ *
+ * @param entity (Entity): the entity to render.
+ * @return (string): the line, as in "Ann [Person] (aka Annie) {title=CTO}".
+ */
+function entityLine(entity: Entity): string {
+  let line = `${entity.name} [${entity.type}]`;
+  if (entity.aliases.length) line += ` (aka ${entity.aliases.join(", ")})`;
+  const props = formatProps(entity.properties);
+  return props ? `${line} ${props}` : line;
 }
 
 /**
@@ -1406,7 +1419,7 @@ async function assemble(
   }
 
   for (const e of [...entities].sort((a, b) => distOf(a.id) - distOf(b.id))) {
-    if (!e.placeholder) records.push(record("entity", e.id, `${e.name} [${e.type}]`));
+    if (!e.placeholder) records.push(record("entity", e.id, entityLine(e)));
   }
   if (rerank !== null && records.length) records = await rerank(records);
   let cut = false;
