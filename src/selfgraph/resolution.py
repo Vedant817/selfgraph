@@ -5,6 +5,7 @@ import contextlib
 import math
 import re
 import threading
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -86,6 +87,7 @@ _MAX_QUESTIONS = 3
 _ALIAS_CONFIDENCE = 0.95
 _PREFIX_LIMIT = 4
 _PREFIX_SCALE = 0.1
+_SCORE_SLACK = 1e-9
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
@@ -962,6 +964,151 @@ def _reject_external_id_clash(eid: str, index: int, clash: tuple[str, str, str])
     )
 
 
+@lru_cache(maxsize=1 << 12)
+def _overlap_needed(la: int, lb: int, floor: float) -> int | None:
+    """The fewest shared characters two folded names of these lengths need for Jaro-Winkler to reach the floor.
+
+    The bound takes no transpositions and the longest prefix bonus, so a pair sharing fewer characters scores below it.
+
+    @param la (int): the first name's length in code points.
+    @param lb (int): the second name's length in code points.
+    @param floor (float): the similarity to reach.
+    @return (int | None): the shared character count, or None when no pair of these lengths can reach the floor.
+    """
+    bonus = min(_PREFIX_LIMIT, la, lb) * _PREFIX_SCALE
+    for shared in range(1, min(la, lb) + 1):
+        jaro = (shared / la + shared / lb + 1) / 3
+        if jaro + bonus * (1 - jaro) >= floor - _SCORE_SLACK:
+            return shared
+    return None
+
+
+def _shortlist_floor(resolver: EntityResolver) -> float | None:
+    """The lowest name similarity a built-in resolver acts on, so only entities that can reach it are offered.
+
+    @param resolver (EntityResolver): the resolver.
+    @return (float | None): the floor, infinity when it never scores similarity, or None for a resolver of the
+        caller's own, which is offered every compatible entity.
+    """
+    if type(resolver) is LLMResolver:
+        return resolver.band[0]
+    if type(resolver) is DefaultResolver:
+        return resolver.threshold if resolver.fuzzy else math.inf
+    return None
+
+
+class _Offers:
+    def __init__(self, key: Callable[[str], str]) -> None:
+        """Index the stored and batch entities a candidate may merge into, by type, match key, word, and character.
+
+        @param key (Callable[[str], str]): the batch's cached entity type key.
+        """
+        self._key = key
+        self.entities: dict[str, Entity] = {}
+        self._types: dict[str, str] = {}
+        self._pooled: set[str] = set()
+        self._order: dict[str, int] = {}
+        self._by_type: dict[str, list[str]] = {}
+        self._by_key: dict[str, set[str]] = {}
+        self._by_word: dict[tuple[str, str], set[str]] = {}
+        self._by_char: dict[tuple[str, int, str, int], set[str]] = {}
+        self._lengths: dict[str, set[int]] = {}
+        self._counts: dict[str, Counter[str]] = {}
+
+    def add(self, ent: Entity, *, pooled: bool = False) -> None:
+        """Index an entity, or index it again under the aliases and external ids a fold added to it.
+
+        @param ent (Entity): the entity.
+        @param pooled (bool): it is stored rather than earlier in the batch; read only on its first add.
+        @return (None): nothing.
+        """
+        for match in match_keys(ent.name, ent.aliases, ent.external_ids):
+            self._by_key.setdefault(match, set()).add(ent.id)
+        if ent.id in self.entities:
+            return
+        tkey = self._key(ent.type)
+        self.entities[ent.id] = ent
+        self._types[ent.id] = tkey
+        self._order[ent.id] = len(self._order)
+        if pooled:
+            self._pooled.add(ent.id)
+        self._by_type.setdefault(tkey, []).append(ent.id)
+        for word in _tokens(_ids._spell_symbols(ent.name)):
+            self._by_word.setdefault((tkey, word), set()).add(ent.id)
+        counts = self._counts[ent.id] = Counter(_fold(ent.name.strip()))
+        length = counts.total()
+        self._lengths.setdefault(tkey, set()).add(length)
+        for char, n in counts.items() or [("", 1)]:
+            for nth in range(1, n + 1):
+                self._by_char.setdefault((tkey, length, char, nth), set()).add(ent.id)
+
+    def _similar(self, name: str, tkey: str, floor: float) -> set[str]:
+        """The entities of one type whose name similarity to a name can reach the floor.
+
+        Token Jaccard needs a shared word, and Jaro-Winkler needs enough shared characters (see _overlap_needed), so
+        an entity with neither is left out.
+
+        @param name (str): the candidate's name.
+        @param tkey (str): the type key.
+        @param floor (float): the similarity to reach.
+        @return (set[str]): the entity ids, a superset of those that reach the floor.
+        """
+        if floor > 1:
+            return set()
+        if floor <= 0:
+            return set(self._by_type.get(tkey, ()))
+        out = set().union(*(self._by_word.get((tkey, w), ()) for w in _tokens(_ids._spell_symbols(name))))
+        counts = Counter(_fold(name.strip()))
+        length = counts.total()
+        if not length:
+            return out | self._by_char.get((tkey, 0, "", 1), set())
+        held = [(char, nth) for char, n in counts.items() for nth in range(1, n + 1)]
+        for other in self._lengths.get(tkey, ()):
+            need = _overlap_needed(length, other, floor) if other else None
+            if need is None:
+                continue
+            postings = [self._by_char.get((tkey, other, *tok), set()) for tok in held]
+            seen: set[str] = set()
+            for posting in sorted(postings, key=len)[: length - need + 1]:
+                for eid in posting - seen:
+                    seen.add(eid)
+                    if sum(min(n, self._counts[eid][c]) for c, n in counts.items()) >= need:
+                        out.add(eid)
+        return out
+
+    def offer(
+        self, ent: EntityInput, compatible: set[str], fallback: bool, within: bool, floor: float | None
+    ) -> list[Entity]:
+        """The entities offered to the resolver for one candidate: stored ones in id order, then batch ones.
+
+        A built-in resolver gets only the entities that share a match key with the candidate or whose name can reach
+        its similarity floor, the only ones it can choose; a resolver of the caller's own gets every compatible one.
+
+        @param ent (EntityInput): the candidate.
+        @param compatible (set[str]): the type keys it may merge with.
+        @param fallback (bool): it has the fallback type, so a surface match of any type is offered too.
+        @param within (bool): batch entities of a compatible type are offered.
+        @param floor (float | None): the resolver's similarity floor, or None to offer every compatible entity.
+        @return (list[Entity]): the offered entities.
+        """
+        ids = set().union(*(self._by_key.get(k, ()) for k in match_keys(ent.name, ent.aliases, ent.external_ids)))
+        if floor is None:
+            for tkey in compatible:
+                ids.update(self._by_type.get(tkey, ()))
+        else:
+            ids |= self._similar(ent.name, self._key(ent.type), floor)
+
+        def eligible(eid: str) -> bool:
+            e, tkey = self.entities[eid], self._types[eid]
+            if eid in self._pooled:
+                return tkey in compatible or (fallback and _surface_match(ent, e))
+            return (tkey in compatible and within) or (fallback and tkey not in compatible and _surface_match(ent, e))
+
+        pooled = sorted(i for i in ids if i in self._pooled)
+        batch = sorted((i for i in ids if i not in self._pooled), key=self._order.__getitem__)
+        return [self.entities[i] for i in (*pooled, *batch) if eligible(i)]
+
+
 async def plan_resolution(
     runner: Any, ns: str, facts: Extraction, resolver: EntityResolver, schema: Schema | None, created_at: datetime
 ) -> Resolution:
@@ -978,6 +1125,8 @@ async def plan_resolution(
     @param created_at (datetime): the insert time.
     @return (Resolution): the rewritten facts, the merges it carries, and merge_self_loop warnings.
     """
+    key = lru_cache(maxsize=None)(_ops.entity_type_key)
+    compatible_of = lru_cache(maxsize=None)(partial(compatible_types, schema=schema))
     keyed = []
     for ent in facts.entities:
         etype, ename = _ops._clean_text(ent.type), _ops._clean_text(ent.name)
@@ -994,9 +1143,9 @@ async def plan_resolution(
         return Resolution(facts)
     wanted: set[str] = set()
     for etype in candidate_types:
-        wanted |= compatible_types(etype, schema)
+        wanted |= compatible_of(etype)
     fallback_forms = frozenset().union(
-        *(_forms(ent) for ent, _, etype, _ in keyed if _ops.entity_type_key(etype) == _FALLBACK_KEY and ent.id is None)
+        *(_forms(ent) for ent, _, etype, _ in keyed if key(etype) == _FALLBACK_KEY and ent.id is None)
     )
     named = {eid for _, eid, _, _ in keyed}
 
@@ -1005,7 +1154,7 @@ async def plan_resolution(
             return True
         if props.get("placeholder"):
             return False
-        if _ops.entity_type_key(props["type"]) in wanted:
+        if key(props["type"]) in wanted:
             return True
         return not fallback_forms.isdisjoint(_folded_forms(props["name"], tuple(props.get("aliases") or ())))
 
@@ -1024,6 +1173,10 @@ async def plan_resolution(
     async for rows in candidates():
         for ent in map(decode_entity, filter(keep, rows)):
             pool[ent.id] = ent
+    offers = _Offers(key)
+    for ent in pool.values():
+        offers.add(ent, pooled=True)
+    floor = _shortlist_floor(resolver)
 
     within = bool(getattr(resolver, "within_batch", True))
     batch: dict[str, Entity] = {}
@@ -1031,7 +1184,7 @@ async def plan_resolution(
     merges: dict[str, _Merge] = {}
     entities: list[EntityInput] = list(facts.entities)
     redirected: dict[int, str] = {}
-    for i in sorted(range(len(keyed)), key=lambda i: _ops.entity_type_key(keyed[i][2]) == _FALLBACK_KEY):
+    for i in sorted(range(len(keyed)), key=lambda i: key(keyed[i][2]) == _FALLBACK_KEY):
         ent, eid, etype, ename = keyed[i]
         if eid in mapping:
             merge = merges[eid]
@@ -1040,6 +1193,7 @@ async def plan_resolution(
             if clash is not None:
                 _reject_external_id_clash(eid, i, clash)
             merge.note(_absorb_into(target, ent, ename))
+            offers.add(target)
             merge.candidate = _fold_absorbed(merge.candidate, ent)
             entities[i] = _redirect(ent, target)
             redirected[i] = _ids.entity_merge_id(target.id, eid)
@@ -1051,23 +1205,12 @@ async def plan_resolution(
                 if clash is not None:
                     _reject_external_id_clash(eid, i, clash)
                 _absorb_into(view, ent, ename, merge=False)
+                offers.add(view)
             elif ent.id is not None and eid not in stored:
                 batch[eid] = _view(ent, eid, etype, ename, created_at)
+                offers.add(batch[eid])
             continue
-        fallback = _ops.entity_type_key(etype) == _FALLBACK_KEY
-        compatible = compatible_types(etype, schema)
-        offered = [
-            e
-            for e in pool.values()
-            if _ops.entity_type_key(e.type) in compatible or (fallback and _surface_match(ent, e))
-        ]
-        existing = sorted(offered, key=lambda e: e.id)
-        existing += [
-            e
-            for e in batch.values()
-            if (_ops.entity_type_key(e.type) in compatible and within)
-            or (fallback and _ops.entity_type_key(e.type) not in compatible and _surface_match(ent, e))
-        ]
+        existing = offers.offer(ent, compatible_of(etype), key(etype) == _FALLBACK_KEY, within, floor)
         decision = await resolver.resolve(ent, existing)
         if not isinstance(decision, ResolutionDecision):
             raise ValidationError(
@@ -1076,6 +1219,7 @@ async def plan_resolution(
             )
         if decision.target_id is None:
             batch[eid] = _view(ent, eid, etype, ename, created_at)
+            offers.add(batch[eid])
             continue
         for name in ("confidence", "reason"):
             if getattr(decision, name) is None:
@@ -1094,6 +1238,7 @@ async def plan_resolution(
         mapping[eid] = target.id
         merges[eid] = _Merge(eid, target.id, ent, decision)
         merges[eid].note(_absorb_into(target, ent, ename))
+        offers.add(target)
         entities[i] = _redirect(ent, target)
         redirected[i] = _ids.entity_merge_id(target.id, eid)
     if not mapping:
