@@ -1462,7 +1462,7 @@ def build_parser() -> argparse.ArgumentParser:
     hi.set_defaults(func=None)
 
     ent = sub.add_parser(
-        "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
+        "entity", help="create/get/list/find/evidence/merges/merge/unmerge/retype/update/delete entities"
     ).add_subparsers(dest="action", required=True)
     ec = ent.add_parser("create", help="create an entity; fail if its id exists, except a placeholder is filled")
     ec.add_argument("--name", required=True)
@@ -1514,10 +1514,14 @@ def build_parser() -> argparse.ArgumentParser:
     em.add_argument("absorbed")
     em.set_defaults(func=lambda g, a: g.entities.merge(a.survivor, a.absorbed))
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")
+    er = ent.add_parser("retype", help="give one entity a new type and id, keeping its relations and history")
+    er.add_argument("id")
+    er.add_argument("type")
+    er.set_defaults(func=lambda g, a: g.entities.retype(a.id, a.type))
     eu = ent.add_parser("update", help="change an entity's name, type, aliases, external ids, or properties")
     eu.add_argument("id")
     eu.add_argument("--name")
-    eu.add_argument("--type", help="change the type's case or spacing only (the type is part of the id)")
+    eu.add_argument("--type", help="change the type's case or spacing only; use entity retype for a new type")
     eu.add_argument("--alias", action="append", help="add an alias (repeatable)")
     eu.add_argument("--external-id", action="append", metavar="SYSTEM=ID", help="set an external id (repeatable)")
     eu.add_argument("--prop", action="append", metavar="KEY=VALUE", help=f"set property (repeatable){_JSON_VALUE}")

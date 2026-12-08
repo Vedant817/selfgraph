@@ -1555,7 +1555,7 @@ export async function updateEntities(
     const old = existing.get(eid)!;
     let type = fields.type !== undefined ? cleanText(fields.type) : old.type;
     if (ids.slug(type) !== ids.slug(old.type)) {
-      throw new ValidationError(`type is part of the id ${pyRepr(eid)}; create a new entity to change its type`, {
+      throw new ValidationError(`type is part of the id ${pyRepr(eid)}; use entities.retype to change its type`, {
         code: "immutable_identity",
         field: "type",
       });

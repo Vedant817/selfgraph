@@ -36,7 +36,7 @@ const TOOL_NAMES =
   create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
-  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
+  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve retype_entity run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation upsert_facts upsert_text use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -696,7 +696,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 57 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 58 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -799,6 +799,8 @@ describe("MCP tools over Kuzu", () => {
     expect(merges.items.map((m) => m.id)).toEqual(res.merges);
     const out = await mcpOk<{ entity: { id: string } }>("unmerge_entity", { merge_id: res.merges[0]! });
     expect(out.entity.id).toBe("person:bob");
+    const moved = await mcpOk<{ entity: { id: string } }>("retype_entity", { id: "person:bob", type: "City" });
+    expect(moved.entity.id).toBe("city:bob");
   });
 
   it("puts the object in result for the tools that can return null, found or not, as the Python server does", async () => {

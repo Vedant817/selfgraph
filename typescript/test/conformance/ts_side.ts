@@ -3323,6 +3323,8 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     ),
     facts_unknown_key: await errorOf(() => graph.insert.facts({ entities: [{ nmae: "A", type: "Person" }] } as never)),
     entity_retype: await errorOf(() => graph.entities.update("person:jane-doe", { type: "Company" } as never)),
+    entity_retype_missing: await errorOf(() => graph.entities.retype("person:jane-do", "Company")),
+    entity_retype_reserved: await errorOf(() => graph.entities.retype("person:jane-doe", "Relation")),
     rel_create_dangling: await errorOf(() => graph.relations.create("person:jane-doe", "KNOWS", "person:ghost")),
     list_bad_cursor: await errorOf(() => graph.entities.list({ cursor: "nope" })),
     store_refused: await errorOf(() => new SelfGraph(new Neo4jStore("bolt://127.0.0.1:1")).entities.list()),

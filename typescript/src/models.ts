@@ -490,6 +490,16 @@ export interface RenameTypeResult {
   warnings: InsertWarning[];
 }
 
+export interface RetypeResult {
+  entity: Entity;
+  old_id: string;
+  old_type: string;
+  relations: number;
+  preferences: number;
+  decisions: number;
+  warnings: InsertWarning[];
+}
+
 export interface DuplicateEntityGroup {
   entities: string[];
   reason: "external_id" | "alias" | "similarity";

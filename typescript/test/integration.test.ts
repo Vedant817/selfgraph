@@ -543,7 +543,7 @@ function suite(spec: StoreSpec) {
     expect(all.sort()).toEqual(["person:ada-lovelace", "person:charles-babbage"]);
 
     await expect(graph.entities.update(e.id, { type: "Mathematician" })).rejects.toThrow(
-      "type is part of the id 'person:ada-lovelace'; create a new entity to change its type",
+      "type is part of the id 'person:ada-lovelace'; use entities.retype to change its type",
     );
     const merged = await graph.entities.update(e.id, {
       type: "PERSON",

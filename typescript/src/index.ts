@@ -131,6 +131,7 @@ export {
   type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
+  type RetypeResult,
   type SearchHit,
   type SearchPassage,
   type SearchResult,

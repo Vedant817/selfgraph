@@ -210,11 +210,15 @@ of the id is kept as it is. Everything that names the old id moves with it:
   steps follow their relations.
 - **Evidence** moves to the new id, and so do the entity's profile and the
   merge records it survived. A merge record keeps its id, so `entities.unmerge`
-  still takes it.
+  still takes it, and each live merge record's rewrites point at the moved
+  relations, preferences, and decisions, so unmerging after a rename undoes them
+  at their new ids.
 
 A new id that is already stored is a conflict: the dry run lists it in
 `conflicts`, and the apply raises `ConflictError` before writing anything. A
 rename that changes only letter case keeps every id.
+
+To retype one entity, use [`entities.retype`](resources.md#changing-an-entitys-type).
 
 `rename_type(old, new, kind="relation")` renames a relation type instead.
 Every version of every relation of type `old`, matched after normalizing it

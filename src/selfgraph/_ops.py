@@ -1684,7 +1684,7 @@ async def update_entities(
         new_type = _clean_text(fields["type"]) if "type" in fields else old.type
         if _ids.slug(new_type) != _ids.slug(old.type):
             raise ValidationError(
-                f"type is part of the id {eid!r}; create a new entity to change its type",
+                f"type is part of the id {eid!r}; use entities.retype to change its type",
                 code="immutable_identity",
                 field="type",
             )

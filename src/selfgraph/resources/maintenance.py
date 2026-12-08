@@ -21,7 +21,6 @@ from ..models import (
     DeleteResult,
     DuplicateEntityGroup,
     Entity,
-    InsertWarning,
     MigrateAttributesResult,
     PruneResult,
     Relation,
@@ -416,12 +415,7 @@ class Maintenance(Resource):
             _ops._reject_reserved_rel_type(new, new)
             declared = schema is None or new in _relation_index(schema)
             rename = _m.rename_relation_type
-        warnings = []
-        if not declared and self._c._schema_mode != "off":
-            message = f"{kind} type {new!r} is not in the schema"
-            if self._c._schema_mode == "strict":
-                raise ValidationError(message, code="schema_violation", field="new")
-            warnings.append(InsertWarning(code=f"unknown_{kind}_type", message=message))
+        warnings = self._type_warnings(kind, new, declared, "new")
         if dry_run:
             result = await rename(await self._c._reader(), self._c.namespace, old, new, False)
         else:

@@ -704,7 +704,7 @@ def test_typed_and_choice_flags_report_the_same_coded_error_as_typescript(capsys
     assert "usage:" not in err
 
 
-ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unmerge, update"
+ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, retype, unmerge, update"
 
 
 @pytest.mark.parametrize(
@@ -762,7 +762,7 @@ def test_version_and_help_text(capsys):
 
     assert flag_help("entity", "list", "--name") == "exact, case-sensitive match on the current name"
     assert flag_help("entity", "update", "--type") == (
-        "change the type's case or spacing only (the type is part of the id)"
+        "change the type's case or spacing only; use entity retype for a new type"
     )
     assert "ignored if absent" in flag_help("relation", "update", "--remove")
     assert "KEY=VALUE, VALUE parsed as JSON" in flag_help("entity", "create", "--prop")

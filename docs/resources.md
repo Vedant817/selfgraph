@@ -191,7 +191,7 @@ raises `ValidationError`.
 | Field | Effect |
 |-------|--------|
 | `name` | Replaces the stored name. The id does not change. |
-| `type` | May change only case or spacing, since the type is part of the id. Any other type raises `ValidationError`. The stored type is kept, so `type="person"` on a `Person` is a no-op, unless the new type is a schema type name or alias, which stores the schema's type name. |
+| `type` | May change only case or spacing, since the type is part of the id. Any other type raises `ValidationError`; use [`entities.retype`](#changing-an-entitys-type). The stored type is kept, so `type="person"` on a `Person` is a no-op, unless the new type is a schema type name or alias, which stores the schema's type name. |
 | `aliases`, `remove_aliases` | Add or remove aliases. |
 | `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
 | `external_ids` | Merges into the stored external ids. A blank key or value raises `ValidationError`. |
@@ -201,6 +201,29 @@ or compared, so `" Other"` is stored as `Other`. `remove_aliases` is cleaned the
 same way. Inserts, `create`, and `update` silently drop a blank alias, or one
 equal to the entity's name ignoring case. That includes a rename to one of its
 aliases.
+
+### Changing an entity's type
+
+`entities.retype(id, type)` gives one entity a new type and the id
+`<type>:<name part>`, so a city stored as `person:paris` becomes `city:paris`.
+It moves the entity as [`maintenance.rename_type`](maintenance.md#rename_type)
+moves a whole type: its relations keep every version, derived relation,
+preference, and decision ids are derived again, and its evidence, profile,
+decision links, and the merge records it survived follow. Other entities of the
+old type stay as they are.
+
+The result holds the moved `entity`, its `old_id` and `old_type`, and how many
+`relations`, `preferences`, and `decisions` moved. Retyping the new id back to
+`old_type` undoes it and restores every id. A new id that is already stored
+raises `ConflictError` before anything is written. With a schema, an alias
+becomes its type name, and an undeclared type gives an `unknown_entity_type`
+warning, or fails in strict mode. The CLI is `selfgraph entity retype ID TYPE`
+and the MCP tool is `retype_entity`.
+
+```python
+moved = await graph.entities.retype("person:paris", "City")
+await graph.entities.retype(moved.entity.id, moved.old_type)
+```
 
 Deleting an entity removes its relations, preferences, evidence, merge records,
 and any decision trace that references it. Two exceptions:

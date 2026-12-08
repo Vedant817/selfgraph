@@ -552,7 +552,7 @@ describe("built CLI against Kuzu", () => {
   });
 
   it("reports unknown flags, missing arguments, and unknown commands with the Python CLI's coded error", () => {
-    const actions = "create, delete, evidence, find, get, list, merge, merges, unmerge, update";
+    const actions = "create, delete, evidence, find, get, list, merge, merges, retype, unmerge, update";
     for (const [args, message, command, field] of [
       [
         ["relation", "list", "--from-entity", "person:ann"],
@@ -864,7 +864,7 @@ describe("built CLI against Kuzu", () => {
     expect(sub("maintenance").description()).toBe("decay (score relevance), prune, or deduplicate relations");
     expect(option("entity", "list", "--name")).toBe("exact, case-sensitive match on the current name");
     expect(option("entity", "update", "--type")).toBe(
-      "change the type's case or spacing only (the type is part of the id)",
+      "change the type's case or spacing only; use entity retype for a new type",
     );
     expect(option("relation", "update", "--remove")).toContain("ignored if absent");
     expect(option("entity", "create", "--prop")).toContain("KEY=VALUE, VALUE parsed as JSON");

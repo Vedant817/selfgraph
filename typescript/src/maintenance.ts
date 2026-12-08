@@ -1,5 +1,16 @@
 import { ConflictError, ValidationError } from "./errors.js";
-import { decisionId, evidenceId, normalizeRelType, preferenceId, profileId, relationId, slug } from "./ids.js";
+import {
+  canonicalEntityId,
+  decisionId,
+  evidenceId,
+  mergeEntryId,
+  normalizeRelType,
+  preferenceId,
+  profileId,
+  relationId,
+  slug,
+} from "./ids.js";
+import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, pyRepr } from "./internal/py.js";
 import { epochMicros, fromIso, toIso } from "./internal/time.js";
 import {
@@ -7,6 +18,7 @@ import {
   L_ENTITY,
   L_EVIDENCE,
   L_MERGE,
+  L_MERGE_ENTRY,
   L_PROFILE,
   L_SOURCE,
   L_TRACE,
@@ -27,6 +39,7 @@ import type {
   ReadinessCounts,
   Relation,
   RenameTypeResult,
+  RetypeResult,
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
@@ -511,7 +524,7 @@ export async function moveRelations(
 /**
  * Give every entity of one type a new type and id, and move everything that references it to the new id.
  *
- * An entity keeps the name part of its id under the new type's prefix. Its relations keep every version, and a relation, preference, or decision id derived from it is derived again. Evidence, profiles, decision steps, and the survivor of merge records follow. Nothing is written when a new id is already stored.
+ * An entity keeps the name part of its id under the new type's prefix. Its relations keep every version, and a relation, preference, or decision id derived from it is derived again. Evidence, profiles, decision steps, and the survivor and rewrites of merge records follow. Nothing is written when a new id is already stored.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -529,6 +542,59 @@ export async function renameEntityType(
 ): Promise<RenameTypeResult> {
   const key = ops.entityTypeKey(old);
   const entities = (await scanEntities(runner, ns)).filter((e) => ops.entityTypeKey(e.type) === key);
+  return retype(runner, ns, entities, ops.cleanText(old), type, apply);
+}
+
+/**
+ * Give one entity a new type and id, and move everything that references it to the new id, as a rename does.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eid (string): the entity id.
+ * @param type (string): the new type, already validated.
+ * @return (RetypeResult): the entity under its new id, its old id and type, and what moved.
+ */
+export async function retypeEntity(
+  runner: GraphPrimitives,
+  ns: string,
+  eid: string,
+  type: string,
+): Promise<RetypeResult> {
+  const id = canonicalEntityId(eid);
+  const entity = await ops.getEntity(runner, ns, id);
+  if (entity === null) throw await ops.missingEntity(runner, ns, id);
+  const moved = await retype(runner, ns, [entity], entity.type, type, true);
+  const nid = `${slug(type)}:${id.slice(id.indexOf(":") + 1)}`;
+  return {
+    entity: (await ops.getEntity(runner, ns, nid))!,
+    old_id: id,
+    old_type: entity.type,
+    relations: moved.relations,
+    preferences: moved.preferences,
+    decisions: moved.decisions,
+    warnings: [],
+  };
+}
+
+/**
+ * Give some entities a new type and id, and move everything that references them to the new ids.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param entities (Entity[]): the entities that change type.
+ * @param old (string): the type reported as renamed.
+ * @param type (string): the new type, already validated.
+ * @param apply (boolean): write the change; false only plans it.
+ * @return (RenameTypeResult): what moves, and the new ids already stored; throws ConflictError on apply when any is.
+ */
+async function retype(
+  runner: GraphPrimitives,
+  ns: string,
+  entities: Entity[],
+  old: string,
+  type: string,
+  apply: boolean,
+): Promise<RenameTypeResult> {
   await ops.lockNodes(runner, ns, L_ENTITY, apply ? entities.map((e) => e.id) : []);
   const renamed = entities.map((e) => [e.id, `${slug(type)}:${e.id.slice(e.id.indexOf(":") + 1)}`] as const);
   for (const [, nid] of renamed) ops.requireIdSize("entity", nid);
@@ -568,7 +634,7 @@ export async function renameEntityType(
   ]);
   const result: RenameTypeResult = {
     dry_run: !apply,
-    old: ops.cleanText(old),
+    old,
     new: type,
     entities: entities.length,
     relations: rids.size,
@@ -608,12 +674,14 @@ export async function renameEntityType(
   });
   for (const pid of pids.keys()) await runner.deleteEdges(ns, pid);
   await runner.createEdges(ns, L_PROFILE, L_ENTITY, links);
+  const dids = new Map<string, string>();
   for (const d of await ops.getTraces(runner, ns, [...tids].sort(comparePy))) {
     const derived = d.id === decisionId(d.actor_entity, d.title);
+    dids.set(d.id, derived ? decisionId(swap(d.actor_entity), d.title) : d.id);
     await ops.deleteTraceQuietly(runner, ns, d.id);
     await ops.upsertTrace(runner, ns, {
       ...d,
-      tid: derived ? decisionId(swap(d.actor_entity), d.title) : d.id,
+      tid: dids.get(d.id)!,
       step_rel_ids: d.steps.map((s) => rids.get(s.relation_id) ?? s.relation_id),
       actor_entity: swap(d.actor_entity),
       outcome_entity: swap(d.outcome_entity),
@@ -626,9 +694,73 @@ export async function renameEntityType(
     L_MERGE,
     merges.map((m) => [m.id as string, { ...m, survivor_id: swap(m.survivor_id as string) }]),
   );
+  await moveMergeRewrites(runner, ns, moved, { relation: rids, preference: pids, decision: dids });
   await runner.deleteNodes(ns, L_PROFILE, profiles);
   await ops.deleteEntityNodes(runner, ns, eids);
   return result;
+}
+
+/**
+ * A merge rewrite pointed at the new ids of what a retype moved: its object, and what that object references.
+ *
+ * The original keeps its entity ids, which unmerge reads back through the rewritten ones once they are gone.
+ *
+ * @param rw (JsonObject): the rewrite as stored.
+ * @param ents (ReadonlyMap<string, string>): each entity id that changes to its new id.
+ * @param idsByKind (Record<string, ReadonlyMap<string, string>>): each moved relation, preference, and decision id by kind.
+ * @return (JsonObject): the rewrite at its new ids.
+ */
+function movedRewrite(
+  rw: JsonObject,
+  ents: ReadonlyMap<string, string>,
+  idsByKind: Record<string, ReadonlyMap<string, string>>,
+): JsonObject {
+  const rids = idsByKind.relation!;
+  const own = idsByKind[rw.kind as string]!;
+  const at = (m: ReadonlyMap<string, string>, v: JsonValue | undefined): JsonValue =>
+    typeof v === "string" ? (m.get(v) ?? v) : (v ?? null);
+  const out: JsonObject = Object.fromEntries(
+    Object.entries(rw.rewritten as JsonObject).map(([k, v]) => [k, k.endsWith("_entity") ? at(ents, v) : v]),
+  );
+  out.id = at(own, out.id);
+  if ("alternative_entities" in out)
+    out.alternative_entities = (out.alternative_entities as string[]).map((a) => at(ents, a));
+  let original = rw.original as JsonObject;
+  if ("steps" in out) {
+    out.steps = (out.steps as string[]).map((s) => at(rids, s));
+    original = { ...original, steps: ((original.steps ?? []) as string[]).map((s) => at(rids, s)) };
+  }
+  return { ...rw, id: at(own, rw.id), original, rewritten: out };
+}
+
+/**
+ * Point the rewrites of every live merge at the new ids of what a retype moved, so an unmerge undoes them there.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param ents (ReadonlyMap<string, string>): each entity id that changes to its new id.
+ * @param idsByKind (Record<string, ReadonlyMap<string, string>>): each moved relation, preference, and decision id by kind.
+ * @return (Promise<void>): nothing.
+ */
+async function moveMergeRewrites(
+  runner: GraphPrimitives,
+  ns: string,
+  ents: ReadonlyMap<string, string>,
+  idsByKind: Record<string, ReadonlyMap<string, string>>,
+): Promise<void> {
+  const wanted = (await scanLiveMerges(runner, ns)).flatMap((m) =>
+    Array.from({ length: Number(m.rewrite_entries ?? 0) || 0 }, (_, seq) =>
+      mergeEntryId(m.id as string, "rewrite", seq),
+    ),
+  );
+  const rows: NodeRow[] = [];
+  for (const row of (await ops.nodesById(runner, ns, L_MERGE_ENTRY, wanted)).values()) {
+    const rw = loads<JsonObject>(row.value_json, {});
+    const moved = movedRewrite(rw, ents, idsByKind);
+    if (!deepEqual(moved, rw)) rows.push([row.id as string, { ...row, value_json: dumps(moved) }]);
+  }
+  ops.precheckNodes(runner, ns, L_MERGE_ENTRY, rows);
+  if (rows.length) await runner.upsertNodes(ns, L_MERGE_ENTRY, rows);
 }
 
 /**

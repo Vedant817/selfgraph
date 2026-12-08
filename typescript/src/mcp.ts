@@ -665,10 +665,19 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.entities.unmerge(a.merge_id),
   }),
   tool({
+    name: "retype_entity",
+    description:
+      "Give one entity a new type and the id type:<name part>: its relations move with every version, and its " +
+      "evidence, preferences, and decisions follow. Returns the entity, old_id, and old_type; retype_entity with the " +
+      "new id and old_type undoes it.",
+    input: { id: str, type: str },
+    run: (g, a) => g.entities.retype(a.id, a.type),
+  }),
+  tool({
     name: "update_entity",
     description:
       "Update an entity. aliases/properties/external_ids merge in; remove_aliases/remove_properties drop keys. " +
-      "type can change only its case or spacing (the type is part of the id).",
+      "type can change only its case or spacing (the type is part of the id); use retype_entity for a new type.",
     input: {
       id: str,
       name: optStr,
