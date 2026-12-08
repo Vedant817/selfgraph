@@ -5,6 +5,8 @@ import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.
 import { parseIso, toIso } from "./internal/time.js";
 
 const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
+// biome-ignore lint/suspicious/noControlCharactersInRegex: ids and quotes must not hold control characters
+const CONTROL = /[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u;
 
 export const MAX_JSON_DEPTH = 64;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -47,11 +49,7 @@ export function isUnstorable(text: string): boolean {
  * @return (boolean): true when a control or surrogate character is present.
  */
 export function hasControl(text: string): boolean {
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || (cp >= 0xd800 && cp <= 0xdfff)) return true;
-  }
-  return false;
+  return CONTROL.test(text);
 }
 
 /**

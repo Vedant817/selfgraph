@@ -31,6 +31,10 @@ __all__ = [
     "require_identifier",
 ]
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
 
 def _has_surrogate(text: str) -> bool:
     """Report whether text contains a lone surrogate code point, which cannot be UTF-8 encoded.
@@ -38,7 +42,7 @@ def _has_surrogate(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a surrogate character is present.
     """
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return _SURROGATE.search(text) is not None
 
 
 def _unstorable(text: str) -> bool:
@@ -47,7 +51,7 @@ def _unstorable(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a NUL or surrogate character is present.
     """
-    return "\x00" in text or _has_surrogate(text)
+    return _UNSTORABLE.search(text) is not None
 
 
 def _has_control(text: str) -> bool:
@@ -56,7 +60,7 @@ def _has_control(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a control or surrogate character is present.
     """
-    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return _CONTROL.search(text) is not None
 
 
 def _is_blank(value: str) -> bool:
