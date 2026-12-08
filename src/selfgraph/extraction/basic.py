@@ -30,7 +30,7 @@ _TYPE_MAP = {
     "LANGUAGE": "Language",
 }
 _WORD = rf"[{WORD_CLASS}&.'\-{MARK_CLASS}]"
-_NAME = rf"[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
+_NAME = rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}.])\.)?[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
 _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
 _CAP = re.compile(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
 _CASELESS = re.compile(CASELESS_LETTER)
@@ -110,12 +110,12 @@ def _spacy_extract(nlp, text: str):
 
 
 def _clean(name: str) -> str:
-    """Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+    """Collapse the whitespace in a matched name and strip the sentence punctuation after it, keeping a leading dot.
 
     @param name (str): the matched text.
     @return (str): the cleaned name.
     """
-    return " ".join(name.split()).strip(".,;:!?")
+    return " ".join(name.split()).rstrip(".,;:!?")
 
 
 def _regex_extract(text: str):

@@ -67,6 +67,20 @@ it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart", 
   expect(entityId("Language", ".NET")).toBe(entityId("Language", "Dot NET"));
 });
 
+it("does not read a word after a leading dot as a legal suffix", () => {
+  expect(
+    [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"].map((n) => entityId("Company", n)),
+  ).toEqual([
+    "company:dot-co",
+    "company:dot-ltd",
+    "company:dot-net",
+    "company:dot-co",
+    "company:acme-dot-co",
+    "company:acme",
+    "company:dot",
+  ]);
+});
+
 it("keeps the ids of names with inner or bare dots", () => {
   expect(
     ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "..."].map((n) => entityId("Thing", n)),

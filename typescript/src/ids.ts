@@ -162,10 +162,17 @@ export function spellSymbols(text: string): string {
  *
  * @param type (string): the entity type, which scopes suffix and article stripping.
  * @param rawName (string): the raw entity name.
- * @return (string): the canonical hyphenated form.
+ * @return (string): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it, so suffix stripping keeps .Co as dot-co.
  */
 export function canonicalName(type: string, rawName: string): string {
-  let words = pySplit(spellSymbols(normalizeText(lower(pyStrip(rawName.replace(FORMAT, ""))))).replace(PUNCT, " "));
+  let words: string[] = [];
+  normalizeText(lower(pyStrip(rawName.replace(FORMAT, ""))))
+    .split(LEADING_DOT)
+    .forEach((part, i) => {
+      const partWords = pySplit(spellSymbols(part).replace(PUNCT, " "));
+      if (i > 0 && partWords.length > 0) partWords[0] = `${DOT_WORD.trim()}-${partWords[0]}`;
+      words.push(...partWords);
+    });
   if (isOrgType(type)) {
     if (words.length > 0 && words[0] === "the") words = words.slice(1);
     while (words.length > 1 && ENTITY_SUFFIXES.has(words[words.length - 1]!)) words = words.slice(0, -1);

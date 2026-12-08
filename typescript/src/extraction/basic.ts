@@ -2,7 +2,7 @@ import UPPERCASE from "@unicode/unicode-15.0.0/Binary_Property/Uppercase/code-po
 import { LLM_HINT } from "../errors.js";
 import { log } from "../internal/log.js";
 import { MARK_CLASS } from "../internal/marks.js";
-import { PY_WS_CLASS, pySplit, pySplitLines, pyStrip } from "../internal/py.js";
+import { PY_WS_CLASS, pySplit, pySplitLines } from "../internal/py.js";
 import { CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, lower, WORD_CLASS } from "../internal/unicode.js";
 import { type InsertWarning, insertWarning, type ParsedDocument, type ParsedExtraction } from "../models.js";
 import type { Extractor } from "../protocols.js";
@@ -10,7 +10,7 @@ import { assembleExtraction, FALLBACK_TYPE, type RawEntity, type RawRelation, Wa
 
 const WORD = `[${WORD_CLASS}${MARK_CLASS}&.'\\-]`;
 const UPPER = `[${UPPERCASE.map((cp) => `\\u{${cp.toString(16)}}`).join("")}]`;
-const NAME = `${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
+const NAME = `(?:(?<![${WORD_CLASS}${MARK_CLASS}.])\\.)?${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
 const NUMBER = `[${DECIMAL_CLASS}]${WORD}*`;
 const CAP = new RegExp(`(${NAME}(?:[${PY_WS_CLASS}]+${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`, "gu");
 const CASELESS = new RegExp(CASELESS_LETTER, "u");
@@ -21,13 +21,15 @@ const STOPNAMES = new Set(
 );
 
 /**
- * Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+ * Collapse the whitespace in a matched name and strip the sentence punctuation after it, keeping a leading dot.
  *
  * @param name (string): the matched text.
  * @return (string): the cleaned name.
  */
 function clean(name: string): string {
-  return pyStrip(pySplit(name).join(" "), ".,;:!?");
+  return pySplit(name)
+    .join(" ")
+    .replace(/[.,;:!?]+$/u, "");
 }
 
 /**

@@ -386,9 +386,15 @@ def _canonical_name(type: str, name: str) -> str:
 
     @param type (str): the entity type, which scopes suffix and article stripping.
     @param name (str): the raw entity name.
-    @return (str): the canonical hyphenated form.
+    @return (str): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it,
+        so suffix stripping keeps .Co as dot-co.
     """
-    words = _PUNCT.sub(" ", _spell_symbols(normalize_text(lower(_FORMAT.sub("", name).strip())))).split()
+    words: list[str] = []
+    for i, part in enumerate(_LEADING_DOT.split(normalize_text(lower(_FORMAT.sub("", name).strip())))):
+        part_words = _PUNCT.sub(" ", _spell_symbols(part)).split()
+        if i and part_words:
+            part_words[0] = f"{_DOT_WORD.strip()}-{part_words[0]}"
+        words.extend(part_words)
     if _is_org_type(type):
         if words and words[0] == "the":
             words = words[1:]

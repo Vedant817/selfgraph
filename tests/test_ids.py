@@ -167,6 +167,19 @@ def test_leading_dot_stays_in_derived_ids():
     assert ids.entity_id("Language", ".NET") == ids.entity_id("Language", "Dot NET")
 
 
+def test_leading_dot_word_is_not_a_legal_suffix():
+    names = [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"]
+    assert [ids.entity_id("Company", name) for name in names] == [
+        "company:dot-co",
+        "company:dot-ltd",
+        "company:dot-net",
+        "company:dot-co",
+        "company:acme-dot-co",
+        "company:acme",
+        "company:dot",
+    ]
+
+
 def test_inner_and_bare_dots_keep_their_ids():
     names = ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "..."]
     assert [ids.entity_id("Thing", name) for name in names] == [

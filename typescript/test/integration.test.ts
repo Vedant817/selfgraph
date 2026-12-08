@@ -1303,6 +1303,8 @@ function suite(spec: StoreSpec) {
       ["Windows 10 replaced Windows 7.", ["thing:windows-10", "thing:windows-7"]],
       ["Python 3.12 came before Python 3.13.", ["thing:python-3-12", "thing:python-3-13"]],
       ["Syme made F# and Hejlsberg made C#.", ["thing:syme", "thing:f-sharp", "thing:hejlsberg", "thing:c-sharp"]],
+      ["Ann uses .NET. Zed uses NET.", ["thing:ann", "thing:dot-net", "thing:zed", "thing:net"]],
+      ["Microsoft .NET and ASP.NET ship.", ["thing:microsoft-dot-net", "thing:asp-net"]],
       [
         "C++20 replaced C++17. Ritchie made C.",
         ["thing:c-plus-plus-20", "thing:c-plus-plus-17", "thing:ritchie", "thing:c"],
