@@ -1661,16 +1661,33 @@ interface HttpTransport {
   close(): Promise<void>;
 }
 
+export interface SessionLimits {
+  idleMs: number;
+  maxSessions: number;
+}
+
+const SESSION_LIMITS: SessionLimits = { idleMs: 30 * 60 * 1000, maxSessions: 10_000 };
+
+interface HttpSession {
+  id: string;
+  server: McpServerLike;
+  transport: HttpTransport;
+  busy: number;
+  timer?: NodeJS.Timeout;
+}
+
 /**
  * Configure the backend and serve the tools over streamable HTTP at /mcp, one MCP session per client.
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
  * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send.
+ * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
  */
 export async function runHttp(
   value: GraphSettings | null = null,
   options: HttpOptions = {},
+  limits: SessionLimits = SESSION_LIMITS,
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
   const { host, port, token } = httpOptions(options);
@@ -1686,9 +1703,29 @@ export async function runHttp(
   );
   await configure(checked);
   const loopback = isLoopback(host);
-  const sessions = new Map<string, HttpTransport>();
+  const sessions = new Map<string, HttpSession>();
+  let opening = 0;
   const send = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) =>
     res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+  const rpcError = (res: ServerResponse, status: number, code: number, message: string) =>
+    send(res, status, { jsonrpc: "2.0", id: null, error: { code, message } });
+  const forget = (session: HttpSession) => {
+    clearTimeout(session.timer);
+    if (sessions.get(session.id) === session) sessions.delete(session.id);
+  };
+  const expire = (session: HttpSession) => {
+    forget(session);
+    return session.server.close().catch(() => undefined);
+  };
+  const hold = (session: HttpSession, res: ServerResponse) => {
+    clearTimeout(session.timer);
+    session.busy += 1;
+    res.once("close", () => {
+      session.busy -= 1;
+      if (session.busy === 0 && sessions.get(session.id) === session)
+        session.timer = setTimeout(() => void expire(session), limits.idleMs).unref();
+    });
+  };
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const refusal = httpRefusal(req.headers, loopback, token);
     if (refusal !== null) {
@@ -1698,18 +1735,34 @@ export async function runHttp(
     if (new URL(req.url ?? "/", "http://localhost").pathname !== "/mcp")
       return res.writeHead(404, { "content-type": "text/plain" }).end("Not Found");
     const id = req.headers["mcp-session-id"];
-    const transport = typeof id === "string" ? sessions.get(id) : undefined;
-    if (transport !== undefined) return transport.handleRequest(req, res);
-    if (id !== undefined)
-      return send(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null });
-    const fresh = new StreamableHTTPServerTransport({
-      sessionIdGenerator: randomUUID,
-      onsessioninitialized: (sid) => sessions.set(sid, fresh),
-    });
-    fresh.onclose = () => sessions.delete(fresh.sessionId ?? "");
-    await (await buildServer()).connect(fresh);
-    await fresh.handleRequest(req, res);
-    if (fresh.sessionId === undefined) await fresh.close();
+    const session = typeof id === "string" ? sessions.get(id) : undefined;
+    if (session !== undefined) {
+      hold(session, res);
+      return session.transport.handleRequest(req, res);
+    }
+    if (id !== undefined) return rpcError(res, 404, -32600, "Session not found");
+    if (sessions.size + opening >= limits.maxSessions) return rpcError(res, 503, -32603, "Too many open sessions");
+    opening += 1;
+    try {
+      const server = await buildServer();
+      const fresh = new StreamableHTTPServerTransport({
+        sessionIdGenerator: randomUUID,
+        onsessioninitialized: (sid) => {
+          const opened: HttpSession = { id: sid, server, transport: fresh, busy: 0 };
+          sessions.set(sid, opened);
+          hold(opened, res);
+        },
+      });
+      fresh.onclose = () => {
+        const opened = sessions.get(fresh.sessionId ?? "");
+        if (opened?.server === server) forget(opened);
+      };
+      await server.connect(fresh);
+      await fresh.handleRequest(req, res);
+      if (fresh.sessionId === undefined) await server.close();
+    } finally {
+      opening -= 1;
+    }
   };
   const http = createServer((req, res) => {
     serve(req, res).catch(() => res.headersSent || send(res, 500, { error: "internal error" }));
@@ -1722,6 +1775,7 @@ export async function runHttp(
   return {
     url: `http://${shown}:${port}/mcp`,
     close: async () => {
+      await Promise.all([...sessions.values()].map(expire));
       http.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => resolve()));
       await close();

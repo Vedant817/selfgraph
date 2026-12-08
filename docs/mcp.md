@@ -144,6 +144,12 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
   stdio session does, and keeps its own [citation](#citations) numbering and
   evidence. All sessions share one graph, so `use_namespace` in one switches the
   namespace for every client; it clears only its own session's evidence.
+- **Session limits.** A session with no request in flight for 30 minutes is
+  closed, and at most 10,000 sessions are open at once, the defaults of the
+  Python `mcp` package. A request with an expired or unknown session id gets
+  `404` with JSON-RPC error `-32600` (`Session not found`), so the client opens a
+  new session. While 10,000 are open, a request that would open another gets
+  `503` with `-32603` (`Too many open sessions`); open sessions are unaffected.
 
 ## Instructions
 
