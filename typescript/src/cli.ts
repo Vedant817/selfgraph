@@ -2,13 +2,8 @@ import { mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "n
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  type Command,
-  CommanderError,
-  Option,
-  type OptionValues,
-  Command as Program,
-} from "@commander-js/extra-typings";
+import type { Command, OptionValues } from "@commander-js/extra-typings";
+import { Command as CommanderCommand, CommanderError, Option as CommanderOption } from "commander";
 import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
@@ -97,6 +92,10 @@ import { parseAuth } from "./stores/bolt.js";
 import { fromTables } from "./tables.js";
 import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { didYouMean, parseTime, suggestKey } from "./validate.js";
+
+const Program = CommanderCommand as typeof import("@commander-js/extra-typings").Command;
+type Option = import("@commander-js/extra-typings").Option;
+const Option = CommanderOption as typeof import("@commander-js/extra-typings").Option;
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
 const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";

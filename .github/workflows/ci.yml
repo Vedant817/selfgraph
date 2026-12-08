@@ -176,7 +176,7 @@ jobs:
       - if: matrix.shard == 1
         run: |
           mkdir /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null
-          npm install "$GITHUB_WORKSPACE"/typescript/hydradb-selfgraph-*.tgz
+          npm install --engine-strict "$GITHUB_WORKSPACE"/typescript/hydradb-selfgraph-*.tgz
           node -e "import('@hydradb/selfgraph').then((m) => console.log('esm', m.version))"
           node -e "console.log('cjs', require('@hydradb/selfgraph').version)"
 
