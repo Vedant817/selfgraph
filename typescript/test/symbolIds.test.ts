@@ -47,6 +47,43 @@ it("484 spells + and # inside and around names", () => {
   expect(entityId("Thing", "\uff0b")).toBe("thing:\uff0b");
 });
 
+it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart", () => {
+  expect(
+    [".NET", "NET", ".NET Core", "Microsoft .NET", "(.NET)", ".io", "io", "/.config", ".5", "\u200b.NET"].map((n) =>
+      entityId("Language", n),
+    ),
+  ).toEqual([
+    "language:dot-net",
+    "language:net",
+    "language:dot-net-core",
+    "language:microsoft-dot-net",
+    "language:dot-net",
+    "language:dot-io",
+    "language:io",
+    "language:dot-config",
+    "language:dot-5",
+    "language:dot-net",
+  ]);
+  expect(entityId("Language", ".NET")).toBe(entityId("Language", "Dot NET"));
+});
+
+it("keeps the ids of names with inner or bare dots", () => {
+  expect(
+    ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "..."].map((n) => entityId("Thing", n)),
+  ).toEqual([
+    "thing:asp-net",
+    "thing:node-js",
+    "thing:v1-2",
+    "thing:1-5",
+    "thing:foo_-net",
+    "thing:net",
+    "thing:net",
+    "thing:.",
+    "thing:...",
+  ]);
+  expect(entityId("Company", "Acme, Inc.")).toBe("company:acme");
+});
+
 it("484 keeps each relation on its own language through insert.facts", async () => {
   const g = graph();
   await g.insert.facts({

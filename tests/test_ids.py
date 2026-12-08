@@ -150,6 +150,39 @@ def test_plus_and_sharp_ids_ignore_spacing_and_case():
     assert ids.entity_id("Service", "Disney+") == ids.entity_id("Service", "Disney Plus")
 
 
+def test_leading_dot_stays_in_derived_ids():
+    names = [".NET", "NET", ".NET Core", "Microsoft .NET", "(.NET)", ".io", "io", "/.config", ".5", "\u200b.NET"]
+    assert [ids.entity_id("Language", name) for name in names] == [
+        "language:dot-net",
+        "language:net",
+        "language:dot-net-core",
+        "language:microsoft-dot-net",
+        "language:dot-net",
+        "language:dot-io",
+        "language:io",
+        "language:dot-config",
+        "language:dot-5",
+        "language:dot-net",
+    ]
+    assert ids.entity_id("Language", ".NET") == ids.entity_id("Language", "Dot NET")
+
+
+def test_inner_and_bare_dots_keep_their_ids():
+    names = ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "..."]
+    assert [ids.entity_id("Thing", name) for name in names] == [
+        "thing:asp-net",
+        "thing:node-js",
+        "thing:v1-2",
+        "thing:1-5",
+        "thing:foo_-net",
+        "thing:net",
+        "thing:net",
+        "thing:.",
+        "thing:...",
+    ]
+    assert ids.entity_id("Company", "Acme, Inc.") == "company:acme"
+
+
 def test_plus_and_sharp_inside_and_around_names():
     assert ids.entity_id("Thing", "A+B") == "thing:a-plus-b"
     assert ids.entity_id("Thing", "a#b") == "thing:a-sharp-b"

@@ -224,6 +224,16 @@ def test_484_fuzzy_keeps_plus_and_sharp_names_apart():
     assert _ids(g) == ["language:c", "language:c-plus-plus", "language:c-sharp"]
 
 
+def test_fuzzy_keeps_leading_dot_names_apart():
+    assert name_similarity(".NET", "NET") < 0.92
+    assert distinct_names(".NET", "NET")
+    assert not distinct_names(".NET", "Dot NET")
+    g = fresh_graph("res", resolver="fuzzy")
+    res = run(g.insert.facts({"entities": [{"type": "Language", "name": n} for n in (".NET", "NET")]}))
+    assert res.merges == []
+    assert _ids(g) == ["language:dot-net", "language:net"]
+
+
 def test_within_batch_needs_fuzzy():
     batch = {
         "entities": [IBM_SEED, {"type": "Company", "name": "Big Blue", "external_ids": {"ticker": "IBM"}}],

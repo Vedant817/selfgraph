@@ -2767,13 +2767,13 @@ async def canonical_fact_ids(graph):
 
 
 async def symbol_entity_ids(graph):
-    """Insert entities whose names differ only by a plus or a number sign and read back where each relation landed.
+    """Insert entities whose names differ only by a plus, a number sign, or a leading dot, and read back the relations.
 
     @param graph (SelfGraph): the graph whose store hosts the isolated case.
     @return (dict): the derived ids, the stored entities, and the endpoint of each relation.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_symbol_entity_ids")
-    names = ["C++", "C#", "C", "F#", "Disney+", "Disney", "A+B", "#1", "+", "C plus plus"]
+    names = ["C++", "C#", "C", "F#", "Disney+", "Disney", "A+B", "#1", "+", "C plus plus", ".NET", "NET", "ASP.NET"]
     await g.insert.facts(
         {
             "entities": [{"type": "Person", "name": "Ann"}, {"type": "Person", "name": "Bob"}]

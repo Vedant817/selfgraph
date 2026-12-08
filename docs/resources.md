@@ -99,6 +99,8 @@ A derived entity id slugs both the type and name:
   `i` and a combining dot that can land out of order;
 - whitespace runs turned into one hyphen;
 - `+` and `#` spelled out as the words `plus` and `sharp`;
+- a dot that starts a word, before a letter or a digit, spelled out as the word
+  `dot`;
 - other punctuation, symbols, and emoji dropped from the name. Combining marks,
   such as the vowel signs of Devanagari or Thai, are part of the word and stay.
 
@@ -106,13 +108,21 @@ So `Acme` and `ACME` share an id, `Bob 😀` and `Bob` both become `person:bob`,
 type `Per son` gives `per-son:bob`, and `राम` and `रीमा` stay apart as
 `person:राम` and `person:रीमा`. `C++`, `C#`, and `C` give `language:c-plus-plus`,
 `language:c-sharp`, and `language:c`, and `Disney+` gives `service:disney-plus`,
-so `C++` and `C plus plus` share an id. A name with nothing else left keeps its
-symbols (`person:😀`).
+so `C++` and `C plus plus` share an id. `.NET` gives `language:dot-net` and `NET`
+gives `language:net`. A dot inside a word is dropped as before, so `ASP.NET`
+gives `language:asp-net` and `Node.js` gives `language:node-js`. A name with
+nothing else left keeps its symbols (`person:😀`).
 
 A graph written before `+` and `#` were spelled out holds `C++` under
 `language:c`, and keeps that id. `entities.get(entity_id("Language", "C++"))` now
 looks for `language:c-plus-plus` and finds nothing, while an insert still lands on
 the old entity by name in every mode but `exact`.
+
+In the same way, a graph written before a word-leading dot was spelled out holds
+`.NET` under `language:net`, and keeps that id.
+`entities.get(entity_id("Language", ".NET"))` now looks for `language:dot-net`
+and finds nothing, while an insert still lands on the old entity by name in every
+mode but `exact`.
 
 Both SDKs take what counts as a letter, a digit, or a combining mark, and the
 lowercase, uppercase, and case-folding mappings, from fixed tables of Unicode

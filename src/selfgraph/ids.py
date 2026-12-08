@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import WORD_CLASS, lower, upper
+from ._unicode import ALNUM_CLASS, WORD_CLASS, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -256,6 +256,8 @@ _FORMAT = re.compile(f"[{FORMAT_CLASS}]")
 _PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}]+")
 _NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
+_LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}])\.(?=[{ALNUM_CLASS}])")
+_DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_LETTER = re.compile(r"(?<=[0-9])(?=[A-Z])")
 _ENTITY_SUFFIXES = frozenset(
@@ -368,11 +370,12 @@ def _is_org_type(type: str) -> bool:
 
 
 def _spell_symbols(text: str) -> str:
-    """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names.
+    """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
 
     @param text (str): the text to spell out.
-    @return (str): the text with each of those symbols replaced by its word, set apart by spaces.
+    @return (str): the text with + and #, and a dot that starts a word, replaced by a word set apart by spaces.
     """
+    text = _LEADING_DOT.sub(_DOT_WORD, text)
     for symbol, word in _SYMBOL_WORDS:
         text = text.replace(symbol, word)
     return text

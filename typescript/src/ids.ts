@@ -4,7 +4,7 @@ import { bytesToHex, concatBytes } from "@noble/hashes/utils.js";
 import { ValidationError } from "./errors.js";
 import { FORMAT_CLASS, MARK_CLASS } from "./internal/marks.js";
 import { cpLen, PY_WS_CLASS, pyCollapseWs, pyRepr, pySplit, pyStrip, utf8 } from "./internal/py.js";
-import { lower, upper, WORD_CLASS } from "./internal/unicode.js";
+import { ALNUM_CLASS, lower, upper, WORD_CLASS } from "./internal/unicode.js";
 import type { Evidence } from "./models.js";
 import { requireStr } from "./validate.js";
 
@@ -32,6 +32,8 @@ export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
 ];
+const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}])\\.(?=[${ALNUM_CLASS}])`, "gu");
+export const DOT_WORD = " dot ";
 const CAMEL = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
 const DIGIT_LETTER = /(?<=[0-9])(?=[A-Z])/g;
 const ENTITY_SUFFIXES = new Set([
@@ -143,13 +145,16 @@ export function isOrgType(type: string): boolean {
 }
 
 /**
- * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names.
+ * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
  *
  * @param text (string): the text to spell out.
- * @return (string): the text with each of those symbols replaced by its word, set apart by spaces.
+ * @return (string): the text with + and #, and a dot that starts a word, replaced by a word set apart by spaces.
  */
 export function spellSymbols(text: string): string {
-  return SYMBOL_WORDS.reduce((out, [symbol, word]) => out.replaceAll(symbol, word), text);
+  return SYMBOL_WORDS.reduce(
+    (out, [symbol, word]) => out.replaceAll(symbol, word),
+    text.replace(LEADING_DOT, DOT_WORD),
+  );
 }
 
 /**
@@ -179,7 +184,7 @@ export function rejectTypeColon(type: string): void {
 }
 
 /**
- * Derive an entity id "<type>:<canonical-name>", dropping punctuation but spelling out + and #, keeping combining marks, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
+ * Derive an entity id "<type>:<canonical-name>", dropping punctuation but spelling out + and # and a dot that starts a word, keeping combining marks, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
  *
  * @param type (string): the entity type.
  * @param name (string): the entity name.

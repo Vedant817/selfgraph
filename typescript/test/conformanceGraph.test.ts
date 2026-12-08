@@ -60,6 +60,9 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
             "language:sharp-1",
             "language:plus",
             "language:c-plus-plus",
+            "language:dot-net",
+            "language:net",
+            "language:asp-net",
           ]);
         }
         if (store === "kuzu") {
