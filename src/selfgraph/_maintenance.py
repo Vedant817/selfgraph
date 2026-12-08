@@ -250,7 +250,7 @@ async def prune_entities(
         for row in await _ops._nodes_where(runner, ns, L_MERGE, side, doomed)
         if row.get("reverted_at") is None
     }
-    counts = await _ops.delete_entities(runner, ns, doomed, caps)
+    counts = await _ops.delete_entities(runner, ns, doomed, caps, "prune")
     return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges))
 
 
@@ -289,7 +289,7 @@ async def prune_relations(
             certified.append(rid)
             continue
         doomed.append(rid)
-    counts = await _ops.delete_relations(runner, ns, doomed, caps)
+    counts = await _ops.delete_relations(runner, ns, doomed, caps, "prune")
     return PruneBatch(counts, [], doomed, certified, [])
 
 
@@ -389,6 +389,7 @@ async def merge_relations(
         counts["deleted_relation_versions"] += versions_lost[rid]
         await _ops._delete_evidence(runner, ns, rid)
     await _ops.repoint_retired(runner, ns, gone, dict.fromkeys(found, survivor))
+    await _ops.bury(runner, ns, "dedupe", [], gone)
     group = DedupeGroup(
         from_entity=ends[0],
         type=ends[1],

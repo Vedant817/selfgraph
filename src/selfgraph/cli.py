@@ -394,6 +394,10 @@ async def _diff(graph, args):
     lines += [f"+ merge {m.id}: {m.absorbed_id} into {m.survivor_id}" for m in result.entities_merged]
     lines += [f"- merge {m.id}: {m.absorbed_id} out of {m.survivor_id}" for m in result.entities_unmerged]
     lines += [f"+ source {v.source_id} version {v.id}" for v in result.source_versions_added]
+    lines += [f"x entity {t.id} ({t.cause})" for t in result.entities_deleted]
+    lines += [
+        f"x relation {t.id} ({t.cause}): {t.from_entity} -[{t.type}]-> {t.to_entity}" for t in result.relations_deleted
+    ]
     lines.append(
         f"{len(result.entities_created)} entities created, {len(result.relations_added)} relations added, "
         f"{len(result.relations_revised)} revised, {len(result.relations_retired)} retired, "
@@ -401,7 +405,8 @@ async def _diff(graph, args):
         f"{len(result.preferences_added)} preferences added, {len(result.preferences_revised)} revised, "
         f"{len(result.decisions_created)} decisions created, {len(result.decisions_updated)} updated, "
         f"{len(result.entities_merged)} merges, {len(result.entities_unmerged)} unmerges, "
-        f"{len(result.source_versions_added)} source versions added"
+        f"{len(result.source_versions_added)} source versions added, "
+        f"{len(result.entities_deleted)} entities deleted, {len(result.relations_deleted)} relations deleted"
     )
     return _Text("\n".join(lines + more))
 

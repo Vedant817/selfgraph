@@ -18,6 +18,7 @@ const ID_PREFIXES = [
   "sv",
   "evidence",
   "entitymerge",
+  "tombstone",
 ] as const;
 
 export const RESERVED_ID_PREFIXES: ReadonlySet<string> = new Set(ID_PREFIXES);
@@ -387,6 +388,18 @@ export function entityMergeId(survivorId: string, absorbedId: string): string {
   requireStr("survivor_id", survivorId);
   requireStr("absorbed_id", absorbedId);
   return tagged("entitymerge", hashParts(survivorId, absorbedId));
+}
+
+/**
+ * The id of the record of one delete: a hash of the deleted kind and id and the time it was deleted.
+ *
+ * @param kind (string): "entity" or "relation".
+ * @param targetId (string): the deleted id.
+ * @param deletedAt (string): the delete time as stored ISO text.
+ * @return (string): the derived tombstone id.
+ */
+export function tombstoneId(kind: string, targetId: string, deletedAt: string): string {
+  return tagged("tombstone", hashParts(kind, targetId, deletedAt));
 }
 
 /**

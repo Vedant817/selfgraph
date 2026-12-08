@@ -71,6 +71,10 @@ await graph.entities.update("company:acme", name="Acme Inc")
 await graph.entities.delete("company:acme")
 ```
 
+A delete leaves a tombstone for the entity and for each relation it takes with
+it, and `relations.delete` one for the relation, so
+[`diff`](retrieval.md#changes-between-known-times) lists them as deleted.
+
 `entities.list(name=...)` is an exact, case-sensitive match on the current name.
 To find an entity from a variant, use `entities.get(entity_id(type, name))`. The
 `type` filter ignores case and, with a schema, follows aliases.

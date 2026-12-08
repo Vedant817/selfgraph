@@ -177,7 +177,7 @@ describe("built CLI against Kuzu", () => {
     const summary = cli(args);
     expect(summary.code).toBe(0);
     expect(summary.out).toContain("+ entity t:ann");
-    expect(summary.out).toContain("Deletes and entity edits are not visible.");
+    expect(summary.out).toContain("Entity edits are not visible.");
     expect(summary.out).toContain(`* certified relation ${rel.id} revision 1`);
     expect(summary.out).toContain(`+ preference ${pref.id} revision 1: t:ann tool -> t:anvil`);
     expect(summary.out).toContain(`+ decision ${decision.id}: Pick a tool`);
@@ -193,7 +193,7 @@ describe("built CLI against Kuzu", () => {
       relations_certified: [{ id: rel.id }],
       preferences_added: [{ id: pref.id }],
       decisions_created: [{ id: decision.id }],
-      limitations: ["Deletes and entity edits are not visible."],
+      limitations: ["Entity edits are not visible."],
     });
     const anvil = cli([...args, "--entity", "T:Anvil", "--json"]).out as Record<string, Array<{ id: string }>>;
     expect(anvil.entities_created!.map((e) => e.id)).toEqual(["t:anvil"]);
@@ -207,7 +207,7 @@ describe("built CLI against Kuzu", () => {
       "preference_added",
     ]);
     const lines = (cli([...args, "--entity", "t:anvil", "--timeline"]).out as string).trimEnd().split("\n");
-    expect(lines[1]).toBe("Note: Deletes and entity edits are not visible.");
+    expect(lines[1]).toBe("Note: Entity edits are not visible.");
     expect(lines.slice(2).map((line) => line.split(" ").slice(1).join(" "))).toEqual([
       "entity_created t:anvil",
       `relation_added ${rel.id} revision 1`,

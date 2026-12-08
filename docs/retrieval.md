@@ -581,9 +581,19 @@ read against one now, so `graph.diff("7d", "1d")` covers exactly six days.
 | `entities_merged` | `MergeRecord` | `created_at` |
 | `entities_unmerged` | `MergeRecord` | `reverted_at` |
 | `source_versions_added` | `SourceVersion` | `created_at` |
+| `entities_deleted` | `Tombstone` of an entity | `deleted_at` |
+| `relations_deleted` | `Tombstone` of a relation | `deleted_at` |
 
 A `SourceVersion` holds the stored `id`, `source_id`, `media_type`, `metadata`,
 `event_time`, and `created_at` of one version of a source.
+
+A `Tombstone` records one delete: the deleted `id`, its `kind` (`entity` or
+`relation`), its `type`, the `cause` (`delete`, `prune`, or `dedupe`), and
+`deleted_at`; a relation's also holds `from_entity` and `to_entity`. Every
+entity delete, relation delete, prune, and `dedupe_relations` writes one per
+deleted entity and relation, including the relations an entity delete takes with
+it. A deleted relation is listed once, not once per version. Tombstones are kept,
+so an id deleted, recreated, and deleted again has one per delete.
 
 ### One entity
 
@@ -594,7 +604,7 @@ empty lists rather than an error.
 
 | List | Kept when the entity is |
 |------|-------------------------|
-| `entities_created` | the entity |
+| `entities_created`, `entities_deleted` | the entity |
 | `relations_*` | `from_entity` or `to_entity` |
 | `preferences_*` | `subject_entity`, `value_entity`, or `about_entity` |
 | `decisions_*` | `actor_entity`, `outcome_entity`, an alternative, or an endpoint of a step |
@@ -618,7 +628,7 @@ for event in d.timeline():
 | Field | Holds |
 |-------|-------|
 | `at` | the known time that put the change in the window: the field in the table above, and for certifications the first `at` or `until` inside the window |
-| `change` | `entity_created`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, or `source_version_added` |
+| `change` | `entity_created`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, `source_version_added`, `entity_deleted`, or `relation_deleted` |
 | `record` | the record from the matching list, unchanged |
 
 Events are ordered by `at`, then by `change` in the order above, then id, then
@@ -658,13 +668,14 @@ still shows. A relation version certified by one verifier and then by another
 in the window is in both certification lists. A decision stores only its latest
 update time, so an update is listed only in the window that holds the latest one.
 Relation and preference lists are sorted by id and revision, retired relations by
-id and retirement time, and the others by id.
+id and retirement time, deleted entities and relations by id and `deleted_at`, and
+the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
-log. Deletes and entity edits are not visible. The result includes
-`limitations: ["Deletes and entity edits are not visible."]`. Deleted records
-and overwritten retirement history cannot be recovered.
-A delete-triggered restoration is visible as a new relation revision, but the
-deleted record and the deletion event are not.
+log. Entity edits are not visible. The result includes
+`limitations: ["Entity edits are not visible."]`. A delete is listed as a
+tombstone, but the deleted record and overwritten retirement history cannot be
+recovered. A delete-triggered restoration is visible as a new relation revision.
+Deleted preferences and decisions are not listed.
 Returned records reflect their stored values, not their historical values.
 TypeScript uses `await graph.diff(since, until, { entity })`. Both SDKs return the same fields.

@@ -520,7 +520,8 @@ selfgraph diff --since 2026-01-01T00:00:00Z --limit 100 --cursor CURSOR
 The default output lists one line per change: `+` for created entities, added
 relations, preferences, decisions, merges, and source versions; `~` for revised
 relations and preferences and updated decisions; `-` for retired relations (with
-`invalidated_by`) and undone merges; `*` for certified and uncertified relations.
+`invalidated_by`) and undone merges; `*` for certified and uncertified relations;
+`x` for deleted entities and relations, with the cause.
 A last line counts each list. `--json` returns the typed result as JSON.
 The known-time window is `(since, until]`; `until` defaults to now.
 `--entity ID` keeps only the changes that involve that entity
@@ -533,7 +534,7 @@ follow, a last line `Next cursor: CURSOR`; pass it as `--cursor` with the same
 `--since` and `--entity` for the next page ([pages](retrieval.md#pages)). With
 `--json` the result carries `next_cursor`; `--timeline --json` with `--limit` or
 `--cursor` prints `since`, `until`, `events`, `limitations`, and `next_cursor`.
-Deletes and entity edits are not visible. JSON includes this note in `limitations`.
+Entity edits are not visible. JSON includes this note in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 

@@ -1136,6 +1136,8 @@ function suite(spec: StoreSpec): void {
       const [newest, retired] = await g.relations.versions(ACME);
       expect([newest!.revision, newest!.is_current, newest!.invalidated_by]).toEqual([2, true, null]);
       expect([newest!.event_time, retired!.invalidated_by]).toEqual([at(2020), GLOBEX]);
+      const tombstone = (await g.diff("1900-01-01")).relations_deleted.find((t) => t.id === GLOBEX);
+      expect(tombstone!.deleted_at).toEqual(newest!.created_at);
       const valid = (await g.retrieve("Ann", { as_of: at(2024) })).subgraph.relations.map((r) => r.id);
       expect(valid).toEqual([ACME]);
       expect((await g.relations.delete(ACME)).restored_relations).toBe(0);

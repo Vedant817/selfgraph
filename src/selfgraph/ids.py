@@ -604,8 +604,30 @@ def entity_merge_id(survivor_id: str, absorbed_id: str) -> str:
     return f"entitymerge:{_hash(survivor_id, absorbed_id)}"
 
 
+def tombstone_id(kind: str, target_id: str, deleted_at: str) -> str:
+    """The id of the record of one delete: a hash of the deleted kind and id and the time it was deleted.
+
+    @param kind (str): "entity" or "relation".
+    @param target_id (str): the deleted id.
+    @param deleted_at (str): the delete time as stored ISO text.
+    @return (str): the derived tombstone id.
+    """
+    return f"tombstone:{_hash(kind, target_id, deleted_at)}"
+
+
 RESERVED_ID_PREFIXES = frozenset(
-    {"relation", "preference", "decision", "decisionstep", "profile", "source", "sv", "evidence", "entitymerge"}
+    {
+        "relation",
+        "preference",
+        "decision",
+        "decisionstep",
+        "profile",
+        "source",
+        "sv",
+        "evidence",
+        "entitymerge",
+        "tombstone",
+    }
 )
 
 

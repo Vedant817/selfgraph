@@ -22,6 +22,7 @@ from ._serde import (
     L_SOURCE,
     L_SOURCE_VERSION,
     L_STEP,
+    L_TOMBSTONE,
     L_TRACE,
     LABELS,
     PREFERENCE_EDGE_TYPES,
@@ -1988,8 +1989,46 @@ async def _delete_nodes_where(runner: Any, ns: str, label: str, key: str, values
         await runner.delete_nodes(ns, label, batch)
 
 
+async def bury(
+    runner: Any,
+    ns: str,
+    cause: str,
+    entities: Iterable[dict],
+    relations: Iterable[dict],
+    deleted_at: datetime | None = None,
+) -> None:
+    """Write a tombstone for each deleted entity and relation, so a diff reports the delete.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param cause (str): "delete", "prune", or "dedupe".
+    @param entities (Iterable[dict]): the deleted entity nodes.
+    @param relations (Iterable[dict]): one edge row of each deleted relation.
+    @param deleted_at (datetime | None): the delete time, shared with the restores it causes, or None for now.
+    @return (None): nothing.
+    """
+    at = to_iso(deleted_at or now())
+    rows = [{"kind": "entity", "target_id": e["id"], "type": e["type"]} for e in entities]
+    rows += [
+        {
+            "kind": "relation",
+            "target_id": e["props"]["id"],
+            "type": e["type"],
+            "from_entity": e["from_id"],
+            "to_entity": e["to_id"],
+        }
+        for e in relations
+    ]
+    nodes = []
+    for row in rows:
+        tid = _ids.tombstone_id(row["kind"], row["target_id"], at)
+        nodes.append((tid, {**row, "id": tid, "ns": ns, "cause": cause, "deleted_at": at}))
+    for batch in _batches(nodes):
+        await runner.upsert_nodes(ns, L_TOMBSTONE, batch)
+
+
 async def delete_entities(
-    runner: Any, ns: str, eids: list[str], caps: Mapping[str, RelationCap] | None = None
+    runner: Any, ns: str, eids: list[str], caps: Mapping[str, RelationCap] | None = None, cause: str = "delete"
 ) -> dict[str, int]:
     """Delete many entities and everything attached to them, reading and deleting in batches.
 
@@ -2007,10 +2046,12 @@ async def delete_entities(
     @param ns (str): namespace.
     @param eids (list[str]): canonical entity ids.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param cause (str): what the tombstones record as the cause, "delete" or "prune".
     @return (dict[str, int]): counts of what was removed and restored.
     """
     counts = dict(_NO_DELETES)
-    eids = list(await _nodes_by_id(runner, ns, L_ENTITY, _dedup_list(eids)))
+    stored = await _nodes_by_id(runner, ns, L_ENTITY, _dedup_list(eids))
+    eids = list(stored)
     if not eids:
         return counts
     doomed = set(eids)
@@ -2084,12 +2125,14 @@ async def delete_entities(
     newest: dict[str, dict] = {}
     for edge in versions:
         _keep_newest(newest, edge)
-    counts["restored_relations"] = await resettle_endpoints(runner, ns, newest.values(), caps, now())
+    at = now()
+    await bury(runner, ns, cause, stored.values(), newest.values(), at)
+    counts["restored_relations"] = await resettle_endpoints(runner, ns, newest.values(), caps, at)
     return counts
 
 
 async def delete_relations(
-    runner: Any, ns: str, rids: list[str], caps: Mapping[str, RelationCap] | None = None
+    runner: Any, ns: str, rids: list[str], caps: Mapping[str, RelationCap] | None = None, cause: str = "delete"
 ) -> dict[str, int]:
     """Delete many relations with every version, skipping ids that are not stored, reading and deleting in batches.
 
@@ -2101,6 +2144,7 @@ async def delete_relations(
     @param ns (str): namespace.
     @param rids (list[str]): relation ids.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param cause (str): what the tombstones record as the cause, "delete" or "prune".
     @return (dict[str, int]): counts of what was removed and restored.
     """
     counts = dict(_NO_DELETES)
@@ -2119,7 +2163,9 @@ async def delete_relations(
             counts["deleted_relation_versions"] += await delete_from(ns, batch, sources)
     await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", found)
     newest = [max(versions[rid], key=_revision) for rid in found]
-    counts["restored_relations"] = await resettle_endpoints(runner, ns, newest, caps, now())
+    at = now()
+    await bury(runner, ns, cause, [], newest, at)
+    counts["restored_relations"] = await resettle_endpoints(runner, ns, newest, caps, at)
     return counts
 
 
