@@ -13,6 +13,41 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  sandboxed-sync:
+    needs: typescript-build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ["20.19.0", "22"]
+    env:
+      SELFGRAPH_TEST_PREBUILT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: typescript-dist
+          path: typescript/dist
+      - run: python -m pip install . pytest
+      - run: npm ci --ignore-scripts
+        working-directory: typescript
+      - run: python -m pytest --confcutdir=tests tests/test_sync_path_race.py -q
+      - run: npx vitest run test/syncPathRace.test.ts --maxWorkers=1
+        working-directory: typescript
+      - run: node test/syncPathSmoke.mjs
+        working-directory: typescript
+      - run: npx vitest run test/install.test.ts -t "adds the native reader" --maxWorkers=1
+        working-directory: typescript
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -416,9 +451,12 @@ jobs:
 
   conformance:
     if: always()
-    needs: conformance-tests
+    needs: [conformance-tests, sandboxed-sync]
     runs-on: ubuntu-slim
     steps:
-      - run: test "$RESULT" = success
+      - run: |
+          test "$RESULT" = success
+          test "$SYNC_RESULT" = success
         env:
           RESULT: ${{ needs.conformance-tests.result }}
+          SYNC_RESULT: ${{ needs.sandboxed-sync.result }}

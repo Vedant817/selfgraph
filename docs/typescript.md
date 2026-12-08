@@ -20,6 +20,7 @@ optional feature is a peer package:
 
 | Package | Adds |
 |---------|------|
+| `koffi` | Sandboxed MCP folder reads on macOS and Windows. |
 | `kuzu` | The embedded Kuzu backend (a native addon). |
 | `falkordb` | The FalkorDB backend. |
 | `ai` (6 or newer) plus a provider such as `@ai-sdk/anthropic` | LLM text extraction. |

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
@@ -20,6 +20,7 @@ import { checkPrompts } from "./extraction/prompts.js";
 import type { SyncOptions } from "./insert.js";
 import { casefold } from "./internal/casefold.js";
 import { blankLexicalTokens } from "./internal/cypherGuard.js";
+import { descriptorPath, realPath } from "./internal/filePath.js";
 import { log } from "./internal/log.js";
 import { comparePy, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES } from "./labels.js";
@@ -166,8 +167,8 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
  * @return (string[]): the real paths; throws ValidationError when the working directory is the home or filesystem root, or a path leads outside it.
  */
 export function codeRoots(paths: readonly string[] | null | undefined, tool = "index_code"): string[] {
-  const base = realpathSync(process.cwd());
-  if (base === realpathSync(homedir()) || dirname(base) === base) {
+  const base = realPath(process.cwd());
+  if (base === realPath(homedir()) || dirname(base) === base) {
     throw new ValidationError(
       `${tool} reads only directories inside the server's working directory, which is the home or ` +
         "filesystem root here; start the server in the project directory",
@@ -180,7 +181,7 @@ export function codeRoots(paths: readonly string[] | null | undefined, tool = "i
     }
     let real = resolve(base, path);
     try {
-      real = realpathSync(real);
+      real = realPath(real);
     } catch {}
     if (real !== base && !real.startsWith(base + sep)) {
       throw new ValidationError(
@@ -268,21 +269,37 @@ export function scanFolder(folder: string, globs: RegExp[]): Map<string, string>
  * @param folder (string): the synced folder.
  * @param path (string): the file's relative path.
  * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
- * @return ([string | null, string | null]): the text, or null with the reason the file is skipped.
+ * @return (Promise<[string | null, string | null]>): the text, or null with the reason the file is skipped.
  */
-function sourceText(folder: string, path: string, inside: string | null): [string | null, string | null] {
-  if (inside !== null) {
-    let real = "";
-    try {
-      real = realpathSync(join(folder, path));
-    } catch {}
-    if (!real.startsWith(inside + sep)) return [null, "it leads outside the server's working directory"];
-  }
+async function sourceText(
+  folder: string,
+  path: string,
+  inside: string | null,
+): Promise<[string | null, string | null]> {
+  const openedPath = inside === null ? null : await descriptorPath.get();
   let data: Buffer;
+  let fd: number | undefined;
   try {
-    data = readFileSync(join(folder, path));
+    if (inside === null) data = readFileSync(join(folder, path));
+    else {
+      const resolved = realPath(join(folder, path));
+      const prefix = (process.platform === "win32" ? inside.toLowerCase() : inside).replace(/[\\/]+$/, "") + sep;
+      if (!(process.platform === "win32" ? resolved.toLowerCase() : resolved).startsWith(prefix))
+        return [null, "it leads outside the server's working directory"];
+      const flags =
+        constants.O_RDONLY |
+        (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+      fd = openSync(resolved, flags);
+      const opened = openedPath!(fd);
+      if (!(process.platform === "win32" ? opened.toLowerCase() : opened).startsWith(prefix))
+        return [null, "it leads outside the server's working directory"];
+      if (!fstatSync(fd).isFile()) return [null, "it cannot be read"];
+      data = readFileSync(fd);
+    }
   } catch {
     return [null, "it cannot be read"];
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
   let text: string;
   try {
@@ -317,7 +334,7 @@ export async function syncFiles(
   const sources: Record<string, string | null> = Object.create(null);
   const skipped: InsertWarning[] = [];
   for (const path of [...paths].sort(comparePy)) {
-    const [text, reason] = changed.has(path) ? sourceText(folder, path, inside) : [null, null];
+    const [text, reason] = changed.has(path) ? await sourceText(folder, path, inside) : [null, null];
     sources[path] = text;
     if (reason !== null) {
       skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });

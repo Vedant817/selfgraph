@@ -114,7 +114,8 @@
     "tree-sitter-scala": "0.24.0",
     "tree-sitter-solidity": "1.2.13",
     "tree-sitter-typescript": "0.23.2",
-    "web-tree-sitter": "0.25.10"
+    "web-tree-sitter": "0.25.10",
+    "koffi": "^3.4.1"
   },
   "peerDependenciesMeta": {
     "@ai-sdk/anthropic": {
@@ -209,6 +210,9 @@
     },
     "web-tree-sitter": {
       "optional": true
+    },
+    "koffi": {
+      "optional": true
     }
   },
   "devDependencies": {
@@ -251,7 +255,8 @@
     "tsup": "^9.0.0",
     "typescript": "~5.9.3",
     "vitest": "^5.1.0",
-    "web-tree-sitter": "0.25.10"
+    "web-tree-sitter": "0.25.10",
+    "koffi": "3.4.1"
   },
   "overrides": {
     "tree-sitter": "npm:web-tree-sitter@0.25.10"

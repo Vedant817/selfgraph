@@ -57,7 +57,17 @@ export const AGENTS = Object.keys(AGENT_SPECS);
 export const HYDRADB_INSTALL_WARNING =
   "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server.";
 export const SERVER_COMMAND = "npx";
-export const SERVER_ARGS = ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"];
+const PLATFORM_PACKAGES = ["darwin", "win32"].includes(process.platform) ? ["koffi"] : [];
+export const SERVER_ARGS = [
+  "-y",
+  "-p",
+  "@hydradb/selfgraph",
+  "-p",
+  "@modelcontextprotocol/sdk",
+  ...PLATFORM_PACKAGES.flatMap((name) => ["-p", name]),
+  "selfgraph",
+  "mcp",
+];
 export const HOOK_COMMAND = ["npx", "--no", "@hydradb/selfgraph"];
 const STORE_PACKAGES: Record<string, string> = { kuzu: "kuzu", falkordb: "falkordb", postgres: "pg" };
 const STORE_PACKAGE_NAMES = Object.values(STORE_PACKAGES);
@@ -929,7 +939,7 @@ function keepArgs(previous: unknown, next: string[]): string[] {
   const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
   const defaults = packagesOf(SERVER_ARGS);
   if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
-    return withPackages(previous, wanted, store);
+    return withPackages(previous, [...PLATFORM_PACKAGES, ...wanted], store);
   const pinned = packagesOf(previous).filter((pkg) => isStorePackage(pkg) && store(pkg));
   return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
 }
