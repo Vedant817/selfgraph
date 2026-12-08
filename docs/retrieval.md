@@ -395,7 +395,7 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | A certification | The one in force at `known_at`, from the relation's `certifications`; one made later reads as uncertified, and one removed later as still certified. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
-| Passages | Their source version was stored by `known_at`, the evidence linking it to the entity was recorded by then, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. |
+| Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
 undone: a delete, a merge or unmerge, a decay score, a decision update, or an
@@ -404,7 +404,8 @@ entity's changed properties read as they are now.
 ## How it works
 
 1. **Seed.** Score entities against the query and take the top `k`, or start
-   from the supplied entity ids.
+   from the supplied entity ids. A query also scores every source passage, so
+   a fact held only in passage text is quoted even when no entity names it.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
    PageRank ranking. Return up to `max_nodes` entities in the subgraph.
 3. **Assemble.** Order source passages by relevance and graph records by

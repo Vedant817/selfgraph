@@ -419,16 +419,17 @@ def test_reinserting_the_same_text_keeps_the_version_as_first_stored():
     assert "SOURCE | Ann joined Acme." in lines(g, utc(2021))
 
 
-def test_known_at_quotes_a_passage_only_once_its_evidence_was_recorded():
+def test_known_at_quotes_an_entity_passage_once_its_evidence_was_recorded_and_a_text_match_once_stored():
     names = Names()
     g = fresh_graph("asof", extractor=names)
-    run(g.entities.create("Bob", "Person"))
+    bob = run(g.entities.create("Bob", "Person")).id
     run(g.insert.text("Ann met Bob.", source_id="note"))
     learned = instant()
     names.names = ["Ann", "Bob"]
     run(g.insert.text("Ann met Bob.", source_id="note"))
-    assert "Ann met Bob." in run(g.retrieve("Bob")).context
-    assert "Ann met Bob." not in run(g.retrieve("Bob", known_at=learned)).context
+    assert "Ann met Bob." in run(g.retrieve(entity_ids=[bob])).context
+    assert "Ann met Bob." not in run(g.retrieve(entity_ids=[bob], known_at=learned)).context
+    assert "Ann met Bob." in run(g.retrieve("Bob", known_at=learned)).context
 
 
 def test_known_at_keeps_the_retirement_a_late_middle_fact_corrected():

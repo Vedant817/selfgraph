@@ -4254,6 +4254,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.repeated_id_replays = await repeatedIdReplays(graph);
   out.placeholders = await placeholders(graph);
   out.markdown_chunking = await markdownChunking(graph);
+  out.passage_seeds = await passageSeeds(graph);
   out.namespaces = await namespaceList(graph);
   return out;
 }
@@ -4317,6 +4318,31 @@ async function markdownChunking(graph: SelfGraph): Promise<unknown> {
     context: (await g.retrieve("Ann widget install")).context,
     numbered: [numbered.context, numbered.evidence],
     unknown: await errorOf(() => g.insert.sync({ guide: MARKDOWN_DOC }, { chunking: "words" as Chunking })),
+  });
+}
+
+/**
+ * Quote a passage no entity names, and fuse it with the passages behind the reached entities.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (unknown): the seeds, reason, and evidence of a passage-only retrieve, and the fused and entity_ids contexts.
+ */
+async function passageSeeds(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_passages` });
+  await g.insert.text(
+    "Ann leads the team at Acme. The quarterly budget was cut by forty percent because revenue fell.",
+    { source_id: "memo" },
+  );
+  for (const [i, word] of ["zebra", "quartz", "walnut", "falcon", "ember", "lotus", "marble"].entries()) {
+    await g.insert.text(`Ann collects ${word} items.`, { source_id: `note-${i}` });
+  }
+  await g.insert.text("The marble budget was cut twice.", { source_id: "cut" });
+  const alone = await g.retrieve("why was the budget cut", { numbered: true });
+  const ann = (await g.retrieve("Ann", { k: 1 })).seeds[0].id;
+  return toJsonable({
+    alone: [alone.seeds.map((s) => s.id), alone.reason, alone.evidence],
+    fused: (await g.retrieve("Ann marble budget")).context,
+    entity_ids: (await g.retrieve(null, { entity_ids: [ann] })).context,
   });
 }
 

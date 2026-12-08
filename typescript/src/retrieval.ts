@@ -1172,7 +1172,7 @@ export async function collectPassages(
     const docs: string[][] = [];
     for (const texts of (await chunkTexts(store, ns, batch)).values()) {
       for (const [section, text] of texts) {
-        const passage = section ? `[section: ${section}]\n${text}` : text;
+        const passage = quoted(section, text);
         const digest = contentHash(new TextEncoder().encode(passage));
         if (!seenTexts.has(digest)) {
           docs.push(tokenList(codeWords(`${section}\n${text}`)));
@@ -1192,7 +1192,7 @@ export async function collectPassages(
     for (const [sv, texts] of await chunkTexts(store, ns, batch)) {
       for (const [section, text, cid] of texts) {
         const score = bm25(terms, idf, tokenList(codeWords(`${section}\n${text}`)), avgdl);
-        const passage = section ? `[section: ${section}]\n${text}` : text;
+        const passage = quoted(section, text);
         const key: [number, number, string] = [-score, svDist.get(sv)!, cid];
         const prev = best.get(passage);
         if (score > 0 && (!prev || byRank([passage, key], [passage, prev]) < 0)) best.set(passage, key);
@@ -1201,6 +1201,36 @@ export async function collectPassages(
     if (best.size > MAX_PASSAGES) best = new Map([...best].sort(byRank).slice(0, MAX_PASSAGES));
   }
   return new Map([...best].sort(byRank).map(([text, rank]) => [text, rank[2]]));
+}
+
+/**
+ * Render a chunk as retrieve quotes it, its section above its text.
+ *
+ * @param section (string): the chunk's section, or "".
+ * @param text (string): the chunk's stripped text.
+ * @return (string): the passage.
+ */
+function quoted(section: string, text: string): string {
+  return section ? `[section: ${section}]\n${text}` : text;
+}
+
+/**
+ * Merge the passages behind the reached entities with the namespace's best passages by reciprocal rank fusion.
+ *
+ * @param reached (Map<string, string>): passage texts behind the reached entities and their chunk ids, best first.
+ * @param hits (SearchHit[]): the namespace's passage hits, best first.
+ * @return (Map<string, string>): at most MAX_PASSAGES passage texts and their chunk ids, best first, ties to the reached.
+ */
+function fusePassages(reached: Map<string, string>, hits: readonly SearchHit[]): Map<string, string> {
+  const fused = new Map(reached);
+  const scores = new Map([...reached.keys()].map((text, rank) => [text, 1 / (RRF_K + rank + 1)]));
+  hits.forEach((hit, rank) => {
+    const text = quoted(hit.passage!.section, hit.passage!.text);
+    if (!fused.has(text)) fused.set(text, hit.id);
+    scores.set(text, (scores.get(text) ?? 0) + 1 / (RRF_K + rank + 1));
+  });
+  const best = [...fused.keys()].sort((a, b) => scores.get(b)! - scores.get(a)!).slice(0, MAX_PASSAGES);
+  return new Map(best.map((text) => [text, fused.get(text)!]));
 }
 
 async function collectPreferences(
@@ -1486,7 +1516,7 @@ const RETRIEVE_KEYS = keysOf<RetrieveOptions>({
 });
 
 /**
- * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
+ * Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal, optionally ranked by PageRank. Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact held only in passage text is quoted; "synonyms" first adds the name of each schema entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and fuses the two rankings. With entity_ids, those entities are the seeds at score 1, all of them whatever k is, and their names and aliases rank the passages. With as_of, the graph is read on the valid-time axis: each relation and preference at its version valid then, and an entity when it was stored by then or is an endpoint, subject, value, or about entity of one of those versions. Decisions effective by then are kept unless they name an entity not visible then, and passages come from source versions stored by then. With known_at, only what was written by that time counts: later versions, invalidations, certifications, entities, decisions, and source versions are left out, so the read shows what the graph held then.
  *
  * @param graph (GraphAccess): the graph to read.
  * @param query (string | null): the natural-language query to seed from, or null to seed from options.entity_ids.
@@ -1686,7 +1716,8 @@ async function run(
     );
     decisions = decisions.filter((d) => refsOf(d).every((r) => visible.has(r)));
   }
-  const passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
+  let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
+  if (query !== null) passages = fusePassages(passages, await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf));
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
   const mentioned = new Set<string>();
   for (const p of preferences) mentioned.add(p.subject_entity).add(p.value_entity);
