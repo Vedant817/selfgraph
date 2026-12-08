@@ -18,6 +18,8 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from ._cypher_guard import blank_lexical_tokens
+from ._glob import ANY, DIRS, NAME_STAR, PATH_STAR, Glob, Token
+from ._glob import literal as glob_literal
 from ._maintenance import scan_entities, scan_relations
 from ._ops import (
     DECISION_CLEARABLE,
@@ -884,22 +886,29 @@ def code_summary(result: CodeIndexResult) -> dict[str, Any]:
 SYNC_GLOBS = ("**/*.md", "**/*.txt")
 
 
-def sync_glob(pattern: str) -> re.Pattern[str]:
+_SYNC_TOKENS = {"**/": DIRS, "**": (PATH_STAR,), "*": (NAME_STAR,), "?": (ANY,)}
+
+
+def sync_glob(pattern: str) -> Glob:
     """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
 
     @param pattern (str): the glob, such as notes/?.txt.
-    @return (re.Pattern[str]): the pattern, for fullmatch.
+    @return (Glob): the glob, for fullmatch.
     """
-    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
-    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
+    tokens: list[Token] = []
+    i = 0
+    while i < len(pattern):
+        part = next((part for part in _SYNC_TOKENS if pattern.startswith(part, i)), pattern[i])
+        tokens += _SYNC_TOKENS.get(part, (glob_literal(part),))
+        i += len(part)
+    return Glob(tokens)
 
 
-def scan_folder(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
+def scan_folder(folder: Path, globs: list[Glob]) -> dict[str, tuple[int, int]]:
     """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
 
     @param folder (Path): the folder.
-    @param globs (list[re.Pattern[str]]): the compiled globs.
+    @param globs (list[Glob]): the compiled globs.
     @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
     """
     found: dict[str, tuple[int, int]] = {}

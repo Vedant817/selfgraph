@@ -24,6 +24,7 @@ import {
   SUPERSEDE_SCHEMA,
   schemaWarnings,
   supersede,
+  syncGlobs,
   tokenChunks,
   unmerge,
 } from "./conformance/ts_side.js";
@@ -213,6 +214,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = codeIgnore();
     expect(result.languages.slice(0, 3)).toEqual(["python", "typescript", "tsx"]);
     expect(result).toEqual(py("code_ignore", "-", "-"));
+  });
+
+  it("matches sync globs the same in both languages, without backtracking", () => {
+    const result = syncGlobs();
+    expect(result[5]).toEqual([true, false]);
+    expect(result).toEqual(py("sync_globs", "-", "-"));
   });
 
   it("walks a code tree into the same files, skips, notices and errors in both languages", async () => {

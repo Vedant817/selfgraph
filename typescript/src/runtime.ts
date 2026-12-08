@@ -21,6 +21,7 @@ import type { SyncOptions } from "./insert.js";
 import { casefold } from "./internal/casefold.js";
 import { blankLexicalTokens } from "./internal/cypherGuard.js";
 import { descriptorPath, realPath } from "./internal/filePath.js";
+import { ANY, DIRS, Glob, literal, NAME_STAR, PATH_STAR, type Token } from "./internal/glob.js";
 import { log } from "./internal/log.js";
 import { comparePy, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES } from "./labels.js";
@@ -216,32 +217,40 @@ export function codeSummary(result: CodeIndexResult): Record<string, unknown> {
 
 export const SYNC_GLOBS = ["**/*.md", "**/*.txt"];
 
+const SYNC_TOKENS = new Map<string, readonly Token[]>([
+  ["**/", DIRS],
+  ["**", [PATH_STAR]],
+  ["*", [NAME_STAR]],
+  ["?", [ANY]],
+]);
+
 /**
  * Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
  *
  * @param pattern (string): the glob, such as notes/?.txt.
- * @return (RegExp): the pattern, anchored at both ends.
+ * @return (Glob): the glob, for test.
  */
-export function globPattern(pattern: string): RegExp {
-  const tokens = new Map([
-    ["**/", "(?:.*/)?"],
-    ["**", ".*"],
-    ["*", "[^/]*"],
-    ["?", "[^/]"],
-  ]);
-  const parts = pattern.split(/(\*\*\/|\*\*|\*|\?)/);
-  const body = parts.map((part) => tokens.get(part) ?? part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("");
-  return new RegExp(`^(?:${body})$`, "su");
+export function globPattern(pattern: string): Glob {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < pattern.length) {
+    const part =
+      [...SYNC_TOKENS.keys()].find((key) => pattern.startsWith(key, i)) ??
+      String.fromCodePoint(pattern.codePointAt(i)!);
+    tokens.push(...(SYNC_TOKENS.get(part) ?? [literal(part)]));
+    i += part.length;
+  }
+  return new Glob(tokens);
 }
 
 /**
  * Find the files under a folder whose relative path matches a glob, skipping hidden directories.
  *
  * @param folder (string): the folder.
- * @param globs (RegExp[]): the compiled globs.
+ * @param globs (Glob[]): the compiled globs.
  * @return (Map<string, string>): each relative path, with forward slashes, and its mtime and size.
  */
-export function scanFolder(folder: string, globs: RegExp[]): Map<string, string> {
+export function scanFolder(folder: string, globs: Glob[]): Map<string, string> {
   const found = new Map<string, string>();
   const pending: Array<[string, string]> = [[folder, ""]];
   while (pending.length) {

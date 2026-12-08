@@ -1187,6 +1187,18 @@ CODE_IGNORE_CASES = [
         [["*.tmp", ""], ["!keep.tmp\n/top.txt", "pkg"]],
         ["pkg/keep.tmp", "keep.tmp", "pkg/top.txt", "pkg/s/top.txt", "pkgx/keep.tmp"],
     ],
+    [
+        [["[a-c-e]x\n[a-b--c]y\n[\\--a]z\n[!]]w\na**/b\n" + "*a" * 10 + "b", ""]],
+        ["dx", "-x", "-y", ".y", "Zz", "]w", "aw", "ab", "ax/b", "a" * 40, "a" * 10 + "b"],
+    ],
+]
+SYNC_GLOB_CASES = [
+    ["**/*.md", ["a.md", "x/y/a.md", "a.mdx"]],
+    ["notes/?.txt", ["notes/a.txt", "notes/ab.txt", "notes/\U0001f600.txt"]],
+    ["a**b", ["ab", "a/x/b"]],
+    ["a**/b", ["ab", "ax/y/b", "a/xb"]],
+    ["[a].md", ["[a].md", "a.md"]],
+    ["*a" * 10 + ".md", ["a" * 10 + ".md", "a" * 39 + "c"]],
 ]
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
 
@@ -1311,6 +1323,14 @@ def code_ignore():
         "languages": [lang["id"] if lang else None for lang in found],
         "tables": {lang: tables(lang)["id"] for lang in LANGUAGES},
     }
+
+
+def sync_globs():
+    """Decide each sync glob case's paths.
+
+    @return (list[list[bool]]): the verdicts per case.
+    """
+    return [[sync_glob(pattern).fullmatch(path) for path in paths] for pattern, paths in SYNC_GLOB_CASES]
 
 
 CODE_WALK_TREE = {
@@ -5870,6 +5890,9 @@ async def main():
         return
     if cmd == "code_ignore":
         json.dump(code_ignore(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "sync_globs":
+        json.dump(sync_globs(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "code_walk":
         json.dump(code_walk(), sys.stdout, ensure_ascii=False)

@@ -25,6 +25,7 @@ export function py(
     | "code_hooks"
     | "insert_with_facts"
     | "code_ignore"
+    | "sync_globs"
     | "code_walk"
     | "code_parse"
     | "code_facts"

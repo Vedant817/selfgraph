@@ -1330,6 +1330,18 @@ const CODE_IGNORE_CASES: Array<[Array<[string, string]>, string[]]> = [
     ],
     ["pkg/keep.tmp", "keep.tmp", "pkg/top.txt", "pkg/s/top.txt", "pkgx/keep.tmp"],
   ],
+  [
+    [[`[a-c-e]x\n[a-b--c]y\n[\\--a]z\n[!]]w\na**/b\n${"*a".repeat(10)}b`, ""]],
+    ["dx", "-x", "-y", ".y", "Zz", "]w", "aw", "ab", "ax/b", "a".repeat(40), `${"a".repeat(10)}b`],
+  ],
+];
+const SYNC_GLOB_CASES: Array<[string, string[]]> = [
+  ["**/*.md", ["a.md", "x/y/a.md", "a.mdx"]],
+  ["notes/?.txt", ["notes/a.txt", "notes/ab.txt", "notes/\u{1f600}.txt"]],
+  ["a**b", ["ab", "a/x/b"]],
+  ["a**/b", ["ab", "ax/y/b", "a/xb"]],
+  ["[a].md", ["[a].md", "a.md"]],
+  [`${"*a".repeat(10)}.md`, [`${"a".repeat(10)}.md`, `${"a".repeat(39)}c`]],
 ];
 const CODE_LANGUAGE_NAMES = [
   "a.PY",
@@ -1481,6 +1493,15 @@ export function codeIgnore(): {
     languages: CODE_LANGUAGE_NAMES.map((name) => languageFor(name)?.id ?? null),
     tables: Object.fromEntries([...LANGUAGES.keys()].map((lang) => [lang, tables(lang).id])),
   };
+}
+
+/**
+ * Decide each sync glob case's paths.
+ *
+ * @return (boolean[][]): the verdicts per case.
+ */
+export function syncGlobs(): boolean[][] {
+  return SYNC_GLOB_CASES.map(([pattern, paths]) => paths.map((path) => globPattern(pattern).test(path)));
 }
 
 const CODE_WALK_TREE: Record<string, string> = {
