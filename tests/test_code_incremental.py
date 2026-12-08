@@ -67,6 +67,7 @@ def test_edit_rename_and_delete_retire_what_the_files_no_longer_contain(tmp_path
     assert contains == {"function:a.py:new", "function:d.py:keep"}
     old = run(g.relations.list(to_entity="function:a.py:old", include_invalidated=True)).items
     assert [r.invalidated_at is not None for r in old] == [True]
+    assert [h.id for h in run(g.search("old keep", kinds=["entity"])).hits] == ["function:d.py:keep"]
     (root / "d.py").unlink()
     kept = run(g.code.index(str(root), remove_missing=False))
     assert statuses(kept) == {} and run(g.relations.list(to_entity="function:d.py:keep")).items

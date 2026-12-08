@@ -4355,6 +4355,34 @@ async def current_versions(runner: Any, ns: str, source_id: str) -> list[str]:
     return [row["id"] for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]
 
 
+async def retired_entities(runner: Any, ns: str, ids: list[str]) -> set[str]:
+    """List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
+
+    An entity with no evidence, such as one written by hand, is never retired.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param ids (list[str]): the entity ids to judge.
+    @return (set[str]): the retired entity ids.
+    """
+    support: dict[str, list[str | None]] = {}
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", ids):
+        support.setdefault(row["target_id"], []).append(row.get("source_version"))
+    versions = _dedup_list(v for held in support.values() for v in held if v)
+    replaced = {
+        sv for sv, row in (await _nodes_by_id(runner, ns, L_SOURCE_VERSION, versions)).items() if row.get("replaced_by")
+    }
+    stale = sorted(eid for eid, held in support.items() if all(v in replaced for v in held))
+    fetch = partial(list_relations, runner, ns, from_entity=None, type=None, to_entity=None)
+    linked: set[str] = set()
+    for batch in _batches(stale):
+        for rel in await _paged(partial(fetch, from_in=batch), page=_BATCH):
+            linked.add(rel.from_entity)
+        for rel in await _paged(partial(fetch, to_in=batch), page=_BATCH):
+            linked.add(rel.to_entity)
+    return set(stale) - linked
+
+
 async def source_ids(runner: Any, ns: str) -> list[str]:
     """List every source id recorded in a namespace.
 

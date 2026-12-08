@@ -3406,6 +3406,7 @@ async def write(graph):
     sync_again = await synced.insert.sync(folder)
     sync_edit = await synced.insert.sync({"a.md": "Alice works at Acme.", "c.md": None}, remove_missing=True)
     out["sync"] = to_jsonable({"first": sync_first, "again": sync_again, "edit": sync_edit})
+    out["sync_removed_search"] = [h.id for h in (await synced.search("Dan Erin Alice", kinds=["entity"])).hits]
     synced1 = sync_first.sources[0].result
     out["span_attributes"] = [
         sync_attributes(sync_edit),

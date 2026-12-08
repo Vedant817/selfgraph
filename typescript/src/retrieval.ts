@@ -530,9 +530,36 @@ async function scanSeeds(
   let best: Array<[Entity, number]> = [];
   for await (const [page, docs] of scored()) {
     const visible = asOf?.known ? await ops.withKnownSources(store, ns, page, asOf.known) : page;
-    best = bestSeeds([...best, ...seedScores(visible, queryTokens, exact, stats!, docs)], k);
+    best = bestSeeds(
+      [...best, ...(await live(store, ns, seedScores(visible, queryTokens, exact, stats!, docs), asOf))],
+      k,
+    );
   }
   return best;
+}
+
+/**
+ * Drop the scored entities that their removed sources retired, unless the read is at a point in time.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param scored (Array<[Entity, number]>): entities with their scores.
+ * @param asOf (AsOf | null): the time of the read, or null for now.
+ * @return (Array<[Entity, number]>): the pairs whose entity is not retired, in order.
+ */
+async function live(
+  store: GraphPrimitives,
+  ns: string,
+  scored: Array<[Entity, number]>,
+  asOf: ops.AsOf | null,
+): Promise<Array<[Entity, number]>> {
+  if (asOf !== null || !scored.length) return scored;
+  const retired = await ops.retiredEntities(
+    store,
+    ns,
+    scored.map(([e]) => e.id),
+  );
+  return scored.filter(([e]) => !retired.has(e.id));
 }
 
 /**
@@ -674,7 +701,7 @@ async function embeddingSeeds(
     }
     if (cache.size + stale.length > EMBED_CACHE) cache.clear();
     for (const eid of stale) cache.set(key(eid), [texts.get(eid)!, found.get(eid)!]);
-    best = bestSeeds([...best, ...scored], k);
+    best = bestSeeds([...best, ...(await live(store, ns, scored, asOf))], k);
   }
   return best;
 }

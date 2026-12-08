@@ -100,6 +100,21 @@ def test_a_missing_source_is_retired_only_with_remove_missing():
     assert run(g.relations.get(likes)).is_current
 
 
+def test_entities_of_a_removed_source_no_longer_seed_search_or_retrieve():
+    g = fresh_graph("sync-orphan", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea"}))
+    run(g.entities.create("kettle", "Thing"))
+    removed = run(g.insert.sync({"a.md": "ann KNOWS bob"}, remove_missing=True))
+    assert statuses(removed) == {"a.md": "unchanged", "b.md": "removed"}
+    hits = run(g.search("cat bob tea kettle", kinds=["entity"])).hits
+    assert sorted(h.id for h in hits) == ["thing:bob", "thing:kettle"]
+    assert [s.id for s in run(g.retrieve("cat tea")).seeds] == []
+    then = first.sources[1].result.created_at
+    assert {s.id for s in run(g.retrieve("cat tea", as_of=then)).seeds} == {"thing:cat", "thing:tea"}
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea"}))
+    assert {s.id for s in run(g.retrieve("cat tea")).seeds} == {"thing:cat", "thing:tea"}
+
+
 def test_a_none_text_leaves_its_source_as_it_is():
     counter = CountingExtractor()
     g = fresh_graph("sync-none", extractor=counter)

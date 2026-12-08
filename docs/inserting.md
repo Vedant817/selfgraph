@@ -79,8 +79,10 @@ print(result.source_diff)  # kept, added, and retired relation ids
 - The older versions are marked replaced, so retrieval stops quoting their
   passages, except when reading `as_of` a time before the replacement.
 - Each retired relation adds a `fact_retired_by_source` warning. Entities are
-  never retired; one left with no facts shows up in
-  [readiness](trust.md#readiness) as `orphan_entity`.
+  never deleted; one left with no facts shows up in
+  [readiness](trust.md#readiness) as `orphan_entity`. When all its evidence is
+  from replaced versions and no current relation names it, `search` and
+  `retrieve` no longer seed from it (see [seeding](retrieval.md#seeding-tiers)).
 
 `replace_source` needs a `source_id`. Preferences carry no evidence, so they are
 not retired.
