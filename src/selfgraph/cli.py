@@ -33,7 +33,7 @@ from ._install import (
 )
 from .citations import check_citations
 from .code._files import SKIPPED_NAMES
-from .code._remote import remote_name
+from .code._remote import _inside, remote_name
 from .errors import (
     WARNING_HINTS,
     NotFoundError,
@@ -582,14 +582,59 @@ async def _import_snapshot(graph, args):
     return {"file": args.file, **await graph.import_snapshot(rows)}
 
 
+_VAULT_MANIFEST = ".selfgraph-export.json"
+
+
+def _exported_notes(folder: Path) -> set[str]:
+    """Read the note paths an earlier export recorded in the vault, keeping only Markdown paths inside it.
+
+    @param folder (Path): the vault folder.
+    @return (set[str]): the recorded paths, or none when the record is missing or unreadable.
+    """
+    try:
+        recorded = json.loads((folder / _VAULT_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    notes = recorded.get("notes") if isinstance(recorded, dict) else None
+    return {
+        path
+        for path in (notes if isinstance(notes, list) else [])
+        if isinstance(path, str)
+        and path.endswith(".md")
+        and all(part not in ("", ".", "..") and not {"\\", ":"} & set(part) for part in path.split("/"))
+    }
+
+
 async def _export_obsidian(graph, args):
+    """Write the namespace as an Obsidian vault, removing the notes an earlier export wrote that this one does not.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with directory and force.
+    @return (dict[str, Any]): the directory, the count of notes written, and the count of stale notes removed.
+    """
     folder = Path(args.directory)
     notes = await graph.export_obsidian()
+    removed = 0
     try:
+        if not args.force and folder.is_dir() and any(folder.iterdir()):
+            raise ValidationError(
+                f"cannot write the vault to {str(folder)!r}: the directory is not empty; pass --force to write into it",
+                field="directory",
+            )
+        folder.mkdir(parents=True, exist_ok=True)
+        root = os.path.realpath(folder)
+        for path in sorted(_exported_notes(folder) - notes.keys()):
+            target = folder / path
+            if not _inside(os.path.realpath(target.parent), root):
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                target.unlink()
+                removed += 1
         for path, text in notes.items():
             target = folder / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
+        (folder / _VAULT_MANIFEST).write_text(f"{dumps({'notes': sorted(notes)})}\n", encoding="utf-8")
     except OSError as exc:
         code = exc.errno
         if code == errno.EEXIST and exc.filename is not None and Path(exc.filename) != folder:
@@ -598,7 +643,7 @@ async def _export_obsidian(graph, args):
         raise ValidationError(
             f"cannot write the vault to {str(folder)!r}: {kind or exc.strerror or exc}", field="directory"
         ) from exc
-    return {"directory": str(folder), "notes": len(notes)}
+    return {"directory": str(folder), "notes": len(notes), "removed": removed}
 
 
 def _seconds(value: str) -> float:
@@ -1043,6 +1088,12 @@ def build_parser() -> argparse.ArgumentParser:
     ex = sub.add_parser("export", help="export the graph").add_subparsers(dest="target", required=True)
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
+    eo.add_argument(
+        "--force",
+        action="store_true",
+        help="write into a non-empty DIRECTORY, overwriting notes of the same name and removing the notes "
+        "an earlier export wrote that this one does not",
+    )
     eo.set_defaults(func=_export_obsidian)
     ef = ex.add_parser("facts", help="write the namespace's current state as insert facts JSON to FILE, or stdout")
     ef.add_argument("file", nargs="?")

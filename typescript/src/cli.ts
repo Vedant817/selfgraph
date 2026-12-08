@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,7 @@ import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
-import { remoteName } from "./code/remote.js";
+import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
@@ -28,7 +28,7 @@ import {
   SERVER_COMMAND,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
-import { isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
+import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
 import { summarizeError } from "./llm/index.js";
 import { runHttp, runStdio } from "./mcp.js";
@@ -451,6 +451,81 @@ function writeError(exc: unknown): string {
     ENOENT: "no such directory",
   };
   return kinds[(exc as NodeJS.ErrnoException).code ?? ""] ?? (exc as Error).message;
+}
+
+const VAULT_MANIFEST = ".selfgraph-export.json";
+
+/**
+ * Read the note paths an earlier export recorded in the vault, keeping only Markdown paths inside it.
+ *
+ * @param directory (string): the vault folder.
+ * @return (Set<string>): the recorded paths, or none when the record is missing or unreadable.
+ */
+function exportedNotes(directory: string): Set<string> {
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(readFileSync(join(directory, VAULT_MANIFEST), "utf8"));
+  } catch {
+    return new Set();
+  }
+  const notes = isPlainObject(recorded) ? recorded.notes : undefined;
+  return new Set(
+    (Array.isArray(notes) ? notes : []).filter(
+      (path): path is string =>
+        typeof path === "string" &&
+        path.endsWith(".md") &&
+        path.split("/").every((part) => !["", ".", ".."].includes(part) && !/[\\:]/.test(part)),
+    ),
+  );
+}
+
+/**
+ * Write the namespace as an Obsidian vault, removing the notes an earlier export wrote that this one does not.
+ *
+ * @param g (SelfGraph): the open graph.
+ * @param directory (string): the vault folder.
+ * @param force (boolean): whether to write into a non-empty folder.
+ * @return (Promise<object>): the directory, the count of notes written, and the count of stale notes removed.
+ */
+async function exportObsidian(g: SelfGraph, directory: string, force: boolean) {
+  const notes = await g.exportObsidian();
+  let removed = 0;
+  try {
+    if (!force && statSync(directory, { throwIfNoEntry: false })?.isDirectory() && readdirSync(directory).length) {
+      throw new ValidationError(
+        `cannot write the vault to ${pyRepr(directory)}: the directory is not empty; pass --force to write into it`,
+        { field: "directory" },
+      );
+    }
+    mkdirSync(directory, { recursive: true });
+    const root = realpathSync(directory);
+    for (const path of [...exportedNotes(directory)].filter((p) => !Object.hasOwn(notes, p)).sort(comparePy)) {
+      const target = join(directory, path);
+      try {
+        if (!inside(realpathSync(dirname(target)), root)) continue;
+        unlinkSync(target);
+        removed++;
+      } catch (exc) {
+        if ((exc as NodeJS.ErrnoException).code !== "ENOENT") throw exc;
+      }
+    }
+    for (const [path, text] of Object.entries(notes)) {
+      const target = join(directory, path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, text, "utf8");
+    }
+    writeFileSync(join(directory, VAULT_MANIFEST), `${dumps({ notes: Object.keys(notes).sort(comparePy) })}\n`, "utf8");
+  } catch (exc) {
+    if (exc instanceof SelfGraphError) throw exc;
+    throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${writeError(exc)}`, {
+      field: "directory",
+    });
+  }
+  return {
+    directory: normalize(directory).replace(/(.)\/+$/, "$1"),
+    notes: Object.keys(notes).length,
+    removed,
+  };
 }
 
 /**
@@ -1464,23 +1539,11 @@ export function buildParser(): Command<[], GlobalOptions> {
   exporter
     .command("obsidian <directory>")
     .description("write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
-    .action((directory, _o, cmd) =>
-      emit(cmd, async (g) => {
-        const notes = await g.exportObsidian();
-        try {
-          for (const [path, text] of Object.entries(notes)) {
-            const target = join(directory, path);
-            mkdirSync(dirname(target), { recursive: true });
-            writeFileSync(target, text, "utf8");
-          }
-        } catch (exc) {
-          throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${writeError(exc)}`, {
-            field: "directory",
-          });
-        }
-        return { directory: normalize(directory).replace(/(.)\/+$/, "$1"), notes: Object.keys(notes).length };
-      }),
-    );
+    .option(
+      "--force",
+      "write into a non-empty DIRECTORY, overwriting notes of the same name and removing the notes an earlier export wrote that this one does not",
+    )
+    .action((directory: string, o, cmd) => emit(cmd, (g) => exportObsidian(g, directory, o.force === true)));
   exporter
     .command("facts [file]")
     .description("write the namespace's current state as insert facts JSON to FILE, or stdout")

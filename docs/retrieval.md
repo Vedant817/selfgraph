@@ -544,6 +544,15 @@ the notes into a folder you can open as a vault.
 - A decision note, in `decisions/`, links its actor, outcome, alternatives, and
   steps in order.
 
+`selfgraph export obsidian DIR` refuses a `DIR` that is not empty, so it never
+replaces a hand-written note by accident. With `--force` it writes into it,
+overwriting notes of the same name. It records the notes it wrote in
+`DIR/.selfgraph-export.json`, and the next export removes the recorded notes it
+no longer writes, such as those of deleted or merged entities. Notes it did not
+write are left alone, and so is a recorded note whose folder resolves outside
+`DIR`, such as one behind a symlink. A missing `DIR` is created, even for an
+empty namespace.
+
 ## Export as facts
 
 ```python
