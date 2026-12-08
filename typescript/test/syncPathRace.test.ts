@@ -42,6 +42,7 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
+const WINDOWS = process.platform === "win32";
 const roots: string[] = [];
 afterEach(() => {
   hooks.afterResolve = () => {};
@@ -129,3 +130,17 @@ it.each(["file", "parent", "opened-parent", "verified-parent"])(
     for (const fd of descriptors) expect(() => fs.fstatSync(fd)).toThrow();
   },
 );
+it.skipIf(!WINDOWS)("keeps distinct Unicode directories outside the allowed root", async () => {
+  const base = realPath(fs.mkdtempSync(join(tmpdir(), "sg-sync-unicode-")));
+  roots.push(base);
+  const root = join(base, "İ");
+  const outside = join(base, "i\u0307");
+  fs.mkdirSync(root);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(join(outside, "note.md"), "OUTSIDE_SENTINEL");
+  fs.symlinkSync(join(outside, "note.md"), join(root, "link.md"), "file");
+  const sync = vi.fn(async () => ({ warnings: [] }));
+  const graph = { insert: { sync } } as unknown as SelfGraph;
+  await syncFiles(graph, root, ["link.md"], new Set(["link.md"]), {}, realPath(root));
+  expect(sync).toHaveBeenCalledWith({ "link.md": null }, {});
+});

@@ -283,15 +283,15 @@ async function sourceText(
     if (inside === null) data = readFileSync(join(folder, path));
     else {
       const resolved = realPath(join(folder, path));
-      const prefix = (process.platform === "win32" ? inside.toLowerCase() : inside).replace(/[\\/]+$/, "") + sep;
-      if (!(process.platform === "win32" ? resolved.toLowerCase() : resolved).startsWith(prefix))
+      const prefix = inside.replace(/[\\/]+$/, "") + sep;
+      if (!resolved.startsWith(prefix))
         return [null, "it leads outside the server's working directory"];
       const flags =
         constants.O_RDONLY |
         (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
       fd = openSync(resolved, flags);
       const opened = openedPath!(fd);
-      if (!(process.platform === "win32" ? opened.toLowerCase() : opened).startsWith(prefix))
+      if (!opened.startsWith(prefix))
         return [null, "it leads outside the server's working directory"];
       if (!fstatSync(fd).isFile()) return [null, "it cannot be read"];
       data = readFileSync(fd);

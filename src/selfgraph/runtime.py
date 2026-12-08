@@ -963,8 +963,8 @@ def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | Non
             data = (folder / path).read_bytes()
         else:
             resolved = os.path.realpath(folder / path)
-            prefix = os.path.normcase(inside).rstrip(os.sep) + os.sep
-            if not os.path.normcase(resolved).startswith(prefix):
+            prefix = inside.rstrip(os.sep) + os.sep
+            if not resolved.startswith(prefix):
                 return None, "it leads outside the server's working directory"
             fd = os.open(
                 resolved,
@@ -972,7 +972,7 @@ def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | Non
             )
             with os.fdopen(fd, "rb") as source:
                 opened = _opened_path(source.fileno())
-                if not os.path.normcase(opened).startswith(prefix):
+                if not opened.startswith(prefix):
                     return None, "it leads outside the server's working directory"
                 if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                     return None, "it cannot be read"

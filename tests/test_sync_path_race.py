@@ -89,3 +89,16 @@ def test_folder_sync_closes_the_file_when_descriptor_verification_fails(tmp_path
     assert len(descriptors) == 1
     with pytest.raises(OSError):
         os.fstat(descriptors[0])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path comparison")
+def test_folder_sync_keeps_distinct_unicode_directories_outside(tmp_path):
+    root = tmp_path / "İ"
+    outside = tmp_path / "i\u0307"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "note.md").write_text("OUTSIDE_SENTINEL")
+    (root / "link.md").symlink_to(outside / "note.md")
+    assert not root.samefile(outside)
+    text, reason = runtime._source_text(root, "link.md", os.path.realpath(root))
+    assert text is None and reason is not None
