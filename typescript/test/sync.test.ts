@@ -103,6 +103,21 @@ function suite(spec: StoreSpec): void {
     expect((await g.relations.get(likes))!.is_current).toBe(true);
   });
 
+  it("leaves the entities of a removed source out of search and retrieve seeding", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const first = await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea" });
+    await g.entities.create("kettle", "Thing");
+    const removed = await g.insert.sync({ "a.md": "ann KNOWS bob" }, { remove_missing: true });
+    expect(statuses(removed)).toEqual({ "a.md": "unchanged", "b.md": "removed" });
+    const hits = (await g.search("cat bob tea kettle", { kinds: ["entity"] })).hits;
+    expect(hits.map((h) => h.id).sort()).toEqual(["thing:bob", "thing:kettle"]);
+    expect((await g.retrieve("cat tea")).seeds).toEqual([]);
+    const then = await g.retrieve("cat tea", { as_of: first.sources[1]!.result!.created_at });
+    expect(then.seeds.map((s) => s.id).sort()).toEqual(["thing:cat", "thing:tea"]);
+    await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "cat LIKES tea" });
+    expect((await g.retrieve("cat tea")).seeds.map((s) => s.id).sort()).toEqual(["thing:cat", "thing:tea"]);
+  });
+
   it("leaves a source with null text as it is", async () => {
     const counter = countingExtractor();
     const g = open({ extractor: counter });

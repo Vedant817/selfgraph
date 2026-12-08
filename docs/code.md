@@ -450,7 +450,8 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - With `remove_missing` (the default), a file indexed before that this run did
   not index, because it was deleted, renamed, or is now ignored or skipped, is
   `removed`: its source is retired like a replaced source with no facts. Its
-  entities stay, but no current relation reaches them through it.
+  entities stay, but no current relation reaches them through it, and `search`
+  and `retrieve` no longer seed from one that nothing else still states.
 
 A renamed file shows as `removed` under its old path and `added` under its new
 one. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)

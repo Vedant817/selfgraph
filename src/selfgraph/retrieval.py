@@ -586,8 +586,26 @@ async def _scan_seeds(
     async for page, docs in scored():
         if as_of is not None and as_of.known is not None:
             page = await _ops.with_known_sources(graph.store, ns, page, as_of.known)
-        best = heapq.nsmallest(k, [*best, *_seed_scores(page, query_tokens, exact, stats, docs)], key=_seed_rank)
+        found = await _live(graph, ns, _seed_scores(page, query_tokens, exact, stats, docs), as_of)
+        best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
     return best
+
+
+async def _live(
+    graph: SelfGraph, ns: str, scored: list[tuple[Entity, float]], as_of: AsOf | None
+) -> list[tuple[Entity, float]]:
+    """Drop the scored entities that their removed sources retired, unless the read is at a point in time.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param scored (list[tuple[Entity, float]]): entities with their scores.
+    @param as_of (AsOf | None): the time of the read, or None for now.
+    @return (list[tuple[Entity, float]]): the pairs whose entity is not retired, in order.
+    """
+    if as_of is not None or not scored:
+        return scored
+    retired = await _ops.retired_entities(graph.store, ns, [e.id for e, _ in scored])
+    return [(e, s) for e, s in scored if e.id not in retired]
 
 
 async def _entity_pages(
@@ -688,7 +706,8 @@ async def _embedding_seeds(
         if len(cache) + len(stale) > _EMBED_CACHE:
             cache.clear()
         cache.update(((ns, eid), (texts[eid], found[eid])) for eid in stale)
-        best = heapq.nsmallest(k, [*best, *((e, s) for e, s in scored if s > 0)], key=_seed_rank)
+        found = await _live(graph, ns, [(e, s) for e, s in scored if s > 0], as_of)
+        best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
     return best
 
 

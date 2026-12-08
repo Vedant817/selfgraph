@@ -3964,6 +3964,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   const syncAgain = await synced.insert.sync(folder);
   const syncEdit = await synced.insert.sync({ "a.md": "Alice works at Acme.", "c.md": null }, { remove_missing: true });
   out.sync = toJsonable({ first: syncFirst, again: syncAgain, edit: syncEdit });
+  out.sync_removed_search = (await synced.search("Dan Erin Alice", { kinds: ["entity"] })).hits.map((h) => h.id);
   const synced1 = syncFirst.sources[0]!.result!;
   out.span_attributes = [
     syncAttributes(syncEdit),

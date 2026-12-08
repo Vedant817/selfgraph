@@ -242,6 +242,12 @@ TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 `result.tiers["seeds"]` names the tier that ran. With no schema, `synonyms` has
 nothing to add and reports `bm25`.
 
+Every tier leaves out an entity whose evidence all comes from replaced source
+versions and that no current relation names, such as a function of a deleted
+file. An entity with no evidence, such as one created by hand, still seeds.
+Reading `as_of` a time keeps such entities, and `entity_ids` seeds whatever it
+names.
+
 **Embeddings.** Pass any object with an async `embed(texts)` that returns one
 vector per text. SelfGraph ships no embedder and stores no vectors.
 

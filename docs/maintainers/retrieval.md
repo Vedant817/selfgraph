@@ -18,7 +18,9 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    generic entity does not crowd out a specific one. Ties go to the higher
    [decay](../maintenance.md#decay) `relevance`, then the lower id. A one-character
    word, stopwords included, also seeds an entity whose whole name equals it,
-   ignoring case. The top `k` entities become seeds.
+   ignoring case. Unless the read is `as_of` a time, a scored entity whose
+   evidence all comes from replaced source versions and that no current
+   relation names is dropped. The top `k` entities become seeds.
 2. **Traverse.** Current relations are walked in BFS or DFS order up to `depth`
    hops. This collects up to `max_nodes` entities and the relations among them.
    With `ppr`, BFS collects up to four times `max_nodes` candidates (at most

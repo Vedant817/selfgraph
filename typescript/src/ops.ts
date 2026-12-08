@@ -4537,6 +4537,43 @@ export async function currentVersions(runner: Runner, ns: string, sourceId: stri
 }
 
 /**
+ * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
+ *
+ * An entity with no evidence, such as one written by hand, is never retired.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param entityIds (readonly string[]): the entity ids to judge.
+ * @return (Set<string>): the retired entity ids.
+ */
+export async function retiredEntities(runner: Runner, ns: string, entityIds: readonly string[]): Promise<Set<string>> {
+  const support = new Map<string, Array<string | null>>();
+  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", entityIds)) {
+    const held = support.get(row.target_id as string) ?? [];
+    held.push((row.source_version as string | undefined) ?? null);
+    support.set(row.target_id as string, held);
+  }
+  const versions = [...new Set([...support.values()].flat().filter((v): v is string => !!v))];
+  const replaced = new Set(
+    [...(await nodesById(runner, ns, L_SOURCE_VERSION, versions))]
+      .filter(([, row]) => (row.replaced_by ?? null) !== null)
+      .map(([sv]) => sv),
+  );
+  const stale = [...support]
+    .filter(([, held]) => held.every((v) => v !== null && replaced.has(v)))
+    .map(([eid]) => eid)
+    .sort(comparePy);
+  const linked = new Set<string>();
+  const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
+    listRelations(runner, ns, { skip, limit, ...filter });
+  for (const batch of batches(stale)) {
+    for (const rel of await scan(page({ from_in: batch }), Infinity, BATCH)) linked.add(rel.from_entity);
+    for (const rel of await scan(page({ to_in: batch }), Infinity, BATCH)) linked.add(rel.to_entity);
+  }
+  return new Set(stale.filter((eid) => !linked.has(eid)));
+}
+
+/**
  * List every source id recorded in a namespace.
  *
  * @param runner (Runner): the graph runner.
