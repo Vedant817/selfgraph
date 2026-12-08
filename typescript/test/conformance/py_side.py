@@ -98,8 +98,9 @@ from selfgraph.runtime import (
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
-    _read_only,
+    _switch,
     check_settings,
+    code_roots,
     dumps,
     namespace_listing,
     parse_json,
@@ -588,17 +589,26 @@ def llm_setting_errors():
 
 
 def mcp_read_only():
-    """Parse the read_only setting and list the tools a read-only MCP server serves.
+    """Parse the read_only and allow_remote_code settings, list the read-only tools, and refuse remote index_code roots.
 
-    @return (dict): each value's parsed flag or error, and the sorted read-only tool names.
+    @return (dict): each value's parsed flag or error, the sorted read-only tool names, and each remote root's outcome.
     """
     settings = []
     for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"):
-        try:
-            settings.append(_read_only(value))
-        except ValidationError as exc:
-            settings.append([exc.code, exc.field, surface_hint(str(exc))])
-    return {"settings": settings, "tools": sorted(fn.__name__ for fn in mcp_server._served_tools(True))}
+        for field in ("read_only", "allow_remote_code"):
+            try:
+                settings.append(_switch(value, field))
+            except ValidationError as exc:
+                settings.append([exc.code, exc.field, surface_hint(str(exc))])
+    remote = []
+    for url in ("https://user:secret@example.test/team/app.git", "git@example.test:team/app.git", "ssh://h/a.git"):
+        for allowed in (False, True):
+            try:
+                remote.append(code_roots([url], allow_remote=allowed))
+            except ValidationError as exc:
+                remote.append([exc.code, exc.field, str(exc)])
+    tools = sorted(fn.__name__ for fn in mcp_server._served_tools(True))
+    return {"settings": settings, "tools": tools, "remote": remote}
 
 
 TOKEN_CHUNK_TEXTS = [

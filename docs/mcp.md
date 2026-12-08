@@ -200,7 +200,7 @@ default 50) and `[cursor]`.
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
 | `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, see [facts with their text](inserting.md#facts-with-their-text)), `[full_result]` (default false; [result size](#result-size)) |
 | `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)), `[full_result]` (default false; [result size](#result-size)) |
-| `index_code` | `[paths]` (local directories inside the working directory or remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
+| `index_code` | `[paths]` (local directories inside the working directory or, with `--allow-remote-code`, remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
 | `code_impact` | `entity_id`, `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS` and `CONSTRUCTS`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]` ([impact](code.md#impact)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
@@ -389,13 +389,23 @@ graphs without a restart.
 ## Indexing code
 
 `index_code` runs [`graph.code.index`](code.md) on directories inside the
-server's working directory or [remote git URLs](code.md#remote-repositories). Start
-the server in the project directory. `ref` selects a branch, tag or commit for
+server's working directory or, when the server opts in, [remote git URLs](code.md#remote-repositories).
+Start the server in the project directory. `ref` selects a branch, tag or commit for
 remote roots. Each URL is fetched at depth 1 into a fresh temporary checkout
 and cleaned up after indexing, including failures. Local containment checks
 remain in force for local paths; only URL roots fetch. Table mappings and exact
 model access edges use the same [code conventions](code.md#table-mappings).
 
+- Remote roots are off by default, because git fetches them as the server's
+  user, with its network position and SSH keys. Start the server with
+  `selfgraph mcp --allow-remote-code`, or set `SELFGRAPH_ALLOW_REMOTE_CODE=1` in
+  the entry's `env`, to allow them. `selfgraph install` does not set it; add the
+  variable to the entry by hand. The variable takes the same words as
+  `SELFGRAPH_READ_ONLY`. Without it, an `http://`, `https://`, `ssh://`, or
+  `git://` URL or an SSH path such as `git@example.test:team/app.git` fails with
+  [`remote_code_disabled`](errors.md#remote_code_disabled) and `field="paths"`
+  before git runs. `file:` URLs inside the working directory stay allowed. When
+  embedding, set `allow_remote_code` in the settings passed to `configure()`.
 - File URLs and local repository URL forms are decoded, resolved and checked
   against the server's working directory before any clone or temporary checkout.
   Sources outside it, including symbolic links that escape it, fail with

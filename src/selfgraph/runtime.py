@@ -135,6 +135,7 @@ class GraphSettings:
     level: str | None = None
     max_tier: str | None = None
     read_only: bool | str | None = None
+    allow_remote_code: bool | str | None = None
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
@@ -615,20 +616,21 @@ def _llm_concurrency(value: int | str | None) -> int:
     return text
 
 
-def _read_only(value: bool | str | None) -> bool:
-    """Parse the MCP read-only setting: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
+def _switch(value: bool | str | None, field: str = "read_only") -> bool:
+    """Parse an on or off setting such as read_only: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
 
     @param value (bool | str | None): the setting, or None or empty for off.
-    @return (bool): whether the MCP server serves only the read tools.
+    @param field (str): the setting's name for the error.
+    @return (bool): whether the switch is on.
     """
     if value is None or isinstance(value, bool):
         return bool(value)
     text = value.strip().lower() if isinstance(value, str) else None
     if text not in _READ_ONLY_WORDS:
         raise ValidationError(
-            f"read_only must be true or false (1, true, yes, on, 0, false, no, off), got {value!r}",
+            f"{field} must be true or false (1, true, yes, on, 0, false, no, off), got {value!r}",
             code="invalid_setting",
-            field="read_only",
+            field=field,
         )
     return _READ_ONLY_WORDS[text]
 
@@ -720,7 +722,8 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         require_resolver(settings.resolver)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
-    read_only = _read_only(settings.read_only)
+    read_only = _switch(settings.read_only)
+    allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
     tasks = check_llm_tasks(_json_setting(settings.llm_tasks, "llm_tasks"))
     llm = _build_llm(settings)
     if llm is None and not tasks:
@@ -741,7 +744,13 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     prompts = as_input(ExtractionPrompts, _json_setting(settings.prompts, "prompts"), "prompts")
     check_prompts(prompts)
     return replace(
-        settings, schema=schema, instructions=instructions, prompts=prompts, read_only=read_only, llm_tasks=tasks
+        settings,
+        schema=schema,
+        instructions=instructions,
+        prompts=prompts,
+        read_only=read_only,
+        allow_remote_code=allow_remote_code,
+        llm_tasks=tasks,
     )
 
 
@@ -827,11 +836,12 @@ async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | 
     raise NotFoundError("Relation", rid, f"{invalidated_note(latest)}; {hint}")
 
 
-def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
+def code_roots(paths: list[str] | None, tool: str = "index_code", allow_remote: bool = False) -> list[str]:
     """Resolve the directories an MCP index_code or sync_folder call names, keeping them inside the working directory.
 
     @param paths (list[str] | None): directories relative to the working directory, or None for the directory itself.
     @param tool (str): the tool name the error messages start with.
+    @param allow_remote (bool): whether index_code may fetch network git URLs.
     @return (list[str]): the real paths; raises ValidationError when the working directory is the home or filesystem
         root, or a path leads outside it.
     """
@@ -846,6 +856,13 @@ def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
         if tool == "index_code":
             path = checked_source(path)
             if remote_name(path) is not None:
+                if not allow_remote and not path.lower().startswith("file:"):
+                    raise ValidationError(
+                        f"{tool} fetches remote git URLs only when the server is started with --allow-remote-code; "
+                        f"{mask_uri(path)!r} is a remote URL",
+                        code="remote_code_disabled",
+                        field="paths",
+                    )
                 roots.append(path)
                 continue
         real = os.path.realpath(os.path.join(base, path))

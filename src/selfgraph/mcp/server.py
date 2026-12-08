@@ -38,7 +38,7 @@ from ..runtime import (
     PREFERENCE_CLEARABLE,
     SYNC_GLOBS,
     GraphSettings,
-    _read_only,
+    _switch,
     bind_params,
     build_graph,
     check_settings,
@@ -569,12 +569,14 @@ async def index_code(
     base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its
     handler to an Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it
     matches with REQUESTS. paths are directories inside the server's working directory (default: the working directory
-    itself) or remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside
-    the working directory is read, and the project is never run or built. Unchanged files cost no write. languages
-    limits the run to these language ids. remove_missing retires the files indexed before that this run did not index.
-    Returns counts by status, the files that changed, and the skipped files and notices.
+    itself) or, when the server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a
+    remote root; nothing outside the working directory is read, and the project is never run or built. Unchanged
+    files cost no write. languages limits the run to these language ids. remove_missing retires the files indexed
+    before that this run did not index. Returns counts by status, the files that changed, and the skipped files and
+    notices.
     """
-    roots = code_roots(paths)
+    allowed = _switch((_settings or settings_from_env()).allow_remote_code, "allow_remote_code")
+    roots = code_roots(paths, allow_remote=allowed)
     g = await _graph_handle()
     return code_summary(
         surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing, ref=ref))
@@ -1586,7 +1588,7 @@ def build_server(name: str = "selfgraph"):
     """
     from .. import __version__
 
-    read_only = _read_only((_settings or settings_from_env()).read_only)
+    read_only = _switch((_settings or settings_from_env()).read_only)
     instructions = READ_ONLY_INSTRUCTIONS if read_only else INSTRUCTIONS
     server_class = _server_class()
     if "version" in inspect.signature(server_class).parameters:

@@ -156,6 +156,7 @@ class _ConnectionOptions(TypedDict, total=False):
     level: tiers.Level | None
     max_tier: tiers.Level | None
     read_only: bool | str | None
+    allow_remote_code: bool | str | None
 
 
 class _GraphOptions(TypedDict, total=False):
