@@ -1305,6 +1305,7 @@ function suite(spec: StoreSpec) {
       ["Syme made F# and Hejlsberg made C#.", ["thing:syme", "thing:f-sharp", "thing:hejlsberg", "thing:c-sharp"]],
       ["Ann uses .NET. Zed uses NET.", ["thing:ann", "thing:dot-net", "thing:zed", "thing:net"]],
       ["Kim uses ..NET.", ["thing:kim", "thing:dot-net"]],
+      ["He left...Alice stayed.", ["thing:alice"]],
       ["Microsoft .NET and ASP.NET ship.", ["thing:microsoft-dot-net", "thing:asp-net"]],
       [
         "C++20 replaced C++17. Ritchie made C.",
