@@ -308,6 +308,7 @@ function suite(spec: StoreSpec): void {
     });
     const edges = vi.spyOn(g.store, "matchEdges");
     const nodes = vi.spyOn(g.store, "matchNodes");
+    const streamed = g.store instanceof KuzuStore ? vi.spyOn(g.store, "iterNodes") : null;
     const writes = vi.spyOn(g.store, "upsertNode").mockImplementation(async () => {
       throw new Error("diff wrote");
     });
@@ -316,7 +317,10 @@ function suite(spec: StoreSpec): void {
       expect(result.entities_created).toHaveLength(505);
       expect(new Set(result.relations_added.map((r) => r.id)).size).toBe(505);
       expect(edges.mock.calls.every(([, o]) => Array.isArray(o?.from_in))).toBe(true);
-      expect(nodes.mock.calls.some(([, , o]) => typeof o?.id_gt === "string")).toBe(true);
+      if (streamed) {
+        expect(streamed).toHaveBeenCalled();
+        expect(nodes.mock.calls.some(([, , o]) => typeof o?.id_gt === "string")).toBe(false);
+      } else expect(nodes.mock.calls.some(([, , o]) => typeof o?.id_gt === "string")).toBe(true);
       expect(writes).not.toHaveBeenCalled();
     } finally {
       vi.restoreAllMocks();

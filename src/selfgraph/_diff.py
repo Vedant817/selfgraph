@@ -34,7 +34,7 @@ def _nodes(runner: Any, ns: str, label: str) -> AsyncIterator[list[dict[str, Any
     @param label (str): the node label.
     @return (AsyncIterator[list[dict[str, Any]]]): each non-empty page of node properties.
     """
-    return _ops._keyset(lambda after, limit: runner.match_nodes(ns, label, order_by="id", id_gt=after, limit=limit))
+    return _ops.scan_nodes(runner, ns, label)
 
 
 def _own(relation: Relation) -> list[Certification]:

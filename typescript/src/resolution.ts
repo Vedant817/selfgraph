@@ -480,7 +480,7 @@ export async function findEntities(
       yield await runner.entitiesMatching(ns, [index]);
       return;
     }
-    yield* ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+    yield* ops.scanNodes(runner, ns, L_ENTITY);
   }
   const found: EntityMatch[] = [];
   for await (const rows of candidates()) {
@@ -541,7 +541,7 @@ export async function duplicateEntities(
   args.signal?.throwIfAborted();
   const wanted = args.type === null ? null : compatibleTypes(args.type, args.schema);
   const buckets = new Map<string, Entity[]>();
-  const pages = ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+  const pages = ops.scanNodes(runner, ns, L_ENTITY);
   for await (const rows of pages) {
     for (const ent of rows.map(decodeEntity)) {
       const tkey = ops.entityTypeKey(ent.type);
@@ -1058,7 +1058,7 @@ export async function planResolution(
       yield [...found.values(), ...(await runner.entitiesMatching(ns, keys))];
       return;
     }
-    yield* ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+    yield* ops.scanNodes(runner, ns, L_ENTITY);
   }
   const pool = new Map<string, Entity>();
   for await (const rows of candidates()) {

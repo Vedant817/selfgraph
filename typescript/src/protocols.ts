@@ -192,6 +192,28 @@ export interface GraphPrimitives {
   deleteEdgesFrom?(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number>;
   matchEdges(ns: string, options: MatchEdgesOptions): Promise<EdgeRow[]>;
   /**
+   * Yield every node of one label in id order, for a store that reads them in one query instead of one per page.
+   *
+   * @param ns (string): the namespace.
+   * @param label (string): the node label.
+   * @param page (number): the most rows per page.
+   * @return (AsyncIterable<Props[]>): each non-empty page of node properties.
+   */
+  iterNodes?(ns: string, label: string, page?: number): AsyncIterable<Props[]>;
+  /**
+   * Yield every edge between two labels in matchEdges id order, for a store that reads them in one query.
+   *
+   * @param ns (string): the namespace.
+   * @param options (Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">): the labels, and true for current versions only.
+   * @param page (number): the most rows per page.
+   * @return (AsyncIterable<EdgeRow[]>): each non-empty page of edge rows.
+   */
+  iterEdges?(
+    ns: string,
+    options: Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">,
+    page?: number,
+  ): AsyncIterable<EdgeRow[]>;
+  /**
    * Count the edges between two node labels in each namespace.
    *
    * @param fromLabel (string): the source node label.

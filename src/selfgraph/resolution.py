@@ -454,8 +454,7 @@ async def find_entities(
         if lookup is not None and not fuzzy:
             yield await lookup(ns, [index])
             return
-        fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
-        async for rows in _ops._keyset(lambda after, limit, fetch=fetch: fetch(limit=limit, id_gt=after)):
+        async for rows in _ops.scan_nodes(runner, ns, L_ENTITY):
             yield rows
 
     found: list[EntityMatch] = []
@@ -522,8 +521,7 @@ async def duplicate_entities(
     try:
         wanted = None if type is None else compatible_types(type, schema)
         buckets: dict[str, list[Entity]] = {}
-        fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
-        async for rows in _ops._keyset(lambda after, size: fetch(limit=size, id_gt=after)):
+        async for rows in _ops.scan_nodes(runner, ns, L_ENTITY):
             for ent in map(decode_entity, rows):
                 tkey = _ops.entity_type_key(ent.type)
                 if ent.placeholder or (wanted is not None and tkey not in wanted):
@@ -1016,8 +1014,7 @@ async def plan_resolution(
             keys = frozenset().union(*(match_keys(ent.name, ent.aliases, ent.external_ids) for ent in new))
             yield [*found.values(), *await lookup(ns, keys)]
             return
-        fetch = partial(runner.match_nodes, ns, L_ENTITY, equals={}, skip=0)
-        async for rows in _ops._keyset(lambda after, limit, fetch=fetch: fetch(limit=limit, id_gt=after)):
+        async for rows in _ops.scan_nodes(runner, ns, L_ENTITY):
             yield rows
 
     pool: dict[str, Entity] = {}

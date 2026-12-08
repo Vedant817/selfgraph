@@ -562,7 +562,7 @@ async function* entityPages(
           .map(decodeEntity)
           .sort((a, b) => comparePy(a.id, b.id)),
       )
-    : ops.keyset((after, limit) => ops.listEntities(store, ns, { skip: 0, limit, after }), SEED_PAGE);
+    : decodedPages(ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE));
   for await (let page of pages) {
     if (keep !== null) page = page.filter(keep);
     if (asOf === null || valid === null) {
@@ -582,6 +582,16 @@ async function* entityPages(
  */
 async function* onePage(page: Entity[]): AsyncGenerator<Entity[]> {
   if (page.length) yield page;
+}
+
+/**
+ * Decode each page of stored entity properties.
+ *
+ * @param pages (AsyncIterable<Props[]>): the pages of entity properties.
+ * @return (AsyncGenerator<Entity[]>): the decoded pages.
+ */
+async function* decodedPages(pages: AsyncIterable<Props[]>): AsyncGenerator<Entity[]> {
+  for await (const rows of pages) yield rows.map(decodeEntity);
 }
 
 /**
@@ -1796,9 +1806,7 @@ async function passageHits(
   let stats: CorpusStats | null = null;
   const found = new Map<string, [string, SearchPassage, string[]]>();
   const seenTexts = new Set<string>();
-  for await (const page of ops.keyset((after, limit) =>
-    store.matchNodes(ns, L_SOURCE_VERSION, { id_gt: after, limit }),
-  )) {
+  for await (const page of ops.scanNodes(store, ns, L_SOURCE_VERSION)) {
     const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
     const docs: string[][] = [];
     for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {

@@ -10,7 +10,7 @@ import {
   type TimelineChange,
   type TimelineEvent,
 } from "./models.js";
-import { decodeTraces, edgesAt, keyset, preferenceOf, relationOf } from "./ops.js";
+import { decodeTraces, edgesAt, preferenceOf, relationOf, scanNodes } from "./ops.js";
 import type { GraphPrimitives, Props } from "./protocols.js";
 import { decodeMerges } from "./resolution.js";
 import { cursorText, encodeCursor } from "./resources/common.js";
@@ -37,7 +37,7 @@ const ownCertifications = (relation: Relation): Certification[] =>
  * @return (AsyncGenerator<Props[]>): each non-empty page of node properties.
  */
 function nodes(runner: GraphPrimitives, ns: string, label: string): AsyncGenerator<Props[]> {
-  return keyset((after, limit) => runner.matchNodes(ns, label, { id_gt: after, limit }));
+  return scanNodes(runner, ns, label);
 }
 
 /**

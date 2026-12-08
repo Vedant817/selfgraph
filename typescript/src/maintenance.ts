@@ -96,14 +96,16 @@ export function requireNumber(
 }
 
 /**
- * Read every entity in the namespace, a page at a time.
+ * Read every entity in the namespace, in one store read when the store has iterNodes.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @return (Entity[]): the entities in id order.
  */
-export function scanEntities(runner: GraphPrimitives, ns: string): Promise<Entity[]> {
-  return ops.scan((skip, limit) => ops.listEntities(runner, ns, { skip, limit }));
+export async function scanEntities(runner: GraphPrimitives, ns: string): Promise<Entity[]> {
+  const out: Entity[] = [];
+  for await (const rows of ops.scanNodes(runner, ns, L_ENTITY)) out.push(...rows.map(decodeEntity));
+  return out;
 }
 
 /**
@@ -121,14 +123,18 @@ export async function scanLiveMerges(runner: GraphPrimitives, ns: string): Promi
 }
 
 /**
- * Read the current version of every relation in the namespace, a page at a time.
+ * Read the current version of every relation in the namespace, in one store read when the store has iterEdges.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @return (Relation[]): the current relations in id order.
  */
-export function scanRelations(runner: GraphPrimitives, ns: string): Promise<Relation[]> {
-  return ops.scan((skip, limit) => ops.listRelations(runner, ns, { skip, limit }));
+export async function scanRelations(runner: GraphPrimitives, ns: string): Promise<Relation[]> {
+  if (!runner.iterEdges) return ops.scan((skip, limit) => ops.listRelations(runner, ns, { skip, limit }));
+  const out: Relation[] = [];
+  const pages = runner.iterEdges(ns, { from_label: L_ENTITY, to_label: L_ENTITY, current_only: true });
+  for await (const edges of pages) out.push(...edges.map(ops.relationOf));
+  return out;
 }
 
 /**

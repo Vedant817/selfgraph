@@ -18,7 +18,7 @@ import { loadOptional } from "../internal/optional.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { L_ENTITY } from "../labels.js";
 import { type CypherResult, type CypherRow, checkResultDepth, type JsonValue } from "../models.js";
-import { batches } from "../ops.js";
+import { batches, PAGE } from "../ops.js";
 import {
   type CountEdgesOptions,
   DEFAULT_MATCH_LIMIT,
@@ -993,6 +993,52 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       params,
     );
     return docs(res.rows);
+  }
+
+  /**
+   * Yield every node of one label in id order, read by one query instead of one query per page.
+   *
+   * @param ns (string): the namespace.
+   * @param label (string): the node label.
+   * @param page (number): the most rows per page.
+   * @return (AsyncGenerator<Props[]>): each non-empty page of node properties.
+   */
+  async *iterNodes(ns: string, label: string, page = PAGE): AsyncGenerator<Props[]> {
+    const res = await this._run(
+      "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label " +
+        "RETURN n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns ORDER BY n.id",
+      { ns, label },
+    );
+    yield* batches(docs(res.rows), page);
+  }
+
+  /**
+   * Yield every edge between two labels in id order, read by one query instead of one query per page.
+   *
+   * @param ns (string): the namespace.
+   * @param options (Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">): the labels, and true for current versions only.
+   * @param page (number): the most rows per page.
+   * @return (AsyncGenerator<EdgeRow[]>): each non-empty page of edge rows, ordered as matchEdges orders them.
+   */
+  async *iterEdges(
+    ns: string,
+    options: Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">,
+    page = PAGE,
+  ): AsyncGenerator<EdgeRow[]> {
+    const where = ["r.ns = $ns", "a.label = $fl"];
+    const params: Props = { ns, fl: options.from_label };
+    if (options.to_label != null) {
+      where.push("b.label = $tl");
+      params.tl = options.to_label;
+    }
+    if (options.current_only) where.push("r.is_current = true");
+    const res = await this._run(
+      `MATCH (a:N)-[r:R]->(b:N) WHERE ${where.join(" AND ")} ` +
+        "RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et " +
+        "ORDER BY r.sid, r.revision, a.id, b.id, r.etype",
+      params,
+    );
+    yield* batches(res.rows.map(edgeRow), page);
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {

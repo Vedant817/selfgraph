@@ -443,7 +443,7 @@ export function aliasList(name: string, items: readonly string[]): string[] {
   return dedupList(items.map(cleanText)).filter((a) => a && casefold(a) !== own);
 }
 
-const PAGE = 500;
+export const PAGE = 500;
 const BATCH = 1000;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
@@ -551,6 +551,20 @@ export async function* keyset<T extends { id?: unknown }>(
     if (rows.length < page) return;
     after = rows[rows.length - 1]!.id as string;
   }
+}
+
+/**
+ * Yield every node of one label in id-ordered pages, from one store read when the store has iterNodes.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param label (string): the node label.
+ * @param page (number): the most rows per page.
+ * @return (AsyncGenerator<Props[]>): each non-empty page of node properties, in id order.
+ */
+export async function* scanNodes(runner: Runner, ns: string, label: string, page = PAGE): AsyncGenerator<Props[]> {
+  if (runner.iterNodes) yield* runner.iterNodes(ns, label, page);
+  else yield* keyset((after, limit) => runner.matchNodes(ns, label, { id_gt: after, limit }), page);
 }
 
 /**
@@ -4545,7 +4559,7 @@ export async function currentVersions(runner: Runner, ns: string, sourceId: stri
  */
 export async function sourceIds(runner: Runner, ns: string): Promise<string[]> {
   const out: string[] = [];
-  for await (const page of keyset((after, limit) => runner.matchNodes(ns, L_SOURCE, { id_gt: after, limit }))) {
+  for await (const page of scanNodes(runner, ns, L_SOURCE)) {
     out.push(...page.map((row) => row.source_id as string));
   }
   return out.sort(comparePy);
