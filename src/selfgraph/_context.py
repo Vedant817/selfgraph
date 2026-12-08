@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from typing import Literal, get_args
 
 from pydantic import TypeAdapter
 
-from ._payload import context_payload
+from ._payload import context_payload, quote_fence
 from .errors import ValidationError
 from .models import ContextData, ContextRecord
 
@@ -55,7 +54,7 @@ def _markdown_line(record: ContextRecord) -> str:
     @return (str): Markdown list item.
     """
     text = prompt_line(record, record.n, multiline=False)
-    fence = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
+    fence = quote_fence(text, "`", 1)
     return f"- {fence} {text} {fence}"
 
 
