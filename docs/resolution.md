@@ -64,8 +64,14 @@ and HydraDB look them up in a key index. Neo4j, Memgraph, and FalkorDB filter an
 internal `_keys` list on each entity inside the database, which still visits
 every entity of the namespace but returns only the matches. A fuzzy, LLM, or
 custom resolver reads every stored entity once per insert, in id-ordered pages,
-with no cap. Memory then grows with the number of compatible entities, since the
-resolver is handed all of them.
+with no cap. A custom resolver is handed every compatible entity, so memory grows
+with their number. The built-in resolvers are handed a shortlist instead: the
+entities that share a folded name, alias, or external id with the candidate,
+plus, for `fuzzy` and `llm`, the same-type entities whose name could reach the
+lowest similarity the resolver acts on (`threshold`, or the band's low bound).
+A name can reach it only when it shares a content word with the candidate or
+enough characters for Jaro-Winkler to get there, so the shortlist never drops a
+merge the full list would make, and similarity is scored only for those names.
 
 ## DefaultResolver
 
