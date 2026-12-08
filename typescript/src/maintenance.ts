@@ -294,6 +294,7 @@ export async function mergeRelations(
     await ops.deleteEvidence(runner, ns, rid);
   }
   await ops.repointRetired(runner, ns, gone, new Map(rids.map((rid) => [rid, survivor])));
+  await ops.bury(runner, ns, "dedupe", [], gone);
   const group: DedupeGroup = {
     from_entity: ends[0],
     type: ends[1],
@@ -383,7 +384,7 @@ export async function pruneEntities(
       if (row.reverted_at == null) merges.add(row.id as string);
     }
   }
-  const counts = await ops.deleteEntities(runner, ns, doomed, caps);
+  const counts = await ops.deleteEntities(runner, ns, doomed, caps, "prune");
   return {
     counts,
     entity_ids: doomed,
@@ -425,7 +426,7 @@ export async function pruneRelations(
     if (rel.certified_at !== null && !includeCertified) certified.push(rid);
     else doomed.push(rid);
   }
-  const counts = await ops.deleteRelations(runner, ns, doomed, caps);
+  const counts = await ops.deleteRelations(runner, ns, doomed, caps, "prune");
   return { counts, entity_ids: [], relation_ids: doomed, certified, merge_ids: [] };
 }
 

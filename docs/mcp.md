@@ -528,9 +528,9 @@ code.
 times such as `7d` for the `(since, until]` known-time window. It returns the same lists as
 `graph.diff`: created entities; added, revised, retired, certified, and
 uncertified relations; added and revised preferences; created and updated
-decisions; merges and unmerges; and added source versions. `until` defaults to
-now. It scans stored records, not a full audit log. Deletes and entity edits are
-not visible; `limitations` includes that note. `entity` keeps only the changes
+decisions; merges and unmerges; added source versions; and deleted entities and
+relations. `until` defaults to now. It scans stored records, not a full audit
+log. Entity edits are not visible; `limitations` includes that note. `entity` keeps only the changes
 that involve that entity id ([one entity](retrieval.md#one-entity)).
 `timeline: true` returns `since`, `until`, `events`, `limitations` and
 `next_cursor` instead of the lists, each event `{at, change, record}`, oldest

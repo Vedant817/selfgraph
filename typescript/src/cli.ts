@@ -1551,6 +1551,9 @@ export function buildParser(): Command<[], GlobalOptions> {
         for (const m of result.entities_unmerged)
           lines.push(`- merge ${m.id}: ${m.absorbed_id} out of ${m.survivor_id}`);
         for (const v of result.source_versions_added) lines.push(`+ source ${v.source_id} version ${v.id}`);
+        for (const t of result.entities_deleted) lines.push(`x entity ${t.id} (${t.cause})`);
+        for (const t of result.relations_deleted)
+          lines.push(`x relation ${t.id} (${t.cause}): ${t.from_entity} -[${t.type}]-> ${t.to_entity}`);
         lines.push(
           `${result.entities_created.length} entities created, ${result.relations_added.length} relations added, ` +
             `${result.relations_revised.length} revised, ${result.relations_retired.length} retired, ` +
@@ -1558,7 +1561,8 @@ export function buildParser(): Command<[], GlobalOptions> {
             `${result.preferences_added.length} preferences added, ${result.preferences_revised.length} revised, ` +
             `${result.decisions_created.length} decisions created, ${result.decisions_updated.length} updated, ` +
             `${result.entities_merged.length} merges, ${result.entities_unmerged.length} unmerges, ` +
-            `${result.source_versions_added.length} source versions added`,
+            `${result.source_versions_added.length} source versions added, ` +
+            `${result.entities_deleted.length} entities deleted, ${result.relations_deleted.length} relations deleted`,
         );
         return new Text([...lines, ...more].join("\n"));
       }),

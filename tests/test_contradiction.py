@@ -612,6 +612,8 @@ def test_deleting_the_relation_that_superseded_another_restores_it():
         newest, retired = run(g.relations.versions(ACME))
         assert (newest.revision, newest.is_current, newest.invalidated_by) == (2, True, None)
         assert (newest.event_time, retired.invalidated_by) == (utc(2020), GLOBEX)
+        tombstone = next(t for t in run(g.diff("1900-01-01")).relations_deleted if t.id == GLOBEX)
+        assert tombstone.deleted_at == newest.created_at
         assert {r.id for r in run(g.retrieve("Ann", as_of=utc(2024))).subgraph.relations} == {ACME}
         assert run(g.relations.delete(ACME)).restored_relations == 0
 

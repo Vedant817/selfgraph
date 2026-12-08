@@ -943,8 +943,8 @@ class SelfGraph:
         @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
         @param cursor (str | None): the next_cursor of a previous page of the same window and entity, or None.
         @param limit (int | None): the most changes in one page, 1 to 1000, in timeline order, or None for all.
-        @return (GraphDiff): the change lists per kind: entities, relations, certifications, and history, with
-            next_cursor set when a later page holds more.
+        @return (GraphDiff): the change lists per kind: entities, relations, certifications, deletes, and history,
+            with next_cursor set when a later page holds more.
         """
         at = now()
         start = _ops.parse_time(since, "since", at)

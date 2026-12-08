@@ -102,6 +102,7 @@ from .models import (
     SyncResult,
     TermCoverage,
     TimelineEvent,
+    Tombstone,
     UnmergeResult,
     UnsupportedSentence,
 )
@@ -240,6 +241,7 @@ __all__ = [
     "ImpactResult",
     "ImpactedEntity",
     "TimelineEvent",
+    "Tombstone",
     "EntityResolver",
     "ResolutionDecision",
     "DefaultResolver",

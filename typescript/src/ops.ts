@@ -18,6 +18,7 @@ import {
   L_SOURCE,
   L_SOURCE_VERSION,
   L_STEP,
+  L_TOMBSTONE,
   L_TRACE,
   LABELS,
   PREFERENCE_EDGE_TYPES,
@@ -53,6 +54,7 @@ import {
   type Relation,
   Stance,
   Status,
+  type Tombstone,
 } from "./models.js";
 import type {
   EdgeRow,
@@ -1997,6 +1999,7 @@ async function readAlongside<T, U>(
  * @param ns (string): the namespace.
  * @param given (readonly string[]): the canonical entity ids.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
+ * @param cause (Tombstone["cause"]): what the tombstones record as the cause, "delete" or "prune".
  * @return (DeleteResult): counts of what was removed and restored.
  */
 export async function deleteEntities(
@@ -2004,9 +2007,11 @@ export async function deleteEntities(
   ns: string,
   given: readonly string[],
   caps?: ReadonlyMap<string, RelationCap> | null,
+  cause: Tombstone["cause"] = "delete",
 ): Promise<DeleteResult> {
   const counts = { ...NO_DELETES, warnings: [] };
-  const eids = [...(await nodesById(runner, ns, L_ENTITY, dedupList(given))).keys()];
+  const stored = await nodesById(runner, ns, L_ENTITY, dedupList(given));
+  const eids = [...stored.keys()];
   if (!eids.length) return counts;
   const doomed = new Set(eids);
   const [outgoing, incoming, traces, considered, foundProfiles, about, valued, survived, absorbed] =
@@ -2070,8 +2075,40 @@ export async function deleteEntities(
   for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
   for (const batch of batches(merges)) await runner.deleteNodes(ns, L_MERGE, batch);
   counts.deleted_entities = eids.length;
-  counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, new Date());
+  const at = new Date();
+  await bury(runner, ns, cause, stored.values(), newest.values(), at);
+  counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, at);
   return counts;
+}
+
+/**
+ * Write a tombstone for each deleted entity and relation, so a diff reports the delete.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param cause (Tombstone["cause"]): "delete", "prune", or "dedupe".
+ * @param entities (Iterable<Props>): the deleted entity nodes.
+ * @param relations (Iterable<EdgeRow>): one edge row of each deleted relation.
+ * @param deletedAt (Date): the delete time, shared with the restores it causes.
+ */
+export async function bury(
+  runner: Runner,
+  ns: string,
+  cause: Tombstone["cause"],
+  entities: Iterable<Props>,
+  relations: Iterable<EdgeRow>,
+  deletedAt: Date = new Date(),
+): Promise<void> {
+  const at = toIso(deletedAt)!;
+  const rows: Props[] = [...entities].map((e) => ({ kind: "entity", target_id: e.id, type: e.type }));
+  for (const e of relations) {
+    rows.push({ kind: "relation", target_id: idOf(e.props), type: e.type, from_entity: e.from_id, to_entity: e.to_id });
+  }
+  const nodes = rows.map((row): NodeRow => {
+    const tid = ids.tombstoneId(row.kind as string, row.target_id as string, at);
+    return [tid, { ...row, id: tid, ns, cause, deleted_at: at }];
+  });
+  for (const batch of batches(nodes)) await runner.upsertNodes(ns, L_TOMBSTONE, batch);
 }
 
 /**
@@ -2098,6 +2135,7 @@ export function addCounts(total: DeleteResult, counts: DeleteResult): void {
  * @param ns (string): the namespace.
  * @param rids (readonly string[]): the relation ids.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
+ * @param cause (Tombstone["cause"]): what the tombstones record as the cause, "delete" or "prune".
  * @return (DeleteResult): counts of what was removed and restored.
  */
 export async function deleteRelations(
@@ -2105,6 +2143,7 @@ export async function deleteRelations(
   ns: string,
   rids: readonly string[],
   caps?: ReadonlyMap<string, RelationCap> | null,
+  cause: Tombstone["cause"] = "delete",
 ): Promise<DeleteResult> {
   const counts = { ...NO_DELETES, warnings: [] };
   const versions = await relationVersions(runner, ns, dedupList(rids));
@@ -2121,7 +2160,9 @@ export async function deleteRelations(
   }
   await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", found);
   const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
-  counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, new Date());
+  const at = new Date();
+  await bury(runner, ns, cause, [], newest, at);
+  counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, at);
   return counts;
 }
 

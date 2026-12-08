@@ -146,6 +146,7 @@ export {
   TIMELINE_CHANGES,
   type TimelineChange,
   type TimelineEvent,
+  type Tombstone,
   type UnmergeResult,
   type UnsupportedSentence,
 } from "./models.js";

@@ -87,7 +87,9 @@ Removal goes through the normal deletes, so a pruned entity takes what
 [contradiction](schema.md#contradictions) retired is never matched or scored. It
 stays as history until an endpoint is pruned. Pruning a relation settles its
 `max_count` endpoints again as a delete does, and `deleted.restored_relations`
-counts the relations that came back.
+counts the relations that came back. Each pruned entity and relation leaves a
+tombstone with cause `prune`, which [`diff`](retrieval.md#changes-between-known-times)
+lists.
 
 A [certified](trust.md#certification) relation is kept, and so is each entity it
 connects, since removing the entity would take the relation with it. The plan
@@ -149,7 +151,8 @@ duplicates it folded, the keys each lost, and the versions it deleted.
 The `DedupeResult` lists each group's `survivor`, `duplicates`, `conflicts`,
 and `versions_lost` (each duplicate's version count, all deleted). It also has a
 `note` stating the survivor rule. Once applied, it adds `deleted` counts and logs
-one INFO line. Review `versions_lost` in the dry run before applying.
+one INFO line. Each deleted duplicate leaves a tombstone with cause `dedupe`, which
+[`diff`](retrieval.md#changes-between-known-times) lists. Review `versions_lost` in the dry run before applying.
 
 ## migrate_attributes
 
