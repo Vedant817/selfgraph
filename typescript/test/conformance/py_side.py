@@ -3680,6 +3680,7 @@ async def write(graph):
     out["repeated_id_replays"] = await repeated_id_replays(graph)
     out["placeholders"] = await placeholders(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
+    out["passage_seeds"] = await passage_seeds(graph)
     out["namespaces"] = await namespace_list(graph)
     return out
 
@@ -3756,6 +3757,31 @@ async def markdown_chunking(graph):
             "context": (await g.retrieve("Ann widget install")).context,
             "numbered": [numbered.context, numbered.evidence],
             "unknown": await error_of(g.insert.sync({"guide": MARKDOWN_DOC}, chunking="words")),
+        }
+    )
+
+
+async def passage_seeds(graph):
+    """Quote a passage no entity names, and fuse it with the passages behind the reached entities.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (dict): the seeds, reason, and evidence of a passage-only retrieve, and the fused and entity_ids contexts.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_passages")
+    await g.insert.text(
+        "Ann leads the team at Acme. The quarterly budget was cut by forty percent because revenue fell.",
+        source_id="memo",
+    )
+    for i, word in enumerate(["zebra", "quartz", "walnut", "falcon", "ember", "lotus", "marble"]):
+        await g.insert.text(f"Ann collects {word} items.", source_id=f"note-{i}")
+    await g.insert.text("The marble budget was cut twice.", source_id="cut")
+    alone = await g.retrieve("why was the budget cut", numbered=True)
+    ann = (await g.retrieve("Ann", k=1)).seeds[0].id
+    return to_jsonable(
+        {
+            "alone": [[s.id for s in alone.seeds], alone.reason, alone.evidence],
+            "fused": (await g.retrieve("Ann marble budget")).context,
+            "entity_ids": (await g.retrieve(entity_ids=[ann])).context,
         }
     )
 

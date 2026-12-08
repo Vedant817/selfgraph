@@ -804,19 +804,20 @@ function suite(spec: StoreSpec): void {
     expect(lines).toContain("SOURCE | Ann joined Acme.");
   });
 
-  it("known_at quotes a passage only once its evidence was recorded", async () => {
+  it("known_at quotes an entity passage once its evidence was recorded and a text match once stored", async () => {
     let names = ["Ann"];
     const extractor: Extractor = {
       extract: async () => ({ entities: names.map((name) => ({ type: "Person", name })) }),
     };
     const g = open({ extractor });
-    await g.entities.create("Bob", "Person");
+    const bob = (await g.entities.create("Bob", "Person")).id;
     await g.insert.text("Ann met Bob.", { source_id: "note" });
     const learned = await instant();
     names = ["Ann", "Bob"];
     await g.insert.text("Ann met Bob.", { source_id: "note" });
-    expect((await g.retrieve("Bob")).context).toContain("Ann met Bob.");
-    expect((await g.retrieve("Bob", { known_at: learned })).context).not.toContain("Ann met Bob.");
+    expect((await g.retrieve(null, { entity_ids: [bob] })).context).toContain("Ann met Bob.");
+    expect((await g.retrieve(null, { entity_ids: [bob], known_at: learned })).context).not.toContain("Ann met Bob.");
+    expect((await g.retrieve("Bob", { known_at: learned })).context).toContain("Ann met Bob.");
   });
 
   it("a supersede rerun enforces the cap, keeps the newest fact, and warns once per retired relation", async () => {

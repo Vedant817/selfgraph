@@ -1137,7 +1137,7 @@ async def _collect_passages(
         docs = []
         for texts in (await _chunk_texts(graph, ns, batch)).values():
             for section, text, _ in texts:
-                passage = f"[section: {section}]\n{text}" if section else text
+                passage = _quoted(section, text)
                 digest = content_hash(passage.encode())
                 if digest not in seen_texts:
                     docs.append(_token_list(_code_words(f"{section}\n{text}")))
@@ -1150,13 +1150,40 @@ async def _collect_passages(
         for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
             for section, text, cid in texts:
                 score = _bm25(terms, idf, _token_list(_code_words(f"{section}\n{text}")), avgdl)
-                passage = f"[section: {section}]\n{text}" if section else text
+                passage = _quoted(section, text)
                 key = (-score, sv_dist[sv], cid)
                 if score > 0 and (passage not in best or key < best[passage]):
                     best[passage] = key
         if len(best) > _MAX_PASSAGES:
             best = dict(heapq.nsmallest(_MAX_PASSAGES, best.items(), key=lambda item: item[1]))
     return {text: best[text][2] for text in sorted(best, key=best.__getitem__)}
+
+
+def _quoted(section: str, text: str) -> str:
+    """Render a chunk as retrieve quotes it, its section above its text.
+
+    @param section (str): the chunk's section, or "".
+    @param text (str): the chunk's stripped text.
+    @return (str): the passage.
+    """
+    return f"[section: {section}]\n{text}" if section else text
+
+
+def _fuse_passages(reached: dict[str, str], hits: list[SearchHit]) -> dict[str, str]:
+    """Merge the passages behind the reached entities with the namespace's best passages by reciprocal rank fusion.
+
+    @param reached (dict[str, str]): passage texts behind the reached entities and their chunk ids, best first.
+    @param hits (list[SearchHit]): the namespace's passage hits, best first.
+    @return (dict[str, str]): at most _MAX_PASSAGES passage texts and their chunk ids, best first, ties to the reached.
+    """
+    fused = dict(reached)
+    scores = {text: 1.0 / (_RRF_K + rank + 1) for rank, text in enumerate(reached)}
+    for rank, hit in enumerate(hits):
+        text = _quoted(hit.passage.section, hit.passage.text)
+        fused.setdefault(text, hit.id)
+        scores[text] = scores.get(text, 0.0) + 1.0 / (_RRF_K + rank + 1)
+    best = sorted(fused, key=lambda text: -scores[text])[:_MAX_PASSAGES]
+    return {text: fused[text] for text in best}
 
 
 async def _collect_preferences(
@@ -1432,7 +1459,8 @@ async def retrieve(
 ) -> RetrievalResult:
     """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
 
-    Seeding climbs a ladder: "bm25" scores entities lexically; "synonyms" first adds the name of each schema
+    Seeding climbs a ladder: "bm25" scores entities lexically, and every chunk in the namespace by BM25, so a fact
+    held only in passage text is quoted; "synonyms" first adds the name of each schema
     entity type the query names by alias or synonym; "embeddings" also ranks entities by the graph embedder and
     fuses the two rankings. With entity_ids, those entities are the seeds at score 1.0, all of them whatever k is.
 
@@ -1521,6 +1549,8 @@ async def retrieve(
         visible = await _visible_at(graph, ns, found, as_of, valid)
         decisions = [d for d in decisions if all(r in visible for r in refs_of(d))]
     passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of)
+    if query is not None:
+        passages = _fuse_passages(passages, await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of))
     names = {e.id: _display_name(e) for e in entities}
     mentioned = {p.subject_entity for p in preferences} | {p.value_entity for p in preferences}
     for d in decisions:
