@@ -35,17 +35,8 @@ const SKILL = readFileSync(
   "utf8",
 );
 
-const KUZU_ARGS = [
-  "-y",
-  "-p",
-  "@hydradb/selfgraph",
-  "-p",
-  "@modelcontextprotocol/sdk",
-  "-p",
-  "kuzu",
-  "selfgraph",
-  "mcp",
-];
+const NATIVE_READER = ["darwin", "win32"].includes(process.platform);
+const KUZU_ARGS = [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
 const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
 const entry = { command: SERVER_COMMAND, args: KUZU_ARGS };
 
@@ -839,4 +830,27 @@ describe("selfgraph install", () => {
       },
     });
   });
+});
+it.skipIf(!NATIVE_READER)("adds the native reader when updating an old agent entry", () => {
+  const where = dirs();
+  mkdirSync(join(where.project, ".cursor"));
+  const legacy = ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "-p", "ai", "selfgraph", "mcp"];
+  writeFileSync(
+    join(where.project, ".cursor/mcp.json"),
+    JSON.stringify({ mcpServers: { selfgraph: { command: "npx", args: legacy } } }),
+  );
+  const changes = planInstall(["cursor"], {
+    user: false,
+    remove: false,
+    command: SERVER_COMMAND,
+    args: SERVER_ARGS,
+    settings: {},
+    cwd: where.project,
+    home: where.home,
+  });
+  const text = changes.find((change) => change.path === join(where.project, ".cursor/mcp.json"))!.text!;
+  const args = JSON.parse(text).mcpServers.selfgraph.args as string[];
+  expect(args).toContain("koffi");
+  expect(args).toContain("ai");
+  expect(args.slice(-2)).toEqual(["selfgraph", "mcp"]);
 });

@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import threading
 from collections.abc import Collection, Iterable, Mapping
@@ -920,6 +921,35 @@ def scan_folder(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[i
     return found
 
 
+def _opened_path(fd: int) -> str:
+    """Get the path of an open descriptor without reopening its original pathname.
+
+    @param fd (int): an open file descriptor.
+    @return (str): its current filesystem path; raises OSError when verification fails.
+    """
+    if sys.platform == "darwin":
+        import fcntl
+
+        return os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).split(b"\0", 1)[0])
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        resolve = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+        resolve.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        resolve.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = resolve(msvcrt.get_osfhandle(fd), buffer, len(buffer), 0)
+        if length == 0 or length >= len(buffer):
+            raise OSError("cannot resolve the open file")
+        path = buffer.value
+        if path.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + path[8:]
+        return path.removeprefix("\\\\?\\")
+    return os.path.realpath(f"/proc/self/fd/{fd}", strict=True)
+
+
 def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | None, str | None]:
     """Read a file as UTF-8 text for sync.
 
@@ -928,10 +958,25 @@ def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | Non
     @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
     @return (tuple[str | None, str | None]): the text, or None with the reason the file is skipped.
     """
-    if inside is not None and not os.path.realpath(folder / path).startswith(inside + os.sep):
-        return None, "it leads outside the server's working directory"
     try:
-        data = (folder / path).read_bytes()
+        if inside is None:
+            data = (folder / path).read_bytes()
+        else:
+            resolved = os.path.realpath(folder / path)
+            prefix = inside.rstrip(os.sep) + os.sep
+            if not resolved.startswith(prefix):
+                return None, "it leads outside the server's working directory"
+            fd = os.open(
+                resolved,
+                os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+            )
+            with os.fdopen(fd, "rb") as source:
+                opened = _opened_path(source.fileno())
+                if not opened.startswith(prefix):
+                    return None, "it leads outside the server's working directory"
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    return None, "it cannot be read"
+                data = source.read()
     except OSError:
         return None, "it cannot be read"
     try:

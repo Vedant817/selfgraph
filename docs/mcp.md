@@ -431,6 +431,13 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
 - A linked file inside the folder is followed only when it leads inside the
   working directory. One that leads outside it is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning and is never read.
+- The file is opened once, checked through its descriptor, and read through that
+  same descriptor. Linux uses `/proc/self/fd`, macOS uses `F_GETPATH`, and Windows
+  uses `GetFinalPathNameByHandleW`. Windows short-name aliases are expanded
+  before the allowed root is captured. A failed descriptor check skips the file.
+- TypeScript sandboxed reads on macOS and Windows need the optional `koffi`
+  package (`npm install koffi`). `selfgraph install` includes it in agent setup
+  on those platforms. Python uses only its standard library.
 - It returns the sync result the CLI prints: `sources`, each with its
   `status`, and `warnings`.
 - `remove_missing` retires every other source in the namespace, so the tool is

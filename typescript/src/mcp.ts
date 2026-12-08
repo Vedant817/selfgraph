@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
 import { z } from "zod";
@@ -12,6 +12,7 @@ import { diffTimelineView } from "./diff.js";
 import { internalError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
 import { BLANK, blankLexicalTokens, checkCypherLimits } from "./internal/cypherGuard.js";
+import { realPath } from "./internal/filePath.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
 import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
@@ -523,6 +524,7 @@ export const TOOLS: Tool[] = [
       chunking: z.enum(CHUNKINGS).default("tokens"),
     },
     run: async (g, a) => {
+      const inside = realPath(process.cwd());
       const folder = codeRoots([a.directory], "sync_folder")[0]!;
       let isDirectory = false;
       try {
@@ -536,9 +538,7 @@ export const TOOLS: Tool[] = [
         contradiction: a.contradiction,
         chunking: a.chunking,
       };
-      return surfaced(
-        await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, realpathSync(process.cwd())),
-      );
+      return surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside));
     },
   }),
   tool({
