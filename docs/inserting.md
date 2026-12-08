@@ -142,7 +142,9 @@ Each source gets one status:
   extracts the whole text again, so the failed chunks are retried, and a run
   with no failed chunk marks the version complete.
 - Sources run one at a time in source id order, each in its own transaction. If
-  a sync stops partway, run it again: the sources it finished are unchanged.
+  a sync stops partway, run it again: the sources it finished are unchanged, and
+  a source whose write failed is written again in full, since its new version is
+  linked only after every other write.
 - A source that fails gets the status `failed` and a
   [`source_failed`](errors.md#source_failed) warning, and the sources after it
   still run. When any source failed, `remove_missing` retires nothing in that

@@ -1,7 +1,45 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 import { type Extractor, type LLMClient, type SyncResult, ValidationError } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
+
+const failing = vi.hoisted(() => ({ op: null as string | null }));
+
+vi.mock("../src/ops.js", async (original) => {
+  const ops = await original<typeof import("../src/ops.js")>();
+  /**
+   * Wrap an ops write so it throws while failing.op names it.
+   *
+   * @param name (string): the ops function name.
+   * @param fn ((...args: A) => Promise<R>): the real function.
+   * @return ((...args: A) => Promise<R>): the wrapped function.
+   */
+  function crashing<A extends unknown[], R>(name: string, fn: (...args: A) => Promise<R>) {
+    return (...args: A): Promise<R> =>
+      failing.op === name ? Promise.reject(new Error("crash mid-write")) : fn(...args);
+  }
+  return {
+    ...ops,
+    upsertRelations: crashing("upsertRelations", ops.upsertRelations),
+    upsertPreferences: crashing("upsertPreferences", ops.upsertPreferences),
+  };
+});
+
+/**
+ * Run a sync while one ops write throws.
+ *
+ * @param run (() => Promise<SyncResult>): the sync.
+ * @param op (string): the ops function that throws.
+ * @return (Promise<SyncResult>): the sync result.
+ */
+async function crashDuring(run: () => Promise<SyncResult>, op: string): Promise<SyncResult> {
+  failing.op = op;
+  try {
+    return await run();
+  } finally {
+    failing.op = null;
+  }
+}
 
 /**
  * An extractor that counts its calls and reads one "from TYPE to" relation per line, between Thing entities.
@@ -116,6 +154,51 @@ function suite(spec: StoreSpec): void {
     expect(then.seeds.map((s) => s.id).sort()).toEqual(["thing:cat", "thing:tea"]);
     await g.insert.sync({ "a.md": "ann KNOWS bob", "b.md": "cat LIKES tea" });
     expect((await g.retrieve("cat tea")).seeds.map((s) => s.id).sort()).toEqual(["thing:cat", "thing:tea"]);
+  });
+
+  it("writes a sync that failed mid-write again", async () => {
+    const g = open({ extractor: countingExtractor() });
+    expect(statuses(await crashDuring(() => g.insert.sync({ "a.md": "ann KNOWS bob" }), "upsertRelations"))).toEqual({
+      "a.md": "failed",
+    });
+    const retry = await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    expect(statuses(retry)).toEqual({ "a.md": "added" });
+    expect((await g.relations.list()).items.map((r) => r.type)).toEqual(["KNOWS"]);
+  });
+
+  it("writes a failed sync back to an older text again", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const first = await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    await g.insert.sync({ "a.md": "ann LIKES tea" });
+    expect(statuses(await crashDuring(() => g.insert.sync({ "a.md": "ann KNOWS bob" }), "upsertPreferences"))).toEqual({
+      "a.md": "failed",
+    });
+    const retry = await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    expect(statuses(retry)).toEqual({ "a.md": "updated" });
+    expect(retry.sources[0]!.source_version).toBe(first.sources[0]!.source_version);
+    expect((await g.relations.list()).items.map((r) => r.type)).toEqual(["KNOWS"]);
+  });
+
+  it("replaces the version a failed sync left on a later sync", async () => {
+    const g = open({ extractor: countingExtractor() });
+    await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    expect(statuses(await crashDuring(() => g.insert.sync({ "a.md": "zed KNOWS quux" }), "upsertRelations"))).toEqual({
+      "a.md": "failed",
+    });
+    await g.insert.sync({ "a.md": "ann LIKES tea" });
+    expect((await g.search("quux", { kinds: ["passage"] })).hits).toEqual([]);
+    const records = (await g.retrieve("zed quux")).context_records;
+    expect(records.filter((r) => r.kind === "passage").map((r) => r.text)).toEqual([]);
+  });
+
+  it("retires the version of a removed source whose only sync failed", async () => {
+    const g = open({ extractor: countingExtractor() });
+    expect(statuses(await crashDuring(() => g.insert.sync({ "a.md": "zed KNOWS quux" }), "upsertRelations"))).toEqual({
+      "a.md": "failed",
+    });
+    const left = spec.transactional ? {} : { "a.md": "removed" };
+    expect(statuses(await g.insert.sync({}, { remove_missing: true }))).toEqual(left);
+    expect((await g.search("quux", { kinds: ["passage"] })).hits).toEqual([]);
   });
 
   it("leaves a source with null text as it is", async () => {

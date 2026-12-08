@@ -72,7 +72,7 @@ from .models import (
     check_options,
 )
 from .protocols import Extractor, GraphStore, Provider, Reranker
-from .provenance import record_source
+from .provenance import link_version, record_source
 from .resolution import (
     EntityResolver,
     ResolverMode,
@@ -1437,22 +1437,6 @@ class SelfGraph:
             if judgment is not None:
                 found.extend(await judgment(created_at))
 
-            diff = None
-            if replace_source and source_id is not None and source_version is not None:
-                produced = {r.id for r in relations}
-                at = aware(default_event_time or created_at)
-                retired, notes = (
-                    ([], [])
-                    if incomplete
-                    else await _ops.replace_source(
-                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
-                    )
-                )
-                found.extend(notes)
-                if conflicts == "supersede" and caps:
-                    relations = await _ops.restore_stated(tx, ns, retired, relations, caps, created_at)
-                diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
-
             preferences = await _ops.upsert_preferences(
                 tx, ns, list(resolved.preferences), default_event_time=default_event_time, created_at=created_at
             )
@@ -1491,6 +1475,24 @@ class SelfGraph:
                     evidence=base_evidence,
                     created_at=created_at,
                 )
+            diff = None
+            if replace_source and source_id is not None and source_version is not None:
+                produced = {r.id for r in relations}
+                at = aware(default_event_time or created_at)
+                retired, notes = (
+                    ([], [])
+                    if incomplete
+                    else await _ops.replace_source(
+                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
+                    )
+                )
+                found.extend(notes)
+                if conflicts == "supersede" and caps:
+                    relations = await _ops.restore_stated(tx, ns, retired, relations, caps, created_at)
+                diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
+
+            if source_id is not None and source_version is not None:
+                await link_version(tx, ns, source_id, source_version)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),

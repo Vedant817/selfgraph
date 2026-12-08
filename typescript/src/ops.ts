@@ -4677,7 +4677,7 @@ export async function sourceTargets(runner: Runner, ns: string, sourceId: string
 }
 
 /**
- * List the versions of a source that no other version replaced, oldest first.
+ * List the linked versions of a source that no other version replaced, oldest first.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -4685,13 +4685,21 @@ export async function sourceTargets(runner: Runner, ns: string, sourceId: string
  * @return (string[]): the version ids, by creation time and then id.
  */
 export async function currentVersions(runner: Runner, ns: string, sourceId: string): Promise<string[]> {
-  return (await versionsOf(runner, ns, sourceId))
+  return unreplaced(await versionsOf(runner, ns, sourceId));
+}
+
+/** List every version node of a source, linked or left unlinked by a failed insert. */
+const versionNodes = (runner: Runner, ns: string, sourceId: string): Promise<Props[]> =>
+  scan(nodeListing(runner, ns, L_SOURCE_VERSION, { equals: { source_id: sourceId } }), Infinity, BATCH);
+
+/** Keep the version ids no other version replaced, oldest first, by creation time and then id. */
+const unreplaced = (rows: Props[]): string[] =>
+  rows
     .filter((row) => (row.replaced_by ?? null) === null)
     .sort(
       (a, b) => comparePy(a.created_at as string, b.created_at as string) || comparePy(a.id as string, b.id as string),
     )
     .map((row) => row.id as string);
-}
 
 /**
  * List the entities with evidence only from replaced source versions and no current relation, as a removed file's.
@@ -4785,8 +4793,8 @@ export async function replaceSource(
 }
 
 /**
- * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version
- * is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
+ * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version,
+ * linked or not, is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -4802,7 +4810,7 @@ export async function removeSource(
   at: Date,
   known: Date,
 ): Promise<[string[], InsertWarning[]] | null> {
-  const current = await currentVersions(runner, ns, sourceId);
+  const current = unreplaced(await versionNodes(runner, ns, sourceId));
   if (!current.length) return null;
   const stale = await sourceTargets(runner, ns, sourceId);
   return supersedeSource(runner, ns, sourceId, null, current.at(-1)!, stale, at, known);
@@ -4876,7 +4884,7 @@ async function supersedeSource(
   await retireRelations(runner, ns, retirements, known);
   const knownAt = toIso(known);
   const marks: NodeRow[] = [];
-  for (const row of await versionsOf(runner, ns, sourceId)) {
+  for (const row of await versionNodes(runner, ns, sourceId)) {
     const replacedBy = row.replaced_by ?? null;
     const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
     if (row.id === keep && replacedBy !== null) {

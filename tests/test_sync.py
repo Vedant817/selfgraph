@@ -1,7 +1,7 @@
 import pytest
-from helpers import FakeLLM, fresh_graph, run
+from helpers import AUTO_COMMIT, FakeLLM, fresh_graph, run
 
-from selfgraph import EntityInput, Extraction, RelationInput, ValidationError
+from selfgraph import EntityInput, Extraction, RelationInput, ValidationError, _ops
 
 
 class CountingExtractor:
@@ -113,6 +113,54 @@ def test_entities_of_a_removed_source_no_longer_seed_search_or_retrieve():
     assert {s.id for s in run(g.retrieve("cat tea", as_of=then)).seeds} == {"thing:cat", "thing:tea"}
     run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea"}))
     assert {s.id for s in run(g.retrieve("cat tea")).seeds} == {"thing:cat", "thing:tea"}
+
+
+async def crash(*args, **kwargs):
+    raise RuntimeError("crash mid-write")
+
+
+def test_a_sync_that_failed_mid_write_is_written_again(monkeypatch):
+    g = fresh_graph("sync-crash", extractor=CountingExtractor())
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    retry = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert statuses(retry) == {"a.md": "added"}
+    assert [r.type for r in run(g.relations.list()).items] == ["KNOWS"]
+
+
+def test_a_failed_sync_back_to_an_older_text_is_written_again(monkeypatch):
+    g = fresh_graph("sync-crash-back", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    run(g.insert.sync({"a.md": "ann LIKES tea"}))
+    monkeypatch.setattr(_ops, "upsert_preferences", crash)
+    assert statuses(run(g.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    retry = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert statuses(retry) == {"a.md": "updated"}
+    assert retry.sources[0].source_version == first.sources[0].source_version
+    assert [r.type for r in run(g.relations.list()).items] == ["KNOWS"]
+
+
+def test_a_later_sync_replaces_the_version_a_failed_sync_left(monkeypatch):
+    g = fresh_graph("sync-crash-orphan", extractor=CountingExtractor())
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync({"a.md": "zed KNOWS quux"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    run(g.insert.sync({"a.md": "ann LIKES tea"}))
+    assert run(g.search("quux", kinds=["passage"])).hits == []
+    assert [r.text for r in run(g.retrieve("zed quux")).context_records if r.kind == "passage"] == []
+
+
+def test_removing_a_source_whose_only_sync_failed_retires_its_version(monkeypatch):
+    g = fresh_graph("sync-crash-remove", extractor=CountingExtractor())
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync({"a.md": "zed KNOWS quux"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    left = {"a.md": "removed"} if AUTO_COMMIT else {}
+    assert statuses(run(g.insert.sync({}, remove_missing=True))) == left
+    assert run(g.search("quux", kinds=["passage"])).hits == []
 
 
 def test_a_none_text_leaves_its_source_as_it_is():
