@@ -28,7 +28,7 @@ import {
   SERVER_COMMAND,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
-import { isPlainObject, pyRepr } from "./internal/py.js";
+import { isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
 import { runHttp, runStdio } from "./mcp.js";
 import {
@@ -1477,6 +1477,40 @@ export function buildParser(): Command<[], GlobalOptions> {
           throw new ValidationError(`cannot write the facts to ${pyRepr(file)}: ${writeError(exc)}`, { field: "file" });
         }
         return { file, ...Object.fromEntries(Object.entries(facts).map(([key, items]) => [key, items.length])) };
+      }),
+    );
+  exporter
+    .command("snapshot [file]")
+    .description("write every stored row of the namespace, history included, as JSONL to FILE, or stdout")
+    .action((file: string | undefined, _o, cmd) =>
+      emit(cmd, async (g) => {
+        const rows = await g.exportSnapshot();
+        const text = rows.map((row) => pyJsonDumps(row, { sortKeys: true, ensureAscii: false })).join("\n");
+        if (file === undefined) return new Text(text);
+        try {
+          writeFileSync(file, `${text}\n`, "utf8");
+        } catch (exc) {
+          throw new ValidationError(`cannot write the snapshot to ${pyRepr(file)}: ${writeError(exc)}`, {
+            field: "file",
+          });
+        }
+        const count = (kind: string) => rows.filter((row) => row.kind === kind).length;
+        return { file, nodes: count("node"), edges: count("edge") };
+      }),
+    );
+  program
+    .command("import")
+    .description("restore an export")
+    .command("snapshot <file>")
+    .description("restore snapshot JSONL from FILE ('-' for stdin) into an empty namespace")
+    .action((file: string, _o, cmd) =>
+      emit(cmd, async (g) => {
+        const rows = readText(file)
+          .split("\n")
+          .map((line, i) => [line, i + 1] as const)
+          .filter(([line]) => line.trim())
+          .map(([line, n]) => parseJson(line, ` in ${pyRepr(file)} line ${n}`, "file"));
+        return { file, ...(await g.importSnapshot(rows as Record<string, unknown>[])) };
       }),
     );
   maintenanceCommands(program);

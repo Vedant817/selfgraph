@@ -1,0 +1,104 @@
+import json
+
+import pytest
+from helpers import WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
+
+from selfgraph import ValidationError, relation_id
+from selfgraph.runtime import to_jsonable
+
+ANN_ACME = relation_id("person:ann", "WORKS_AT", "company:acme")
+ANN_GLOBEX = relation_id("person:ann", "WORKS_AT", "company:globex")
+ENTITIES = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]
+
+
+def _graph():
+    return fresh_graph("snapshot", schema=WORKS_AT_SPEC, contradiction="supersede")
+
+
+def _filled():
+    g = _graph()
+    facts = {"entities": ENTITIES, "relations": [works_at("acme", 2020)]}
+    run(g.insert.text("Ann works at Acme since 2020.", source_id="cv", facts=facts))
+    more = [{"type": "Company", "name": "Globex"}, {"type": "Person", "name": "Annie"}]
+    run(g.insert.facts({"entities": more, "relations": [works_at("globex", 2021)]}))
+    run(g.entities.merge("person:ann", "person:annie"))
+    return g, instant()
+
+
+def _view(g, held):
+    def ids(**at):
+        return sorted(r.id for r in run(g.retrieve("Ann", **at)).subgraph.relations)
+
+    return {
+        "hits": [(hit.kind, hit.id) for hit in run(g.search("Ann Acme")).hits],
+        "as_of": ids(as_of=utc(2020, 6)),
+        "known_at": ids(known_at=held),
+        "versions": to_jsonable(run(g.relations.versions(ANN_ACME))),
+        "merges": to_jsonable(run(g.entities.merges("person:ann")).items),
+    }
+
+
+def test_snapshot_restores_sources_passages_versions_merges_and_timestamps():
+    g, held = _filled()
+    rows = run(g.export_snapshot())
+    back = _graph()
+    assert run(back.import_snapshot(rows)) == {"nodes": len(rows) - 1 - 4, "edges": 4}
+    again = run(back.export_snapshot())
+    assert again[0] == {"kind": "snapshot", "version": 1, "namespace": back.namespace}
+    assert again[1:] == rows[1:]
+    view = _view(back, held)
+    assert view == _view(g, held)
+    assert ("passage", f"{run(g.relations.evidence(ANN_ACME)).items[0].source_version}:chunk:0") in view["hits"]
+    assert view["as_of"] == [ANN_ACME]
+    assert view["known_at"] == [ANN_GLOBEX]
+    assert [v.invalidated_at for v in run(back.relations.versions(ANN_ACME))] == [utc(2021)]
+    assert view["merges"][0]["absorbed_id"] == "person:annie"
+
+
+def test_import_snapshot_needs_an_empty_namespace_and_valid_rows():
+    g, _ = _filled()
+    rows = run(g.export_snapshot())
+    with pytest.raises(ValidationError, match="it already holds data") as err:
+        run(g.import_snapshot(rows))
+    assert (err.value.code, err.value.field) == ("invalid_argument", "namespace")
+    bad = [
+        ({"rows": rows}, "snapshot must be a list of rows, got object"),
+        ([], "snapshot row 0 must be a header with kind 'snapshot' and version 1"),
+        ([{**rows[0], "version": 2}], "snapshot row 0 must be a header"),
+        ([rows[0], {**rows[1], "label": "Nope"}], "snapshot row 1 is not a valid node or edge row"),
+        ([rows[0], {**rows[-1], "from_id": None}], "snapshot row 1 is not a valid node or edge row"),
+    ]
+    for given, message in bad:
+        with pytest.raises(ValidationError, match=message) as err:
+            run(_graph().import_snapshot(given))
+        assert err.value.field == "snapshot"
+
+
+def test_import_snapshot_rejects_an_edge_whose_endpoint_is_not_a_node_row():
+    g = _graph()
+    run(g.insert.facts({"entities": ENTITIES, "relations": [works_at("acme", 2020)]}))
+    rows = run(g.export_snapshot())
+    kept = [r for r in rows if not (r["kind"] == "node" and r["props"]["id"] == "company:acme")]
+    edge = next(i for i, r in enumerate(kept) if r["kind"] == "edge" and r["to_id"] == "company:acme")
+    with pytest.raises(ValidationError) as err:
+        run(_graph().import_snapshot(kept))
+    assert (str(err.value), err.value.code, err.value.field) == (
+        f"snapshot row {edge} is an edge whose to node Entity 'company:acme' is not a node row in the snapshot",
+        "invalid_argument",
+        "snapshot",
+    )
+
+
+def test_cli_exports_snapshot_jsonl_that_import_snapshot_restores(capsys, tmp_path):
+    g, _ = _filled()
+    rows = run(g.export_snapshot())
+    from selfgraph.cli import build_parser, dispatch
+
+    run(dispatch(g, build_parser().parse_args(["export", "snapshot"])))
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == rows
+    path = str(tmp_path / "graph.jsonl")
+    counts = {"nodes": len(rows) - 5, "edges": 4}
+    assert cli(g, ["export", "snapshot", path], capsys) == {"file": path, **counts}
+    back = _graph()
+    assert cli(back, ["import", "snapshot", path], capsys) == {"file": path, **counts}
+    assert run(back.export_snapshot())[1:] == rows[1:]
