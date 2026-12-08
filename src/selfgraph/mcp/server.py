@@ -39,8 +39,10 @@ from ..runtime import (
     DECISION_CLEARABLE,
     PREFERENCE_CLEARABLE,
     SYNC_GLOBS,
+    TOOL_PROFILES,
     GraphSettings,
     _switch,
+    _tool_profile,
     bind_params,
     build_graph,
     check_settings,
@@ -1463,6 +1465,38 @@ _READ_ONLY = frozenset(
         "maintenance_duplicate_entities",
     }
 )
+_CORE = frozenset(
+    {
+        "check_readiness",
+        "check_answerable",
+        "find_entities",
+        "retrieve",
+        "search",
+        "neighbors",
+        "find_path",
+        "insert_facts",
+        "insert_text",
+        "graph_diff",
+        "list_namespaces",
+        "use_namespace",
+    }
+)
+_ADMIN = frozenset(
+    {
+        "draft_schema_from_tables",
+        "suggest_schema",
+        "certify_relation",
+        "uncertify_relation",
+        "run_cypher",
+        "maintenance_decay",
+        "maintenance_prune",
+        "maintenance_dedupe_relations",
+        "maintenance_rename_type",
+        "maintenance_migrate_attributes",
+        "maintenance_duplicate_entities",
+    }
+)
+_ALIASES = frozenset({"upsert_text", "upsert_facts"})
 _DESTRUCTIVE = frozenset(
     {"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type", "maintenance_migrate_attributes"}
 )
@@ -1511,16 +1545,28 @@ def _annotations(name: str) -> dict[str, bool]:
     return {"destructiveHint": destructive, "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT}
 
 
-def _served_tools(read_only: bool) -> list[Callable[..., Awaitable[Any]]]:
-    """The tools a server registers: every tool, or in read-only mode the reads plus use_namespace.
+def _profile_rank(name: str) -> int:
+    """The index in TOOL_PROFILES of the smallest profile that serves a tool.
+
+    @param name (str): the tool name.
+    @return (int): 0 for core, 1 for write, 2 for admin, 3 for the aliases only all serves.
+    """
+    return 0 if name in _CORE else 3 if name in _ALIASES else 2 if name in _ADMIN else 1
+
+
+def _served_tools(read_only: bool, tools: str = "core") -> list[Callable[..., Awaitable[Any]]]:
+    """The tools a server registers: those of the profile, and in read-only mode only its reads plus use_namespace.
 
     @param read_only (bool): whether the server is read-only.
+    @param tools (str): the tool profile: core, write, admin, or all.
     @return (list[Callable[..., Awaitable[Any]]]): the tool functions, in TOOLS order.
     """
+    rank = TOOL_PROFILES.index(tools)
     return [
         fn
         for fn in TOOLS
-        if not read_only or "readOnlyHint" in _annotations(fn.__name__) or fn.__name__ == "use_namespace"
+        if _profile_rank(fn.__name__) <= rank
+        and (not read_only or "readOnlyHint" in _annotations(fn.__name__) or fn.__name__ == "use_namespace")
     ]
 
 
@@ -1611,14 +1657,15 @@ def _check_tool_name(server: Any, hinted: set[str]) -> None:
 
 
 def build_server(name: str = "selfgraph"):
-    """Create an MCP server with every tool, or only the reads in read-only mode. Requires selfgraph[mcp].
+    """Create an MCP server with the configured profile's tools, only its reads when read-only. Requires selfgraph[mcp].
 
     @param name (str): the server name.
     @return (MCPServer | FastMCP): the server.
     """
     from .. import __version__
 
-    read_only = _switch((_settings or settings_from_env()).read_only)
+    settings = _settings or settings_from_env()
+    read_only = _switch(settings.read_only)
     instructions = READ_ONLY_INSTRUCTIONS if read_only else INSTRUCTIONS
     server_class = _server_class()
     if "version" in inspect.signature(server_class).parameters:
@@ -1629,7 +1676,7 @@ def build_server(name: str = "selfgraph"):
     logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
-    for fn in _served_tools(read_only):
+    for fn in _served_tools(read_only, _tool_profile(settings.tools)):
         kwargs: dict[str, Any] = {"structured_output": True} if "structured_output" in options else {}
         if "annotations" in options:
             from mcp.types import ToolAnnotations

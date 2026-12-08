@@ -386,6 +386,7 @@ def mcp_session(prefix: str = "mcp", **over) -> Iterator[Any]:
 
     run(srv.close())
     over.setdefault("namespace", unique_ns(prefix))
+    over.setdefault("tools", "all")
     run(srv.configure(store_settings(**over)))
     try:
         yield srv

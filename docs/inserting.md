@@ -628,8 +628,9 @@ Use `graph.content.upsert_text(text)` to extract and upsert text and
 `graph.content.upsert_facts(facts)` for idempotent ready-fact upserts in either SDK.
 `graph.insert.text` and `graph.insert.facts` remain compatibility aliases.
 The CLI uses `selfgraph upsert text` and `selfgraph upsert facts`, with `insert`
-as a compatibility alias. MCP exposes `upsert_text` and `upsert_facts`, keeping
-`insert_text` and `insert_facts` as compatibility aliases.
+as a compatibility alias. MCP serves `insert_text` and `insert_facts` in every
+[tool profile](mcp.md#tool-profiles), and their aliases `upsert_text` and
+`upsert_facts` only with `--tools all`.
 
 `create` fails when the id exists. Entity creation fills a placeholder, and
 relation creation reasserts a retired relation as a new version. Use the facts

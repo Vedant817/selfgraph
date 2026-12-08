@@ -95,12 +95,14 @@ from selfgraph.resources._common import encode_cursor
 from selfgraph.retrieval import _tokens
 from selfgraph.runtime import (
     SYNC_GLOBS,
+    TOOL_PROFILES,
     GraphSettings,
     _build_llm,
     _falkor_credentials,
     _llm_concurrency,
     _llm_timeout,
     _switch,
+    _tool_profile,
     check_settings,
     code_roots,
     dumps,
@@ -627,17 +629,28 @@ def llm_setting_errors():
 
 
 def mcp_read_only():
-    """Parse the read_only and allow_remote_code settings, list the read-only tools, and refuse remote index_code roots.
+    """Parse the read_only, allow_remote_code, and tools settings, list each profile's tools, and refuse remote roots.
 
-    @return (dict): each value's parsed flag or error, the sorted read-only tool names, and each remote root's outcome.
+    @return (dict): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
     """
-    settings = []
-    for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"):
-        for field in ("read_only", "allow_remote_code"):
+
+    def parsed(parse, values):
+        out = []
+        for value in values:
             try:
-                settings.append(_switch(value, field))
+                out.append(parse(value))
             except ValidationError as exc:
-                settings.append([exc.code, exc.field, surface_hint(str(exc))])
+                out.append([exc.code, exc.field, surface_hint(str(exc))])
+        return out
+
+    def names(read_only, *tools):
+        return sorted(fn.__name__ for fn in mcp_server._served_tools(read_only, *tools))
+
+    switches = [
+        (value, field)
+        for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085")
+        for field in ("read_only", "allow_remote_code")
+    ]
     remote = []
     for url in ("https://user:secret@example.test/team/app.git", "git@example.test:team/app.git", "ssh://h/a.git"):
         for allowed in (False, True):
@@ -645,8 +658,13 @@ def mcp_read_only():
                 remote.append(code_roots([url], allow_remote=allowed))
             except ValidationError as exc:
                 remote.append([exc.code, exc.field, str(exc)])
-    tools = sorted(fn.__name__ for fn in mcp_server._served_tools(True))
-    return {"settings": settings, "tools": tools, "remote": remote}
+    return {
+        "settings": parsed(lambda pair: _switch(*pair), switches),
+        "tools": names(True),
+        "remote": remote,
+        "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
+        "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
+    }
 
 
 TOKEN_CHUNK_TEXTS = [

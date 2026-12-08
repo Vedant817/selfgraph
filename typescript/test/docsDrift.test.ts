@@ -11,7 +11,8 @@ const DOC_DIRS: Array<[string, boolean]> = [
   ["typescript", false],
 ];
 const COUNT_CLAIM = /\b\d+ (?:\[?MCP\]?(?:\([^)]*\))? )?tools\b|\btool count\b|\b\d+ of the \d+\b/gi;
-const STATED_COUNTS = /Both servers register the same (\d+) tools\. Read-only mode serves (\d+) of them\./;
+const STATED_COUNTS =
+  /Both servers register the same (\d+) tools with `--tools all`\. Read-only mode serves (\d+) of them\./;
 
 /**
  * Read a repository file as text.
@@ -45,7 +46,7 @@ function toolsTable(doc: string): string[] {
 it("states the registered tools in the MCP docs", () => {
   const doc = read("docs/mcp.md");
   const stated = STATED_COUNTS.exec(toolsSection(doc));
-  expect([Number(stated?.[1]), Number(stated?.[2])]).toEqual([TOOLS.length, servedTools(true).length]);
+  expect([Number(stated?.[1]), Number(stated?.[2])]).toEqual([TOOLS.length, servedTools(true, "all").length]);
   expect(toolsTable(doc).sort()).toEqual(TOOLS.map((t) => t.name).sort());
 });
 

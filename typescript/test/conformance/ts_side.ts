@@ -138,6 +138,8 @@ import {
   settingsFromEnv,
   switchSetting,
   syncFiles,
+  TOOL_PROFILES,
+  toolsSetting,
 } from "../../src/runtime.js";
 import { asSchema, Schema, validateAgainstSchema } from "../../src/schema.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
@@ -697,20 +699,32 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
- * Parse the read_only and allow_remote_code settings, list the read-only tools, and refuse remote index_code roots.
+ * Parse the read_only, allow_remote_code, and tools settings, list each profile's tools, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[] }): each value's parsed flag or error, the sorted read-only tool names, and each remote root's outcome.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
  */
-function mcpReadOnly(): { settings: unknown[]; tools: string[]; remote: unknown[] } {
-  const settings = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].flatMap((value) =>
-    ["read_only", "allow_remote_code"].map((field) => {
+function mcpReadOnly(): {
+  settings: unknown[];
+  tools: string[];
+  remote: unknown[];
+  profiles: unknown[];
+  profile_settings: unknown[];
+} {
+  const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
+    values.map((value) => {
       try {
-        return switchSetting(value, field);
+        return parse(value);
       } catch (exc) {
         if (!(exc instanceof ValidationError)) throw exc;
         return [exc.code, exc.field, surfaceHint(exc.message)];
       }
-    }),
+    });
+  const names = (readOnly: boolean, tools?: string) =>
+    servedTools(readOnly, tools)
+      .map((t) => t.name)
+      .sort();
+  const switches = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].flatMap((value) =>
+    ["read_only", "allow_remote_code"].map((field) => [value, field] as const),
   );
   const remote = [
     "https://user:secret@example.test/team/app.git",
@@ -727,11 +741,19 @@ function mcpReadOnly(): { settings: unknown[]; tools: string[]; remote: unknown[
     }),
   );
   return {
-    settings,
-    tools: servedTools(true)
-      .map((t) => t.name)
-      .sort(),
+    settings: parsed(([value, field]) => switchSetting(value, field), switches),
+    tools: names(true),
     remote,
+    profiles: TOOL_PROFILES.map((profile) => [profile, names(false, profile), names(true, profile)]),
+    profile_settings: parsed(toolsSetting, [
+      null,
+      "",
+      " ALL ",
+      "Write",
+      "everything",
+      "\u0131",
+      3 as unknown as string,
+    ]),
   };
 }
 
@@ -1016,7 +1038,13 @@ export function schemaWarnings(): {
   deep_property_errors: unknown[];
   llm_setting_errors: unknown[];
   llm_task_settings: unknown[];
-  mcp_read_only: { settings: unknown[]; tools: string[]; remote: unknown[] };
+  mcp_read_only: {
+    settings: unknown[];
+    tools: string[];
+    remote: unknown[];
+    profiles: unknown[];
+    profile_settings: unknown[];
+  };
   iso_times: string[];
   relative_times: string[];
   terms_subtypes: unknown[];
