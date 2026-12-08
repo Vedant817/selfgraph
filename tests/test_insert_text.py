@@ -392,6 +392,7 @@ _NEAR_MISS = [
     ("C++20 replaced C++17.", ["thing:c-plus-plus-20", "thing:c-plus-plus-17"]),
     ("GPT-4o followed GPT-4.", ["thing:gpt-4o", "thing:gpt-4"]),
     ("Ann uses .NET. Zed uses NET.", ["thing:ann", "thing:dot-net", "thing:zed", "thing:net"]),
+    ("Kim uses ..NET.", ["thing:kim", "thing:dot-net"]),
     ("Microsoft .NET and ASP.NET ship.", ["thing:microsoft-dot-net", "thing:asp-net"]),
     (
         "Borland made C++Builder, as noted in README.md##run.",
