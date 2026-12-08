@@ -107,9 +107,9 @@ Each source gets one status:
 
 | Status | When | Cost |
 |--------|------|------|
-| `unchanged` | The source's only current version has exactly this text. Versions are content-addressed, so this takes a hash and one read. | No extraction and no writes. |
+| `unchanged` | The source's only current version has exactly this text and is complete. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
 | `added` | The source has no current version. | One `insert.text` with `replace_source`. |
-| `updated` | The source has a current version with other text. | One `insert.text` with `replace_source`, which retires what the new text no longer says. |
+| `updated` | The source has a current version with other text, or an incomplete one. | One `insert.text` with `replace_source`, which retires what the new text no longer says. |
 | `removed` | `remove_missing` is set, and the mapping does not name a source the namespace holds. | Its relations are retired. Nothing is extracted. |
 
 - Every entry has `source_id`, `status`, and `source_version`. An `added` or
@@ -129,6 +129,10 @@ Each source gets one status:
   folder in its own namespace when the graph holds other sources.
 - A `None` (`null` in TypeScript) text leaves its source as it is: it is not
   extracted, and `remove_missing` does not retire it.
+- A version is incomplete when a chunk's extraction call failed, as an
+  `extraction_partial_failure` warning with a `chunk_id` reports. The next sync
+  extracts the whole text again, so the failed chunks are retried, and a run
+  with no failed chunk marks the version complete.
 - Sources run one at a time in source id order, each in its own transaction. If
   a sync stops partway, run it again: the sources it finished are unchanged.
 - The mapping is checked before any write. Each key must be a non-empty source

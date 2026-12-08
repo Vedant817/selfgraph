@@ -1294,6 +1294,7 @@ class SelfGraph:
             base_evidence = []
             prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
 
+            incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
             if source_id is not None:
                 source_version, base_evidence = await record_source(
                     tx,
@@ -1305,6 +1306,7 @@ class SelfGraph:
                     created_at=created_at,
                     event_time=default_event_time,
                     chunking=chunking,
+                    incomplete=incomplete,
                 )
 
             await _ops.preserve_entity_writes(
@@ -1360,7 +1362,6 @@ class SelfGraph:
             if replace_source and source_id is not None and source_version is not None:
                 produced = {r.id for r in relations}
                 at = aware(default_event_time or created_at)
-                incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
                 retired, notes = (
                     ([], [])
                     if incomplete

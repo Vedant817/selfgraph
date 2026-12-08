@@ -9,7 +9,7 @@ from typing_extensions import Unpack
 
 from . import _ops
 from ._ops import _require_bool, _require_json_mapping, _require_optional_text, parse_time
-from ._serde import now
+from ._serde import L_SOURCE_VERSION, now
 from ._tracing import insert_attributes, sync_attributes, traced_method
 from .errors import ExtractionError, SelfGraphError, ValidationError
 from .extraction.chunking import Chunking, require_chunking
@@ -212,8 +212,9 @@ class Insert:
         """Sync a set of text sources into the graph, extracting only the sources whose text changed.
 
         A source whose only current version already has this exact text is unchanged and costs no extraction and no
-        write. Any other source goes through insert.text with replace_source. With remove_missing, every other source
-        in the namespace is retired as replace_source would retire it (invalidated_at set, nothing deleted).
+        write, unless a chunk of that version failed extraction and marked it incomplete. Any other source goes through
+        insert.text with replace_source. With remove_missing, every other source in the namespace is retired as
+        replace_source would retire it (invalidated_at set, nothing deleted).
 
         Args:
             sources: each source id with its full text; None leaves that source as it is.
@@ -259,8 +260,10 @@ class Insert:
             if text is None:
                 continue
             version = source_version_id(source_id, content_hash(text.encode("utf-8")))
-            current = await _ops.current_versions(await self._c._reader(), ns, source_id)
-            if current == [version]:
+            reader = await self._c._reader()
+            current = await _ops.current_versions(reader, ns, source_id)
+            stored = await reader.get_node(ns, L_SOURCE_VERSION, version)
+            if current == [version] and not (stored or {}).get("incomplete"):
                 synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                 continue
             result = await self.text(

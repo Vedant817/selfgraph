@@ -7,7 +7,7 @@ import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
 import { comparePy, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
-import { L_TRACE } from "./labels.js";
+import { L_SOURCE_VERSION, L_TRACE } from "./labels.js";
 import { type ExtractionTasks, taskCap } from "./llm/tasks.js";
 import {
   asInput,
@@ -341,12 +341,14 @@ export class Insert {
           ? await ops.sourceTargets(tx, ns, source.source_id)
           : new Set<string>();
 
+      const incomplete = source.warnings.some((w) => w.code === "extraction_partial_failure" && w.chunk_id !== null);
       if (source.source_id !== null) {
         [sourceVersion, baseEvidence] = await recordSource(tx, ns, {
           ...source,
           source_id: source.source_id,
           created_at: createdAt,
           event_time: source.default_event_time,
+          incomplete,
         });
       }
 
@@ -389,7 +391,6 @@ export class Insert {
       if (source.replace_source && source.source_id !== null && sourceVersion !== null) {
         const produced = new Set(relations.map((r) => r.id));
         const at = source.default_event_time ?? createdAt;
-        const incomplete = source.warnings.some((w) => w.code === "extraction_partial_failure" && w.chunk_id !== null);
         const [retired, notes] = incomplete
           ? [[], []]
           : await ops.replaceSource(
@@ -602,8 +603,9 @@ export class Insert {
    * Sync a set of text sources into the graph, extracting only the sources whose text changed.
    *
    * A source whose only current version already has this exact text is unchanged and costs no extraction and no
-   * write. Any other source goes through insert.text with replace_source. With remove_missing, every other source in
-   * the namespace is retired as replace_source would retire it (invalidated_at set, nothing deleted).
+   * write, unless a chunk of that version failed extraction and marked it incomplete. Any other source goes through
+   * insert.text with replace_source. With remove_missing, every other source in the namespace is retired as
+   * replace_source would retire it (invalidated_at set, nothing deleted).
    *
    * @param sources (Record<string, string | null>): each source id with its full text; null leaves that source as it is.
    * @param options (SyncOptions): remove_missing, and the extraction, schema, resolver, contradiction, and chunking options of insert.text.
@@ -645,8 +647,11 @@ export class Insert {
       const text = sources[sourceId];
       if (text == null) continue;
       const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
-      const current = await this.graph.read((store, ns) => ops.currentVersions(store, ns, sourceId));
-      if (current.length === 1 && current[0] === version) {
+      const [current, stored] = await this.graph.read(async (store, ns) => [
+        await ops.currentVersions(store, ns, sourceId),
+        await store.getNode(ns, L_SOURCE_VERSION, version),
+      ]);
+      if (current.length === 1 && current[0] === version && !stored?.incomplete) {
         synced.push({
           source_id: sourceId,
           status: "unchanged",
