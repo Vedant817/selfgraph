@@ -47,7 +47,7 @@ it("484 spells + and # inside and around names", () => {
   expect(entityId("Thing", "\uff0b")).toBe("thing:\uff0b");
 });
 
-it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart", () => {
+it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart, and other dots as before", () => {
   expect(
     [".NET", "NET", ".NET Core", "Microsoft .NET", "(.NET)", ".io", "io", "/.config", ".5", "\u200b.NET"].map((n) =>
       entityId("Language", n),
@@ -65,23 +65,6 @@ it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart", 
     "language:dot-net",
   ]);
   expect(entityId("Language", ".NET")).toBe(entityId("Language", "Dot NET"));
-});
-
-it("does not read a word after a leading dot as a legal suffix", () => {
-  expect(
-    [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"].map((n) => entityId("Company", n)),
-  ).toEqual([
-    "company:dot-co",
-    "company:dot-ltd",
-    "company:dot-net",
-    "company:dot-co",
-    "company:acme-dot-co",
-    "company:acme",
-    "company:dot",
-  ]);
-});
-
-it("keeps the ids of names with inner or bare dots", () => {
   expect(
     ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "...", "..NET", "...Then"].map((n) =>
       entityId("Thing", n),
@@ -100,6 +83,20 @@ it("keeps the ids of names with inner or bare dots", () => {
     "thing:then",
   ]);
   expect(entityId("Company", "Acme, Inc.")).toBe("company:acme");
+});
+
+it("does not read a word after a leading dot as a legal suffix", () => {
+  expect(
+    [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"].map((n) => entityId("Company", n)),
+  ).toEqual([
+    "company:dot-co",
+    "company:dot-ltd",
+    "company:dot-net",
+    "company:dot-co",
+    "company:acme-dot-co",
+    "company:acme",
+    "company:dot",
+  ]);
 });
 
 it("484 keeps each relation on its own language through insert.facts", async () => {
