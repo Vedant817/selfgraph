@@ -33,7 +33,7 @@ Use `selfgraph readiness` to check reachability and graph contents. The helper
 - `check_answerable`: check whether the graph holds the question's terms.
 
 Answer from returned context. With numbered retrieval, cite `[n]` and check the answer
-with `check_citations`. Missing evidence means the graph cannot support the answer.
+with `graph.check_citations(answer, result)`. Missing evidence means the graph cannot support the answer.
 
 ## End to end
 
@@ -66,8 +66,7 @@ await graph.insert.text(text, source_id="note", facts={"entities": [...], "relat
 
 Nothing is extracted. The text is still stored as the source, so passages, citations, and
 `replace_source` keep working. Evidence that names no `source_id` cites the call's, so
-`{"quote": "..."}` is enough. CLI `selfgraph insert text TEXT --facts FILE`; MCP `upsert_text`
-with `facts`. The facts shape is in `references/writing.md`.
+`{"quote": "..."}` is enough. CLI `selfgraph insert text TEXT --facts FILE`. The facts shape is in `references/writing.md`.
 
 ## Load details when needed
 

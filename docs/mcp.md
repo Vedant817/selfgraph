@@ -34,9 +34,12 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   the user file, and `vscode --global` fails.
 - For `claude`, it also copies the SelfGraph skill to
   the `.claude/skills/selfgraph/` directory, or under `~/.claude/` with `--global`.
+  The TypeScript command writes the TypeScript version of the skill.
 - For the other agents, it adds a memory block to the agent's instructions file:
-  when to call `retrieve`, what to save with `upsert_text`, and how to keep one
-  namespace per project. The block sits between
+  when to call `retrieve`, what to save with `insert_text`, and how to keep one
+  namespace per project. The skill and the memory block name only tools that
+  every profile serves; for a read-only entry, the memory block says the server
+  cannot save and names no write tool. The block sits between
   `<!-- >>> selfgraph memory >>> -->` markers; the rest of the file is kept as is.
 
   | Agent | Project file | User file (`--global`) |
@@ -58,6 +61,11 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   its subtables are rewritten; comments and the rest of the file stay byte for
   byte. A file that does not parse is left alone, and the command fails before
   writing any file.
+- `--tools PROFILE` (`core`, `write`, `admin`, or `all`) and `--read-only` go
+  into the entry's `args` as the same `mcp` flags. A rerun without them keeps
+  the ones the entry already has, including ones added by hand; `--tools`
+  replaces the profile, and a read-only entry stays read-only until you edit
+  its `args` or `--remove` it.
 - `--dry-run` prints what would change. `--remove` deletes the `selfgraph` entry,
   the skill, and the memory block, and deletes a file that is left empty.
 
@@ -70,7 +78,9 @@ the `npx` command below, and adds the package the store needs: `-p kuzu` for
 embedded Kuzu (the default), `-p falkordb`, or `-p pg`. Run again over an
 existing `npx` entry, it keeps its arguments and adds whichever of
 `@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
-lack. Restart or reload the agent afterwards.
+lack. It pins `@hydradb/selfgraph` to the version that runs the install, and
+replaces an unversioned `@hydradb/selfgraph` with that pin; a version already
+in the entry is kept. Restart or reload the agent afterwards.
 
 ## Client config
 

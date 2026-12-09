@@ -26,13 +26,15 @@ import {
   SERVER_COMMAND,
 } from "../src/install.js";
 import { setLogger } from "../src/internal/log.js";
-import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS } from "../src/runtime.js";
+import { servedTools, TOOLS } from "../src/mcp.js";
+import { buildLlm, DEFAULT_SETTINGS, SETTING_KEYS, version } from "../src/runtime.js";
 import { buildCli, runCli, tempDir } from "./helpers.js";
 
 const skillPath = fileURLToPath(new URL("../../skill/SKILL.md", import.meta.url));
 const skillFile = existsSync(skillPath) ? skillPath : fileURLToPath(new URL("../../SKILL.md", import.meta.url));
-const SKILL = readFileSync(skillFile, "utf8");
+const SKILL = readFileSync(join(dirname(skillFile), "typescript/SKILL.md"), "utf8");
 const MEMORY = readFileSync(join(dirname(skillFile), "references/memory.md"), "utf8");
+const READ_ONLY_MEMORY = readFileSync(join(dirname(skillFile), "references/memory-read-only.md"), "utf8");
 
 const NATIVE_READER = ["darwin", "win32"].includes(process.platform);
 const KUZU_ARGS = [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
@@ -45,8 +47,10 @@ it("installs, repairs, and removes the skill directory", () => {
   expect(install(where, ["claude", "--dry-run"]).code).toBe(0);
   expect(existsSync(target)).toBe(false);
   expect(install(where, ["claude"]).code).toBe(0);
-  for (const rel of ["references/retrieval.md", "examples/retrieval.py", "scripts/readiness.sh"])
+  for (const rel of ["references/retrieval.md", "scripts/readiness.sh"])
     expect(existsSync(join(target, rel))).toBe(true);
+  for (const rel of ["examples", "typescript", "references/memory-read-only.md"])
+    expect(existsSync(join(target, rel))).toBe(false);
   if (process.platform !== "win32") expect(statSync(join(target, "scripts/readiness.sh")).mode & 0o111).toBeTruthy();
   const reference = join(target, "references/retrieval.md");
   const text = readFileSync(reference, "utf8");
@@ -354,6 +358,90 @@ describe("selfgraph install", () => {
     expect(entryEnv(toml, null)).toEqual({ A: 'x "y"', B: "z", D: "kuzu", E: "falk\nordb", F: "ab" });
     expect(entryEnv('{"s": {"selfgraph": {"env": {"A": "x", "C": 1}}}}', "s")).toEqual({ A: "x" });
     expect(entryEnv('{"s": []}', "s")).toEqual({});
+  });
+
+  for (const flags of [[], ["--read-only"], ["--tools", "write"], ["--tools", "all", "--read-only"]]) {
+    it(`writes instructions that name only the tools it serves with ${flags.join(" ") || "no flags"}`, () => {
+      const where = dirs();
+      expect(install(where, ["claude", "codex", ...flags]).code).toBe(0);
+      const profile = flags.includes("--tools") ? flags[1] : "core";
+      const served = new Set(servedTools(flags.includes("--read-only"), profile).map((tool) => tool.name));
+      const names = new Set(TOOLS.map((tool) => tool.name));
+      const texts = Object.entries(snapshot(join(where.project, ".claude/skills/selfgraph")))
+        .filter(([path]) => path.endsWith(".md"))
+        .map(([, text]) => text);
+      texts.push(readFileSync(join(where.project, "AGENTS.md"), "utf8"));
+      const named = texts.flatMap((text) => [...text.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]!));
+      expect(named).toContain("retrieve");
+      expect(named.filter((word) => names.has(word) && !served.has(word))).toEqual([]);
+      const skill = readFileSync(join(where.project, ".claude/skills/selfgraph/SKILL.md"), "utf8");
+      expect([skill.includes("@hydradb/selfgraph"), /pip install|selfgraph\[|from selfgraph/.test(skill)]).toEqual([
+        true,
+        false,
+      ]);
+    });
+  }
+
+  it("takes and keeps --tools and --read-only, and pins its own version over an unversioned package", () => {
+    const where = dirs();
+    const path = join(where.project, ".mcp.json");
+    const args = ["-y", "-p", "@hydradb/selfgraph", "selfgraph", "mcp", "--read-only", "--tools", "write"];
+    const entry = { command: "npx", args, timeout: 90, env: { V: "x" } };
+    writeFileSync(path, JSON.stringify({ mcpServers: { selfgraph: entry } }));
+    const server = () => JSON.parse(readFileSync(path, "utf8")).mcpServers.selfgraph;
+    expect(SERVER_ARGS).toContain(`@hydradb/selfgraph@${version}`);
+    expect(install(where, ["claude"]).code).toBe(0);
+    expect(server()).toEqual({ ...entry, type: "stdio", args: [...KUZU_ARGS, "--tools", "write", "--read-only"] });
+    const memory = join(where.project, ".claude/skills/selfgraph/references/memory.md");
+    expect(readFileSync(memory, "utf8")).toBe(READ_ONLY_MEMORY);
+    expect(install(where, ["claude", "--tools", "Admin"]).code).toBe(0);
+    expect(server().args).toEqual([...KUZU_ARGS, "--tools", "admin", "--read-only"]);
+    expect(install(where, ["claude"]).out[0]).toBe("claude: unchanged .mcp.json");
+    expect(install(where, ["codex", "--tools", "write", "--read-only"]).code).toBe(0);
+    const toml = readFileSync(join(where.project, ".codex/config.toml"), "utf8");
+    expect(toml).toContain(`${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}, "--tools", "write", "--read-only"]`);
+    expect(readFileSync(join(where.project, "AGENTS.md"), "utf8")).toContain(READ_ONLY_MEMORY);
+    expect(install(where, ["codex"]).out[0]).toBe("codex: unchanged .codex/config.toml");
+    expect(install(where, ["claude", "--tools", "full"]).code).toBe(2);
+  });
+
+  it("takes a new --tools and --read-only over an existing codex entry", () => {
+    const where = dirs();
+    const path = join(where.project, ".codex/config.toml");
+    const agents = join(where.project, "AGENTS.md");
+    const quoted = (args: string[]) => `args = [${args.map((a) => JSON.stringify(a)).join(", ")}]`;
+    expect(install(where, ["codex", "--tools", "write"]).code).toBe(0);
+    expect(readFileSync(path, "utf8")).toContain(quoted([...KUZU_ARGS, "--tools", "write"]));
+    expect(install(where, ["codex", "--tools", "admin"]).out[0]).toBe("codex: wrote .codex/config.toml");
+    expect(readFileSync(path, "utf8")).toContain(quoted([...KUZU_ARGS, "--tools", "admin"]));
+    expect(readFileSync(agents, "utf8")).not.toContain(READ_ONLY_MEMORY);
+    expect(install(where, ["codex", "--read-only"]).code).toBe(0);
+    expect(readFileSync(path, "utf8")).toContain(quoted([...KUZU_ARGS, "--tools", "admin", "--read-only"]));
+    expect(readFileSync(agents, "utf8")).toContain(READ_ONLY_MEMORY);
+  });
+
+  it("reads multi-line and literal codex args, takes the last --tools, and rejects args it cannot read", () => {
+    const where = dirs();
+    const path = join(where.project, ".codex/config.toml");
+    mkdirSync(dirname(path));
+    const args = KUZU_ARGS.map((a) => `  '${a}',\n`).join("");
+    writeFileSync(
+      path,
+      `[mcp_servers.selfgraph]\ncommand = 'npx'\nargs = [\n${args}  '--tools', "write", # profile\n  '''--tools=admin''',\n  "--read-only",\n]\n`,
+    );
+    expect(install(where, ["codex"]).code).toBe(0);
+    const want = [...KUZU_ARGS, "--tools", "admin", "--read-only"];
+    expect(readFileSync(path, "utf8")).toContain(`args = [${want.map((a) => JSON.stringify(a)).join(", ")}]`);
+    expect(readFileSync(join(where.project, "AGENTS.md"), "utf8")).toContain(READ_ONLY_MEMORY);
+    writeFileSync(path, "[mcp_servers.selfgraph]\ncommand = 'npx'\nargs = ['mcp', 1]\n");
+    const before = snapshot(where.project);
+    const res = install(where, ["codex"]);
+    expect([res.code, res.out, res.err[0]]).toEqual([
+      2,
+      [],
+      "error[invalid_setting]: cannot update '.codex/config.toml': mcp_servers.selfgraph args is not an array of strings; fix or remove it",
+    ]);
+    expect(snapshot(where.project)).toEqual(before);
   });
 
   it("adds the store package of each existing entry on a flagless rerun and keeps llm enable packages", () => {
