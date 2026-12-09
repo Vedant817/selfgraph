@@ -1,13 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type GraphAccess, rerankTier, seedTier } from "./access.js";
 import { loadTokenizer } from "./chunking.js";
-import {
-  type ContextFormat,
-  type ContextRenderer,
-  promptLine,
-  renderContext,
-  validateContextFormat,
-} from "./context.js";
+import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
 import { NotFoundError, ValidationError } from "./errors.js";
 import {
   canonicalEntityId,
@@ -1580,9 +1574,15 @@ async function assemble(
     records.push(record("decision", d.id, parts.join("; ")));
   }
 
-  for (const e of [...entities].sort((a, b) => distOf(a.id) - distOf(b.id))) {
-    if (!e.placeholder) records.push(record("entity", e.id, entityLine(e)));
-  }
+  const shown = entities.filter((e) => !e.placeholder).sort((a, b) => distOf(a.id) - distOf(b.id));
+  const nodes = shown.map((e) => record("entity", e.id, entityLine(e)));
+  const lead = nodes.filter((r, i) => r.id === seedIds[0] && r.text !== `${shown[i].name} [${shown[i].type}]`);
+  records = [
+    ...records.slice(0, passages.size),
+    ...lead,
+    ...records.slice(passages.size),
+    ...nodes.filter((r) => !lead.includes(r)),
+  ];
   if (rerank !== null && records.length) records = await rerank(records);
   let cut = false;
   for (const item of records) {
@@ -1731,13 +1731,7 @@ export async function retrieve(
   const opts = { entityIds, strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs, numbered, rerank };
   const { context_format: format = "prompt" } = options;
   validateContextFormat(format);
-  const result = await flagsPartial(() => graph.read((store, ns) => run(graph, store, ns, query, opts)));
-  result.context = renderContext(
-    format,
-    { subgraph: result.subgraph, records: result.context_records },
-    result.context,
-  );
-  return result;
+  return flagsPartial(() => graph.read((store, ns) => run(graph, store, ns, query, { ...opts, format })));
 }
 
 interface RunOptions {
@@ -1752,6 +1746,7 @@ interface RunOptions {
   skipHubs: boolean;
   numbered: number;
   rerank: string;
+  format: ContextFormat | ContextRenderer;
 }
 
 /**
@@ -1802,7 +1797,8 @@ async function run(
   query: string | null,
   opts: RunOptions,
 ): Promise<RetrievalResult> {
-  const { entityIds, strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs, numbered, rerank } = opts;
+  const { entityIds, strategy, depth, k, maxNodes, budgetTokens, asOf, seeds, skipHubs, numbered, rerank, format } =
+    opts;
   const { countTokens } = await loadTokenizer();
   const valid = asOf === null ? null : await ops.preferencesAsOf(store, ns, asOf);
   let seedsScored: [Entity, number][];
@@ -1884,7 +1880,7 @@ async function run(
   const seedSet = new Set(seedIds);
   const marked = new Set([...hubs].filter((h) => !seedSet.has(h)));
   const order = rerank === "off" ? null : (records: ContextRecord[]) => rerankRecords(graph, rerank, topic, records);
-  const [context, records] = await assemble(
+  const [prompt, admitted] = await assemble(
     passages,
     subgraph,
     names,
@@ -1896,6 +1892,7 @@ async function run(
     order,
     seedIds,
   );
+  const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ n, kind, id, text }) => (n === null ? [] : [{ n, kind, id, text }]));
 
   const reason = context

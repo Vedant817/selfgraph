@@ -54,10 +54,13 @@ the MCP tool. The CLI flag is `--context-format`. Four names are available.
 - `markdown` emits a list with each record in a code span.
 - `json` emits a JSON array of `context_records` in the context string.
 
-All renderers use the same records selected by the prompt token budget, after
-reranking and numbering. Alternate formatting can change the output token count.
-The prompt may fall back to a truncated line when no whole record fits. In
-that case `context_records` is empty and the JSON format emits `[]`.
+Records are selected by the prompt token budget, after reranking and numbering.
+Every built-in format then stays within `budget_tokens`: `compact`, `markdown`,
+and `json` keep the longest prefix of those records whose rendering fits, so a
+larger format holds fewer records. `context_records` and `evidence` list only the
+records the context holds. The prompt may fall back to a truncated line when no
+whole record fits. In that case `context_records` is empty and the JSON format
+emits `[]`. A custom renderer receives the prompt's records and is not trimmed.
 
 The SDKs also accept a synchronous function that takes `ContextData` with
 `subgraph` and `records` and returns a string. The `labels` array on a record
@@ -290,7 +293,7 @@ before `budget_tokens` cuts them, so the best records survive a tight budget.
 
 | Tier | Scores each record by |
 |------|-----------------------|
-| `off` (default) | Nothing. Records keep the nearest first order. |
+| `off` (default) | Nothing. Records keep the nearest first order, with the best seed's entity record first when it has aliases or properties. |
 | `lexical` | BM25 of the query against the record's text, ignoring a plain plural ending. |
 | `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
 

@@ -13,7 +13,7 @@ from functools import partial, wraps
 from typing import TYPE_CHECKING
 
 from . import _ops
-from ._context import ContextFormat, ContextRenderer, prompt_line, render_context
+from ._context import ContextFormat, ContextRenderer, fit_context, prompt_line
 from ._maintenance import scan_entities, scan_relations
 from ._ops import AsOf, _paged
 from ._serde import (
@@ -1450,8 +1450,11 @@ async def _assemble(
             parts.append(f"rationale {d.rationale}")
         records.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts)))
 
-    entities = sorted(entities, key=lambda e: dist.get(e.id, far))
-    records.extend(ContextRecord(kind="entity", id=e.id, text=_entity_line(e)) for e in entities if not e.placeholder)
+    entities = sorted((e for e in entities if not e.placeholder), key=lambda e: dist.get(e.id, far))
+    nodes = [ContextRecord(kind="entity", id=e.id, text=_entity_line(e)) for e in entities]
+    best = seed_ids[0] if seed_ids else None
+    lead = [r for e, r in zip(entities, nodes, strict=True) if e.id == best and r.text != f"{e.name} [{e.type}]"]
+    records = [*records[: len(passages)], *lead, *records[len(passages) :], *(r for r in nodes if r not in lead)]
     if rerank is not None and records:
         records = await rerank(records)
     cut = False
@@ -1661,13 +1664,15 @@ async def retrieve(
         order,
         seed_ids,
     )
+    subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
+    context, records = fit_context(
+        context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
+    )
     evidence = (
         [ContextEvidence(n=r.n, kind=r.kind, id=r.id, text=r.text) for r in records if r.n is not None]
         if numbered
         else None
     )
-    subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
-    context = render_context(context_format, ContextData(subgraph=subgraph, records=records), prompt)
 
     _log.debug(
         "retrieve %r: %d seeds, %d entities, %d relations, %d passages",
