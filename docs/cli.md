@@ -303,6 +303,9 @@ selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./api ./lib 
 
 Runs [`graph.code.index`](code.md) on one directory or remote git URL, or up to
 eight roots that form one graph, and prints JSON, with each warning on stderr.
+Retirements print one line per file that retired relations, with their count,
+and the JSON `totals` counts files by status, entities, relations, and
+retirements for the run.
 For example, `selfgraph code index https://example.test/team/app.git --ref v1`.
 Remote roots fetch a fresh shallow checkout and clean it up after indexing.
 `--watch` requires local roots; remote roots fail with `invalid_argument`.

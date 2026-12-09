@@ -97,6 +97,7 @@ __all__ = [
     "SyncStatus",
     "CodeLimits",
     "CodeFile",
+    "CodeTotals",
     "CodeSkip",
     "CodeNotice",
     "CodeIndexResult",
@@ -709,6 +710,14 @@ class CodeFile(BaseModel):
     source_diff: SourceDiff | None = None
 
 
+class CodeTotals(BaseModel):
+    files: dict[str, int] = Field(default_factory=dict)
+    skipped: int = 0
+    entities: int = 0
+    relations: int = 0
+    retired: int = 0
+
+
 class CodeIndexResult(BaseModel):
     roots: list[str] = Field(default_factory=list)
     files: list[CodeFile] = Field(default_factory=list)
@@ -716,6 +725,7 @@ class CodeIndexResult(BaseModel):
     notices: list[CodeNotice] = Field(default_factory=list)
     ignored: int = 0
     warnings: list[InsertWarning] = Field(default_factory=list)
+    totals: CodeTotals = Field(default_factory=CodeTotals)
 
 
 class UnmergeResult(BaseModel):

@@ -399,6 +399,14 @@ export interface CodeFile {
   source_diff: SourceDiff | null;
 }
 
+export interface CodeTotals {
+  files: Record<string, number>;
+  skipped: number;
+  entities: number;
+  relations: number;
+  retired: number;
+}
+
 export interface CodeIndexResult {
   roots: string[];
   files: CodeFile[];
@@ -406,6 +414,7 @@ export interface CodeIndexResult {
   notices: CodeNotice[];
   ignored: number;
   warnings: InsertWarning[];
+  totals: CodeTotals;
 }
 
 export interface UnmergeResult {
