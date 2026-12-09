@@ -211,3 +211,10 @@ def test_run_cypher_accepts_a_whole_float_row_cap_like_typescript():
     for bad in (True, False, 0, 0.0, 1.5, float("inf"), float("nan"), 2**53):
         with pytest.raises(ValidationError):
             check_run_limits(1, bad)
+
+
+def test_run_cypher_accepts_a_whole_float_row_cap():
+    store = make_store()
+    run(store.initialize())
+    graph = SelfGraph(store)
+    assert len(run(graph.run_cypher("UNWIND range(1, 3) AS n RETURN n", max_rows=3.0)).rows) == 3
