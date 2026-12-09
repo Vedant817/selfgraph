@@ -2134,9 +2134,10 @@ async def mcp_argument_errors():
 
 
 def mcp_insert_reply():
-    """Cut insert results the way both MCP servers do before they send them.
+    """Cut and compact insert results the way both MCP servers do before they send them.
 
-    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, and 53 codes.
+    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, 53 codes, and
+        a value with null and empty fields.
     """
     ids = [{"id": f"e{i}"} for i in range(55)]
     warnings = [{"code": "a", "message": str(i)} for i in range(55)] + [{"code": "b", "message": "late"}]
@@ -2150,7 +2151,8 @@ def mcp_insert_reply():
         ({**long, "source_diff": diff}, True),
         ({**small, "warnings": codes, "source_diff": None}, False),
     ]
-    return [mcp_server.bounded_insert(json.loads(json.dumps(data)), full) for data, full in cases]
+    sent = [mcp_server.compact(mcp_server.bounded_insert(json.loads(json.dumps(data)), full)) for data, full in cases]
+    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]})]
 
 
 async def insert_with_facts():

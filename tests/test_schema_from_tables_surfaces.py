@@ -21,7 +21,8 @@ TABLES = [
 
 def assert_draft(draft):
     assert [entity["name"] for entity in draft["entities"]] == ["Order", "Customer"]
-    assert draft["entities"][0]["properties"][0] == {
+    prop = draft["entities"][0]["properties"][0]
+    assert {**prop, "description": prop.get("description")} == {
         "name": "amount",
         "type": "float",
         "required": True,

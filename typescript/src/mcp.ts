@@ -145,10 +145,10 @@ const evidence = z.array(z.record(z.string(), z.any())).nullish();
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call.";
 const INSERT_REPLY =
-  " The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with" +
-  " at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets" +
-  " truncated when a list was cut; full_result returns every record.";
-const INSERT_LISTS = ["entities", "relations", "preferences", "decisions", "warnings", "merges"] as const;
+  " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
+  " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
+  " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
+const INSERT_RECORDS = ["entities", "relations", "preferences", "decisions", "merges"] as const;
 const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
 type JsonList = Record<string, unknown>[];
 
@@ -172,20 +172,20 @@ function firstWarnings(warnings: JsonList): JsonList {
 }
 
 /**
- * Cut each list of an insert result to one page for an MCP reply, and count every list.
+ * Reduce each insert record to its id for an MCP reply, cut each list to one page, and count every list.
  *
  * @param data (Record<string, unknown>): the insert result as JSON.
  * @param fullResult (boolean): return the result as is.
- * @return (Record<string, unknown>): the result with each list cut to DEFAULT_PAGE_LIMIT items (warnings keep one
- *   per code), counts of each full list, and truncated true when a list was cut.
+ * @return (Record<string, unknown>): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
+ *   warnings (one per code), counts of each full list, and truncated true when a list was cut.
  */
 export function boundedInsert(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
   if (fullResult) return data;
   const counts: Record<string, unknown> = {};
   let truncated = false;
-  for (const key of INSERT_LISTS) {
+  for (const key of [...INSERT_RECORDS, "warnings"] as const) {
     const list = data[key] as JsonList;
-    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT);
+    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id);
     counts[key] = list.length;
     truncated ||= kept.length < list.length;
     data[key] = kept;
@@ -515,7 +515,8 @@ export const TOOLS: Tool[] = [
       "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
       "changed file on headings, as insert_text does. Returns each source's status " +
       "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
-      "source_skipped warning per file that could not be read as text.",
+      "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
+      "is; full_result returns every full record.",
     input: {
       directory: str,
       globs: optList,
@@ -523,6 +524,7 @@ export const TOOLS: Tool[] = [
       resolver,
       contradiction,
       chunking: z.enum(CHUNKINGS).default("tokens"),
+      full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
       const inside = realPath(process.cwd());
@@ -539,7 +541,13 @@ export const TOOLS: Tool[] = [
         contradiction: a.contradiction,
         chunking: a.chunking,
       };
-      return surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside));
+      const data = toJsonable(
+        surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside)),
+      );
+      for (const source of (data as { sources: JsonList }).sources) {
+        if (source.result) source.result = boundedInsert(source.result as Record<string, unknown>, a.full_result);
+      }
+      return data;
     },
   }),
   tool({
@@ -1410,6 +1418,7 @@ const DESTRUCTIVE = [
   "maintenance_rename_type",
   "maintenance_migrate_attributes",
 ];
+const VERBATIM_FIELDS: Record<string, readonly string[]> = { run_cypher: ["rows"] };
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
 const IDEMPOTENT = [
   "insert_facts",
@@ -1473,6 +1482,28 @@ interface McpServerLike {
 }
 
 /**
+ * Drop every null, empty list, and empty object field from the objects in a JSON value, keeping list items.
+ *
+ * @param value (unknown): the JSON-ready value.
+ * @param keep (readonly string[]): top-level fields sent as they are, such as run_cypher's query rows.
+ * @return (unknown): the value without null or empty fields.
+ */
+export function compact(value: unknown, keep: readonly string[] = []): unknown {
+  if (Array.isArray(value)) return value.map((item) => compact(item));
+  if (value === null || typeof value !== "object") return value;
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [key, item] of Object.entries(value)) {
+    if (keep.includes(key)) {
+      out[key] = item;
+      continue;
+    }
+    const kept = compact(item);
+    if (kept !== null && (typeof kept !== "object" || Object.keys(kept).length > 0)) out[key] = kept;
+  }
+  return out;
+}
+
+/**
  * Run a tool and shape the outcome as an MCP tool result, so an unknown tool name is a tool error. A tool that can return null always wraps its result as {result}, found or not, as the Python server does.
  *
  * @param target (Tool | string): the tool, or its name.
@@ -1494,10 +1525,12 @@ async function respond(
   const { result, isError } = await graphScope.run(serverGraphs.get(hinted)!, () =>
     evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal)),
   );
-  const content = [{ type: "text", text: JSON.stringify(result, null, 2) }];
-  const nullable = !isError && NULLABLE.includes(typeof target === "string" ? target : target.name);
+  const name = typeof target === "string" ? target : target.name;
+  const sent = compact(result, isError ? [] : (VERBATIM_FIELDS[name] ?? []));
+  const content = [{ type: "text", text: JSON.stringify(sent) }];
+  const nullable = !isError && NULLABLE.includes(name);
   const structured =
-    !nullable && result !== null && typeof result === "object" && !Array.isArray(result) ? result : { result };
+    !nullable && sent !== null && typeof sent === "object" && !Array.isArray(sent) ? sent : { result: sent };
   return { content, structuredContent: structured, isError };
 }
 

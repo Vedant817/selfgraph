@@ -236,7 +236,7 @@ default 50) and `[cursor]`.
 | `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, see [facts with their text](inserting.md#facts-with-their-text)), `[full_result]` (default false; [result size](#result-size)) |
 | `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)), `[full_result]` (default false; [result size](#result-size)) |
 | `index_code` | `[paths]` (local directories inside the working directory or, with `--allow-remote-code`, remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
-| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`) ([syncing a folder](#syncing-a-folder)) |
+| `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`), `[full_result]` (default false; [result size](#result-size)) ([syncing a folder](#syncing-a-folder)) |
 | `code_impact` | `entity_id`, `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS` and `CONSTRUCTS`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]` ([impact](code.md#impact)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
@@ -278,6 +278,14 @@ default 50) and `[cursor]`.
 A tool result goes into the agent's context, so the tools that can return
 the most data return a bounded result by default.
 
+- Every result, errors included, is sent as compact JSON (no indentation or
+  spaces) without null, empty list, and empty object fields, in the text
+  content and the structured content alike. A missing field reads as null or
+  empty: a last page has no `next_cursor`, and an empty `list_entities` page
+  is `{}`. List items are kept as they are, so a `relation_versions` entry
+  keeps its position. `run_cypher` rows are query data and are sent as they
+  are, so `RETURN null AS x` still gives `{"x": null}`.
+
 - `retrieve` returns `reason`, `query`, `strategy`, `seeds` as `{id, score}`,
   `context`, `tiers`, `hubs`, and `evidence` when `numbered` is true. Its size
   follows `budget_tokens`, plus about 25 tokens for each seed (set by `k`).
@@ -287,17 +295,18 @@ the most data return a bounded result by default.
   thousands of tokens on a graph of a few thousand entities.
 - `graph_diff` returns one page of 50 changes by default, with `next_cursor`
   set while more follow. A null `limit` also gives a page of 50.
-- `insert_facts`, `insert_text`, `upsert_facts`, and `upsert_text` return the
-  first 50 items of each list: `entities`, `relations`, `preferences`,
-  `decisions`, `merges`, and `source_diff`'s `kept`, `added`, and `retired`.
-  `warnings` holds the first warning of each code, then the earliest others, up
-  to 50. `counts` gives the full length of each list (`counts.source_diff` for
-  `source_diff`), and `truncated` is true when a list was cut. Without this
-  bound, a batch of about 2,000 entities gives a result over 2 MB, which is more
-  than the 1 MiB that the MCP Python client accepts over HTTP. To read every
-  written record, read the graph (for example `graph_diff`), or pass
-  `full_result: true` to get the full SDK result without `counts` and
-  `truncated`.
+- `insert_facts`, `insert_text`, `upsert_facts`, and `upsert_text` return ids
+  and counts: `entities`, `relations`, `preferences`, `decisions`, and `merges`
+  list the ids of their first 50 records, and `source_diff`'s `kept`, `added`,
+  and `retired` their first 50 ids. `warnings` holds the first warning of each
+  code, then the earliest others, up to 50. `counts` gives the full length of
+  each list (`counts.source_diff` for `source_diff`), and `truncated` is true
+  when a list was cut. `sync_folder` returns each source's insert result the
+  same way. To read the written records, read the graph (for example
+  `get_entity` or `graph_diff`), or pass `full_result: true` to get the full
+  SDK result without `counts` and `truncated`. A full result for a batch of
+  about 2,000 entities is over 2 MB, more than the 1 MiB that the MCP Python
+  client accepts over HTTP.
 
 The SDK and the CLI still return the full result.
 
@@ -372,7 +381,8 @@ absent `remove_properties` key.
 - `get_entity`, `get_relation`, `get_preference`, `get_decision`, and `get_schema`
   always put the object in the structured `result`, found or not
   (`{"result": {...}}` or `{"result": null}`), in both SDKs. The text content is the
-  bare object or `null`.
+  bare object or `null`. Inside the object, null and empty fields are left out
+  ([result size](#result-size)).
 - `relation_versions` and `preference_versions` return the list as one JSON text
   content and as the structured `result`.
 
@@ -467,7 +477,7 @@ model access edges use the same [code conventions](code.md#table-mappings).
 `sync_folder` runs the same sync as [`selfgraph sync DIR`](cli.md#sync), once,
 on a directory inside the server's working directory. Its arguments are the
 command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
-`resolver`, `contradiction`, and `chunking`.
+`resolver`, `contradiction`, and `chunking`, plus `full_result`.
 
 - `directory` is checked like an `index_code` path: one that leads outside the
   working directory, or a server started in the home directory or the
@@ -484,7 +494,9 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   package (`npm install koffi`). `selfgraph install` includes it in agent setup
   on those platforms. Python uses only its standard library.
 - It returns the sync result the CLI prints: `sources`, each with its
-  `status`, and `warnings`.
+  `status`, and `warnings`. Each source's insert `result` holds ids and counts
+  as `insert_text`'s does, unless `full_result` is true
+  ([result size](#result-size)).
 - `remove_missing` retires every other source in the namespace, so the tool is
   marked idempotent and not destructive, like `index_code`: nothing is deleted
   and syncing a file again adds it back.
