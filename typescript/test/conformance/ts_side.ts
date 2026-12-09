@@ -281,6 +281,7 @@ const TERM_QUESTIONS = [
   "which employers hired staff members named Hopper",
   "total for invoice lines and Works At",
   "Zoë ÅNGSTRÖM",
+  "members",
 ];
 const TABLES = [
   {
@@ -1170,6 +1171,12 @@ export function schemaWarnings(): {
         ],
       },
       { entities: [{ name: "Straße" }, { name: "Company", aliases: ["STRASSE"] }] },
+      {
+        entities: [
+          { name: "Statute", synonyms: ["law"] },
+          { name: "Regulation", synonyms: ["Law"] },
+        ],
+      },
       ...["!!!", "___", " - / ", "💥"].map((type) => ({ relations: [{ type }] })),
       { relations: [{ type: "WORKS_AT" }, { type: "OWNS", aliases: ["works at"] }] },
       { relations: [{ type: "OWNS", aliases: ["works-at"] }, { type: "WORKS_AT" }] },

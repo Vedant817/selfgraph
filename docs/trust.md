@@ -80,7 +80,9 @@ alias matches on whole words, ignoring a plain plural ending, so "Ann" does not
 match "Joanne Smith". Types, definitions, relation types, and keys match with the
 [retrieval seeding rules](retrieval.md#how-it-works): a word matches as a word,
 ignoring a plain plural ending, or as a substring when it has three or more
-letters. When some term matches an entity, a relation type covers a term only
+letters. A type's alias or synonym matches only a term with exactly its words,
+so the synonym `heart attack` covers "heart attacks" but not "heart" or "atta",
+as [synonym seeding](retrieval.md#seeding-tiers) does. When some term matches an entity, a relation type covers a term only
 when a walk of at most `depth` hops from a matched entity crosses a relation of
 that type, so "Where does Smith live?" stays `partial` when only Tim has a `LIVES_IN`.
 A [placeholder](inserting.md#references-to-entities-not-yet-inserted)

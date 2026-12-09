@@ -58,7 +58,7 @@ from .models import (
     TermCoverage,
 )
 from .schema import canonical_entity_type, canonical_relation_type
-from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, stem
+from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, spells, stem
 
 _log = logging.getLogger("selfgraph")
 
@@ -2205,6 +2205,7 @@ def answerability(
         names = [n for e in entities for n in (e.name, *e.aliases)]
         terms = _question_terms(question, [*names, *(f for named in forms.values() for f in named)])
     held = grounded_terms(schema, (e.type for e in entities), (r.type for r in relations))
+    type_names = {e.type for e in entities} | {e.name for e in (schema.entities if schema is not None else ())}
     kinds: tuple[tuple[str, dict[str, list[tuple[str, bool]]]], ...] = (
         ("type", {**{e.type: [(e.type, False)] for e in entities}, **forms["type"]}),
         ("definition", forms["definition"]),
@@ -2244,8 +2245,18 @@ def answerability(
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
             declared: list[tuple[str, bool]] = []
+            stems = _stems(_tokens(question) | _tokens(term))
             for kind, named in kinds:
-                covered = [form for form in named if words and _covers(words, form)]
+                covered = [
+                    form
+                    for form in named
+                    if words
+                    and (
+                        _covers(words, form)
+                        if kind != "type" or form in type_names
+                        else _covers(words, form, False) and spells(form, stems, _tokens)
+                    )
+                ]
                 hits = [hit for form in covered for hit in named[form]]
                 if kind == "definition":
                     live = [

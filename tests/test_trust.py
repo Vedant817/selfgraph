@@ -241,6 +241,25 @@ def test_retrieve_lists_hubs_marks_lines_through_them_and_can_skip_them():
         run(g.retrieve("Ada", skip_hubs="yes"))
 
 
+def test_check_answerable_and_retrieve_agree_on_a_multi_word_synonym():
+    cases = [
+        ("Condition", "heart attack", "Anemia", ["heart attacks", "attack heart", "attacks of the heart"]),
+        ("Person", "board member", "Ann", ["members of the board", "member board"]),
+    ]
+    for etype, synonym, name, named in cases:
+        g = fresh_graph("synonym", schema={"entities": [{"name": etype, "synonyms": [synonym]}]})
+        seed = run(g.entities.create(name, etype)).id
+        partial = [w for word in synonym.split() for w in (word, word[:4])]
+        for question in [*named, *partial]:
+            report, result = run(g.check_answerable(question)), run(g.retrieve(question))
+            assert report.verdict == ("answerable" if question in named else "not_answerable"), question
+            assert [s.id for s in result.seeds] == ([seed] if question in named else []), question
+            if question in named:
+                assert all(t.status == "type" and t.matches == [etype] for t in report.terms), question
+        report = run(g.check_answerable(synonym, terms=[synonym.split()[0]]))
+        assert report.verdict == "answerable" and report.terms[0].matches == [etype]
+
+
 def test_certified_relations_survive_supersede_and_lead_retrieval():
     for action in ("uncertify", "update"):
         g = employment_graph("cert", contradiction="supersede")

@@ -299,6 +299,31 @@ function suite(spec: StoreSpec): void {
     expect((await g.checkAnswerable("A and it")).verdict).toBe("not_answerable");
   });
 
+  it("agrees between check_answerable and retrieve on a multi-word synonym", async () => {
+    const cases = [
+      ["Condition", "heart attack", "Anemia", ["heart attacks", "attack heart", "attacks of the heart"]],
+      ["Person", "board member", "Ann", ["members of the board", "member board"]],
+    ] as const;
+    for (const [etype, synonym, name, named] of cases) {
+      const g = open({ schema: { entities: [{ name: etype, synonyms: [synonym] }] } });
+      const seed = (await g.entities.create(name, etype)).id;
+      const partial = synonym.split(" ").flatMap((word) => [word, word.slice(0, 4)]);
+      for (const question of [...named, ...partial]) {
+        const hit = (named as readonly string[]).includes(question);
+        const report = await g.checkAnswerable(question);
+        expect(report.verdict, question).toBe(hit ? "answerable" : "not_answerable");
+        expect(
+          (await g.retrieve(question)).seeds.map((s) => s.id),
+          question,
+        ).toEqual(hit ? [seed] : []);
+        const kinds = report.terms.map((t) => [t.status, t.matches]);
+        if (hit) expect(kinds, question).toEqual(kinds.map(() => ["type", [etype]]));
+      }
+      const report = await g.checkAnswerable(synonym, { terms: [synonym.split(" ")[0]] });
+      expect([report.verdict, report.terms[0].matches]).toEqual(["answerable", [etype]]);
+    }
+  });
+
   it("lists hubs, marks lines through them, and can skip them", async () => {
     const g = open();
     const names = ["Ada", "Bo", ...Array.from({ length: HUB_DEGREE }, (_, i) => `Leaf${i}`)];

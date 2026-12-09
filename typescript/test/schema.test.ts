@@ -287,6 +287,38 @@ describe("Schema.parse and asSchema", () => {
     );
   });
 
+  it("rejects a synonym that is another type's name, alias, or synonym", () => {
+    const clashes: Array<[Schema, string]> = [
+      [
+        {
+          entities: [
+            { name: "Statute", synonyms: ["law"] },
+            { name: "Regulation", synonyms: ["Law"] },
+          ],
+        },
+        "entities[1].synonyms[0]: 'Law' is already a name, alias, or synonym of entity type 'Statute'",
+      ],
+      [
+        { entities: [{ name: "Drug", synonyms: ["patient"] }, { name: "Patient" }] },
+        "entities[0].synonyms[0]: 'patient' is already a name, alias, or synonym of entity type 'Patient'",
+      ],
+      [
+        {
+          entities: [
+            { name: "Company", aliases: ["org"] },
+            { name: "Team", synonyms: ["Org"] },
+          ],
+        },
+        "entities[1].synonyms[0]: 'Org' is already a name, alias, or synonym of entity type 'Company'",
+      ],
+    ];
+    for (const [spec, message] of clashes) {
+      expect(() => asSchema(spec)).toThrow(
+        expect.objectContaining({ name: "ValidationError", message: `invalid schema: ${message}` }),
+      );
+    }
+  });
+
   it.each([
     [
       { relations: [{ type: "R", from: { max_count: -(2 ** 53) } }] },

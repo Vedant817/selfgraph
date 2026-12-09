@@ -261,6 +261,7 @@ TERM_QUESTIONS = [
     "which employers hired staff members named Hopper",
     "total for invoice lines and Works At",
     "Zoë ÅNGSTRÖM",
+    "members",
 ]
 TABLES = [
     {
@@ -1003,6 +1004,7 @@ def schema_warnings():
         {"entities": [{"name": "Person"}, {"name": "Company", "aliases": ["Person"]}]},
         {"entities": [{"name": "Company", "aliases": ["org"]}, {"name": "Team", "aliases": ["Org"]}]},
         {"entities": [{"name": "Straße"}, {"name": "Company", "aliases": ["STRASSE"]}]},
+        {"entities": [{"name": "Statute", "synonyms": ["law"]}, {"name": "Regulation", "synonyms": ["Law"]}]},
         *({"relations": [{"type": value}]} for value in ("!!!", "___", " - / ", "💥")),
         {"relations": [{"type": "WORKS_AT"}, {"type": "OWNS", "aliases": ["works at"]}]},
         {"relations": [{"type": "OWNS", "aliases": ["works-at"]}, {"type": "WORKS_AT"}]},
