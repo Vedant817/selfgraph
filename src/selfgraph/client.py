@@ -25,7 +25,7 @@ from ._execution import _WRITE_WARNINGS, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
-from ._snapshot import check_snapshot, restore_rows, snapshot_rows
+from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import CitationEvidence, check_citations
 from .code import Code
@@ -1141,6 +1141,16 @@ class SelfGraph:
         if self._schema is None:
             await self._load_schema()
         return written
+
+    @_store_call
+    async def drop_namespace(self) -> dict[str, int]:
+        """Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
+
+        @return (dict[str, int]): the nodes deleted.
+        """
+        dropped = await self._in_tx(lambda tx: drop_rows(tx, self.namespace))
+        self._schema_unsaved = self._schema is not None
+        return dropped
 
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()

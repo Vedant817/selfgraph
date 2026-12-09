@@ -139,3 +139,16 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
     for (from_label, to_label), batch in edges.items():
         await runner.create_edges(ns, from_label, to_label, batch)
     return {"nodes": sum(map(len, nodes.values())), "edges": sum(map(len, edges.values()))}
+
+
+async def drop_rows(runner: Any, ns: str) -> dict[str, int]:
+    """Delete every stored node of a namespace with its edges, history, tombstones, and stored schema included.
+
+    @param runner (Any): graph runner, inside a transaction.
+    @param ns (str): the namespace to drop.
+    @return (dict[str, int]): the nodes deleted.
+    """
+    deleted = 0
+    for label in _SNAPSHOT_LABELS:
+        deleted += await runner.delete_nodes_by(ns, label, equals={})
+    return {"nodes": deleted}

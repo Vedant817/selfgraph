@@ -284,6 +284,9 @@ class SyncSelfGraph:
     def import_snapshot(self, rows: list[dict[str, Any]]):
         return self._run(self._async.import_snapshot(rows))
 
+    def drop_namespace(self):
+        return self._run(self._async.drop_namespace())
+
     def __enter__(self) -> SyncSelfGraph:
         """Initialize the store and return the graph for use in a with block, closing it when that fails.
 

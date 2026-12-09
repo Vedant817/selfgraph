@@ -4,6 +4,17 @@ import { join } from "node:path";
 import { beforeAll, expect, it } from "vitest";
 
 import { relationId, type SelfGraph, ValidationError } from "../src/index.js";
+import {
+  L_CHUNK,
+  L_ENTITY,
+  L_EVIDENCE,
+  L_MERGE,
+  L_SCHEMA,
+  L_SOURCE,
+  L_SOURCE_VERSION,
+  L_TOMBSTONE,
+  LABELS,
+} from "../src/labels.js";
 import { toJsonable } from "../src/output.js";
 import {
   buildCli,
@@ -65,6 +76,20 @@ async function view(g: SelfGraph, held: Date): Promise<Record<string, unknown>> 
   };
 }
 
+/**
+ * Count the nodes of each label and the edges of each label pair the store holds for the graph's namespace.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<Record<string, number>>): the nonzero counts by label or label pair.
+ */
+async function stored(g: SelfGraph): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const label of LABELS) counts[label] = (await g.store.countNodesByNs(label)).get(g.namespace) ?? 0;
+  for (const a of LABELS)
+    for (const b of LABELS) counts[`${a}->${b}`] = (await g.store.countEdgesByNs(a, b)).get(g.namespace) ?? 0;
+  return Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
+}
+
 function suite(spec: StoreSpec) {
   const open = freshGraphs(spec, "snapshot");
   const employer = () => open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
@@ -112,6 +137,33 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("drops a populated namespace and leaves the others", async () => {
+    const g = employer();
+    const kept = employer();
+    const since = await fill(g);
+    await fill(kept);
+    await g.entities.delete("company:globex");
+    const held = await stored(g);
+    const labels = [L_ENTITY, L_SOURCE, L_SOURCE_VERSION, L_CHUNK, L_EVIDENCE, L_MERGE, L_TOMBSTONE, L_SCHEMA];
+    for (const key of [...labels, `${L_ENTITY}->${L_ENTITY}`]) expect(held).toHaveProperty([key]);
+    expect((await g.diff(since)).entities_deleted).not.toEqual([]);
+    const other = [await kept.exportSnapshot(), await stored(kept)];
+    const rows = await g.exportSnapshot();
+    const nodes = rows.filter((row) => row.kind === "node").length;
+    expect(await g.dropNamespace()).toEqual({ nodes });
+    expect(await stored(g)).toEqual({});
+    expect((await g.exportSnapshot()).slice(1)).toEqual([]);
+    expect((await g.diff(since)).entities_deleted).toEqual([]);
+    expect([await kept.exportSnapshot(), await stored(kept)]).toEqual(other);
+    const listed = (await g.namespaces()).map((n) => n.namespace);
+    expect(listed.filter((ns) => ns === g.namespace || ns === kept.namespace)).toEqual([kept.namespace]);
+    await g.importSnapshot(rows);
+    expect(await g.exportSnapshot()).toEqual(rows);
+    expect(await g.dropNamespace()).toEqual({ nodes });
+    await g.insert.facts({ entities: [ANN, ACME] });
+    expect(await stored(g)).toEqual({ [L_ENTITY]: 2, [L_SCHEMA]: 1 });
+  });
+
   it("rejects an edge whose endpoint is not a node row", async () => {
     const g = employer();
     await g.insert.facts({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme", 2020)] });
@@ -138,6 +190,16 @@ const cli = (ns: string, args: string[]) =>
   });
 
 beforeAll(buildCli);
+
+it("drop-namespace deletes the active namespace", () => {
+  const input = join(dir, "drop.json");
+  writeFileSync(input, JSON.stringify({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme")] }));
+  expect(cli("dropped", ["insert", "facts", input]).code).toBe(0);
+  const lines = (cli("dropped", ["export", "snapshot"]).out as string).trim().split("\n");
+  const nodes = lines.filter((line) => JSON.parse(line).kind === "node").length;
+  expect(cli("dropped", ["drop-namespace", "--yes"]).out).toEqual({ namespace: "dropped", nodes });
+  expect(cli("dropped", ["export", "snapshot"]).out).toEqual({ kind: "snapshot", version: 1, namespace: "dropped" });
+});
 
 it("exports snapshot JSONL that import snapshot restores", () => {
   const input = join(dir, "facts.json");
