@@ -357,6 +357,7 @@ export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set 
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
 export const OTHER_ENGINE_HINT = 'pass store: "neo4j" (or store: "memgraph")';
 export const DECAY_HINT = "run maintenance.decay({ dry_run: false }) first";
+export const RETYPE_HINT = "use entities.retype to change its type";
 export const KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)";
 
 /**
@@ -426,6 +427,10 @@ const SURFACE_HINTS: ReadonlyArray<readonly [string, string]> = [
     (key) => [settingHint(key), `--${key.replaceAll("_", "-")} (or SELFGRAPH_${key.toUpperCase()})`] as const,
   ),
 ];
+const MCP_HINTS: ReadonlyArray<readonly [string, string]> = [
+  [DECAY_HINT, "call maintenance_decay with dry_run false first"],
+  [RETYPE_HINT, "call retype_entity to change its type"],
+];
 const DRIVER_BOILERPLATE =
   /(?:Connection Failed\. )?Please ensure that your database is listening on the correct host and port[^.]*\. Note that the default encryption setting has changed in Neo4j 4\.0\.(?: See the docs for more information\.)?\s*/g;
 
@@ -433,10 +438,12 @@ const DRIVER_BOILERPLATE =
  * Reword a library message for the CLI and MCP server, which take the LLM from flags or the environment.
  *
  * @param message (string): the library message.
+ * @param mcp (boolean): word the SDK calls that have an MCP tool as that tool, for the MCP server.
  * @return (string): the message with the library setting hints (llm, auth, store, uri, llm_model, and the like) replaced by the flag hints.
  */
-export function surfaceHint(message: string): string {
-  return SURFACE_HINTS.reduce((text, [library, surface]) => text.replaceAll(library, surface), message);
+export function surfaceHint(message: string, mcp = false): string {
+  const hints = mcp ? [...MCP_HINTS, ...SURFACE_HINTS] : SURFACE_HINTS;
+  return hints.reduce((text, [library, surface]) => text.replaceAll(library, surface), message);
 }
 
 /**

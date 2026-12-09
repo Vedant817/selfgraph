@@ -617,6 +617,18 @@ def test_unknown_tool_is_a_structured_invalid_argument_error(server):
     }
 
 
+@needs_mcp
+def test_1001_descriptions_are_plain_and_errors_name_mcp_tools(server):
+    descriptions = {t.name: t.description for t in run(server.list_tools())}
+    for name, phrase in (("update_decision", "null field keeps"), ("maintenance_migrate_attributes", "dry_run false")):
+        assert phrase in descriptions[name] and "@" not in descriptions[name]
+    run(server.call_tool("create_entity", {"name": "A", "type": "Person"}))
+    failure = tool_failure(server, "update_entity", {"id": "person:a", "type": "Company"})
+    assert failure["error"] == "type is part of the id 'person:a'; call retype_entity to change its type"
+    note = run(server.call_tool("maintenance_prune", {"min_relevance": 0.5})).structured_content["note"]
+    assert note == "no items have a relevance score yet; call maintenance_decay with dry_run false first"
+
+
 def test_a_session_gets_each_code_hint_once_and_each_new_warning_code_hint(server):
     schema = {"entities": [{"name": "Person"}]}
     first = run(

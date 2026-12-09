@@ -449,7 +449,11 @@ Hints name the setting for the surface you use:
 |------------------|----------------------|-------------|
 | `pass store="kuzu"` | `pass store: "kuzu"` | `pass --store kuzu` |
 | `pass llm_model= (or SELFGRAPH_LLM_MODEL)` | `the llm_model option` | `pass --llm-model (or SELFGRAPH_LLM_MODEL)` |
-| `run maintenance.decay(dry_run=False) first` | | `run maintenance decay --apply first` |
+| `run maintenance.decay(dry_run=False) first` | | `run maintenance decay --apply first` (CLI) |
+| | | `call maintenance_decay with dry_run false first` (MCP) |
+| `use entities.retype to change its type` | | `call retype_entity to change its type` (MCP) |
+
+MCP names the tool where the library names a call that has one.
 
 A missing optional package names an install command that works in every shell,
 such as `pip install "selfgraph[falkordb]"`. Times in messages are UTC with a `Z`

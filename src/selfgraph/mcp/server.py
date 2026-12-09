@@ -172,7 +172,7 @@ def _error_result(exc: SelfGraphError, tool: str, hinted: set[str]) -> Any:
     @return (CallToolResult): the error fields, worded for the server, with the tool name.
     """
     hinted = _session_hints.get(hinted)
-    fields = {**exc.to_dict(), "error": surface_hint(str(exc)), "tool": tool}
+    fields = {**exc.to_dict(), "error": surface_hint(str(exc), mcp=True), "tool": tool}
     code = exc.code
     if code in hinted:
         for key in ("hint", "docs", "agent_guide"):
@@ -1077,7 +1077,10 @@ async def update_decision(
     event_time: str | None = _UNSET,
     clear: list[Literal[DECISION_CLEARABLE]] | None = None,  # type: ignore[valid-type]
 ) -> dict[str, Any]:
-    """Update a decision; None keeps fields. @param clear (list[str]): fields to clear. @return (dict): trace."""
+    """Update fields of a decision trace in place; it keeps no version history. An omitted or null field keeps its
+    value. clear lists fields to clear: actor_entity, summary, rationale, outcome_entity, and event_time become null,
+    and alternative_entities and steps become []; steps [] also empties the steps. event_time is ISO 8601 or relative
+    such as 7d."""
     g = await _graph_handle()
     nullable = {
         "actor_entity": actor_entity,
@@ -1326,7 +1329,7 @@ async def maintenance_prune(
         max_delete=max_delete,
         dry_run=dry_run,
     )
-    return to_jsonable(surfaced(result))
+    return to_jsonable(surfaced(result, mcp=True))
 
 
 async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, Any]:
@@ -1346,7 +1349,10 @@ async def maintenance_migrate_attributes(
     value: Any = None,
     dry_run: StrictBool = True,
 ) -> dict[str, Any]:
-    """Migrate keys. @param type (str): type. @return (dict): counts and conflicts."""
+    """Migrate one property key on every entity of type: rename moves from_key to to_key, drop removes key, and
+    default fills a missing key with value. Dry run by default; returns how many entities change and conflicts, the
+    ids where a rename target key already exists. Pass dry_run false to write; any conflict then fails with
+    already_exists and writes nothing."""
     g = await _graph_handle()
     return to_jsonable(
         await g.maintenance.migrate_attributes(

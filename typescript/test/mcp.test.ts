@@ -849,7 +849,12 @@ describe("MCP tools over Kuzu", () => {
       dry_run: true,
       entity_ids: ["t:a"],
     });
-    expect(await mcpOk("maintenance_prune", { min_relevance: 0.5 })).not.toHaveProperty("deleted");
+    const unscored = await mcpOk("maintenance_prune", { min_relevance: 0.5 });
+    expect(unscored).not.toHaveProperty("deleted");
+    expect(unscored.note).toBe("no items have a relevance score yet; call maintenance_decay with dry_run false first");
+    expect((await mcpError("update_entity", { id: "t:a", type: "Company" })).error).toBe(
+      "type is part of the id 't:a'; call retype_entity to change its type",
+    );
     const plan = await mcpOk("maintenance_dedupe_relations", {});
     expect(plan).toMatchObject({ dry_run: true });
     expect(plan).not.toHaveProperty("deleted");

@@ -668,7 +668,9 @@ code.
 - An unknown tool name fails as the result above, a `ValidationError` with code
   `invalid_argument` (`unknown tool 'list_entitys'`).
 - Hints and the `maintenance_prune` note name the server's flags, as in the CLI
-  ([errors](errors.md#messages)).
+  ([errors](errors.md#messages)), and name a tool where the library names a call
+  that has one: `call retype_entity to change its type`, or
+  `call maintenance_decay with dry_run false first`.
 
 ## Changes between known times
 

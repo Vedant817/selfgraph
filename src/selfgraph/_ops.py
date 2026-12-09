@@ -59,7 +59,7 @@ from ._serde import (
     to_iso,
 )
 from ._unicode import ALNUM_CLASS, casefold, lower
-from .errors import ConflictError, NotFoundError, StoreError, TransientError, ValidationError
+from .errors import RETYPE_HINT, ConflictError, NotFoundError, StoreError, TransientError, ValidationError
 from .ids import _has_control, _has_surrogate, type_name
 from .models import (
     DecisionStep,
@@ -1733,7 +1733,7 @@ async def update_entities(
         new_type = _clean_text(fields["type"]) if "type" in fields else old.type
         if _ids.slug(new_type) != _ids.slug(old.type):
             raise ValidationError(
-                f"type is part of the id {eid!r}; use entities.retype to change its type",
+                f"type is part of the id {eid!r}; {RETYPE_HINT}",
                 code="immutable_identity",
                 field="type",
             )

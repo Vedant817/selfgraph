@@ -1220,6 +1220,7 @@ export const TOOLS: Tool[] = [
           max_delete: a.max_delete,
           dry_run: a.dry_run,
         }),
+        true,
       ),
   }),
   tool({
@@ -1234,7 +1235,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "maintenance_migrate_attributes",
     description:
-      "Migrate entity properties with action rename, drop, or default. Dry run by default; returns affected entity count and clash ids. Existing target keys win; pass dry_run false to write.",
+      "Migrate entity properties with action rename, drop, or default. Dry run by default; returns affected entity count and clash ids. Pass dry_run false to write; any clash then fails with already_exists and writes nothing.",
     input: {
       type: str,
       action: z.enum(["default", "drop", "rename"]),
@@ -1359,7 +1360,7 @@ export async function close(): Promise<void> {
  * @return (Record<string, unknown>): the error fields, worded for the server, with the tool name.
  */
 function errorResult(exc: SelfGraphError, tool: string, hinted: Set<string>): Record<string, unknown> {
-  const fields: Record<string, unknown> = { ...exc.toJSON(), error: surfaceHint(exc.message), tool };
+  const fields: Record<string, unknown> = { ...exc.toJSON(), error: surfaceHint(exc.message, true), tool };
   const code = exc.code;
   const seen = hinted.has(code);
   hinted.add(code);
