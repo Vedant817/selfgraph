@@ -318,6 +318,32 @@ rejects with the signal's reason. The MCP servers stop a scan when the client
 cancels the request. In Python, at most two scans score at once in a process;
 a third waits, and its wait can be cancelled.
 
+## Schedule
+
+`selfgraph maintenance run --every INTERVAL` prunes now and then once per
+interval until interrupted. The interval is a whole number of minutes (`m`),
+hours (`h`), days (`d`), or weeks (`w`), from `1m` to `2w`. It takes the `prune`
+flags. With no criterion (`--min-relevance`, `--older-than`, `--orphaned`, or
+`--retired-before`) each run prunes orphaned entities and relation versions
+retired over 30 days ago, as `--orphaned --retired-before 30d`. A relative time
+counts back from the start of each run. Every run is a dry run unless `--apply`
+is given, so nothing is deleted unless you ask.
+
+```bash
+selfgraph maintenance run --every 6h
+selfgraph maintenance run --every 1d --retired-before 90d --apply
+```
+
+Each run prints one line on stdout, such as
+`prune dry_run=true entities=2 relations=1 retired_versions=4`, with a prune
+`note` after a `;`. A run that fails prints `selfgraph: maintenance failed: <error>`
+on stderr, and the next run goes ahead on time.
+
+The MCP server runs the same schedule in the background with
+`--maintenance-every INTERVAL` (or `SELFGRAPH_MAINTENANCE_EVERY`), taking the
+`maintenance_prune` arguments as a JSON object in `--maintenance-prune` (or
+`SELFGRAPH_MAINTENANCE_PRUNE`). See [MCP](mcp.md#background-maintenance).
+
 ## Scale
 
 Each operation reads a page at a time and writes in batches of up to 1000 ids.

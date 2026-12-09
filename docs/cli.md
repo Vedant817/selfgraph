@@ -59,6 +59,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
 | `--read-only` | After `mcp` only: serve only the read tools ([read-only mode](mcp.md#read-only-mode)). `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on`, and `0`, `false`, `no`, or `off`, in any letter case. |
 | `--allow-remote-code` | After `mcp` only: let `index_code` fetch remote git URLs as the server's user ([indexing code](mcp.md#indexing-code)). Off by default. `SELFGRAPH_ALLOW_REMOTE_CODE` takes the same words as `SELFGRAPH_READ_ONLY`. |
+| `--maintenance-every`, `--maintenance-prune` | After `mcp` only: prune in the background every interval, with these `maintenance_prune` arguments as JSON ([background maintenance](mcp.md#background-maintenance)). Default: `$SELFGRAPH_MAINTENANCE_EVERY` and `$SELFGRAPH_MAINTENANCE_PRUNE`, else off. |
 | `--tools` | After `mcp` only: the [tool profile](mcp.md#tool-profiles) to serve, `core` (the default), `write`, `admin`, or `all`, in any letter case. Default: `$SELFGRAPH_TOOLS`, else `core`. |
 
 ### Validation
@@ -114,7 +115,7 @@ settings from the environment are ignored silently.
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
-| `maintenance` | `decay`, `prune`, `dedupe-relations`, `migrate-attributes TYPE ACTION [--from-key KEY --to-key KEY] [--key KEY --value LITERAL]`, `rename-type OLD NEW [--relation]`, `duplicate-entities`. The five write operations print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
+| `maintenance` | `decay`, `prune`, `run --every INTERVAL` ([prune on a schedule](maintenance.md#schedule)), `dedupe-relations`, `migrate-attributes TYPE ACTION [--from-key KEY --to-key KEY] [--key KEY --value LITERAL]`, `rename-type OLD NEW [--relation]`, `duplicate-entities`. The five write operations print the plan or scores, and write only with `--apply`. A plan has no `deleted` counts. A prune `note` appears only in the JSON. `duplicate-entities` takes `--type`, `--threshold`, and `--limit` and never writes. See [Maintenance](maintenance.md). |
 
 An unknown command, an unknown flag, a missing argument, or an extra argument
 fails with exit code 2 and `error[invalid_argument]`, the same in both CLIs:

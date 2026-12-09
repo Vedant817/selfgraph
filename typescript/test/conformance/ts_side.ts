@@ -147,7 +147,7 @@ import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
-import { parseTime } from "../../src/validate.js";
+import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
 import { diffPages, diffWindows } from "./diff.js";
 
@@ -1048,6 +1048,7 @@ export function schemaWarnings(): {
   };
   iso_times: string[];
   relative_times: string[];
+  intervals: Array<number | string>;
   terms_subtypes: unknown[];
   neo4j_dropped: string;
   ossie: { doc: unknown; warnings: string };
@@ -1317,6 +1318,14 @@ export function schemaWarnings(): {
     iso_times: ISO_TIMES.map((text) => {
       try {
         return jsonIso(parseTime(text, "as_of"));
+      } catch (exc) {
+        if (!(exc instanceof ValidationError)) throw exc;
+        return exc.message;
+      }
+    }),
+    intervals: RELATIVE_TIMES.map((text) => {
+      try {
+        return parseInterval(text, "every");
       } catch (exc) {
         if (!(exc instanceof ValidationError)) throw exc;
         return exc.message;

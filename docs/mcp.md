@@ -129,6 +129,26 @@ server logs only warnings and errors from the MCP SDK on stderr.
 types before it writes. `--instructions` and `--prompts` steer `insert_text`
 extraction.
 
+## Background maintenance
+
+`selfgraph mcp --maintenance-every INTERVAL`, or `SELFGRAPH_MAINTENANCE_EVERY`
+in the entry's `env`, prunes in the background while the server is up: once at
+startup, then once per interval, from `1m` to `2w`. It is off by default.
+`--maintenance-prune JSON`, or `SELFGRAPH_MAINTENANCE_PRUNE`, holds the
+`maintenance_prune` arguments for each run as a JSON object. With no criterion,
+each run prunes orphans and the history retired over 30 days ago, as
+[`maintenance run`](maintenance.md#schedule) does. A run deletes only with
+`"dry_run": false`, which a read-only server refuses at startup.
+
+```bash
+selfgraph mcp --maintenance-every 6h --maintenance-prune '{"retired_before": "90d", "dry_run": false}'
+```
+
+Each run prints `selfgraph mcp: prune dry_run=... entities=N relations=N retired_versions=N`
+on stderr, or `selfgraph mcp: maintenance failed: <error>`, and the next run goes ahead.
+The timer stops when the server shuts down, and in TypeScript it never keeps the
+process alive.
+
 ## Over HTTP
 
 `selfgraph mcp --transport http` serves the same tools over the streamable HTTP
@@ -537,8 +557,8 @@ process can exit, and the next call reopens it.
 |---------------------------------|---------------------------------------|
 | `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
-| `run_stdio(settings=None)`: configures and serves over stdio | `await runStdio(settings?)` |
-| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one | `await runHttp(settings?, { host?, port?, token? })`: resolves once listening to `{ url, close() }` |
+| `run_stdio(settings=None, *, maintenance_every=None, maintenance_prune=None)`: configures and serves over stdio, with [background maintenance](#background-maintenance) when `maintenance_every` or `SELFGRAPH_MAINTENANCE_EVERY` is set | `await runStdio(settings?, { maintenanceEvery?, maintenancePrune? })` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, maintenance_every=None, maintenance_prune=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one | `await runHttp(settings?, { host?, port?, token?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 

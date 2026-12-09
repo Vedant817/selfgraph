@@ -31,7 +31,7 @@ import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
 import { summarizeError } from "./llm/index.js";
-import { runHttp, runStdio } from "./mcp.js";
+import { type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -54,6 +54,7 @@ import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges
 import { dumps } from "./output.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
+import type { PruneOptions } from "./resources/maintenance.js";
 import {
   DIRECTIONS,
   IMPACT_DEFAULTS,
@@ -73,6 +74,7 @@ import {
   type GraphSettings,
   globPattern,
   ignoredSettings,
+  maintain,
   namespaceListing,
   parseJson,
   readJson,
@@ -81,6 +83,7 @@ import {
   STORES,
   SYNC_GLOBS,
   scanFolder,
+  scheduledPrune,
   settingsFromEnv,
   storeKind,
   surfaced,
@@ -92,7 +95,7 @@ import { generateSchemaTypes } from "./schemaCodegen.js";
 import { parseAuth } from "./stores/bolt.js";
 import { fromTables } from "./tables.js";
 import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
-import { didYouMean, parseTime, suggestKey } from "./validate.js";
+import { didYouMean, parseInterval, parseTime, suggestKey } from "./validate.js";
 
 const Program = CommanderCommand as typeof import("@commander-js/extra-typings").Command;
 type Option = import("@commander-js/extra-typings").Option;
@@ -556,6 +559,17 @@ function inserted<T extends InsertResult | SyncResult | CodeIndexResult>(result:
   }
   return result;
 }
+
+type PruneFlags = {
+  minRelevance?: number;
+  olderThan?: string;
+  type: string[];
+  relationType: string[];
+  orphaned: boolean;
+  retiredBefore?: string;
+  includeCertified: boolean;
+  apply: boolean;
+};
 
 type SyncFlags = {
   glob: string[];
@@ -1163,6 +1177,73 @@ function decisionCommands(program: Command<[], GlobalOptions>): void {
     .action((id, _o, cmd) => emit(cmd, (g) => g.decisions.delete(id)));
 }
 
+/**
+ * Add the prune criteria and --apply to a prune or maintenance run command.
+ *
+ * @param cmd (Command): the subcommand.
+ * @return (Command): the same command with the prune flags.
+ */
+function pruneFlags<A extends unknown[], O extends OptionValues, G extends OptionValues>(cmd: Command<A, O, G>) {
+  return cmd
+    .option("--min-relevance <n>", "remove items whose relevance is below this", floatArg("--min-relevance"))
+    .option("--older-than <iso>", `remove items last touched before this (${ISO})`, timeArg("older_than"))
+    .option("--type <type>", "only consider entities of this type (repeatable)", collect, [] as string[])
+    .option("--relation-type <type>", "only consider relations of this type (repeatable)", collect, [] as string[])
+    .option("--orphaned", "remove only entities nothing references", false)
+    .option(
+      "--retired-before <iso>",
+      `remove relation versions retired before this (${ISO})`,
+      timeArg("retired_before"),
+    )
+    .option("--include-certified", "also remove certified relations and the entities they connect", false)
+    .option("--apply", "remove what the plan lists", false);
+}
+
+/**
+ * The graph.maintenance.prune arguments a parsed prune or maintenance run command asks for.
+ *
+ * @param o (PruneFlags): the command's flags.
+ * @return (PruneOptions): the prune arguments.
+ */
+function pruneArgs(o: PruneFlags): PruneOptions {
+  return {
+    min_relevance: o.minRelevance,
+    older_than: o.olderThan,
+    types: listOrNull(o.type),
+    relation_types: listOrNull(o.relationType),
+    orphaned: o.orphaned,
+    retired_before: o.retiredBefore,
+    include_certified: o.includeCertified,
+    dry_run: !o.apply,
+  };
+}
+
+/**
+ * Run maintenance now and then every interval, yielding a line per run and logging a run that fails.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param seconds (number): the seconds between runs.
+ * @param options (PruneOptions): the prune flags given, before the scheduled defaults.
+ * @return (AsyncGenerator<string>): one line per run that finished.
+ */
+export async function* maintenanceLoop(
+  graph: SelfGraph,
+  seconds: number,
+  options: PruneOptions,
+): AsyncGenerator<string> {
+  const prune = scheduledPrune(options);
+  for (;;) {
+    let line: string | null = null;
+    try {
+      line = await maintain(graph, prune);
+    } catch (exc) {
+      log(`maintenance failed: ${summarizeError(exc)}`);
+    }
+    if (line !== null) yield line;
+    await sleep(seconds * 1000);
+  }
+}
+
 function maintenanceCommands(program: Command<[], GlobalOptions>): void {
   const mt = program.command("maintenance").description("decay (score relevance), prune, or deduplicate relations");
   mt.command("decay")
@@ -1173,36 +1254,31 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .action((o, cmd) =>
       emit(cmd, (g) => g.maintenance.decay({ half_life_days: o.halfLifeDays, now: o.now, dry_run: !o.apply })),
     );
-  mt.command("prune")
-    .description("remove low-relevance, old, or orphaned items and retired history; prints the plan unless --apply")
-    .option("--min-relevance <n>", "remove items whose relevance is below this", floatArg("--min-relevance"))
-    .option("--older-than <iso>", `remove items last touched before this (${ISO})`, timeArg("older_than"))
-    .option("--type <type>", "only consider entities of this type (repeatable)", collect, [])
-    .option("--relation-type <type>", "only consider relations of this type (repeatable)", collect, [])
-    .option("--orphaned", "remove only entities nothing references", false)
-    .option(
-      "--retired-before <iso>",
-      `remove relation versions retired before this (${ISO})`,
-      timeArg("retired_before"),
-    )
-    .option("--include-certified", "also remove certified relations and the entities they connect", false)
-    .option("--apply", "remove what the plan lists", false)
-    .action((o, cmd) =>
-      emit(cmd, async (g) =>
-        surfaced(
-          await g.maintenance.prune({
-            min_relevance: o.minRelevance,
-            older_than: o.olderThan,
-            types: listOrNull(o.type),
-            relation_types: listOrNull(o.relationType),
-            orphaned: o.orphaned,
-            retired_before: o.retiredBefore,
-            include_certified: o.includeCertified,
-            dry_run: !o.apply,
-          }),
-        ),
+  pruneFlags(
+    mt
+      .command("prune")
+      .description("remove low-relevance, old, or orphaned items and retired history; prints the plan unless --apply"),
+  ).action((o, cmd) => emit(cmd, async (g) => surfaced(await g.maintenance.prune(pruneArgs(o)))));
+  pruneFlags(
+    mt
+      .command("run")
+      .description(
+        "prune now and then every INTERVAL until interrupted, printing a line per run; with no prune criterion, " +
+          "prunes orphans and history retired over 30d ago; plans only unless --apply",
+      )
+      .requiredOption(
+        "--every <INTERVAL>",
+        "time between runs, from 1m to 2w, such as 30m, 6h, or 1d",
+        (value: string) => parseInterval(value, "every"),
       ),
-    );
+  ).action(async (o, cmd) => {
+    const graph = SelfGraph.connect(connectSettings(cmd));
+    try {
+      for await (const line of maintenanceLoop(graph, o.every, pruneArgs(o))) await writeOut(`${line}\n`);
+    } finally {
+      await graph.close();
+    }
+  });
   mt.command("dedupe-relations")
     .description("merge duplicate parallel relations; prints the plan unless --apply")
     .option("--apply", "merge the groups the plan lists", false)
@@ -1371,14 +1447,26 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--tools <profile>",
       "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)",
     )
+    .option(
+      "--maintenance-every <INTERVAL>",
+      "prune in the background now and then every INTERVAL, from 1m to 2w, such as 6h (default " +
+        "$SELFGRAPH_MAINTENANCE_EVERY, else never)",
+    )
+    .option(
+      "--maintenance-prune <JSON>",
+      "maintenance_prune arguments for each background run, as a JSON object (default $SELFGRAPH_MAINTENANCE_PRUNE; " +
+        "with no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false",
+    )
     .configureHelp({ showGlobalOptions: true })
-    .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
-      if (o.transport !== "http") return runStdio(connectSettings(cmd));
-      const server = await runHttp(connectSettings(cmd), o);
-      const signal = await interrupted();
-      await server.close();
-      process.kill(process.pid, signal);
-    });
+    .action(
+      async (o: { transport?: string; host?: string; port?: string; token?: string } & MaintenanceOptions, cmd) => {
+        if (o.transport !== "http") return runStdio(connectSettings(cmd), o);
+        const server = await runHttp(connectSettings(cmd), o);
+        const signal = await interrupted();
+        await server.close();
+        process.kill(process.pid, signal);
+      },
+    );
   program
     .command("install")
     .summary("add the MCP server to an agent's config")
