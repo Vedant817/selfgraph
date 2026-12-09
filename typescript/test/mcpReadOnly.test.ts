@@ -1,23 +1,39 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { DEFAULT_SETTINGS, ValidationError } from "../src/index.js";
-import { buildServer, close, configure, INSTRUCTIONS, READ_ONLY_INSTRUCTIONS } from "../src/mcp.js";
+import { buildServer, close, configure, INSTRUCTIONS, READ_ONLY_INSTRUCTIONS, servedTools, TOOLS } from "../src/mcp.js";
 import { checkSettings, settingsFromEnv } from "../src/runtime.js";
 import { buildCli, CLI, cliError, runCli, tempKuzu } from "./helpers.js";
 
 const uri = tempKuzu("selfgraph-mcp-ro-");
 const READ_ONLY_MESSAGE = "read_only must be true or false (1, true, yes, on, 0, false, no, off), got";
+const TOOLS_MESSAGE = "tools must be one of core, write, admin, all, got";
+const CORE = [
+  "check_answerable",
+  "check_readiness",
+  "find_entities",
+  "find_path",
+  "graph_diff",
+  "insert_facts",
+  "insert_text",
+  "list_namespaces",
+  "neighbors",
+  "retrieve",
+  "search",
+  "use_namespace",
+];
 
 afterAll(close);
 
 /**
- * Connect an in-memory MCP client to a server built with the given read_only setting.
+ * Connect an in-memory MCP client to a server built with the given read_only and tools settings.
  *
  * @param readOnly (boolean | string | null): the read_only setting.
+ * @param tools (string | null): the tools setting.
  * @return (Promise<import("@modelcontextprotocol/sdk/client/index.js").Client>): the connected client.
  */
-async function connect(readOnly: boolean | string | null) {
-  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, read_only: readOnly });
+async function connect(readOnly: boolean | string | null, tools: string | null = "all") {
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, read_only: readOnly, tools });
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const server = await buildServer();
@@ -106,7 +122,17 @@ describe("read-only MCP server", () => {
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
     const client = new Client({ name: "test", version: "0" });
-    const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("selfgraph-mcp-ro-cli-"), "mcp", "--read-only"];
+    const args = [
+      CLI,
+      "--store",
+      "kuzu",
+      "--uri",
+      tempKuzu("selfgraph-mcp-ro-cli-"),
+      "mcp",
+      "--read-only",
+      "--tools",
+      "all",
+    ];
     await client.connect(new StdioClientTransport({ command: process.execPath, args }));
     try {
       expect((await client.listTools()).tools).toHaveLength(30);
@@ -119,6 +145,83 @@ describe("read-only MCP server", () => {
       expect([res.code, res.err]).toEqual([
         2,
         cliError("invalid_setting", `${READ_ONLY_MESSAGE} 'maybe'`, `selfgraph ${command}`, "read_only"),
+      ]);
+    }
+  });
+});
+
+describe("MCP tool profiles", () => {
+  beforeAll(buildCli);
+
+  it("parses the tools setting and rejects an unknown profile", () => {
+    const parsed = (value: string | null) => checkSettings({ ...DEFAULT_SETTINGS, tools: value }).tools;
+    for (const [value, expected] of [
+      [null, "core"],
+      ["", "core"],
+      [" ALL ", "all"],
+      ["write", "write"],
+    ] as const) {
+      expect(parsed(value)).toBe(expected);
+    }
+    expect(checkSettings(settingsFromEnv({}, { SELFGRAPH_TOOLS: "admin" })).tools).toBe("admin");
+    for (const bad of ["everything", 1]) {
+      let caught: unknown;
+      try {
+        parsed(bad as string);
+      } catch (exc) {
+        caught = exc;
+      }
+      expect(caught).toMatchObject({ code: "invalid_setting", field: "tools" });
+      expect((caught as Error).message).toBe(`${TOOLS_MESSAGE} ${typeof bad === "string" ? `'${bad}'` : bad}`);
+    }
+  });
+
+  it("nests the profiles, keeps the aliases for all, and serves core by default", async () => {
+    const names = (readOnly: boolean, tools: string) => servedTools(readOnly, tools).map((t) => t.name);
+    expect(names(false, "core").sort()).toEqual(CORE);
+    expect(names(true, "core").sort()).toEqual(CORE.filter((n) => !n.startsWith("insert_")));
+    expect(names(false, "all")).toEqual(TOOLS.map((t) => t.name));
+    for (const [smaller, larger] of [
+      ["core", "write"],
+      ["write", "admin"],
+      ["admin", "all"],
+    ]) {
+      expect(names(false, larger)).toEqual(expect.arrayContaining(names(false, smaller)));
+    }
+    expect(names(false, "write")).toContain("create_entity");
+    expect(names(false, "write")).not.toContain("maintenance_prune");
+    expect(names(false, "admin")).toEqual(
+      expect.arrayContaining(["maintenance_prune", "run_cypher", "certify_relation"]),
+    );
+    expect(names(false, "admin")).not.toContain("upsert_text");
+    const client = await connect(null, null);
+    try {
+      expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(CORE);
+      const res = await client.callTool({ name: "upsert_facts", arguments: {} });
+      expect(res.structuredContent).toMatchObject({ error: "unknown tool 'upsert_facts'", code: "invalid_argument" });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("serves a profile from the CLI flag and rejects a bad variable before any command", async () => {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    const client = new Client({ name: "test", version: "0" });
+    const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("selfgraph-mcp-tools-cli-"), "mcp", "--tools", "write"];
+    await client.connect(new StdioClientTransport({ command: process.execPath, args }));
+    try {
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(
+        servedTools(false, "write").map((t) => t.name),
+      );
+    } finally {
+      await client.close();
+    }
+    for (const command of ["version", "mcp"]) {
+      const res = runCli(["--store", "kuzu", "--uri", uri, command], { env: { SELFGRAPH_TOOLS: "every" } });
+      expect([res.code, res.err]).toEqual([
+        2,
+        cliError("invalid_setting", `${TOOLS_MESSAGE} 'every'`, `selfgraph ${command}`, "tools"),
       ]);
     }
   });

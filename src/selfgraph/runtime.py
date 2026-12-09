@@ -110,6 +110,7 @@ _READ_ONLY_WORDS = {
     **dict.fromkeys(("1", "true", "yes", "on"), True),
     **dict.fromkeys(("", "0", "false", "no", "off"), False),
 }
+TOOL_PROFILES = ("core", "write", "admin", "all")
 _Hinted = TypeVar("_Hinted", InsertResult, SyncResult, CodeIndexResult, PruneResult)
 
 
@@ -138,6 +139,7 @@ class GraphSettings:
     max_tier: str | None = None
     read_only: bool | str | None = None
     allow_remote_code: bool | str | None = None
+    tools: str | None = None
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
@@ -639,6 +641,22 @@ def _switch(value: bool | str | None, field: str = "read_only") -> bool:
     return _READ_ONLY_WORDS[text]
 
 
+def _tool_profile(value: str | None) -> str:
+    """Parse the MCP tool profile setting: core, write, admin, or all in any case.
+
+    @param value (str | None): the setting, or None or empty for core.
+    @return (str): the profile whose tools the MCP server serves.
+    """
+    text = value.strip().lower() if isinstance(value, str) else value
+    if text is None or text == "":
+        return "core"
+    if text not in TOOL_PROFILES:
+        raise ValidationError(
+            f"tools must be one of core, write, admin, all, got {value!r}", code="invalid_setting", field="tools"
+        )
+    return text
+
+
 def _build_llm(settings: GraphSettings) -> LLMConfig | None:
     if settings.llm_api_key_env is not None and (
         not isinstance(settings.llm_api_key_env, str)
@@ -728,6 +746,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     _llm_concurrency(settings.llm_concurrency)
     read_only = _switch(settings.read_only)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
+    tools = _tool_profile(settings.tools)
     tasks = check_llm_tasks(_json_setting(settings.llm_tasks, "llm_tasks"))
     llm = _build_llm(settings)
     if llm is None and not tasks:
@@ -754,6 +773,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         prompts=prompts,
         read_only=read_only,
         allow_remote_code=allow_remote_code,
+        tools=tools,
         llm_tasks=tasks,
     )
 

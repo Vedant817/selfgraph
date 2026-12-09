@@ -283,7 +283,17 @@ function suite(spec: StoreSpec): void {
     const codes: unknown[] = [];
     for (const flags of [[], ["--allow-remote-code"]]) {
       const client = new Client({ name: "test", version: "0" });
-      const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("sg-remote-optin-cli-"), "mcp", ...flags];
+      const args = [
+        CLI,
+        "--store",
+        "kuzu",
+        "--uri",
+        tempKuzu("sg-remote-optin-cli-"),
+        "mcp",
+        "--tools",
+        "all",
+        ...flags,
+      ];
       const env = { ...process.env, SELFGRAPH_ALLOW_REMOTE_CODE: "" } as Record<string, string>;
       await client.connect(new StdioClientTransport({ command: process.execPath, args, cwd: dirname(root), env }));
       try {

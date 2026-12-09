@@ -232,7 +232,7 @@ def test_unsupported_hydradb_version_reaches_api_cli_and_mcp(monkeypatch, capsys
     assert caught.value.hint in err
 
     async def call():
-        await mcp_server.configure(settings_from_env())
+        await mcp_server.configure(settings_from_env(tools="all"))
         try:
             return await mcp_server.build_server().call_tool("get_schema", {})
         finally:

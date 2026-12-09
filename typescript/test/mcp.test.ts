@@ -49,7 +49,7 @@ afterAll(close);
  * @return (Promise<void>): resolves once the server is configured.
  */
 function configure(settings: Partial<GraphSettings> = {}): Promise<void> {
-  return configureServer({ ...DEFAULT_SETTINGS, store: "kuzu", uri, ...settings });
+  return configureServer({ ...DEFAULT_SETTINGS, store: "kuzu", uri, tools: "all", ...settings });
 }
 
 /**

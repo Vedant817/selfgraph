@@ -1350,6 +1350,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--allow-remote-code",
       "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)",
     )
+    .option(
+      "--tools <profile>",
+      "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)",
+    )
     .configureHelp({ showGlobalOptions: true })
     .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
       if (o.transport !== "http") return runStdio(connectSettings(cmd));

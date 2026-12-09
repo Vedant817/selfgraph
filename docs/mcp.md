@@ -198,11 +198,33 @@ the separator are data, even if they contain copies of those marks. See the
 In [read-only mode](#read-only-mode) the block ends with a sentence saying the
 server is read-only.
 
+## Tool profiles
+
+`selfgraph mcp --tools <profile>`, or `SELFGRAPH_TOOLS` in the entry's `env`,
+picks which tools the server lists, so an agent session pays only for the tool
+definitions it needs. Each profile adds to the one before it.
+
+| Profile | Adds |
+|---------|------|
+| `core` (default) | `check_readiness`, `check_answerable`, `find_entities`, `retrieve`, `search`, `neighbors`, `find_path`, `graph_diff`, `insert_text`, `insert_facts`, `list_namespaces`, `use_namespace` |
+| `write` | The typed entity, relation, preference, and decision tools, their evidence and version tools, merges, `get_schema`, `check_citations`, `index_code`, `sync_folder`, and `code_impact` |
+| `admin` | `run_cypher`, `certify_relation`, `uncertify_relation`, `draft_schema_from_tables`, `suggest_schema`, and the `maintenance_*` tools |
+| `all` | The aliases `upsert_text` and `upsert_facts` |
+
+- The value is case-insensitive; empty means `core`. Anything else fails at
+  startup with `invalid_setting`.
+- A tool outside the profile is not listed, and calling it fails as an
+  [unknown tool](#errors).
+- [Read-only mode](#read-only-mode) applies on top: it serves the profile's
+  read tools plus `use_namespace`.
+- When embedding, set `tools` in the settings passed to `configure()` before
+  `build_server()` (`buildServer()`), which reads it once.
+
 ## Read-only mode
 
 `selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
-serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
-`use_namespace`. [Tools](#tools) gives the count. An agent can then read the graph but not change it.
+serves only the tools of the [profile](#tool-profiles) with `readOnlyHint`
+([annotations](#annotations)) plus `use_namespace`. [Tools](#tools) gives the count. An agent can then read the graph but not change it.
 
 - `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
@@ -217,7 +239,7 @@ serves only the tools with `readOnlyHint` ([annotations](#annotations)) plus
 
 ## Tools
 
-Both servers register the same 57 tools. Read-only mode serves 30 of them.
+Both servers register the same 57 tools with `--tools all`. Read-only mode serves 30 of them.
 Arguments keep the library's names.
 Optional ones are in brackets.
 

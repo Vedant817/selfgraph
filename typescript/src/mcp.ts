@@ -58,6 +58,8 @@ import {
   surfaced,
   switchSetting,
   syncFiles,
+  TOOL_PROFILES,
+  toolsSetting,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
@@ -1412,6 +1414,34 @@ const READ_ONLY = [
   "check_citations",
   "maintenance_duplicate_entities",
 ];
+const CORE = [
+  "check_readiness",
+  "check_answerable",
+  "find_entities",
+  "retrieve",
+  "search",
+  "neighbors",
+  "find_path",
+  "insert_facts",
+  "insert_text",
+  "graph_diff",
+  "list_namespaces",
+  "use_namespace",
+];
+const ADMIN = [
+  "draft_schema_from_tables",
+  "suggest_schema",
+  "certify_relation",
+  "uncertify_relation",
+  "run_cypher",
+  "maintenance_decay",
+  "maintenance_prune",
+  "maintenance_dedupe_relations",
+  "maintenance_rename_type",
+  "maintenance_migrate_attributes",
+  "maintenance_duplicate_entities",
+];
+const ALIASES = ["upsert_text", "upsert_facts"];
 const DESTRUCTIVE = [
   "maintenance_prune",
   "maintenance_dedupe_relations",
@@ -1451,13 +1481,31 @@ function toolAnnotations(name: string): ToolAnnotations {
 }
 
 /**
- * The tools a server registers: every tool, or in read-only mode the reads plus use_namespace.
+ * The index in TOOL_PROFILES of the smallest profile that serves a tool.
+ *
+ * @param name (string): the tool name.
+ * @return (number): 0 for core, 1 for write, 2 for admin, 3 for the aliases only all serves.
+ */
+function profileRank(name: string): number {
+  if (CORE.includes(name)) return 0;
+  if (ALIASES.includes(name)) return 3;
+  return ADMIN.includes(name) ? 2 : 1;
+}
+
+/**
+ * The tools a server registers: those of the profile, and in read-only mode only its reads plus use_namespace.
  *
  * @param readOnly (boolean): whether the server is read-only.
+ * @param tools (string): the tool profile: core, write, admin, or all.
  * @return (Tool[]): the tools, in TOOLS order.
  */
-export function servedTools(readOnly: boolean): Tool[] {
-  return TOOLS.filter((t) => !readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace");
+export function servedTools(readOnly: boolean, tools = "core"): Tool[] {
+  const rank = (TOOL_PROFILES as readonly string[]).indexOf(tools);
+  return TOOLS.filter(
+    (t) =>
+      profileRank(t.name) <= rank &&
+      (!readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace"),
+  );
 }
 
 interface CallToolRequest {
@@ -1535,7 +1583,7 @@ async function respond(
 }
 
 /**
- * Create an MCP server with every tool, or only the reads in read-only mode, requiring @modelcontextprotocol/sdk.
+ * Create an MCP server with the configured profile's tools, only its reads when read-only, requiring @modelcontextprotocol/sdk.
  *
  * @param name (string): the server name.
  * @return (McpServerLike): the server.
@@ -1553,12 +1601,13 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     "the MCP server needs '@modelcontextprotocol/sdk'",
     SelfGraphError,
   );
-  const readOnly = switchSetting((settings ?? settingsFromEnv()).read_only);
+  const current = settings ?? settingsFromEnv();
+  const readOnly = switchSetting(current.read_only);
   const instructions = readOnly ? READ_ONLY_INSTRUCTIONS : INSTRUCTIONS;
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
   const hinted = new Set<string>();
-  const tools = servedTools(readOnly);
+  const tools = servedTools(readOnly, toolsSetting(current.tools));
   for (const t of tools) {
     server.registerTool(
       t.name,

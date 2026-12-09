@@ -92,6 +92,7 @@ export interface GraphSettings {
   max_tier: string | null;
   read_only: boolean | string | null;
   allow_remote_code: boolean | string | null;
+  tools: string | null;
 }
 
 export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
@@ -118,6 +119,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   max_tier: null,
   read_only: null,
   allow_remote_code: null,
+  tools: null,
 });
 
 const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = {
@@ -847,6 +849,26 @@ export function switchSetting(value: boolean | string | null, field = "read_only
   return parsed;
 }
 
+export const TOOL_PROFILES = ["core", "write", "admin", "all"] as const;
+
+/**
+ * Parse the MCP tool profile setting: core, write, admin, or all in any case.
+ *
+ * @param value (string | null): the setting, or null or empty for core.
+ * @return (string): the profile whose tools the MCP server serves.
+ */
+export function toolsSetting(value: string | null): string {
+  const text = typeof value === "string" ? pyStrip(value).toLowerCase() : value;
+  if (text == null || text === "") return "core";
+  if (!(TOOL_PROFILES as readonly unknown[]).includes(text)) {
+    throw new ValidationError(`tools must be one of core, write, admin, all, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field: "tools",
+    });
+  }
+  return text as string;
+}
+
 /**
  * Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
  *
@@ -948,6 +970,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   llmConcurrency(settings.llm_concurrency);
   const read_only = switchSetting(settings.read_only);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
+  const tools = toolsSetting(settings.tools);
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));
   const llm = buildLlm(settings);
   if (llm === null && !Object.keys(tasks).length) {
@@ -971,5 +994,5 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   );
   const prompts = asInput(ExtractionPrompts, jsonSetting(settings.prompts, "prompts"), "prompts");
   checkPrompts(prompts);
-  return { ...settings, schema, instructions, prompts, read_only, allow_remote_code, llm_tasks: tasks };
+  return { ...settings, schema, instructions, prompts, read_only, allow_remote_code, tools, llm_tasks: tasks };
 }
