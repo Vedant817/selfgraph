@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,7 @@ from selfgraph import (
     NotFoundError,
     Schema,
     SelfGraph,
+    SQLiteStore,
     ValidationError,
     _serde,
     check_citations,
@@ -1804,6 +1806,76 @@ STORES = {
     ),
     "kuzu": lambda p: __import__("selfgraph").KuzuStore(p),
 }
+
+SQLITE_NODES = [
+    ("t:a", {"id": "t:a", "name": "\u00c9mile \U0001f680", "nested": {"b": [1, 2.5, None, True], "q": 'a"b\\c\nd'}}),
+    ("t:b", {"id": "t:b", "name": "", "big": 9007199254740991, "neg": -3, "frac": 0.1, "off": False, "ctl": "\u0001"}),
+]
+SQLITE_EDGES = [
+    ("KNOWS", "t:a", "t:b", {"id": "relation:ab", "revision": 1, "is_current": True, "since": "\u0141\u00f3d\u017a"}),
+    ("KNOWS", "t:a", "t:b", {"id": "relation:ab", "revision": 1, "is_current": True, "note": "replaced"}),
+    ("LIKES", "t:b", "t:a", {"id": "relation:ba", "revision": 1, "is_current": None, "tags": ["x", {"y": 1}]}),
+]
+
+
+async def sqlite_write(path):
+    """Write the fixed SQLite fixture through the store primitives.
+
+    @param path (str): the database file.
+    @return (None): nothing.
+    """
+    store = SQLiteStore(path)
+    await store.initialize()
+    await store.upsert_nodes("conf", "Entity", SQLITE_NODES)
+    await store.create_edges("conf", "Entity", "Entity", SQLITE_EDGES)
+    await store.update_current_edge("conf", "relation:ab", {"is_current": False, "revision": 2})
+    await store.close()
+
+
+async def sqlite_read(path):
+    """Read the fixture back through the store primitives.
+
+    @param path (str): the database file.
+    @return (dict): the nodes and edges as the store returns them.
+    """
+    store = SQLiteStore(path)
+    await store.initialize()
+    nodes = await store.match_nodes("conf", "Entity")
+    edges = await store.match_edges("conf", from_label="Entity")
+    await store.close()
+    return {"nodes": nodes, "edges": edges}
+
+
+def sqlite_rows(path):
+    """Dump the schema and every row of a SQLite store file as stored.
+
+    @param path (str): the database file.
+    @return (dict): the schema statements, node rows, and edge rows.
+    """
+    conn = sqlite3.connect(path)
+    out = {
+        "schema": [r[0] for r in conn.execute("SELECT sql FROM sqlite_master ORDER BY name")],
+        "nodes": [list(r) for r in conn.execute("SELECT * FROM nodes ORDER BY ns, id")],
+        "edges": [list(r) for r in conn.execute("SELECT * FROM edges ORDER BY seq")],
+    }
+    conn.close()
+    return out
+
+
+async def sqlite_files(ts_path, py_path):
+    """Write the fixture with Python, then dump and read both the Python file and the TypeScript one.
+
+    @param ts_path (str): the file TypeScript wrote.
+    @param py_path (str): the file Python writes.
+    @return (dict): the raw rows and store reads of each file.
+    """
+    await sqlite_write(py_path)
+    return {
+        "py_rows": sqlite_rows(py_path),
+        "ts_rows": sqlite_rows(ts_path),
+        "py_reads_ts": await sqlite_read(ts_path),
+    }
+
 
 SUPERSEDE_SCHEMA = {
     "entities": [{"name": "Person"}, {"name": "Company"}],
@@ -6113,6 +6185,9 @@ async def main():
         return
     if cmd == "kuzu_cut_delete":
         json.dump(await cut_decision_deletes(), sys.stdout)
+        return
+    if cmd == "sqlite_files":
+        json.dump(await sqlite_files(sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)
         return
     if cmd == "hydradb_versions":
         json.dump(await hydradb_versions(), sys.stdout)

@@ -128,7 +128,7 @@ Python:
 
 **Other.**
 
-- There is no `SQLiteStore` yet ([SQLite](backends.md#sqlite)).
+- `SQLiteStore` needs Node 22.13 or later ([SQLite](backends.md#sqlite)).
 - Warnings go through `setLogger`, not Python's `logging`
   ([logging](errors.md#warnings-and-logging)).
 - `FalkorDBStore(host, port, options)` accepts only `graph`, `username`,

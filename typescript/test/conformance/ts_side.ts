@@ -80,6 +80,7 @@ import {
   PgHydraDBStore,
   SelfGraph,
   SelfGraphError,
+  SQLiteStore,
   toJsonable,
   toNeo4jOntology,
   toOssie,
@@ -120,7 +121,7 @@ import {
 } from "../../src/models.js";
 import { storedSchema, storeSchema } from "../../src/ops.js";
 import { dumps } from "../../src/output.js";
-import type { GraphPrimitives, Props } from "../../src/protocols.js";
+import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
 import { tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
@@ -2250,6 +2251,68 @@ export function conformanceStore(name: string, kuzuPath: string): GraphStore {
     });
   if (name === "kuzu") return new KuzuStore(kuzuPath, { buffer_pool_size: 128 << 20 });
   return STORE_SPECS.find((s) => s.name === name)!.make();
+}
+
+const SQLITE_NODES: NodeRow[] = [
+  ["t:a", { id: "t:a", name: "\u00c9mile \u{1f680}", nested: { b: [1, 2.5, null, true], q: 'a"b\\c\nd' } }],
+  ["t:b", { id: "t:b", name: "", big: 9007199254740991, neg: -3, frac: 0.1, off: false, ctl: "\u0001" }],
+];
+const SQLITE_EDGES: EdgeWrite[] = [
+  ["KNOWS", "t:a", "t:b", { id: "relation:ab", revision: 1, is_current: true, since: "\u0141\u00f3d\u017a" }],
+  ["KNOWS", "t:a", "t:b", { id: "relation:ab", revision: 1, is_current: true, note: "replaced" }],
+  ["LIKES", "t:b", "t:a", { id: "relation:ba", revision: 1, is_current: null, tags: ["x", { y: 1 }] }],
+];
+
+/**
+ * Write the fixed SQLite fixture through the store primitives.
+ *
+ * @param path (string): the database file.
+ */
+export async function sqliteWrite(path: string): Promise<void> {
+  const store = new SQLiteStore(path);
+  await store.initialize();
+  await store.upsertNodes("conf", "Entity", SQLITE_NODES);
+  await store.createEdges("conf", "Entity", "Entity", SQLITE_EDGES);
+  await store.updateCurrentEdge("conf", "relation:ab", { is_current: false, revision: 2 });
+  await store.close();
+}
+
+/**
+ * Read the fixture back through the store primitives.
+ *
+ * @param path (string): the database file.
+ * @return ({ nodes: Props[]; edges: EdgeRow[] }): the nodes and edges as the store returns them.
+ */
+export async function sqliteRead(path: string): Promise<{ nodes: Props[]; edges: EdgeRow[] }> {
+  const store = new SQLiteStore(path);
+  await store.initialize();
+  const nodes = await store.matchNodes("conf", "Entity");
+  const edges = await store.matchEdges("conf", { from_label: "Entity" });
+  await store.close();
+  return { nodes, edges };
+}
+
+/**
+ * Dump the schema and every row of a SQLite store file as stored.
+ *
+ * @param path (string): the database file.
+ * @return (Record<string, unknown[]>): the schema statements, node rows, and edge rows.
+ */
+export function sqliteRows(path: string): Record<string, unknown[]> {
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const db = new sqlite.DatabaseSync(path);
+  const all = (sql: string) =>
+    db
+      .prepare(sql)
+      .all()
+      .map((row) => Object.values(row));
+  const out = {
+    schema: all("SELECT sql FROM sqlite_master ORDER BY name").map(([sql]) => sql),
+    nodes: all("SELECT * FROM nodes ORDER BY ns, id"),
+    edges: all("SELECT * FROM edges ORDER BY seq"),
+  };
+  db.close();
+  return out;
 }
 
 export const STATEMENT_QUERIES = [
