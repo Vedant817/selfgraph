@@ -172,9 +172,11 @@ An import that names a file inside the roots links the two files with `IMPORTS`,
 or `REEXPORTS` for a re-export, and `resolution` is `path`. The file is found the
 way the language finds it: Python reads leading dots and packages with their
 `__init__.py`, JavaScript and TypeScript try the usual extensions and `index`
-files. A plain Python import of a standard library module, such as `import json`,
-is looked up only at the top of the roots, never next to the importing file, so
-a sibling `json.py` inside a package does not capture it.
+files. An import that names a declaration rather than a file, such as a Java,
+Kotlin, or PHP class or a Rust function, links to the file that declares it. A
+plain Python import of a standard library module, such as `import json`, is
+looked up only at the top of the roots, never next to the importing file, so a
+sibling `json.py` inside a package does not capture it.
 
 A call is linked to a declaration only when the scopes around it determine the
 target: a plain name such as `helper()` resolves to the nearest declaration of

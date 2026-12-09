@@ -206,6 +206,9 @@ describe.skipIf(!available("rust"))("Rust call resolution", () => {
   it("resolves calls through the crate name, modules, and trait bounds", async () => {
     const g = open();
     await g.code.index(RUST);
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      ["IMPORTS file:src/lib.rs file:src/buf.rs path", "IMPORTS file:tests/parse.rs file:src/parse.rs path"].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
@@ -231,6 +234,13 @@ describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
     await g.code.index(JVM);
     const java = "java/src/main/java/shop";
     const kotlin = "kotlin/src/main/kotlin/app";
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      [
+        `IMPORTS file:${java}/store.java file:${java}/model/element.java path`,
+        `IMPORTS file:${kotlin}/main.kt file:${kotlin}/util/helper.kt path`,
+        `IMPORTS file:${kotlin}/main.kt file:${kotlin}/util/limits.kt path`,
+      ].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         `CONSTRUCTS class:${java}/store.java:store class:${java}/model/element.java:element import`,
@@ -298,6 +308,12 @@ describe.skipIf(!available("ruby") || !available("php"))("Ruby and PHP call reso
   it("resolves calls through modules, mixins, and namespaces", async () => {
     const g = open();
     await g.code.index(SCRIPTS);
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      [
+        "IMPORTS file:php/src/shop/formatter/lineformatter.php file:php/src/shop/utils.php path",
+        "IMPORTS file:php/tests/shop/lineformattertest.php file:php/src/shop/formatter/lineformatter.php path",
+      ].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         "CALLS method:ruby/lib/shop.rb:shop.helpers.price method:ruby/lib/shop/tax.rb:shop.helpers.tax member",
