@@ -97,6 +97,25 @@ function suite(spec: StoreSpec): void {
     );
   });
 
+  it("rejects a local source whose .git/commondir points outside the working directory", () => {
+    const scratch = tempDir("sg-remote-commondir-");
+    const outside = join(scratch, "outside");
+    mkdirSync(outside);
+    git(outside, "init");
+    const decoy = join(scratch, "work", "decoy", ".git");
+    mkdirSync(decoy, { recursive: true });
+    writeFileSync(join(decoy, "HEAD"), "ref: refs/heads/main\n");
+    symlinkSync(join(outside, ".git"), join(decoy, " inner"));
+    mkdirSync(join(decoy, "inner"));
+    vi.spyOn(process, "cwd").mockReturnValue(realpathSync(join(scratch, "work")));
+    for (const commondir of ["../../../outside/.git\n", " inner\n", "inner\nx\n"]) {
+      writeFileSync(join(decoy, "commondir"), commondir);
+      expect(() => codeRoots([pathToFileURL(dirname(decoy)).href])).toThrow(
+        "local code repository must resolve inside the working directory",
+      );
+    }
+  });
+
   it("ignores external git config and template hooks when fetching", async () => {
     const scratch = tempDir("sg-remote-config-");
     const outside = join(scratch, "outside.git");

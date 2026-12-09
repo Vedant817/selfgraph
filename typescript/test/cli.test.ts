@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -286,6 +286,28 @@ describe("built CLI against Kuzu", () => {
 
     expect(result.out).toMatchObject({ removed: 0 });
     expect(readFileSync(join(outside, "secret.md"), "utf8")).toBe("secret");
+  });
+
+  it.each(["Ann.md", ".selfgraph-export.json", "dangling"])("refuses an export when %s links out", (planted) => {
+    const ns = ["--namespace", `cli_export_escape_${planted.replace(/\W/g, "_")}`];
+    seed(ns, "Ann");
+    const base = join(dir, `escape-${planted}`);
+    const outside = join(base, "outside.txt");
+    const vault = join(base, "vault");
+    mkdirSync(vault, { recursive: true });
+    writeFileSync(outside, "precious");
+    const name = planted === "dangling" ? "Ann.md" : planted;
+    symlinkSync(planted === "dangling" ? join(base, "missing.md") : outside, join(vault, name));
+
+    const result = cli([...kuzu, ...ns, "export", "obsidian", vault, "--force"]);
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain(
+      `error[invalid_argument]: cannot write the vault to ${pyRepr(vault)}: ${pyRepr(name)} resolves outside it`,
+    );
+    expect(result.err).toContain("field: directory");
+    expect(readFileSync(outside, "utf8")).toBe("precious");
+    expect(existsSync(join(base, "missing.md"))).toBe(false);
   });
 
   it("keeps proto and nested source metadata keys in diff JSON", async () => {
