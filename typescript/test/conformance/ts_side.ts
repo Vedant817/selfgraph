@@ -3786,6 +3786,7 @@ async function canonicalFactIds(graph: SelfGraph): Promise<Record<string, unknow
     facts: [relation, preference, decision].map((fact) => [fact.id, fact.event_time ? jsonIso(fact.event_time) : null]),
     profile: profile.id,
     actorless: ids.decisionId(null, "Pick employer"),
+    decision_context: (await g.retrieve(null, { entity_ids: [decision.actor_entity ?? ""], depth: 0 })).context,
   };
 }
 

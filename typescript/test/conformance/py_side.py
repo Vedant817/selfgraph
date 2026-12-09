@@ -3181,6 +3181,7 @@ async def canonical_fact_ids(graph):
         "facts": [[fact.id, json_iso(fact.event_time)] for fact in (relation, preference, decision)],
         "profile": profile["id"],
         "actorless": ids.decision_id(None, "Pick employer"),
+        "decision_context": (await g.retrieve(entity_ids=[decision.actor_entity], depth=0)).context,
     }
 
 

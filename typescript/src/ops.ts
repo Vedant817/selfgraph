@@ -1863,6 +1863,22 @@ export async function tracesTouchingEntities(
 }
 
 /**
+ * Find decision traces that name any of some entities as actor, outcome, or considered alternative.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param eids (readonly string[]): the entity ids.
+ * @return (Set<string>): the trace ids.
+ */
+export async function tracesNamingEntities(runner: Runner, ns: string, eids: readonly string[]): Promise<Set<string>> {
+  const found = new Set((await tracesWithAlternatives(runner, ns, eids)).keys());
+  for (const key of ["actor_entity", "outcome_entity"]) {
+    for (const node of await nodesWhere(runner, ns, L_TRACE, key, eids)) found.add(idOf(node));
+  }
+  return found;
+}
+
+/**
  * Find decision traces that list any of some entities as a considered alternative.
  *
  * @param runner (Runner): the graph runner.

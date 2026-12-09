@@ -2034,6 +2034,20 @@ async def _traces_touching_entities(runner: Any, ns: str, eids: list[str]) -> di
     return found
 
 
+async def _traces_naming_entities(runner: Any, ns: str, eids: list[str]) -> set[str]:
+    """Find decision traces that name any of some entities as actor, outcome, or considered alternative.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): entity ids.
+    @return (set[str]): the trace ids.
+    """
+    found = {e["from_id"] for e in await _edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", eids, type=R_CONSIDERED)}
+    for key in ("actor_entity", "outcome_entity"):
+        found.update(node["id"] for node in await _nodes_where(runner, ns, L_TRACE, key, eids))
+    return found
+
+
 async def _repoint_steps(runner: Any, ns: str, tids: Iterable[str], moved: Mapping[str, str]) -> None:
     """Point the steps of decision traces at the new ids of relations that moved, in trace id order.
 

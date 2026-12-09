@@ -36,7 +36,9 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    proportion to their scores and weighting edges by their sources. The top
    `max_nodes` are kept.
 3. **Assemble.** Passages, relations, preferences, decisions, and entities are
-   written nearest or highest-ranked first. Passages are scored across every
+   written nearest or highest-ranked first. A decision is as near as the
+   nearest of its actor, outcome, alternatives, and step endpoints, ties going
+   to the lower id. Passages are scored across every
    source behind the collected entities: a chunk ranks by BM25 over its text
    and section, ignoring a plain plural ending and splitting code words, then
    by the nearest entity that cites its
@@ -52,7 +54,8 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    ends the context, so a farther line never takes the place of a nearer one.
    When even the first line does not fit, it is cut to the longest prefix that
    fits. The budget trims only the context. The subgraph is bounded by
-   `max_nodes`. Among relations equally close to the query (the same nearer
+   `max_nodes`, which also caps the decisions collected only through an
+   entity. Among relations equally close to the query (the same nearer
    and farther end distance), those of the best-ranked seed come first, then
    certified ones, then the newest.
 
