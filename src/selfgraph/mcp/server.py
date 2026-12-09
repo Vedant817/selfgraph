@@ -513,7 +513,7 @@ async def insert_text(
     facts: dict | None = None,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
-    """Extract and upsert facts from text; insert_text is a compatibility alias of upsert_text. Uses the
+    """Extract and upsert facts from text. Uses the
     configured LLM; with none configured, extract the entities and relations yourself and pass them as facts,
     because the built-in LLM-free extractor is coarse. With facts, nothing is extracted, the text is still stored
     as the source for passages, citations, and replace_source, and evidence without a source_id cites this one,
@@ -567,7 +567,7 @@ async def insert_facts(
     placeholders: StrictBool = False,
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
-    """Idempotently upsert ready facts; insert_facts is a compatibility alias of upsert_facts.
+    """Idempotently upsert ready facts.
 
     Every write is an idempotent upsert keyed by deterministic id, so re-sending the
     same facts never duplicates data. Entity ids are 'type:name' (e.g. 'person:jane');
@@ -751,7 +751,7 @@ async def find_entities(
 ) -> list[dict[str, Any]]:
     """Look up the entities a name could mean, by the rules entity resolution merges with: a name or alias match
     ignoring case scores 1, and with fuzzy a similar name scores its similarity. Returns {entity, score, matched}
-    items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path. Pass external_id
+    items, best first, then by id. Use it to get an id for neighbors or find_path. Pass external_id
     ({system: id}, one pair) instead of name to match an external id exactly."""
     g = await _graph_handle()
     return to_jsonable(await g.entities.find(name, external_id=external_id, type=type, fuzzy=fuzzy, limit=limit))
@@ -836,7 +836,7 @@ async def create_relation(
     evidence: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Create a relation; fail if its current id exists, except a retired relation is reasserted. Use
-    upsert_facts for idempotent upserts. from_entity and
+    insert_facts for idempotent upserts. from_entity and
     to_entity are existing entity ids ('type:name'); create the entities first. The type
     normalizes to UPPER_SNAKE, so 'works at' and 'WORKS_AT' are the same relation.
     event_time (ISO 8601 or relative such as 7d) is when the fact became true. Creating a relation a contradiction
@@ -958,7 +958,7 @@ async def create_preference(
     event_time: str | None = None,
 ) -> dict[str, Any]:
     """Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use
-    upsert_facts for idempotent upserts. Stance: preference|disinterest.
+    insert_facts for idempotent upserts. Stance: preference|disinterest.
     Omit id to derive one; a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d)
     is when the preference became true."""
     g = await _graph_handle()
@@ -1043,7 +1043,7 @@ async def create_decision(
     status: Status = "completed",
     event_time: str | None = None,
 ) -> dict[str, Any]:
-    """Create a decision trace; fail if its id exists. Use upsert_facts for idempotent upserts. steps (optional,
+    """Create a decision trace; fail if its id exists. Use insert_facts for idempotent upserts. steps (optional,
     default empty) are ids of relations that already exist (relation:...,
     from create_relation or list_relations), in order; they are the path that led to the outcome.
     event_time (ISO 8601 or relative such as 7d) is when the decision was made."""
@@ -1199,7 +1199,10 @@ async def check_citations(answer: str) -> dict[str, Any]:
     """Check an answer's [n] citations against every numbered retrieve of this session, without an LLM. Returns ok,
     unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences
     with numbers or capitalized names none of their cited records hold, with the missing terms)."""
-    return to_jsonable(_check_citations(answer, _session_evidence.get(_evidence)))
+    held = _session_evidence.get(_evidence)
+    if not held:
+        raise ValidationError("no numbered retrieve in this session; call retrieve with numbered true first")
+    return to_jsonable(_check_citations(answer, held))
 
 
 async def search(
@@ -1522,6 +1525,7 @@ _CORE = frozenset(
     {
         "check_readiness",
         "check_answerable",
+        "check_citations",
         "find_entities",
         "retrieve",
         "search",
@@ -1627,6 +1631,33 @@ def _served_tools(read_only: bool, tools: str = "core", pinned: bool = False) ->
     ]
 
 
+def _unknown_tool(name: str, read_only: bool, tools: str, pinned: bool) -> ValidationError:
+    """The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+
+    @param name (str): the tool name the client called.
+    @param read_only (bool): whether the server is read-only.
+    @param tools (str): the server's tool profile.
+    @param pinned (bool): whether the server keeps to its starting namespace.
+    @return (ValidationError): the invalid_argument error.
+    """
+
+    def serves(profile: str, tool: str) -> bool:
+        """Whether a profile serves a tool. @param profile (str): profile. @param tool (str): name. @return (bool)."""
+        return any(fn.__name__ == tool for fn in _served_tools(read_only, profile, pinned))
+
+    original = name.replace("upsert_", "insert_", 1)
+    if name in _ALIASES and serves(tools, original):
+        return ValidationError(f"unknown tool {name!r}; call {original}, which does the same")
+    for profile in TOOL_PROFILES[TOOL_PROFILES.index(tools) + 1 :]:
+        if serves(profile, name):
+            return ValidationError(
+                f"unknown tool {name!r}; the {profile} profile serves it: pass --tools {profile} "
+                f"(or SELFGRAPH_TOOLS={profile})",
+                field="tools",
+            )
+    return ValidationError(f"unknown tool {name!r}")
+
+
 def _server_class():
     """The MCP server class across SDK versions: MCPServer (mcp >= 2) or FastMCP (mcp 1.x).
 
@@ -1684,11 +1715,12 @@ def _check_arguments(server: Any, name: str, hinted: set[str]) -> None:
     object.__setattr__(tool, "run", checked_run)
 
 
-def _check_tool_name(server: Any, hinted: set[str]) -> None:
+def _check_tool_name(server: Any, hinted: set[str], refuse: Callable[[str], ValidationError]) -> None:
     """Answer an unknown tool with an invalid_argument error result, and keep hints and evidence per client session.
 
     @param server (Any): the MCP server holding the tools.
     @param hinted (set[str]): the codes seen by calls made without a client session.
+    @param refuse (Callable[[str], ValidationError]): the error for a tool name the server does not serve.
     @return (None): nothing; the server's call_tool is replaced in place.
     """
     call_tool = server.call_tool
@@ -1703,7 +1735,7 @@ def _check_tool_name(server: Any, hinted: set[str]) -> None:
         held = _session_evidence.set(_evidence if client is None else _client_evidence.setdefault(client, []))
         try:
             if server._tool_manager.get_tool(name) is None:
-                return _error_result(ValidationError(f"unknown tool {name!r}"), name, hinted)
+                return _error_result(refuse(name), name, hinted)
             return await call_tool(name, arguments, *args, **kwargs)
         finally:
             _session_graph.reset(selected)
@@ -1733,7 +1765,8 @@ def build_server(name: str = "selfgraph"):
     logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
-    for fn in _served_tools(read_only, _tool_profile(settings.tools), _pinned_namespace(settings)):
+    profile, pinned = _tool_profile(settings.tools), _pinned_namespace(settings)
+    for fn in _served_tools(read_only, profile, pinned):
         kwargs: dict[str, Any] = {"structured_output": True} if "structured_output" in options else {}
         if "annotations" in options:
             from mcp.types import ToolAnnotations
@@ -1741,7 +1774,7 @@ def build_server(name: str = "selfgraph"):
             kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__))
         server.tool(**kwargs)(_tool(fn, hinted))
         _check_arguments(server, fn.__name__, hinted)
-    _check_tool_name(server, hinted)
+    _check_tool_name(server, hinted, lambda name: _unknown_tool(name, read_only, profile, pinned))
     return server
 
 

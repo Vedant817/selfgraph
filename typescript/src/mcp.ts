@@ -392,7 +392,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "insert_text",
     description:
-      "Extract and upsert facts from text; insert_text is a compatibility alias of upsert_text. Uses the configured LLM; with none " +
+      "Extract and upsert facts from text. Uses the configured LLM; with none " +
       "configured, extract the entities and relations yourself and pass them as facts, because the built-in LLM-free extractor " +
       "is coarse. With facts, nothing is extracted, the text is still stored as the source for passages, citations, and " +
       "replace_source, and evidence without a source_id cites this one, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
@@ -450,7 +450,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "insert_facts",
     description:
-      "Idempotently upsert ready facts; insert_facts is a compatibility alias of upsert_facts. Every write is an " +
+      "Idempotently upsert ready facts. Every write is an " +
       "idempotent upsert keyed by deterministic id, so re-sending the same facts never duplicates data. " +
       "Entity ids are 'type:name' (e.g. 'person:jane'); omit an id to have it derived. Prefer this over the " +
       "create_* tools for bulk writes and for anything you may retry. References are validated before any " +
@@ -633,7 +633,7 @@ export const TOOLS: Tool[] = [
     description:
       "Look up the entities a name could mean, by the rules entity resolution merges with: a name or alias match " +
       "ignoring case scores 1, and with fuzzy a similar name scores its similarity. Returns {entity, score, matched} " +
-      "items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path. Pass external_id " +
+      "items, best first, then by id. Use it to get an id for neighbors or find_path. Pass external_id " +
       "({system: id}, one pair) instead of name to match an external id exactly.",
     input: {
       name: optStr,
@@ -717,7 +717,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_relation",
     description:
-      "Create a relation; fail if its current id exists, except a retired relation is reasserted. Use upsert_facts for idempotent upserts. from_entity and to_entity are existing " +
+      "Create a relation; fail if its current id exists, except a retired relation is reasserted. Use insert_facts for idempotent upserts. from_entity and to_entity are existing " +
       "entity ids ('type:name'); create the entities first. The type normalizes to UPPER_SNAKE, so 'works at' " +
       "and 'WORKS_AT' are the same relation. event_time (ISO 8601 or relative such as 7d) is when the fact became true. Creating a " +
       "relation a contradiction invalidated reasserts it. contradiction (off, warn, supersede, llm) overrides how a " +
@@ -827,7 +827,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_preference",
     description:
-      "Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use upsert_facts for idempotent upserts. " +
+      "Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use insert_facts for idempotent upserts. " +
       "Stance: preference|disinterest. Omit id to derive one; " +
       "a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d) is when the preference became true.",
     input: {
@@ -908,7 +908,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_decision",
     description:
-      "Create a decision trace; fail if its id exists. Use upsert_facts for idempotent upserts. steps (optional, default empty) are ids of relations that already exist (relation:..., " +
+      "Create a decision trace; fail if its id exists. Use insert_facts for idempotent upserts. steps (optional, default empty) are ids of relations that already exist (relation:..., " +
       "from create_relation or list_relations), in order; they are the path that led to the outcome. event_time " +
       "(ISO 8601 or relative such as 7d) is when the decision was made.",
     input: {
@@ -1089,7 +1089,12 @@ export const TOOLS: Tool[] = [
       "unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences " +
       "with numbers or capitalized names none of their cited records hold, with the missing terms).",
     input: { answer: str },
-    run: async (_g, a) => checkCitations(a.answer, heldEvidence()),
+    run: async (_g, a) => {
+      const held = heldEvidence();
+      if (!held.length)
+        throw new ValidationError("no numbered retrieve in this session; call retrieve with numbered true first");
+      return checkCitations(a.answer, held);
+    },
   }),
   tool({
     name: "search",
@@ -1396,6 +1401,7 @@ function withWarningHints(result: unknown, hinted: Set<string>): unknown {
  * @param hinted (Set<string>): the codes the session has seen; a new set makes the call its own session.
  * @param tools (readonly Tool[]): the tools a name may resolve to.
  * @param signal (AbortSignal | undefined): aborts when the client cancels the request.
+ * @param refuse ((name: string) => ValidationError): the error for a tool name not in tools.
  * @return ({ result: unknown; isError: boolean }): the JSON-ready result, and whether it is an error.
  */
 export async function callTool(
@@ -1404,10 +1410,11 @@ export async function callTool(
   hinted: Set<string> = new Set(),
   tools: readonly Tool[] = TOOLS,
   signal?: AbortSignal,
+  refuse = (name: string) => new ValidationError(`unknown tool ${pyRepr(name)}`),
 ): Promise<{ result: unknown; isError: boolean }> {
   const t = typeof target === "string" ? tools.find((tool) => tool.name === target) : target;
   try {
-    if (t === undefined) throw new ValidationError(`unknown tool ${pyRepr(target)}`);
+    if (t === undefined) throw refuse(String(target));
     checkOptions(t.name, args, Object.keys(t.input));
     for (const field of ["properties", "set_properties", "external_ids"]) {
       if (field in t.input) rejectProtoKeys(args[field]);
@@ -1460,6 +1467,7 @@ const READ_ONLY = [
 const CORE = [
   "check_readiness",
   "check_answerable",
+  "check_citations",
   "find_entities",
   "retrieve",
   "search",
@@ -1555,6 +1563,33 @@ export function servedTools(readOnly: boolean, tools = "core", pinned = false): 
   );
 }
 
+/**
+ * The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+ *
+ * @param name (string): the tool name the client called.
+ * @param readOnly (boolean): whether the server is read-only.
+ * @param tools (string): the server's tool profile.
+ * @param pinned (boolean): whether the server keeps to its starting namespace.
+ * @return (ValidationError): the invalid_argument error.
+ */
+function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError {
+  const serves = (profile: string, tool: string) => servedTools(readOnly, profile, pinned).some((t) => t.name === tool);
+  const original = name.replace("upsert_", "insert_");
+  if (ALIASES.includes(name) && serves(tools, original)) {
+    return new ValidationError(`unknown tool ${pyRepr(name)}; call ${original}, which does the same`);
+  }
+  const profiles = TOOL_PROFILES as readonly string[];
+  for (const profile of profiles.slice(profiles.indexOf(tools) + 1)) {
+    if (serves(profile, name)) {
+      return new ValidationError(
+        `unknown tool ${pyRepr(name)}; the ${profile} profile serves it: pass --tools ${profile} (or SELFGRAPH_TOOLS=${profile})`,
+        { field: "tools" },
+      );
+    }
+  }
+  return new ValidationError(`unknown tool ${pyRepr(name)}`);
+}
+
 interface CallToolRequest {
   params: { name: string; arguments?: Record<string, unknown> };
 }
@@ -1606,6 +1641,7 @@ export function compact(value: unknown, keep: readonly string[] = []): unknown {
  * @param hinted (Set<string>): the codes the server's session has seen.
  * @param tools (readonly Tool[]): the tools the server registered.
  * @param signal (AbortSignal | undefined): aborts when the client cancels the request.
+ * @param refuse ((name: string) => ValidationError): the error for a tool name the server does not serve.
  * @return (Promise<object>): the content, structured content, and error flag.
  */
 async function respond(
@@ -1614,11 +1650,12 @@ async function respond(
   hinted: Set<string>,
   tools: readonly Tool[],
   signal?: AbortSignal,
+  refuse?: (name: string) => ValidationError,
 ) {
   if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, []);
   if (!serverGraphs.has(hinted)) serverGraphs.set(hinted, { graph: null });
   const { result, isError } = await graphScope.run(serverGraphs.get(hinted)!, () =>
-    evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal)),
+    evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal, refuse)),
   );
   const name = typeof target === "string" ? target : target.name;
   const sent = compact(result, isError ? [] : (VERBATIM_FIELDS[name] ?? []));
@@ -1654,7 +1691,10 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
   const hinted = new Set<string>();
-  const tools = servedTools(readOnly, toolsSetting(current.tools), pinnedNamespace(current));
+  const profile = toolsSetting(current.tools);
+  const pinned = pinnedNamespace(current);
+  const tools = servedTools(readOnly, profile, pinned);
+  const refuse = (toolName: string) => unknownTool(toolName, readOnly, profile, pinned);
   for (const t of tools) {
     server.registerTool(
       t.name,
@@ -1663,7 +1703,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     );
   }
   server.server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest, extra) =>
-    respond(request.params.name, request.params.arguments ?? {}, hinted, tools, extra.signal),
+    respond(request.params.name, request.params.arguments ?? {}, hinted, tools, extra.signal, refuse),
   );
   return server;
 }

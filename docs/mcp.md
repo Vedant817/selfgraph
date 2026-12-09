@@ -261,15 +261,17 @@ definitions it needs. Each profile adds to the one before it.
 
 | Profile | Adds |
 |---------|------|
-| `core` (default) | `check_readiness`, `check_answerable`, `find_entities`, `retrieve`, `search`, `neighbors`, `find_path`, `graph_diff`, `insert_text`, `insert_facts`, `list_namespaces`, `use_namespace` |
-| `write` | The typed entity, relation, preference, and decision tools, their evidence and version tools, merges, `get_schema`, `check_citations`, `index_code`, `sync_folder`, and `code_impact` |
+| `core` (default) | `check_readiness`, `check_answerable`, `check_citations`, `find_entities`, `retrieve`, `search`, `neighbors`, `find_path`, `graph_diff`, `insert_text`, `insert_facts`, `list_namespaces`, `use_namespace` |
+| `write` | The typed entity, relation, preference, and decision tools, their evidence and version tools, merges, `get_schema`, `index_code`, `sync_folder`, and `code_impact` |
 | `admin` | `run_cypher`, `certify_relation`, `uncertify_relation`, `draft_schema_from_tables`, `suggest_schema`, and the `maintenance_*` tools |
 | `all` | The aliases `upsert_text` and `upsert_facts` |
 
 - The value is case-insensitive; empty means `core`. Anything else fails at
   startup with `invalid_setting`.
 - A tool outside the profile is not listed, and calling it fails as an
-  [unknown tool](#errors).
+  [unknown tool](#errors). The message names the smallest larger profile that
+  serves it, with `field` `tools`, or for an alias the served tool that does the
+  same. Tool descriptions name only tools the profile serves.
 - [Read-only mode](#read-only-mode) applies on top: it serves the profile's
   read tools, [pinned](#pinning-the-namespace) to the server's namespace.
 - When embedding, set `tools` in the settings passed to `configure()` before
@@ -401,6 +403,8 @@ last number the first returned, so every number names one record.
 `check_citations` checks an answer against all the evidence numbered
 `retrieve` calls returned in the session. Each client session, over stdio or
 [HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
+With no numbered evidence in the session, `check_citations` fails with
+`invalid_argument` and no `field`.
 
 ### Annotations
 
