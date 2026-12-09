@@ -1236,8 +1236,9 @@ export async function upsertEntities(
   });
   const eids = dedupList(keyed.map((k) => k.eid));
   await lockNodes(runner, ns, L_ENTITY, eids);
+  const raw = await nodesById(runner, ns, L_ENTITY, eids);
   const stored = new Map<string, Entity>();
-  for (const [eid, props] of await nodesById(runner, ns, L_ENTITY, eids)) stored.set(eid, decodeEntity(props));
+  for (const [eid, props] of raw) stored.set(eid, decodeEntity(props));
   const [records, counts] = await planEvidence(
     runner,
     ns,
@@ -1298,6 +1299,7 @@ export async function upsertEntities(
         relevance: prev.relevance,
         relevance_at: prev.relevance_at,
       });
+      Object.assign(props, propertyHistory(raw.get(eid), properties, createdAt));
     }
     writes.set(eid, props);
     current.set(eid, decodeEntity(props));
@@ -1577,6 +1579,7 @@ export async function updateEntities(
       results.push(old);
       continue;
     }
+    const ts = new Date();
     const props = encodeEntityProps({
       ns,
       id: eid,
@@ -1587,11 +1590,12 @@ export async function updateEntities(
       properties,
       source_count: old.source_count,
       created_at: old.created_at,
-      updated_at: new Date(),
+      updated_at: ts,
       relevance: old.relevance,
       relevance_at: old.relevance_at,
       placeholder: old.placeholder,
     });
+    Object.assign(props, propertyHistory(stored.get(eid), properties, ts));
     rows.push([eid, props, type]);
     results.push(decodeEntity(props));
   }
@@ -4547,6 +4551,58 @@ export async function withKnownSources<T extends Entity | Relation>(
     sources.get(target)!.add(row.source_id as string);
   }
   return records.map((r) => ({ ...r, source_count: sources.get(r.id)?.size ?? 0 }));
+}
+
+type PropertyVersion = { properties: JsonObject; until: string };
+
+/**
+ * The history_json field to write with an entity, adding its stored properties when the write replaces them.
+ *
+ * @param stored (Props | undefined): the entity as stored, or undefined when it is new.
+ * @param properties (JsonObject | null): the properties written, or null to carry the history unchanged.
+ * @param at (Date | null): when the write happens, which ends the stored properties.
+ * @return (Props): history_json with each earlier set of properties and when it ended, or nothing.
+ */
+export function propertyHistory(
+  stored: Props | undefined,
+  properties: JsonObject | null = null,
+  at: Date | null = null,
+): Props {
+  if (stored === undefined) return {};
+  const history = loads<PropertyVersion[]>(stored.history_json, []);
+  const old = loads<JsonObject>(stored.properties_json, {});
+  if (properties !== null && at !== null && !deepEqual(old, properties))
+    history.push({ properties: old, until: toIso(at)! });
+  return history.length ? { history_json: dumps(history) } : {};
+}
+
+/**
+ * Give each entity the properties it held at asOf and the source count the graph knew by then.
+ *
+ * An edit takes effect when it is written, on both axes, so the properties shown are those stored at the earlier
+ * of asOf.valid and asOf.known.
+ *
+ * @param runner (Runner): graph reader.
+ * @param ns (string): namespace.
+ * @param entities (Entity[]): the entities as stored now.
+ * @param asOf (AsOf): the valid time, and the time the graph knew it by.
+ * @return (Promise<Entity[]>): the entities as they stood at asOf, in the order given.
+ */
+export async function entitiesAsOf(runner: Runner, ns: string, entities: Entity[], asOf: AsOf): Promise<Entity[]> {
+  if (!entities.length) return entities;
+  const cutoff = asOf.known !== null && asOf.known < asOf.valid ? asOf.known : asOf.valid;
+  const stored = await nodesById(
+    runner,
+    ns,
+    L_ENTITY,
+    entities.map((e) => e.id),
+  );
+  const out = entities.map((e) => {
+    const history = loads<PropertyVersion[]>(stored.get(e.id)?.history_json, []);
+    const held = history.find((h) => fromIso(h.until)! > cutoff);
+    return held === undefined ? e : { ...e, properties: held.properties };
+  });
+  return withKnownSources(runner, ns, out, asOf.known);
 }
 
 /**

@@ -193,7 +193,7 @@ raises `ValidationError`.
 | `name` | Replaces the stored name. The id does not change. |
 | `type` | May change only case or spacing, since the type is part of the id. Any other type raises `ValidationError`. The stored type is kept, so `type="person"` on a `Person` is a no-op, unless the new type is a schema type name or alias, which stores the schema's type name. |
 | `aliases`, `remove_aliases` | Add or remove aliases. |
-| `properties`, `remove_properties` | Merge into or remove from the stored properties. |
+| `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
 | `external_ids` | Merges into the stored external ids. A blank key or value raises `ValidationError`. |
 
 Aliases are cleaned like names (trimmed, NFC-normalized) before they are stored

@@ -597,8 +597,6 @@ async def _scan_seeds(
 
     best: list[tuple[Entity, float]] = []
     async for page, docs in scored():
-        if as_of is not None and as_of.known is not None:
-            page = await _ops.with_known_sources(graph.store, ns, page, as_of.known)
         found = await _live(graph, ns, _seed_scores(page, query_tokens, exact, stats, docs), as_of)
         best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
     return best
@@ -624,7 +622,7 @@ async def _live(
 async def _entity_pages(
     graph: SelfGraph, ns: str, as_of: AsOf | None, valid: list[Preference] | None, keep=None, terms=None
 ):
-    """Stream every entity in id-ordered pages, keeping only those visible at as_of when it is set.
+    """Stream every entity in id-ordered pages, keeping only those visible at as_of, as they stood then, when it is set.
 
     A store with a seed_candidates(ns, terms) read gives the one page of entities whose names hold a query word.
 
@@ -648,7 +646,7 @@ async def _entity_pages(
             page = [e for e in page if keep(e)]
         if as_of is not None:
             visible = await _visible_at(graph, ns, page, as_of, valid or [])
-            page = [e for e in page if e.id in visible]
+            page = await _ops.entities_as_of(graph.store, ns, [e for e in page if e.id in visible], as_of)
         yield page
 
 
@@ -1552,8 +1550,8 @@ async def retrieve(
         _collect_preferences(graph, ns, dist, valid),
     )
     entities = [known[eid] for eid in dist if eid in known]
-    if as_of is not None and as_of.known is not None:
-        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    if as_of is not None:
+        entities = await _ops.entities_as_of(graph.store, ns, entities, as_of)
 
     if as_of is not None and decisions:
 
@@ -1566,6 +1564,7 @@ async def retrieve(
         found = [known[eid] for eid in sorted(refs) if eid in known]
         visible = await _visible_at(graph, ns, found, as_of, valid)
         decisions = [d for d in decisions if all(r in visible for r in refs_of(d))]
+    shown = {e.id: e for e in entities}
     passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of)
     if query is not None:
         passages = _fuse_passages(passages, await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of))
@@ -1622,7 +1621,7 @@ async def retrieve(
         reason=reason,
         query=query or "",
         strategy=strategy,
-        seeds=[RetrievalSeed(id=e.id, score=s, entity=e) for e, s in seeds_scored],
+        seeds=[RetrievalSeed(id=e.id, score=s, entity=shown.get(e.id, e)) for e, s in seeds_scored],
         subgraph=subgraph,
         context=context,
         tiers={"seeds": seed_tier, "traversal": strategy, "rerank": rerank},
@@ -1871,8 +1870,8 @@ async def _walk(
         if truncated:
             break
     entities = [known[eid] for eid in dist]
-    if as_of is not None and as_of.known is not None:
-        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    if as_of is not None:
+        entities = await _ops.entities_as_of(graph.store, ns, entities, as_of)
     return entities, dist, walked, via, truncated
 
 
@@ -2065,8 +2064,8 @@ async def find_path(
     known = {start.id: start, end.id: end}
     await _load(graph, ns, known, [eid for _, _, eid in steps or ()])
     entities = list(known.values())
-    if as_of is not None and as_of.known is not None:
-        entities = await _ops.with_known_sources(graph.store, ns, entities, as_of.known)
+    if as_of is not None:
+        entities = await _ops.entities_as_of(graph.store, ns, entities, as_of)
     found = {e.id: e for e in entities}
     return PathResult(
         start=found[start.id],

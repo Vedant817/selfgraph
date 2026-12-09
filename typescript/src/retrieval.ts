@@ -550,9 +550,8 @@ async function scanSeeds(
   }
   let best: Array<[Entity, number]> = [];
   for await (const [page, docs] of scored()) {
-    const visible = asOf?.known ? await ops.withKnownSources(store, ns, page, asOf.known) : page;
     best = bestSeeds(
-      [...best, ...(await live(store, ns, seedScores(visible, queryTokens, exact, stats!, docs), asOf))],
+      [...best, ...(await live(store, ns, seedScores(page, queryTokens, exact, stats!, docs), asOf))],
       k,
     );
   }
@@ -584,7 +583,7 @@ async function live(
 }
 
 /**
- * Stream every entity in id-ordered pages, keeping only those visible at asOf when it is set.
+ * Stream every entity in id-ordered pages, keeping only those visible at asOf, as they stood then, when it is set.
  *
  * A store with a seedCandidates(ns, terms) read gives the one page of entities whose names hold a query word.
  *
@@ -618,7 +617,12 @@ async function* entityPages(
       continue;
     }
     const visible = await visibleAt(store, ns, page, asOf, valid);
-    yield page.filter((e) => visible.has(e.id));
+    yield await ops.entitiesAsOf(
+      store,
+      ns,
+      page.filter((e) => visible.has(e.id)),
+      asOf,
+    );
   }
 }
 
@@ -1759,7 +1763,7 @@ async function run(
     collectPreferences(store, ns, dist.keys(), valid),
   ]);
   let entities = [...dist.keys()].flatMap((eid) => known.get(eid) ?? []);
-  if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+  if (asOf !== null) entities = await ops.entitiesAsOf(store, ns, entities, asOf);
 
   if (asOf !== null && valid !== null && decisions.length) {
     const refsOf = (d: DecisionTrace): string[] =>
@@ -1780,6 +1784,7 @@ async function run(
     );
     decisions = decisions.filter((d) => refsOf(d).every((r) => visible.has(r)));
   }
+  const shown = new Map(entities.map((e) => [e.id, e]));
   let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
   if (query !== null) passages = fusePassages(passages, await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf));
   const names = new Map(entities.map((e) => [e.id, displayName(e)]));
@@ -1825,7 +1830,7 @@ async function run(
     reason,
     query: query ?? "",
     strategy,
-    seeds: seedsScored.map(([e, score]) => ({ id: e.id, score, entity: e })),
+    seeds: seedsScored.map(([e, score]) => ({ id: e.id, score, entity: shown.get(e.id) ?? e })),
     subgraph,
     context,
     tiers: { seeds: seeded, traversal: strategy, rerank },
@@ -2196,7 +2201,7 @@ async function walk(
     if (truncated) break;
   }
   let entities = [...dist.keys()].map((id) => known.get(id)!);
-  if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+  if (asOf !== null) entities = await ops.entitiesAsOf(store, ns, entities, asOf);
   return { entities, dist, walked, via, truncated };
 }
 
@@ -2451,7 +2456,7 @@ export async function findPath(
         (path ?? []).map(([, , eid]) => eid),
       );
       let entities = [...known.values()];
-      if (asOf?.known) entities = await ops.withKnownSources(store, ns, entities, asOf.known);
+      if (asOf !== null) entities = await ops.entitiesAsOf(store, ns, entities, asOf);
       const found = new Map(entities.map((e) => [e.id, e]));
       return {
         start: found.get(start.id)!,

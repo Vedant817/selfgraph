@@ -1573,6 +1573,33 @@ function suite(spec: StoreSpec): void {
     expect(await currentIds(g)).toEqual([]);
   });
 
+  it("reads entity property edits as of a time and known at a time", async () => {
+    const g = open();
+    const ann = (title: string) => ({ entities: [{ type: "Person", name: "Ann", properties: { title } }] });
+    await g.insert.facts(ann("Engineer"));
+    const first = await instant();
+    await g.entities.update("person:ann", { properties: { title: "CTO" } });
+    const second = await instant();
+    await g.insert.facts(ann("CEO"));
+    const third = await instant();
+    await g.maintenance.migrateAttributes("Person", "rename", { from_key: "title", to_key: "role", dry_run: false });
+    await g.maintenance.decay({ dry_run: false });
+    await g.maintenance.renameType("Person", "Human", { dry_run: false });
+    const props = async (at: { as_of?: Date; known_at?: Date } = {}) => {
+      const result = await g.retrieve("Ann", at);
+      expect(result.seeds[0]!.entity!.properties).toEqual(result.subgraph.entities[0]!.properties);
+      return result.subgraph.entities[0]!.properties;
+    };
+    expect(await props({ as_of: first })).toEqual({ title: "Engineer" });
+    expect(await props({ as_of: second })).toEqual({ title: "CTO" });
+    expect((await g.retrieve("Ann", { as_of: second })).context).toContain("Ann [Human] {title=CTO}");
+    expect(await props({ as_of: third })).toEqual({ title: "CEO" });
+    expect(await props()).toEqual({ role: "CEO" });
+    expect(await props({ as_of: third, known_at: first })).toEqual({ title: "Engineer" });
+    expect((await g.neighbors("human:ann", { as_of: first })).start.properties).toEqual({ title: "Engineer" });
+    expect((await g.search("Ann", { as_of: second })).hits[0]!.entity!.properties).toEqual({ title: "CTO" });
+  });
+
   it("rejects an invalid as_of and a closed graph", async () => {
     const g = await graph();
     await expect(g.retrieve("Ann", { as_of: 5 as never })).rejects.toThrow("as_of must be a datetime, got number");

@@ -1380,7 +1380,8 @@ async def upsert_entities(
         keyed.append((eid, etype, ename, ent))
     eids = _dedup_list(eid for eid, *_ in keyed)
     await _lock_nodes(runner, ns, L_ENTITY, eids)
-    stored = {eid: decode_entity(p) for eid, p in (await _nodes_by_id(runner, ns, L_ENTITY, eids)).items()}
+    raw = await _nodes_by_id(runner, ns, L_ENTITY, eids)
+    stored = {eid: decode_entity(p) for eid, p in raw.items()}
     records, counts = await _plan_evidence(
         runner,
         ns,
@@ -1438,7 +1439,7 @@ async def upsert_entities(
                 updated_at=created_at,
                 relevance=prev.relevance,
                 relevance_at=prev.relevance_at,
-            )
+            ) | property_history(raw.get(eid), merged_properties, created_at)
         writes[eid] = props
         current[eid] = decode_entity(props)
         out.append(current[eid])
@@ -1707,6 +1708,7 @@ async def update_entities(
         ):
             results.append(old)
             continue
+        ts = now()
         props = encode_entity_props(
             ns=ns,
             id=eid,
@@ -1717,11 +1719,11 @@ async def update_entities(
             properties=properties,
             source_count=old.source_count,
             created_at=old.created_at,
-            updated_at=now(),
+            updated_at=ts,
             relevance=old.relevance,
             relevance_at=old.relevance_at,
             placeholder=old.placeholder,
-        )
+        ) | property_history(stored[eid], properties, ts)
         rows.append((eid, props, new_type))
         results.append(decode_entity(props))
     if schema_check is not None:
@@ -4309,6 +4311,49 @@ async def with_known_sources(runner: Any, ns: str, records: list[_Sourced], know
         if _known_by(from_iso(row.get("created_at")), known):
             sources.setdefault(row["target_id"], set()).add(row["source_id"])
     return [r.model_copy(update={"source_count": len(sources.get(r.id, ()))}) for r in records]
+
+
+def property_history(
+    stored: Mapping[str, Any] | None, properties: dict[str, Any] | None = None, at: datetime | None = None
+) -> dict[str, Any]:
+    """The history_json field to write with an entity, adding its stored properties when the write replaces them.
+
+    @param stored (Mapping[str, Any] | None): the entity as stored, or None when it is new.
+    @param properties (dict[str, Any] | None): the properties written, or None to carry the history unchanged.
+    @param at (datetime | None): when the write happens, which ends the stored properties.
+    @return (dict[str, Any]): history_json with each earlier set of properties and when it ended, or nothing.
+    """
+    if stored is None:
+        return {}
+    history = _loads(stored.get("history_json"), [])
+    old = _loads(stored.get("properties_json"), {})
+    if properties is not None and at is not None and not _json_equal(old, properties):
+        history.append({"properties": old, "until": to_iso(at)})
+    return {"history_json": _dumps(history)} if history else {}
+
+
+async def entities_as_of(runner: Any, ns: str, entities: list[Entity], as_of: AsOf) -> list[Entity]:
+    """Give each entity the properties it held at as_of and the source count the graph knew by then.
+
+    An edit takes effect when it is written, on both axes, so the properties shown are those stored at the earlier
+    of as_of.valid and as_of.known.
+
+    @param runner (Any): graph reader.
+    @param ns (str): namespace.
+    @param entities (list[Entity]): the entities as stored now.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @return (list[Entity]): the entities as they stood at as_of, in the order given.
+    """
+    if not entities:
+        return entities
+    cutoff = as_of.valid if as_of.known is None else min(as_of.valid, as_of.known)
+    stored = await _nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
+    out = []
+    for e in entities:
+        history = _loads((stored.get(e.id) or {}).get("history_json"), [])
+        held = next((h["properties"] for h in history if from_iso(h["until"]) > cutoff), None)
+        out.append(e if held is None else e.model_copy(update={"properties": held}))
+    return await with_known_sources(runner, ns, out, as_of.known)
 
 
 async def preferences_as_of(runner: Any, ns: str, as_of: AsOf) -> list[Preference]:
