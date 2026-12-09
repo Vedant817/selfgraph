@@ -352,7 +352,7 @@ def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv,
     assert install(capsys, "cursor", "codex", *argv)[0] == 0
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None)
     assert install(capsys, "cursor", "codex", "--remove")[0] == 0
-    assert "selfgraph" not in (project / ".cursor/mcp.json").read_text()
+    assert not (project / ".cursor/mcp.json").exists()
 
 
 def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkeypatch):
@@ -508,9 +508,110 @@ def test_remove_drops_the_skill(capsys, dirs):
     install(capsys, "claude")
     code, out, _ = install(capsys, "claude", "--remove")
     assert code == 0
-    assert out[:2] == ["claude: wrote .mcp.json", "claude: removed .claude/skills/selfgraph/SKILL.md"]
-    assert json.loads((project / ".mcp.json").read_text()) == {"mcpServers": {}}
-    assert not (project / ".claude/skills/selfgraph").exists()
+    assert out[:2] == ["claude: removed .mcp.json", "claude: removed .claude/skills/selfgraph/SKILL.md"]
+    assert sorted(p.relative_to(project).as_posix() for p in project.rglob("*")) == [".claude"]
+
+
+SKILL_FOLDERS = [f".claude/skills/selfgraph/{f}" for f in ("examples/", "references/", "scripts/", "")]
+
+
+def tree(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def test_remove_deletes_files_and_only_the_skill_folders_left_empty(capsys, dirs):
+    project, home = dirs
+    for folder in (".claude", ".cursor", ".vscode", ".gemini", ".codex", ".github/workflows"):
+        (project / folder).mkdir(parents=True)
+    (project / ".github/workflows/ci.yml").write_text("on: push\n")
+    (home / ".codeium/windsurf/memories").mkdir(parents=True)
+    assert install(capsys)[0] == 0
+    assert install(capsys, "windsurf", "--global")[0] == 0
+    before = tree(project)
+    code, out, _ = install(capsys, "--remove", "--dry-run")
+    assert code == 0 and [line for line in out if line.endswith("/")] == [
+        f"claude: would remove {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]
+    ]
+    assert tree(project) == before
+    code, out, _ = install(capsys, "--remove")
+    assert code == 0 and [line for line in out if line.endswith("/")] == [
+        f"claude: removed {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]
+    ]
+    assert install(capsys, "windsurf", "--global", "--remove")[0] == 0
+    kept = [".claude", ".codex", ".cursor", ".cursor/rules", ".gemini", ".github", ".github/workflows"]
+    assert tree(project) == [*kept, ".github/workflows/ci.yml", ".vscode"]
+    assert tree(home) == [".codeium", ".codeium/windsurf", ".codeium/windsurf/memories"]
+
+
+def test_remove_keeps_user_content(capsys, dirs):
+    project, _ = dirs
+    (project / ".mcp.json").write_text('{"other": 1}\n')
+    (project / ".codex").mkdir()
+    (project / ".codex/config.toml").write_text("  \n")
+    install(capsys, "claude")
+    mine = ["my-notes.md", "references/memory-read-only.md", "typescript/SKILL.md"]
+    for rel in mine:
+        (project / ".claude/skills/selfgraph" / rel).parent.mkdir(exist_ok=True)
+        (project / ".claude/skills/selfgraph" / rel).write_text("mine\n")
+    code, out, _ = install(capsys, "claude", "--remove")
+    assert code == 0 and out[0] == "claude: wrote .mcp.json" and "claude: removed .claude/skills/selfgraph/" not in out
+    assert json.loads((project / ".mcp.json").read_text()) == {"other": 1, "mcpServers": {}}
+    assert [p for p in tree(project / ".claude/skills/selfgraph") if p.endswith(".md")] == mine
+    assert install(capsys, "codex", "--remove")[1] == ["codex: unchanged .codex/config.toml"]
+    assert (project / ".codex/config.toml").read_text() == "  \n"
+
+
+def test_remove_keeps_symlinks(capsys, dirs, tmp_path):
+    project, _ = dirs
+    links = {".claude/skills": "skills", ".github": "github", ".cursor/mcp.json": "mcp.json", ".codex/config.toml": "t"}
+    for link, name in links.items():
+        (project / link).parent.mkdir(exist_ok=True)
+        (project / link).symlink_to(tmp_path / name)
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "github").mkdir()
+    (project / ".vscode").mkdir()
+    assert install(capsys, "claude", "vscode", "cursor", "codex")[0] == 0
+    code, out, _ = install(capsys, "claude", "vscode", "cursor", "codex", "--remove")
+    assert code == 0 and "cursor: wrote .cursor/mcp.json" in out and "codex: wrote .codex/config.toml" in out
+    assert "vscode: removed .github/copilot-instructions.md" in out and "claude: removed .claude/skills/" not in out
+    assert "claude: removed .claude/skills/selfgraph/" in out
+    assert all((project / link).is_symlink() for link in links)
+    assert json.loads((tmp_path / "mcp.json").read_text()) == {"mcpServers": {}}
+    assert not (tmp_path / "t").read_text().strip()
+    assert not any((tmp_path / "skills").iterdir()) and not any((tmp_path / "github").iterdir())
+
+
+def test_remove_leaves_a_symlinked_skill_folder_alone(capsys, dirs, tmp_path):
+    project, _ = dirs
+    (project / ".claude/skills").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (project / ".claude/skills/selfgraph").symlink_to(tmp_path / "shared")
+    assert install(capsys, "claude")[0] == 0
+    before = tree(tmp_path / "shared")
+    code, out, _ = install(capsys, "claude", "--remove")
+    assert code == 0 and out[1] == "claude: unchanged .claude/skills/selfgraph/SKILL.md"
+    assert tree(tmp_path / "shared") == before and (project / ".claude/skills/selfgraph").is_symlink()
+
+
+@pytest.mark.parametrize(
+    "agent,rel,head",
+    [("gemini", "GEMINI.md", "# my notes\n"), ("cursor", ".cursor/rules/selfgraph.mdc", "")],
+)
+def test_memory_block_with_crlf_line_endings_is_found(capsys, dirs, agent, rel, head):
+    project, _ = dirs
+    path = project / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if head:
+        path.write_bytes(head.encode())
+    assert install(capsys, agent)[0] == 0
+    crlf = path.read_bytes().replace(b"\n", b"\r\n")
+    path.write_bytes(crlf)
+    assert install(capsys, agent)[1][1] == f"{agent}: unchanged {rel}"
+    path.write_bytes(crlf.replace(b"selfgraph`", b"old`"))
+    assert install(capsys, agent)[1][1] == f"{agent}: wrote {rel}"
+    assert path.read_bytes() == crlf and path.read_bytes().count(b">>> selfgraph memory") == 1
+    assert install(capsys, agent, "--remove")[0] == 0
+    assert (path.read_bytes() if path.exists() else None) == (b"# my notes\r\n" if head else None)
 
 
 @pytest.mark.parametrize(

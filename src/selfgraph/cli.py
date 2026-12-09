@@ -1153,7 +1153,8 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument(
         "--remove",
         action="store_true",
-        help="remove the selfgraph server, the Claude Code skill, and the memory instructions",
+        help="remove the selfgraph server, the Claude Code skill, and the memory instructions, "
+        "and each file and skill folder left empty",
     )
     ins.add_argument("--tools", help=_INSTALL_TOOLS_HELP)
     ins.add_argument("--read-only", action="store_true", default=None, help=_INSTALL_READ_ONLY_HELP)

@@ -1500,7 +1500,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .argument("[AGENT...]", `${AGENTS.join(", ")} (default: every agent whose config folder exists)`)
     .option("--global", "write the user-level config")
     .option("--dry-run", "print what would change and write nothing")
-    .option("--remove", "remove the selfgraph server, the Claude Code skill, and the memory instructions")
+    .option(
+      "--remove",
+      "remove the selfgraph server, the Claude Code skill, and the memory instructions, and each file and skill folder left empty",
+    )
     .option(
       "--tools <profile>",
       "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
