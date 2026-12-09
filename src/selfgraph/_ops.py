@@ -2538,13 +2538,14 @@ async def _newest_relation(runner: Any, ns: str, rid: str) -> Relation:
     return _relation_of(await _newest_edge(runner, ns, rid, _is_relation_type))
 
 
-def invalidated_note(rel: Relation) -> str:
-    """Describe which relation retired a relation and when, for errors about a relation that is not current.
+def invalidated_note(rel: Relation | Preference) -> str:
+    """Describe what retired a relation or preference and when, for errors about one that is not current.
 
-    @param rel (Relation): the retired version.
+    @param rel (Relation | Preference): the retired version.
     @return (str): the description.
     """
-    return f"relation {rel.id} was invalidated by {rel.invalidated_by} at {json_iso(rel.invalidated_at)}"
+    kind = "preference" if isinstance(rel, Preference) else "relation"
+    return f"{kind} {rel.id} was invalidated by {rel.invalidated_by} at {json_iso(rel.invalidated_at)}"
 
 
 def _require_same_ends(rid: str, stored: tuple[str, str, str], given: tuple[str, str, str]) -> None:
@@ -2629,8 +2630,9 @@ def _unretired(latest: dict | None, ns: str, oid: str, kind: str) -> dict:
     if latest is None:
         raise NotFoundError(kind.capitalize(), oid, namespace=ns)
     if latest["props"].get("invalidated_at"):
+        version = (_relation_of if kind == "relation" else _preference_of)(latest)
         raise ValidationError(
-            f"{invalidated_note(_relation_of(latest))}; create it again to reassert it", code="relation_invalidated"
+            f"{invalidated_note(version)}; create it again to reassert it", code=f"{kind}_invalidated"
         )
     return latest
 
@@ -4904,6 +4906,42 @@ async def preference_exists(runner: Any, ns: str, pid: str) -> bool:
     return bool(await _typed_edge_versions(runner, ns, pid, _is_preference_type))
 
 
+async def _settle_preference(runner: Any, ns: str, pref: Preference) -> list[InsertWarning]:
+    """Retire the current opposite stance of a newly written preference, and flag current same-stance other values.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param pref (Preference): the version just written.
+    @return (list[InsertWarning]): a "preference_superseded" warning per retired preference, and one
+        "preference_value_changed" warning when the subject and key hold other values with the same stance.
+    """
+    fetch = partial(
+        runner.match_edges,
+        ns,
+        from_label=L_PROFILE,
+        to_label=None,
+        current_only=True,
+        equals={"subject_entity": pref.subject_entity, "key": pref.key},
+        order_by="id",
+    )
+    rivals = [_preference_of(e) for e in await _paged(fetch) if _is_preference_type(e["type"])]
+    warnings = []
+    for old in rivals:
+        if old.value_entity == pref.value_entity and old.stance != pref.stance:
+            ended = {"invalidated_at": to_iso(effective_time(pref)), "invalidated_known_at": to_iso(pref.created_at)}
+            await runner.update_current_edge(ns, old.id, {"is_current": False, "invalidated_by": pref.id, **ended})
+            message = f"preference {old.id} was superseded by {pref.id}, its opposite stance on the same value"
+            warnings.append(InsertWarning(code="preference_superseded", message=message))
+    others = [old.id for old in rivals if old.stance == pref.stance and old.value_entity != pref.value_entity]
+    if others:
+        message = (
+            f"preference {pref.id} gives {pref.subject_entity} a new {pref.key!r} value {pref.value_entity}; "
+            f"current preference(s) {', '.join(others)} with another value stay current"
+        )
+        warnings.append(InsertWarning(code="preference_value_changed", message=message))
+    return warnings
+
+
 def _preference_identity(pref: Preference | PreferenceInput) -> tuple[str, str, str, str]:
     """The fields that identify a preference and cannot change: subject, stance, normalized key, and value.
 
@@ -4956,17 +4994,24 @@ async def upsert_preference(
     *,
     default_event_time: datetime | None,
     created_at: datetime,
+    warnings: list[InsertWarning] | None = None,
+    settle: bool = True,
 ) -> Preference:
     """Insert-semantics upsert of a preference: merge properties, versioning on change.
 
-    A preference an interrupted update left with no current version is completed from its newest version.
+    A preference an interrupted update left with no current version is written again from its newest version. One an
+    opposite stance retired stays retired unless the write changes it or names an event time after its retirement,
+    and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current
+    retires its opposite stance (see _settle_preference).
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param pref (PreferenceInput): preference to upsert.
     @param default_event_time (datetime | None): fallback event time.
     @param created_at (datetime): timestamp.
-    @return (Preference): the stored current version.
+    @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
+    @param settle (bool): retire the opposite stance and warn on other values; merges and unmerges turn it off.
+    @return (Preference): the stored version, still retired when the write left a retired one unchanged.
     """
     _validate_strength(pref.strength)
     _validate_own_id("preference", pref.id)
@@ -4988,7 +5033,7 @@ async def upsert_preference(
         event_time, strength, about_entity = named, pref.strength, pref.about_entity
     else:
         _require_same_preference(pid, _preference_identity(base), _preference_identity(pref))
-        event_time = named if named is not None else base.event_time
+        event_time = named if named is not None or base.invalidated_at is not None else base.event_time
         strength = base.strength if pref.strength is None else pref.strength
         about_entity = base.about_entity if pref.about_entity is None else pref.about_entity
     merged_props = _merge_props(base.properties if base is not None else None, pref.properties)
@@ -5006,17 +5051,24 @@ async def upsert_preference(
         is_current=True,
     )
 
-    if (
-        current is not None
-        and current.strength == strength
-        and current.about_entity == about_entity
-        and _json_equal(current.properties, merged_props)
-        and to_iso(current.event_time) == to_iso(event_time)
-    ):
+    same = (
+        base is not None
+        and base.strength == strength
+        and base.about_entity == about_entity
+        and _json_equal(base.properties, merged_props)
+    )
+    if same and current is not None and to_iso(current.event_time) == to_iso(event_time):
         return current
-    return await _write_preference_version(
+    if same and base.invalidated_at is not None and (named is None or aware(named) <= base.invalidated_at):
+        return base
+    written = await _write_preference_version(
         runner, ns, profile_id, pref.value_entity, pref.stance, props, retire=current is not None
     )
+    if current is None and settle:
+        found = await _settle_preference(runner, ns, written)
+        if warnings is not None:
+            warnings.extend(found)
+    return written
 
 
 async def upsert_preferences(
@@ -5026,25 +5078,32 @@ async def upsert_preferences(
     *,
     default_event_time: datetime | None,
     created_at: datetime,
+    warnings: list[InsertWarning] | None = None,
+    settle: bool = True,
 ) -> list[Preference]:
     """Insert-semantics upsert of many preferences, folding the inputs that share an id into one write.
 
     Later properties overwrite earlier ones and keep their None values so a stored key is still removed, and a
     later strength, about_entity, or event time replaces an earlier one only when it is given. A repeated id writes
-    at most one new revision, and replaying the same inputs writes none.
+    at most one new revision, and replaying the same inputs writes none. With settle, an input whose stance differs
+    from the last one given for its subject, key, and value is not written and is left out of the result.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param prefs (list[PreferenceInput]): preferences to upsert, in order.
     @param default_event_time (datetime | None): fallback event time.
     @param created_at (datetime): timestamp.
-    @return (list[Preference]): each input's stored current version, in input order.
+    @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
+    @param settle (bool): passed to upsert_preference, and drops inputs a later opposite stance overrides.
+    @return (list[Preference]): each written input's stored version, in input order.
     """
     folded: dict[str, PreferenceInput] = {}
     order = []
+    last: dict[tuple[str, str, str], str] = {}
     for pref in prefs:
         pid = pref.id or _ids.preference_id(pref.subject_entity, pref.stance, pref.key, pref.value_entity)
         order.append(pid)
+        last[(pref.subject_entity, _ids.normalize_text(pref.key), pref.value_entity)] = pref.stance
         first = folded.get(pid)
         if first is None:
             folded[pid] = pref
@@ -5059,10 +5118,19 @@ async def upsert_preferences(
             }
         )
     stored = {
-        pid: await upsert_preference(runner, ns, pref, default_event_time=default_event_time, created_at=created_at)
+        pid: await upsert_preference(
+            runner,
+            ns,
+            pref,
+            default_event_time=default_event_time,
+            created_at=created_at,
+            warnings=warnings,
+            settle=settle,
+        )
         for pid, pref in folded.items()
+        if not settle or last[(pref.subject_entity, _ids.normalize_text(pref.key), pref.value_entity)] == pref.stance
     }
-    return [stored[pid] for pid in order]
+    return [stored[pid] for pid in order if pid in stored]
 
 
 async def create_preference(
@@ -5078,8 +5146,11 @@ async def create_preference(
     strength: float | None,
     properties: dict[str, Any] | None,
     event_time: datetime | None,
+    warnings: list[InsertWarning] | None = None,
 ) -> Preference:
-    """Create one preference, failing if its id already exists.
+    """Create one preference, failing if its id exists, except one an opposite stance retired is reasserted.
+
+    The new preference retires its current opposite stance (see _settle_preference).
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -5092,6 +5163,7 @@ async def create_preference(
     @param strength (float | None): strength.
     @param properties (dict[str, Any] | None): properties.
     @param event_time (datetime | None): valid time.
+    @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
     @return (Preference): the created preference.
     """
     _require_choice("preference stance", stance, _STANCES)
@@ -5123,9 +5195,18 @@ async def create_preference(
     await _precheck_edges(runner, ns, L_PROFILE, L_ENTITY, rows)
     profile_id = await _ensure_profile(runner, ns, subject_entity, now())
     await runner.lock_node(ns, L_PROFILE, profile_id)
-    if await preference_exists(runner, ns, pid):
-        raise ConflictError("Preference", pid)
-    return await _write_preference_version(runner, ns, profile_id, value_entity, stance, props, retire=False)
+    latest = await _newest_edge(runner, ns, pid, _is_preference_type)
+    if latest is not None:
+        if not latest["props"].get("invalidated_at"):
+            raise ConflictError("Preference", pid)
+        prior = _preference_of(latest)
+        _require_same_preference(pid, _preference_identity(prior), (subject_entity, stance, key, value_entity))
+        props["revision"] = prior.revision + 1
+    written = await _write_preference_version(runner, ns, profile_id, value_entity, stance, props, retire=False)
+    found = await _settle_preference(runner, ns, written)
+    if warnings is not None:
+        warnings.extend(found)
+    return written
 
 
 async def update_preference(

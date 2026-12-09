@@ -2532,8 +2532,8 @@ function requireSameEnds(
  * @param rel (Relation): the retired version.
  * @return (string): the description.
  */
-export const invalidatedNote = (rel: Relation): string =>
-  `relation ${rel.id} was invalidated by ${rel.invalidated_by} at ${jsonIso(rel.invalidated_at as Date)}`;
+export const invalidatedNote = (rel: Relation | Preference): string =>
+  `${"stance" in rel ? "preference" : "relation"} ${rel.id} was invalidated by ${rel.invalidated_by} at ${jsonIso(rel.invalidated_at as Date)}`;
 
 /**
  * Return the highest revision of a relation, current or not.
@@ -4103,10 +4103,10 @@ function unretired<T>(latest: T | null, ns: string, id: string, kind: "relation"
   if (latest === null) {
     throw new NotFoundError(kind === "relation" ? "Relation" : "Preference", id, undefined, { namespace: ns });
   }
-  const ended = latest as Partial<Relation>;
+  const ended = latest as Relation | Preference;
   if (ended.invalidated_at != null) {
-    throw new ValidationError(`${invalidatedNote(ended as Relation)}; create it again to reassert it`, {
-      code: "relation_invalidated",
+    throw new ValidationError(`${invalidatedNote(ended)}; create it again to reassert it`, {
+      code: `${kind}_invalidated`,
     });
   }
   return latest;
@@ -5159,6 +5159,44 @@ export async function preferenceExists(runner: Runner, ns: string, pid: string):
 }
 
 /**
+ * Retire the current opposite stance of a newly written preference, and flag current same-stance other values.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pref (Preference): the version just written.
+ * @return (InsertWarning[]): a "preference_superseded" warning per retired preference, and one "preference_value_changed" warning when the subject and key hold other values with the same stance.
+ */
+async function settlePreference(runner: Runner, ns: string, pref: Preference): Promise<InsertWarning[]> {
+  const rows = await allEdges(runner, ns, {
+    from_label: L_PROFILE,
+    to_label: null,
+    current_only: true,
+    equals: { subject_entity: pref.subject_entity, key: pref.key },
+  });
+  const rivals = rows.filter((e) => isPreferenceType(e.type)).map(preferenceOf);
+  const warnings: InsertWarning[] = [];
+  for (const old of rivals) {
+    if (old.value_entity !== pref.value_entity || old.stance === pref.stance) continue;
+    await runner.updateCurrentEdge(ns, old.id, {
+      is_current: false,
+      invalidated_by: pref.id,
+      invalidated_at: toIso(effectiveTime(pref)),
+      invalidated_known_at: toIso(pref.created_at),
+    });
+    const message = `preference ${old.id} was superseded by ${pref.id}, its opposite stance on the same value`;
+    warnings.push(insertWarning("preference_superseded", message));
+  }
+  const others = rivals.filter((o) => o.stance === pref.stance && o.value_entity !== pref.value_entity);
+  if (others.length) {
+    const message =
+      `preference ${pref.id} gives ${pref.subject_entity} a new ${pyRepr(pref.key)} value ${pref.value_entity}; ` +
+      `current preference(s) ${others.map((o) => o.id).join(", ")} with another value stay current`;
+    warnings.push(insertWarning("preference_value_changed", message));
+  }
+  return warnings;
+}
+
+/**
  * The fields that identify a preference and cannot change: subject, stance, normalized key, and value.
  *
  * @param pref (Preference | ParsedPreferenceInput): a stored preference or an input to write.
@@ -5218,14 +5256,16 @@ export async function requirePreferenceIdentities(
 /**
  * Insert-semantics upsert of a preference: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is completed from its newest version.
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current retires its opposite stance (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param pref (ParsedPreferenceInput): the preference to upsert.
  * @param defaultEventTime (Date | null): the fallback event time.
  * @param createdAt (Date): the timestamp.
- * @return (Preference): the stored current version.
+ * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
+ * @param settle (boolean): retire the opposite stance and warn on other values; merges and unmerges turn it off.
+ * @return (Preference): the stored version, still retired when the write left a retired one unchanged.
  */
 export async function upsertPreference(
   runner: Runner,
@@ -5233,6 +5273,8 @@ export async function upsertPreference(
   pref: ParsedPreferenceInput,
   defaultEventTime: Date | null,
   createdAt: Date,
+  warnings: InsertWarning[] | null = null,
+  settle = true,
 ): Promise<Preference> {
   validateStrength(pref.strength);
   validateOwnId("preference", pref.id);
@@ -5248,7 +5290,7 @@ export async function upsertPreference(
   if (current !== null) foundCurrent(claim);
   else if (base !== null) requireUnshared(claim, pid, "preference");
   if (base !== null) requireSamePreference(pid, preferenceIdentity(base), preferenceIdentity(pref));
-  const eventTime = named ?? base?.event_time ?? null;
+  const eventTime = named ?? (base?.invalidated_at == null ? (base?.event_time ?? null) : null);
   const strength = base === null || pref.strength != null ? pref.strength : base.strength;
   const aboutEntity = base === null || pref.about_entity != null ? pref.about_entity : base.about_entity;
   const mergedProps = mergeProps(base?.properties ?? null, pref.properties);
@@ -5266,16 +5308,21 @@ export async function upsertPreference(
     is_current: true,
   });
 
-  if (current !== null) {
-    const unchanged =
-      current.strength === strength &&
-      current.about_entity === aboutEntity &&
-      deepEqual(current.properties, mergedProps) &&
-      toIso(current.event_time) === toIso(eventTime);
-    if (unchanged) return current;
-  }
+  const same =
+    base !== null &&
+    base.strength === strength &&
+    base.about_entity === aboutEntity &&
+    deepEqual(base.properties, mergedProps);
+  if (same && current !== null && toIso(current.event_time) === toIso(eventTime)) return current;
+  if (same && base.invalidated_at != null && (named === null || named.getTime() <= base.invalidated_at.getTime()))
+    return base;
   const ends = { value_entity: pref.value_entity, profile_id: profileId, stance: pref.stance };
-  return writePreferenceVersion(runner, ns, ends, props, current !== null);
+  const written = await writePreferenceVersion(runner, ns, ends, props, current !== null);
+  if (current === null && settle) {
+    const found = await settlePreference(runner, ns, written);
+    warnings?.push(...found);
+  }
+  return written;
 }
 
 /**
@@ -5283,14 +5330,17 @@ export async function upsertPreference(
  *
  * Later properties overwrite earlier ones and keep their null values so a stored key is still removed, and a later
  * strength, about_entity, or event time replaces an earlier one only when it is given. A repeated id writes at most
- * one new revision, and replaying the same inputs writes none.
+ * one new revision, and replaying the same inputs writes none. With settle, an input whose stance differs from the
+ * last one given for its subject, key, and value is not written and is left out of the result.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param prefs (readonly ParsedPreferenceInput[]): the preferences to upsert, in order.
  * @param defaultEventTime (Date | null): the fallback event time.
  * @param createdAt (Date): the timestamp.
- * @return (Preference[]): each input's stored current version, in input order.
+ * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
+ * @param settle (boolean): passed to upsertPreference, and drops inputs a later opposite stance overrides.
+ * @return (Preference[]): each written input's stored version, in input order.
  */
 export async function upsertPreferences(
   runner: Runner,
@@ -5298,12 +5348,18 @@ export async function upsertPreferences(
   prefs: readonly ParsedPreferenceInput[],
   defaultEventTime: Date | null,
   createdAt: Date,
+  warnings: InsertWarning[] | null = null,
+  settle = true,
 ): Promise<Preference[]> {
   const folded = new Map<string, ParsedPreferenceInput>();
   const order: string[] = [];
+  const last = new Map<string, string>();
+  const valueKey = (p: ParsedPreferenceInput) =>
+    JSON.stringify([p.subject_entity, ids.normalizeText(p.key), p.value_entity]);
   for (const pref of prefs) {
     const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
     order.push(pid);
+    last.set(valueKey(pref), pref.stance);
     const first = folded.get(pid);
     if (first === undefined) {
       folded.set(pid, pref);
@@ -5318,9 +5374,11 @@ export async function upsertPreferences(
     });
   }
   const stored = new Map<string, Preference>();
-  for (const [pid, pref] of folded)
-    stored.set(pid, await upsertPreference(runner, ns, pref, defaultEventTime, createdAt));
-  return order.map((pid) => stored.get(pid)!);
+  for (const [pid, pref] of folded) {
+    if (settle && last.get(valueKey(pref)) !== pref.stance) continue;
+    stored.set(pid, await upsertPreference(runner, ns, pref, defaultEventTime, createdAt, warnings, settle));
+  }
+  return order.filter((pid) => stored.has(pid)).map((pid) => stored.get(pid)!);
 }
 
 export interface CreatePreferenceArgs {
@@ -5336,14 +5394,22 @@ export interface CreatePreferenceArgs {
 }
 
 /**
- * Create one preference, failing if its id already exists.
+ * Create one preference, failing if its id exists, except one an opposite stance retired is reasserted.
+ *
+ * The new preference retires its current opposite stance (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param args (CreatePreferenceArgs): the preference fields.
+ * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
  * @return (Preference): the created preference.
  */
-export async function createPreference(runner: Runner, ns: string, given: CreatePreferenceArgs): Promise<Preference> {
+export async function createPreference(
+  runner: Runner,
+  ns: string,
+  given: CreatePreferenceArgs,
+  warnings: InsertWarning[] | null = null,
+): Promise<Preference> {
   requireChoice("preference stance", given.stance, STANCES);
   validateStrength(given.strength);
   requireStr("preference subject_entity", given.subject_entity);
@@ -5380,9 +5446,19 @@ export async function createPreference(runner: Runner, ns: string, given: Create
   ]);
   const profileId = await ensureProfile(runner, ns, args.subject_entity, now());
   await runner.lockNode(ns, L_PROFILE, profileId);
-  if (await preferenceExists(runner, ns, pid)) throw new ConflictError("Preference", pid);
+  const prior = await newestPreference(runner, ns, pid);
+  if (prior !== null) {
+    if (prior.invalidated_at === null) throw new ConflictError("Preference", pid);
+    const { subject_entity, stance, value_entity } = args;
+    const given = preferenceIdentity({ ...prior, subject_entity, stance, key, value_entity });
+    requireSamePreference(pid, preferenceIdentity(prior), given);
+    props.revision = prior.revision + 1;
+  }
   const ends = { value_entity: args.value_entity, profile_id: profileId, stance: args.stance };
-  return writePreferenceVersion(runner, ns, ends, props, false);
+  const written = await writePreferenceVersion(runner, ns, ends, props, false);
+  const found = await settlePreference(runner, ns, written);
+  warnings?.push(...found);
+  return written;
 }
 
 export interface UpdatePreferenceArgs {

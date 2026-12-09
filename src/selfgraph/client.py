@@ -1485,7 +1485,12 @@ class SelfGraph:
                 found.extend(await judgment(created_at))
 
             preferences = await _ops.upsert_preferences(
-                tx, ns, list(resolved.preferences), default_event_time=default_event_time, created_at=created_at
+                tx,
+                ns,
+                list(resolved.preferences),
+                default_event_time=default_event_time,
+                created_at=created_at,
+                warnings=found,
             )
 
             decisions = []

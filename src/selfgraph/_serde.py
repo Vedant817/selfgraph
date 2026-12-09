@@ -422,6 +422,9 @@ def decode_preference(props: dict[str, Any], *, value_entity: str, profile_id: s
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
         is_current=bool(props["is_current"]),
+        invalidated_at=from_iso(props.get("invalidated_at")),
+        invalidated_by=props.get("invalidated_by"),
+        invalidated_known_at=from_iso(props.get("invalidated_known_at")),
     )
 
 

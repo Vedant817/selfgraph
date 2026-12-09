@@ -118,6 +118,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
   "unknown_reference",
   "relation_certified",
   "relation_invalidated",
+  "preference_invalidated",
   "merge_reverted",
   "invalid_cursor",
   "invalid_resolver_decision",
@@ -1042,7 +1043,7 @@ function preferenceCommands(program: Command<[], GlobalOptions>): void {
   const pref = program.command("preference").description("create/get/list/versions/update/delete preferences");
   pref
     .command("create <subject> <key> <value>")
-    .description("create a preference; fail if its id exists")
+    .description("create a preference; fail if its id exists; retires its opposite stance")
     .option("--id <id>")
     .addOption(
       new Option("--stance <stance>")

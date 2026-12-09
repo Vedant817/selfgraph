@@ -243,6 +243,11 @@ See [certification](trust.md#certification) for what certification protects.
 The relation was invalidated (superseded or retired). Act on its current
 version. Create it again only when the facts say it holds again.
 
+#### `preference_invalidated`
+
+The preference was superseded by its opposite stance. Act on the current
+preference. Create it again only when the facts say it holds again.
+
 #### `merge_reverted`
 
 The merge was already reverted. There is nothing left to undo.
@@ -527,6 +532,17 @@ ids. Nothing to fix unless the older fact still holds.
 
 `relations.create` recreated a relation a contradiction retired, as its next
 revision. Nothing to fix if the fact holds again.
+
+#### `preference_superseded`
+
+An opposite stance on the same subject, key, and value retired a preference. The
+message names both ids. Nothing to fix unless the older stance still holds.
+
+#### `preference_value_changed`
+
+A preference gave a subject's key a new value, and the preferences with other
+values stay current. Decide which holds; delete the older preference if the new
+value replaces it.
 
 #### `dropped_off_schema`
 

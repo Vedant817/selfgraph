@@ -338,6 +338,21 @@ await graph.preferences.update("pref-id", strength=0.5)
 await graph.preferences.update("pref-id", clear=["strength", "about_entity"])
 ```
 
+**Changed preferences.** Stance and value are part of a preference's id, so a
+changed mind is a new preference. When a preference is created or upserted:
+
+- A current preference with the opposite stance on the same subject, key, and
+  value is retired, with a `preference_superseded` warning. `get` and `list`
+  stop returning it, `versions` still does, and `update` fails with
+  `preference_invalidated`. Creating it again reasserts it as its next revision
+  and retires the other stance in turn.
+- Current preferences with the same stance and key but another value stay
+  current, and the new one carries a `preference_value_changed` warning naming
+  them. Delete the older one if the new value replaces it.
+
+The warnings are on the returned preference (or the insert result) and the
+`selfgraph` logger.
+
 ### Clearing fields
 
 On preferences, relations, and decisions, `None` (`null` in TypeScript) leaves a

@@ -957,8 +957,8 @@ async def create_preference(
     properties: dict | None = None,
     event_time: str | None = None,
 ) -> dict[str, Any]:
-    """Create a preference; fail if its id exists. Use upsert_facts for idempotent upserts. Stance:
-    preference|disinterest.
+    """Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use
+    upsert_facts for idempotent upserts. Stance: preference|disinterest.
     Omit id to derive one; a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d)
     is when the preference became true."""
     g = await _graph_handle()
