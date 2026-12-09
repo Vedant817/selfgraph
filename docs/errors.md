@@ -175,7 +175,7 @@ apply the timeout.
 
 #### `scan_too_large`
 
-The duplicate scan would compare more same-type entity pairs than
+The duplicate scan would compare more same-type name and alias pairs than
 `max_comparisons` allows, so it did not start. Pass `type` to scan one type and
 the types it may merge with. Ask the user before you raise `max_comparisons`:
 the scan time grows with the square of the largest type's size.

@@ -2042,6 +2042,14 @@ const PINNED_UNICODE_TEXTS = [
   "dev",
   "Acme™ ®",
   "$100 ＋ ½",
+  "Repsol S.A.",
+  "Siemens Ａ.Ｇ.",
+  "Acme L.L.C",
+  "U.S. Steel N.V.",
+  "Sony K.K.",
+  "A.G. Edwards",
+  "S.A. Brain & Co",
+  "Banco S.A. de C.V.",
 ];
 
 /**

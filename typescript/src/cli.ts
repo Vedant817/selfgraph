@@ -1345,7 +1345,7 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
     .option("--limit <n>", "most groups to return (default 100)", intArg("--limit"))
     .option(
       "--max-comparisons <n>",
-      "fail with scan_too_large past this many same-type pairs (default none)",
+      "fail with scan_too_large past this many same-type name and alias pairs (default none)",
       intArg("--max-comparisons"),
     )
     .action((o, cmd) =>

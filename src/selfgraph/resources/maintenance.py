@@ -427,8 +427,8 @@ class Maintenance(Resource):
         @param type (str | None): only entities of this type and the types it may merge with, ignoring letter case.
         @param threshold (float): the name similarity a similarity pair needs, in (0, 1].
         @param limit (int): the most groups to return.
-        @param max_comparisons (int | None): the most same-type pairs the similarity pass may compare, at least 1,
-            or None for no bound.
+        @param max_comparisons (int | None): the most same-type name and alias pairs the similarity pass may compare,
+            at least 1, or None for no bound.
         @return (list[DuplicateEntityGroup]): each group's entity ids in id order, reason, and confidence; highest
             confidence first, then by id.
         """
