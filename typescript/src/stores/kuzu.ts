@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -21,7 +22,7 @@ import {
 } from "../internal/cypherGuard.js";
 import { activeStores } from "../internal/execution.js";
 import { Lazy } from "../internal/lazy.js";
-import { loadOptional } from "../internal/optional.js";
+import { isMissing, loadOptional } from "../internal/optional.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { L_ENTITY } from "../labels.js";
 import { type CypherResult, type CypherRow, checkResultDepth, type JsonValue } from "../models.js";
@@ -250,6 +251,25 @@ const SCHEME_STORES: Record<string, string> = {
 };
 
 /**
+ * Create the directory a Kuzu database path sits in.
+ *
+ * @param path (string): the database path.
+ * @return (void): nothing; throws StoreError with code invalid_setting when the directory cannot be created.
+ */
+function makeParent(path: string): void {
+  const parent = dirname(path);
+  try {
+    mkdirSync(parent, { recursive: true });
+  } catch (exc) {
+    const reason = (exc as NodeJS.ErrnoException).code ?? (exc as Error).name;
+    throw new StoreError(
+      `could not open Kuzu database ${pyRepr(path)}: cannot create directory ${pyRepr(parent)} (${reason})`,
+      { code: "invalid_setting", field: "uri", cause: exc },
+    );
+  }
+}
+
+/**
  * Map a Kuzu error to a StoreError, adding what to do for the lock and mmap failures.
  *
  * @param exc (unknown): the Kuzu error.
@@ -309,6 +329,25 @@ function kuzuVersion(kuzu: KuzuModule): unknown {
   } catch {
     return undefined;
   }
+}
+
+const MISSING_KUZU =
+  "the 'kuzu' package is required for KuzuStore; npm install kuzu, or add -p kuzu to the npx arguments";
+
+/**
+ * Load the kuzu package now and refuse a missing or old one, as the Python store does when it is constructed.
+ *
+ * @return (void): nothing; throws StoreError with code missing_package or outdated_package.
+ */
+function checkKuzuPackage(): void {
+  let kuzu: KuzuModule;
+  try {
+    kuzu = createRequire(import.meta.url)("kuzu") as KuzuModule;
+  } catch (exc) {
+    if (isMissing(exc, "kuzu")) throw new StoreError(MISSING_KUZU, { code: "missing_package", cause: exc });
+    throw exc;
+  }
+  checkKuzuVersion(kuzuVersion(kuzu));
 }
 
 const pk = (ns: string, id: string): string => `${ns}\x00${id}`;
@@ -419,11 +458,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   private readonly path: string;
   private readonly cacheKey: string | symbol;
   private readonly conn = new Lazy<KuzuConnection>(async () => {
-    const mod = await loadOptional<KuzuModule & { default?: KuzuModule }>(
-      "kuzu",
-      "the 'kuzu' package is required for KuzuStore; npm install kuzu, or add -p kuzu to the npx arguments",
-      StoreError,
-    );
+    const mod = await loadOptional<KuzuModule & { default?: KuzuModule }>("kuzu", MISSING_KUZU, StoreError);
     const kuzu = mod.default ?? mod;
     checkKuzuVersion(kuzuVersion(kuzu));
     const o = this.options;
@@ -463,7 +498,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     let db = DATABASES.get(this.cacheKey);
     const created = db === undefined;
     if (db === undefined) {
-      mkdirSync(dirname(this.path), { recursive: true });
+      makeParent(this.path);
       db = openDatabase();
     } else {
       const open = DATABASE_OPTIONS.get(this.cacheKey);
@@ -567,6 +602,8 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     }
     this.path = databasePath(path);
     this.cacheKey = this.path === "" || this.path === ":memory:" ? Symbol() : this.path;
+    checkKuzuPackage();
+    if (!DATABASES.has(this.cacheKey)) makeParent(this.path);
   }
 
   /**

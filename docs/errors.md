@@ -44,10 +44,11 @@ breaking change.
   true only for a `TransientError`.
 - `docs`: a link to the code's section below, at the installed release (tag
   `v<version>` for Python, `ts-v<version>` for TypeScript).
-- `agent_guide`: the same section in the copy of this page installed with the
-  package, readable without a network:
-  `site-packages/selfgraph/errors.md#<code>` for Python,
-  `node_modules/@hydradb/selfgraph/errors.md#<code>` for TypeScript. The
+- `agent_guide`: the absolute path of the same section in the copy of this page
+  installed with the package, readable without a network:
+  `<site-packages>/selfgraph/errors.md#<code>` for Python,
+  `<node_modules>/@hydradb/selfgraph/errors.md#<code>` for TypeScript. Run from
+  a source checkout, it points at the checkout's `docs/errors.md`. The
   package also installs `skill/SKILL.md` with task-specific references and examples.
 - `to_dict()` (TypeScript `toJSON()`): the fields above with the message and
   class name, as the MCP server returns them. `field` is left out when there
@@ -72,7 +73,10 @@ links, and an [MCP error result](mcp.md#errors) carries them as fields.
 
 #### `invalid_argument`
 
-An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.
+An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.
+
+A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1
+to 9999, and the message says so when a time is at fault.
 
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.

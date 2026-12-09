@@ -15,7 +15,7 @@ import pytest
 import selfgraph
 from selfgraph import Neo4jStore, SelfGraph
 from selfgraph.client import _UNISOLATED_WARNED
-from selfgraph.errors import HINTS
+from selfgraph.errors import HINTS, _agent_guide
 
 
 def _env(*names, default=None):
@@ -363,7 +363,7 @@ def error_links(code: str) -> dict[str, str]:
     return {
         "hint": HINTS[code],
         "docs": f"https://github.com/hydra-db/selfgraph/blob/v{selfgraph.__version__}/docs/errors.md#{code}",
-        "agent_guide": f"site-packages/selfgraph/errors.md#{code}",
+        "agent_guide": f"{_agent_guide()}#{code}",
     }
 
 

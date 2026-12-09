@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { version } from "../package.json";
 import { pyRepr } from "./internal/py.js";
 
 export const HINTS = {
   invalid_argument:
-    "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.",
+    "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.",
   unknown_key:
     "The call does not accept the key or option named in the message. Rename it to the `did you mean` suggestion when present; otherwise check the accepted keys for that call. Preserve the intended value.",
   credential_in_project:
@@ -146,7 +149,21 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
 };
 const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md`;
-const AGENT_GUIDE = "node_modules/@hydradb/selfgraph/errors.md";
+let agentGuide: string | undefined;
+
+/**
+ * Find the copy of the errors page installed with the package, or the checkout's when running from source.
+ *
+ * @return (string): the absolute path of errors.md.
+ */
+function agentGuideFile(): string {
+  if (agentGuide === undefined) {
+    const root = dirname(dirname(fileURLToPath(import.meta.url)));
+    const paths = [join(root, "errors.md"), join(root, "..", "docs", "errors.md")];
+    agentGuide = paths.find((path) => existsSync(path)) ?? paths[0]!;
+  }
+  return agentGuide;
+}
 
 type ErrorFields = {
   error: string;
@@ -207,10 +224,10 @@ export class SelfGraphError extends Error {
   /**
    * The same docs section in the copy installed with the package, readable without a network.
    *
-   * @return (string): the path, relative to the project root.
+   * @return (string): the absolute path, with the code's section.
    */
   get agentGuide(): string {
-    return `${AGENT_GUIDE}#${this.code}`;
+    return `${agentGuideFile()}#${this.code}`;
   }
 
   /**

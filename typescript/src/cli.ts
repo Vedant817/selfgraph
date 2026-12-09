@@ -394,6 +394,20 @@ const checkedSettings = new WeakMap<object, GraphSettings>();
 
 let lastSettings: GraphSettings | null = null;
 
+let checkFailed = false;
+
+/**
+ * Pass a check's result through to print, so the CLI exits 1 after printing it when the check did not pass.
+ *
+ * @param result (T): the check's result.
+ * @param passed (boolean): whether the check passed.
+ * @return (T): the same result.
+ */
+function checked<T>(result: T, passed: boolean): T {
+  if (!passed) checkFailed = true;
+  return result;
+}
+
 const flag = (key: string) => key.replace(/_(\w)/g, (_, c: string) => c.toUpperCase());
 
 function settingsOf(cmd: { optsWithGlobals(): GlobalOptions }): GraphSettings {
@@ -1626,8 +1640,15 @@ export function buildParser(): Command<[], GlobalOptions> {
     );
   program
     .command("readiness")
-    .description("check the store is reachable and the namespace holds data, with counts and lint")
-    .action((_o, cmd) => emit(cmd, (g) => g.readiness()));
+    .description(
+      "check the store is reachable and the namespace holds data, with counts and lint; exits 1 when not ready",
+    )
+    .action((_o, cmd) =>
+      emit(cmd, async (g) => {
+        const report = await g.readiness();
+        return checked(report, report.ready);
+      }),
+    );
   program
     .command("namespaces")
     .description("list the store's namespaces that hold data, with counts, and the active one")
@@ -1842,10 +1863,13 @@ export function buildParser(): Command<[], GlobalOptions> {
     );
   program
     .command("check-citations")
-    .description("check an answer's [n] citations against retrieve --numbered evidence")
+    .description("check an answer's [n] citations against retrieve --numbered evidence; exits 1 when not ok")
     .argument("<ANSWER_FILE>", "the answer text file, or - for stdin")
     .requiredOption("--evidence <file>", "the JSON that retrieve --numbered printed")
-    .action((file, o) => writeOut(`${dumps(checkCitations(readText(file), readJson(o.evidence)))}\n`));
+    .action((file, o) => {
+      const report = checkCitations(readText(file), readJson(o.evidence));
+      return writeOut(`${dumps(checked(report, report.ok))}\n`);
+    });
   program
     .command("search <query...>")
     .description("rank the entities and passages matching a query; unquoted words join")
@@ -2377,9 +2401,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const words = ["selfgraph"];
   prepare(program, words, argv);
   const previous = setLogger(stderrLogger());
+  checkFailed = false;
   try {
     await program.parseAsync(argv, { from: "user" });
-    return 0;
+    return checkFailed ? 1 : 0;
   } catch (exc) {
     if (exc instanceof CommanderError) {
       return exc.code === "commander.helpDisplayed" || exc.code === "commander.version" || exc.exitCode === 0 ? 0 : 2;

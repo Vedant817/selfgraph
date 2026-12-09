@@ -121,6 +121,26 @@ def test_summarize_error_masks_a_base_url_the_provider_quotes():
     assert "https://***@llm.example/v1" in summary
 
 
+def test_summarize_error_names_the_host_and_reason_of_a_refused_connection():
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    try:
+        try:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=5)
+            except OSError:
+                raise RuntimeError("Connection error.")  # noqa: B904
+        except RuntimeError:
+            raise RuntimeError("litellm.InternalServerError: OpenAIException - Connection error.")  # noqa: B904
+    except RuntimeError as exc:
+        refused = exc
+    assert summarize_error(refused, f"http://127.0.0.1:{port}/v1") == f"connection refused 127.0.0.1:{port}"
+    assert summarize_error(refused) == "connection refused"
+
+
 def test_llm_config_errors_never_leak_the_api_key_in_a_traceback():
     import traceback
 

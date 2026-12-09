@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import inspect
 import json
 import os
@@ -220,6 +221,24 @@ def _open_database(kuzu: Any, path: str, options: dict[str, Any], *, fallback: b
         return kuzu.Database(path, **options)
     except Exception as exc:  # noqa: BLE001
         raise _kuzu_error(exc, f"could not open Kuzu database {path!r}") from exc
+
+
+def _make_parent(path: str) -> None:
+    """Create the directory a Kuzu database path sits in.
+
+    @param path (str): the database path.
+    @return (None): nothing; raises StoreError with code invalid_setting when the directory cannot be created.
+    """
+    parent = os.path.dirname(path) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        reason = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+        raise StoreError(
+            f"could not open Kuzu database {path!r}: cannot create directory {parent!r} ({reason})",
+            code="invalid_setting",
+            field="uri",
+        ) from exc
 
 
 def _open_here(path: str) -> bool:
@@ -464,7 +483,7 @@ class KuzuStore(AutoCommitStore):
         with _CACHE_LOCK:
             db = _DATABASES.get(key)
             if db is None:
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                _make_parent(path)
                 options = dict(db_kwargs)
                 pool_size = options.get("buffer_pool_size", 0)
                 if path not in ("", ":memory:") and type(pool_size) is int and pool_size > 0:

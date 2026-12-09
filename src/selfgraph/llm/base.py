@@ -7,13 +7,16 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
+from urllib.parse import urlsplit
 
 from ..errors import (
     _DANGLING,
     KEY_SOURCES,
     ExtractionError,
+    SelfGraphError,
     SetupError,
     ValidationError,
+    _connect_failure,
     error_reason,
     mask_uri,
     redact_uri,
@@ -109,8 +112,25 @@ def _causes(exc: BaseException) -> Iterator[BaseException]:
         current = last if isinstance(last, BaseException) else current.__cause__
 
 
+def _address(base_url: str | None) -> str:
+    """The host and port a base_url connects to, such as 127.0.0.1:11434.
+
+    @param base_url (str | None): the LLM base_url.
+    @return (str): the host and port, the host alone when the scheme has no default port, or "" without a host.
+    """
+    try:
+        parts = urlsplit(base_url or "")
+        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme.lower())
+    except ValueError:
+        return ""
+    host = parts.hostname or ""
+    return f"{host}:{port}" if host and port else host
+
+
 def summarize_error(exc: BaseException, base_url: str | None = None) -> str:
     """Summarize an error as ``ErrorType: first line``, unwrapping retries, masking a base_url, and capping the length.
+
+    A refused, reset, or unreachable connection is summarized as its root cause and the base_url's host and port.
 
     @param exc (BaseException): the error.
     @param base_url (str | None): the LLM base_url, whose credentials are masked wherever the provider quotes it.
@@ -120,6 +140,9 @@ def summarize_error(exc: BaseException, base_url: str | None = None) -> str:
     for err in _causes(exc):
         if not getattr(err, "failed_attempts", None):
             break
+    failure = "" if isinstance(err, SelfGraphError) else _connect_failure(err, set())
+    if failure:
+        return f"{failure} {where}" if (where := _address(base_url)) else failure
     line = next((line.strip() for line in _ANSI.sub("", str(err)).splitlines() if line.strip()), "")
     if not line or _DANGLING.search(line):
         line = _ANSI.sub("", error_reason(err))

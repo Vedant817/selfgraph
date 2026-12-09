@@ -10,6 +10,7 @@ from helpers import (
     cli,
     employment_graph,
     fresh_graph,
+    kuzu_main,
     mcp_session,
     run,
     utc,
@@ -413,6 +414,22 @@ def test_readiness_reports_an_unreachable_store():
     assert (report.ready, report.reachable, report.store) == (False, False, "Neo4jStore")
     assert "127.0.0.1:1" in report.error
     run(g.close())
+
+
+def test_cli_readiness_exits_1_when_not_ready_or_unreachable(capsys, tmp_path, monkeypatch):
+    from selfgraph.cli import main
+
+    facts = tmp_path / "facts.json"
+    facts.write_text(json.dumps({"entities": [{"type": "Person", "name": "Ann"}]}))
+    assert kuzu_main(tmp_path, "readiness") == 1
+    assert json.loads(capsys.readouterr().out)["ready"] is False
+    assert kuzu_main(tmp_path, "insert", "facts", str(facts)) == 0
+    capsys.readouterr()
+    assert kuzu_main(tmp_path, "readiness") == 0
+    assert json.loads(capsys.readouterr().out)["ready"] is True
+    monkeypatch.setenv("SELFGRAPH_AUTH", "neo4j:x")
+    assert main(["--store", "neo4j", "--uri", "bolt://127.0.0.1:1", "readiness"]) == 1
+    assert json.loads(capsys.readouterr().out)["reachable"] is False
 
 
 def test_ossie_export_maps_types_properties_and_relations():

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, describe, expect, vi } from "vitest";
 import { version } from "../package.json";
-import { type ErrorCode, HINTS } from "../src/errors.js";
+import { type ErrorCode, HINTS, SelfGraphError } from "../src/errors.js";
 import {
   CypherStore,
   type Entity,
@@ -491,7 +491,7 @@ export function errorLinks(code: ErrorCode): { hint: string; docs: string; agent
   return {
     hint: HINTS[code],
     docs: `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md#${code}`,
-    agent_guide: `node_modules/@hydradb/selfgraph/errors.md#${code}`,
+    agent_guide: `${new SelfGraphError().agentGuide.split("#")[0]}#${code}`,
   };
 }
 

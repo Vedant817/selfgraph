@@ -221,7 +221,7 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 
 | Field | Holds |
 |-------|-------|
-| `ok` | True when the other three lists are empty. |
+| `ok` | True when the answer has words and the other three lists are empty. |
 | `unknown` | Cited numbers that are not in the evidence, sorted. |
 | `uncited` | Sentences with no `[n]`. |
 | `unsupported` | Cited sentences with a term that none of their cited records hold, as `{sentence, cited, missing}`. |

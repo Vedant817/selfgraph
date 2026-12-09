@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import re
 import socket
 import unicodedata
+from pathlib import Path
 from typing import Any, Literal
 
 __all__ = [
@@ -75,8 +77,7 @@ ErrorCode = Literal[
 HINTS: dict[ErrorCode, str] = {
     "invalid_argument": (
         "An argument, input field, or option has an invalid value. Use the message and `field` to locate it "
-        "and supply the required type, format, or range; for times, use an ISO 8601 value such as "
-        "`2024-01-02T03:04:05Z` within years 1 to 9999."
+        "and supply the required type, format, or range."
     ),
     "unknown_key": (
         "The call does not accept the key or option named in the message. Rename it to the `did you mean` "
@@ -360,7 +361,19 @@ WARNING_HINTS: dict[str, str] = {
     ),
 }
 DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/v{version}/docs/errors.md"
-AGENT_GUIDE = "site-packages/selfgraph/errors.md"
+
+
+@functools.cache
+def _agent_guide() -> str:
+    """Find the copy of the errors page installed with the package, or the checkout's when running from source.
+
+    @return (str): the absolute path of errors.md.
+    """
+    here = Path(__file__).resolve().parent
+    for path in (here / "errors.md", here.parents[1] / "docs" / "errors.md"):
+        if path.is_file():
+            return str(path)
+    return str(here / "errors.md")
 
 
 class SelfGraphError(Exception):
@@ -410,9 +423,9 @@ class SelfGraphError(Exception):
     def agent_guide(self) -> str:
         """The same docs section in the copy installed with the package, readable without a network.
 
-        @return (str): the path, relative to the Python environment.
+        @return (str): the absolute path, with the code's section.
         """
-        return f"{AGENT_GUIDE}#{self.code}"
+        return f"{_agent_guide()}#{self.code}"
 
     def to_dict(self) -> dict[str, Any]:
         """The error as JSON-ready fields, as the MCP server returns it.

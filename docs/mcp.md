@@ -576,7 +576,7 @@ that failed, and its text is the same object as JSON:
   "hint": "The object does not exist in the namespace the message names. Check the id and the namespace, and use the `did you mean` suggestion when there is one. Do not create a placeholder object just to make the call pass.",
   "retryable": false,
   "docs": "https://github.com/hydra-db/selfgraph/blob/v<version>/docs/errors.md#not_found",
-  "agent_guide": "site-packages/selfgraph/errors.md#not_found",
+  "agent_guide": "/path/to/site-packages/selfgraph/errors.md#not_found",
   "tool": "update_entity"
 }
 ```
