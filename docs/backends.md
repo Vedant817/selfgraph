@@ -44,17 +44,16 @@ GitHub. Its last release is 0.11.3, from 10 October 2025. This has these effects
   `pip install -U selfgraph` without the `[kuzu]` extra. Then run
   `pip install "kuzu>=0.11.3"` (TypeScript: `npm install kuzu@^0.11.3`).
 - SelfGraph still supports `KuzuStore`, and CI still runs the test suites on
-  it. Kuzu is also the default store of `SelfGraph.connect`, `from_env`, the
-  CLI, and the MCP server when you set no store and no URI
-  ([from settings](#from-settings)).
+  it. It is no longer the default store: select it with `store="kuzu"`,
+  `--store kuzu`, or `SELFGRAPH_STORE=kuzu`.
 
 Use Kuzu for tests, demos, and local work. For data that you must keep for a
 long time, use a server store: `Neo4jStore`, `CypherStore` with Memgraph,
 `FalkorDBStore`, or `HydraDBStore`. `PgHydraDBStore` is read-only, so it cannot
 hold a graph that SelfGraph writes.
 
-`SQLiteStore` is a maintained embedded store that can replace Kuzu. It is not
-the default yet, and SelfGraph does not copy a Kuzu graph into it.
+`SQLiteStore` is a maintained embedded store that replaces Kuzu as the
+default ([switching from Kuzu](#switching-from-kuzu)).
 
 ## SQLite
 
@@ -63,10 +62,11 @@ the default yet, and SelfGraph does not copy a Kuzu graph into it.
 relation id, and endpoints. It writes the same ids and records as every other
 store.
 
-- Select it with `store="sqlite"`, `--store sqlite`, or `SELFGRAPH_STORE=sqlite`,
-  in the CLI, the MCP server, and `selfgraph install` too. `uri` is the file
-  path, default one per project as [below](#from-settings) with a `.sqlite`
-  extension. It ignores `auth` and `database`.
+- It is the default store of `SelfGraph.connect`, `from_env`, the CLI, the MCP
+  server, and `selfgraph install` when you set no store and no URI. Name it with
+  `store="sqlite"`, `--store sqlite`, or `SELFGRAPH_STORE=sqlite`. `uri` is the
+  file path, default one per project as [below](#from-settings). It ignores
+  `auth` and `database`.
 - Both SDKs write the same tables and the same JSON, so either SDK reads a file
   the other wrote.
 - Download size: none. Python uses the standard library `sqlite3` module and
@@ -83,10 +83,29 @@ store.
   naming the file.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
+- In Python, a store runs its SQLite calls on one worker thread, so a long write
+  does not block the event loop. TypeScript's `node:sqlite` is synchronous.
 - It has no Cypher engine. `run_cypher` raises
   [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
 - It expands a leading `~` and creates the file's folder if needed. `:memory:`
   opens a database that lives only in that store.
+
+## Switching from Kuzu
+
+Earlier releases defaulted to embedded Kuzu at the project's `.kuzu` file. When
+no store is set, that file exists, and the project's `.sqlite` file does not,
+SelfGraph refuses to open with
+[`store_migration_required`](errors.md#store_migration_required) rather than
+start an empty SQLite graph beside your data. Both SDKs do the same. Then either:
+
+- run `selfgraph migrate` once in the project. It copies every namespace of the
+  Kuzu file into the SQLite file through [snapshots](retrieval.md#snapshot-backup-and-restore),
+  history and timestamps included, so `as_of` and `known_at` reads answer as
+  before. `--from` and `--to` name other files. It needs the `kuzu` package,
+  refuses a SQLite file that holds data, renames the copy into place only when
+  every namespace copied, and leaves the Kuzu file for you to delete;
+- or keep Kuzu with `--store kuzu` (`SELFGRAPH_STORE=kuzu`, or
+  `"SELFGRAPH_STORE": "kuzu"` in an MCP entry's `env`).
 
 ## Store options
 
@@ -172,20 +191,20 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 
 | Setting | Rules |
 |---------|-------|
-| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), `kuzu`, or `sqlite` (uses `SQLiteStore`). Unset: embedded Kuzu at the project's default file (below) when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
+| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), `kuzu`, or `sqlite` (uses `SQLiteStore`). Unset: embedded SQLite at the project's default file (below) when there is no URI, and HydraDB when there is one ([switching from Kuzu](#switching-from-kuzu)). |
 | `uri` | Kuzu and SQLite: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
 
-The default Kuzu file belongs to the project: the working directory, or the
+The default file belongs to the project: the working directory, or the
 nearest folder above it up to the home folder, that holds `.git`, else the
 working directory. It is
 `~/.selfgraph/projects/<folder name>-<first 12 hex digits of the SHA-256 of its
-real path>.kuzu`, the same in both SDKs, so the CLI and an MCP server started in
+real path>.sqlite`, the same in both SDKs, so the CLI and an MCP server started in
 one project share a graph and separate projects never do. In the home folder or
-the filesystem root it is `~/.selfgraph/default.kuzu`. With `store="sqlite"` and
-no `uri`, the file is the same with a `.sqlite` extension. With `read_only` set (the
+the filesystem root it is `~/.selfgraph/default.sqlite`. With `store="kuzu"` and
+no `uri`, the file is the same with a `.kuzu` extension. With `read_only` set (the
 MCP read-only mode), an existing Kuzu file opens read-only, so it never blocks
 other readers.
 

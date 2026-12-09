@@ -1,9 +1,9 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, expect, it } from "vitest";
 
-import { relationId, type SelfGraph, ValidationError } from "../src/index.js";
+import { KuzuStore, relationId, SelfGraph, SQLiteStore, ValidationError } from "../src/index.js";
 import {
   L_CHUNK,
   L_ENTITY,
@@ -27,6 +27,7 @@ import {
   worksAt,
 } from "./helpers.js";
 
+const sqlite = process.getBuiltinModule?.("node:sqlite");
 const ANN_ACME = relationId("person:ann", "WORKS_AT", "company:acme");
 const ANN_GLOBEX = relationId("person:ann", "WORKS_AT", "company:globex");
 const ANN = { type: "Person", name: "Ann" };
@@ -215,4 +216,39 @@ it("exports snapshot JSONL that import snapshot restores", () => {
   expect(cli("copy", ["import", "snapshot", file]).out).toEqual({ file, ...counts });
   const copied = (cli("copy", ["export", "snapshot"]).out as string).trim().split("\n");
   expect(copied.slice(1)).toEqual(lines.slice(1));
+});
+
+it.skipIf(sqlite === undefined)("migrates a Kuzu graph with its history into a new SQLite file", async () => {
+  const kuzu = join(dir, "migrate.kuzu");
+  const target = join(dir, "migrate.sqlite");
+  const options = { schema: SINGLE_EMPLOYER, contradiction: "supersede" as const };
+  const g = new SelfGraph(new KuzuStore(kuzu), { namespace: "team", ...options });
+  const held = await fill(g);
+  const before = await view(g, held);
+  const other = new SelfGraph(new KuzuStore(kuzu), { namespace: "other" });
+  await other.insert.facts({ entities: [ANN, ACME] });
+  await other.close();
+  await g.close();
+  const copied = cli("default", ["migrate", "--from", kuzu, "--to", target]);
+  expect(copied.code).toBe(0);
+  const out = copied.out as { from: string; to: string; namespaces: { namespace: string; edges: number }[] };
+  expect([out.from, out.to]).toEqual([kuzu, target]);
+  expect(out.namespaces.map((n) => [n.namespace, n.edges])).toEqual([
+    ["other", 0],
+    ["team", 4],
+  ]);
+  const back = new SelfGraph(new SQLiteStore(target), { namespace: "team", ...options });
+  expect(await view(back, held)).toEqual(before);
+  await back.close();
+  const again = cli("default", ["migrate", "--from", kuzu, "--to", target]);
+  expect([again.code, again.err.includes(`cannot migrate into '${target}': it already holds data`)]).toEqual([2, true]);
+  expect(again.err).toContain("field: to");
+  const unset = runCli(["--uri", kuzu, "migrate", "--from", kuzu, "--to", join(dir, "again.sqlite")], {
+    env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: kuzu },
+  });
+  expect([unset.code, (unset.out as { to: string }).to]).toEqual([0, join(dir, "again.sqlite")]);
+  const missing = join(dir, "none.kuzu");
+  const gone = cli("default", ["migrate", "--from", missing, "--to", join(dir, "fresh.sqlite")]);
+  expect([gone.code, gone.err.includes(`there is no Kuzu graph at '${missing}'`)]).toEqual([2, true]);
+  expect(existsSync(join(dir, "fresh.sqlite"))).toBe(false);
 });

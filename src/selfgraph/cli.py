@@ -66,6 +66,7 @@ from .runtime import (
     dumps,
     ignored_settings,
     maintain,
+    migrate_kuzu,
     namespace_listing,
     parse_json,
     parse_time,
@@ -140,6 +141,7 @@ _USAGE_CODES = frozenset(
         "unknown_key",
         "credential_in_project",
         "invalid_setting",
+        "store_migration_required",
         "llm_required",
         "embedder_required",
         "schema_required",
@@ -1042,7 +1044,7 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
             {
                 "choices": STORES,
                 "help": "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, or sqlite "
-                "(default $SELFGRAPH_STORE, else embedded kuzu, or hydradb with --uri)",
+                "(default $SELFGRAPH_STORE, else embedded sqlite, or hydradb with --uri)",
             },
         ),
         (
@@ -1216,6 +1218,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dn.add_argument("--yes", action="store_true", required=True, help="confirm the drop, which cannot be undone")
     dn.set_defaults(func=lambda g, a: _drop_namespace(g))
+    mg = sub.add_parser(
+        "migrate",
+        help="copy every namespace of a Kuzu graph file, history included, into a new SQLite file; "
+        "ignores the store settings",
+    )
+    mg.add_argument("--from", dest="source", help="the Kuzu file (default: this project's)")
+    mg.add_argument("--to", dest="target", help="the SQLite file, new or empty (default: this project's)")
+    mg.set_defaults(func=lambda g, a: migrate_kuzu(a.source, a.target))
     ca = sub.add_parser(
         "check-answerable", help="judge whether the graph holds what a question asks about; words join into one"
     )
@@ -2116,7 +2126,10 @@ async def _run_with_diagnostics(args: argparse.Namespace, settings: GraphSetting
     @return (int): the process exit code.
     """
     with _diagnostics():
-        if args.command in ("version", "check-citations") or args.func in (_schema_from_tables, _schema_codegen):
+        if args.command in ("version", "check-citations", "migrate") or args.func in (
+            _schema_from_tables,
+            _schema_codegen,
+        ):
             return await dispatch(None, args)
         graph = build_graph(settings)
         try:
@@ -2149,13 +2162,14 @@ def main(argv: list[str] | None = None) -> int:
     flags = {key: getattr(args, key, None) for key in SETTING_KEYS}
     settings = settings_from_env(**flags)
     args.store, args.namespace = store_kind(settings), settings.namespace
-    ignored = ignored_settings(settings) if args.command != "version" else []
+    ignored = ignored_settings(settings) if args.command not in ("version", "migrate") else []
     for key in ignored:
         if getattr(args, key, None) is not None:
             print(f"warning: --{key} is ignored by store {args.store}", file=sys.stderr)
     settings = dataclasses.replace(settings, **dict.fromkeys(ignored))
     try:
-        settings = check_settings(settings)
+        if args.command != "migrate":
+            settings = check_settings(settings)
         if args.command == "mcp":
             from .mcp.server import run_http, run_stdio
 

@@ -6,8 +6,8 @@ library.
 
 | SDK | Needs |
 |-----|-------|
-| Python | `pip install "selfgraph[mcp]"`, or `"selfgraph[mcp,kuzu]"` for the default embedded Kuzu store |
-| TypeScript | the `@modelcontextprotocol/sdk` peer package, and `kuzu` for the default embedded Kuzu store |
+| Python | `pip install "selfgraph[mcp]"`; the default embedded SQLite store needs nothing more |
+| TypeScript | the `@modelcontextprotocol/sdk` peer package, on Node 22.13 or later for the default embedded SQLite store |
 
 ## Quick setup
 
@@ -85,7 +85,7 @@ install. When that Python does not have `mcp` or the package the entry's store
 needs, such as `kuzu`, it fails with code `missing_package` before writing any
 file, and names the command that installs them. The TypeScript command writes
 the `npx` command below, and adds the package the store needs: `-p kuzu` for
-embedded Kuzu (the default), `-p falkordb`, or `-p pg`. Run again over an
+embedded Kuzu, `-p falkordb`, or `-p pg`. Run again over an
 existing `npx` entry, it keeps its arguments and adds whichever of
 `@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
 lack. It pins `@hydradb/selfgraph` to the version that runs the install, and
@@ -115,11 +115,11 @@ launches it from its config:
 ```
 
 For TypeScript, use `"command": "npx"` with
-`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "-p", "kuzu", "selfgraph", "mcp"]`.
-The `-p kuzu` package is for embedded Kuzu, the default store. For FalkorDB use
-`-p falkordb`, and for Postgres use `-p pg`. Neo4j, Memgraph, HydraDB, and SQLite
-(`--store sqlite`, on Node 22.13 or later) need no extra package. The first start downloads `kuzu`
-(about 185 MB). If the client stops the server before the download completes,
+`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"]`.
+Neo4j, Memgraph, HydraDB, and SQLite, the default store on Node 22.13 or later,
+need no extra package. For embedded Kuzu add `-p kuzu`, for FalkorDB
+`-p falkordb`, and for Postgres `-p pg`. The first start with `kuzu` downloads
+about 185 MB. If the client stops the server before the download completes,
 start the server again.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
@@ -130,15 +130,15 @@ The `env` block also keeps secrets out of `args`.
 `args` before `mcp`, as in `["--store", "kuzu", "--uri", "graph.kuzu", "mcp"]`.
 
 **Default store.** With no store and no URI from either, the server uses embedded
-Kuzu, not the backend your shell points at. Each project gets its own file, named
+SQLite, not the backend your shell points at. Each project gets its own file, named
 from the server's working directory as [Backends](backends.md#from-settings)
-describes, so agents in separate projects never share a graph or a lock. A
-read-only server opens an existing file read-only, so several of them, and the
-CLI, can read one graph at once.
+describes, so agents in separate projects never share a graph. SQLite lets the
+CLI and other servers read the file while one writes; an old default Kuzu graph
+needs [switching](backends.md#switching-from-kuzu).
 
 **Startup.** The server [validates every setting](cli.md#validation) before it
 serves, as the CLI does. The backend need not be reachable until the first tool
-runs. A Kuzu file needs nothing running.
+runs. A SQLite or Kuzu file needs nothing running.
 
 The server reports the installed SelfGraph version in its server info. The Python
 server logs only warnings and errors from the MCP SDK on stderr.

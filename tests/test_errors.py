@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import errno
+import os
 import pathlib
 import re
 import socket
@@ -25,6 +26,7 @@ from selfgraph import (
     StoreError,
     TransientError,
     ValidationError,
+    runtime,
 )
 from selfgraph._install import plan_install
 from selfgraph._serde import decode_entity
@@ -128,6 +130,23 @@ def _without_kuzu(monkeypatch, path):
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, "kuzu", None)
         return KuzuStore(path)
+
+
+def _kuzu_left_behind(monkeypatch, home):
+    """Build the default store in a folder whose only graph is its default Kuzu file.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param home (Path): an empty folder to use as the home folder.
+    @return (GraphStore): the store; raises StoreError first.
+    """
+    home.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setenv("HOME", str(home))
+        patch.setenv("USERPROFILE", str(home))
+        patch.chdir(home)
+        os.makedirs(os.path.dirname(runtime._default_store_path()))
+        open(runtime._default_store_path(), "w").close()
+        return runtime._build_store(GraphSettings())
 
 
 def _old_kuzu(monkeypatch, path):
@@ -368,6 +387,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "store_closed": lambda: SelfGraph(store=closed_store).entities.list(),
         "store_unreachable": lambda: SelfGraph(store=Neo4jStore(CLOSED_PORT, auth=("neo4j", "pw"))).entities.list(),
         "store_locked": lambda: _raise(_kuzu_error(RuntimeError("IO exception: Could not set lock on file : g"), "x")),
+        "store_migration_required": lambda: _kuzu_left_behind(monkeypatch, tmp_path / "left"),
         "store_auth_failed": lambda: _raise(no_token._error(DriverError("Neo.ClientError.Security.Unauthorized", ""))),
         "database_not_found": lambda: _raise(hydradb._error(DriverError("", "database does not exist"))),
         "wrong_engine": lambda: _raise(hydradb._error(DriverError("", "unsupported protocol version"))),

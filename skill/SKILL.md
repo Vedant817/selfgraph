@@ -16,7 +16,8 @@ To use the MCP server as your memory (when to recall, what to save), read `refer
 
 ## Setup
 
-Install `selfgraph[kuzu]` for an embedded store, and `selfgraph[llm]` for extraction.
+The default store is embedded SQLite, with no extra package (TypeScript needs Node 22.13 or later).
+Install `selfgraph[kuzu]` and pass `--store kuzu` for embedded Kuzu, and `selfgraph[llm]` for extraction.
 Configure the store and namespace before writing. `selfgraph init` checks the connection.
 `selfgraph install` adds the MCP server and this directory to a supported agent config.
 Use `selfgraph readiness` to check reachability and graph contents. The helper

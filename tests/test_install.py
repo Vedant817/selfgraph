@@ -317,9 +317,15 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
 @pytest.mark.parametrize(
     "argv,env,absent,what,extras",
     [
-        ((), {}, {"kuzu"}, "kuzu package", "kuzu"),
+        (("--store", "kuzu"), {}, {"kuzu"}, "kuzu package", "kuzu"),
         (("--store", "kuzu", "--uri", "./g.kuzu"), {}, {"mcp", "kuzu"}, "mcp and kuzu packages", "mcp,kuzu"),
-        ((), {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:7687"}, {"kuzu"}, "kuzu package", "kuzu"),
+        (
+            (),
+            {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "127.0.0.1:6379"},
+            {"mcp", "falkordb"},
+            "mcp package",
+            "mcp",
+        ),
         (("--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"), {}, {"mcp", "kuzu"}, "mcp package", "mcp"),
         (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, {"falkordb"}, "falkordb package", "falkordb"),
         (
@@ -394,7 +400,7 @@ def test_entry_store_takes_flags_in_args_over_env():
         return json.dumps({"s": {"selfgraph": {"command": "selfgraph", "args": args, "env": env}}})
 
     falkor = {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "h:6379"}
-    assert _install._entry_store(entry(["mcp"], {}), "s") == "kuzu"
+    assert _install._entry_store(entry(["mcp"], {}), "s") == "sqlite"
     assert _install._entry_store(entry(["--store", "falkordb", "--uri", "h:6379", "mcp"], {}), "s") == "falkordb"
     assert _install._entry_store(entry(["--store=neo4j", "--uri=bolt://h", "mcp"], falkor), "s") == "neo4j"
     toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["--uri", "bolt://h", "mcp"]\n'

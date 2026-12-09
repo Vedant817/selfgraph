@@ -338,6 +338,12 @@ The connection to the backend failed. Check the host, port, and reason in the me
 
 Another process has the embedded database open. Stop the process holding that database, or use a different database path, then open the store again. Do not delete database files to release the lock.
 
+#### `store_migration_required`
+
+An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now SQLite. Run `selfgraph migrate` to copy the graph into SQLite with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
+
+No store is set, this project's default SQLite file does not exist, and its default Kuzu file does. SelfGraph refuses to start an empty SQLite graph beside it ([switching from Kuzu](backends.md#switching-from-kuzu)).
+
 #### `store_auth_failed`
 
 The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.

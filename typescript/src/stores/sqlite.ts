@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { errorMessage, maskUri, StoreError, splitScheme, TransientError } from "../errors.js";
+import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
 import { pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import type { CypherResult, CypherRow } from "../models.js";
 import {
@@ -37,7 +37,7 @@ const NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns";
 const JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id";
 const BATCH = 500;
 const NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls";
-const NO_SQLITE = "SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it";
+const NO_SQLITE = `SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it, or ${STORE_KUZU_HINT}`;
 
 const jv = (value: unknown): string => pyJsonDumps(value, { ensureAscii: false, default: pyStr });
 const path = (key: string): string => `$.${requireIdentifier(key)}`;

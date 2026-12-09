@@ -304,7 +304,7 @@ describe("built CLI against Kuzu", () => {
   });
 
   it("prints init, the version, and help, warning only about flags kuzu ignores", () => {
-    const ok = cli(["init"], { env: { HOME: join(dir, "home") } });
+    const ok = cli(["--store", "kuzu", "init"], { env: { HOME: join(dir, "home") } });
     expect(ok.code).toBe(0);
     expect(ok.out).toEqual({ ok: true, store: "kuzu", namespace: "default" });
     for (const flag of ["--version", "-V"]) {
@@ -912,7 +912,7 @@ describe("CLI settings", () => {
   });
 
   it("resolves the store kind", () => {
-    expect(storeKind({ ...DEFAULT_SETTINGS })).toBe("kuzu");
+    expect(storeKind({ ...DEFAULT_SETTINGS })).toBe("sqlite");
     expect(storeKind({ ...DEFAULT_SETTINGS, uri: "bolt://x:1" })).toBe("hydradb");
     expect(storeKind({ ...DEFAULT_SETTINGS, store: "Neo4j", uri: "bolt://x:1" })).toBe("neo4j");
   });
