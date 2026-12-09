@@ -11,7 +11,7 @@ from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from helpers import DriverError, FakeLLM, error_links, new_graph, run, unique_ns
+from helpers import DriverError, FakeLLM, error_links, new_graph, run, skip_without_cypher, unique_ns
 
 from selfgraph import (
     Extraction,
@@ -262,6 +262,7 @@ def test_every_code_is_documented_and_its_hint_is_the_first_paragraph_of_its_sec
     assert _warning_codes() <= WARNING_HINTS.keys()
 
 
+@skip_without_cypher
 def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     with monkeypatch.context() as hydra:
         _hydradb_server(hydra, "Neo4j/5.26.0 compatible - SlateDBGraph/0.4.0")
@@ -477,6 +478,7 @@ def test_settings_fail_with_a_narrow_code(settings, code, field):
     assert (exc.value.code, exc.value.to_dict().get("field")) == (code, field)
 
 
+@skip_without_cypher
 def test_query_failed_escapes_control_characters():
     assert escape_controls("a\x1b[2Jb\nc\td\x00\x7f\x85e") == "a\\x1b[2Jb\\nc\\td\\x00\\x7f\\x85e"
     assert escape_controls("a\u202eb") == "a\\u202eb"

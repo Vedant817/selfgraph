@@ -5,7 +5,7 @@ import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
-import { epochMicros, fromIso, jsonIso, toIso } from "./internal/time.js";
+import { epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
 import { ALNUM_CLASS, lower } from "./internal/unicode.js";
 import {
   childEdgeId,
@@ -1430,7 +1430,7 @@ export async function createEntity(
   await runner.lockNode(ns, L_ENTITY, eid);
   const held = await getEntity(runner, ns, eid);
   if (held !== null && !held.placeholder) throw new ConflictError("Entity", eid);
-  const ts = new Date();
+  const ts = now();
   const props = encodeEntityProps({
     ns,
     id: eid,
@@ -1580,7 +1580,7 @@ export async function updateEntities(
       results.push(old);
       continue;
     }
-    const ts = new Date();
+    const ts = now();
     const props = encodeEntityProps({
       ns,
       id: eid,
@@ -2156,7 +2156,7 @@ export async function deleteEntities(
   for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
   for (const batch of batches(merges)) await runner.deleteNodes(ns, L_MERGE, batch);
   counts.deleted_entities = eids.length;
-  const at = new Date();
+  const at = now();
   await bury(runner, ns, cause, stored.values(), newest.values(), at);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, at);
   return counts;
@@ -2178,7 +2178,7 @@ export async function bury(
   cause: Tombstone["cause"],
   entities: Iterable<Props>,
   relations: Iterable<EdgeRow>,
-  deletedAt: Date = new Date(),
+  deletedAt: Date = now(),
 ): Promise<void> {
   const at = toIso(deletedAt)!;
   const rows: Props[] = [...entities].map((e) => ({ kind: "entity", target_id: e.id, type: e.type }));
@@ -2241,7 +2241,7 @@ export async function deleteRelations(
   }
   await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", found);
   const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
-  const at = new Date();
+  const at = now();
   await bury(runner, ns, cause, [], newest, at);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, at);
   return counts;
@@ -3924,7 +3924,7 @@ export async function createRelation(
     args.evidence.map((ev) => [rid, ev] as const),
     prior === null ? new Set([rid]) : new Set(),
   );
-  const createdAt = new Date();
+  const createdAt = now();
   const props = encodeRelationProps({
     ns,
     id: rid,
@@ -4162,7 +4162,7 @@ export async function updateRelations(
     { entities: [], relations: subjects },
     { entities: [], relations: subjects.map((s) => ({ ...s, properties: currents.get(s.id)!.properties })) },
   );
-  const createdAt = new Date();
+  const createdAt = now();
   const [records, counts] = await planned();
   const rows: EdgeWrite[] = [];
   const written: Array<[Relation, Props, Date | null]> = [];
@@ -4406,7 +4406,7 @@ export interface AsOf {
  * @return (AsOf | null): the times to read at, or null to read the current graph.
  */
 export function parseAsOf(asOf: unknown, knownAt: unknown): AsOf | null {
-  const at = new Date();
+  const at = now();
   const valid = parseTime(asOf, "as_of", at);
   const known = parseTime(knownAt, "known_at", at);
   if (valid === null && known === null) return null;
@@ -5311,14 +5311,14 @@ export async function createPreference(runner: Runner, ns: string, given: Create
     strength: args.strength ?? null,
     properties: mergeProps(null, args.properties),
     event_time: args.event_time ?? null,
-    created_at: new Date(),
+    created_at: now(),
     is_current: true,
   });
   const type = preferenceEdgeType(args.stance);
   precheckEdges(runner, ns, L_PROFILE, L_ENTITY, [
     [type, ids.profileId(args.subject_entity), args.value_entity, props],
   ]);
-  const profileId = await ensureProfile(runner, ns, args.subject_entity, new Date());
+  const profileId = await ensureProfile(runner, ns, args.subject_entity, now());
   await runner.lockNode(ns, L_PROFILE, profileId);
   if (await preferenceExists(runner, ns, pid)) throw new ConflictError("Preference", pid);
   const ends = { value_entity: args.value_entity, profile_id: profileId, stance: args.stance };
@@ -5392,7 +5392,7 @@ export async function updatePreference(
     strength: newStrength,
     properties: newProps,
     event_time: newEventTime,
-    created_at: new Date(),
+    created_at: now(),
     is_current: true,
     about_dropped: aboutDropped,
   });
@@ -5817,7 +5817,7 @@ export async function createTrace(runner: Runner, ns: string, args: CreateTraceA
     alternative_entities: args.alternative_entities,
     status: args.status,
     event_time: args.event_time ?? null,
-    created_at: new Date(),
+    created_at: now(),
     create: true,
   });
 }
@@ -5877,7 +5877,7 @@ export async function updateTrace(
     alternative_entities: pick("alternative_entities", existing.alternative_entities),
     status: pick("status", existing.status),
     event_time: pick("event_time", existing.event_time),
-    created_at: new Date(),
+    created_at: now(),
   });
 }
 

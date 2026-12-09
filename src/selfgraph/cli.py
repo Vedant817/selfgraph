@@ -1011,14 +1011,14 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
             "--store",
             {
                 "choices": STORES,
-                "help": "backend: hydradb, neo4j, cypher, memgraph, falkordb, or kuzu "
+                "help": "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, or sqlite "
                 "(default $SELFGRAPH_STORE, else embedded kuzu, or hydradb with --uri)",
             },
         ),
         (
             "--uri",
             {
-                "help": "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu "
+                "help": "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu or sqlite "
                 "(default: one per project under ~/.selfgraph/projects)"
             },
         ),
@@ -1026,14 +1026,14 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
             "--auth",
             {
                 "help": "'user:password', or a bare token (user neo4j); falkordb takes 'user:password' or a bare "
-                "password for the default user; ignored by kuzu"
+                "password for the default user; ignored by kuzu and sqlite"
             },
         ),
         (
             "--database",
             {
                 "help": "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); "
-                "ignored by kuzu"
+                "ignored by kuzu and sqlite"
             },
         ),
         ("--namespace", {"help": "graph namespace (default 'default')"}),

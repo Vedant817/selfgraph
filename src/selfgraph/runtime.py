@@ -103,8 +103,9 @@ __all__ = [
 
 _log = logging.getLogger("selfgraph")
 
-STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu")
-_IGNORED_BY_STORE = {"kuzu": ("auth", "database"), "postgres": ("auth",)}
+STORES = ("neo4j", "cypher", "memgraph", "hydradb", "falkordb", "postgres", "kuzu", "sqlite")
+_FILE_STORES = ("kuzu", "sqlite")
+_IGNORED_BY_STORE = {"kuzu": ("auth", "database"), "sqlite": ("auth", "database"), "postgres": ("auth",)}
 _POSTGRES_SCHEMES = ("postgres", "postgresql")
 _FALKOR_SCHEMES = ("redis", "rediss", "falkor", "falkors")
 _FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkors:// URL"
@@ -570,10 +571,11 @@ def _falkor_store(uri: str, settings: GraphSettings) -> GraphStore:
     )
 
 
-def _default_kuzu_path() -> str:
-    """The default Kuzu file: one per project, the nearest folder up to home holding .git, else this folder.
+def _default_store_path(kind: str = "kuzu") -> str:
+    """The default embedded store file: one per project, the nearest folder up to home holding .git, else this folder.
 
-    @return (str): ~/.selfgraph/projects/<folder name>-<hash of its path>.kuzu, or ~/.selfgraph/default.kuzu when
+    @param kind (str): the embedded store, kuzu or sqlite, which names the file extension.
+    @return (str): ~/.selfgraph/projects/<folder name>-<hash of its path>.<kind>, or ~/.selfgraph/default.<kind> when
         the project is the home folder or the filesystem root.
     """
     home = os.path.expanduser("~")
@@ -584,9 +586,9 @@ def _default_kuzu_path() -> str:
     if not os.path.exists(os.path.join(root, ".git")):
         root = here
     if root == top or os.path.dirname(root) == root:
-        return os.path.join(home, ".selfgraph", "default.kuzu")
+        return os.path.join(home, ".selfgraph", f"default.{kind}")
     digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:12]
-    return os.path.join(home, ".selfgraph", "projects", f"{os.path.basename(root)}-{digest}.kuzu")
+    return os.path.join(home, ".selfgraph", "projects", f"{os.path.basename(root)}-{digest}.{kind}")
 
 
 def _build_store(settings: GraphSettings) -> GraphStore:
@@ -596,7 +598,7 @@ def _build_store(settings: GraphSettings) -> GraphStore:
     if kind == "kuzu":
         from .stores.kuzu import KuzuStore, _open_here
 
-        path = os.path.expanduser(settings.uri or _default_kuzu_path())
+        path = os.path.expanduser(settings.uri or _default_store_path())
         try:
             if _switch(settings.read_only) and os.path.exists(path) and not _open_here(path):
                 return KuzuStore(path, read_only=True)
@@ -609,6 +611,10 @@ def _build_store(settings: GraphSettings) -> GraphStore:
                 'extra: pip install "selfgraph[kuzu]", or set SELFGRAPH_STORE and SELFGRAPH_URI for a server',
                 code="missing_package",
             ) from exc
+    if kind == "sqlite":
+        from .stores.sqlite import SQLiteStore
+
+        return SQLiteStore(settings.uri or _default_store_path(kind))
     if kind in ("neo4j", "cypher", "memgraph"):
         from .stores.cypher import CypherStore, Neo4jStore
 
@@ -777,7 +783,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
             code="invalid_setting",
             field="store",
         )
-    if kind != "kuzu":
+    if kind not in _FILE_STORES:
         if not settings.uri:
             address = {"falkordb": _FALKOR_ADDRESS, "postgres": "a postgresql:// URI"}.get(kind, "a Bolt URI")
             raise ValidationError(

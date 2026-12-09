@@ -10,7 +10,7 @@ const caught = (p: Promise<unknown>) => p.catch((e: unknown) => e) as Promise<Er
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "cypher_limits");
 
-  it.skipIf(spec.name === "hydradb")(
+  it.skipIf(spec.name === "hydradb" || spec.name === "sqlite")(
     "stops a slow query at its timeout, serves a concurrent list, and resets the timeout",
     async () => {
       const g = open();
@@ -34,7 +34,7 @@ function suite(spec: StoreSpec): void {
     },
   );
 
-  it("caps rows, defaulting to the graph's cypher_max_rows", async () => {
+  it.skipIf(spec.name === "sqlite")("caps rows, defaulting to the graph's cypher_max_rows", async () => {
     const g = open({ cypher_max_rows: 10 });
     expect((await g.runCypher("UNWIND range(1, 10) AS i RETURN i")).rows).toHaveLength(10);
     const over = await caught(g.runCypher("UNWIND range(1, 11) AS i RETURN i"));

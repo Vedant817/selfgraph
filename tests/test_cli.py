@@ -1,5 +1,6 @@
 import argparse
 import errno
+import hashlib
 import io
 import json
 import os
@@ -275,6 +276,31 @@ def test_setting_and_runtime_codes_take_their_own_exit_codes(capsys, tmp_path):
     assert kuzu_main(tmp_path, "entity", "get", "person:none") == 1
     assert capsys.readouterr().err.startswith("error[not_found]: ")
     assert NotFoundError("Entity", "person:none").code not in _USAGE_CODES
+
+
+def test_sqlite_is_a_store_name_with_a_per_project_default_file(capsys, monkeypatch, tmp_path):
+    from selfgraph import SQLiteStore, runtime
+    from selfgraph._install import missing_store_package
+
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(app)
+    store = runtime._build_store(runtime.check_settings(runtime.GraphSettings(store="SQLite")))
+    digest = hashlib.sha256(os.path.realpath(app).encode()).hexdigest()[:12]
+    assert isinstance(store, SQLiteStore)
+    assert store.path == str(tmp_path / ".selfgraph" / "projects" / f"app-{digest}.sqlite")
+    run(store.close())
+    assert missing_store_package("sqlite") is None
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    monkeypatch.setenv("SELFGRAPH_URI", str(tmp_path / "cli.sqlite"))
+    assert main(["--auth", "u:p", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    assert "warning: --auth is ignored by store sqlite" in capsys.readouterr().err
+    assert main(["--store", "sqlite", "entity", "get", "person:ann"]) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == "person:ann"
+    assert main(["query", "MATCH (n) RETURN n"]) == 1
+    assert "error[unsupported_read]: the sqlite store cannot run Cypher" in capsys.readouterr().err
 
 
 def test_global_flags_after_the_subcommand(capsys, tmp_path):

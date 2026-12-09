@@ -127,6 +127,7 @@ async function dropEdgeKeys(store: GraphStore, kuzu: boolean, ns?: string, id?: 
 }
 
 function suite(spec: StoreSpec) {
+  const keyless = spec.name === "hydradb" || spec.name === "sqlite";
   let graph: SelfGraph;
   let other: SelfGraph;
   const ns = uniqueNs(`ts_${spec.name}`);
@@ -827,7 +828,7 @@ function suite(spec: StoreSpec) {
     expect(await graph.relations.get(r1.id)).toBeNull();
   });
 
-  it.skipIf(spec.name === "hydradb")("reads, updates, and deletes a relation by id from its source node", async () => {
+  it.skipIf(keyless)("reads, updates, and deletes a relation by id from its source node", async () => {
     await graph.entities.create("Hedy Lamarr", "Person");
     await graph.entities.create("MGM", "Company");
     const rel = await graph.relations.create("person:hedy-lamarr", "SERVED_IN", "company:mgm");
@@ -848,7 +849,7 @@ function suite(spec: StoreSpec) {
     expect((await graph.relations.get(again.id))?.from_entity).toBe("person:hedy-lamarr");
   });
 
-  it.skipIf(spec.name === "hydradb")("drops the edge keys of an entity's relations when it is deleted", async () => {
+  it.skipIf(keyless)("drops the edge keys of an entity's relations when it is deleted", async () => {
     for (const name of ["A Lee", "Al Lee"]) await graph.entities.create(name, "Person");
     await graph.entities.create("HydraDB", "Company");
     await graph.relations.create("person:a-lee", "WORKS_AT", "company:hydradb");
@@ -864,7 +865,7 @@ function suite(spec: StoreSpec) {
     expect(keys).toEqual(edgeIds);
   });
 
-  it.skipIf(spec.name === "hydradb")("backfills the edge keys of older relations once on reopen", async () => {
+  it.skipIf(keyless)("backfills the edge keys of older relations once on reopen", async () => {
     const g = fresh();
     for (const [name, type] of [
       ["Soham", "Person"],
@@ -893,7 +894,7 @@ function suite(spec: StoreSpec) {
     expect(await third.relations.get(kept.id)).toBeNull();
   });
 
-  it.skipIf(spec.name === "hydradb")("drops the edge keys of edges deleted by type around a node", async () => {
+  it.skipIf(keyless)("drops the edge keys of edges deleted by type around a node", async () => {
     const g = fresh();
     await g.entities.create("Soham", "Person");
     await g.entities.create("HydraDB", "Company");
@@ -1975,7 +1976,7 @@ function suite(spec: StoreSpec) {
     expect((await graph.entities.get("thing:grace-hopper"))?.properties).toEqual({});
   });
 
-  it("runs raw Cypher with integer parameters", async () => {
+  it.skipIf(spec.name === "sqlite")("runs raw Cypher with integer parameters", async () => {
     await expect(graph.runCypher("  ")).rejects.toBeInstanceOf(ValidationError);
     if (spec.name === "kuzu") {
       const res = await graph.runCypher("MATCH (n:N) WHERE n.ns = $ns RETURN count(*) AS n", { ns });

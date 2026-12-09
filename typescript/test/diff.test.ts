@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { diffTimeline, HydraDBStore, KuzuStore, StoreError, ValidationError } from "../src/index.js";
+import { epochMicros } from "../src/internal/time.js";
 import { encodeRelationProps } from "../src/serde.js";
 import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
 import { ANN_AT_ACME, forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec } from "./helpers.js";
@@ -38,14 +39,14 @@ function suite(spec: StoreSpec): void {
     const { since: _s, until: _u, limitations: _l, next_cursor: more, ...lists } = d;
     expect(more).toBeNull();
     expect(events).toHaveLength(Object.values(lists).reduce((n, items) => n + items.length, 0));
-    const times = events.map((e) => e.at.getTime());
+    const times = events.map((e) => epochMicros(e.at));
     expect(times).toEqual([...times].sort((a, b) => a - b));
     const changes = events.map((e) => `${e.change} ${e.record.id}`);
     expect(changes.indexOf(`relation_added ${acme.id}`)).toBeLessThan(changes.indexOf(`relation_certified ${acme.id}`));
     expect(changes.indexOf(`relation_uncertified ${acme.id}`)).toBeLessThan(
       changes.indexOf(`relation_added ${globex.id}`),
     );
-    expect(events.filter((e) => e.at.getTime() === times[0]).map((e) => e.change)).toEqual([
+    expect(events.filter((e) => epochMicros(e.at) === times[0]).map((e) => e.change)).toEqual([
       "entity_created",
       "source_version_added",
     ]);
@@ -55,10 +56,10 @@ function suite(spec: StoreSpec): void {
       d.relations_retired.find((r) => r.id === acme.id)!.invalidated_known_at,
     );
     expect(at("preference_added", pref.id)).toEqual(pref.created_at);
-    expect(at("decision_updated", decision.id).getTime()).toBeGreaterThan(
-      at("decision_created", decision.id).getTime(),
+    expect(epochMicros(at("decision_updated", decision.id))).toBeGreaterThan(
+      epochMicros(at("decision_created", decision.id)),
     );
-    expect(at("entity_unmerged", record.id).getTime()).toBeGreaterThan(at("entity_merged", record.id).getTime());
+    expect(epochMicros(at("entity_unmerged", record.id))).toBeGreaterThan(epochMicros(at("entity_merged", record.id)));
     const ann = diffTimeline(await g.diff(start, end, { entity: "person:ann" }));
     expect(ann.some((e) => e.change === "relation_retired")).toBe(true);
     expect(ann.some((e) => e.change === "source_version_added")).toBe(false);
@@ -356,6 +357,26 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it.each([
+    ["company:acme", "company:globex"],
+    ["company:globex", "company:acme"],
+  ])("orders writes within one clock tick by when they ran (%s then %s)", async (first, second) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+      await g.insert.facts({ entities: ANN_AT_ACME.entities });
+      const { until } = await g.diff("1900-01-01");
+      const older = await g.relations.create("person:ann", "WORKS_AT", first);
+      const newer = await g.relations.create("person:ann", "WORKS_AT", second);
+      expect((await g.relations.versions(older.id)).map((v) => [v.is_current, v.invalidated_by])).toEqual([
+        [false, newer.id],
+      ]);
+      expect((await g.diff(until)).relations_added.map((r) => r.id).sort()).toEqual([older.id, newer.id].sort());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([499, 500, 501, 505, 1005])("pages every revision of one relation with %i revisions", async (count) => {
     const g = open();
     await g.entities.create("A", "T");
@@ -405,7 +426,7 @@ function suite(spec: StoreSpec): void {
     });
     const a = await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2000-01-01" });
     const c = await g.relations.create("person:ann", "WORKS_AT", "company:initech", { event_time: "2004-01-01" });
-    const before = new Date();
+    const { until: before } = await g.diff(c.created_at);
     const b = await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2002-01-01" });
     const d = await g.diff(before);
     expect(d.relations_added.map((r) => r.id)).toEqual([b.id]);
@@ -421,9 +442,8 @@ function suite(spec: StoreSpec): void {
     const quiet = await g.diff(quietStart);
     expect([quiet.relations_added, quiet.relations_revised, quiet.relations_retired]).toEqual([[], [], []]);
     expect((await g.relations.get(c.id))?.event_time).toEqual(c.event_time);
-    const deleteStart = new Date();
     await g.relations.delete(c.id);
-    const deleted = await g.diff(deleteStart);
+    const deleted = await g.diff(quiet.until);
     expect(deleted.relations_added).toEqual([]);
     expect(deleted.relations_retired).toEqual([]);
     expect(deleted.relations_revised.map((r) => [r.id, r.revision])).toEqual([[b.id, 2]]);

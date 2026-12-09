@@ -97,8 +97,8 @@ launches it from its config:
 For TypeScript, use `"command": "npx"` with
 `"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "-p", "kuzu", "selfgraph", "mcp"]`.
 The `-p kuzu` package is for embedded Kuzu, the default store. For FalkorDB use
-`-p falkordb`, and for Postgres use `-p pg`. Neo4j, Memgraph, and HydraDB need no
-extra package. The first start downloads `kuzu`
+`-p falkordb`, and for Postgres use `-p pg`. Neo4j, Memgraph, HydraDB, and SQLite
+(`--store sqlite`, on Node 22.13 or later) need no extra package. The first start downloads `kuzu`
 (about 185 MB). If the client stops the server before the download completes,
 start the server again.
 

@@ -1350,22 +1350,22 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(
       new Option(
         "--store <store>",
-        "backend: hydradb, neo4j, cypher, memgraph, falkordb, or kuzu (default $SELFGRAPH_STORE, else embedded kuzu, or hydradb with --uri)",
+        "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, or sqlite (default $SELFGRAPH_STORE, else embedded kuzu, or hydradb with --uri)",
       )
         .choices(STORES)
         .argParser(choiceArg("--store", STORES)),
     )
     .option(
       "--uri <uri>",
-      "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu (default: one per project under ~/.selfgraph/projects)",
+      "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu or sqlite (default: one per project under ~/.selfgraph/projects)",
     )
     .option(
       "--auth <auth>",
-      "'user:password', or a bare token (user neo4j); falkordb takes 'user:password' or a bare password for the default user; ignored by kuzu",
+      "'user:password', or a bare token (user neo4j); falkordb takes 'user:password' or a bare password for the default user; ignored by kuzu and sqlite",
     )
     .option(
       "--database <db>",
-      "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu",
+      "Bolt: database name (default: server default); FalkorDB: graph name (default selfgraph); ignored by kuzu and sqlite",
     )
     .option("--namespace <ns>", `graph namespace (default '${DEFAULT_SETTINGS.namespace}')`)
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")

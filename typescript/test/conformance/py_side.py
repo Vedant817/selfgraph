@@ -1820,6 +1820,7 @@ STORES = {
         auth=("neo4j", os.environ.get("SG_HYDRADB_TOKEN", "local-dev-auth-token-32-characters-long")),
     ),
     "kuzu": lambda p: __import__("selfgraph").KuzuStore(p),
+    "sqlite": lambda p: SQLiteStore(f"{p}.sqlite"),
 }
 
 SQLITE_NODES = [

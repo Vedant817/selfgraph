@@ -1,7 +1,12 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { main } from "../src/cli.js";
 import { SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
+import { storePackage } from "../src/install.js";
+import { buildStore, checkSettings, DEFAULT_SETTINGS } from "../src/runtime.js";
 import { tempDir } from "./helpers.js";
 
 const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
@@ -22,6 +27,48 @@ it("raises missing_package on a Node older than 22.13", () => {
 });
 
 describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
+  it("is a store name with a per-project default file", async () => {
+    const app = join(dir, "app");
+    mkdirSync(join(app, ".git"), { recursive: true });
+    vi.stubEnv("HOME", dir);
+    vi.stubEnv("USERPROFILE", dir);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(app);
+    const chunks: Record<"out" | "err", string[]> = { out: [], err: [] };
+    const capture =
+      (key: "out" | "err") =>
+      (chunk: unknown, ...rest: unknown[]) => {
+        chunks[key].push(String(chunk));
+        (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+        return true;
+      };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(capture("out"));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
+    try {
+      const store = buildStore(checkSettings({ ...DEFAULT_SETTINGS, store: "SQLite" })) as SQLiteStore;
+      const digest = createHash("sha256").update(realpathSync(app)).digest("hex").slice(0, 12);
+      expect([store instanceof SQLiteStore, store.path]).toEqual([
+        true,
+        join(dir, ".selfgraph", "projects", `app-${digest}.sqlite`),
+      ]);
+      await store.close();
+      expect(storePackage({ SELFGRAPH_STORE: "sqlite" })).toBeNull();
+      vi.stubEnv("SELFGRAPH_STORE", "sqlite");
+      vi.stubEnv("SELFGRAPH_URI", join(dir, "cli.sqlite"));
+      expect(await main(["--auth", "u:p", "entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
+      expect(chunks.err.join("")).toContain("warning: --auth is ignored by store sqlite");
+      chunks.out.length = 0;
+      expect(await main(["--store", "sqlite", "entity", "get", "person:ann"])).toBe(0);
+      expect(JSON.parse(chunks.out.join("")).id).toBe("person:ann");
+      expect(await main(["query", "MATCH (n) RETURN n"])).toBe(1);
+      expect(chunks.err.join("")).toContain("error[unsupported_read]: the sqlite store cannot run Cypher");
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("persists a graph across reopen", async () => {
     const path = join(dir, "graph.sqlite");
     const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
