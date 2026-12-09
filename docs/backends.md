@@ -558,7 +558,9 @@ as `relation:works_at:10`. The entity type and the relation type come from the
 labels, as `Schema.from_tables` names a table (`person` is `Person`, `works_at`
 is `WORKS_AT`); an edge table with a `kind` column uses each row's kind.
 `draft_schema()` returns these types as a schema, with each table as a synonym and
-a mapping. An entity's name is its display column: pass `names={"person":
+a mapping; a table name that another type also uses gets its schema, so `hr.people`
+gives the synonym `hr people`, and a type whose qualified name clashes too gets no
+table synonym. An entity's name is its display column: pass `names={"person":
 "full_name"}`, or the store takes the first text column called `name`,
 `full_name`, `display_name`, `title`, `label`, `login`, or `username`, else the
 first text column. A row whose name is NULL shows its key. A store serves one

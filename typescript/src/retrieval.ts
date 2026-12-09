@@ -60,7 +60,7 @@ import * as ops from "./ops.js";
 import type { Embedder, GraphPrimitives, Props } from "./protocols.js";
 import { canonicalEntityType, canonicalRelationType, type ParsedSchema } from "./schema.js";
 import { decodeEntity } from "./serde.js";
-import { definitionIndex, expandTokens, groundedTerms, schemaForms, stem } from "./terms.js";
+import { definitionIndex, expandTokens, groundedTerms, schemaForms, spells, stem } from "./terms.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
 import { checkOptions, keysOf, requireBool, requireInt, requireList, typeName } from "./validate.js";
 
@@ -2623,6 +2623,7 @@ export function answerability(
     entities.map((e) => e.type),
     relations.map((r) => r.type),
   );
+  const typeNames = new Set([...entities.map((e) => e.type), ...(schema?.entities ?? []).map((e) => e.name)]);
   const isHeld = (kind: TermCoverage["status"], term: string): boolean =>
     !(kind in held) || held[kind as keyof typeof held].has(term);
   const own = (names: Iterable<string>) =>
@@ -2676,8 +2677,13 @@ export function answerability(
     let certified = false;
     if (!matched.length && !exact) {
       let declared: Array<readonly [string, boolean]> = [];
+      const stems = stemSet([...tokens(question), ...tokens(term)]);
+      const names = (kind: TermCoverage["status"], form: string): boolean =>
+        kind !== "type" || typeNames.has(form)
+          ? covers(words, form)
+          : covers(words, form, false) && spells(form, stems, tokens);
       for (const [kind, named] of kinds) {
-        const covered = words.length ? [...named.keys()].filter((form) => covers(words, form)) : [];
+        const covered = words.length ? [...named.keys()].filter((form) => names(kind, form)) : [];
         const hits = covered.flatMap((form) => named.get(form)!);
         let live: Array<readonly [string, boolean]> = [];
         if (kind === "definition") {

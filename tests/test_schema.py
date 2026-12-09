@@ -251,6 +251,18 @@ def test_invalid_schema_and_mode_raise_validation_error():
             "entities[1].aliases[0]: 'STRASSE' is already a name or alias of entity type 'Straße'",
         ),
         (
+            {"entities": [{"name": "Statute", "synonyms": ["law"]}, {"name": "Regulation", "synonyms": ["Law"]}]},
+            "entities[1].synonyms[0]: 'Law' is already a name, alias, or synonym of entity type 'Statute'",
+        ),
+        (
+            {"entities": [{"name": "Drug", "synonyms": ["patient"]}, {"name": "Patient"}]},
+            "entities[0].synonyms[0]: 'patient' is already a name, alias, or synonym of entity type 'Patient'",
+        ),
+        (
+            {"entities": [{"name": "Company", "aliases": ["org"]}, {"name": "Team", "synonyms": ["Org"]}]},
+            "entities[1].synonyms[0]: 'Org' is already a name, alias, or synonym of entity type 'Company'",
+        ),
+        (
             {"relations": [{"type": "WORKS_AT"}, {"type": "OWNS", "aliases": ["works at"]}]},
             "relations[1].aliases[0]: 'works at' is already a name or alias of relation type 'WORKS_AT'",
         ),
