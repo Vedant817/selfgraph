@@ -1524,7 +1524,7 @@ class SelfGraph:
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:
-                await link_version(tx, ns, source_id, source_version, fingerprint)
+                await link_version(tx, ns, source_id, source_version, fingerprint, incomplete)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),

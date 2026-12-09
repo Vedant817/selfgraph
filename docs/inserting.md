@@ -148,7 +148,8 @@ Each source gets one status:
 - Sources run one at a time in source id order, each in its own transaction. If
   a sync stops partway, run it again: the sources it finished are unchanged, and
   a source whose write failed is written again in full, since its new version is
-  linked, and its extraction fingerprint stored, only after every other write.
+  linked, its extraction fingerprint stored, and its incomplete mark cleared,
+  only after every other write.
 - A source that fails gets the status `failed` and a
   [`source_failed`](errors.md#source_failed) warning, and the sources after it
   still run. When any source failed, `remove_missing` retires nothing in that

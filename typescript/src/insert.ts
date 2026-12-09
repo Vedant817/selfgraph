@@ -466,7 +466,7 @@ export class Insert {
         diff = { kept: sorted((id) => prior.has(id)), added: sorted((id) => !prior.has(id)), retired };
       }
       if (source.source_id !== null && sourceVersion !== null) {
-        await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null);
+        await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null, incomplete);
       }
       return {
         source_id: source.source_id,
