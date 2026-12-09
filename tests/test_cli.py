@@ -174,6 +174,9 @@ def _subcommands(parser):
         (["--instructions", "{nope"], {}, "invalid JSON in the inline instructions"),
         (["--instructions", "/nonexistent/instructions.json"], {}, "cannot read"),
         (["--uri", "graph.kuzu"], {}, "this looks like a Kuzu path; pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
+        (["--uri", "./g.sqlite"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
+        (["--uri", "g.db"], {}, "'g.db' is not a URI for the 'hydradb' store; this looks like a SQLite path"),
+        (["--uri", ":memory:"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
         (["--store", "falkordb", "--uri", "bolt://h:6379"], {}, "the 'falkordb' store expects host:port or a redis://"),
     ],
 )

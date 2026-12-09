@@ -566,6 +566,7 @@ RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
 STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
+STORE_SQLITE_HINT = 'pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
 OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
 RETYPE_HINT = "use entities.retype to change its type"
@@ -637,6 +638,7 @@ _SURFACE_HINTS = (
     (EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"),
     (TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"),
     (STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
+    (STORE_SQLITE_HINT, "pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
     (OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"),
     (DECAY_HINT, "run maintenance decay --apply first"),
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
