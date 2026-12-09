@@ -21,5 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - if: matrix.ref == 'main'
+        run: |
+          git fetch origin fix/windows-file-url
+          git checkout FETCH_HEAD -- tests/test_code_remote.py
       - run: pip install -e ".[dev,tokenizer,kuzu]"
       - run: python -m pytest tests/test_code_remote.py::test_remote_mcp_roots_preserve_urls_and_local_containment -q
