@@ -170,7 +170,9 @@ An import that names a file inside the roots links the two files with `IMPORTS`,
 or `REEXPORTS` for a re-export, and `resolution` is `path`. The file is found the
 way the language finds it: Python reads leading dots and packages with their
 `__init__.py`, JavaScript and TypeScript try the usual extensions and `index`
-files.
+files. A plain Python import of a standard library module, such as `import json`,
+is looked up only at the top of the roots, never next to the importing file, so
+a sibling `json.py` inside a package does not capture it.
 
 A call is linked to a declaration only when the scopes around it determine the
 target: a plain name such as `helper()` resolves to the nearest declaration of
@@ -178,7 +180,8 @@ that name in an enclosing scope, and `resolution` is `scope`. When the nearest
 binding is an import, such as `from a import helper` or
 `import make, { Widget } from "./widget"`, the call follows it to the
 declaration that file binds at its top level, through re-exports and
-`export *`, and `resolution` is `import`. A name bound to a variable in a
+`export *`, and `resolution` is `import`. A Python decorator is a call too:
+`@logged` calls `logged` the way `@deco_arg(3)` calls `deco_arg`. A name bound to a variable in a
 nearer scope resolves only when every assignment to it there names the same
 declaration, as in `f = helper`. A parameter and a name neither declared nor
 imported stay call sites only. Every call keeps its `CALL_SITE` either way.
@@ -241,7 +244,9 @@ TypeScript and JavaScript, `paths` and `baseUrl` in a `tsconfig.json` or
 `jsconfig.json` map aliases such as `@lib/*`, and the `name` in a
 `package.json` maps that package to its `source`, `module`, or `main` file, so
 roots indexed together resolve across each other. These project files are
-read only at the top of each root, and never run.
+read only at the top of each root, and never run. A `go.mod` or `Cargo.toml`
+deeper in a root, as in a monorepo indexed from its top, is not read and gives a
+`nested_project_file` notice; index its folder as a root of its own.
 
 A plain name that no enclosing scope or import binds is looked up in the
 language's package, with `resolution` `scope`:
@@ -424,7 +429,8 @@ count characters in the file, so `text[start_offset:end_offset]` is the quote.
 The result lists every file with its `status` (`added`, `updated`, `unchanged`,
 or `removed`, see [Incremental runs](#incremental-runs)), `language`, `source_version`, `entities` and `relations`
 counts, and `source_diff`. `notices` lists syntax errors, declarations skipped
-because their name holds a control character, and unreadable ignore files,
+because their name holds a control character, unreadable ignore files, and
+nested `go.mod` and `Cargo.toml` files that resolution does not read,
 `ignored` counts the paths the ignore rules excluded, and `skipped` lists
 each file that was not indexed with its `reason`:
 
