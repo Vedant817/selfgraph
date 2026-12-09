@@ -612,6 +612,15 @@ the failure. Sync again once the cause is fixed.
 
 The source gets the status `failed`, and the sources after it still run.
 
+#### `grammar_missing`
+
+`code.index` parsed no file, because no grammar is installed for the languages of
+the files it found. Install them with `pip install "selfgraph[code]"` in Python,
+or `web-tree-sitter` and the grammar packages of your languages in TypeScript.
+
+The files are listed in `skipped` with the reason `grammar_missing` and keep what
+an earlier run indexed for them.
+
 #### `credential_file_readable`
 
 A user config file that holds a credential can be read by other users on this

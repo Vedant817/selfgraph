@@ -144,6 +144,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "`sync` skipped a directory or file that cannot be read, or a file that is not valid UTF-8 or holds a NUL character, and left its sources as they are. Fix its permissions or save the file as UTF-8 text, or narrow `--glob` to leave a file out.",
   source_failed:
     "`insert.sync` could not sync a source, so it was left as it is and `remove_missing` retired nothing in that call. The message names the source and the failure. Sync again once the cause is fixed.",
+  grammar_missing:
+    '`code.index` parsed no file, because no grammar is installed for the languages of the files it found. Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages of your languages in TypeScript.',
   credential_file_readable:
     "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
 };

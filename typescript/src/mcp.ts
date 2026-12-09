@@ -502,7 +502,8 @@ export const TOOLS: Tool[] = [
       "directories inside the server's working directory (default: the working directory itself) or, when the " +
       "server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside the working " +
       "directory is read, and the project is never run or built. Unchanged files cost no write. languages limits " +
-      "the run to these language ids. remove_missing retires the files indexed before that this run did not index. " +
+      "the run to these language ids. remove_missing retires the files indexed before that this run did not index, " +
+      "except the ones skipped for their language or grammar. " +
       "Returns counts by status, the files that changed, and the skipped files and notices.",
     input: { ref: z.string().nullish(), paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
     run: async (g, a) => {

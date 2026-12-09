@@ -2049,7 +2049,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--ref <REF>", "branch, tag or commit for remote roots")
     .option("--language <LANGUAGE>", "index only this language id (repeatable)", collect, [])
     .option("--ignore <PATTERN>", "extra ignore pattern in .gitignore syntax (repeatable)", collect, [])
-    .option("--keep-missing", "keep the files indexed before that this run did not index, instead of retiring them");
+    .option(
+      "--keep-missing",
+      "keep every file indexed before that this run did not index, not only the ones skipped for their language or grammar",
+    );
   for (const [key, value] of Object.entries(CODE_LIMITS)) {
     const flag = `--limit-${key.replaceAll("_", "-")}`;
     code.option(`${flag} <N>`, `${key} limit (default ${value})`, intArg(flag));

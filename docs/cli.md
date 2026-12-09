@@ -310,7 +310,7 @@ local repository URL sources for containment before any fetch.
 | `--ref REF` | remote default branch | Branch, tag or commit for URL roots; requires at least one remote root. |
 | `--language LANGUAGE` | every language with a grammar | Index only this language id, repeatable. |
 | `--ignore PATTERN` | | Extra ignore pattern in `.gitignore` syntax, repeatable. |
-| `--keep-missing` | | Keep the files indexed before that this run did not index, instead of retiring them. |
+| `--keep-missing` | | Keep every file indexed before that this run did not index, not only the ones skipped for their language or grammar. |
 | `--limit-files`, `--limit-file-bytes`, `--limit-total-bytes`, `--limit-entries`, `--limit-entities`, `--limit-relations N` | see [limits](code.md#limits-and-exclusions) | Change one bound of the run. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and index again when a file changes. Put the directories before `--watch`. |
 
