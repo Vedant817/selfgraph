@@ -347,8 +347,9 @@ WARNING_HINTS: dict[str, str] = {
         "them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text."
     ),
     "source_skipped": (
-        "`sync` skipped a file that is not valid UTF-8, holds a NUL character, or cannot be read, and "
-        "left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out."
+        "`sync` skipped a directory or file that cannot be read, or a file that is not valid UTF-8 or holds a NUL "
+        "character, and left its sources as they are. Fix its permissions or save the file as UTF-8 text, or narrow "
+        "`--glob` to leave a file out."
     ),
     "source_failed": (
         "`insert.sync` could not sync a source, so it was left as it is and `remove_missing` retired nothing in that "

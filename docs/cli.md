@@ -245,7 +245,7 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
-| `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. |
+| `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
 | `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
@@ -257,6 +257,9 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
   valid UTF-8, holds a NUL character, or cannot be read is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning, and its source is left
   as it is, even with `--remove-missing`.
+- A subdirectory that cannot be read is skipped with a `source_skipped` warning
+  and the rest of `DIR` still syncs. `--remove-missing` then retires nothing in
+  that run, since the files under it cannot be checked.
 - A file that is empty, or holds only whitespace, retires its source, so the
   relations only it stated are invalidated and it reports `removed`.
 - Without `--watch`, it prints the sync result as JSON and each warning on

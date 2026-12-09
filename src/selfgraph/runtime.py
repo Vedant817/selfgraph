@@ -10,9 +10,9 @@ import re
 import stat
 import sys
 import threading
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -49,7 +49,15 @@ from .errors import (
     surface_hint,
 )
 from .extraction.prompts import check_prompts
-from .ids import _MAX_JSON_DEPTH, MAX_SAFE_INTEGER, _require_clean_json, _require_namespace, _unstorable
+from .ids import (
+    _MAX_JSON_DEPTH,
+    MAX_SAFE_INTEGER,
+    _has_control,
+    _is_blank,
+    _require_clean_json,
+    _require_namespace,
+    _unstorable,
+)
 from .llm.tasks import LLMTasks, check_llm_tasks
 from .models import (
     LLM_CONCURRENCY,
@@ -1002,30 +1010,47 @@ def sync_glob(pattern: str) -> Glob:
     return Glob(tokens)
 
 
-def scan_folder(folder: Path, globs: list[Glob]) -> dict[str, tuple[int, int]]:
-    """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
+@dataclass
+class FolderScan:
+    found: dict[str, tuple[int, int]] = field(default_factory=dict)
+    kept: set[str] = field(default_factory=set)
+    failed: list[str] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
+
+
+def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
+    """Find the files under a folder whose relative path matches a glob, skipping hidden and unreadable directories.
 
     @param folder (Path): the folder.
     @param globs (list[Glob]): the compiled globs.
-    @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
+    @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other
+        entry still on disk; each matched entry that could not be read; and each directory that could not be read.
     """
-    found: dict[str, tuple[int, int]] = {}
+    scan = FolderScan()
     pending = [(folder, "")]
     while pending:
         directory, prefix = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                path = prefix + entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    if not entry.name.startswith("."):
-                        pending.append((Path(entry.path), f"{path}/"))
-                elif entry.is_file() and any(glob.fullmatch(path) for glob in globs):
-                    try:
-                        stat = entry.stat()
-                    except OSError:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = prefix + entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if not entry.name.startswith("."):
+                            pending.append((Path(entry.path), f"{path}/"))
                         continue
-                    found[path] = (stat.st_mtime_ns, stat.st_size)
-    return found
+                    info = None
+                    if any(glob.fullmatch(path) for glob in globs):
+                        try:
+                            info = entry.stat()
+                        except OSError:
+                            scan.failed.append(path)
+                    if info is not None and stat.S_ISREG(info.st_mode):
+                        scan.found[path] = (info.st_mtime_ns, info.st_size)
+                    else:
+                        scan.kept.add(path)
+        except OSError:
+            scan.unreadable.append(prefix or "./")
+    return scan
 
 
 def _opened_path(fd: int) -> str:
@@ -1098,25 +1123,36 @@ def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | Non
 async def sync_files(
     graph: SelfGraph,
     folder: Path,
-    paths: Iterable[str],
+    scan: FolderScan,
     changed: Collection[str],
     *,
     inside: str | None = None,
     **options: Any,
 ) -> SyncResult:
-    """Sync the changed files of a folder, leaving the others as they are.
+    """Sync the changed files of a folder, leaving the others and every file still on disk as they are.
 
     @param graph (SelfGraph): the open graph.
     @param folder (Path): the synced folder.
-    @param paths (Iterable[str]): every file found, by relative path.
+    @param scan (FolderScan): the folder's scan.
     @param changed (Collection[str]): the files to read and sync.
     @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
-    @param options (Any): remove_missing, resolver, contradiction, chunking, and force for insert.sync.
-    @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+    @param options (Any): remove_missing, resolver, contradiction, chunking, and force for insert.sync; remove_missing
+        retires nothing when a directory could not be read.
+    @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
     """
-    sources: dict[str, str | None] = {}
-    skipped: list[InsertWarning] = []
-    for path in sorted(paths):
+    if scan.unreadable:
+        options["remove_missing"] = False
+    kept = scan.kept if options.get("remove_missing") is True else ()
+    sources: dict[str, str | None] = dict.fromkeys(p for p in kept if not _is_blank(p) and not _has_control(p))
+    skipped = [
+        InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read")
+        for path in sorted(scan.unreadable)
+    ]
+    skipped += [
+        InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read", source_id=path)
+        for path in sorted(scan.failed)
+    ]
+    for path in sorted(scan.found):
         text, reason = _source_text(folder, path, inside) if path in changed else (None, None)
         sources[path] = text
         if reason is not None:

@@ -630,7 +630,8 @@ async def sync_folder(
     directory is inside the server's working directory; nothing outside it is read, and a linked file that leads
     outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden
     directories are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now gone,
-    so relations only they stated are invalidated. resolver and contradiction override the server's for this call.
+    whatever globs matches, so relations only they stated are invalidated; it retires nothing when a subdirectory cannot
+    be read. resolver and contradiction override the server's for this call.
     chunking markdown splits each changed file on headings, as insert_text does. force extracts every file again.
     Returns each source's status (added, updated, unchanged, removed) with its insert result or source diff, and every
     warning, with a source_skipped warning per file that could not be read as text. Each insert result is cut as
@@ -639,7 +640,7 @@ async def sync_folder(
     folder = Path(code_roots([directory], "sync_folder")[0])
     if not folder.is_dir():
         raise ValidationError(f"{directory!r} is not a directory", field="directory")
-    found = scan_folder(folder, [sync_glob(pattern) for pattern in globs or SYNC_GLOBS])
+    scan = scan_folder(folder, [sync_glob(pattern) for pattern in globs or SYNC_GLOBS])
     g = await _graph_handle()
     options = {
         "remove_missing": remove_missing,
@@ -648,7 +649,7 @@ async def sync_folder(
         "chunking": chunking,
         "force": force,
     }
-    result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
+    result = await sync_files(g, folder, scan, scan.found.keys(), inside=os.path.realpath(os.getcwd()), **options)
     data = to_jsonable(surfaced(result))
     for source in data["sources"]:
         if source["result"] is not None:

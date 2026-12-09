@@ -588,9 +588,13 @@ still extracted.
 
 #### `source_skipped`
 
-`sync` skipped a file that is not valid UTF-8, holds a NUL character, or cannot
-be read, and left its source as it is. Save the file as UTF-8 text, or
-narrow `--glob` to leave it out.
+`sync` skipped a directory or file that cannot be read, or a file that is not
+valid UTF-8 or holds a NUL character, and left its sources as they are. Fix its
+permissions or save the file as UTF-8 text, or narrow `--glob` to leave a file
+out.
+
+A directory that cannot be read is skipped with every file under it, and
+`--remove-missing` retires nothing in that run.
 
 The MCP `sync_folder` tool also skips a linked file that leads outside the
 server's working directory.

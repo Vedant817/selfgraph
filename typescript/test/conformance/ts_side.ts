@@ -3000,8 +3000,8 @@ async function syncedFolder(graph: SelfGraph): Promise<object> {
     );
     writeFileSync(join(base, "secret.md"), "Dan met Erin.");
     symlinkSync(join(base, "secret.md"), join(root, "link.md"));
-    const found = scanFolder(root, SYNC_GLOBS.map(globPattern));
-    const result = await syncFiles(graph, root, found.keys(), new Set(found.keys()), {}, root);
+    const scan = scanFolder(root, SYNC_GLOBS.map(globPattern));
+    const result = await syncFiles(graph, root, scan, new Set(scan.found.keys()), {}, root);
     return {
       sources: result.sources.map((s) => [s.source_id, s.status]),
       skipped: result.warnings.filter((w) => w.code === "source_skipped").map((w) => [w.source_id, w.message]),

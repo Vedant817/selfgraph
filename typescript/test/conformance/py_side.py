@@ -2219,8 +2219,8 @@ async def synced_folder(graph):
         with open(os.path.join(base, "secret.md"), "w", encoding="utf-8") as handle:
             handle.write("Dan met Erin.")
         os.symlink(os.path.join(base, "secret.md"), os.path.join(root, "link.md"))
-        found = scan_folder(Path(root), [sync_glob(pattern) for pattern in SYNC_GLOBS])
-        result = await sync_files(graph, Path(root), found, found.keys(), inside=root)
+        scan = scan_folder(Path(root), [sync_glob(pattern) for pattern in SYNC_GLOBS])
+        result = await sync_files(graph, Path(root), scan, scan.found.keys(), inside=root)
         return {
             "sources": [[s.source_id, s.status] for s in result.sources],
             "skipped": [[w.source_id, w.message] for w in result.warnings if w.code == "source_skipped"],

@@ -11,7 +11,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
@@ -56,6 +56,7 @@ from .runtime import (
     SETTING_KEYS,
     STORES,
     SYNC_GLOBS,
+    FolderScan,
     GraphSettings,
     bind_params,
     build_graph,
@@ -747,20 +748,20 @@ def _interval(value: str) -> int:
         raise argparse.ArgumentTypeError(exc.args[0]) from exc
 
 
-async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: Collection[str]) -> SyncResult:
+async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Collection[str]) -> SyncResult:
     """Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command.
     @param folder (Path): the synced folder.
-    @param paths (Iterable[str]): every file found, by relative path.
+    @param scan (FolderScan): the folder's scan.
     @param changed (Collection[str]): the files to read and sync.
-    @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+    @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
     """
     result = await sync_files(
         graph,
         folder,
-        paths,
+        scan,
         changed,
         remove_missing=args.remove_missing,
         resolver=args.call_resolver,
@@ -794,12 +795,13 @@ async def _watch(graph, args) -> AsyncIterator[str]:
     globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
     seen: dict[str, tuple[int, int]] | None = None
     while True:
-        found = scan_folder(folder, globs)
+        scan = scan_folder(folder, globs)
+        found = scan.found
         changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
         gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
         if seen is None or changed or gone:
             try:
-                result = await _sync_files(graph, args, folder, found, changed)
+                result = await _sync_files(graph, args, folder, scan, changed)
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger("selfgraph").warning("sync failed: %s", summarize_error(exc))
                 await asyncio.sleep(args.watch)
@@ -809,6 +811,8 @@ async def _watch(graph, args) -> AsyncIterator[str]:
             for source in result.sources:
                 if source.status != "unchanged":
                     yield _changed_line(source.status, source.source_id, source.source_diff)
+        if seen is not None and scan.unreadable:
+            found = seen | found
         seen = found
         await asyncio.sleep(args.watch)
 
@@ -824,8 +828,8 @@ async def _sync(graph, args):
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
     if args.watch is None:
-        found = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
-        return await _sync_files(graph, args, folder, found, found.keys())
+        scan = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
+        return await _sync_files(graph, args, folder, scan, scan.found.keys())
     async for line in _watch(graph, args):
         print(line, flush=True)
 
@@ -1474,8 +1478,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--remove-missing",
         action="store_true",
         help=(
-            "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are "
-            "invalidated"
+            "retire the sources of files gone since an earlier sync of DIRECTORY, whatever --glob matches: relations "
+            "only they stated are invalidated"
         ),
     )
     sy.add_argument(
