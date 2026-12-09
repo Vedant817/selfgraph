@@ -1,9 +1,11 @@
 import type { Driver, Session, Transaction } from "neo4j-driver";
 
 import { errorMessage, SelfGraphError, StoreError, TransientError } from "../errors.js";
+import { contentHash } from "../ids.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
+import { utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
-import { LABELS } from "../labels.js";
+import { L_EDGE_KEY, LABELS } from "../labels.js";
 import type { CypherResult, JsonValue } from "../models.js";
 import type { GraphPrimitives, GraphStore, Props } from "../protocols.js";
 import {
@@ -68,6 +70,7 @@ export type CypherStoreOptions = BoltStoreOptions;
 class CypherWriter extends CypherPrimitives {
   protected override readonly nodePageMaps = true;
   protected override readonly countedNodeDelete = true;
+  private readonly keys = new Map<string, Set<string>>();
   constructor(
     private readonly tx: Transaction,
     private readonly uri: string,
@@ -92,6 +95,35 @@ class CypherWriter extends CypherPrimitives {
         `UNWIND $rows AS row WITH row ORDER BY row.ordinal MATCH (n:${label} {id:row.id, ns:$ns}) SET n._lock = coalesce(n._lock, 0) + 1`,
         { ns, rows },
       );
+    }
+  }
+
+  /**
+   * Hold each key until commit as an EdgeKey row under its uniqueness constraint, so a writer of one waits.
+   *
+   * @param ns (string): the namespace.
+   * @param keys (readonly string[]): the keys to hold.
+   */
+  async lockKeys(ns: string, keys: readonly string[]): Promise<void> {
+    const held = this.keys.get(ns) ?? new Set<string>();
+    const fresh = [...new Set(keys.map((key) => `lock:${contentHash(utf8(key))}`))]
+      .filter((id) => !held.has(id))
+      .sort();
+    const query = `UNWIND $ids AS id MERGE (:${L_EDGE_KEY} {id: id, ns: $ns})`;
+    for (let start = 0; start < fresh.length; start += 256) {
+      await this._run(query, { ns, ids: fresh.slice(start, start + 256) });
+    }
+    for (const id of fresh) held.add(id);
+    this.keys.set(ns, held);
+  }
+
+  /** Delete the rows lockKeys wrote, before the commit, so none is ever stored. */
+  async releaseKeys(): Promise<void> {
+    for (const [ns, held] of this.keys) {
+      await this._run(`MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k`, {
+        ns,
+        ids: [...held].sort(),
+      });
     }
   }
 
@@ -338,7 +370,9 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       const tx = session.beginTransaction();
       let result: T;
       try {
-        result = await fn(new CypherWriter(tx, this.uri, this.database));
+        const writer = new CypherWriter(tx, this.uri, this.database);
+        result = await fn(writer);
+        await writer.releaseKeys();
       } catch (exc) {
         await tx.rollback().catch(() => undefined);
         throw exc;

@@ -1193,6 +1193,11 @@ async def plan_resolution(
     for ent in facts.entities:
         etype, ename = _ops._clean_text(ent.type), _ops._clean_text(ent.name)
         keyed.append((ent, ent.id or _ids.entity_id(etype, ename), etype, ename))
+    await _ops.lock_keys(
+        runner,
+        ns,
+        (k for ent, *_ in keyed if ent.id is None for k in match_keys(ent.name, ent.aliases, ent.external_ids)),
+    )
     found = await _ops._nodes_by_id(runner, ns, L_ENTITY, _ops._dedup_list(eid for _, eid, _, _ in keyed))
     stored = set(found)
     for index, (ent, eid, _, _) in enumerate(keyed):

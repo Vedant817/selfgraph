@@ -1364,6 +1364,22 @@ async def _lock_nodes(runner: Any, ns: str, label: str, ids: list[str]) -> None:
             await runner.lock_node(ns, label, id)
 
 
+async def lock_keys(runner: Any, ns: str, keys: Iterable[str]) -> None:
+    """Hold keys until the write commits, so transactional writers that share one run one after the other.
+
+    An auto-commit store already runs one write at a time, so only a transactional store implements lock_keys.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param keys (Iterable[str]): the keys to hold.
+    @return (None): nothing.
+    """
+    lock = getattr(runner, "lock_keys", None)
+    wanted = sorted(set(keys))
+    if callable(lock) and wanted:
+        await lock(ns, wanted)
+
+
 async def upsert_entities(
     runner: Any,
     ns: str,
@@ -4745,6 +4761,7 @@ async def remove_source(
     @return (tuple[list[str], list[InsertWarning]] | None): the retired relation ids and one warning per decision, or
         None when no version of the source is current.
     """
+    await lock_keys(runner, ns, [_ids.source_node_id(source_id)])
     current = _unreplaced(await _version_nodes(runner, ns, source_id))
     if not current:
         return None

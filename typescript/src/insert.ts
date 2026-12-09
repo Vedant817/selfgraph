@@ -318,6 +318,9 @@ export class Insert {
       contradiction: judged ? "llm" : conflicts,
     };
     return this.graph.write(async (tx, ns) => {
+      if (source.replace_source && source.source_id !== null) {
+        await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
+      }
       const missing: string[] | undefined = placeholders ? [] : undefined;
       const canonical = await ops.validateFacts(tx, ns, facts, (o) => canonicalizeTypes(o, activeSchema), missing);
       const stamped = {

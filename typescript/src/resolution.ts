@@ -1313,6 +1313,11 @@ export async function planResolution(
     const ename = ops.cleanText(ent.name);
     return { ent, eid: ent.id || ids.entityId(etype, ename), etype, ename };
   });
+  await ops.lockKeys(
+    runner,
+    ns,
+    keyed.filter(({ ent }) => !ent.id).flatMap(({ ent }) => [...matchKeys(ent.name, ent.aliases, ent.external_ids)]),
+  );
   const found = await ops.nodesById(runner, ns, L_ENTITY, ops.dedupList(keyed.map((k) => k.eid)));
   const stored = new Set(found.keys());
   keyed.forEach(({ ent, eid }, index) => {
