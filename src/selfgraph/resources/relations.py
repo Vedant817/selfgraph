@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping
-from datetime import datetime
+from datetime import date
 from typing import Any
 
 from typing_extensions import Unpack
@@ -25,7 +25,7 @@ class Relations(Resource):
         *,
         id: str | None = None,
         properties: Mapping[str, JsonValue] | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         evidence: Iterable[EvidenceInput] = (),
         contradiction: ContradictionMode | None = None,
         placeholders: bool = False,
@@ -43,7 +43,7 @@ class Relations(Resource):
         @param to_entity (str): the destination entity id.
         @param id (str | None): an explicit id, else derived from the endpoints and type.
         @param properties (Mapping[str, JsonValue] | None): relation properties.
-        @param event_time (datetime | str | None): when the fact became true.
+        @param event_time (date | str | None): when the fact became true.
         @param evidence (Iterable[EvidenceInput]): evidence records supporting the relation.
         @param contradiction (ContradictionMode | None): how to handle a schema max_count conflict, or None for the
             graph's mode; warnings go to the selfgraph logger.
@@ -152,7 +152,7 @@ class Relations(Resource):
         set_properties: Mapping[str, JsonValue] | None = None,
         remove_properties: Iterable[str] = (),
         clear: Iterable[str] = (),
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         evidence: Iterable[EvidenceInput] | None = None,
         **extra: object,
     ) -> Relation:

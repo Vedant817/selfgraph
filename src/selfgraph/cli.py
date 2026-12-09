@@ -90,7 +90,7 @@ from .tiers import LADDERS, LEVELS
 __all__ = ["main", "build_parser"]
 
 _JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text"
-_ISO = "ISO 8601, no offset means UTC, or relative such as 7d"
+_ISO = "ISO 8601 such as 2021, 2021-06, or 2021-06-01T09:00, no offset means UTC, or relative such as 7d"
 _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.id, n.name LIMIT 5' --param ns=default

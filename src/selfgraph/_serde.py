@@ -20,9 +20,9 @@ from .models import (
 )
 
 _ISO_TIME = re.compile(
-    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2})"
     r"(?:[Tt ]([0-9]{2})(?::([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,9}))?)?)?)?"
-    r"(?:[ \t\n\r\f\v]*(Z|z|[+-][0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?))?"
+    r"(?:[ \t\n\r\f\v]*(Z|z|[+-][0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?))?)?)?"
 )
 L_ENTITY = "Entity"
 L_PROFILE = "Profile"
@@ -176,7 +176,14 @@ def _parse_iso(text: str) -> datetime:
         offset = timezone(sign * timedelta(hours=hours, minutes=minutes, seconds=seconds))
     micro = int(fraction[:6].ljust(6, "0")) if fraction else 0
     return datetime(
-        int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0), micro, tzinfo=offset
+        int(year),
+        int(month or 1),
+        int(day or 1),
+        int(hour or 0),
+        int(minute or 0),
+        int(second or 0),
+        micro,
+        tzinfo=offset,
     )
 
 

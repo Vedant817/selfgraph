@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from pydantic import AliasChoices, BaseModel, Field, PrivateAttr
@@ -104,9 +104,6 @@ def _lenient_event_time(value: str | None) -> datetime | None:
     text = (value or "").strip()
     if not text:
         return None
-    if len(text) == 4 and text.isascii() and text.isdigit():
-        year = int(text)
-        return datetime(year, 1, 1, tzinfo=timezone.utc) if year >= 1 else None
     try:
         return parse_time(text, "event_time", relative=False)
     except ValidationError:

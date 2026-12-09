@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable
-from datetime import datetime
+from datetime import date
 from typing import Literal, TypedDict
 
 from typing_extensions import Unpack
@@ -22,7 +22,7 @@ class _DecisionUpdate(TypedDict, total=False):
     outcome_entity: str | None
     alternative_entities: list[str]
     status: Status
-    event_time: datetime | str | None
+    event_time: date | str | None
 
 
 class Decisions(Resource):
@@ -38,7 +38,7 @@ class Decisions(Resource):
         outcome_entity: str | None = None,
         alternative_entities: Iterable[str] = (),
         status: Status = "completed",
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         **options: Unpack[_NoOptions],
     ) -> DecisionTrace:
         """Create a decision trace; fail if its id exists. Use content.upsert_facts for idempotent upserts.
@@ -53,7 +53,7 @@ class Decisions(Resource):
         @param outcome_entity (str | None): the resulting entity id.
         @param alternative_entities (Iterable[str]): entity ids that were considered and not chosen.
         @param status (Status): the decision status.
-        @param event_time (datetime | str | None): the decision's valid time.
+        @param event_time (date | str | None): the decision's valid time.
         @return (DecisionTrace): the recorded trace.
         """
         check_options(

@@ -408,8 +408,9 @@ without `=` fails naming the flag (`--prop expects KEY=VALUE`).
 **Time flags** (`--event-time`, `--as-of`, `--known-at`, `--since`, `--until`,
 `--now`, `--older-than`) take ISO 8601 text or a
 [relative time](inserting.md#relative-times) such as `7d`. No offset, or a bare
-date, means UTC. Times in output are UTC with a `Z` suffix. `insert facts
---event-time` is the default for items without their own.
+date, means UTC, and `2021` or `2021-06` is the start of that year or month.
+Times in output are UTC with a `Z` suffix. `insert facts --event-time` is the
+default for items without their own.
 
 **Updates.**
 

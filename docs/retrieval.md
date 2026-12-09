@@ -380,8 +380,9 @@ CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
 
 ## As of a point in time
 
-`as_of` reads the graph as it was valid at time T. It takes a datetime, ISO
-8601 text (no offset means UTC; CLI `--as-of`), or a
+`as_of` reads the graph as it was valid at time T. It takes a datetime (or, in
+Python, a `date` as midnight UTC), ISO 8601 text (no offset means UTC, and `2021`
+or `2021-06` is the start of that year or month; CLI `--as-of`), or a
 [relative time](inserting.md#relative-times) such as `7d`. A record's effective time is its
 `event_time` if set, else its `created_at`.
 

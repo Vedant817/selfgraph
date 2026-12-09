@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -58,7 +58,7 @@ class Insert:
         text: str,
         *,
         source_id: str | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         metadata: dict[str, JsonValue] | None = None,
         instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
         prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
@@ -136,7 +136,7 @@ class Insert:
         text: str,
         *,
         source_id: str | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         metadata: dict[str, JsonValue] | None = None,
         instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
         prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
@@ -401,7 +401,7 @@ class Insert:
         facts: Extraction | Mapping[str, Any],
         *,
         source_id: str | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         schema: Schema | Mapping[str, Any] | None = None,
         schema_mode: SchemaMode | None = None,
         resolver: EntityResolver | ResolverMode | None = None,

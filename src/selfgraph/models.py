@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime
+from datetime import date, datetime
 from types import UnionType
 from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, get_args, get_origin
 
@@ -904,12 +904,12 @@ class EntityInput(InputModel):
 def _facts_time(value: Any) -> Any:
     """Read a facts time as parse_time reads ISO 8601 text, with no relative form and the TypeScript port's errors.
 
-    @param value (Any): a datetime, ISO 8601 text, or None.
+    @param value (Any): a datetime, a date, ISO 8601 text, or None.
     @return (Any): the datetime, or None; raises ValueError for any other type or for text that is not ISO 8601.
     """
     if value is None or isinstance(value, datetime):
         return value
-    if isinstance(value, bool) or not isinstance(value, str):
+    if not isinstance(value, str | date):
         raise ValueError("Invalid input")
     from ._ops import parse_time
 

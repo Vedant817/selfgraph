@@ -1,5 +1,5 @@
 import itertools
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from helpers import cli, fresh_graph, instant, mcp_session, run
@@ -12,7 +12,29 @@ from selfgraph.cli import build_parser, main
 from selfgraph.extraction.extractor import _lenient_event_time
 
 AT = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
-REJECTED = ["0d", "00m", "-1d", "+1d", "7 d", " 7d", "7d ", "7D", "7M", "7mo", "1y", "1.5d", "7", "d", "7d\n", "٧d"]
+REJECTED = [
+    "0d",
+    "00m",
+    "-1d",
+    "+1d",
+    "7 d",
+    " 7d",
+    "7d ",
+    "7D",
+    "7M",
+    "7mo",
+    "1y",
+    "1.5d",
+    "7",
+    "d",
+    "7d\n",
+    "٧d",
+    "202",
+    "2021Z",
+    "2021-06T09",
+    "2021-13",
+    "0000",
+]
 
 
 def stepping_clock(monkeypatch):
@@ -54,6 +76,26 @@ def test_other_forms_stay_invalid_and_name_the_relative_form(text):
     assert str(exc.value) == (
         f"invalid since: {text!r} is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)"
     )
+
+
+def test_a_date_a_year_or_a_month_reads_as_midnight_utc_at_its_start():
+    assert parse_time(date(2021, 6, 1), "as_of") == datetime(2021, 6, 1, tzinfo=timezone.utc)
+    assert parse_time("2021", "as_of") == datetime(2021, 1, 1, tzinfo=timezone.utc)
+    assert parse_time("2021-06", "as_of") == datetime(2021, 6, 1, tzinfo=timezone.utc)
+    g = ann_graph()
+    rel = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=date(2021, 6, 1)))
+    assert rel.event_time == datetime(2021, 6, 1, tzinfo=timezone.utc)
+    knows = {
+        "from_entity": "person:ann",
+        "type": "KNOWS",
+        "to_entity": "company:globex",
+        "event_time": date(2021, 7, 1),
+    }
+    known = run(g.insert.facts({"relations": [knows]})).relations[0]
+    assert known.event_time == datetime(2021, 7, 1, tzinfo=timezone.utc)
+    as_ofs = ["2021", "2021-06", date(2021, 6, 1), "2021-07"]
+    seen = {as_of: {r.id for r in run(g.retrieve("Ann", as_of=as_of)).subgraph.relations} for as_of in as_ofs}
+    assert seen == {"2021": set(), "2021-06": {rel.id}, date(2021, 6, 1): {rel.id}, "2021-07": {rel.id, known.id}}
 
 
 def test_a_count_before_year_one_is_out_of_range():

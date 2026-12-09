@@ -35,6 +35,11 @@ const REJECTED = [
   "d",
   "7d\n",
   "٧d",
+  "202",
+  "2021Z",
+  "2021-06T09",
+  "2021-13",
+  "0000",
 ];
 const PEOPLE = {
   entities: [
@@ -124,6 +129,11 @@ describe("relative times", () => {
     );
   });
 
+  it("reads a year or a month as midnight UTC at its start", () => {
+    expect(parseTime("2021", "as_of")).toEqual(new Date("2021-01-01T00:00:00Z"));
+    expect(parseTime("2021-06", "as_of")).toEqual(new Date("2021-06-01T00:00:00Z"));
+  });
+
   it("rejects a count that reaches before year one", () => {
     for (const text of ["520000w", `${"9".repeat(5000)}m`]) {
       expect(() => parseTime(text, "since", AT)).toThrow(/^since is outside the representable datetime range$/);
@@ -167,6 +177,16 @@ await forEachStore("relative times", (spec: StoreSpec) => {
     expect(ids.sort()).toEqual(["company:acme", "company:globex", "person:ann"]);
     const shifted = new Date(window[0]! + 1000);
     await expect(g.diff(shifted, null, { cursor: first!, limit: 1 })).rejects.toMatchObject({ code: "invalid_cursor" });
+  });
+
+  it("reads a year or a month as_of as the start of that period", async () => {
+    const g = open();
+    await g.insert.facts(PEOPLE);
+    const rel = await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2021-06" });
+    expect(rel.event_time).toEqual(new Date("2021-06-01T00:00:00Z"));
+    const seen = async (asOf: string) => (await g.retrieve("Ann", { as_of: asOf })).subgraph.relations.map((r) => r.id);
+    expect(await seen("2021")).toEqual([]);
+    expect(await seen("2021-06")).toEqual([rel.id]);
   });
 
   it("takes event_time and as_of while facts items stay ISO 8601", async () => {
