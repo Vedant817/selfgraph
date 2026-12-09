@@ -31,6 +31,8 @@ export const HINTS = {
     "A certified relation blocks the change. Certification is a person's sign-off, so ask the user before uncertifying it. Do not uncertify it yourself to make the call pass.",
   relation_invalidated:
     "The relation was invalidated (superseded or retired). Act on its current version. Create it again only when the facts say it holds again.",
+  preference_invalidated:
+    "The preference was superseded by its opposite stance. Act on the current preference. Create it again only when the facts say it holds again.",
   merge_reverted: "The merge was already reverted. There is nothing left to undo.",
   invalid_cursor:
     "The cursor is malformed or does not match this listing. Restart the listing without a cursor, then pass its returned `next_cursor` unchanged with the same filters.",
@@ -119,6 +121,10 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "In `supersede` mode, a newer relation retired this one. The message names both ids. Nothing to fix unless the older fact still holds.",
   relation_reasserted:
     "`relations.create` recreated a relation a contradiction retired, as its next revision. Nothing to fix if the fact holds again.",
+  preference_superseded:
+    "An opposite stance on the same subject, key, and value retired a preference. The message names both ids. Nothing to fix unless the older stance still holds.",
+  preference_value_changed:
+    "A preference gave a subject's key a new value, and the preferences with other values stay current. Decide which holds; delete the older preference if the new value replaces it.",
   dropped_off_schema:
     "In strict mode, `insert.text` dropped an extracted item that breaks the schema or references a dropped one. The item was not stored; insert it as facts that match the schema if it matters.",
   entity_merged:

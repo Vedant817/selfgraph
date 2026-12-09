@@ -418,6 +418,7 @@ export class Insert {
         resolved.preferences,
         source.default_event_time,
         createdAt,
+        found,
       );
 
       const decisions = [];

@@ -150,6 +150,7 @@ _USAGE_CODES = frozenset(
         "unknown_reference",
         "relation_certified",
         "relation_invalidated",
+        "preference_invalidated",
         "merge_reverted",
         "invalid_cursor",
         "invalid_resolver_decision",
@@ -1786,7 +1787,7 @@ def build_parser() -> argparse.ArgumentParser:
     pref = sub.add_parser("preference", help="create/get/list/versions/update/delete preferences").add_subparsers(
         dest="action", required=True
     )
-    pc = pref.add_parser("create", help="create a preference; fail if its id exists")
+    pc = pref.add_parser("create", help="create a preference; fail if its id exists; retires its opposite stance")
     pc.add_argument("subject", help="subject entity id")
     pc.add_argument("key")
     pc.add_argument("value", help="value entity id (an existing entity, e.g. tool:hydradb)")

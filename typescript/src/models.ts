@@ -183,6 +183,9 @@ export interface Preference {
   event_time: Date | null;
   created_at: Date;
   is_current: boolean;
+  invalidated_at: Date | null;
+  invalidated_by: string | null;
+  invalidated_known_at: Date | null;
 }
 
 export interface DecisionStep {

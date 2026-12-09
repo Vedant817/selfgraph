@@ -2124,7 +2124,7 @@ export async function mergeEntities(
   const relations = await ops.upsertRelations(runner, ns, items, null, at, {
     via: items.map(([rel, ev]) => ev.map(() => statementsOf(resolution, rel))),
   });
-  const preferences = await ops.upsertPreferences(runner, ns, rewritten.preferences, null, at);
+  const preferences = await ops.upsertPreferences(runner, ns, rewritten.preferences, null, at, null, false);
   const decisions: DecisionTrace[] = [];
   for (const d of rewritten.decisions) {
     decisions.push(
@@ -2776,7 +2776,7 @@ export async function unmerge(
       event_time: kept.event_time,
     };
     const existed = await ops.preferenceExists(runner, ns, pidOf(back));
-    const pref = await ops.upsertPreference(runner, ns, back, null, at);
+    const pref = await ops.upsertPreference(runner, ns, back, null, at, null, false);
     preferences.push(pref);
     moved.push([rw, { ...rw, id: pref.id, rewritten: dumpPreference(back), existed, dropped: false }]);
   }

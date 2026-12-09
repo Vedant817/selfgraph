@@ -510,6 +510,9 @@ class Preference(BaseModel):
     event_time: datetime | None = None
     created_at: datetime
     is_current: bool
+    invalidated_at: datetime | None = None
+    invalidated_by: str | None = None
+    invalidated_known_at: datetime | None = None
 
 
 class DecisionStep(BaseModel):

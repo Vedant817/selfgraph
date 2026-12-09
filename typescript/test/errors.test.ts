@@ -233,6 +233,8 @@ describe("error codes", () => {
     });
     const retired = (await gs.relations.list()).items[0]!.id;
     await gs.insert.facts({ relations: [{ ...WORKS_AT, to_entity: "company:globex", event_time: "2025-01-01" }] });
+    const liked = (await gs.preferences.create("person:ada", "employer", "company:acme")).id;
+    await gs.preferences.create("person:ada", "employer", "company:acme", { stance: "disinterest" });
     await closedGraph.close();
     await closedStore.close();
     const hydradb = new HydraDBStore(CLOSED_PORT, { auth: "token" });
@@ -277,6 +279,7 @@ describe("error codes", () => {
           ],
         }),
       relation_invalidated: () => gs.relations.certify(retired, { by: "test" }),
+      preference_invalidated: () => gs.preferences.update(liked, { strength: 0.5 }),
       merge_reverted: () => g.entities.unmerge(mergeId),
       invalid_cursor: () => g.entities.list({ cursor: "bogus" }),
       invalid_resolver_decision: () =>

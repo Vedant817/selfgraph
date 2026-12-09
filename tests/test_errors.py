@@ -315,6 +315,8 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     )
     retired = run(gs.relations.list()).items[0].id
     run(gs.insert.facts({"relations": [{**WORKS_AT, "to_entity": "company:globex", "event_time": "2025-01-01"}]}))
+    liked = run(gs.preferences.create("person:ada", "employer", "company:acme")).id
+    run(gs.preferences.create("person:ada", "employer", "company:acme", stance="disinterest"))
     closed_graph = SelfGraph(store=HydraDBStore(CLOSED_PORT, auth="token"))
     run(closed_graph.close())
     closed_store = HydraDBStore(CLOSED_PORT, auth="token")
@@ -354,6 +356,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
             }
         ),
         "relation_invalidated": lambda: gs.relations.certify(retired, by="test"),
+        "preference_invalidated": lambda: gs.preferences.update(liked, strength=0.5),
         "merge_reverted": lambda: g.entities.unmerge(merge_id),
         "invalid_cursor": lambda: g.entities.list(cursor="bogus"),
         "invalid_resolver_decision": lambda: g.insert.facts(

@@ -1888,7 +1888,7 @@ async def merge_entities(
         via=[[resolution.statements(rel)] * len(ev) for rel, ev in items],
     )
     preferences = await _ops.upsert_preferences(
-        runner, ns, list(rewritten.preferences), default_event_time=None, created_at=at
+        runner, ns, list(rewritten.preferences), default_event_time=None, created_at=at, settle=False
     )
     decisions = [
         await _ops.upsert_trace(
@@ -2556,7 +2556,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         )
         pid = back.id or _ids.preference_id(back.subject_entity, back.stance, back.key, back.value_entity)
         existed = await _ops.preference_exists(runner, ns, pid)
-        pref = await _ops.upsert_preference(runner, ns, back, default_event_time=None, created_at=at)
+        pref = await _ops.upsert_preference(runner, ns, back, default_event_time=None, created_at=at, settle=False)
         preferences.append(pref)
         moved.append((rw, _moved_to(rw, pref.id, _dump(back), existed)))
 
