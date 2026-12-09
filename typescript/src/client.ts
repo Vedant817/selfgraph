@@ -279,7 +279,9 @@ export class SelfGraph {
       taskCap(tasks.seeds, maxTier),
     );
     const rerank =
-      options.rerank == null && (reranker !== null || (provider !== null && maxTier === "max"))
+      options.rerank == null &&
+      (reranker !== null ||
+        (provider !== null && rerankEmbedder !== null && taskDefault(tasks, "rerank", preset.rerank) === "embeddings"))
         ? "custom"
         : rerankTier(
             options.rerank ?? taskDefault(tasks, "rerank", rerankDefault),
