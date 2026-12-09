@@ -588,6 +588,20 @@ function suite(spec: StoreSpec) {
     expect(await ids(g)).toEqual(["language:dot-net", "language:net"]);
   });
 
+  it.each([
+    ["\uff0eNET", "NET"],
+    ["NET", "\uff0eNET"],
+  ])("keeps %s and %s apart when fuzzy", async (...names) => {
+    expect(distinctNames("\uff0eNET", "NET")).toBe(true);
+    expect(distinctNames("\u2026.NET", "NET")).toBe(false);
+    const g = open({ resolver: "fuzzy" });
+    for (const name of names) {
+      const res = await g.insert.facts({ entities: [{ type: "Language", name }] });
+      expect(res.merges).toEqual([]);
+    }
+    expect(await ids(g)).toEqual(["language:dot-net", "language:net"]);
+  });
+
   it("merges within one batch only when fuzzy", async () => {
     const batch: Extraction = {
       entities: [
