@@ -29,6 +29,8 @@ Node 20 or newer, ESM and CommonJS. SQLite, the default embedded store, uses the
 
 ## Quickstart
 
+The examples use top-level `await`, so run them as an ES module: set `"type": "module"` in `package.json` or name the file `.mts`.
+
 Start with `SelfGraph` and a store such as `SQLiteStore`, `HydraDBStore`, or `Neo4jStore`.
 Use `Schema` to define entity and relation types and `Extraction` to describe structured facts.
 Resource methods return typed results. Import the other types and helpers as you need them.
