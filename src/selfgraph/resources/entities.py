@@ -123,6 +123,11 @@ class Entities(Resource):
             cursor=cursor,
             limit=limit,
             by_id="entity",
+            scope=[
+                _ops.entity_type_key(type, canonical) if isinstance(type, str) else type,
+                _ops._clean_text(name),
+                placeholder,
+            ],
             canonical=canonical,
             placeholder=placeholder,
         )

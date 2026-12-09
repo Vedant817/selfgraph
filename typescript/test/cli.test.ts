@@ -849,8 +849,10 @@ describe("built CLI against Kuzu", () => {
     ).items.find((r) => r.invalidated_by !== null);
     expect(acme?.invalidated_by).toBe((made.out as { id: string }).id);
     const res = cli([...g, "relation", "get", acme!.id]);
-    expect(res.code).toBe(1);
-    expect(res.err).toContain(`relation ${acme!.id} was invalidated by ${acme!.invalidated_by} at `);
+    expect(res.code).toBe(2);
+    expect(res.err).toContain(
+      `error[relation_invalidated]: relation ${acme!.id} was invalidated by ${acme!.invalidated_by} at `,
+    );
     expect(res.err).toContain("; use relation versions or relation list --include-invalidated");
     const none = cli([...g, "relation", "versions", "relation:ghost"]);
     expect([none.code, none.err]).toEqual([

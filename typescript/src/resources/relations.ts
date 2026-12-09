@@ -1,5 +1,6 @@
 import { judgeContradictions } from "../contradiction.js";
 import { NotFoundError } from "../errors.js";
+import { canonicalId, normalizeRelType } from "../ids.js";
 import { pyStrip } from "../internal/py.js";
 import { now } from "../internal/time.js";
 import type {
@@ -149,9 +150,15 @@ export class Relations extends Resource {
     await this.graph.ensureReady();
     const rtype =
       typeof options.type === "string" && pyStrip(options.type)
-        ? canonicalRelationType(options.type, this.graph.schema)
+        ? normalizeRelType(canonicalRelationType(options.type, this.graph.schema))
         : options.type;
-    return this.pageById("relation", options, (store, ns, window) =>
+    const scope = [
+      canonicalId(options.from_entity ?? null),
+      rtype ?? null,
+      canonicalId(options.to_entity ?? null),
+      options.include_invalidated ?? false,
+    ];
+    return this.pageById("relation", options, scope, (store, ns, window) =>
       ops.listRelations(store, ns, {
         from_entity: options.from_entity,
         type: rtype,

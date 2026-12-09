@@ -336,7 +336,7 @@ relation.
 |------|--------|
 | `get` | `None` |
 | `versions`, `list(include_invalidated=True)` | Still return it. |
-| CLI `relation get`, MCP `get_relation` | Fail, naming the retiring relation. |
+| CLI `relation get`, MCP `get_relation` | Fail with `relation_invalidated`, naming the retiring relation. |
 
 Creating a retired relation again reasserts it as the next revision, carrying
 nothing over, with a `relation_reasserted` warning on the `selfgraph` logger.
@@ -428,14 +428,18 @@ follows the cursor for you. Pass `None` as the cursor to start.
 Cursors are opaque:
 
 - For entities, relations, preferences, and decisions, a cursor marks the last id
-  returned (keyset paging in id order). Deleting or adding items while you
-  iterate never skips or repeats one. Offset cursors from earlier releases are no
-  longer accepted.
+  returned (keyset paging in id order) and carries the listing's filters.
+  Deleting or adding items while you iterate never skips or repeats one. Offset
+  cursors from earlier releases are no longer accepted.
 - `evidence` and `merges` page by offset.
 
 An empty or malformed cursor raises `ValidationError: invalid cursor '...'`. So
 does a relation, preference, or decision list cursor whose id has another kind's
-prefix.
+prefix, and a keyset cursor passed with other filters than the listing that
+returned it, such as a `type="Person"` cursor passed to `list(type="Company")`.
+All of these carry the `invalid_cursor` code. Filters that only differ in
+spelling, such as `type="KNOWS"` and `type="knows"` or `person:ann` and
+`Person:Ann`, share a cursor.
 
 List filters are validated like writes: `decisions.list(status="zzz")` and
 `preferences.list(stance="zzz")` raise `ValidationError`.

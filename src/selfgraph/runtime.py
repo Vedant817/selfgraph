@@ -40,6 +40,7 @@ from .errors import (
     MALFORMED_USERINFO_ESCAPE,
     STORE_KUZU_HINT,
     STORE_SQLITE_HINT,
+    ExtractionError,
     NotFoundError,
     StoreError,
     ValidationError,
@@ -850,6 +851,24 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
     )
 
 
+def _keyed_llm(settings: GraphSettings) -> LLMConfig | None:
+    """Build a graph's LLM config, failing when the key variable that llm_api_key_env names is unset, empty or blank.
+
+    @param settings (GraphSettings): the resolved settings.
+    @return (LLMConfig | None): the LLM config, or None when no LLM is set.
+    """
+    llm = _build_llm(settings)
+    name = settings.llm_api_key_env
+    if llm is not None and name and not (os.environ.get(name) or "").strip():
+        raise ExtractionError(
+            f"no API key for LLM provider {llm.provider}: {name}, named by {setting_hint('llm_api_key_env')}, "
+            f"is unset, empty or blank; set {name} to the key",
+            code="llm_auth_failed",
+            field="llm_api_key_env",
+        )
+    return llm
+
+
 def check_settings(settings: GraphSettings) -> GraphSettings:
     """Validate every setting without a store or LLM call, so a bad one fails before any command runs.
 
@@ -942,7 +961,7 @@ def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> Sel
     try:
         return SelfGraph(
             store=store,
-            llm=_build_llm(settings),
+            llm=_keyed_llm(settings),
             llm_tasks=settings.llm_tasks,
             instructions=settings.instructions,
             prompts=settings.prompts,
@@ -1009,7 +1028,7 @@ async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | 
         return None
     if latest.invalidated_at is None:
         return None
-    raise NotFoundError("Relation", rid, f"{invalidated_note(latest)}; {hint}")
+    raise ValidationError(f"{invalidated_note(latest)}; {hint}", code="relation_invalidated")
 
 
 def code_roots(paths: list[str] | None, tool: str = "index_code", allow_remote: bool = False) -> list[str]:

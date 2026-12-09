@@ -302,8 +302,9 @@ def test_reads_and_updates_of_a_retired_relation_name_who_retired_it(capsys):
     insert(g, works_at("globex", 2023), contradiction="supersede")
     assert run(g.relations.get(ACME)) is None
     why = f"relation {ACME} was invalidated by {GLOBEX} at 2023-01-01T00:00:00Z; use relation versions"
-    with pytest.raises(NotFoundError, match=re.escape(why)):
+    with pytest.raises(ValidationError, match=re.escape(why)) as retired:
         cli(g, ["relation", "get", ACME], capsys)
+    assert retired.value.code == "relation_invalidated"
     expected = f"relation {ACME} was invalidated by {GLOBEX} at 2023-01-01T00:00:00Z; create it again"
     with pytest.raises(ValidationError, match=re.escape(expected)):
         run(g.relations.update(ACME, set_properties={"x": 1}))
@@ -315,8 +316,9 @@ def test_reads_and_updates_of_a_retired_relation_name_who_retired_it(capsys):
         run(g.preferences.versions("preference:ghost"))
     with mcp_session("contra-get", schema=SPEC, contradiction="supersede") as srv:
         run(srv.insert_facts({"entities": PEOPLE, "relations": [works_at("acme", 2020), works_at("globex", 2023)]}))
-        with pytest.raises(NotFoundError, match=re.escape(f"relation {ACME} was invalidated by {GLOBEX}")):
+        with pytest.raises(ValidationError, match=re.escape(f"relation {ACME} was invalidated by {GLOBEX}")) as mcp:
             run(srv.get_relation(ACME))
+        assert mcp.value.code == "relation_invalidated"
         assert run(srv.get_relation("relation:ghost")) is None
         for versions, ghost in (
             (srv.relation_versions, "relation:ghost"),

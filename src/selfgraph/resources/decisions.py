@@ -7,6 +7,7 @@ from typing import Literal, TypedDict
 from typing_extensions import Unpack
 
 from .. import _ops
+from ..ids import _canonical_id
 from ..models import DecisionTrace, DeleteResult, Page, Status, _NoOptions, check_options
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
@@ -105,7 +106,13 @@ class Decisions(Resource):
         """
         check_options("decisions.list", options, ["actor_entity", "status", "cursor", "limit"])
         return await self._page(
-            _ops.list_traces, actor_entity=actor_entity, status=status, cursor=cursor, limit=limit, by_id="decision"
+            _ops.list_traces,
+            actor_entity=actor_entity,
+            status=status,
+            cursor=cursor,
+            limit=limit,
+            by_id="decision",
+            scope=[_canonical_id(actor_entity), status],
         )
 
     def iterate(

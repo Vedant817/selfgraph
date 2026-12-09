@@ -644,7 +644,7 @@ _SURFACE_HINTS = (
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model")
+        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env")
     ),
 )
 _MCP_HINTS = (
