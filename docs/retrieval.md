@@ -10,7 +10,7 @@ print(result.context)
 
 | Field | Holds |
 |-------|-------|
-| `reason` | `None` (`null` in TypeScript) when context is present; otherwise `empty_graph`, `no_seeds_matched`, or `no_visible_context`. |
+| `reason` | `None` (`null` in TypeScript) when any record reached the context, whatever the format; otherwise `empty_graph`, `no_seeds_matched`, or `no_visible_context`. |
 | `query`, `strategy` | The query and strategy used. |
 | `seeds` | The seed entities as `{id, score, entity}`, best first. |
 | `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. |
