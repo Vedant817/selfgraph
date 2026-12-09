@@ -42,10 +42,10 @@ Then restart the agent. Install adds the MCP server and a short block that tells
 
 ```bash
 pip install selfgraph            # Neo4j, Memgraph, and HydraDB
-pip install "selfgraph[all]"     # plus LLM extraction, Kuzu, FalkorDB, spaCy, tiktoken, MCP, OpenTelemetry, and code parsing
+pip install "selfgraph[kuzu,llm]" # plus embedded Kuzu and LLM extraction
 ```
 
-Every extra is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
+Every extra, `all` included, is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
 
 ## Quickstart
 
