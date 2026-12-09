@@ -122,10 +122,22 @@ walked like any entity, and stays in `subgraph` with `placeholder: true`.
 
 Passage line endings are normalized while retaining line layout. Embedded line
 separators in graph records become visible `\n` text so a stored field cannot
-start a new header. Terminal control characters and bidirectional formatting
-controls are displayed as `\uNNNN` escapes, preventing cursor commands or text
-direction overrides from disguising a header in raw CLI output. Tabs and normal
-Unicode text remain readable.
+start a new header. Terminal control characters and every format or default
+ignorable character in the pinned Unicode 15.0 tables, such as bidirectional
+controls, zero-width spaces and joiners, invisible operators (U+2061 to U+2064),
+the BOM, Hangul fillers, and tag characters, are displayed as `\uNNNN` escapes.
+This prevents cursor commands, text direction overrides, or invisible text from
+disguising a header or hiding content in raw CLI output. An emoji presentation
+selector (U+FE0E or U+FE0F) stays raw only right after an emoji, or as U+FE0F in
+a keycap such as 1️⃣ (a digit, `#`, or `*`, then U+FE0F and U+20E3), so ❤️ and
+1️⃣ remain readable; every other variation selector, and any second selector in
+a row, is escaped. A zero-width joiner stays raw between two emoji, so sequences
+such as 👨‍👩‍👧 remain readable. These kept characters can still carry a little
+data: choosing U+FE0E or U+FE0F after each emoji in a run, or a joiner or none
+between each pair, encodes one bit per emoji. A joiner anywhere else is
+escaped, including the joiner and non-joiner inside ordinary Persian and Indic
+words, so `می‌خواهم` shows as `می\u200cخواهم`. Tabs and normal Unicode text
+remain readable. Flag emoji built from tag characters show as escapes.
 
 This rendering applies only to `context`. Stored text, retrieval matching,
 structured `subgraph` values, IDs, and certification state are unchanged. It is

@@ -104,6 +104,9 @@ still applies. An id without a non-empty prefix and slug is rejected.
 
 A derived entity id slugs both the type and name:
 
+- format characters dropped from the name, such as zero-width spaces, the BOM,
+  and the Mongolian free variation selectors U+180B to U+180F, so `Alice` with
+  an invisible character inside still gets `person:alice`;
 - the type lowercased and stripped, then NFC-normalized, since lowercasing `İ`
   gives `i` and a combining dot that can land out of order;
 - the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,

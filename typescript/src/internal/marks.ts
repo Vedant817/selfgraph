@@ -32,7 +32,7 @@ export const MARK_RANGES = [
 ].join(" ");
 
 export const FORMAT_RANGES = [
-  "ad 600-605 61c 6dd 70f 890-891 8e2 180e 200b-200f 202a-202e 2060-2064 2066-206f feff fff9-fffb 110bd 110cd",
+  "ad 600-605 61c 6dd 70f 890-891 8e2 180b-180f 200b-200f 202a-202e 2060-2064 2066-206f feff fff9-fffb 110bd 110cd",
   "13430-1343f 1bca0-1bca3 1d173-1d17a e0001 e0020-e007f",
 ].join(" ");
 
