@@ -43,6 +43,7 @@ from .errors import (
     surface_hint,
 )
 from .extraction.chunking import CHUNKINGS
+from .llm.base import summarize_error
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
@@ -622,7 +623,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command; watch holds the seconds between polls.
-    @return (AsyncIterator[str]): one line per source each sync added, updated, or removed.
+    @return (AsyncIterator[str]): one line per source each sync added, updated, removed, or failed.
     """
     folder = Path(args.directory)
     globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
@@ -632,7 +633,15 @@ async def _watch(graph, args) -> AsyncIterator[str]:
         changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
         gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
         if seen is None or changed or gone:
-            for source in (await _sync_files(graph, args, folder, found, changed)).sources:
+            try:
+                result = await _sync_files(graph, args, folder, found, changed)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("selfgraph").warning("sync failed: %s", summarize_error(exc))
+                await asyncio.sleep(args.watch)
+                continue
+            if seen is not None and any(source.status == "failed" for source in result.sources):
+                found = seen | found
+            for source in result.sources:
                 if source.status != "unchanged":
                     yield _changed_line(source.status, source.source_id, source.source_diff)
         seen = found

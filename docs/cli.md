@@ -255,7 +255,11 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
   size every `SECONDS` and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
   source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
-  and runs until interrupted.
+  and runs until interrupted. A source that fails prints `failed notes/a.md` and
+  its `source_failed` warning, and is synced again when its file changes; a file
+  deleted in that poll is retired at the next one. A sync that fails as a whole
+  logs `selfgraph: sync failed: ...` on stderr and is tried again at the next
+  poll.
 - A `DIR` that is not a directory, or a `SECONDS` that is not a positive number,
   fails with exit code 2.
 

@@ -30,6 +30,7 @@ import {
 import { log, setLogger } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
+import { summarizeError } from "./llm/index.js";
 import { runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
@@ -550,18 +551,27 @@ function changedLine(status: string, name: string, diff: SourceDiff | null): str
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
  * @param o (SyncFlags): the sync command's flags; watch holds the seconds between polls, or true for 2.
- * @return (AsyncGenerator<string>): one line per source each sync added, updated, or removed.
+ * @return (AsyncGenerator<string>): one line per source each sync added, updated, removed, or failed.
  */
 export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlags): AsyncGenerator<string> {
   const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
   const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    const found = scanFolder(folder, globs);
+    let found = scanFolder(folder, globs);
     const changed = new Set([...found].filter(([path, stamp]) => seen?.get(path) !== stamp).map(([path]) => path));
     const gone = seen !== null && o.removeMissing === true && [...seen.keys()].some((path) => !found.has(path));
     if (seen === null || changed.size || gone) {
-      for (const source of (await syncCliFiles(graph, folder, o, found.keys(), changed)).sources) {
+      let result: SyncResult;
+      try {
+        result = await syncCliFiles(graph, folder, o, found.keys(), changed);
+      } catch (exc) {
+        log(`sync failed: ${summarizeError(exc)}`);
+        await sleep(seconds * 1000);
+        continue;
+      }
+      if (seen !== null && result.sources.some((s) => s.status === "failed")) found = new Map([...seen, ...found]);
+      for (const source of result.sources) {
         if (source.status !== "unchanged") yield changedLine(source.status, source.source_id, source.source_diff);
       }
     }

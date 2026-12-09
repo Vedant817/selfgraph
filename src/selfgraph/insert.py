@@ -15,6 +15,7 @@ from .errors import ExtractionError, SelfGraphError, ValidationError
 from .extraction.chunking import Chunking, require_chunking
 from .extraction.extractor import LLMExtractor
 from .ids import _require_str, _unstorable, content_hash, source_version_id, type_name
+from .llm.base import summarize_error
 from .models import (
     Extraction,
     ExtractionInstructions,
@@ -214,7 +215,8 @@ class Insert:
         A source whose only current version already has this exact text is unchanged and costs no extraction and no
         write, unless a chunk of that version failed extraction and marked it incomplete. Any other source goes through
         insert.text with replace_source. With remove_missing, every other source in the namespace is retired as
-        replace_source would retire it (invalidated_at set, nothing deleted).
+        replace_source would retire it (invalidated_at set, nothing deleted). A source that raises is reported as failed
+        with a source_failed warning, the rest still run, and remove_missing then retires nothing.
 
         Args:
             sources: each source id with its full text; None leaves that source as it is.
@@ -266,18 +268,24 @@ class Insert:
             if current == [version] and not (stored or {}).get("incomplete"):
                 synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                 continue
-            result = await self.text(
-                text,
-                source_id=source_id,
-                instructions=instructions,
-                prompts=prompts,
-                schema=schema,
-                schema_mode=schema_mode,
-                resolver=resolver,
-                contradiction=contradiction,
-                replace_source=True,
-                chunking=chunking,
-            )
+            try:
+                result = await self.text(
+                    text,
+                    source_id=source_id,
+                    instructions=instructions,
+                    prompts=prompts,
+                    schema=schema,
+                    schema_mode=schema_mode,
+                    resolver=resolver,
+                    contradiction=contradiction,
+                    replace_source=True,
+                    chunking=chunking,
+                )
+            except Exception as exc:  # noqa: BLE001
+                synced.append(SyncedSource(source_id=source_id, status="failed"))
+                message = f"{source_id} failed: {summarize_error(exc)}"
+                warnings.append(InsertWarning(code="source_failed", message=message, source_id=source_id))
+                continue
             status = "updated" if current else "added"
             synced.append(
                 SyncedSource(
@@ -289,7 +297,7 @@ class Insert:
                 )
             )
             warnings.extend(result.warnings)
-        if remove_missing:
+        if remove_missing and not any(s.status == "failed" for s in synced):
             for source_id in await _ops.source_ids(await self._c._reader(), ns):
                 if source_id in sources:
                     continue

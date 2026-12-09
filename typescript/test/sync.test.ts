@@ -154,6 +154,29 @@ function suite(spec: StoreSpec): void {
     expect(statuses(await g.insert.sync(sources))).toEqual({ "notes.md": "unchanged" });
   });
 
+  it("reports a failing source and still syncs the rest", async () => {
+    const counter = countingExtractor();
+    const extractor: Extractor = {
+      extract: async (document) => {
+        if (document.text.includes("BOOM")) throw new Error("provider 500");
+        return counter.extract(document);
+      },
+    };
+    const g = open({ extractor });
+    const old = (await g.insert.sync({ "old.md": "olga KNOWS oleg" })).sources[0]!.result!.relations[0]!.id;
+    const sources = { "a.md": "ann KNOWS bob", "b.md": "BOOM", "c.md": "cid LIKES tea" };
+    const result = await g.insert.sync(sources, { remove_missing: true });
+    expect(statuses(result)).toEqual({ "a.md": "added", "b.md": "failed", "c.md": "added" });
+    const failed = result.sources[1]!;
+    expect([failed.source_version, failed.source_diff, failed.result]).toEqual([null, null, null]);
+    expect(result.warnings.map((w) => [w.code, w.source_id, w.message])).toEqual([
+      ["source_failed", "b.md", "b.md failed: ExtractionError: extraction failed: provider 500"],
+    ]);
+    expect((await g.relations.get(old))!.is_current).toBe(true);
+    const again = await g.insert.sync({ "a.md": "ann KNOWS bob", "c.md": "cid LIKES tea" }, { remove_missing: true });
+    expect(statuses(again)).toEqual({ "a.md": "unchanged", "c.md": "unchanged", "old.md": "removed" });
+  });
+
   it("rejects bad sources before any write", async () => {
     const counter = countingExtractor();
     const g = open({ extractor: counter });

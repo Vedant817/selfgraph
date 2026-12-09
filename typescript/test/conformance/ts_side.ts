@@ -2852,6 +2852,30 @@ async function syncedFolder(graph: SelfGraph): Promise<object> {
 }
 
 /**
+ * Sync three sources where the middle one fails to extract, with remove_missing, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<object>): each source's id and status, and each warning's code, source, and message.
+ */
+async function failedSync(graph: SelfGraph): Promise<object> {
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_failsync`,
+    extractor: {
+      extract: async (document) => {
+        if (document.text.includes("BOOM")) throw new Error("provider 500");
+        return { entities: [{ type: "Person", name: document.text }] };
+      },
+    },
+  });
+  await g.insert.sync({ "old.md": "Olga" });
+  const result = await g.insert.sync({ "a.md": "Ann", "b.md": "BOOM", "c.md": "Cid" }, { remove_missing: true });
+  return {
+    sources: result.sources.map((s) => [s.source_id, s.status]),
+    warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
+  };
+}
+
+/**
  * Call MCP tools with text, boolean, and null arguments the servers must reject before running the tool.
  *
  * @return (Promise<object[]>): the error text, code, and field each call reports, or "accepted".
@@ -3563,6 +3587,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.mcp_arguments = await mcpArgumentErrors();
   out.mcp_insert_reply = mcpInsertReply();
   out.synced_folder = await syncedFolder(graph);
+  out.failed_sync = await failedSync(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];
   for (const bad of [{ crm: "" }, { crm: " \t" }]) {
