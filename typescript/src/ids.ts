@@ -20,6 +20,7 @@ const ID_PREFIXES = [
   "evidence",
   "entitymerge",
   "tombstone",
+  "entityembedding",
 ] as const;
 
 export const RESERVED_ID_PREFIXES: ReadonlySet<string> = new Set(ID_PREFIXES);
@@ -425,6 +426,27 @@ export function entityMergeId(survivorId: string, absorbedId: string): string {
  */
 export function tombstoneId(kind: string, targetId: string, deletedAt: string): string {
   return tagged("tombstone", hashParts(kind, targetId, deletedAt));
+}
+
+/**
+ * The id of the node that stores an entity's embedding vector.
+ *
+ * @param entityId (string): the entity id.
+ * @return (string): the embedding node id.
+ */
+export function embeddingId(entityId: string): string {
+  return tagged("entityembedding", entityId);
+}
+
+/**
+ * A digest of the embedder model and the embedded text, so a stored vector is reused only for both unchanged.
+ *
+ * @param model (string | null): the embedder's model name, or null when it names none.
+ * @param text (string): the embedded text.
+ * @return (string): the digest.
+ */
+export function embeddingKey(model: string | null, text: string): string {
+  return hashParts(model, text);
 }
 
 /**

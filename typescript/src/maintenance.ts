@@ -615,7 +615,7 @@ export async function renameEntityType(
     merges.map((m) => [m.id as string, { ...m, survivor_id: swap(m.survivor_id as string) }]),
   );
   await runner.deleteNodes(ns, L_PROFILE, profiles);
-  await runner.deleteNodes(ns, L_ENTITY, eids);
+  await ops.deleteEntityNodes(runner, ns, eids);
   return result;
 }
 

@@ -9,7 +9,15 @@ import {
   validateContextFormat,
 } from "./context.js";
 import { NotFoundError, ValidationError } from "./errors.js";
-import { canonicalEntityId, contentHash, normalizeRelType, normalizeText, profileId, wordRuns } from "./ids.js";
+import {
+  canonicalEntityId,
+  contentHash,
+  embeddingKey,
+  normalizeRelType,
+  normalizeText,
+  profileId,
+  wordRuns,
+} from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { loads } from "./internal/json.js";
 import { comparePy, cpLen, NON_ASCII, pyFloatRepr, pyRepr, pyStrip } from "./internal/py.js";
@@ -671,8 +679,8 @@ async function embed(embedder: Embedder, texts: string[]): Promise<number[][]> {
 /**
  * Rank every entity by the embedder's similarity between its text and the query, best first.
  *
- * An entity's vector is kept in memory on the graph and reused while its text is unchanged, so each entity is
- * embedded once per process.
+ * An entity's vector is stored in the graph and kept in memory, keyed by the embedder model and the entity's text,
+ * so an entity is embedded again only when either changes.
  *
  * @param graph (GraphAccess): the graph, with an embedder.
  * @param store (GraphPrimitives): the graph reader.
@@ -696,17 +704,22 @@ async function embeddingSeeds(
   const { embeddings: cache } = graph.tiers;
   const embedder = graph.tiers.embedder!;
   const [target] = await embed(embedder, [query]);
-  const key = (eid: string): string => JSON.stringify([ns, eid]);
+  const model = typeof embedder.model === "string" ? embedder.model : null;
+  const cacheKey = (eid: string): string => JSON.stringify([ns, eid]);
   let best: Array<[Entity, number]> = [];
   const terms = new Set([...tokens(query), ...shortTokens(query)]);
   for await (const page of entityPages(store, ns, asOf, valid, keep, terms)) {
     const texts = new Map(page.map((e) => [e.id, entityText(e)]));
+    const keys = new Map(page.map((e) => [e.id, embeddingKey(model, texts.get(e.id)!)]));
     const found = new Map<string, number[]>();
-    for (const e of page) {
-      const kept = cache.get(key(e.id));
-      if (kept !== undefined && kept[0] === texts.get(e.id)) found.set(e.id, kept[1]);
+    const missing = new Map<string, string>();
+    for (const [eid, key] of keys) {
+      const kept = cache.get(cacheKey(eid));
+      if (kept !== undefined && kept[0] === key) found.set(eid, kept[1]);
+      else missing.set(eid, key);
     }
-    const stale = page.map((e) => e.id).filter((eid) => !found.has(eid));
+    for (const [eid, vector] of await ops.storedEmbeddings(store, ns, missing, target!.length)) found.set(eid, vector);
+    const stale = [...missing.keys()].filter((eid) => !found.has(eid));
     for (let start = 0; start < stale.length; start += EMBED_BATCH) {
       const chunk = stale.slice(start, start + EMBED_BATCH);
       const vectors = await embed(
@@ -722,8 +735,9 @@ async function embeddingSeeds(
       const score = cosine(target!, found.get(e.id)!);
       if (score > 0) scored.push([e, score]);
     }
-    if (cache.size + stale.length > EMBED_CACHE) cache.clear();
-    for (const eid of stale) cache.set(key(eid), [texts.get(eid)!, found.get(eid)!]);
+    await ops.storeEmbeddings(store, ns, new Map(stale.map((eid) => [eid, [keys.get(eid)!, found.get(eid)!]])));
+    if (cache.size + missing.size > EMBED_CACHE) cache.clear();
+    for (const [eid, key] of missing) cache.set(cacheKey(eid), [key, found.get(eid)!]);
     best = bestSeeds([...best, ...(await live(store, ns, scored, asOf))], k);
   }
   return best;

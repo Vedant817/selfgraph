@@ -456,6 +456,7 @@ export function buildEmbedder(model: EmbedderArg): Embedder {
   const config = checkLlmConfig(typeof model === "string" ? modelShorthand(model) : (model as LLMConfig));
   const embedding = new Lazy(() => resolveModel(config, () => undefined, true));
   return {
+    model: config.model,
     async embed(texts: string[]): Promise<number[][]> {
       const { embedMany } = await loadOptional<{
         embedMany: (options: Record<string, unknown>) => Promise<{ embeddings: number[][] }>;

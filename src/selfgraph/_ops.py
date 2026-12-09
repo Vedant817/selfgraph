@@ -14,6 +14,7 @@ from . import ids as _ids
 from ._serde import (
     ABOUT_DROPPED,
     EDGE_TYPES,
+    L_EMBEDDING,
     L_ENTITY,
     L_EVIDENCE,
     L_MERGE,
@@ -57,7 +58,7 @@ from ._serde import (
     to_iso,
 )
 from ._unicode import ALNUM_CLASS, casefold, lower
-from .errors import ConflictError, NotFoundError, TransientError, ValidationError
+from .errors import ConflictError, NotFoundError, StoreError, TransientError, ValidationError
 from .ids import _has_control, _has_surrogate, type_name
 from .models import (
     DecisionStep,
@@ -749,6 +750,56 @@ async def _nodes_by_id(runner: Any, ns: str, label: str, ids: list[str]) -> dict
 
 
 DIRECT = ""
+
+
+async def stored_embeddings(runner: Any, ns: str, keys: Mapping[str, str], size: int) -> dict[str, list[float]]:
+    """Read the stored vectors of entities whose embedded text and model are unchanged and whose length matches.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param keys (Mapping[str, str]): entity id to the embedding key of its current text.
+    @param size (int): the query vector's length.
+    @return (dict[str, list[float]]): entity id to its stored vector, for the entities that have a usable one.
+    """
+    rows = await _nodes_by_id(runner, ns, L_EMBEDDING, [_ids.embedding_id(eid) for eid in keys])
+    found = {eid: rows.get(_ids.embedding_id(eid), {}) for eid in keys}
+    return {
+        eid: list(row["vector"])
+        for eid, row in found.items()
+        if row.get("key") == keys[eid] and isinstance(row.get("vector"), list) and len(row["vector"]) == size
+    }
+
+
+async def store_embeddings(runner: Any, ns: str, vectors: Mapping[str, tuple[str, list[float]]]) -> None:
+    """Store entity vectors with their embedding keys; a store that refuses the write keeps none of them.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param vectors (Mapping[str, tuple[str, list[float]]]): entity id to its embedding key and vector.
+    @return (None): nothing.
+    """
+    ids = {eid: _ids.embedding_id(eid) for eid in vectors}
+    rows = [
+        (ids[eid], {"id": ids[eid], "entity_id": eid, "key": key, "vector": [float(x) for x in vector]})
+        for eid, (key, vector) in vectors.items()
+    ]
+    try:
+        for batch in _batches(rows):
+            await runner.upsert_nodes(ns, L_EMBEDDING, batch)
+    except StoreError:
+        return
+
+
+async def delete_entity_nodes(runner: Any, ns: str, eids: list[str]) -> None:
+    """Delete entity nodes and their stored embedding vectors.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): entity ids.
+    @return (None): nothing.
+    """
+    await runner.delete_nodes(ns, L_EMBEDDING, [_ids.embedding_id(eid) for eid in eids])
+    await runner.delete_nodes(ns, L_ENTITY, eids)
 
 
 def evidence_via(props: dict[str, Any]) -> list[str]:
@@ -2136,7 +2187,7 @@ async def delete_entities(
     for batch in _batches([n["id"] for n in evidence]):
         await runner.delete_nodes(ns, L_EVIDENCE, batch)
     for batch in _batches(eids):
-        await runner.delete_nodes(ns, L_ENTITY, batch)
+        await delete_entity_nodes(runner, ns, batch)
     for batch in _batches([n["id"] for n in entries]):
         await runner.delete_nodes(ns, L_MERGE_ENTRY, batch)
     for batch in _batches(merges):

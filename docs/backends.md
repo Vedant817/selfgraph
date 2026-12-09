@@ -224,8 +224,9 @@ backends.
   while a raw transaction is open.
 
 Every SelfGraph node carries a kind label: `Entity`, `Profile`, `DecisionTrace`,
-`DecisionStep`, `Source`, `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, or
-`EntityMergeEntry` (one source or rewrite of a merge record, so a record stays small when a merge repeats).
+`DecisionStep`, `Source`, `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`,
+`EntityMergeEntry` (one source or rewrite of a merge record, so a record stays small when a merge repeats),
+`Tombstone` (the record of one entity or relation delete), or `EntityEmbedding` (an entity's stored embedding vector, written only by `seeds="embeddings"`).
 The entity type is the `type` property. Neo4j, Memgraph, and FalkorDB also add it
 as a second label. HydraDB adds it only when HydraDB accepts it as a label, that is
 when it uses ASCII letters, digits, `_`, `.`, or `-`.

@@ -178,9 +178,10 @@ script, with their combining marks), digits, spaces, `_`, `-`, and `.`. These
 are reserved in any case and raise `ValidationError`:
 
 - entity types `Entity`, `Profile`, `DecisionTrace`, `DecisionStep`, `Source`,
-  `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, and `EntityMergeEntry`;
+  `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, `EntityMergeEntry`,
+  `Tombstone`, and `EntityEmbedding`;
 - entity id prefixes `relation:`, `preference:`, `decision:`, `decisionstep:`, `profile:`,
-  `source:`, `sv:`, `evidence:`, and `entitymerge:`.
+  `source:`, `sv:`, `evidence:`, `entitymerge:`, `tombstone:`, and `entityembedding:`.
 
 ### Updating and deleting
 
