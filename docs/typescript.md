@@ -114,8 +114,10 @@ Python:
   `extraction: "spacy"` is accepted and runs as `"regex"`, and `graph.tiers.extraction`
   reads `"regex"` wherever Python reads `"spacy"` (the balanced level, for one).
 - Token counting uses js-tiktoken once `loadTokenizer()` has loaded it. It
-  returns `{ countTokens, chunkText }`. `setTokenizer(encoder)` uses your encoder,
-  or `null` for the character estimate. `chunkMarkdown` uses the same tokenizer,
+  returns `{ countTokens, chunkText, exact }`. Without js-tiktoken, `exact` is
+  `false`, counts and chunks use the character estimate and differ from Python
+  with tiktoken, and the first load logs one warning. `setTokenizer(encoder)`
+  uses your encoder, or `null` for the character estimate. `chunkMarkdown` uses the same tokenizer,
   and a `tokens` chunk has no `section` key where Python's `Chunk.section` is `None`.
 
 **Lifecycle.**

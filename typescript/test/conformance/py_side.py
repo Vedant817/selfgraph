@@ -4556,6 +4556,10 @@ async def context_boundary(graph):
     for format in ("prompt", "compact", "markdown", "json"):
         alternate = await g.retrieve("Ann Acme", budget_tokens=4000, numbered=4, context_format=format)
         rendered[format] = to_jsonable([alternate.context, alternate.context_records, alternate.evidence])
+        for budget in (1, 60):
+            tight = await g.retrieve("Ann Acme", budget_tokens=budget, numbered=True, context_format=format)
+            fitted = [tight.context, tight.context_records, tight.evidence, tight.reason]
+            rendered[f"{format}_{budget}"] = to_jsonable(fitted)
     custom = await g.retrieve("Ann Acme", context_format=lambda data: ",".join(data.records[1].labels))
     return {
         "context": result.context,

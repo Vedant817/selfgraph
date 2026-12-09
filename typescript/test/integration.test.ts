@@ -1623,7 +1623,11 @@ function suite(spec: StoreSpec) {
       extract: async () => ({ entities: [{ type: "Person", name: "Ann" }], relations: [] }),
     };
     const counter = (countTokens: (text: string) => number): void => {
-      vi.spyOn(chunking, "loadTokenizer").mockResolvedValue({ countTokens, chunkText: chunking.chunkText });
+      vi.spyOn(chunking, "loadTokenizer").mockResolvedValue({
+        countTokens,
+        chunkText: chunking.chunkText,
+        exact: true,
+      });
     };
     afterEach(() => vi.restoreAllMocks());
 

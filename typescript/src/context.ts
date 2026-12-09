@@ -52,3 +52,26 @@ export function renderContext(format: ContextFormat | ContextRenderer, data: Con
     }
   }
 }
+
+/** Render admitted context, keeping the longest prefix of records whose built-in rendering fits the budget. @param format (ContextFormat | ContextRenderer): chosen renderer. @param data (ContextData): subgraph and admitted records. @param prompt (string): cached budgeted prompt text. @param budget (number): the token budget. @param countTokens ((text: string) => number): the token counter. @return ([string, ContextRecord[]]): the rendered context and the records it holds. */
+export function fitContext(
+  format: ContextFormat | ContextRenderer,
+  data: ContextData,
+  prompt: string,
+  budget: number,
+  countTokens: (text: string) => number,
+): [string, ContextRecord[]] {
+  const { records } = data;
+  const render = (m: number): string =>
+    renderContext(format, { subgraph: data.subgraph, records: records.slice(0, m) }, prompt);
+  const text = render(records.length);
+  if (format === "prompt" || typeof format === "function" || countTokens(text) <= budget) return [text, records];
+  let lo = 0;
+  let hi = records.length - 1;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi + 1) / 2);
+    if (countTokens(render(mid)) <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return [render(lo), records.slice(0, lo)];
+}
