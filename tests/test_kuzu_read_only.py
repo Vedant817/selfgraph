@@ -151,7 +151,7 @@ def test_two_stores_on_a_file_another_process_reads_both_open_read_only():
         assert "Ann -[WORKS_AT]-> Acme" in context
 
 
-@pytest.mark.skipif(not KUZU, reason="the default store is Kuzu")
+@pytest.mark.skipif(not KUZU, reason="read_only is Kuzu's")
 def test_the_default_kuzu_file_is_one_per_project_and_opens_read_only_for_a_read_only_server(monkeypatch, tmp_path):
     home = tmp_path / "home"
     app = home / "work" / "app"
@@ -172,11 +172,11 @@ def test_the_default_kuzu_file_is_one_per_project_and_opens_read_only_for_a_read
     assert other != expected and Path(other).name.startswith("other-")
     assert default_in(home) == str(home / ".selfgraph" / "default.kuzu")
     monkeypatch.chdir(app / "src")
-    fresh = runtime._build_store(GraphSettings(read_only=True))
-    joined = runtime._build_store(GraphSettings(read_only=True))
+    fresh = runtime._build_store(GraphSettings(store="kuzu", read_only=True))
+    joined = runtime._build_store(GraphSettings(store="kuzu", read_only=True))
     assert (fresh._read_only, joined._read_only, os.path.exists(expected)) == (False, False, True)
     run(joined.close())
     run(fresh.close())
-    store = runtime._build_store(GraphSettings(read_only="1"))
+    store = runtime._build_store(GraphSettings(store="kuzu", read_only="1"))
     assert store._read_only is True
     run(store.close())

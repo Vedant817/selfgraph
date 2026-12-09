@@ -3,7 +3,7 @@ import json
 import pytest
 from helpers import WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
 
-from selfgraph import ValidationError, relation_id
+from selfgraph import SelfGraph, SQLiteStore, ValidationError, relation_id
 from selfgraph._serde import (
     L_CHUNK,
     L_ENTITY,
@@ -15,6 +15,7 @@ from selfgraph._serde import (
     L_TOMBSTONE,
     LABELS,
 )
+from selfgraph.cli import main
 from selfgraph.runtime import to_jsonable
 
 ANN_ACME = relation_id("person:ann", "WORKS_AT", "company:acme")
@@ -26,8 +27,8 @@ def _graph():
     return fresh_graph("snapshot", schema=WORKS_AT_SPEC, contradiction="supersede")
 
 
-def _filled():
-    g = _graph()
+def _filled(g=None):
+    g = g or _graph()
     facts = {"entities": ENTITIES, "relations": [works_at("acme", 2020)]}
     run(g.insert.text("Ann works at Acme since 2020.", source_id="cv", facts=facts))
     more = [{"type": "Company", "name": "Globex"}, {"type": "Person", "name": "Annie"}]
@@ -158,3 +159,66 @@ def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(ca
 
     with pytest.raises(ValidationError, match="^the following arguments are required: --yes$"):
         build_parser().parse_args(["drop-namespace"])
+
+
+def test_migrate_copies_a_kuzu_graph_with_its_history_into_a_new_sqlite_file(capsys, monkeypatch, tmp_path):
+    from selfgraph import KuzuStore
+
+    pytest.importorskip("kuzu")
+    kuzu, target = str(tmp_path / "graph.kuzu"), str(tmp_path / "graph.sqlite")
+    spec = {"schema": WORKS_AT_SPEC, "contradiction": "supersede"}
+    g, held = _filled(SelfGraph(store=KuzuStore(kuzu), namespace="team", **spec))
+    before = _view(g, held)
+    other = SelfGraph(store=KuzuStore(kuzu), namespace="other")
+    run(other.insert.facts({"entities": ENTITIES}))
+    run(other.close())
+    run(g.close())
+    assert main(["migrate", "--from", kuzu, "--to", target]) == 0
+    copied = json.loads(capsys.readouterr().out)
+    assert (copied["from"], copied["to"]) == (kuzu, target)
+    assert [(n["namespace"], n["edges"]) for n in copied["namespaces"]] == [("other", 0), ("team", 4)]
+    back = SelfGraph(store=SQLiteStore(target), namespace="team", **spec)
+    assert _view(back, held) == before
+    run(back.close())
+    assert main(["migrate", "--from", kuzu, "--to", target]) == 2
+    err = capsys.readouterr().err
+    assert f"cannot migrate into {target!r}: it already holds data" in err and "field: to" in err
+    monkeypatch.setenv("SELFGRAPH_URI", kuzu)
+    assert main(["--uri", kuzu, "migrate", "--from", kuzu, "--to", str(tmp_path / "again.sqlite")]) == 0
+    assert json.loads(capsys.readouterr().out)["to"] == str(tmp_path / "again.sqlite")
+    missing = str(tmp_path / "none.kuzu")
+    fresh = str(tmp_path / "fresh.sqlite")
+    assert main(["migrate", "--from", missing, "--to", fresh]) == 2
+    assert f"there is no Kuzu graph at {missing!r}" in capsys.readouterr().err
+    assert not (tmp_path / "fresh.sqlite").exists()
+
+
+def test_migrate_into_an_empty_sqlite_file_leaves_it_empty_when_the_copy_fails(capsys, monkeypatch, tmp_path):
+    from selfgraph import KuzuStore
+
+    pytest.importorskip("kuzu")
+    kuzu, target = str(tmp_path / "graph.kuzu"), str(tmp_path / "graph.sqlite")
+    for ns in ("one", "two"):
+        g = SelfGraph(store=KuzuStore(kuzu), namespace=ns)
+        run(g.insert.facts({"entities": ENTITIES}))
+        run(g.close())
+    ready = SelfGraph(store=SQLiteStore(target))
+    run(ready.initialize())
+    run(ready.close())
+    real = SelfGraph.import_snapshot
+
+    async def fail_on_two(self, rows):
+        if self.namespace == "two":
+            raise RuntimeError("disk full")
+        return await real(self, rows)
+
+    monkeypatch.setattr(SelfGraph, "import_snapshot", fail_on_two)
+    assert main(["migrate", "--from", kuzu, "--to", target]) == 1
+    assert "RuntimeError: disk full" in capsys.readouterr().err
+    monkeypatch.undo()
+    empty = SelfGraph(store=SQLiteStore(target))
+    assert run(empty.namespaces()) == []
+    run(empty.close())
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("graph.sqlite")) == ["graph.sqlite"]
+    assert main(["migrate", "--from", kuzu, "--to", target]) == 0
+    assert [n["namespace"] for n in json.loads(capsys.readouterr().out)["namespaces"]] == ["one", "two"]

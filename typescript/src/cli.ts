@@ -1,4 +1,14 @@
-import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,6 +81,7 @@ import {
   checkSettings,
   currentRelation,
   DEFAULT_SETTINGS,
+  defaultStorePath,
   type FolderScan,
   type GraphSettings,
   globPattern,
@@ -94,6 +105,8 @@ import {
 import { CONTRADICTION_MODES, type ContradictionMode, SCHEMA_MODES, type Schema } from "./schema.js";
 import { generateSchemaTypes } from "./schemaCodegen.js";
 import { parseAuth } from "./stores/bolt.js";
+import { databasePath, KuzuStore } from "./stores/kuzu.js";
+import { SQLiteStore } from "./stores/sqlite.js";
 import { fromTables } from "./tables.js";
 import { LEVELS, RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { didYouMean, parseInterval, parseTime, suggestKey } from "./validate.js";
@@ -110,6 +123,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
   "unknown_key",
   "credential_in_project",
   "invalid_setting",
+  "store_migration_required",
   "llm_required",
   "embedder_required",
   "schema_required",
@@ -560,6 +574,72 @@ async function emit(cmd: { optsWithGlobals(): GlobalOptions }, call: (graph: Sel
   } finally {
     await graph.close();
   }
+}
+
+/**
+ * Delete a SQLite file and its WAL sidecars, skipping any that are missing.
+ *
+ * @param path (string): the database file.
+ * @param suffixes (string[]): the suffixes to delete, the main file being "".
+ */
+function removeSqlite(path: string, suffixes = ["", "-wal", "-shm"]): void {
+  for (const suffix of suffixes) {
+    if (existsSync(path + suffix)) unlinkSync(path + suffix);
+  }
+}
+
+/**
+ * Copy every namespace of a Kuzu file, history included, into an empty SQLite file through snapshots.
+ *
+ * @param from (string | undefined): the Kuzu file, default this project's.
+ * @param to (string | undefined): the SQLite file, default this project's.
+ * @return (Promise<Record<string, unknown>>): the two paths and the nodes and edges written per namespace.
+ */
+async function migrateKuzu(from: string | undefined, to: string | undefined): Promise<Record<string, unknown>> {
+  const source = databasePath(from || defaultStorePath());
+  const target = databasePath(to || defaultStorePath("sqlite"));
+  if (!existsSync(source)) {
+    throw new ValidationError(`there is no Kuzu graph at ${pyRepr(source)}; pass --from with its path`, {
+      field: "from",
+    });
+  }
+  if (existsSync(target)) {
+    const existing = new SelfGraph(new SQLiteStore(target));
+    try {
+      if ((await existing.namespaces()).length) {
+        throw new ValidationError(
+          `cannot migrate into ${pyRepr(target)}: it already holds data; pass --to with a new file`,
+          { field: "to" },
+        );
+      }
+    } finally {
+      await existing.close();
+    }
+  }
+  const work = `${target}.migrating`;
+  removeSqlite(work);
+  const sqlite = new SelfGraph(new SQLiteStore(work));
+  const copied: Record<string, unknown>[] = [];
+  try {
+    const kuzu = new SelfGraph(new KuzuStore(source));
+    try {
+      for (const info of await kuzu.namespaces()) {
+        const rows = await new SelfGraph(kuzu.store, { namespace: info.namespace }).exportSnapshot();
+        const into = new SelfGraph(sqlite.store, { namespace: info.namespace });
+        copied.push({ namespace: info.namespace, ...(await into.importSnapshot(rows)) });
+      }
+    } finally {
+      await kuzu.close();
+    }
+  } catch (exc) {
+    await sqlite.close();
+    removeSqlite(work);
+    throw exc;
+  }
+  await sqlite.close();
+  removeSqlite(target, ["-wal", "-shm"]);
+  renameSync(work, target);
+  return { from: source, to: target, namespaces: copied };
 }
 
 /**
@@ -1374,7 +1454,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .addOption(
       new Option(
         "--store <store>",
-        "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, or sqlite (default $SELFGRAPH_STORE, else embedded kuzu, or hydradb with --uri)",
+        "backend: hydradb, neo4j, cypher, memgraph, falkordb, kuzu, or sqlite (default $SELFGRAPH_STORE, else embedded sqlite, or hydradb with --uri)",
       )
         .choices(STORES)
         .argParser(choiceArg("--store", STORES)),
@@ -1428,7 +1508,7 @@ export function buildParser(): Command<[], GlobalOptions> {
         .argParser(choiceArg("--max-tier", LEVELS)),
     )
     .hook("preAction", (_program, action) => {
-      checkedSettings.set(action, checkSettings(settingsOf(action)));
+      if (action.name() !== "migrate") checkedSettings.set(action, checkSettings(settingsOf(action)));
     });
 
   program
@@ -1686,6 +1766,14 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("delete everything the active namespace stores, history, tombstones, and schema included")
     .requiredOption("--yes", "confirm the drop, which cannot be undone")
     .action((_o, cmd) => emit(cmd, async (g) => ({ namespace: g.namespace, ...(await g.dropNamespace()) })));
+  program
+    .command("migrate")
+    .description(
+      "copy every namespace of a Kuzu graph file, history included, into a new SQLite file; ignores the store settings",
+    )
+    .option("--from <path>", "the Kuzu file (default: this project's)")
+    .option("--to <path>", "the SQLite file, new or empty (default: this project's)")
+    .action(async (o) => writeOut(`${dumps(await migrateKuzu(o.from, o.to))}\n`));
   program
     .command("check-answerable <question...>")
     .description("judge whether the graph holds what a question asks about; words join into one")

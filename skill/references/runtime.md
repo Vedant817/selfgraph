@@ -1,6 +1,7 @@
 # Runtime and surfaces
 
-Choose a store for its deployment. Kuzu is embedded and takes a local path.
+Choose a store for its deployment. SQLite, the default, is embedded, takes a local path, and needs no extra
+(TypeScript needs Node 22.13 or later). Kuzu is opt-in: install the `kuzu` extra and pass `--store kuzu`.
 HydraDB takes a server URI and credentials. Use HydraDB 0.5.0 or newer; an older release raises
 `unsupported_store_version` at connect. For the local server address and token setup, see
 [Run HydraDB locally](https://github.com/hydra-db/selfgraph/blob/main/docs/quickstart.md#run-hydradb-locally).

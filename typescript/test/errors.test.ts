@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -36,7 +36,7 @@ import { Lazy } from "../src/internal/lazy.js";
 import { buildLlmClient } from "../src/llm/index.js";
 import { callTool, configure, TOOLS } from "../src/mcp.js";
 import { parseOrThrow } from "../src/models.js";
-import { checkSettings, settingsFromEnv } from "../src/runtime.js";
+import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
 import { kuzuError } from "../src/stores/kuzu.js";
 import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVersion } from "./helpers.js";
@@ -317,6 +317,20 @@ describe("error codes", () => {
           await new SelfGraph(new KuzuStore(path)).entities.list();
         } finally {
           await release();
+        }
+      },
+      store_migration_required: () => {
+        const home = join(lockDir, "left");
+        vi.stubEnv("HOME", home);
+        vi.stubEnv("USERPROFILE", home);
+        const cwd = vi.spyOn(process, "cwd").mockReturnValue(home);
+        try {
+          mkdirSync(join(home, ".selfgraph"), { recursive: true });
+          writeFileSync(defaultStorePath(), "");
+          return buildStore(DEFAULT_SETTINGS);
+        } finally {
+          cwd.mockRestore();
+          vi.unstubAllEnvs();
         }
       },
       store_auth_failed: () => mapError(noToken, "Neo.ClientError.Security.Unauthorized", ""),

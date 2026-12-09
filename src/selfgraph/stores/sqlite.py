@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
+from functools import partial
 from typing import Any
 
 from ..errors import StoreError, TransientError, mask_uri, split_scheme
@@ -69,6 +72,20 @@ def _where_equals(alias: str, equals: dict | None, where: list[str], params: lis
             params += [_path(key), value]
 
 
+def _connect(path: str) -> sqlite3.Connection:
+    """Open the store's one connection, on the worker thread that runs all its statements.
+
+    @param path (str): the database file, or ":memory:".
+    @return (sqlite3.Connection): the connection, in WAL mode for a file.
+    """
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    if path != ":memory:":
+        conn.execute("PRAGMA journal_mode = WAL")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def _order(alias: str, column: str, order_by: str) -> str:
     """The ORDER BY term for an id column or a document property, nulls last as Cypher sorts them.
 
@@ -99,18 +116,44 @@ class SQLiteStore(AutoCommitStore):
                 field="uri",
             )
         path = os.path.expanduser(path) or ":memory:"
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-sqlite")
         try:
             if path != ":memory:":
                 path = os.path.abspath(path)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-            self._conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            if path != ":memory:":
-                self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn = self._worker.submit(_connect, path).result()
         except (OSError, sqlite3.Error) as exc:
+            self._worker.shutdown(wait=False)
             raise StoreError(f"could not open SQLite database {path!r}", code="store_unreachable") from exc
-        self._conn.row_factory = sqlite3.Row
         self.path = path
+
+    async def _off(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run SQLite work on this store's one worker thread, so a long write never blocks the event loop.
+
+        @param fn (Callable[..., Any]): the synchronous work.
+        @param args (Any): its arguments.
+        @return (Any): its result.
+        """
+        self._require_open()
+        return await asyncio.get_running_loop().run_in_executor(self._worker, partial(fn, *args))
+
+    async def _settle(self, fn: Callable[..., Any], *args: Any, undo: Callable[[], Any] | None = None) -> Any:
+        """Run SQLite work on the worker so a cancel cannot drop it, undoing it if a cancel came after it returned True.
+
+        @param fn (Callable[..., Any]): the synchronous work.
+        @param args (Any): its arguments.
+        @param undo (Callable[[], Any] | None): work that reverses fn, run when a cancel arrives after fn returned True.
+        @return (Any): its result.
+        """
+        self._require_open()
+        work = asyncio.get_running_loop().run_in_executor(self._worker, partial(fn, *args))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            if undo is not None and work.exception() is None and work.result() is True:
+                await self._settle(undo)
+            raise
 
     def _execute(self, sql: str, params: list[Any] | tuple = ()) -> sqlite3.Cursor:
         """Run one statement, turning a SQLite failure into a StoreError.
@@ -133,11 +176,37 @@ class SQLiteStore(AutoCommitStore):
                 ) from None
             raise StoreError(f"SQLite statement failed: {exc}") from None
 
-    def _rows(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
+    def _fetch(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
         return [dict(row) for row in self._execute(sql, params).fetchall()]
 
+    async def _rows(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
+        return await self._off(self._fetch, sql, params)
+
+    async def _write(self, sql: str, params: list[Any] | tuple = ()) -> int:
+        return await self._off(lambda: self._execute(sql, params).rowcount)
+
     def _has(self, ns: str, label: str, id: str) -> bool:
-        return bool(self._rows("SELECT 1 AS x FROM nodes WHERE ns = ? AND id = ? AND label = ?", (ns, id, label)))
+        return bool(self._fetch("SELECT 1 AS x FROM nodes WHERE ns = ? AND id = ? AND label = ?", (ns, id, label)))
+
+    def _begin(self) -> bool:
+        """Open a SQLite transaction unless one is already open, which the caller then joins.
+
+        @return (bool): True when this call opened it.
+        """
+        self._require_open()
+        if self._conn.in_transaction:
+            return False
+        self._sqlite(self._conn.execute, "BEGIN IMMEDIATE")
+        return True
+
+    def _end(self, commit: bool) -> None:
+        """Commit or roll back the open transaction unless the store was closed meanwhile.
+
+        @param commit (bool): True to commit, False to roll back.
+        @return (None): nothing.
+        """
+        if not self._closed:
+            self._sqlite(self._conn.commit if commit else self._conn.rollback)
 
     @contextmanager
     def _atomic(self) -> Iterator[None]:
@@ -145,19 +214,15 @@ class SQLiteStore(AutoCommitStore):
 
         @return (Iterator[None]): a context that commits on clean exit and rolls back on error.
         """
-        self._require_open()
-        if self._conn.in_transaction:
-            yield
-            return
-        self._sqlite(self._conn.execute, "BEGIN IMMEDIATE")
+        began = self._begin()
         try:
             yield
         except BaseException:
-            if not self._closed:
-                self._sqlite(self._conn.rollback)
+            if began:
+                self._end(False)
             raise
-        if not self._closed:
-            self._sqlite(self._conn.commit)
+        if began:
+            self._end(True)
 
     @asynccontextmanager
     async def transaction(self):
@@ -166,29 +231,42 @@ class SQLiteStore(AutoCommitStore):
         @return (AsyncIterator[SQLiteStore]): this store, committed on clean exit and rolled back on error.
         """
         async with super().transaction():
-            with self._atomic():
+            began = await self._settle(self._begin, undo=partial(self._end, False))
+            try:
                 yield self
+            except BaseException:
+                if began:
+                    await self._settle(self._end, False)
+                raise
+            if began:
+                await self._settle(self._end, True)
 
     async def run_cypher(
         self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: Any
     ) -> CypherResult:
         raise StoreError(_NO_CYPHER, code="unsupported_read")
 
-    async def initialize(self) -> None:
+    def _create_schema(self) -> None:
         with self._atomic():
             for stmt in _SCHEMA:
                 self._execute(stmt)
 
+    async def initialize(self) -> None:
+        await self._off(self._create_schema)
+
     async def close(self) -> None:
         if not self._closed:
+            await self._off(self._conn.close)
             self._closed = True
-            self._conn.close()
+            self._worker.shutdown(wait=False)
 
     async def get_node(self, ns: str, label: str, id: str) -> dict | None:
-        return first_doc(self._rows(f"{_NODES} FROM nodes n WHERE ns = ? AND id = ? AND label = ?", (ns, id, label)))
+        return first_doc(
+            await self._rows(f"{_NODES} FROM nodes n WHERE ns = ? AND id = ? AND label = ?", (ns, id, label))
+        )
 
     async def node_exists(self, ns: str, label: str, id: str) -> bool:
-        return self._has(ns, label, id)
+        return await self._off(self._has, ns, label, id)
 
     async def nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]:
         """Return which of the given ids exist as nodes with this label.
@@ -203,7 +281,8 @@ class SQLiteStore(AutoCommitStore):
         for i in range(0, len(ids), _BATCH):
             batch = ids[i : i + _BATCH]
             sql = f"SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN ({_marks(batch)})"
-            found.update(r["id"] for r in self._rows(sql, [ns, label, *batch]))
+            rows = await self._rows(sql, [ns, label, *batch])
+            found.update(r["id"] for r in rows)
         return found
 
     async def upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None:
@@ -224,13 +303,17 @@ class SQLiteStore(AutoCommitStore):
             quote_label(extra_label)
         for _, props in rows:
             require_keys(props)
-        with self._atomic():
-            for id, props in rows:
-                self._execute(
-                    "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
-                    (ns, id, label, _jv(props)),
-                )
+
+        def write() -> None:
+            with self._atomic():
+                for id, props in rows:
+                    self._execute(
+                        "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
+                        (ns, id, label, _jv(props)),
+                    )
+
+        await self._off(write)
 
     async def create_edges(
         self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]
@@ -245,6 +328,9 @@ class SQLiteStore(AutoCommitStore):
         """
         for *_, props in rows:
             require_keys(props)
+        await self._off(self._write_edges, ns, from_label, to_label, rows)
+
+    def _write_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None:
         with self._atomic():
             for type, from_id, to_id, props in rows:
                 if not self._has(ns, from_label, from_id) or not self._has(ns, to_label, to_id):
@@ -310,7 +396,7 @@ class SQLiteStore(AutoCommitStore):
             where.append("n.id > ?")
             params.append(id_gt)
         sql = f"{_NODES} FROM nodes n WHERE {' AND '.join(where)} ORDER BY {_order('n', 'id', order_by)}, n.id"
-        return docs(self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)]))
+        return docs(await self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)]))
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
@@ -318,7 +404,7 @@ class SQLiteStore(AutoCommitStore):
         @param label (str): node label.
         @return (dict[str, int]): the count per namespace that holds any.
         """
-        rows = self._rows("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", (label,))
+        rows = await self._rows("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", (label,))
         return {r["ns"]: r["n"] for r in rows}
 
     async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
@@ -330,7 +416,7 @@ class SQLiteStore(AutoCommitStore):
         @return (dict[str, int]): the count per namespace that holds any.
         """
         current = " AND r.is_current = 1" if current_only else ""
-        rows = self._rows(
+        rows = await self._rows(
             f"SELECT r.ns AS ns, count(*) AS n FROM {_JOIN} WHERE a.label = ? AND b.label = ?{current} GROUP BY r.ns",
             (from_label, to_label),
         )
@@ -340,15 +426,18 @@ class SQLiteStore(AutoCommitStore):
         await self.delete_nodes(ns, label, [id])
 
     async def delete_nodes(self, ns: str, label: str, ids: list[str]) -> None:
-        with self._atomic():
-            for i in range(0, len(ids), _BATCH):
-                batch = ids[i : i + _BATCH]
-                marks = _marks(batch)
-                self._execute(
-                    f"DELETE FROM edges WHERE ns = ? AND (from_id IN ({marks}) OR to_id IN ({marks}))",
-                    [ns, *batch, *batch],
-                )
-                self._execute(f"DELETE FROM nodes WHERE ns = ? AND id IN ({marks})", [ns, *batch])
+        def delete() -> None:
+            with self._atomic():
+                for i in range(0, len(ids), _BATCH):
+                    batch = ids[i : i + _BATCH]
+                    marks = _marks(batch)
+                    self._execute(
+                        f"DELETE FROM edges WHERE ns = ? AND (from_id IN ({marks}) OR to_id IN ({marks}))",
+                        [ns, *batch, *batch],
+                    )
+                    self._execute(f"DELETE FROM nodes WHERE ns = ? AND id IN ({marks})", [ns, *batch])
+
+        await self._off(delete)
 
     async def delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int:
         """Delete the nodes of a label matching exact property values, with their edges.
@@ -361,7 +450,7 @@ class SQLiteStore(AutoCommitStore):
         where = ["n.ns = ?", "n.label = ?"]
         params: list[Any] = [ns, label]
         _where_equals("n", equals, where, params)
-        ids = [r["id"] for r in self._rows(f"SELECT n.id AS id FROM nodes n WHERE {' AND '.join(where)}", params)]
+        ids = [r["id"] for r in await self._rows(f"SELECT n.id AS id FROM nodes n WHERE {' AND '.join(where)}", params)]
         await self.delete_nodes(ns, label, ids)
         return len(ids)
 
@@ -379,7 +468,7 @@ class SQLiteStore(AutoCommitStore):
         @param props (dict): edge properties.
         @return (bool): whether both endpoints existed.
         """
-        if not self._has(ns, from_label, from_id) or not self._has(ns, to_label, to_id):
+        if not await self._off(lambda: self._has(ns, from_label, from_id) and self._has(ns, to_label, to_id)):
             return False
         await self.create_edges(ns, from_label, to_label, [(type, from_id, to_id, props)])
         return True
@@ -391,7 +480,9 @@ class SQLiteStore(AutoCommitStore):
         @param id (str): edge id.
         @return (dict | None): the edge, or None when no version is current.
         """
-        rows = self._rows(f"{_EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? AND r.is_current = 1 LIMIT 1", (ns, id))
+        rows = await self._rows(
+            f"{_EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? AND r.is_current = 1 LIMIT 1", (ns, id)
+        )
         return edge_row(rows[0]) if rows else None
 
     async def list_edge_versions(self, ns: str, id: str) -> list[dict]:
@@ -401,7 +492,9 @@ class SQLiteStore(AutoCommitStore):
         @param id (str): edge id.
         @return (list[dict]): the versions.
         """
-        rows = self._rows(f"{_EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? ORDER BY r.revision, r.seq", (ns, id))
+        rows = await self._rows(
+            f"{_EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? ORDER BY r.revision, r.seq", (ns, id)
+        )
         return [edge_row(r) for r in rows]
 
     async def update_current_edge(self, ns: str, id: str, props: dict) -> None:
@@ -422,10 +515,10 @@ class SQLiteStore(AutoCommitStore):
                 sets.append(f"{field} = ?")
                 params.append(value)
         sql = f"UPDATE edges SET {', '.join(sets)} WHERE ns = ? AND sid = ? AND is_current = 1"
-        self._execute(sql, [*params, ns, id])
+        await self._write(sql, [*params, ns, id])
 
     async def delete_edges(self, ns: str, id: str) -> int:
-        return self._execute("DELETE FROM edges WHERE ns = ? AND sid = ?", (ns, id)).rowcount
+        return await self._write("DELETE FROM edges WHERE ns = ? AND sid = ?", (ns, id))
 
     async def match_edges(
         self,
@@ -484,7 +577,8 @@ class SQLiteStore(AutoCommitStore):
         _where_equals("r", equals, where, params)
         ob = {"id": "r.sid, r.revision", "revision": "r.revision"}.get(order_by) or _order("r", "sid", order_by)
         sql = f"{_EDGES} FROM {_JOIN} WHERE {' AND '.join(where)} ORDER BY {ob}, r.from_id, r.to_id, r.etype, r.seq"
-        return [edge_row(r) for r in self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)])]
+        rows = await self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)])
+        return [edge_row(r) for r in rows]
 
     async def child_nodes(
         self,
@@ -507,7 +601,7 @@ class SQLiteStore(AutoCommitStore):
         @return (list[dict]): the child node properties.
         """
         order = "" if order_by is None else f" ORDER BY {_order('n', 'id', order_by)}"
-        rows = self._rows(
+        rows = await self._rows(
             f"{_NODES} FROM edges r JOIN nodes n ON n.ns = r.ns AND n.id = r.to_id "
             f"WHERE r.ns = ? AND r.from_id = ? AND r.etype = ? AND n.label = ?{order}",
             (ns, parent_id, edge_type, child_label),
@@ -515,4 +609,6 @@ class SQLiteStore(AutoCommitStore):
         return docs(rows)
 
     async def delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None:
-        self._execute("DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", (ns, type, id, id))
+        await self._write(
+            "DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", (ns, type, id, id)
+        )

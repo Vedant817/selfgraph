@@ -818,13 +818,13 @@ const FILE_STORES: readonly string[] = ["kuzu", "sqlite"];
 export const STORES: readonly string[] = [...Object.keys(SERVER_STORES), ...FILE_STORES];
 
 /**
- * The store name the settings resolve to: the named store, else hydradb with a URI, else kuzu.
+ * The store name the settings resolve to: the named store, else hydradb with a URI, else sqlite.
  *
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string): the lowercase store name.
  */
 export function storeKind(settings: GraphSettings): string {
-  return (settings.store || (settings.uri ? "hydradb" : "kuzu")).toLowerCase();
+  return (settings.store || (settings.uri ? "hydradb" : "sqlite")).toLowerCase();
 }
 
 /**
@@ -879,7 +879,7 @@ function requireStoreUri(kind: string, uri: string | null): void {
  * @param kind (string): the embedded store, kuzu or sqlite, which names the file extension.
  * @return (string): ~/.selfgraph/projects/<folder name>-<hash of its path>.<kind>, or ~/.selfgraph/default.<kind> when the project is the home folder or the filesystem root.
  */
-function defaultStorePath(kind = "kuzu"): string {
+export function defaultStorePath(kind = "kuzu"): string {
   const top = existsSync(homedir()) ? realPath(homedir()) : resolve(homedir());
   const here = realPath(process.cwd());
   let root = here;
@@ -891,7 +891,7 @@ function defaultStorePath(kind = "kuzu"): string {
 }
 
 /**
- * Construct the store the settings name without connecting; unnamed, a URI means HydraDB and no URI an embedded Kuzu file for this project under ~/.selfgraph.
+ * Construct the store the settings name without connecting; unnamed, a URI means HydraDB and no URI an embedded SQLite file for this project under ~/.selfgraph.
  *
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (GraphStore): the store.
@@ -905,7 +905,18 @@ export function buildStore(settings: GraphSettings): GraphStore {
       ? new KuzuStore(path, { read_only: true })
       : new KuzuStore(path);
   }
-  if (kind === "sqlite") return new SQLiteStore(settings.uri || defaultStorePath(kind));
+  if (kind === "sqlite") {
+    const path = settings.uri || defaultStorePath(kind);
+    const kuzu = defaultStorePath();
+    if (!settings.store && !existsSync(path) && existsSync(kuzu)) {
+      throw new StoreError(
+        `no store is set, so SelfGraph now uses SQLite at ${pyRepr(path)}, but this project's graph is in the Kuzu ` +
+          `file ${pyRepr(kuzu)}; run selfgraph migrate to copy it into SQLite, or ${STORE_KUZU_HINT}`,
+        { code: "store_migration_required", field: "store" },
+      );
+    }
+    return new SQLiteStore(path);
+  }
   const server = SERVER_STORES[kind];
   if (server === undefined) throw unknownStore(settings);
   requireStoreUri(kind, settings.uri);

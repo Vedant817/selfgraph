@@ -215,12 +215,11 @@ def test_unexpected_cli_errors_are_coded_and_mask_credentials(capsys, monkeypatc
 
 
 def test_init_prints_the_inferred_store(capsys, monkeypatch, tmp_path):
-    pytest.importorskip("kuzu")
     for var in ("SELFGRAPH_STORE", "SELFGRAPH_URI", "SELFGRAPH_NAMESPACE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     assert main(["init"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"ok": True, "store": "kuzu", "namespace": "default"}
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "store": "sqlite", "namespace": "default"}
 
 
 def test_closed_stdout_pipe_exits_141(capsys, tmp_path):
@@ -301,6 +300,38 @@ def test_sqlite_is_a_store_name_with_a_per_project_default_file(capsys, monkeypa
     assert json.loads(capsys.readouterr().out)["id"] == "person:ann"
     assert main(["query", "MATCH (n) RETURN n"]) == 1
     assert "error[unsupported_read]: the sqlite store cannot run Cypher" in capsys.readouterr().err
+
+
+def test_no_store_means_sqlite_and_refuses_while_only_the_project_kuzu_file_exists(capsys, monkeypatch, tmp_path):
+    from selfgraph import SQLiteStore, runtime
+
+    pytest.importorskip("kuzu")
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(app)
+    kuzu, sqlite = runtime._default_store_path(), runtime._default_store_path("sqlite")
+    assert runtime.store_kind(runtime.GraphSettings()) == "sqlite"
+    assert main(["--store", "kuzu", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(
+        f"error[store_migration_required]: no store is set, so SelfGraph now uses SQLite at {sqlite!r}, but this "
+        f"project's graph is in the Kuzu file {kuzu!r}; run selfgraph migrate to copy it into SQLite, or pass "
+        "--store kuzu (or SELFGRAPH_STORE=kuzu)\n"
+    )
+    assert "field: store" in err and not os.path.exists(sqlite)
+    assert main(["migrate"]) == 0
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == "person:ann"
+    store = runtime._build_store(runtime.GraphSettings())
+    assert isinstance(store, SQLiteStore) and store.path == sqlite
+    run(store.close())
 
 
 def test_global_flags_after_the_subcommand(capsys, tmp_path):

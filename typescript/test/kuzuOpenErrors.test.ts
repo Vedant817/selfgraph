@@ -101,7 +101,7 @@ describe("kuzu open failures", () => {
     }
   });
 
-  it("defaults to one Kuzu file per project, read-only for a read-only server once it exists", async () => {
+  it("keeps one Kuzu file per project, read-only for a read-only server once it exists", async () => {
     const home = join(root, "home");
     const app = join(home, "work", "app");
     mkdirSync(join(app, ".git"), { recursive: true });
@@ -112,7 +112,10 @@ describe("kuzu open failures", () => {
     const cwd = vi.spyOn(process, "cwd");
     const storePath = (folder: string, read_only: boolean | string | null = null) => {
       cwd.mockReturnValue(folder);
-      return buildStore({ ...DEFAULT_SETTINGS, read_only }) as unknown as { path: string; options: object };
+      return buildStore({ ...DEFAULT_SETTINGS, store: "kuzu", read_only }) as unknown as {
+        path: string;
+        options: object;
+      };
     };
     try {
       const digest = createHash("sha256").update(realpathSync(app)).digest("hex").slice(0, 12);

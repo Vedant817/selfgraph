@@ -15,11 +15,12 @@ selfgraph --store kuzu --uri graph.kuzu entity list --type Company
 selfgraph --version
 ```
 
-With no `--store` and no `--uri`, it uses embedded Kuzu at
-[one file per project](backends.md#from-settings), which needs `pip install "selfgraph[kuzu]"`. For
-TypeScript it needs `npm install kuzu`, or with npx,
-`npx -p @hydradb/selfgraph -p kuzu selfgraph`. Run any command with `--help`
-for its arguments.
+With no `--store` and no `--uri`, it uses embedded SQLite at
+[one file per project](backends.md#from-settings), which needs no extra package
+(TypeScript needs Node 22.13 or later). A project with a graph from an earlier
+release in its default Kuzu file fails with `store_migration_required` until you
+run `selfgraph migrate` or pass `--store kuzu` ([switching from Kuzu](backends.md#switching-from-kuzu)).
+Run any command with `--help` for its arguments.
 
 `selfgraph schema from-tables FILE` drafts a SelfGraph schema JSON mapping
 from a JSON list of table metadata. Use `-` for stdin. Each table has `name`,
@@ -42,7 +43,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 
 | Flag | Meaning |
 |------|---------|
-| `--store` | `hydradb`, `neo4j`, `cypher`, `memgraph`, `falkordb`, `postgres` (read-only Postgres tables, see [Backends](backends.md#postgres-tables-read-only)), `kuzu`, or `sqlite` ([SQLite](backends.md#sqlite)). Default: embedded `kuzu` at [one file per project](backends.md#from-settings), or `hydradb` when `--uri` is given. So a Kuzu path needs `--store kuzu --uri graph.kuzu`. |
+| `--store` | `hydradb`, `neo4j`, `cypher`, `memgraph`, `falkordb`, `postgres` (read-only Postgres tables, see [Backends](backends.md#postgres-tables-read-only)), `kuzu`, or `sqlite` ([SQLite](backends.md#sqlite)). Default: embedded `sqlite` at [one file per project](backends.md#from-settings), or `hydradb` when `--uri` is given. So a Kuzu path needs `--store kuzu --uri graph.kuzu`. |
 | `--uri` | Bolt URI for the Bolt stores. File path for `kuzu` and `sqlite`, default one per project. `host:port` or a `redis://`, `rediss://`, `falkor://`, or `falkors://` URL for `falkordb` ([details](backends.md#from-settings)). A `postgresql://` URI with the login for `postgres`. |
 | `--auth` | `user:password`, or a bare token with user `neo4j`. For `falkordb`, `user:password` or a bare password for the default user; it wins over credentials in the URI. |
 | `--database` | Bolt: database name (default: the server default). FalkorDB: graph name (default `selfgraph`). Postgres: the pg_hydradb graph name, required. |
@@ -104,6 +105,7 @@ settings from the environment are ignored silently.
 | `export snapshot [FILE]` | Writes every stored row of the namespace, history and timestamps included, as JSONL to `FILE` or to stdout ([Snapshot backup and restore](retrieval.md#snapshot-backup-and-restore)). With `FILE`, it prints the file and the node and edge counts. |
 | `import snapshot FILE` | Restores a snapshot from `FILE`, or `-` for stdin, into the active namespace, which must hold no data, and prints the node and edge counts. |
 | `drop-namespace --yes` | Deletes everything the active namespace stores, history, tombstones, and stored schema included, and prints the namespace and the nodes deleted ([Dropping a namespace](retrieval.md#dropping-a-namespace)). `--yes` is required. |
+| `migrate [--from KUZU] [--to SQLITE]` | Copies every namespace of a Kuzu file into a new SQLite file through [snapshots](retrieval.md#snapshot-backup-and-restore), history and timestamps included, and prints both paths and the node and edge counts of each namespace. The defaults are this project's [Kuzu and SQLite files](backends.md#from-settings), and it ignores the store flags and `SELFGRAPH_*` store settings, so name the files with `--from` and `--to`. It refuses a target that already holds data. It copies into a `.migrating` file beside the target and renames it over the target only when the copy succeeds, so a failed copy leaves the target as it was. The Kuzu file is left as it was. |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `check-citations ANSWER_FILE --evidence FILE` | Checks the `[n]` citations in an answer file, or `-` for stdin, against the JSON `retrieve --numbered` printed, and prints the report ([citing the context](retrieval.md#citing-the-context)). It opens no store, and exits 1 when the report is not `ok`. |

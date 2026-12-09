@@ -108,6 +108,7 @@ __all__ = [
     "cypher_names",
     "checked_cypher",
     "namespace_listing",
+    "migrate_kuzu",
 ]
 
 _log = logging.getLogger("selfgraph")
@@ -441,12 +442,12 @@ def present(**fields: Any) -> dict[str, Any]:
 
 
 def store_kind(settings: GraphSettings) -> str:
-    """The store name the settings resolve to: the named store, else hydradb with a URI, else kuzu.
+    """The store name the settings resolve to: the named store, else hydradb with a URI, else sqlite.
 
     @param settings (GraphSettings): the resolved store configuration.
     @return (str): the lowercase store name.
     """
-    return (settings.store or ("hydradb" if settings.uri else "kuzu")).lower()
+    return (settings.store or ("hydradb" if settings.uri else "sqlite")).lower()
 
 
 def ignored_settings(settings: GraphSettings) -> list[str]:
@@ -609,22 +610,21 @@ def _build_store(settings: GraphSettings) -> GraphStore:
         from .stores.kuzu import KuzuStore, _open_here
 
         path = os.path.expanduser(settings.uri or _default_store_path())
-        try:
-            if _switch(settings.read_only) and os.path.exists(path) and not _open_here(path):
-                return KuzuStore(path, read_only=True)
-            return KuzuStore(path)
-        except StoreError as exc:
-            if settings.store or exc.code != "missing_package":
-                raise
-            raise ValidationError(
-                "no store configured, so SelfGraph defaults to the embedded Kuzu backend, which needs the kuzu "
-                'extra: pip install "selfgraph[kuzu]", or set SELFGRAPH_STORE and SELFGRAPH_URI for a server',
-                code="missing_package",
-            ) from exc
+        if _switch(settings.read_only) and os.path.exists(path) and not _open_here(path):
+            return KuzuStore(path, read_only=True)
+        return KuzuStore(path)
     if kind == "sqlite":
         from .stores.sqlite import SQLiteStore
 
-        return SQLiteStore(settings.uri or _default_store_path(kind))
+        path, kuzu = settings.uri or _default_store_path(kind), _default_store_path()
+        if not settings.store and not os.path.exists(path) and os.path.exists(kuzu):
+            raise StoreError(
+                f"no store is set, so SelfGraph now uses SQLite at {path!r}, but this project's graph is in the Kuzu "
+                f"file {kuzu!r}; run selfgraph migrate to copy it into SQLite, or {STORE_KUZU_HINT}",
+                code="store_migration_required",
+                field="store",
+            )
+        return SQLiteStore(path)
     if kind in ("neo4j", "cypher", "memgraph"):
         from .stores.cypher import CypherStore, Neo4jStore
 
@@ -639,6 +639,58 @@ def _build_store(settings: GraphSettings) -> GraphStore:
     from .stores.hydradb import HydraDBStore
 
     return HydraDBStore(settings.uri, auth=settings.auth, database=settings.database)
+
+
+def _remove_sqlite(path: str, suffixes: tuple[str, ...] = ("", "-wal", "-shm")) -> None:
+    """Delete a SQLite file and its WAL sidecars, skipping any that are missing.
+
+    @param path (str): the database file.
+    @param suffixes (tuple[str, ...]): the suffixes to delete, the main file being "".
+    @return (None): nothing.
+    """
+    for suffix in suffixes:
+        with suppress(FileNotFoundError):
+            os.remove(path + suffix)
+
+
+async def migrate_kuzu(source: str | None = None, target: str | None = None) -> dict[str, Any]:
+    """Copy every namespace of a Kuzu file, history included, into an empty SQLite file through snapshots.
+
+    @param source (str | None): the Kuzu file, default this project's.
+    @param target (str | None): the SQLite file, default this project's.
+    @return (dict[str, Any]): the two paths and the nodes and edges written per namespace.
+    """
+    from .stores.kuzu import KuzuStore
+    from .stores.sqlite import SQLiteStore
+
+    source = os.path.abspath(os.path.expanduser(source or _default_store_path()))
+    target = os.path.abspath(os.path.expanduser(target or _default_store_path("sqlite")))
+    if not os.path.exists(source):
+        raise ValidationError(f"there is no Kuzu graph at {source!r}; pass --from with its path", field="from")
+    if os.path.exists(target):
+        async with SelfGraph(store=SQLiteStore(target)) as existing:
+            if await existing.namespaces():
+                raise ValidationError(
+                    f"cannot migrate into {target!r}: it already holds data; pass --to with a new file", field="to"
+                )
+    work = target + ".migrating"
+    _remove_sqlite(work)
+    sqlite = SelfGraph(store=SQLiteStore(work))
+    try:
+        async with SelfGraph(store=KuzuStore(source)) as kuzu:
+            copied = []
+            for info in await kuzu.namespaces():
+                rows = await SelfGraph(store=kuzu.store, namespace=info.namespace).export_snapshot()
+                into = SelfGraph(store=sqlite.store, namespace=info.namespace)
+                copied.append({"namespace": info.namespace, **await into.import_snapshot(rows)})
+    except BaseException:
+        await sqlite.close()
+        _remove_sqlite(work)
+        raise
+    await sqlite.close()
+    _remove_sqlite(target, ("-wal", "-shm"))
+    os.replace(work, target)
+    return {"from": source, "to": target, "namespaces": copied}
 
 
 _LLM_TIMEOUT_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")

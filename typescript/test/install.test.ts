@@ -40,8 +40,11 @@ const READ_ONLY_MEMORY = readFileSync(join(dirname(skillFile), "references/memor
 
 const NATIVE_READER = ["darwin", "win32"].includes(process.platform);
 const KUZU_ARGS = [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
-const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
-const entry = { command: SERVER_COMMAND, args: KUZU_ARGS };
+const toml = (args: string[]) =>
+  `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${args.map((a) => JSON.stringify(a)).join(", ")}]\n`;
+const TOML = toml(SERVER_ARGS);
+const entry = { command: SERVER_COMMAND, args: SERVER_ARGS };
+const kuzuEntry = { command: SERVER_COMMAND, args: KUZU_ARGS };
 
 /**
  * List every file and folder under a folder, relative to it, with forward slashes.
@@ -335,9 +338,9 @@ it("warns for HydraDB without a token", () => {
 
 describe("selfgraph install", () => {
   it.each([
-    [[], {}, KUZU_ARGS],
+    [[], {}, SERVER_ARGS],
     [["--store", "kuzu", "--uri", "./g.kuzu"], {}, KUZU_ARGS],
-    [[], { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://127.0.0.1:7687" }, KUZU_ARGS],
+    [[], { SELFGRAPH_STORE: "falkordb", SELFGRAPH_URI: "127.0.0.1:6379" }, SERVER_ARGS],
     [["--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"], {}, SERVER_ARGS],
     [
       ["--store", "falkordb", "--uri", "127.0.0.1:6379"],
@@ -402,15 +405,17 @@ describe("selfgraph install", () => {
     const server = () => JSON.parse(readFileSync(path, "utf8")).mcpServers.selfgraph;
     expect(SERVER_ARGS).toContain(`@hydradb/selfgraph@${version}`);
     expect(install(where, ["claude"]).code).toBe(0);
-    expect(server()).toEqual({ ...entry, type: "stdio", args: [...KUZU_ARGS, "--tools", "write", "--read-only"] });
+    expect(server()).toEqual({ ...entry, type: "stdio", args: [...SERVER_ARGS, "--tools", "write", "--read-only"] });
     const memory = join(where.project, ".claude/skills/selfgraph/references/memory.md");
     expect(readFileSync(memory, "utf8")).toBe(READ_ONLY_MEMORY);
     expect(install(where, ["claude", "--tools", "Admin"]).code).toBe(0);
-    expect(server().args).toEqual([...KUZU_ARGS, "--tools", "admin", "--read-only"]);
+    expect(server().args).toEqual([...SERVER_ARGS, "--tools", "admin", "--read-only"]);
     expect(install(where, ["claude"]).out[0]).toBe("claude: unchanged .mcp.json");
     expect(install(where, ["codex", "--tools", "write", "--read-only"]).code).toBe(0);
     const toml = readFileSync(join(where.project, ".codex/config.toml"), "utf8");
-    expect(toml).toContain(`${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}, "--tools", "write", "--read-only"]`);
+    expect(toml).toContain(
+      `${SERVER_ARGS.map((a) => JSON.stringify(a)).join(", ")}, "--tools", "write", "--read-only"]`,
+    );
     expect(readFileSync(join(where.project, "AGENTS.md"), "utf8")).toContain(READ_ONLY_MEMORY);
     expect(install(where, ["codex"]).out[0]).toBe("codex: unchanged .codex/config.toml");
     expect(install(where, ["claude", "--tools", "full"]).code).toBe(2);
@@ -422,12 +427,12 @@ describe("selfgraph install", () => {
     const agents = join(where.project, "AGENTS.md");
     const quoted = (args: string[]) => `args = [${args.map((a) => JSON.stringify(a)).join(", ")}]`;
     expect(install(where, ["codex", "--tools", "write"]).code).toBe(0);
-    expect(readFileSync(path, "utf8")).toContain(quoted([...KUZU_ARGS, "--tools", "write"]));
+    expect(readFileSync(path, "utf8")).toContain(quoted([...SERVER_ARGS, "--tools", "write"]));
     expect(install(where, ["codex", "--tools", "admin"]).out[0]).toBe("codex: wrote .codex/config.toml");
-    expect(readFileSync(path, "utf8")).toContain(quoted([...KUZU_ARGS, "--tools", "admin"]));
+    expect(readFileSync(path, "utf8")).toContain(quoted([...SERVER_ARGS, "--tools", "admin"]));
     expect(readFileSync(agents, "utf8")).not.toContain(READ_ONLY_MEMORY);
     expect(install(where, ["codex", "--read-only"]).code).toBe(0);
-    expect(readFileSync(path, "utf8")).toContain(quoted([...KUZU_ARGS, "--tools", "admin", "--read-only"]));
+    expect(readFileSync(path, "utf8")).toContain(quoted([...SERVER_ARGS, "--tools", "admin", "--read-only"]));
     expect(readFileSync(agents, "utf8")).toContain(READ_ONLY_MEMORY);
   });
 
@@ -435,13 +440,13 @@ describe("selfgraph install", () => {
     const where = dirs();
     const path = join(where.project, ".codex/config.toml");
     mkdirSync(dirname(path));
-    const args = KUZU_ARGS.map((a) => `  '${a}',\n`).join("");
+    const args = SERVER_ARGS.map((a) => `  '${a}',\n`).join("");
     writeFileSync(
       path,
       `[mcp_servers.selfgraph]\ncommand = 'npx'\nargs = [\n${args}  '--tools', "write", # profile\n  '''--tools=admin''',\n  "--read-only",\n]\n`,
     );
     expect(install(where, ["codex"]).code).toBe(0);
-    const want = [...KUZU_ARGS, "--tools", "admin", "--read-only"];
+    const want = [...SERVER_ARGS, "--tools", "admin", "--read-only"];
     expect(readFileSync(path, "utf8")).toContain(`args = [${want.map((a) => JSON.stringify(a)).join(", ")}]`);
     expect(readFileSync(join(where.project, "AGENTS.md"), "utf8")).toContain(READ_ONLY_MEMORY);
     writeFileSync(path, "[mcp_servers.selfgraph]\ncommand = 'npx'\nargs = ['mcp', 1]\n");
@@ -463,6 +468,7 @@ describe("selfgraph install", () => {
     const dashed = [...SERVER_ARGS.slice(0, -2), "--", "selfgraph", "mcp"];
     const custom = ["-y", "@hydradb/selfgraph@0.2.2", "mcp"];
     const falkor = { SELFGRAPH_STORE: "falkordb", SELFGRAPH_URI: "127.0.0.1:6379" };
+    const kuzu = { SELFGRAPH_STORE: "kuzu" };
     const postgres = { SELFGRAPH_STORE: "postgres", SELFGRAPH_URI: "postgresql://h/db", SELFGRAPH_DATABASE: "g" };
     const tomlEnv = (env: Record<string, string>) =>
       Object.entries(env)
@@ -471,31 +477,32 @@ describe("selfgraph install", () => {
     mkdirSync(join(where.project, ".cursor"));
     mkdirSync(join(where.project, ".codex"));
     for (const [before, env, after] of [
-      [SERVER_ARGS, {}, KUZU_ARGS],
-      [llm, {}, plus(llm, "kuzu")],
-      [pinned, {}, pinned],
-      [dashed, {}, [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "mcp"]],
+      [SERVER_ARGS, {}, SERVER_ARGS],
+      [SERVER_ARGS, kuzu, KUZU_ARGS],
+      [llm, kuzu, plus(llm, "kuzu")],
+      [pinned, kuzu, pinned],
+      [dashed, kuzu, [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "mcp"]],
       [custom, {}, custom],
-      [[...SERVER_ARGS, "--read-only"], {}, [...KUZU_ARGS, "--read-only"]],
+      [[...SERVER_ARGS, "--read-only"], kuzu, [...KUZU_ARGS, "--read-only"]],
       [
         ["-y", "--", "selfgraph", "--store", "kuzu", "mcp"],
         {},
         [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "--", "selfgraph", "--store", "kuzu", "mcp"],
       ],
-      [["-y", "-p", "@hydradb/selfgraph@0.2.2", "selfgraph", "mcp"], {}, KUZU_ARGS.with(2, "@hydradb/selfgraph@0.2.2")],
+      [["-y", "-p", custom[1], "selfgraph", "mcp"], kuzu, KUZU_ARGS.with(2, custom[1])],
       [KUZU_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
       [
         [...pinned, "--read-only"],
         { SELFGRAPH_STORE: "neo4j", SELFGRAPH_URI: "bolt://h:7687" },
         [...SERVER_ARGS, "--read-only"],
       ],
-      [plus(llm, "falkordb"), {}, plus(llm, "kuzu")],
+      [plus(llm, "falkordb"), kuzu, plus(llm, "kuzu")],
       [
         [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
         {},
         [...plus(SERVER_ARGS, "falkordb").slice(0, -1), "--store", "falkordb", "--uri", "h:6379", "mcp"],
       ],
-      [["--cache", "/tmp/c", "-y", "selfgraph", "mcp"], {}, ["--cache", "/tmp/c", ...KUZU_ARGS]],
+      [["--cache", "/tmp/c", "-y", "selfgraph", "mcp"], kuzu, ["--cache", "/tmp/c", ...KUZU_ARGS]],
       [SERVER_ARGS, { SELFGRAPH_STORE: "__proto__", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, { SELFGRAPH_STORE: "constructor", SELFGRAPH_URI: "bolt://h:7687" }, SERVER_ARGS],
       [SERVER_ARGS, falkor, plus(SERVER_ARGS, "falkordb")],
@@ -518,10 +525,10 @@ describe("selfgraph install", () => {
       );
     }
     for (const [prior, before, after] of [
-      [{}, SERVER_ARGS, plus(llm, "kuzu")],
+      [kuzu, SERVER_ARGS, plus(llm, "kuzu")],
       [falkor, SERVER_ARGS, plus(llm, "falkordb")],
-      [{}, pinned, [...llm.slice(0, -2), "-p", "kuzu@0.11.3", "selfgraph", "mcp"]],
-      [{}, plus(SERVER_ARGS, "falkordb"), plus(llm, "kuzu")],
+      [kuzu, pinned, [...llm.slice(0, -2), "-p", "kuzu@0.11.3", "selfgraph", "mcp"]],
+      [kuzu, plus(SERVER_ARGS, "falkordb"), plus(llm, "kuzu")],
     ] as Array<[Record<string, string>, string[], string[]]>) {
       const config = { mcpServers: { selfgraph: { command: SERVER_COMMAND, args: before, env: prior } } };
       writeFileSync(join(where.project, ".cursor/mcp.json"), JSON.stringify(config));
@@ -597,11 +604,11 @@ describe("selfgraph install", () => {
       theme: "dark",
       mcpServers: {
         other: { command: "other", args: ["x"] },
-        selfgraph: { type: "stdio", ...entry, env: { SELFGRAPH_STORE: "kuzu" } },
+        selfgraph: { type: "stdio", ...kuzuEntry, env: { SELFGRAPH_STORE: "kuzu" } },
       },
     });
     expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe(
-      `${CODEX}\n${TOML}\n[mcp_servers.selfgraph.env]\nSELFGRAPH_STORE = "kuzu"\n`,
+      `${CODEX}\n${toml(KUZU_ARGS)}\n[mcp_servers.selfgraph.env]\nSELFGRAPH_STORE = "kuzu"\n`,
     );
     const unchanged = [
       "cursor: unchanged .cursor/mcp.json",
@@ -1080,7 +1087,7 @@ describe("selfgraph install", () => {
     expect(json(join(where.project, ".gemini/settings.json"))).toEqual({
       mcpServers: {
         selfgraph: {
-          ...entry,
+          ...kuzuEntry,
           env: { SELFGRAPH_STORE: "kuzu", SELFGRAPH_URI: "graph.kuzu", SELFGRAPH_NAMESPACE: "team" },
         },
       },

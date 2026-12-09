@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
-import { SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
+import { KuzuStore, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
-import { buildStore, checkSettings, DEFAULT_SETTINGS } from "../src/runtime.js";
+import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, storeKind } from "../src/runtime.js";
 import { tempDir } from "./helpers.js";
 
 const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
@@ -21,7 +21,9 @@ it("raises missing_package on a Node older than 22.13", () => {
   expect(() => new SQLiteStore(":memory:")).toThrow(
     expect.objectContaining({
       code: "missing_package",
-      message: "SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it",
+      message:
+        "SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it, " +
+        'or pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)',
     }),
   );
 });
@@ -61,6 +63,52 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       expect(JSON.parse(chunks.out.join("")).id).toBe("person:ann");
       expect(await main(["query", "MATCH (n) RETURN n"])).toBe(1);
       expect(chunks.err.join("")).toContain("error[unsupported_read]: the sqlite store cannot run Cypher");
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("is the default store and refuses while only the project's Kuzu file exists", async () => {
+    const home = join(dir, "left");
+    const app = join(home, "app");
+    mkdirSync(join(app, ".git"), { recursive: true });
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("SELFGRAPH_STORE", undefined);
+    vi.stubEnv("SELFGRAPH_URI", undefined);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(app);
+    const chunks: Record<"out" | "err", string[]> = { out: [], err: [] };
+    const capture =
+      (key: "out" | "err") =>
+      (chunk: unknown, ...rest: unknown[]) => {
+        chunks[key].push(String(chunk));
+        (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+        return true;
+      };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(capture("out"));
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(capture("err"));
+    try {
+      const [kuzu, path] = [defaultStorePath(), defaultStorePath("sqlite")];
+      expect(storeKind(DEFAULT_SETTINGS)).toBe("sqlite");
+      expect(await main(["--store", "kuzu", "entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
+      chunks.err.length = 0;
+      expect(await main(["entity", "get", "person:ann"])).toBe(2);
+      expect(chunks.err.join("").split("\n")[0]).toBe(
+        `error[store_migration_required]: no store is set, so SelfGraph now uses SQLite at '${path}', but this ` +
+          `project's graph is in the Kuzu file '${kuzu}'; run selfgraph migrate to copy it into SQLite, or pass ` +
+          "--store kuzu (or SELFGRAPH_STORE=kuzu)",
+      );
+      expect([chunks.err.join("").includes("field: store"), existsSync(path)]).toEqual([true, false]);
+      expect(await main(["migrate"])).toBe(0);
+      chunks.out.length = 0;
+      expect(await main(["entity", "get", "person:ann"])).toBe(0);
+      expect(JSON.parse(chunks.out.join("")).id).toBe("person:ann");
+      const store = buildStore(DEFAULT_SETTINGS) as SQLiteStore;
+      expect([store instanceof SQLiteStore, store.path]).toEqual([true, path]);
+      await store.close();
     } finally {
       out.mockRestore();
       err.mockRestore();
@@ -123,5 +171,44 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     holder.exec("ROLLBACK");
     holder.close();
     await store.close();
+  });
+
+  it("leaves an empty target file empty when a migrate copy fails", async () => {
+    const [kuzu, target] = [join(dir, "partial.kuzu"), join(dir, "partial.sqlite")];
+    for (const namespace of ["one", "two"]) {
+      const g = new SelfGraph(new KuzuStore(kuzu), { namespace });
+      await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }] });
+      await g.close();
+    }
+    const ready = new SelfGraph(new SQLiteStore(target));
+    await ready.initialize();
+    await ready.close();
+    const real = SelfGraph.prototype.importSnapshot;
+    const copy = vi.spyOn(SelfGraph.prototype, "importSnapshot").mockImplementation(async function (
+      this: SelfGraph,
+      rows,
+    ) {
+      if (this.namespace === "two") throw new Error("disk full");
+      return real.call(this, rows);
+    });
+    const quiet = (...rest: unknown[]) => {
+      (rest.find((r) => typeof r === "function") as (() => void) | undefined)?.();
+      return true;
+    };
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(quiet);
+    const err = vi.spyOn(process.stderr, "write").mockImplementation(quiet);
+    try {
+      expect(await main(["migrate", "--from", kuzu, "--to", target])).toBe(1);
+      copy.mockRestore();
+      const empty = new SelfGraph(new SQLiteStore(target));
+      expect(await empty.namespaces()).toEqual([]);
+      await empty.close();
+      expect(readdirSync(dir).filter((f) => f.startsWith("partial.sqlite"))).toEqual(["partial.sqlite"]);
+      expect(await main(["migrate", "--from", kuzu, "--to", target])).toBe(0);
+    } finally {
+      copy.mockRestore();
+      out.mockRestore();
+      err.mockRestore();
+    }
   });
 });
