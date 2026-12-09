@@ -128,3 +128,53 @@ def test_impact_from_the_sync_client_cli_and_mcp(capsys, tmp_path):
         result = run(srv.code_impact("function:c", max_depth=1))
         assert [r["entity"]["id"] for r in result["reached"]] == ["function:a", "function:b"]
         assert srv._annotations("code_impact") == {"readOnlyHint": True}
+
+
+CONSTRUCTED = {
+    "svc.py": (
+        "class Repo:\n    def get(self):\n        return 1\n\n\nclass Service:\n    def __init__(self):\n"
+        "        self.repo = Repo()\n\n    def run(self):\n        return self.repo.get()\n\n\n"
+        "def handler():\n    s = Service()\n    return s.run()\n"
+    ),
+    "Svc.java": (
+        "class Repo {\n    int get() { return 1; }\n}\n\nclass Service {\n    Repo repo;\n"
+        "    Service() { this.repo = new Repo(); }\n    int run() { return repo.get(); }\n}\n\n"
+        "class Main {\n    static int handler() {\n        Service s = new Service();\n        return s.run();\n    }\n}\n"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "language", "handler", "ctor", "service", "repo"),
+    [
+        (
+            "svc.py",
+            "python",
+            "function:svc.py:handler",
+            "method:svc.py:service.__init__",
+            "class:svc.py:service",
+            "class:svc.py:repo",
+        ),
+        (
+            "Svc.java",
+            "java",
+            "method:svc.java:main.handler",
+            "method:svc.java:service.service",
+            "class:svc.java:service",
+            "class:svc.java:repo",
+        ),
+    ],
+)
+def test_impact_walks_from_a_constructed_class_into_its_constructor(
+    tmp_path, path, language, handler, ctor, service, repo
+):
+    pytest.importorskip(LANGUAGES[language]["grammar"]["module"])
+    (tmp_path / path).write_text(CONSTRUCTED[path])
+    g = fresh_graph("impact-ctor")
+    run(g.code.index(str(tmp_path), languages=[language]))
+    callees = [(r.entity.id, r.distance, r.via.type) for r in run(g.code.impact(handler, direction="out")).reached]
+    assert (ctor, 2, "CONTAINS") in callees
+    assert (repo, 3, "CONSTRUCTS") in callees
+    callers = [(r.entity.id, r.distance, r.via.type) for r in run(g.code.impact(ctor)).reached]
+    assert callers == [(service, 1, "CONTAINS"), (handler, 2, "CONSTRUCTS")]
+    assert run(g.code.impact(ctor, types=["CALLS"])).reached == []

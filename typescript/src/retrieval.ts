@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type GraphAccess, rerankTier, seedTier } from "./access.js";
 import { loadTokenizer } from "./chunking.js";
+import { constructs } from "./code/languages.js";
 import { type ContextFormat, type ContextRenderer, fitContext, promptLine, validateContextFormat } from "./context.js";
 import { NotFoundError, ValidationError } from "./errors.js";
 import {
@@ -2217,6 +2218,8 @@ async function firstStored(
   return stored;
 }
 
+type Bridge = [string, (owner: Entity, member: Entity) => boolean];
+
 interface Walk {
   entities: Entity[];
   dist: Map<string, number>;
@@ -2236,6 +2239,7 @@ interface Walk {
  * @param types (Set<string> | null): the relation types to follow, or null for every type.
  * @param limit (number): the most entities to reach, not counting the start.
  * @param asOf (AsOf | null): the valid time to read the graph at, and the time it knew it by, or null for now.
+ * @param bridge (Bridge | null): a relation type also followed between an owner and a member when the check on (owner, member) holds, or null for none.
  * @return (Walk): the start and the entities reached in order, each one's distance, every relation walked by id, the lowest id relation that first reached each entity, and whether limit cut the walk.
  */
 async function walk(
@@ -2247,6 +2251,7 @@ async function walk(
   types: Set<string> | null,
   limit: number,
   asOf: ops.AsOf | null,
+  bridge: Bridge | null = null,
 ): Promise<Walk> {
   const known = new Map([[start.id, start]]);
   const dist = new Map([[start.id, 0]]);
@@ -2262,6 +2267,27 @@ async function walk(
         walked.set(rel.id, rel);
         const seen = first.get(other);
         if (!dist.has(other) && (seen === undefined || comparePy(rel.id, seen.id) < 0)) first.set(other, rel);
+      }
+    }
+    if (bridge !== null) {
+      const [kind, check] = bridge;
+      const linked = level.flatMap((node) =>
+        [...steps(adjacency.get(node) ?? [], node, direction, new Set([kind]))]
+          .filter(([, other]) => !dist.has(other))
+          .map(([rel, other]) => [node, rel, other] as const),
+      );
+      await load(
+        store,
+        ns,
+        known,
+        linked.map(([, , other]) => other),
+      );
+      for (const [node, rel, other] of linked) {
+        const [owner, member] = direction === "out" ? [node, other] : [other, node];
+        if (!known.has(other) || !check(known.get(owner)!, known.get(member)!)) continue;
+        walked.set(rel.id, rel);
+        const seen = first.get(other);
+        if (seen === undefined || comparePy(rel.id, seen.id) < 0) first.set(other, rel);
       }
     }
     const room = limit - dist.size + 1;
@@ -2373,7 +2399,18 @@ export async function codeImpact(
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
       const start = await endpoint(store, ns, eid);
-      const { entities, dist, via, truncated } = await walk(store, ns, start, maxDepth, direction, types, limit, asOf);
+      const bridge: Bridge | null = types.has("CONSTRUCTS") ? ["CONTAINS", constructs] : null;
+      const { entities, dist, via, truncated } = await walk(
+        store,
+        ns,
+        start,
+        maxDepth,
+        direction,
+        types,
+        limit,
+        asOf,
+        bridge,
+      );
       const [first, ...rest] = entities;
       return {
         start: first!,

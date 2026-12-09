@@ -1900,6 +1900,7 @@ async def _walk(
     types: frozenset[str] | None,
     limit: int,
     as_of: AsOf | None,
+    bridge: tuple[str, Callable[[Entity, Entity], bool]] | None = None,
 ) -> tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]:
     """Walk breadth first from one entity with one batched adjacency read per hop, keeping the nearest, then by id.
 
@@ -1910,6 +1911,8 @@ async def _walk(
     @param types (frozenset[str] | None): the relation types to follow, or None for every type.
     @param limit (int): the most entities to reach, not counting the start.
     @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @param bridge (tuple[str, Callable[[Entity, Entity], bool]] | None): a relation type also followed between an
+        owner and a member when the check on (owner, member) holds, or None for none.
     @return (tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]): the start and the
         entities reached in order, each one's distance, every relation walked by id, the lowest id relation that
         first reached each entity, and whether limit cut the walk.
@@ -1930,6 +1933,22 @@ async def _walk(
             for rel, other, _ in _steps(adjacency[node], node, direction, types):
                 walked[rel.id] = rel
                 if other not in dist and (other not in first or rel.id < first[other].id):
+                    first[other] = rel
+        if bridge is not None:
+            kind, check = bridge
+            linked = [
+                (node, rel, other)
+                for node in level
+                for rel, other, _ in _steps(adjacency[node], node, direction, frozenset((kind,)))
+                if other not in dist
+            ]
+            await _load(graph, ns, known, [other for _, _, other in linked])
+            for node, rel, other in linked:
+                owner, member = (node, other) if direction == "out" else (other, node)
+                if other not in known or not check(known[owner], known[member]):
+                    continue
+                walked[rel.id] = rel
+                if other not in first or rel.id < first[other].id:
                     first[other] = rel
         room = limit - len(dist) + 1
         kept = await _first_stored(graph, ns, known, sorted(first), room + 1)
@@ -1992,6 +2011,7 @@ async def impact(
     max_depth: int | None,
     limit: int,
     as_of: AsOf | None = None,
+    bridge: tuple[str, Callable[[Entity, Entity], bool]] | None = None,
 ) -> ImpactResult:
     """Follow relations of the given types from one entity, one way, until nothing new is reached or max_depth.
 
@@ -2002,11 +2022,13 @@ async def impact(
     @param max_depth (int | None): the most hops, or None for no bound.
     @param limit (int): the most entities to return, not counting the start.
     @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @param bridge (tuple[str, Callable[[Entity, Entity], bool]] | None): a relation type also followed between an
+        owner and a member when the check on (owner, member) holds, or None for none.
     @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it,
         and whether limit cut the list; raises NotFoundError when the start does not exist.
     """
     start = await _endpoint(graph, graph.namespace, entity_id)
-    entities, dist, _, via, truncated = await _walk(graph, start, max_depth, direction, types, limit, as_of)
+    entities, dist, _, via, truncated = await _walk(graph, start, max_depth, direction, types, limit, as_of, bridge)
     return ImpactResult(
         start=entities[0],
         reached=[ImpactedEntity(entity=e, distance=dist[e.id], via=via[e.id]) for e in entities[1:]],

@@ -31,7 +31,7 @@ from ..retrieval import followed
 from ..retrieval import impact as _impact
 from ._facts import assign_ids, file_facts
 from ._files import check_limits, check_roots, walk
-from ._languages import LANGUAGES, language_for
+from ._languages import LANGUAGES, constructs, language_for
 from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
 from ._remote import prepared_roots
@@ -318,7 +318,14 @@ class Code:
         at = _ops.parse_as_of(as_of, known_at)
         await self._c._ensure_ready()
         return await _impact(
-            self._c, entity_id, direction=direction, types=follow, max_depth=max_depth, limit=limit, as_of=at
+            self._c,
+            entity_id,
+            direction=direction,
+            types=follow,
+            max_depth=max_depth,
+            limit=limit,
+            as_of=at,
+            bridge=("CONTAINS", constructs) if "CONSTRUCTS" in follow else None,
         )
 
     async def _write(self, facts: list[tuple[FileModel, dict[str, Any]]]) -> tuple[list[CodeFile], list[InsertWarning]]:

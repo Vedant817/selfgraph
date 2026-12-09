@@ -5377,6 +5377,22 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
   }));
   await g.insert.facts({ entities: [..."abcdefgx"].map((name) => ({ type: "Function", name })), relations });
   await g.entities.delete("function:x");
+  const java = { language: "java" };
+  await g.insert.facts({
+    entities: [
+      { type: "Function", name: "h" },
+      { type: "Function", name: "k" },
+      { type: "Class", name: "Service", properties: java },
+      { type: "Method", name: "Service.Service", properties: java },
+      { type: "Method", name: "Service.run", properties: java },
+    ],
+    relations: [
+      { id: "relation:hs", from_entity: "function:h", type: "CONSTRUCTS", to_entity: "class:service" },
+      { id: "relation:sc", from_entity: "class:service", type: "CONTAINS", to_entity: "method:service-service" },
+      { id: "relation:sr", from_entity: "class:service", type: "CONTAINS", to_entity: "method:service-run" },
+      { id: "relation:ck", from_entity: "method:service-service", type: "CALLS", to_entity: "function:k" },
+    ],
+  });
   const walk = (result: ImpactResult) => [
     ...result.reached.map((r) => [r.entity.id, r.distance, r.via.id]),
     result.truncated,
@@ -5389,6 +5405,9 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
       walk(await g.code.impact("function:a", { direction: "out", max_depth: 2 })),
       walk(await g.code.impact("function:a", { direction: "out", limit: 3 })),
       walk(await g.code.impact("function:a", { direction: "out", as_of: "2025-01-01" })),
+      walk(await g.code.impact("function:h", { direction: "out" })),
+      walk(await g.code.impact("function:k")),
+      walk(await g.code.impact("method:service-service", { types: ["CALLS"] })),
     ],
     full: await g.code.impact("Function:E", { max_depth: 1 }),
     errors: [

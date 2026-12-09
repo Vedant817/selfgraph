@@ -1589,7 +1589,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
     )
     ci.set_defaults(func=_code_index)
-    cm = code.add_parser("impact", help="follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    cm = code.add_parser(
+        "impact", help="follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first"
+    )
     cm.add_argument("id")
     cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
     cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")

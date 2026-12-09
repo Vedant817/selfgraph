@@ -30,7 +30,7 @@
       "name": "TypeScript",
       "extensions": [".ts", ".mts", ".cts"],
       "grammar": {"pypi": "tree-sitter-typescript", "module": "tree_sitter_typescript", "function": "language_typescript", "npm": "tree-sitter-typescript", "wasm": "tree-sitter-typescript.wasm", "version": "0.23.2"},
-      "resolve": {"queries": ["typescript/locals.scm", "javascript/locals.scm", "ecmascript", "typescript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
+      "resolve": {"initializers": ["constructor"], "queries": ["typescript/locals.scm", "javascript/locals.scm", "ecmascript", "typescript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
       "declarations": {
         "function_declaration": "function",
         "generator_function_declaration": "function",
@@ -66,7 +66,7 @@
       "name": "JavaScript",
       "extensions": [".js", ".jsx", ".mjs", ".cjs"],
       "grammar": {"pypi": "tree-sitter-javascript", "module": "tree_sitter_javascript", "function": "language", "npm": "tree-sitter-javascript", "wasm": "tree-sitter-javascript.wasm", "version": "0.25.0"},
-      "resolve": {"queries": ["javascript/locals.scm", "ecmascript", "javascript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
+      "resolve": {"initializers": ["constructor"], "queries": ["javascript/locals.scm", "ecmascript", "javascript"], "self": ["this"], "super": ["super"], "split": "\\?\\.|\\.", "private_class_scope": true, "static": true, "modules": {"separator": "/", "suffixes": ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"], "compiled": "\\.[cm]?jsx?$", "configs": ["tsconfig", "package.json"]}},
       "declarations": {
         "function_declaration": "function",
         "generator_function_declaration": "function",
@@ -86,7 +86,7 @@
       "name": "Python",
       "extensions": [".py", ".pyi"],
       "grammar": {"pypi": "tree-sitter-python", "module": "tree_sitter_python", "function": "language", "npm": "tree-sitter-python", "wasm": "tree-sitter-python.wasm", "version": "0.25.0"},
-      "resolve": {"queries": ["python"], "self": ["self", "cls"], "split": "\\.", "private_class_scope": true, "modules": {"separator": ".", "relative": "dots", "suffixes": ["/__init__.py", "/__init__.pyi", ".py", ".pyi"], "search": ["ancestors", "root"], "local": "first", "packages": ["__init__.py", "__init__.pyi"],
+      "resolve": {"initializers": ["__init__"], "queries": ["python"], "self": ["self", "cls"], "split": "\\.", "private_class_scope": true, "modules": {"separator": ".", "relative": "dots", "suffixes": ["/__init__.py", "/__init__.pyi", ".py", ".pyi"], "search": ["ancestors", "root"], "local": "first", "packages": ["__init__.py", "__init__.pyi"],
         "stdlib": ["abc", "aifc", "annotationlib", "antigravity", "argparse", "array", "ast", "asynchat", "asyncio", "asyncore", "atexit", "audioop", "base64", "bdb", "binascii", "binhex", "bisect", "builtins", "bz2", "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop", "collections", "colorsys", "compileall", "compression", "concurrent", "configparser", "contextlib", "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis", "distutils", "doctest", "email", "encodings", "ensurepip", "enum", "errno", "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "fractions", "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html", "http", "idlelib", "imaplib", "imghdr", "imp", "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache", "locale", "logging", "lzma", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder", "msilib", "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path", "numbers", "opcode", "operator", "optparse", "os", "ossaudiodev", "pathlib", "pdb", "pickle", "pickletools", "pipes", "pkgutil", "platform", "plistlib", "poplib", "posix", "posixpath", "pprint", "profile", "pstats", "pty", "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue", "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter", "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket", "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct", "subprocess", "sunau", "symtable", "sys", "sysconfig", "syslog", "tabnanny", "tarfile", "telnetlib", "tempfile", "termios", "textwrap", "this", "threading", "time", "timeit", "tkinter", "token", "tokenize", "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing", "unicodedata", "unittest", "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo"]}},
       "declarations": {"function_definition": "function", "class_definition": "class"},
       "calls": {"call": null, "decorator": {"types": ["identifier", "attribute"]}},
@@ -101,7 +101,7 @@
       "name": "Java",
       "extensions": [".java"],
       "grammar": {"pypi": "tree-sitter-java", "module": "tree_sitter_java", "function": "language", "npm": "tree-sitter-java", "wasm": "tree-sitter-java.wasm", "version": "0.23.5"},
-      "resolve": {"queries": ["java/tags.scm", "java"], "self": ["this"], "super": ["super"], "split": "\\.", "implicit": true, "implicit_fields": true, "overloads": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
+      "resolve": {"named_initializers": true, "queries": ["java/tags.scm", "java"], "self": ["this"], "super": ["super"], "split": "\\.", "implicit": true, "implicit_fields": true, "overloads": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
       "declarations": {
         "method_declaration": "method",
         "constructor_declaration": "method",
@@ -180,7 +180,7 @@
       "preprocessor": true,
       "macros": ["(?<![A-Za-z0-9_])(?:class|struct|union)[ \\t]+((?:[A-Z][A-Z0-9_]*[ \\t]+)+)(?!final(?![A-Za-z0-9_]))(?=[A-Za-z_][A-Za-z0-9_]*[ \\t\\r\\n]*(?:final[ \\t\\r\\n]*)?[:{])", "(?<![^\\n])[ \\t]*((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]+)+)(?=(?:[A-Za-z_][A-Za-z0-9_:<>,*& \\t\\r\\n]*[ \\t\\r\\n*&])?(?:~?[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*[ \\t]*\\()", "(?<=[A-Za-z0-9_)])(?<!return)(?<!throw)(?<!case)(?<!else)(?<!new)(?<!delete)[ \\t]+([A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]*\\([^()\\n]*\\))(?=[ \\t]*(?:[;{=,]|[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \\t]*\\())"],
       "grammar": {"pypi": "tree-sitter-cpp", "module": "tree_sitter_cpp", "function": "language", "npm": "tree-sitter-cpp", "wasm": "tree-sitter-cpp.wasm", "version": "0.23.4"},
-      "resolve": {"queries": ["cpp"], "self": ["this"], "split": "::|->|\\.", "implicit": true, "implicit_fields": true, "namespaces": "open", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
+      "resolve": {"named_initializers": true, "queries": ["cpp"], "self": ["this"], "split": "::|->|\\.", "implicit": true, "implicit_fields": true, "namespaces": "open", "package": "global", "modules": {"search": ["file", "root"], "transitive": true, "includes": true}},
       "modules": "c",
       "declarations": {
         "function_definition": "function",
@@ -201,7 +201,7 @@
       "extensions": [".cs"],
       "branches": true,
       "grammar": {"pypi": "tree-sitter-c-sharp", "module": "tree_sitter_c_sharp", "function": "language", "npm": "tree-sitter-c-sharp", "wasm": "tree-sitter-c_sharp.wasm", "version": "0.24.0"},
-      "resolve": {"queries": ["c_sharp"], "self": ["this"], "super": ["base"], "split": "\\?\\.|\\.", "implicit": true, "implicit_fields": true, "overloads": true, "extensions": true, "enclosing": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
+      "resolve": {"named_initializers": true, "queries": ["c_sharp"], "self": ["this"], "super": ["base"], "split": "\\?\\.|\\.", "implicit": true, "implicit_fields": true, "overloads": true, "extensions": true, "enclosing": true, "package": "declared", "modules": {"separator": ".", "local": "last"}},
       "declarations": {
         "method_declaration": "method",
         "constructor_declaration": "method",
@@ -221,7 +221,7 @@
       "name": "Ruby",
       "extensions": [".rb", ".rake"],
       "grammar": {"pypi": "tree-sitter-ruby", "module": "tree_sitter_ruby", "function": "language", "npm": "tree-sitter-ruby", "wasm": "tree-sitter-ruby.wasm", "version": "0.23.1"},
-      "resolve": {"queries": ["ruby/locals.scm", "ruby"], "self": ["self"], "field_prefix": "@", "split": "::|\\.", "implicit": true, "lexical_members": true, "namespaces": "open", "absolute": "::", "suffixes": "?!=", "constructors": ["new"], "builtins": ["require", "require_relative", "load", "autoload", "include", "extend", "prepend", "attr_reader", "attr_writer", "attr_accessor", "private", "public", "protected", "private_constant", "module_function", "define_method", "alias_method", "raise", "fail", "puts", "print", "p", "pp", "warn", "format", "sprintf", "printf", "loop", "lambda", "proc", "catch", "throw", "exit", "abort", "sleep", "rand", "srand", "gets", "open", "system", "exec", "spawn", "fork", "caller", "binding", "freeze", "send", "public_send", "instance_variable_get", "instance_variable_set", "instance_variables", "method", "methods", "tap", "then", "dup", "clone", "class", "object_id", "hash", "inspect", "to_s", "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex"], "package": "global", "modules": {"suffixes": [".rb", ""], "search": ["ancestors", "lib"], "transitive": true}},
+      "resolve": {"initializers": ["initialize"], "queries": ["ruby/locals.scm", "ruby"], "self": ["self"], "field_prefix": "@", "split": "::|\\.", "implicit": true, "lexical_members": true, "namespaces": "open", "absolute": "::", "suffixes": "?!=", "constructors": ["new"], "builtins": ["require", "require_relative", "load", "autoload", "include", "extend", "prepend", "attr_reader", "attr_writer", "attr_accessor", "private", "public", "protected", "private_constant", "module_function", "define_method", "alias_method", "raise", "fail", "puts", "print", "p", "pp", "warn", "format", "sprintf", "printf", "loop", "lambda", "proc", "catch", "throw", "exit", "abort", "sleep", "rand", "srand", "gets", "open", "system", "exec", "spawn", "fork", "caller", "binding", "freeze", "send", "public_send", "instance_variable_get", "instance_variable_set", "instance_variables", "method", "methods", "tap", "then", "dup", "clone", "class", "object_id", "hash", "inspect", "to_s", "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex"], "package": "global", "modules": {"suffixes": [".rb", ""], "search": ["ancestors", "lib"], "transitive": true}},
       "declarations": {"method": "method", "singleton_method": "method", "class": "class", "module": "namespace"},
       "calls": {"call": {"chains": true, "setters": true}},
       "imports": {},
@@ -232,7 +232,7 @@
       "name": "PHP",
       "extensions": [".php", ".phtml"],
       "grammar": {"pypi": "tree-sitter-php", "module": "tree_sitter_php", "function": "language_php", "npm": "tree-sitter-php", "wasm": "tree-sitter-php.wasm", "version": "0.24.1"},
-      "resolve": {"queries": ["php"], "self": ["$this", "self", "static"], "super": ["parent"], "split": "::|->|\\\\|\\.", "private_class_scope": true, "namespaces": "statement", "absolute": "\\", "package": "global", "modules": {"separator": "\\", "suffixes": [".php"], "search": ["ancestors"], "local": "last"}},
+      "resolve": {"initializers": ["__construct"], "queries": ["php"], "self": ["$this", "self", "static"], "super": ["parent"], "split": "::|->|\\\\|\\.", "private_class_scope": true, "namespaces": "statement", "absolute": "\\", "package": "global", "modules": {"separator": "\\", "suffixes": [".php"], "search": ["ancestors"], "local": "last"}},
       "declarations": {
         "function_definition": "function",
         "method_declaration": "method",
