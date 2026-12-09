@@ -2,7 +2,7 @@ import { DECAY_HINT, ValidationError } from "../errors.js";
 import { entityId, normalizeRelType } from "../ids.js";
 import { log } from "../internal/log.js";
 import { comparePy, pyRepr } from "../internal/py.js";
-import { jsonIso, toIso } from "../internal/time.js";
+import { jsonIso, toIso, now as utcNow } from "../internal/time.js";
 import * as m from "../maintenance.js";
 import type {
   DateTimeInput,
@@ -130,7 +130,7 @@ export class Maintenance extends Resource {
     const now = parseTime(options.now, "now");
     const dryRun = options.dry_run ?? true;
     requireBool("dry_run", dryRun);
-    const at = now ?? new Date();
+    const at = now ?? utcNow();
     requireNotFuture("now", at, "decay scores items as of");
     const [relations, entities] = await this.graph.read(async (store, ns) => [
       await m.scanRelations(store, ns),

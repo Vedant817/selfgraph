@@ -632,6 +632,9 @@ stored change. `SyncSelfGraph` has the same method. The window is
 `(since, until]` on the known-time axis, not `event_time`. `until` defaults to
 now; naive times mean UTC. Both also take [relative times](inserting.md#relative-times)
 read against one now, so `graph.diff("7d", "1d")` covers exactly six days.
+Each write in one process is stamped at least a microsecond after the one before,
+even within one clock tick, so a write made after a diff returns falls after that
+diff's `until`, and passing `until` as the next `since` finds it.
 
 | List | Holds | In the window when |
 |------|-------|--------------------|

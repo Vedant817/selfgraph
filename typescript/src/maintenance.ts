@@ -12,7 +12,7 @@ import {
 } from "./ids.js";
 import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, pyRepr } from "./internal/py.js";
-import { epochMicros, fromIso, toIso } from "./internal/time.js";
+import { epochMicros, fromIso, now, toIso } from "./internal/time.js";
 import {
   EDGE_TYPES,
   L_ENTITY,
@@ -1156,7 +1156,7 @@ export async function migrateAttributes(
     if (apply) {
       const properties = { ...props, ...updates };
       for (const k of removes) delete properties[k];
-      const ts = new Date();
+      const ts = now();
       const encoded = {
         ...encodeEntityProps({ ...entity, ns, properties, updated_at: ts }),
         ...ops.propertyHistory(stored, properties, ts),

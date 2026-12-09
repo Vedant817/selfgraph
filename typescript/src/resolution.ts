@@ -6,7 +6,7 @@ import * as ids from "./ids.js";
 import { dumps, loads } from "./internal/json.js";
 import { contextPayload } from "./internal/payload.js";
 import { comparePy, cpLen, deepEqual, pyFloatRepr, pyRepr, pySplit, pyStrip } from "./internal/py.js";
-import { fromIso, jsonIso, sleep, toIso } from "./internal/time.js";
+import { fromIso, jsonIso, now, sleep, toIso } from "./internal/time.js";
 import { traced } from "./internal/tracing.js";
 import { DECIMAL_CLASS, LETTER_CLASS } from "./internal/unicode.js";
 import {
@@ -1973,7 +1973,7 @@ export async function mergeEntities(
   await ops.deleteEvidence(runner, ns, absorbedId);
   await ops.deleteEntityNodes(runner, ns, [absorbedId]);
 
-  const at = new Date();
+  const at = now();
   const candidate = parseOrThrow(
     EntityInput,
     pick(absorbed, ["type", "name", "aliases", "external_ids", "properties"]),
@@ -2450,7 +2450,7 @@ export async function unmerge(
       });
     }
   }
-  const at = new Date();
+  const at = now();
   const absorbedId = rec.absorbed_id;
   const owned = splitEvidence(
     await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rec.survivor_id]),

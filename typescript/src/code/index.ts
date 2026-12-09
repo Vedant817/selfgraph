@@ -5,6 +5,7 @@ import { ValidationError } from "../errors.js";
 import { contentHash, sourceVersionId } from "../ids.js";
 import type { Insert } from "../insert.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
+import { now } from "../internal/time.js";
 import { codeIndexAttributes, traced } from "../internal/tracing.js";
 import { L_ENTITY, L_SOURCE_VERSION } from "../labels.js";
 import {
@@ -305,7 +306,7 @@ export class Code {
     for (const entity of listed) {
       const path = entity.properties.path;
       if (typeof path !== "string" || kept.has(path) || !Object.hasOwn(entity.properties, "digest")) continue;
-      const at = new Date();
+      const at = now();
       const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, path, at, at));
       if (removed === null) continue;
       const [retired, notes] = removed;

@@ -2250,7 +2250,7 @@ export async function cliUsageErrors(): Promise<Array<[string[], number, string[
  * A store pointed at the same database the Python side uses for a backend.
  *
  * @param name (string): the backend name.
- * @param kuzuPath (string): the Kuzu database path.
+ * @param kuzuPath (string): the Kuzu database path; SQLite uses it with .sqlite appended.
  * @return (GraphStore): the store.
  */
 export function conformanceStore(name: string, kuzuPath: string): GraphStore {
@@ -2259,6 +2259,7 @@ export function conformanceStore(name: string, kuzuPath: string): GraphStore {
       graph: "selfgraph_conformance",
     });
   if (name === "kuzu") return new KuzuStore(kuzuPath, { buffer_pool_size: 128 << 20 });
+  if (name === "sqlite") return new SQLiteStore(`${kuzuPath}.sqlite`);
   return STORE_SPECS.find((s) => s.name === name)!.make();
 }
 

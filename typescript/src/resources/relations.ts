@@ -1,6 +1,7 @@
 import { judgeContradictions } from "../contradiction.js";
 import { NotFoundError } from "../errors.js";
 import { pyStrip } from "../internal/py.js";
+import { now } from "../internal/time.js";
 import type {
   DateTimeInput,
   DeleteResult,
@@ -263,7 +264,7 @@ export class Relations extends Resource {
   async certify(id: string, options: { by: string }): Promise<Relation> {
     checkOptions("relations.certify", options, CERTIFY_KEYS);
     ops.validateOwnId("relation", id);
-    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, options.by, new Date()));
+    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, options.by, now()));
   }
 
   /**
@@ -276,7 +277,7 @@ export class Relations extends Resource {
     ops.validateOwnId("relation", id);
     await this.graph.ensureReady();
     const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
-    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, null, new Date(), contradiction, caps));
+    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, null, now(), contradiction, caps));
   }
 
   /**

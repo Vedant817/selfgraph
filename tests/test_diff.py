@@ -1,7 +1,9 @@
+from datetime import datetime, timezone
+
 import pytest
 from helpers import create_entities, employment_graph, fresh_graph, instant, run
 
-from selfgraph import ValidationError
+from selfgraph import ValidationError, _serde
 
 
 def test_diff_tracks_insert_revision_and_supersede_by_known_time():
@@ -25,6 +27,28 @@ def test_diff_tracks_insert_revision_and_supersede_by_known_time():
     assert third.relations_revised == third.entities_created == []
     assert run(g.relations.get(acme.id)) is None
     assert {r.id for r in run(g.relations.list(include_invalidated=True)).items} == {acme.id, globex.id}
+
+
+@pytest.mark.parametrize("first, second", [("company:acme", "company:globex"), ("company:globex", "company:acme")])
+def test_writes_within_one_clock_tick_order_by_when_they_ran(monkeypatch, first, second):
+    frozen = datetime.now(timezone.utc)
+
+    class Frozen(type):
+        def __instancecheck__(cls, value):
+            return isinstance(value, datetime)
+
+    class Clock(datetime, metaclass=Frozen):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(_serde, "datetime", Clock)
+    g = employment_graph("diff", contradiction="supersede")
+    until = run(g.diff("1900-01-01")).until
+    older = run(g.relations.create("person:ann", "WORKS_AT", first))
+    newer = run(g.relations.create("person:ann", "WORKS_AT", second))
+    assert [(v.is_current, v.invalidated_by) for v in run(g.relations.versions(older.id))] == [(False, newer.id)]
+    assert sorted(r.id for r in run(g.diff(until)).relations_added) == sorted([older.id, newer.id])
 
 
 def test_diff_entities_empty_window_validation_and_namespace():

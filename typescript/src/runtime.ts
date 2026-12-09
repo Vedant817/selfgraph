@@ -64,6 +64,7 @@ import { FalkorDBStore } from "./stores/falkordb.js";
 import { HydraDBStore } from "./stores/hydradb.js";
 import { databasePath, KuzuStore, openHere } from "./stores/kuzu.js";
 import { PgHydraDBStore } from "./stores/pgHydradb.js";
+import { SQLiteStore } from "./stores/sqlite.js";
 import { clamp, type Level, PRESETS, requireLevel } from "./tiers.js";
 import { checkOptions, isUnstorable, MAX_JSON_DEPTH, requireCleanJson, requireNamespace } from "./validate.js";
 
@@ -126,6 +127,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
 
 const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = {
   kuzu: ["auth", "database"],
+  sqlite: ["auth", "database"],
   postgres: ["auth"],
 };
 const FALKOR_SCHEMES = ["redis", "rediss", "falkor", "falkors"];
@@ -761,7 +763,8 @@ function requirePostgres(uri: string, database: string | null): void {
   }
 }
 
-export const STORES: readonly string[] = [...Object.keys(SERVER_STORES), "kuzu"];
+const FILE_STORES: readonly string[] = ["kuzu", "sqlite"];
+export const STORES: readonly string[] = [...Object.keys(SERVER_STORES), ...FILE_STORES];
 
 /**
  * The store name the settings resolve to: the named store, else hydradb with a URI, else kuzu.
@@ -820,19 +823,20 @@ function requireStoreUri(kind: string, uri: string | null): void {
 }
 
 /**
- * The default Kuzu file: one per project, the nearest folder up to home holding .git, else this folder.
+ * The default embedded store file: one per project, the nearest folder up to home holding .git, else this folder.
  *
- * @return (string): ~/.selfgraph/projects/<folder name>-<hash of its path>.kuzu, or ~/.selfgraph/default.kuzu when the project is the home folder or the filesystem root.
+ * @param kind (string): the embedded store, kuzu or sqlite, which names the file extension.
+ * @return (string): ~/.selfgraph/projects/<folder name>-<hash of its path>.<kind>, or ~/.selfgraph/default.<kind> when the project is the home folder or the filesystem root.
  */
-function defaultKuzuPath(): string {
+function defaultStorePath(kind = "kuzu"): string {
   const top = existsSync(homedir()) ? realPath(homedir()) : resolve(homedir());
   const here = realPath(process.cwd());
   let root = here;
   while (!existsSync(join(root, ".git")) && root !== top && dirname(root) !== root) root = dirname(root);
   if (!existsSync(join(root, ".git"))) root = here;
-  if (root === top || dirname(root) === root) return join(homedir(), ".selfgraph", "default.kuzu");
+  if (root === top || dirname(root) === root) return join(homedir(), ".selfgraph", `default.${kind}`);
   const digest = createHash("sha256").update(root).digest("hex").slice(0, 12);
-  return join(homedir(), ".selfgraph", "projects", `${basename(root)}-${digest}.kuzu`);
+  return join(homedir(), ".selfgraph", "projects", `${basename(root)}-${digest}.${kind}`);
 }
 
 /**
@@ -845,11 +849,12 @@ export function buildStore(settings: GraphSettings): GraphStore {
   const kind = storeKind(settings);
   for (const key of ignoredSettings(settings)) log(`${key} is ignored by store ${kind}`);
   if (kind === "kuzu") {
-    const path = settings.uri || defaultKuzuPath();
+    const path = settings.uri || defaultStorePath();
     return switchSetting(settings.read_only) && existsSync(databasePath(path)) && !openHere(path)
       ? new KuzuStore(path, { read_only: true })
       : new KuzuStore(path);
   }
+  if (kind === "sqlite") return new SQLiteStore(settings.uri || defaultStorePath(kind));
   const server = SERVER_STORES[kind];
   if (server === undefined) throw unknownStore(settings);
   requireStoreUri(kind, settings.uri);
@@ -1012,7 +1017,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   }
   const kind = storeKind(settings);
   if (!STORES.includes(kind)) throw unknownStore(settings);
-  if (kind !== "kuzu") requireStoreUri(kind, settings.uri);
+  if (!FILE_STORES.includes(kind)) requireStoreUri(kind, settings.uri);
   if (kind === "postgres") requirePostgres(settings.uri!, settings.database);
   requireSchemaMode(settings.schema_mode || "warn");
   requireLevel("level", settings.level || "balanced");

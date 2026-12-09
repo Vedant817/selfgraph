@@ -63,9 +63,10 @@ the default yet, and SelfGraph does not copy a Kuzu graph into it.
 relation id, and endpoints. It writes the same ids and records as every other
 store.
 
-- It is a class you pass to `SelfGraph(store=...)` in Python or
-  `new SelfGraph(store)` in TypeScript. The `store` setting, the CLI, and the MCP
-  server do not name it yet.
+- Select it with `store="sqlite"`, `--store sqlite`, or `SELFGRAPH_STORE=sqlite`,
+  in the CLI, the MCP server, and `selfgraph install` too. `uri` is the file
+  path, default one per project as [below](#from-settings) with a `.sqlite`
+  extension. It ignores `auth` and `database`.
 - Both SDKs write the same tables and the same JSON, so either SDK reads a file
   the other wrote.
 - Download size: none. Python uses the standard library `sqlite3` module and
@@ -166,8 +167,8 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 
 | Setting | Rules |
 |---------|-------|
-| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), or `kuzu`. Unset: embedded Kuzu at the project's default file (below) when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
-| `uri` | Kuzu: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
+| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), `kuzu`, or `sqlite` (uses `SQLiteStore`). Unset: embedded Kuzu at the project's default file (below) when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
+| `uri` | Kuzu and SQLite: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
@@ -178,7 +179,8 @@ working directory. It is
 `~/.selfgraph/projects/<folder name>-<first 12 hex digits of the SHA-256 of its
 real path>.kuzu`, the same in both SDKs, so the CLI and an MCP server started in
 one project share a graph and separate projects never do. In the home folder or
-the filesystem root it is `~/.selfgraph/default.kuzu`. With `read_only` set (the
+the filesystem root it is `~/.selfgraph/default.kuzu`. With `store="sqlite"` and
+no `uri`, the file is the same with a `.sqlite` extension. With `read_only` set (the
 MCP read-only mode), an existing Kuzu file opens read-only, so it never blocks
 other readers.
 

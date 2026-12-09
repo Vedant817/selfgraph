@@ -16,6 +16,7 @@ import {
   Neo4jStore,
   SelfGraph,
   type SelfGraphOptions,
+  SQLiteStore,
   setLogger,
 } from "../src/index.js";
 import type { GraphStore } from "../src/protocols.js";
@@ -110,6 +111,7 @@ export function tempKuzu(prefix: string): string {
 }
 
 const KUZU_PATH = tempKuzu("selfgraph-ts-kuzu-");
+const SQLITE_PATH = join(tempDir("selfgraph-ts-sqlite-"), "graph.sqlite");
 
 export const STORE_SPECS: StoreSpec[] = [
   {
@@ -132,6 +134,11 @@ export const STORE_SPECS: StoreSpec[] = [
     name: "kuzu",
     transactional: false,
     make: () => new KuzuStore(KUZU_PATH, { buffer_pool_size: 128 << 20 }),
+  },
+  {
+    name: "sqlite",
+    transactional: true,
+    make: () => new SQLiteStore(SQLITE_PATH),
   },
   {
     name: "hydradb",

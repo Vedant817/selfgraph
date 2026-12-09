@@ -6,6 +6,7 @@ import { NERExtractor } from "./extraction/basic.js";
 import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr, pyStrip, utf8 } from "./internal/py.js";
+import { now } from "./internal/time.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
 import { L_SOURCE_VERSION, L_TRACE } from "./labels.js";
 import { summarizeError } from "./llm/index.js";
@@ -299,7 +300,7 @@ export class Insert {
     extraction: string | null = null,
     placeholders = false,
   ): Promise<InsertResult> {
-    const createdAt = new Date();
+    const createdAt = now();
     await this.graph.ensureReady();
     const activeSchema = schema ?? this.graph.schema;
     const mode = schemaMode ?? this.graph.schemaMode;
@@ -769,7 +770,7 @@ export class Insert {
    * @param warnings (InsertWarning[]): the sync's warnings, appended to.
    */
   private async removeSynced(sourceId: string, synced: SyncedSource[], warnings: InsertWarning[]): Promise<void> {
-    const at = new Date();
+    const at = now();
     const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at));
     if (removed === null) return;
     const [retired, notes] = removed;

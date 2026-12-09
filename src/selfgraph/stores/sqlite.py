@@ -169,7 +169,9 @@ class SQLiteStore(AutoCommitStore):
             with self._atomic():
                 yield self
 
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
+    async def run_cypher(
+        self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: Any
+    ) -> CypherResult:
         raise StoreError(_NO_CYPHER, code="unsupported_read")
 
     async def initialize(self) -> None:

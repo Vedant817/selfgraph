@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, wraps
 from typing import Any
@@ -115,8 +116,18 @@ def child_edge_id(edge_type: str, child_id: str) -> str:
     return f"{edge_type.replace('_', '').lower()}:{child_id}"
 
 
+_LAST_NOW = [datetime.min.replace(tzinfo=timezone.utc)]
+_NOW_LOCK = threading.Lock()
+
+
 def now() -> datetime:
-    return datetime.now(timezone.utc)
+    """The current UTC time, a microsecond past the last one this process took when the clock has not moved.
+
+    @return (datetime): the aware UTC time.
+    """
+    with _NOW_LOCK:
+        _LAST_NOW[0] = max(datetime.now(timezone.utc), _LAST_NOW[0] + timedelta(microseconds=1))
+        return _LAST_NOW[0]
 
 
 def aware(dt: datetime) -> datetime:

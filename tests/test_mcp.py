@@ -10,6 +10,7 @@ from helpers import (
     HYDRADB,
     KUZU,
     RAW_CYPHER,
+    SQLITE,
     error_links,
     mcp_session,
     preference_update_recorder,
@@ -572,7 +573,7 @@ def test_run_cypher_needs_every_parameter_and_ids_need_their_prefix():
     with mcp_session():
         with pytest.raises(ValidationError, match=r"missing parameter \$a$"):
             run(srv.run_cypher("RETURN $a AS a, '$b' AS b // $c"))
-        if not HYDRADB:
+        if not (HYDRADB or SQLITE):
             assert run(srv.run_cypher("RETURN $a AS a", {"a": 1, "b": 2}))["rows"] == [{"a": 1}]
         for call, kind in (
             (srv.relation_evidence("my-rel"), "relation"),
@@ -758,8 +759,9 @@ def test_results_are_compact_json_without_null_or_empty_fields(server):
     assert result.structured_content == {"result": json.loads(text)}
     assert json.loads(text)["id"] == "t:a" and "aliases" not in json.loads(text)
     assert run(server.call_tool("get_entity", {"id": "t:zz"})).structured_content == {"result": None}
-    cypher = run(server.call_tool("run_cypher", {"query": "RETURN null AS x"}))
-    assert cypher.structured_content["rows"] == json.loads(cypher.content[0].text)["rows"] == [{"x": None}]
+    if not SQLITE:
+        cypher = run(server.call_tool("run_cypher", {"query": "RETURN null AS x"}))
+        assert cypher.structured_content["rows"] == json.loads(cypher.content[0].text)["rows"] == [{"x": None}]
     value = {"a": None, "b": [], "c": {}, "d": {"e": None, "f": [{}]}, "g": [None, 0, False, ""], "h": {"i": {}}}
     assert srv.compact(value) == {"d": {"f": [{}]}, "g": [None, 0, False, ""]}
 

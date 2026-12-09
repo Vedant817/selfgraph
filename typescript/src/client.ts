@@ -16,7 +16,7 @@ import {
   cypherRowsError,
 } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
-import { epochMicros } from "./internal/time.js";
+import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
   pathAttributes,
@@ -441,7 +441,7 @@ export class SelfGraph {
    */
   async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
     checkOptions("diff", options, DIFF_KEYS);
-    const at = new Date();
+    const at = now();
     const start = parseTime(since, "since", at);
     const given = options.cursor != null && isRelativeTime(until) ? null : parseTime(until, "until", at);
     if (start === null) throw new ValidationError("since is required");

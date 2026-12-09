@@ -163,7 +163,7 @@ def test_the_default_kuzu_file_is_one_per_project_and_opens_read_only_for_a_read
 
     def default_in(folder: Path) -> str:
         monkeypatch.chdir(folder)
-        return runtime._default_kuzu_path()
+        return runtime._default_store_path()
 
     digest = hashlib.sha256(os.path.realpath(app).encode()).hexdigest()[:12]
     expected = str(home / ".selfgraph" / "projects" / f"app-{digest}.kuzu")
