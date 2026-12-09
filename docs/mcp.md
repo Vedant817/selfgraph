@@ -416,7 +416,7 @@ With no numbered evidence in the session, `check_citations` fails with
 | Annotation | Tools |
 |------------|-------|
 | `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `draft_schema_from_tables`, `suggest_schema`, `retrieve`, `search`, `neighbors`, `find_path`, `code_impact`, `graph_diff`, `run_cypher` |
-| `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`. |
+| `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`, and on `insert_text` and `upsert_text` from the `write` profile up, where `replace_source` can retire facts. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, `maintenance_migrate_attributes`, `upsert_facts`, `insert_facts`, `index_code`, `sync_folder`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
 ### Argument rules
@@ -451,7 +451,13 @@ the library:
 - `resolver` overrides `--resolver` ([entity resolution](resolution.md)).
 - `contradiction` overrides `--contradiction`
   ([contradictions](schema.md#contradictions)).
-- `schema` and `schema_mode` override `--schema` and `--schema-mode`.
+- `schema` and `schema_mode` override `--schema` and `--schema-mode`. Below
+  the `admin` [profile](#tool-profiles), `schema_mode` cannot be looser than
+  the server's and `schema` is refused when the server has one; both fail with
+  [`profile_required`](errors.md#profile_required).
+- Below the `admin` profile, a relation in `insert_text` or `insert_facts`
+  `facts` cannot list `certifications`, and `insert_text`'s `replace_source`
+  needs the `write` profile or larger. Both fail with `profile_required`.
 - `insert_text`'s `instructions` and `prompts` override the server's extraction
   settings.
 

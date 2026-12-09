@@ -169,6 +169,18 @@ def _kuzu_left_behind(monkeypatch, home):
         return runtime._build_store(GraphSettings())
 
 
+def _core_profile(monkeypatch, call):
+    """Run an MCP tool call while the server serves the core tool profile.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param call (Callable[[], Any]): the call, returning a coroutine.
+    @return (Any): the call's result.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_server, "_settings", settings_from_env(tools="core"))
+        return run(call())
+
+
 def _old_kuzu(monkeypatch, path):
     """Open a KuzuStore while the importable kuzu package reports version 0.11.2.
 
@@ -384,6 +396,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         ),
         "read_only_query": lambda: run_cypher("CREATE (n)"),
         "remote_code_disabled": lambda: mcp_server.index_code(paths=["https://example.test/team/app.git"]),
+        "profile_required": lambda: _core_profile(
+            monkeypatch, lambda: mcp_server.insert_text("x", source_id="s", replace_source=True)
+        ),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
         "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),

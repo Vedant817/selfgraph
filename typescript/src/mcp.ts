@@ -69,7 +69,7 @@ import {
   toolsSetting,
   version,
 } from "./runtime.js";
-import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
+import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema, type SchemaMode } from "./schema.js";
 import { fromTables } from "./tables.js";
 import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { checkOptions, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
@@ -158,11 +158,47 @@ const contradiction = z.enum(CONTRADICTION_MODES).nullish();
 const schemaMode = z.enum(SCHEMA_MODES).nullish();
 const evidence = z.array(z.record(z.string(), z.any())).nullish();
 const SCHEMA_ARGS =
-  " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call.";
+  " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
+  " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
+  " has one, and relations in facts cannot list certifications.";
 const INSERT_REPLY =
   " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
   " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
   " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
+/**
+ * Refuse write arguments that would loosen the server's policy under its tool profile.
+ *
+ * @param g (SelfGraph): the graph the write goes to.
+ * @param a (Record<string, unknown>): the tool arguments: facts, schema, schema_mode, and replace_source.
+ * @return (void): nothing; throws profile_required for an argument the profile does not allow.
+ */
+function checkWritePolicy(g: SelfGraph, a: Record<string, unknown>): void {
+  const current = settings ?? settingsFromEnv();
+  const profile = toolsSetting(current.tools);
+  const rank = (TOOL_PROFILES as readonly string[]).indexOf(profile);
+  const refuse = (reason: string, needed: string, field: string) =>
+    new ValidationError(
+      `${reason}, so it needs the ${needed} tool profile or larger; this server serves the ${profile} profile`,
+      { code: "profile_required", field },
+    );
+  if (a.replace_source === true && rank < 1)
+    throw refuse("replace_source can retire facts other writers stated", "write", "replace_source");
+  if (rank >= 2) return;
+  const held = current.schema_mode || "warn";
+  const mode = a.schema_mode as string | null | undefined;
+  if (mode != null && SCHEMA_MODES.indexOf(mode as SchemaMode) < SCHEMA_MODES.indexOf(held as SchemaMode))
+    throw refuse(`schema_mode '${mode}' is looser than the server's '${held}'`, "admin", "schema_mode");
+  if (a.schema != null && g.schema !== null)
+    throw refuse("schema would replace the server's schema", "admin", "schema");
+  const facts = a.facts as Record<string, unknown> | null | undefined;
+  const relations = facts !== null && typeof facts === "object" && !Array.isArray(facts) ? facts.relations : undefined;
+  (Array.isArray(relations) ? relations : []).forEach((relation, index) => {
+    const listed = relation !== null && typeof relation === "object" ? relation.certifications : undefined;
+    if (listed != null && !(Array.isArray(listed) && listed.length === 0))
+      throw refuse(`facts.relations[${index}] lists certifications`, "admin", "facts");
+  });
+}
+
 const INSERT_RECORDS = ["entities", "relations", "preferences", "decisions", "merges"] as const;
 const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
 type JsonList = Record<string, unknown>[];
@@ -444,8 +480,9 @@ export const TOOLS: Tool[] = [
       "a schema max_count is handled." +
       SCHEMA_ARGS +
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
-      " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
-      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
+      " replace_source (needs source_id and the write tool profile) treats the text as the new content of that" +
+      " source: relations only its older versions stated are retired, and source_diff lists the kept, added, and" +
+      " retired relation ids." +
       " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
       " above its passages." +
       INSERT_REPLY,
@@ -465,8 +502,9 @@ export const TOOLS: Tool[] = [
       facts: optObj,
       full_result: z.boolean().default(false),
     },
-    run: async (g, a) =>
-      boundedInsert(
+    run: async (g, a) => {
+      checkWritePolicy(g, a);
+      return boundedInsert(
         toJsonable(
           surfaced(
             await g.insert.text(a.text, {
@@ -486,7 +524,8 @@ export const TOOLS: Tool[] = [
           ),
         ) as Record<string, unknown>,
         a.full_result,
-      ),
+      );
+    },
   }),
   tool({
     name: "insert_facts",
@@ -519,8 +558,9 @@ export const TOOLS: Tool[] = [
       placeholders: z.boolean().default(false),
       full_result: z.boolean().default(false),
     },
-    run: async (g, a) =>
-      boundedInsert(
+    run: async (g, a) => {
+      checkWritePolicy(g, a);
+      return boundedInsert(
         toJsonable(
           surfaced(
             await g.insert.facts(a.facts, {
@@ -535,7 +575,8 @@ export const TOOLS: Tool[] = [
           ),
         ) as Record<string, unknown>,
         a.full_result,
-      ),
+      );
+    },
   }),
   tool({
     name: "index_code",
@@ -1560,14 +1601,16 @@ const IDEMPOTENT = [
  * The MCP behavior hints for a tool: read-only, destructive, and idempotent.
  *
  * @param name (string): the tool name.
+ * @param tools (string): the tool profile, since insert_text can replace a source from the write profile up.
  * @return (ToolAnnotations): readOnlyHint for a read, else destructiveHint and idempotentHint.
  */
-function toolAnnotations(name: string): ToolAnnotations {
+function toolAnnotations(name: string, tools = "core"): ToolAnnotations {
   if (READ_ONLY.includes(name) || /^(get|list)_/.test(name) || name.endsWith("_versions"))
     return { readOnlyHint: true };
   const deletes = name.startsWith("delete_");
+  const replaces = (name === "insert_text" || name === "upsert_text") && tools !== "core";
   return {
-    destructiveHint: deletes || DESTRUCTIVE.includes(name),
+    destructiveHint: deletes || DESTRUCTIVE.includes(name) || replaces,
     idempotentHint: deletes || IDEMPOTENT.includes(name),
   };
 }
@@ -1739,7 +1782,11 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   for (const t of tools) {
     server.registerTool(
       t.name,
-      { description: t.description, inputSchema: z.looseObject(t.input), annotations: toolAnnotations(t.name) },
+      {
+        description: t.description,
+        inputSchema: z.looseObject(t.input),
+        annotations: toolAnnotations(t.name, profile),
+      },
       (args, extra) => respond(t, args, hinted, tools, extra.signal),
     );
   }

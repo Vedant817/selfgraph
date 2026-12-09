@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from types import FunctionType
-from typing import Annotated, Any, Literal, get_type_hints
+from typing import Annotated, Any, Literal, get_args, get_type_hints
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
@@ -534,6 +534,47 @@ def bounded_sync(data: dict[str, Any], full_result: bool = False) -> dict[str, A
     return {**data, "counts": counts, "truncated": truncated}
 
 
+async def _check_write_policy(
+    facts: Any,
+    schema: dict | None,
+    schema_mode: SchemaMode | None,
+    replace_source: bool = False,
+) -> None:
+    """Refuse write arguments that would loosen the server's policy under its tool profile.
+
+    @param facts (Any): the facts argument, or None.
+    @param schema (dict | None): the per-call schema, or None.
+    @param schema_mode (SchemaMode | None): the per-call schema mode, or None.
+    @param replace_source (bool): whether the call replaces a source.
+    @return (None): nothing; raises profile_required for an argument the profile does not allow.
+    """
+    settings = _settings or settings_from_env()
+    profile = _tool_profile(settings.tools)
+    rank = TOOL_PROFILES.index(profile)
+
+    def refuse(reason: str, needed: str, field: str) -> ValidationError:
+        return ValidationError(
+            f"{reason}, so it needs the {needed} tool profile or larger; this server serves the {profile} profile",
+            code="profile_required",
+            field=field,
+        )
+
+    if replace_source and rank < 1:
+        raise refuse("replace_source can retire facts other writers stated", "write", "replace_source")
+    if rank >= 2:
+        return
+    modes = get_args(SchemaMode)
+    held = settings.schema_mode or "warn"
+    if schema_mode is not None and modes.index(schema_mode) < modes.index(held):
+        raise refuse(f"schema_mode '{schema_mode}' is looser than the server's '{held}'", "admin", "schema_mode")
+    if schema is not None and (await _graph_handle()).schema is not None:
+        raise refuse("schema would replace the server's schema", "admin", "schema")
+    relations = facts.get("relations") if isinstance(facts, dict) else None
+    for index, relation in enumerate(relations if isinstance(relations, list) else []):
+        if isinstance(relation, dict) and relation.get("certifications") not in (None, []):
+            raise refuse(f"facts.relations[{index}] lists certifications", "admin", "facts")
+
+
 async def insert_text(
     text: str,
     source_id: str | None = None,
@@ -561,15 +602,18 @@ async def insert_text(
     same text converges on the same graph instead of duplicating it. Safe to retry. resolver (exact, default,
     fuzzy, or llm) overrides the server's entity resolution for this call. contradiction (off, warn, supersede, llm)
     overrides how a relation that breaks a schema max_count is handled. schema (a SelfGraph schema object) and
-    schema_mode (off, warn, strict) override the server's for this call. instructions and prompts override the
-    extraction instructions and prompt templates for this call. replace_source (needs source_id) treats the text as
-    the new content of that source: relations only its older versions stated are retired, and source_diff lists
-    the kept, added, and retired relation ids. chunking markdown splits the stored text on headings and keeps each
-    chunk's section, which retrieve shows above its passages.
+    schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
+    cannot be looser than the server's, schema is refused when the server has one, and relations in facts cannot list
+    certifications. instructions and prompts override the extraction instructions and prompt templates for this call.
+    replace_source (needs source_id and the write tool profile) treats the text as the new content of that source:
+    relations only its older versions stated are retired, and source_diff lists the kept, added, and retired relation
+    ids. chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows
+    above its passages.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
     warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
     list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
+    await _check_write_policy(facts, schema, schema_mode, replace_source)
     g = await _graph_handle()
     data = to_jsonable(
         surfaced(
@@ -617,14 +661,17 @@ async def insert_facts(
     (exact, default, fuzzy, or llm) overrides the server's entity resolution for this call; each merge is in the
     result's merges. contradiction (off, warn, supersede, llm) overrides how a relation that breaks a schema max_count
     is handled: warn keeps both and reports it, supersede retires the older relation. schema (a SelfGraph schema object)
-    and schema_mode (off, warn, strict) override the server's for this call. placeholders stores a placeholder entity
-    for a reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
-    placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
-    cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
+    and schema_mode (off, warn, strict) override the server's for this call. Below the admin tool profile, schema_mode
+    cannot be looser than the server's, schema is refused when the server has one, and relations in facts cannot list
+    certifications. placeholders stores a placeholder entity for a reference that is neither in the facts nor in the
+    graph, instead of failing, and reports each one as a placeholder_created warning; inserting an entity with that id
+    later fills it in. Evidence without a source_id cites source_id. To keep the source text for passages and
+    citations, pass it with these facts to insert_text.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
     warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
     list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
+    await _check_write_policy(facts, schema, schema_mode)
     at = parse_time(event_time, "event_time")
     g = await _graph_handle()
     data = to_jsonable(
@@ -1632,15 +1679,17 @@ READ_ONLY_INSTRUCTIONS = (
 )
 
 
-def _annotations(name: str) -> dict[str, bool]:
+def _annotations(name: str, tools: str = "core") -> dict[str, bool]:
     """The MCP behavior hints for a tool: read-only, destructive, and idempotent.
 
     @param name (str): the tool name.
+    @param tools (str): the tool profile, since insert_text can replace a source from the write profile up.
     @return (dict[str, bool]): readOnlyHint for a read, else destructiveHint and idempotentHint.
     """
     if name in _READ_ONLY or name.startswith(("get_", "list_")) or name.endswith("_versions"):
         return {"readOnlyHint": True}
-    destructive = name.startswith("delete_") or name in _DESTRUCTIVE
+    replaces = name in ("insert_text", "upsert_text") and tools != "core"
+    destructive = name.startswith("delete_") or name in _DESTRUCTIVE or replaces
     return {"destructiveHint": destructive, "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT}
 
 
@@ -1812,7 +1861,7 @@ def build_server(name: str = "selfgraph"):
         if "annotations" in options:
             from mcp.types import ToolAnnotations
 
-            kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__))
+            kwargs["annotations"] = ToolAnnotations(**_annotations(fn.__name__, profile))
         server.tool(**kwargs)(_tool(fn, hinted))
         _check_arguments(server, fn.__name__, hinted)
     _check_tool_name(server, hinted, lambda name: _unknown_tool(name, read_only, profile, pinned))

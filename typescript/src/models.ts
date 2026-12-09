@@ -582,6 +582,7 @@ export const CertificationInput = z
   })
   .transform((value) => {
     if (value.at === null) throw new ValidationError("certification at must be a datetime or ISO 8601 text");
+    if (value.at.getTime() > Date.now()) throw new ValidationError("certification at must not be in the future");
     return value as typeof value & { at: Date };
   });
 export type CertificationInput = DeepReadonly<z.input<typeof CertificationInput>>;
