@@ -88,9 +88,8 @@ inside `properties` removes that key. The `steps`, `alternative_entities`, and
 **Updates.** An omitted field keeps its value. `null` behaves as `None` does in
 Python:
 
-- On a decision, `null` clears a field.
-- On a relation or preference, `null` keeps the value. Remove a preference field
-  by naming it in `clear`.
+- On a decision, relation, or preference, `null` keeps the value. Remove a
+  decision or preference field by naming it in `clear`.
 
 ## Differences
 

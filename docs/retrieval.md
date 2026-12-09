@@ -421,8 +421,11 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
-undone: a delete, a merge or unmerge, a decay score, a decision update, or an
-entity's changed name, aliases, or external ids read as they are now.
+undone: a merge or unmerge, a decay score, a decision update, or an entity's
+changed name, aliases, or external ids read as they are now. A deleted entity or
+relation is gone at every `known_at`, while a relation the delete restored still
+reads as retired before the delete. If B superseded A and B is deleted, a
+`known_at` read from while B was current shows neither.
 
 ## How it works
 
@@ -521,18 +524,32 @@ From the CLI, run `selfgraph neighbors ID` and `selfgraph path FROM TO`, with
 
 ## Raw Cypher
 
-For queries the typed API does not cover, run Cypher directly:
+For queries the typed API does not cover, run Cypher directly. This counts the
+entities in the graph's namespace on Kuzu, the default store, and prints
+`[{'n': 1}]`:
 
 ```python
-result = await graph.run_cypher(
-    "MATCH (n:Entity {ns: $ns}) RETURN count(n) AS n",
-    {"ns": graph.namespace},
-)
-print(result.rows)
+import asyncio
+
+from selfgraph import KuzuStore, SelfGraph
+
+
+async def main() -> None:
+    async with SelfGraph(store=KuzuStore(":memory:")) as graph:
+        await graph.entities.create("Acme", "Company")
+        result = await graph.run_cypher(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = 'Entity' RETURN count(n) AS n",
+            {"ns": graph.namespace},
+        )
+        print(result.rows)
+
+
+asyncio.run(main())
 ```
 
 `run_cypher` speaks the store's dialect and sees its physical layout, so the
-query above differs per backend. See [Raw Cypher in Backends](backends.md#raw-cypher).
+query differs per backend: Neo4j, Memgraph, and FalkorDB match `(n:Entity)`.
+See [Raw Cypher in Backends](backends.md#raw-cypher).
 
 ## Export to Obsidian
 

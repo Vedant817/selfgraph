@@ -146,7 +146,7 @@ person reviewed. A certified relation:
   longer states it, with a `certified_kept` warning;
 - is kept by [prune](maintenance.md#prune), with the entities it connects,
   unless `include_certified` is set;
-- holds its group back from [dedupe_relations](maintenance.md#dedupe-relations),
+- holds its group back from [dedupe_relations](maintenance.md#dedupe_relations),
   which lists the group in `certified` and leaves it alone;
 - blocks an [unmerge](resolution.md) that would move it to other endpoints
   until it is uncertified;

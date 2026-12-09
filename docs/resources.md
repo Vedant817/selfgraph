@@ -262,8 +262,10 @@ relation removed with an entity, and `maintenance.prune`.
   displaces it, so they never name a deleted relation.
 - A retirement by the [LLM judge](schema.md#llm-judged-contradictions) or by
   [`replace_source`](inserting.md#replacing-a-source) is left as it is.
-- Older versions are not changed. A `known_at` read from before the delete still
-  shows the relation retired.
+- The deleted relation loses every version, so no `known_at` read shows it.
+  Other relations keep their older versions, so a `known_at` read from before
+  the delete still shows a restored relation retired. If B superseded A and B is
+  deleted, a `known_at` read from while B was current shows neither.
 
 ## Evidence
 
@@ -277,7 +279,8 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
   retrying a write that failed partway counts each source once.
 - `evidence` returns a `Page` ordered by evidence id and raises `NotFoundError`
   for an unknown id.
-- Evidence passed to `update` adds records. It never replaces them.
+- Evidence passed to `relations.update` adds records. It never replaces them.
+  `entities.update` takes no evidence.
 - An evidence `confidence` must be from 0 to 1.
 
 ## Relations

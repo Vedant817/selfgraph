@@ -439,8 +439,9 @@ the library:
 `update_relation` adds them to the existing evidence.
 
 **Updates** follow the [library rules](resources.md#clearing-fields). An omitted
-field keeps its value. In `update_decision`, an explicit `null` clears a field
-and `[]` empties `steps` or `alternative_entities`. `update_relation` ignores an
+field keeps its value. In `update_decision`, an explicit `null` also keeps it;
+name the field in `clear` to remove it. `[]` empties `steps` or
+`alternative_entities`. `update_relation` ignores an
 absent `remove_properties` key.
 
 **Reads.**

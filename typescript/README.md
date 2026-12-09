@@ -38,18 +38,21 @@ No server and no LLM, with `npm install @hydradb/selfgraph kuzu`:
 ```ts
 import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
 
-await using graph = new SelfGraph(new KuzuStore("graph.kuzu"));
+const graph = new SelfGraph(new KuzuStore("graph.kuzu"));
+try {
+  await graph.insert.facts({
+    entities: [
+      { type: "Person", name: "Jane Doe" },
+      { type: "Company", name: "Acme" },
+    ],
+    relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
+  });
 
-await graph.insert.facts({
-  entities: [
-    { type: "Person", name: "Jane Doe" },
-    { type: "Company", name: "Acme" },
-  ],
-  relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
-});
-
-const result = await graph.retrieve("who works at Acme");
-console.log(result.context);
+  const result = await graph.retrieve("who works at Acme");
+  console.log(result.context);
+} finally {
+  await graph.close();
+}
 ```
 
 These entities derive the ids `person:jane-doe` and `company:acme` from their
@@ -72,7 +75,7 @@ try {
 }
 ```
 
-Close the graph when you are done: an open server connection keeps Node running. `await using` does it for you (TypeScript 5.2+ or Node 24+).
+Close the graph when you are done: an open server connection keeps Node running. `await using graph = ...` closes it for you, but needs TypeScript 5.2+ or Node 24+.
 
 ## Backends
 
