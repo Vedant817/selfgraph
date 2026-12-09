@@ -2206,8 +2206,8 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the
     place of the newest one, current or retired as it was, only when nothing wrote after them, nothing certified the
     relation, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have
-    made of the version before, in some order. Otherwise a direct statement or a later write shaped the relation, and
-    it stays as it is.
+    made of the version before, in some order. A version before them that was already retired stays retired as it was.
+    Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -2229,16 +2229,12 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
         for r in m.rewrites
         if (r.kind, r.id) == (rw.kind, rw.id) and r.existed and not r.dropped
     ]
-    if (
-        before.invalidated_at is not None
-        or before.certifications
-        or newest.certifications
-        or not _explained(before, stated, newest)
-    ):
+    if before.certifications or newest.certifications or not _explained(before, stated, newest):
         return
     kept = [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in edges[: first - 1]]
     last, ended = edges[first - 1], edges[-1]["props"]
-    ending = {k: ended.get(k) for k in ("is_current", "invalidated_at", "invalidated_by", "invalidated_known_at")}
+    ends = () if before.invalidated_at else ("is_current", "invalidated_at", "invalidated_by", "invalidated_known_at")
+    ending = {k: ended.get(k) for k in ends}
     kept.append((last["type"], last["from_id"], last["to_id"], {**last["props"], **ending}))
     await runner.delete_edges(ns, rw.id)
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, kept)

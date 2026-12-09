@@ -2413,7 +2413,7 @@ function explained(
 /**
  * Put a relation that existed before the merge back to the version it had, when only the merge wrote after it.
  *
- * The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the place of the newest one, current or retired as it was, only when nothing wrote after them, nothing certified the relation, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have made of the version before, in some order. Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
+ * The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the place of the newest one, current or retired as it was, only when nothing wrote after them, nothing certified the relation, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have made of the version before, in some order. A version before them that was already retired stays retired as it was. Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2434,18 +2434,14 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
     .flatMap((m) => m.rewrites)
     .filter((r) => r.kind === rw.kind && r.id === rw.id && r.existed && !r.dropped)
     .map((r) => parseOrThrow(RelationInput, r.rewritten, "relation"));
-  if (
-    before.invalidated_at !== null ||
-    before.certifications.length > 0 ||
-    newest.certifications.length > 0 ||
-    !explained(before, stated, newest)
-  ) {
+  if (before.certifications.length > 0 || newest.certifications.length > 0 || !explained(before, stated, newest)) {
     return;
   }
   const kept: EdgeWrite[] = edges.slice(0, first - 1).map((e) => [e.type, e.from_id, e.to_id, e.props]);
   const last = edges[first - 1]!;
   const ended = edges[edges.length - 1]!.props;
-  const ending = Object.fromEntries(ENDING_KEYS.map((key) => [key, ended[key] ?? null]));
+  const ends = before.invalidated_at ? [] : ENDING_KEYS;
+  const ending = Object.fromEntries(ends.map((key) => [key, ended[key] ?? null]));
   kept.push([last.type, last.from_id, last.to_id, { ...last.props, ...ending }]);
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(ns, L_ENTITY, L_ENTITY, kept);
