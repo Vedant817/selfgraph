@@ -227,8 +227,10 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 | `ok` | True when the answer has words and the other three lists are empty. |
 | `unknown` | Cited numbers that are not in the evidence, sorted. |
 | `uncited` | Sentences with no `[n]`. |
-| `unsupported` | Cited sentences with a term that none of their cited records hold, as `{sentence, cited, missing}`. |
+| `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing}`. A sentence whose cited numbers are all unknown is left out. |
 
+- Evidence with no numbered records, such as the result of a retrieve without
+  `numbered`, raises a `ValidationError` on `evidence`.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
 - The terms checked are words with a digit and capitalized words other than

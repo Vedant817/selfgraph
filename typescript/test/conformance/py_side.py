@@ -5278,6 +5278,7 @@ async def citations(graph):
         "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
         "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
         "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+        "Oslo hosts 9 schools [40, 41].",
     ]
     return to_jsonable(
         {
@@ -5288,6 +5289,8 @@ async def citations(graph):
                 await error_of(g.retrieve("Zoë", numbered="1")),
                 await error_of(g.check_citations("x", [{"n": 1}])),
                 await error_of(g.check_citations(None, [])),
+                await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
+                await error_of(g.check_citations("x", {"evidence": []})),
             ],
         }
     )

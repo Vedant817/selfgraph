@@ -5214,6 +5214,7 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
     "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
     "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+    "Oslo hosts 9 schools [40, 41].",
   ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),
@@ -5223,6 +5224,8 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.retrieve("Zoë", { numbered: "1" as never })),
       await errorOf(() => g.checkCitations("x", [{ n: 1 }] as never)),
       await errorOf(() => g.checkCitations(null as never, [])),
+      await errorOf(async () => g.checkCitations("x", await g.retrieve("Zoë"))),
+      await errorOf(() => g.checkCitations("x", { evidence: [] })),
     ],
   });
 }
