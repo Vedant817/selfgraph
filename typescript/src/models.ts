@@ -1119,13 +1119,11 @@ function choices(values: readonly unknown[]): string {
  * @return (string): the message, such as "field required" or "expected string".
  */
 function issueMessage(issue: z.core.$ZodIssue, value: unknown): string {
-  if (issue.code === "invalid_type") {
-    let at: unknown = value;
-    for (const part of issue.path)
-      at = isPlainObject(at) || Array.isArray(at) ? (at as Record<PropertyKey, unknown>)[part as string] : undefined;
-    if (at === undefined && issue.path.length) return "field required";
-    return `expected ${JSON_TYPES[issue.expected] ?? issue.expected}`;
-  }
+  let at: unknown = value;
+  for (const part of issue.path)
+    at = isPlainObject(at) || Array.isArray(at) ? (at as Record<PropertyKey, unknown>)[part as string] : undefined;
+  if (at === undefined && issue.path.length && issue.code !== "custom") return "field required";
+  if (issue.code === "invalid_type") return `expected ${JSON_TYPES[issue.expected] ?? issue.expected}`;
   if (issue.code === "invalid_value") return `expected ${choices(issue.values)}`;
   if (
     (issue.code === "too_small" || issue.code === "too_big") &&

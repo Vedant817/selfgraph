@@ -2,6 +2,7 @@ import asyncio
 import base64
 import errno
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -9,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+import typing
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError as PydanticValidationError
-from pydantic import validate_call
+from pydantic import create_model, validate_call
 
 from selfgraph import (
     EntityInput,
@@ -671,6 +673,31 @@ def mcp_read_only():
     }
 
 
+def mcp_tool_bounds():
+    """List the bounds and enums every MCP tool schema advertises, per tool and argument.
+
+    @return (dict): {tool: {argument: {keyword: value}}} for each argument with a bound or an enum.
+    """
+    keys = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "enum", "const")
+
+    def bounds(prop):
+        out = {}
+        for part in (prop, *prop.get("anyOf", ())):
+            out |= {key: part[key] for key in keys if key in part}
+            out |= {f"items.{key}": part["items"][key] for key in keys if key in part.get("items", {})}
+        return out
+
+    out = {}
+    for fn in mcp_server._served_tools(False, "all"):
+        params = inspect.signature(fn).parameters
+        hints = typing.get_type_hints(fn, include_extras=True)
+        model = create_model(fn.__name__, **{name: (hints[name], p.default) for name, p in params.items()})
+        props = model.model_json_schema(mode="validation")["properties"]
+        if found := {name: bounds(prop) for name, prop in sorted(props.items()) if bounds(prop)}:
+            out[fn.__name__] = found
+    return dict(sorted(out.items()))
+
+
 TOKEN_CHUNK_TEXTS = [
     "Line one \x85Line two",
     "End of first file. \ufeffSecond file starts here.",
@@ -1151,6 +1178,7 @@ def schema_warnings():
         "llm_setting_errors": llm_setting_errors(),
         "llm_task_settings": llm_task_settings(),
         "mcp_read_only": mcp_read_only(),
+        "mcp_tool_bounds": mcp_tool_bounds(),
         "iso_times": iso_times(),
         "relative_times": relative_times(),
         "intervals": intervals(),

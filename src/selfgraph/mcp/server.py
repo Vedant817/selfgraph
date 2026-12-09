@@ -22,8 +22,9 @@ from weakref import WeakKeyDictionary
 
 from pydantic import BeforeValidator, Field, StrictBool, create_model
 from pydantic import ValidationError as PydanticValidationError
-from pydantic_core import core_schema
+from pydantic_core import PydanticCustomError, core_schema
 
+from .._context import ContextFormat
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
 from .._ops import parse_interval
@@ -35,7 +36,8 @@ from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
 from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
-from ..resources._common import DEFAULT_PAGE_LIMIT
+from ..resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+from ..retrieval import MAX_DEPTH
 from ..runtime import (
     _PARAM_REF,
     DECISION_CLEARABLE,
@@ -68,6 +70,7 @@ from ..runtime import (
     to_jsonable,
 )
 from ..schema import ContradictionMode, Schema, SchemaMode
+from ..tiers import RerankTier, SeedTier
 
 __all__ = ["configure", "close", "build_server", "run_stdio", "run_http", "TOOLS"]
 
@@ -243,11 +246,25 @@ def _json_number(value: Any) -> Any:
     return value
 
 
-Number = Annotated[float, BeforeValidator(_json_number)]
-OptNumber = Annotated[float | None, BeforeValidator(lambda v: v if v is None else _json_number(v))]
-Integer = Annotated[int, Field(ge=-MAX_SAFE_INTEGER, le=MAX_SAFE_INTEGER), BeforeValidator(_json_number)]
-PositiveInteger = Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER), BeforeValidator(_json_number)]
-NonNegativeInteger = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER), BeforeValidator(_json_number)]
+def _safe_integer(value: Any) -> Any:
+    """Reject a number outside the safe integer range before a tighter bound, as the TypeScript server does.
+
+    @param value (Any): the argument value.
+    @return (Any): the value; raises a bound error when it is beyond +/-MAX_SAFE_INTEGER.
+    """
+    _json_number(value)
+    if value < -MAX_SAFE_INTEGER:
+        raise PydanticCustomError("greater_than_equal", "must be >= {ge}", {"ge": -MAX_SAFE_INTEGER})
+    if value > MAX_SAFE_INTEGER:
+        raise PydanticCustomError("less_than_equal", "must be <= {le}", {"le": MAX_SAFE_INTEGER})
+    return value
+
+
+PositiveInteger = Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER), BeforeValidator(_safe_integer)]
+NonNegativeInteger = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER), BeforeValidator(_safe_integer)]
+PageLimit = Annotated[int, Field(ge=1, le=MAX_PAGE_LIMIT), BeforeValidator(_safe_integer)]
+Hops = Annotated[int, Field(ge=1, le=MAX_DEPTH), BeforeValidator(_safe_integer)]
+Fraction = Annotated[float, Field(ge=0, le=1), BeforeValidator(_json_number)]
 DUPLICATE_SCAN_PAIRS = 1_000_000
 
 
@@ -661,9 +678,9 @@ async def sync_folder(
 
 async def code_impact(
     entity_id: str,
-    direction: str = "in",
+    direction: Literal["in", "out"] = "in",
     types: list[str] | None = None,
-    max_depth: Integer | None = None,
+    max_depth: PositiveInteger | None = None,
     limit: PositiveInteger = 500,
     as_of: str | None = None,
     known_at: str | None = None,
@@ -714,7 +731,7 @@ async def get_entity(id: str) -> dict[str, Any] | None:
 async def list_entities(
     type: str | None = None,
     name: str | None = None,
-    limit: Integer = DEFAULT_PAGE_LIMIT,
+    limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
     placeholder: StrictBool | None = None,
 ) -> dict[str, Any]:
@@ -740,14 +757,14 @@ async def find_entities(
     return to_jsonable(await g.entities.find(name, external_id=external_id, type=type, fuzzy=fuzzy, limit=limit))
 
 
-async def entity_evidence(id: str, limit: Integer = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
+async def entity_evidence(id: str, limit: PageLimit = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
     """List the evidence (source, version, chunk, quote, offsets, confidence) supporting an entity. Paged via
     next_cursor."""
     g = await _graph_handle()
     return to_jsonable(await g.entities.evidence(id, limit=limit, cursor=cursor))
 
 
-async def entity_merges(id: str, limit: Integer = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
+async def entity_merges(id: str, limit: PageLimit = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
     """List the merge records of entities that entity resolution folded into this entity: the absorbed input,
     reason, confidence, added aliases, and rewritten references. Paged via next_cursor."""
     g = await _graph_handle()
@@ -853,7 +870,7 @@ async def list_relations(
     from_entity: str | None = None,
     type: str | None = None,
     to_entity: str | None = None,
-    limit: Integer = DEFAULT_PAGE_LIMIT,
+    limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
     include_invalidated: StrictBool = False,
 ) -> dict[str, Any]:
@@ -914,7 +931,9 @@ async def relation_versions(id: str, newest_first: StrictBool = True) -> list[di
     return to_jsonable(await g.relations.versions(id, newest_first=newest_first))
 
 
-async def relation_evidence(id: str, limit: Integer = DEFAULT_PAGE_LIMIT, cursor: str | None = None) -> dict[str, Any]:
+async def relation_evidence(
+    id: str, limit: PageLimit = DEFAULT_PAGE_LIMIT, cursor: str | None = None
+) -> dict[str, Any]:
     """List the evidence (source, version, chunk, quote, offsets, confidence) supporting a relationship across all
     its versions. Paged via next_cursor."""
     g = await _graph_handle()
@@ -934,7 +953,7 @@ async def create_preference(
     stance: Stance = "preference",
     id: str | None = None,
     about_entity: str | None = None,
-    strength: OptNumber = None,
+    strength: Fraction | None = None,
     properties: dict | None = None,
     event_time: str | None = None,
 ) -> dict[str, Any]:
@@ -962,7 +981,7 @@ async def list_preferences(
     subject_entity: str | None = None,
     key: str | None = None,
     stance: Stance | None = None,
-    limit: Integer = DEFAULT_PAGE_LIMIT,
+    limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     """List current preferences, optionally scoped to one subject entity. Paged via next_cursor."""
@@ -978,7 +997,7 @@ async def preference_versions(id: str, newest_first: StrictBool = True) -> list[
 
 async def update_preference(
     id: str,
-    strength: OptNumber = None,
+    strength: Fraction | None = None,
     properties: dict | None = None,
     remove_properties: list[str] | None = None,
     event_time: str | None = None,
@@ -1089,7 +1108,7 @@ async def get_decision(id: str) -> dict[str, Any] | None:
 async def list_decisions(
     actor_entity: str | None = None,
     status: Status | None = None,
-    limit: Integer = DEFAULT_PAGE_LIMIT,
+    limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     """List decision traces, optionally filtered by actor and/or status."""
@@ -1124,18 +1143,18 @@ async def run_cypher(query: str, params: dict | None = None) -> dict[str, Any]:
 async def retrieve(
     query: str | None = None,
     entity_ids: list[str] | None = None,
-    strategy: str | None = None,
+    strategy: Literal["bfs", "dfs", "ppr"] | None = None,
     depth: NonNegativeInteger = 3,
     k: PositiveInteger = 20,
     max_nodes: PositiveInteger = 200,
     budget_tokens: PositiveInteger = 3000,
     as_of: str | None = None,
     known_at: str | None = None,
-    seeds: str | None = None,
+    seeds: SeedTier | None = None,
     skip_hubs: StrictBool = False,
     numbered: StrictBool = False,
-    rerank: str | None = None,
-    context_format: str = "prompt",
+    rerank: RerankTier | None = None,
+    context_format: ContextFormat = "prompt",
     include_subgraph: StrictBool = False,
 ) -> dict[str, Any]:
     """Retrieve graph context for a query by keyword seeds and bounded BFS, DFS, or PageRank ("ppr") ranking.
@@ -1186,10 +1205,10 @@ async def check_citations(answer: str) -> dict[str, Any]:
 async def search(
     query: str,
     types: list[str] | None = None,
-    kinds: list[str] | None = None,
+    kinds: list[Literal["entity", "passage"]] | None = None,
     k: PositiveInteger = 20,
-    seeds: str | None = None,
-    rerank: str | None = None,
+    seeds: SeedTier | None = None,
+    rerank: RerankTier | None = None,
     as_of: str | None = None,
     known_at: str | None = None,
 ) -> dict[str, Any]:
@@ -1205,8 +1224,8 @@ async def search(
 
 async def neighbors(
     entity_id: str,
-    depth: PositiveInteger = 1,
-    direction: str = "both",
+    depth: Hops = 1,
+    direction: Literal["out", "in", "both"] = "both",
     types: list[str] | None = None,
     limit: PositiveInteger = 100,
     as_of: str | None = None,
@@ -1233,8 +1252,8 @@ async def neighbors(
 async def find_path(
     from_id: str,
     to_id: str,
-    max_depth: PositiveInteger = 4,
-    direction: str = "both",
+    max_depth: Hops = 4,
+    direction: Literal["out", "in", "both"] = "both",
     types: list[str] | None = None,
     as_of: str | None = None,
     known_at: str | None = None,
@@ -1258,7 +1277,9 @@ async def find_path(
 
 
 async def maintenance_decay(
-    half_life_days: Number = 30, now: str | None = None, dry_run: StrictBool = True
+    half_life_days: Annotated[float, Field(gt=0), BeforeValidator(_json_number)] = 30,
+    now: str | None = None,
+    dry_run: StrictBool = True,
 ) -> dict[str, Any]:
     """Score every entity and current relation by recency (half-life decay from its latest timestamp) and
     frequency (sources, plus degree for entities) and store it as relevance, without a new version. Never
@@ -1270,7 +1291,7 @@ async def maintenance_decay(
 
 
 async def maintenance_prune(
-    min_relevance: OptNumber = None,
+    min_relevance: Fraction | None = None,
     older_than: str | None = None,
     types: list[str] | None = None,
     relation_types: list[str] | None = None,
@@ -1312,7 +1333,7 @@ async def maintenance_dedupe_relations(dry_run: StrictBool = True) -> dict[str, 
 
 async def maintenance_migrate_attributes(
     type: str,
-    action: str,
+    action: Literal["default", "drop", "rename"],
     from_key: str | None = None,
     to_key: str | None = None,
     key: str | None = None,
@@ -1335,7 +1356,7 @@ async def maintenance_migrate_attributes(
 
 
 async def maintenance_rename_type(
-    old: str, new: str, kind: str = "entity", dry_run: StrictBool = True
+    old: str, new: str, kind: Literal["entity", "relation"] = "entity", dry_run: StrictBool = True
 ) -> dict[str, Any]:
     """Rename an entity type: every entity of type old (ignoring case) takes type new and id new:<name part>, and its
     relations (every version), preferences, decisions, evidence, and merge records move to the new id. With kind
@@ -1348,7 +1369,7 @@ async def maintenance_rename_type(
 
 async def maintenance_duplicate_entities(
     type: str | None = None,
-    threshold: Number = 0.92,
+    threshold: Annotated[float, Field(gt=0, le=1), BeforeValidator(_json_number)] = 0.92,
     limit: PositiveInteger = 100,
     max_comparisons: PositiveInteger | None = DUPLICATE_SCAN_PAIRS,
 ) -> list[dict[str, Any]]:
@@ -1373,7 +1394,7 @@ async def graph_diff(
     until: str | None = None,
     entity: str | None = None,
     timeline: StrictBool = False,
-    limit: Integer | None = DEFAULT_PAGE_LIMIT,
+    limit: PageLimit | None = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
 ) -> dict[str, Any]:
     """List the history stored in the known-time window (since, until], deletes included; entity edits are not visible.

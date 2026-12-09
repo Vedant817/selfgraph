@@ -13,6 +13,7 @@ import threading
 from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -31,7 +32,7 @@ from ._ops import (
     parse_time,
     require_changes,
 )
-from ._serde import EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES
+from ._serde import EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES, json_iso
 from ._unicode import casefold
 from .client import SelfGraph
 from .code._remote import checked_source, remote_name
@@ -1192,6 +1193,8 @@ def to_jsonable(obj: Any) -> Any:
         return obj
     if isinstance(obj, BaseModel):
         return to_jsonable(obj.model_dump(mode="json", by_alias=True))
+    if isinstance(obj, datetime):
+        return json_iso(obj)
     if isinstance(obj, dict):
         return {k: to_jsonable(v) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
