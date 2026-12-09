@@ -266,6 +266,31 @@ def test_a_re_extraction_that_failed_mid_write_is_extracted_again(monkeypatch):
     assert statuses(run(custom.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "updated"}
 
 
+def test_a_retry_of_a_failed_chunk_that_failed_mid_write_is_extracted_again(monkeypatch):
+    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut, _RelationsOut
+
+    failing = [True]
+
+    def entities(system, user):
+        if failing[0] and "Bob" in user:
+            raise RuntimeError("provider 500")
+        return _EntitiesOut(entities=[_EntityOut(type="Person", name=n) for n in ("Ann", "Bob") if n in user])
+
+    g = fresh_graph("sync-partial-crash", llm=FakeLLM({"_EntitiesOut": entities, "_RelationsOut": _RelationsOut()}))
+    sources = {"notes.md": "Ann likes tea. " * 400 + "\n\n" + "Bob likes coffee. " * 400}
+    assert "extraction_partial_failure" in [w.code for w in run(g.insert.sync(sources)).warnings]
+    failing[0] = False
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "failed"}
+    monkeypatch.undo()
+    assert sorted(e.name for e in run(g.entities.list()).items) == (["Ann", "Bob"] if AUTO_COMMIT else ["Ann"])
+    retried = run(g.insert.sync(sources))
+    assert statuses(retried) == {"notes.md": "updated"}
+    assert retried.warnings == []
+    assert sorted(e.name for e in run(g.entities.list()).items) == ["Ann", "Bob"]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "unchanged"}
+
+
 def _yields_likes(extract):
     async def run_it(document):
         """Extract as before, from the text with KNOWS read as LIKES.

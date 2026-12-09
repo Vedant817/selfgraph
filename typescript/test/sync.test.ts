@@ -336,6 +336,34 @@ function suite(spec: StoreSpec): void {
     expect(statuses(await sync())).toEqual({ "a.md": "updated" });
   });
 
+  it("extracts again a retry of a failed chunk that failed mid-write", async () => {
+    let failing = true;
+    const llm: LLMClient = {
+      async generate({ user, output }) {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        if (field !== "entities") return { [field as string]: [] } as never;
+        if (failing && user.includes("Bob")) throw new Error("provider 500");
+        return {
+          entities: ["Ann", "Bob"].filter((n) => user.includes(n)).map((name) => ({ type: "Person", name })),
+        } as never;
+      },
+    };
+    const g = open({ llm });
+    const sources = { "notes.md": `${"Ann likes tea. ".repeat(400)}\n\n${"Bob likes coffee. ".repeat(400)}` };
+    expect((await g.insert.sync(sources)).warnings.map((w) => w.code)).toContain("extraction_partial_failure");
+    failing = false;
+    expect(statuses(await crashDuring(() => g.insert.sync(sources), "upsertRelations"))).toEqual({
+      "notes.md": "failed",
+    });
+    const names = async () => (await g.entities.list()).items.map((e) => e.name).sort();
+    expect(await names()).toEqual(spec.transactional ? ["Ann"] : ["Ann", "Bob"]);
+    const retried = await g.insert.sync(sources);
+    expect(statuses(retried)).toEqual({ "notes.md": "updated" });
+    expect(retried.warnings).toEqual([]);
+    expect(await names()).toEqual(["Ann", "Bob"]);
+    expect(statuses(await g.insert.sync(sources))).toEqual({ "notes.md": "unchanged" });
+  });
+
   it("rejects bad sources before any write", async () => {
     const counter = countingExtractor();
     const g = open({ extractor: counter });
