@@ -250,7 +250,7 @@ def walk(
             if _GENERATED.search(name):
                 _skip(out, source_id, "generated", "minified, generated, or declaration file")
                 continue
-            if languages is not None and lang["id"] not in languages:
+            if languages is not None and lang["id"] not in languages and lang.get("tables") not in languages:
                 _skip(out, source_id, "not_selected", f"{lang['name']} is not among the selected languages")
                 continue
             if lang["grammar"] is None:

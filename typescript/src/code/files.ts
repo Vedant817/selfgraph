@@ -225,7 +225,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
         skip(sourceId, "generated", "minified, generated, or declaration file");
         continue;
       }
-      if (languages !== null && !languages.includes(lang.id)) {
+      if (languages !== null && !languages.includes(lang.id) && !languages.includes(lang.tables ?? "")) {
         skip(sourceId, "not_selected", `${lang.name} is not among the selected languages`);
         continue;
       }

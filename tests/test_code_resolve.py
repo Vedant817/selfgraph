@@ -683,17 +683,17 @@ def test_scala_and_csharp_calls_resolve_through_packages_namespaces_usings_and_t
     render = "method:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer.render"
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "EXTENDS class:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer "
-        "class:csharp/renderers/textrendererbase.cs:textrendererbase#2 scope",
-        "EXTENDS class:csharp/renderers/textrendererbase.cs:textrendererbase "
-        "class:csharp/renderers/rendererbase.cs:rendererbase scope",
-        "EXTENDS class:csharp/renderers/textrendererbase.cs:textrendererbase#2 "
-        "class:csharp/renderers/textrendererbase.cs:textrendererbase scope",
-        f"CALLS {render} method:csharp/renderers/textrendererbase.cs:textrendererbase.write member",
-        f"CALLS {render} method:csharp/syntax/document.cs:document.setdata member",
-        f"CALLS {render} method:csharp/renderers/html/links.cs:links.escape import",
+        "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase#2 scope",
+        "EXTENDS class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase "
+        "class:csharp/renderers/rendererbase.cs:shop.renderers.rendererbase scope",
+        "EXTENDS class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase#2 "
+        "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase scope",
+        f"CALLS {render} method:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase.write member",
+        f"CALLS {render} method:csharp/syntax/document.cs:shop.syntax.document.setdata member",
+        f"CALLS {render} method:csharp/renderers/html/links.cs:shop.renderers.html.links.escape import",
         f"CALLS {render} method:csharp/helpers/documentextensions.cs:shop.helpers.documentextensions.countlinks import",
         "CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render "
-        "method:csharp/helpers/text/escaper.cs:escaper.escape import",
+        "method:csharp/helpers/text/escaper.cs:shop.helpers.text.escaper.escape import",
         f"IMPLEMENTS class:{scala}/page.scala:page interface:{scala}/page.scala:fancy scope",
         f"IMPLEMENTS class:{scala}/page.scala:page interface:{scala}/page.scala:plain scope",
         f"CALLS method:{scala}/page.scala:page.show method:{scala}/page.scala:fancy.render member",

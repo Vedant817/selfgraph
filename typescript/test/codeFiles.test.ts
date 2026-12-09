@@ -38,6 +38,14 @@ async function scan(
 
 const fresh = () => mkdtempSync(join(base, "t-"));
 
+it("selects TSX files along with TypeScript", async () => {
+  const root = fresh();
+  const out = await scan(root, { "a.ts": "", "b.tsx": "", "c.js": "" }, null, { languages: ["typescript"] });
+  expect(out.files.map((f) => f.path)).toEqual(["a.ts", "b.tsx"]);
+  expect(out.skipped.map((s) => [s.path, s.reason])).toEqual([["c.js", "not_selected"]]);
+  expect((await scan(root, {}, null, { languages: ["tsx"] })).files.map((f) => f.path)).toEqual(["b.tsx"]);
+});
+
 it.skipIf(process.getuid?.() === 0 || process.platform === "win32")(
   "reports unreadable files and directories",
   async () => {
