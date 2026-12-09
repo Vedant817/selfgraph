@@ -654,6 +654,7 @@ class KuzuStore(AutoCommitStore):
                     self._raw = False
                     self._plans.clear()
                     self._plans_conn = self._conn
+                    old.close()
             if scope is not None and not scope[0]:
                 scope[0] = True
                 self._leases += 1

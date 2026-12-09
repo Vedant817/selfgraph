@@ -123,3 +123,21 @@ def test_independent_read_does_not_rotate_during_pinned_read():
             await graph.close()
 
     asyncio.run(check())
+
+
+def test_a_reconnect_closes_the_connection_it_replaces():
+    async def check():
+        store = KuzuStore(":memory:", max_db_size=1 << 30, buffer_pool_size=64 << 20)
+        try:
+            await store.initialize()
+            await store.run_cypher("RETURN 1 AS n")
+            old = store._conn
+            store._statements = 500
+            await store.run_cypher("RETURN 1 AS n")
+            assert store._conn is not old
+            with pytest.raises(RuntimeError, match="closed"):
+                old.execute("RETURN 1")
+        finally:
+            await store.close()
+
+    asyncio.run(check())
