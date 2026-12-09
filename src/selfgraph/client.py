@@ -1170,6 +1170,8 @@ class SelfGraph:
                 self._schema_unsaved = False
                 return result
             except TransientError as exc:
+                if getattr(self.store, "waits_for_writers", False):
+                    raise
                 if attempt == _MAX_TX_RETRIES - 1:
                     raise TransientError(
                         f"write contention: could not commit after {_MAX_TX_RETRIES} retries; "

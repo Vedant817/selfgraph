@@ -79,8 +79,9 @@ store.
   takes about 11 MB for the same graph.
 - It runs in write-ahead log mode, so other processes can read the file while
   one writes. A second writer waits up to 5 seconds for the first (in
-  TypeScript without blocking the event loop), then the write retries and
-  finally raises [`write_conflict`](errors.md#write_conflict) naming the file.
+  TypeScript without blocking the event loop), then raises
+  [`write_conflict`](errors.md#write_conflict) naming the file. SelfGraph does
+  not retry it, so the whole wait stays about 5 seconds.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
@@ -266,6 +267,9 @@ before each write, so a raise leaves that write undone.
 A store whose writes other processes can interleave sets
 `isolates_processes = False` (`isolatesProcesses` in TypeScript), so SelfGraph
 logs the warning above.
+A store that already waits for another writer's lock before raising
+`TransientError` sets `waits_for_writers = True` (`waitsForWriters`), so
+SelfGraph raises that error at once instead of retrying the write.
 
 ## Raw Cypher
 

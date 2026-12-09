@@ -103,6 +103,7 @@ def _order(alias: str, column: str, order_by: str) -> str:
 class SQLiteStore(AutoCommitStore):
     query_labels = ()
     isolates_processes = True
+    waits_for_writers = True
 
     def __init__(self, path: str = "selfgraph.sqlite") -> None:
         """Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.

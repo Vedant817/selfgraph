@@ -211,6 +211,27 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await store.close();
   });
 
+  it("names the file in a write_conflict without repeating the wait", async () => {
+    const path = join(dir, "conflict.sqlite");
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.initialize();
+    (store as unknown as { db: { exec(sql: string): void } }).db.exec("PRAGMA busy_timeout = 0");
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const tx = vi.spyOn(store, "transaction");
+    const exc = await g.entities.create("Bob", "Person").catch((e: unknown) => e);
+    expect(tx).toHaveBeenCalledTimes(1);
+    expect(exc).toBeInstanceOf(TransientError);
+    expect(exc).toMatchObject({
+      code: "write_conflict",
+      message: `SQLite database '${path}' is locked by another writer`,
+    });
+    holder.exec("ROLLBACK");
+    holder.close();
+    await g.close();
+  });
+
   it("leaves an empty target file empty when a migrate copy fails", async () => {
     const [kuzu, target] = [join(dir, "partial.kuzu"), join(dir, "partial.sqlite")];
     for (const namespace of ["one", "two"]) {

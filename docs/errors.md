@@ -318,6 +318,9 @@ A concurrent write conflicted and the SDK's own retries ran out. Run the same
 call again: ids are deterministic and inserts are upserts, so a retry does not
 duplicate anything.
 
+On SQLite the message names the locked file. The store waits up to 5 seconds
+for the other writer and the SDK does not retry on top of that wait.
+
 #### `store_busy`
 
 The server timed out or was too busy to take the query. Run the same call again
