@@ -23,6 +23,7 @@ import {
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
+  storedSchemaBytes,
   supersede,
   syncGlobs,
   tokenChunks,
@@ -189,6 +190,11 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       });
     },
   );
+
+  it("stores the same schema JSON bytes in both languages", async () => {
+    const result = await storedSchemaBytes();
+    expect(result).toEqual(py("stored_schema", "-", "-"));
+  });
 
   it.skipIf(!live.get("kuzu"))(
     "reads a stored graph read-only and survives a failed read-only open the same way in both languages",

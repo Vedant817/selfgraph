@@ -1,6 +1,6 @@
 import { ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
-import { L_ENTITY, LABELS } from "./labels.js";
+import { L_ENTITY, L_SCHEMA, LABELS } from "./labels.js";
 import * as ops from "./ops.js";
 import type { EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { typeName } from "./validate.js";
@@ -108,7 +108,7 @@ export function checkSnapshot(rows: unknown): SnapshotRow[] {
 }
 
 /**
- * Write checked snapshot rows into an empty namespace as stored, keeping ids, versions, and timestamps.
+ * Write checked snapshot rows into an empty namespace as stored, keeping a schema the namespace already stores.
  *
  * @param runner (GraphPrimitives): the store, inside a transaction.
  * @param ns (string): the namespace to restore into.
@@ -121,7 +121,7 @@ export async function restoreRows(
   rows: SnapshotRow[],
 ): Promise<{ nodes: number; edges: number }> {
   for (const label of LABELS) {
-    if ((await runner.matchNodes(ns, label, { limit: 1 })).length) {
+    if (label !== L_SCHEMA && (await runner.matchNodes(ns, label, { limit: 1 })).length) {
       throw new ValidationError(
         `cannot import a snapshot into namespace ${pyRepr(ns)}: it already holds data; import into an empty namespace`,
         { field: "namespace" },
@@ -130,7 +130,9 @@ export async function restoreRows(
   }
   const nodes = new Map<string, { label: string; extra: string | null; rows: NodeRow[] }>();
   const edges = new Map<string, { from: string; to: string; rows: EdgeWrite[] }>();
+  const keepStored = (await runner.getNode(ns, L_SCHEMA, L_SCHEMA)) !== null;
   for (const row of rows) {
+    if (keepStored && row.label === L_SCHEMA) continue;
     const props: Props = { ...(row.props as Props), ns };
     if (row.kind === "node") {
       const label = row.label as string;

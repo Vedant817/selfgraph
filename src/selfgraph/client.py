@@ -385,6 +385,7 @@ class SelfGraph:
         check_prompts(self._prompts)
         self._extractor = extractor
         self._schema = as_schema(schema)
+        self._schema_unsaved = self._schema is not None
         require_schema_for_mode(schema_mode, self._schema)
         self._schema_mode: SchemaMode = schema_mode
         self._ready = False
@@ -534,7 +535,24 @@ class SelfGraph:
             raise StoreError(CLOSED_MESSAGE, code="graph_closed")
         await self.store.initialize()
         _warn_unisolated(self.store)
+        await self._load_schema()
         self._ready = True
+
+    async def _load_schema(self) -> None:
+        """Adopt the namespace's stored schema when none was passed, warning when the passed one differs.
+
+        @return (None): nothing.
+        """
+        stored = as_schema(await _ops.stored_schema(self.store, self.namespace))
+        if self._schema is None:
+            self._schema = stored
+        elif stored is not None and stored != self._schema:
+            _log.warning(
+                "namespace %r stores a different schema; "
+                "this graph uses the one passed and stores it on its next write",
+                self.namespace,
+            )
+        self._schema_unsaved = self._schema != stored
 
     async def _ensure_ready(self) -> None:
         """Initialize the store once on first use so callers need not call initialize.
@@ -902,12 +920,12 @@ class SelfGraph:
         """
         entity_id = canonical_entity_id(entity_id)
         require_hops("depth", depth)
+        await self._ensure_ready()
         follow = followed(direction, types, self.schema)
         _ops._require_int("limit", limit)
         if limit < 1:
             raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
         at = _ops.parse_as_of(as_of, known_at)
-        await self._ensure_ready()
         return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
 
     @traced_method("selfgraph.find_path", path_attributes)
@@ -941,9 +959,9 @@ class SelfGraph:
         """
         from_id, to_id = canonical_entity_id(from_id), canonical_entity_id(to_id)
         require_hops("max_depth", max_depth)
+        await self._ensure_ready()
         follow = followed(direction, types, self.schema)
         at = _ops.parse_as_of(as_of, known_at)
-        await self._ensure_ready()
         return await _find_path(self, from_id, to_id, max_depth=max_depth, direction=direction, types=follow, as_of=at)
 
     @_store_call
@@ -1007,6 +1025,7 @@ class SelfGraph:
         indexes: list[LintIssue] = []
         try:
             reader = await self._reader()
+            fields["has_schema"] = self._schema is not None
             indexes = await index_lint(reader)
             counts, issues = await inspect(reader, self.namespace, self._schema)
         except StoreError as exc:
@@ -1032,9 +1051,9 @@ class SelfGraph:
         _ops._require_int("min_count", min_count)
         if min_count < 1:
             raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
+        reader = await self._reader()
         if extend and self._schema is None:
             raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
-        reader = await self._reader()
         entities = await scan_entities(reader, self.namespace)
         relations = await scan_relations(reader, self.namespace)
         return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
@@ -1110,20 +1129,28 @@ class SelfGraph:
         """Restore an export_snapshot into this graph's namespace, which must hold no data.
 
         Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or
-        validated against the schema. The namespace may differ from the one the snapshot was exported from.
+        validated against the schema. The namespace may differ from the one the snapshot was exported from. The
+        snapshot's stored schema is restored and adopted only when this graph has none.
 
         @param rows (list[dict[str, Any]]): the rows export_snapshot returned.
         @return (dict[str, int]): the nodes and edges written.
         """
         checked = check_snapshot(rows)
-        return await self._in_tx(lambda tx: restore_rows(tx, self.namespace, checked))
+        written = await self._in_tx(lambda tx: restore_rows(tx, self.namespace, checked))
+        if self._schema is None:
+            await self._load_schema()
+        return written
 
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()
         for attempt in range(_MAX_TX_RETRIES):
             try:
                 async with self.store.transaction() as tx, _ops.claim_scope():
-                    return await fn(tx)
+                    if self._schema_unsaved and self._schema is not None:
+                        await _ops.store_schema(tx, self.namespace, self._schema)
+                    result = await fn(tx)
+                self._schema_unsaved = False
+                return result
             except TransientError as exc:
                 if attempt == _MAX_TX_RETRIES - 1:
                     raise TransientError(
@@ -1194,6 +1221,7 @@ class SelfGraph:
         @param fields (Any): the create_relation keyword arguments.
         @return (Relation): the created relation.
         """
+        await self._ensure_ready()
         mode, caps = self._contradiction_for(contradiction, self._schema)
         judged = mode == "llm"
         if judged:
@@ -1303,6 +1331,7 @@ class SelfGraph:
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @return (InsertResult): the insert result.
         """
+        await self._ensure_ready()
         created_at = now()
         ns = self.namespace
         warnings = list(warnings or [])

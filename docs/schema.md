@@ -7,8 +7,16 @@ does two things:
 - Every write is checked against it: `insert.text`, `insert.facts`, and entity
   and relation `create` and `update`, from the library, CLI, or MCP.
 
-By default it only reports violations. It lives in the SDK and writes nothing to
-the store.
+By default it only reports violations.
+
+The schema is stored per namespace. The first write of a graph opened with a
+schema stores it, and a graph opened without one loads the namespace's stored
+schema when it first touches the store, so every client on the namespace, such
+as the MCP server next to an SDK app, applies the same aliases and `max_count`
+rules. A graph opened with a schema that differs from the stored one logs a
+warning, uses the schema it was given, and replaces the stored one on its next
+write. Reads store nothing. `graph.schema` reports the stored schema once the
+graph has touched the store, which `initialize()` and `async with` do.
 
 The schema defines types; stored items only name them. `EntityType` and
 `RelationType` are schema definitions, while `Entity.type` and `Relation.type`

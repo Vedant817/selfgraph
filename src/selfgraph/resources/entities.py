@@ -68,6 +68,7 @@ class Entities(Resource):
             the created entity.
         """
         check_options("entities.create", options, ["id", "aliases", "external_ids", "properties"])
+        await self._c._ensure_ready()
         schema = self._c.schema
         if isinstance(type, str):
             type = _ops._clean_text(type)
@@ -111,6 +112,7 @@ class Entities(Resource):
             entities ordered by id.
         """
         check_options("entities.list", options, ["type", "name", "cursor", "limit", "placeholder"])
+        await self._c._ensure_ready()
         canonical = partial(canonical_entity_type, schema=self._c.schema)
         return await self._page(
             _ops.list_entities,
@@ -186,6 +188,7 @@ class Entities(Resource):
         _ops._require_int("limit", limit)
         if limit < 1:
             raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
+        await self._c._ensure_ready()
         canonical = partial(canonical_entity_type, schema=self._c.schema)
         return await resolution.find_entities(
             await self._c._reader(),
@@ -232,6 +235,7 @@ class Entities(Resource):
         @return (InsertResult): the survivor, the moved relations, preferences, and decisions, the merge record, and
             the entity_merged and merge_self_loop warnings.
         """
+        await self._c._ensure_ready()
         return await self._c._write(resolution.merge_entities, survivor_id, absorbed_id, self._c.schema)
 
     async def unmerge(self, merge_id: str) -> UnmergeResult:
@@ -240,6 +244,7 @@ class Entities(Resource):
         @param merge_id (str): the merge record id, from entities.merges or InsertResult.merges.
         @return (UnmergeResult): the reverted record, the recreated entity, the survivor, and what moved back.
         """
+        await self._c._ensure_ready()
         return await self._c._write(resolution.unmerge, merge_id, self._c._caps())
 
     def iterate(
@@ -287,6 +292,7 @@ class Entities(Resource):
         Returns:
             the updated entity.
         """
+        await self._c._ensure_ready()
         self._canonical_type(fields)
         return await self._c._write(_ops.update_entity, id, **self._update_options(), **fields)
 
@@ -301,6 +307,7 @@ class Entities(Resource):
             aliases, external_ids, properties, remove_aliases, remove_properties).
         @return (list[Entity]): the updated entities, in the order given.
         """
+        await self._c._ensure_ready()
         pairs = _ops._split_updates(updates)
         for _, fields in pairs:
             check_options("entities.updateMany", fields, _ops._ENTITY_UPDATE_FIELDS)
@@ -334,6 +341,7 @@ class Entities(Resource):
         @param id (str): the entity id.
         @return (DeleteResult): counts of entities, relation versions, and decisions removed.
         """
+        await self._c._ensure_ready()
         return DeleteResult(**await self._c._write(_ops.delete_entity, id, self._c._caps()))
 
     async def delete_many(self, ids: list[str]) -> DeleteResult:
@@ -348,4 +356,5 @@ class Entities(Resource):
         eids = [_ids.canonical_entity_id(eid) for eid in ids]
         if not eids:
             return DeleteResult()
+        await self._c._ensure_ready()
         return DeleteResult(**await self._c._write(_ops.delete_entities, eids, self._c._caps()))

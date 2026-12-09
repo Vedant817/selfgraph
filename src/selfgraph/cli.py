@@ -315,6 +315,8 @@ async def _check_citations(graph, args):
 
 async def _schema(graph, args):
     if graph.schema is None:
+        await graph.initialize()
+    if graph.schema is None:
         print(f"note: {_NO_SCHEMA}", file=sys.stderr)
     return graph.schema
 
@@ -507,6 +509,8 @@ async def _schema_import(graph, args):
 
 
 async def _schema_export(graph, args):
+    if graph.schema is None:
+        await graph.initialize()
     if graph.schema is None:
         raise ValidationError(f"no schema to export; {_NO_SCHEMA}", code="schema_required")
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
@@ -953,7 +957,13 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-base-url", {}),
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
         ("--llm-concurrency", {"help": "chunks to extract at once, each running the enabled LLM passes (default 4)"}),
-        ("--schema", {"help": "schema JSON file applied to every insert, or inline JSON when it starts with '{'"}),
+        (
+            "--schema",
+            {
+                "help": "schema JSON file applied to every insert and stored for the namespace, "
+                "or inline JSON when it starts with '{'"
+            },
+        ),
         ("--instructions", {"help": "extraction instructions JSON file, or inline JSON when it starts with '{'"}),
         ("--prompts", {"help": "extraction prompt templates JSON file, or inline JSON when it starts with '{'"}),
         ("--schema-mode", {"choices": get_args(SchemaMode), "help": "default warn; strict needs --schema"}),

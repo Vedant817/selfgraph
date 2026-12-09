@@ -2223,6 +2223,7 @@ export async function listNeighbors(
   const depth = options.depth ?? NEIGHBORS_DEFAULTS.depth;
   requireHops("depth", depth);
   const direction = options.direction ?? NEIGHBORS_DEFAULTS.direction;
+  await graph.ensureReady();
   const types = followed(direction, options.types ?? null, graph.schema);
   const limit = options.limit ?? NEIGHBORS_DEFAULTS.limit;
   requireInt("limit", limit);
@@ -2284,6 +2285,7 @@ export async function codeImpact(
   if (direction !== "in" && direction !== "out") {
     throw new ValidationError(`direction must be one of in, out, got ${pyRepr(direction)}`, { field: "direction" });
   }
+  await graph.ensureReady();
   const types = followed(direction, options.types ?? IMPACT_TYPES, graph.schema)!;
   const maxDepth = options.max_depth ?? null;
   if (maxDepth !== null) {
@@ -2438,6 +2440,7 @@ export async function findPath(
   const maxDepth = options.max_depth ?? PATH_DEFAULTS.max_depth;
   requireHops("max_depth", maxDepth);
   const direction = options.direction ?? PATH_DEFAULTS.direction;
+  await graph.ensureReady();
   const types = followed(direction, options.types ?? null, graph.schema);
   const asOf = ops.parseAsOf(options.as_of, options.known_at);
   return flagsPartial<PathResult>(() =>

@@ -1283,7 +1283,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--llm-base-url <url>")
     .option("--llm-timeout <seconds>", "seconds to wait for each LLM call (default 120)")
     .option("--llm-concurrency <n>", "chunks to extract at once, each running the enabled LLM passes (default 4)")
-    .option("--schema <path>", "schema JSON file applied to every insert, or inline JSON when it starts with '{'")
+    .option(
+      "--schema <path>",
+      "schema JSON file applied to every insert and stored for the namespace, or inline JSON when it starts with '{'",
+    )
     .option("--instructions <path>", "extraction instructions JSON file, or inline JSON when it starts with '{'")
     .option("--prompts <path>", "extraction prompt templates JSON file, or inline JSON when it starts with '{'")
     .addOption(
@@ -1435,6 +1438,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .action((_o, cmd) =>
       emit(cmd, async (g) => {
+        if (g.schema === null) await g.initialize();
         if (g.schema === null) process.stderr.write(`note: ${NO_SCHEMA}\n`);
         return g.schema;
       }),
@@ -1488,6 +1492,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .action((o, cmd) =>
       emit(cmd, async (g) => {
+        if (g.schema === null) await g.initialize();
         if (g.schema === null)
           throw new ValidationError(`no schema to export; ${NO_SCHEMA}`, { code: "schema_required" });
         return o.to === "ossie" ? toOssie(g.schema) : toNeo4jOntology(g.schema);

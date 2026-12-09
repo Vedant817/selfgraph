@@ -19,6 +19,10 @@ class FakeStore {
 
   async initialize(): Promise<void> {}
 
+  async getNode(): Promise<null> {
+    return null;
+  }
+
   async matchEdges(): Promise<never[]> {
     return [];
   }

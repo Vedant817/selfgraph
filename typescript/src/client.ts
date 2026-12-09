@@ -204,7 +204,6 @@ export class SelfGraph {
   readonly insert: Insert;
   readonly content: Insert;
   readonly code: Code;
-  readonly schema: ParsedSchema | null;
   private readonly graph: GraphAccess;
   private readonly level: Level;
   private readonly extraction: string | null;
@@ -306,9 +305,9 @@ export class SelfGraph {
     this.resolution = resolution;
     this.store = store;
     this.namespace = namespace;
-    this.schema = asSchema(options.schema);
-    requireSchemaForMode(schemaMode, this.schema);
-    this.graph = new GraphAccess(store, namespace, this.schema, schemaMode, contradiction, {
+    const schema = asSchema(options.schema);
+    requireSchemaForMode(schemaMode, schema);
+    this.graph = new GraphAccess(store, namespace, schema, schemaMode, contradiction, {
       llm: judgeLlm,
       llm_tasks: tasks,
       max_tier: maxTier,
@@ -338,6 +337,15 @@ export class SelfGraph {
     });
     this.content = this.insert;
     this.code = new Code(this.graph, this.insert);
+  }
+
+  /**
+   * The graph-level schema: the one passed, else the namespace's stored schema once the graph has touched the store.
+   *
+   * @return (ParsedSchema | null): the schema, or null when none is set.
+   */
+  get schema(): ParsedSchema | null {
+    return this.graph.schema;
   }
 
   /**
@@ -566,12 +574,13 @@ export class SelfGraph {
    */
   async readiness(): Promise<Readiness> {
     const base = { store: this.store.constructor.name, namespace: this.namespace };
-    const hasSchema = this.schema !== null;
+    let hasSchema = this.schema !== null;
     let counts: ReadinessCounts;
     let lint: LintIssue[];
     let indexes: LintIssue[] = [];
     try {
       [counts, lint] = await this.graph.read(async (store, ns) => {
+        hasSchema = this.schema !== null;
         indexes = await indexLint(store);
         return inspect(store, ns, this.schema);
       });
@@ -614,6 +623,7 @@ export class SelfGraph {
     requireBool("extend", extend);
     requireInt("min_count", minCount);
     if (minCount < 1) throw new ValidationError(`min_count must be >= 1, got ${minCount}`, { field: "min_count" });
+    await this.graph.ensureReady();
     if (extend && this.schema === null) {
       throw new ValidationError("extend needs a graph schema to compare against", { code: "schema_required" });
     }
@@ -672,14 +682,16 @@ export class SelfGraph {
   /**
    * Restore an exportSnapshot into this graph's namespace, which must hold no data.
    *
-   * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from.
+   * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from. The snapshot's stored schema is restored and adopted only when this graph has none.
    *
    * @param rows (SnapshotRow[]): the rows exportSnapshot returned.
    * @return ({ nodes: number; edges: number }): the nodes and edges written.
    */
   async importSnapshot(rows: SnapshotRow[]): Promise<{ nodes: number; edges: number }> {
     const checked = checkSnapshot(rows);
-    return this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
+    const written = await this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
+    if (this.schema === null) await this.graph.loadSchema();
+    return written;
   }
 
   /**

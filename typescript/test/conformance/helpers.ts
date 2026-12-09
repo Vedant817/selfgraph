@@ -54,6 +54,7 @@ export function py(
     | "kuzu_versions"
     | "pg_store"
     | "kuzu_read_only"
+    | "stored_schema"
     | "token_chunks",
   store: string,
   ns: string,

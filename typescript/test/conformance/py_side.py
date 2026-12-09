@@ -35,7 +35,7 @@ from selfgraph import (
     neighbors_mermaid,
 )
 from selfgraph._install import apply_changes, hook_block, merge_hook, plan_install
-from selfgraph._ops import parse_time
+from selfgraph._ops import parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
 from selfgraph._tracing import (
     insert_attributes,
@@ -203,6 +203,36 @@ SHARED_DEFINITION_SPEC = {
         },
     ]
 }
+STORED_SCHEMA_SPEC = {
+    "name": "hr",
+    "version": "2",
+    "entities": [
+        {
+            "name": "Person",
+            "description": "A human \u00e9",
+            "synonyms": ["employee"],
+            "properties": [{"name": "born", "type": "datetime", "required": True}],
+            "definitions": [{"name": "active", "expression": "status = 'on'", "synonyms": ["live"]}],
+        },
+        {
+            "name": "Company",
+            "aliases": ["org", "Soci\u00e9t\u00e9"],
+            "mappings": [{"source": "crm", "table": "accounts", "column": "name"}],
+            "certified": True,
+        },
+        {"name": "Startup", "parent": "Company"},
+    ],
+    "relations": [
+        {
+            "type": "WORKS_AT",
+            "aliases": ["employed_by"],
+            "from": {"types": ["Person"], "max_count": 1},
+            "to": {"types": ["Company"], "min_count": 0},
+            "properties": [{"name": "since", "type": "datetime"}],
+        }
+    ],
+}
+
 SHARED_SYNONYM_SPEC = {
     "entities": [
         {
@@ -2206,6 +2236,31 @@ async def kuzu_param_errors():
         "sorted_map": {"x": {"2": [], "1": {}}},
     }
     return {name: await error_of(store.run_cypher("RETURN $x AS x", params)) for name, params in calls.items()}
+
+
+async def stored_schema_bytes():
+    """Store a schema through the namespace schema ops on an in-memory runner and read it back.
+
+    @return (dict): the stored schema_json text and the schema loaded back from it.
+    """
+
+    class Runner:
+        def __init__(self):
+            self.nodes = {}
+
+        async def upsert_node(self, ns, label, node_id, props):
+            self.nodes[(ns, label, node_id)] = props
+
+        async def get_node(self, ns, label, node_id):
+            return self.nodes.get((ns, label, node_id))
+
+    runner = Runner()
+    await store_schema(runner, "ns", Schema.model_validate(STORED_SCHEMA_SPEC))
+    loaded = Schema.model_validate(await stored_schema(runner, "ns"))
+    return {
+        "schema_json": runner.nodes[("ns", "GraphSchema", "GraphSchema")]["schema_json"],
+        "loaded": to_jsonable(loaded),
+    }
 
 
 async def kuzu_read_only():
@@ -6170,6 +6225,9 @@ async def main():
         return
     if cmd == "kuzu_open_errors":
         json.dump(await kuzu_open_errors(), sys.stdout, sort_keys=True, ensure_ascii=False)
+        return
+    if cmd == "stored_schema":
+        json.dump(await stored_schema_bytes(), sys.stdout, sort_keys=True, ensure_ascii=False)
         return
     if cmd == "kuzu_read_only":
         json.dump(await kuzu_read_only(), sys.stdout, sort_keys=True, ensure_ascii=False)
