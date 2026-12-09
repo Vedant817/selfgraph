@@ -431,8 +431,10 @@ or `removed`, see [Incremental runs](#incremental-runs)), `language`, `source_ve
 counts, and `source_diff`. `notices` lists syntax errors, declarations skipped
 because their name holds a control character, unreadable ignore files, and
 nested `go.mod` and `Cargo.toml` files that resolution does not read,
-`ignored` counts the paths the ignore rules excluded, and `skipped` lists
-each file that was not indexed with its `reason`:
+`ignored` counts the paths the ignore rules excluded, `totals` counts the run
+(`files` by status, `skipped`, the `entities` and `relations` the indexed files
+state, and the relations `retired`), and `skipped` lists each file that was not
+indexed with its `reason`:
 
 | Skip reason | Meaning |
 |-------------|---------|
@@ -468,6 +470,11 @@ Run `graph.code.index` again after an edit and only what changed is written:
   and `retrieve` no longer seed from one that nothing else still states.
 - A file this run skipped as `not_selected`, `no_grammar`, or `grammar_missing`
   keeps what an earlier run indexed for it, since its text was not read.
+
+Each file that retired relations adds one `fact_retired_by_source` warning that
+counts them, such as `40 relations were retired: source util/text.py was
+removed`, and its `source_diff.retired` lists their ids. `totals.retired` sums
+them over the run.
 
 A renamed file shows as `removed` under its old path and `added` under its new
 one. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)

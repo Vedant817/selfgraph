@@ -241,11 +241,9 @@ export function codeRoots(
  * @return (Record<string, unknown>): the summary.
  */
 export function codeSummary(result: CodeIndexResult): Record<string, unknown> {
-  const counts: Record<string, number> = { added: 0, updated: 0, unchanged: 0, removed: 0 };
-  for (const entry of result.files) counts[entry.status]! += 1;
   return {
     roots: result.roots,
-    counts,
+    counts: result.totals.files,
     changed: result.files
       .filter((f) => f.status !== "unchanged")
       .map((f) => ({ path: f.path, status: f.status, entities: f.entities, relations: f.relations })),

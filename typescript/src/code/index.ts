@@ -14,6 +14,7 @@ import {
   type CodeLimits,
   type CodeNotice,
   type CodeSkip,
+  type CodeTotals,
   Extraction,
   type ImpactResult,
   type InsertWarning,
@@ -30,6 +31,49 @@ import type { FileModel, ResolvedEdge } from "./model.js";
 import { available, parseFile } from "./parse.js";
 import { withRoots } from "./remote.js";
 import { CONFIG_FILES, resolve } from "./resolve.js";
+
+/**
+ * Replace a file's per-relation fact_retired_by_source warnings with one that counts them.
+ *
+ * @param path (string): the file's source id.
+ * @param warnings (InsertWarning[]): the warnings of the file's write or removal.
+ * @param retired (number): how many relations the file retired.
+ * @param reason (string): why, after the source id, such as "no longer states them".
+ * @return (InsertWarning[]): the other warnings, then the count, if any relation was retired.
+ */
+function retiredNotes(path: string, warnings: InsertWarning[], retired: number, reason: string): InsertWarning[] {
+  const kept = warnings.filter((w) => w.code !== "fact_retired_by_source");
+  if (retired) {
+    const noun = retired === 1 ? "1 relation was" : `${retired} relations were`;
+    kept.push({
+      code: "fact_retired_by_source",
+      message: `${noun} retired: source ${path} ${reason}; its source_diff.retired lists them`,
+      source_id: path,
+      chunk_id: null,
+      merge_id: null,
+    });
+  }
+  return kept;
+}
+
+/**
+ * Count a code index run: files by status, skipped files, stated entities and relations, and retirements.
+ *
+ * @param files (readonly CodeFile[]): each file's status.
+ * @param skipped (readonly CodeSkip[]): the skipped files.
+ * @return (CodeTotals): the totals.
+ */
+function totalsOf(files: readonly CodeFile[], skipped: readonly CodeSkip[]): CodeTotals {
+  const statuses: Record<string, number> = { added: 0, updated: 0, unchanged: 0, removed: 0 };
+  for (const entry of files) statuses[entry.status]! += 1;
+  return {
+    files: statuses,
+    skipped: skipped.length,
+    entities: files.reduce((sum, f) => sum + f.entities, 0),
+    relations: files.reduce((sum, f) => sum + f.relations, 0),
+    retired: files.reduce((sum, f) => sum + (f.source_diff?.retired.length ?? 0), 0),
+  };
+}
 
 export interface CodeIndexOptions {
   ref?: string | null;
@@ -226,6 +270,7 @@ export class Code {
       notices: notices.sort((a, b) => comparePy(a.path, b.path) || (a.line ?? 0) - (b.line ?? 0)),
       ignored: found.ignored,
       warnings,
+      totals: totalsOf(files, skipped),
     };
   }
 
@@ -308,7 +353,8 @@ export class Code {
         ...counts,
         source_diff: result.source_diff,
       });
-      warnings.push(...result.warnings.filter((w) => w.code !== "placeholder_created"));
+      const notes = result.warnings.filter((w) => w.code !== "placeholder_created");
+      warnings.push(...retiredNotes(path, notes, result.source_diff?.retired.length ?? 0, "no longer states them"));
     }
     return [files, warnings];
   }
@@ -341,7 +387,8 @@ export class Code {
         relations: 0,
         source_diff: { kept: [], added: [], retired },
       });
-      warnings.push(...notes.map((w) => ({ ...w, source_id: path })));
+      const sourced = notes.map((w) => ({ ...w, source_id: path }));
+      warnings.push(...retiredNotes(path, sourced, retired.length, "was removed"));
     }
     return [files, warnings];
   }

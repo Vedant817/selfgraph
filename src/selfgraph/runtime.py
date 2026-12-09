@@ -1041,12 +1041,9 @@ def code_summary(result: CodeIndexResult) -> dict[str, Any]:
     @param result (CodeIndexResult): the result.
     @return (dict[str, Any]): the summary.
     """
-    counts = dict.fromkeys(("added", "updated", "unchanged", "removed"), 0)
-    for entry in result.files:
-        counts[entry.status] += 1
     return {
         "roots": result.roots,
-        "counts": counts,
+        "counts": result.totals.files,
         "changed": [
             {"path": f.path, "status": f.status, "entities": f.entities, "relations": f.relations}
             for f in result.files
