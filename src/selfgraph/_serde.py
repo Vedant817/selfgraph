@@ -15,6 +15,7 @@ from .models import (
     Preference,
     Relation,
     SourceVersion,
+    Tombstone,
 )
 
 _ISO_TIME = re.compile(
@@ -32,6 +33,9 @@ L_CHUNK = "Chunk"
 L_EVIDENCE = "Evidence"
 L_MERGE = "EntityMerge"
 L_MERGE_ENTRY = "EntityMergeEntry"
+L_TOMBSTONE = "Tombstone"
+L_EMBEDDING = "EntityEmbedding"
+L_SCHEMA = "GraphSchema"
 ABOUT_DROPPED = "about_dropped"
 
 R_HAS_PROFILE = "HAS_PROFILE"
@@ -46,7 +50,21 @@ R_CONSIDERED = "CONSIDERED"
 R_HAS_VERSION = "HAS_VERSION"
 R_HAS_CHUNK = "HAS_CHUNK"
 
-LABELS = (L_ENTITY, L_PROFILE, L_TRACE, L_STEP, L_SOURCE, L_SOURCE_VERSION, L_CHUNK, L_EVIDENCE, L_MERGE, L_MERGE_ENTRY)
+LABELS = (
+    L_ENTITY,
+    L_PROFILE,
+    L_TRACE,
+    L_STEP,
+    L_SOURCE,
+    L_SOURCE_VERSION,
+    L_CHUNK,
+    L_EVIDENCE,
+    L_MERGE,
+    L_MERGE_ENTRY,
+    L_TOMBSTONE,
+    L_EMBEDDING,
+    L_SCHEMA,
+)
 EDGE_TYPES = frozenset(
     {
         R_HAS_PROFILE,
@@ -457,4 +475,22 @@ def decode_source_version(props: dict[str, Any]) -> SourceVersion:
         metadata=_loads(props.get("metadata_json"), {}),
         event_time=from_iso(props.get("event_time")),
         created_at=from_iso(props["created_at"]),
+    )
+
+
+@_stored_decode
+def decode_tombstone(props: dict[str, Any]) -> Tombstone:
+    """Rebuild the record of a deleted entity or relation from its stored node.
+
+    @param props (dict[str, Any]): the tombstone node.
+    @return (Tombstone): the tombstone, keyed by the deleted id.
+    """
+    return Tombstone(
+        id=props["target_id"],
+        kind=props["kind"],
+        type=props["type"],
+        cause=props["cause"],
+        deleted_at=from_iso(props["deleted_at"]),
+        from_entity=props.get("from_entity"),
+        to_entity=props.get("to_entity"),
     )

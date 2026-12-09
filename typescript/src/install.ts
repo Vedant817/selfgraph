@@ -31,9 +31,19 @@ const HOOKS = ["post-commit", "post-merge", "post-checkout"];
 const HOOK_START = "# >>> selfgraph code hook >>>";
 const HOOK_END = "# <<< selfgraph code hook <<<";
 const HOOK_BLOCK = /^# >>> selfgraph code hook >>>\n[\s\S]*?^# <<< selfgraph code hook <<<\n?/m;
+const NOTES_START = "<!-- >>> selfgraph memory >>> -->";
+const NOTES_END = "<!-- <<< selfgraph memory <<< -->";
+const NOTES_BLOCK = /^<!-- >>> selfgraph memory >>> -->\n[\s\S]*?^<!-- <<< selfgraph memory <<< -->\n?/m;
+const MDC_HEAD = "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n";
 
 type Scope = "project" | "user";
-type Agent = { folder: string; files: Partial<Record<Scope, string>>; key: string | null; stdio?: boolean };
+type Agent = {
+  folder: string;
+  files: Partial<Record<Scope, string>>;
+  key: string | null;
+  stdio?: boolean;
+  notes?: Partial<Record<Scope, string>>;
+};
 
 const AGENT_SPECS: Record<string, Agent> = {
   claude: { folder: ".claude", files: { project: ".mcp.json", user: ".claude.json" }, key: "mcpServers", stdio: true },
@@ -42,15 +52,33 @@ const AGENT_SPECS: Record<string, Agent> = {
     files: { project: ".cursor/mcp.json", user: ".cursor/mcp.json" },
     key: "mcpServers",
     stdio: true,
+    notes: { project: ".cursor/rules/selfgraph.mdc" },
   },
-  vscode: { folder: ".vscode", files: { project: ".vscode/mcp.json" }, key: "servers", stdio: true },
+  vscode: {
+    folder: ".vscode",
+    files: { project: ".vscode/mcp.json" },
+    key: "servers",
+    stdio: true,
+    notes: { project: ".github/copilot-instructions.md" },
+  },
   gemini: {
     folder: ".gemini",
     files: { project: ".gemini/settings.json", user: ".gemini/settings.json" },
     key: "mcpServers",
+    notes: { project: "GEMINI.md", user: ".gemini/GEMINI.md" },
   },
-  windsurf: { folder: ".codeium/windsurf", files: { user: ".codeium/windsurf/mcp_config.json" }, key: "mcpServers" },
-  codex: { folder: ".codex", files: { project: ".codex/config.toml", user: ".codex/config.toml" }, key: null },
+  windsurf: {
+    folder: ".codeium/windsurf",
+    files: { user: ".codeium/windsurf/mcp_config.json" },
+    key: "mcpServers",
+    notes: { user: ".codeium/windsurf/memories/global_rules.md" },
+  },
+  codex: {
+    folder: ".codex",
+    files: { project: ".codex/config.toml", user: ".codex/config.toml" },
+    key: null,
+    notes: { project: "AGENTS.md", user: ".codex/AGENTS.md" },
+  },
 };
 
 export const AGENTS = Object.keys(AGENT_SPECS);
@@ -565,13 +593,17 @@ export function planInstall(
             env: Object.fromEntries(settings.map(([key, value]) => [`SELFGRAPH_${key.toUpperCase()}`, value])),
           }),
         };
-    for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : [])]) {
+    const notes = agent.notes?.[scope];
+    for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : []), ...(notes ? [notes] : [])]) {
       const path = join(roots[scope], rel);
       const shown = scope === "project" ? rel : `~/${rel}`;
       const old = read(path, shown);
       let text: string | null;
       let files: Record<string, string> | undefined;
-      if (rel !== SKILL) {
+      if (rel === notes) {
+        const block = options.remove ? null : `${NOTES_START}\n${skillFiles()["references/memory.md"]}${NOTES_END}\n`;
+        text = mergeBlock(old, block, NOTES_BLOCK, rel.endsWith(".mdc") ? MDC_HEAD : "");
+      } else if (rel !== SKILL) {
         const write = (value: ServerEntry | null) =>
           agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
         text = write(entry);
@@ -587,7 +619,7 @@ export function planInstall(
         files = skillFiles();
         text = files["SKILL.md"]!;
       }
-      const isPrivate = scope === "user" && rel !== SKILL;
+      const isPrivate = scope === "user" && rel === agent.files[scope];
       if (old !== null || text !== null)
         changes.push({
           agent: name,
@@ -756,16 +788,29 @@ export function hookBlock(
  * @return (string | null): the new text, or null when nothing but a shebang would be left.
  */
 export function mergeHook(text: string | null, block: string | null): string | null {
-  const found = HOOK_BLOCK.exec(text ?? "");
+  return mergeBlock(text, block, HOOK_BLOCK, "#!/bin/sh\n");
+}
+
+/**
+ * Put a marked block into a file, replacing an earlier one, or take it out.
+ *
+ * @param text (string | null): the file's text, or null when it does not exist.
+ * @param block (string | null): the block, or null to remove it.
+ * @param pattern (RegExp): matches the block from its start marker to its end marker.
+ * @param head (string): what a new file starts with before the block.
+ * @return (string | null): the new text, or null when nothing but the head or a shebang would be left.
+ */
+function mergeBlock(text: string | null, block: string | null, pattern: RegExp, head: string): string | null {
+  const found = pattern.exec(text ?? "");
   if (block === null) {
     if (found === null || text === null) return text;
     const rest = text.slice(0, found.index) + text.slice(found.index + found[0].length);
     const left = rest.trim();
-    return !left || (left.startsWith("#!") && !left.includes("\n")) ? null : rest;
+    return !left || left === head.trim() || (left.startsWith("#!") && !left.includes("\n")) ? null : rest;
   }
   if (found !== null && text !== null)
     return text.slice(0, found.index) + block + text.slice(found.index + found[0].length);
-  if (text === null || !text.trim()) return `#!/bin/sh\n${block}`;
+  if (text === null || !text.trim()) return head + block;
   return text + (text.endsWith("\n") ? "" : "\n") + block;
 }
 
@@ -928,7 +973,7 @@ const isStorePackage = (spec: string): boolean => STORE_PACKAGE_NAMES.includes(p
  *
  * @param previous (unknown): the existing entry's arguments.
  * @param next (string[]): the new arguments, with the package of the entry's store when it needs one. The default
- *   ones keep the existing arguments, and others replace them. Either way, only the store package in next stays, and
+ *   ones keep the existing arguments and add any default package they lack, and others replace them. Either way, only the store package in next stays, and
  *   an existing spec of it, such as a pinned version, wins.
  * @return (string[]): the arguments to write.
  */
@@ -939,7 +984,7 @@ function keepArgs(previous: unknown, next: string[]): string[] {
   const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
   const defaults = packagesOf(SERVER_ARGS);
   if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
-    return withPackages(previous, [...PLATFORM_PACKAGES, ...wanted], store);
+    return withPackages(previous, [...defaults, ...wanted], store);
   const pinned = packagesOf(previous).filter((pkg) => isStorePackage(pkg) && store(pkg));
   return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
 }

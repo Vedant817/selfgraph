@@ -11,7 +11,7 @@ import subprocess
 import sys
 import sysconfig
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ __all__ = [
     "plan_hooks",
     "plan_install",
     "install_llm",
+    "missing_server_packages",
     "missing_store_package",
     "server_command",
 ]
@@ -42,6 +43,10 @@ _HOOKS = ("post-commit", "post-merge", "post-checkout")
 _HOOK_START = "# >>> selfgraph code hook >>>"
 _HOOK_END = "# <<< selfgraph code hook <<<"
 _HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\n.*?^{re.escape(_HOOK_END)}\n?", re.M | re.S)
+_NOTES_START = "<!-- >>> selfgraph memory >>> -->"
+_NOTES_END = "<!-- <<< selfgraph memory <<< -->"
+_NOTES_BLOCK = re.compile(rf"^{re.escape(_NOTES_START)}\n.*?^{re.escape(_NOTES_END)}\n?", re.M | re.S)
+_MDC_HEAD = "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n"
 _log = logging.getLogger(__name__)
 
 
@@ -51,15 +56,43 @@ class _Agent:
     files: Mapping[str, str]
     key: str | None
     stdio: bool = False
+    notes: Mapping[str, str] = field(default_factory=dict)
 
 
 _AGENTS = {
     "claude": _Agent(".claude", {"project": ".mcp.json", "user": ".claude.json"}, "mcpServers", stdio=True),
-    "cursor": _Agent(".cursor", {"project": ".cursor/mcp.json", "user": ".cursor/mcp.json"}, "mcpServers", stdio=True),
-    "vscode": _Agent(".vscode", {"project": ".vscode/mcp.json"}, "servers", stdio=True),
-    "gemini": _Agent(".gemini", {"project": ".gemini/settings.json", "user": ".gemini/settings.json"}, "mcpServers"),
-    "windsurf": _Agent(".codeium/windsurf", {"user": ".codeium/windsurf/mcp_config.json"}, "mcpServers"),
-    "codex": _Agent(".codex", {"project": ".codex/config.toml", "user": ".codex/config.toml"}, None),
+    "cursor": _Agent(
+        ".cursor",
+        {"project": ".cursor/mcp.json", "user": ".cursor/mcp.json"},
+        "mcpServers",
+        stdio=True,
+        notes={"project": ".cursor/rules/selfgraph.mdc"},
+    ),
+    "vscode": _Agent(
+        ".vscode",
+        {"project": ".vscode/mcp.json"},
+        "servers",
+        stdio=True,
+        notes={"project": ".github/copilot-instructions.md"},
+    ),
+    "gemini": _Agent(
+        ".gemini",
+        {"project": ".gemini/settings.json", "user": ".gemini/settings.json"},
+        "mcpServers",
+        notes={"project": "GEMINI.md", "user": ".gemini/GEMINI.md"},
+    ),
+    "windsurf": _Agent(
+        ".codeium/windsurf",
+        {"user": ".codeium/windsurf/mcp_config.json"},
+        "mcpServers",
+        notes={"user": ".codeium/windsurf/memories/global_rules.md"},
+    ),
+    "codex": _Agent(
+        ".codex",
+        {"project": ".codex/config.toml", "user": ".codex/config.toml"},
+        None,
+        notes={"project": "AGENTS.md", "user": ".codex/AGENTS.md"},
+    ),
 }
 AGENTS = tuple(_AGENTS)
 
@@ -90,6 +123,24 @@ def _pip_command() -> list[str]:
     return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
 
 
+def _pip_text() -> str:
+    """Show the install command for this interpreter as a shell line.
+
+    @return (str): the command, quoted.
+    """
+    return " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
+
+
+def _has_package(module: str) -> bool:
+    """Report whether this interpreter can import a module from a real package, not a bare namespace folder.
+
+    @param module (str): the top-level module name, such as kuzu.
+    @return (bool): True when the module resolves to a file or a built-in.
+    """
+    spec = importlib.util.find_spec(module)
+    return spec is not None and spec.origin not in (None, "namespace")
+
+
 def missing_store_package(store: str) -> str | None:
     """Say which package a store needs when this interpreter, which the installed server entry runs, lacks it.
 
@@ -97,12 +148,29 @@ def missing_store_package(store: str) -> str | None:
     @return (str | None): the install warning, or None when the store needs no package or it is installed.
     """
     module, extra = _STORE_PACKAGES.get(store, (None, None))
-    if module is None or importlib.util.find_spec(module) is not None:
+    if module is None or _has_package(module):
         return None
-    command = " ".join(f'"{part}"' if " " in part else part for part in _pip_command())
     return (
         f"The {store} store needs the {module} package, and the Python that runs the server does not have it. "
-        f'Run {command} "selfgraph[{extra}]".'
+        f'Run {_pip_text()} "selfgraph[{extra}]".'
+    )
+
+
+def missing_server_packages(stores: Sequence[str]) -> str | None:
+    """Say what to install when this interpreter, which the installed server entry runs, lacks mcp or a store package.
+
+    @param stores (Sequence[str]): the stores the entries resolve to, such as kuzu.
+    @return (str | None): the error message, or None when the server has every package it needs.
+    """
+    needed = [("mcp", "mcp"), *(_STORE_PACKAGES[s] for s in dict.fromkeys(stores) if s in _STORE_PACKAGES)]
+    missing = [(module, extra) for module, extra in needed if not _has_package(module)]
+    if not missing:
+        return None
+    modules = " and ".join(module for module, _ in missing)
+    extras = ",".join(extra for _, extra in missing)
+    return (
+        f"the Python that runs the MCP server does not have the {modules} package{'s' if len(missing) > 1 else ''}; "
+        f'run {_pip_text()} "selfgraph[{extras}]", then run install again'
     )
 
 
@@ -668,13 +736,17 @@ def plan_install(
             entry.update(command=command, args=list(args))
             if settings:
                 entry["env"] = {f"SELFGRAPH_{key.upper()}": value for key, value in settings.items()}
-        for rel in [agent.files[scope], *([_SKILL] if name == "claude" else [])]:
+        notes = agent.notes.get(scope)
+        for rel in [agent.files[scope], *([_SKILL] if name == "claude" else []), *([notes] if notes else [])]:
             path = roots[scope] / rel
             shown = rel if scope == "project" else f"~/{rel}"
             old = _read(path, shown)
             files = None
             store = None
-            if rel != _SKILL:
+            if rel == notes:
+                block = None if remove else f"{_NOTES_START}\n{_skill_files()['references/memory.md']}{_NOTES_END}\n"
+                new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "")
+            elif rel != _SKILL:
                 new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
@@ -688,7 +760,7 @@ def plan_install(
                 changed = new != old or any(
                     _read(path.parent / key, shown) != value for key, value in (files or {}).items()
                 )
-                private = scope == "user" and rel != _SKILL
+                private = scope == "user" and rel == agent.files[scope]
                 holds_secret = private and not remove and new is not None and _holds_secret(new, agent.key)
                 changes.append(Change(name, path, shown, new, changed, files, store, private, holds_secret))
     return changes
@@ -831,17 +903,29 @@ def merge_hook(text: str | None, block: str | None) -> str | None:
     @param block (str | None): the block, or None to remove it.
     @return (str | None): the new text, or None when nothing but a shebang would be left.
     """
-    found = _HOOK_BLOCK.search(text or "")
+    return _merge_block(text, block, _HOOK_BLOCK, "#!/bin/sh\n")
+
+
+def _merge_block(text: str | None, block: str | None, pattern: re.Pattern[str], head: str) -> str | None:
+    """Put a marked block into a file, replacing an earlier one, or take it out.
+
+    @param text (str | None): the file's text, or None when it does not exist.
+    @param block (str | None): the block, or None to remove it.
+    @param pattern (re.Pattern[str]): matches the block from its start marker to its end marker.
+    @param head (str): what a new file starts with before the block.
+    @return (str | None): the new text, or None when nothing but the head or a shebang would be left.
+    """
+    found = pattern.search(text or "")
     if block is None:
         if found is None or text is None:
             return text
         rest = text[: found.start()] + text[found.end() :]
         left = rest.strip()
-        return None if not left or (left.startswith("#!") and "\n" not in left) else rest
+        return None if left in ("", head.strip()) or (left.startswith("#!") and "\n" not in left) else rest
     if found is not None and text is not None:
         return text[: found.start()] + block + text[found.end() :]
     if text is None or not text.strip():
-        return "#!/bin/sh\n" + block
+        return head + block
     return text + ("" if text.endswith("\n") else "\n") + block
 
 

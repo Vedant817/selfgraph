@@ -14,6 +14,7 @@ import pytest
 
 import selfgraph
 from selfgraph import Neo4jStore, SelfGraph
+from selfgraph.client import _UNISOLATED_WARNED
 from selfgraph.errors import HINTS
 
 
@@ -34,13 +35,15 @@ HYDRADB = TEST_STORE == "hydradb"
 CYPHER = TEST_STORE in ("cypher", "memgraph")
 FALKORDB = TEST_STORE == "falkordb"
 KUZU = TEST_STORE == "kuzu"
-RAW_CYPHER = not (HYDRADB or KUZU)
+SQLITE = TEST_STORE == "sqlite"
+RAW_CYPHER = not (HYDRADB or KUZU or SQLITE)
 AUTO_COMMIT = HYDRADB or KUZU or FALKORDB
 NEO4J_URI = _env("SG_NEO4J_URI", "NEO4J_URI", default="bolt://127.0.0.1:7687")
 CYPHER_URI = _env("SG_MEMGRAPH_URI", "CYPHER_URI", default="bolt://127.0.0.1:7688")
 FALKOR_HOST = _env("FALKOR_HOST", default="localhost")
 FALKOR_PORT = int(_env("SG_FALKOR_PORT", "FALKOR_PORT", default="6380"))
 KUZU_PATH = _env("KUZU_PATH", default="/tmp/selfgraph_kuzu_test")
+SQLITE_PATH = _env("SQLITE_PATH", default="/tmp/selfgraph_sqlite_test.db")
 HYDRADB_URI = _env("SG_HYDRADB_URI", "HYDRADB_URI", default="bolt://127.0.0.1:17687")
 HYDRADB_TOKEN = _env("SG_HYDRADB_TOKEN", "HYDRADB_TOKEN", default="local-dev-auth-token-32-characters-long")
 skip_on_falkordb = pytest.mark.skipif(FALKORDB, reason="raw Cypher delete semantics are Neo4j dialect")
@@ -114,9 +117,15 @@ def make_store():
         from selfgraph import KuzuStore
 
         store = KuzuStore(KUZU_PATH)
+    elif SQLITE:
+        from selfgraph import SQLiteStore
+
+        store = SQLiteStore(SQLITE_PATH)
     else:
         store = Neo4jStore(NEO4J_URI, auth=neo4j_auth())
     OPEN_STORES.append(store)
+    if getattr(store, "isolates_processes", True) is False:
+        _UNISOLATED_WARNED[id(store)] = store
     return store
 
 
@@ -383,6 +392,7 @@ def mcp_session(prefix: str = "mcp", **over) -> Iterator[Any]:
 
     run(srv.close())
     over.setdefault("namespace", unique_ns(prefix))
+    over.setdefault("tools", "all")
     run(srv.configure(store_settings(**over)))
     try:
         yield srv

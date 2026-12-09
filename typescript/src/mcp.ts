@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
@@ -52,12 +52,14 @@ import {
   type GraphSettings,
   globPattern,
   namespaceListing,
-  readOnlySetting,
   SYNC_GLOBS,
   scanFolder,
   settingsFromEnv,
   surfaced,
+  switchSetting,
   syncFiles,
+  TOOL_PROFILES,
+  toolsSetting,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
@@ -145,10 +147,10 @@ const evidence = z.array(z.record(z.string(), z.any())).nullish();
 const SCHEMA_ARGS =
   " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call.";
 const INSERT_REPLY =
-  " The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with" +
-  " at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets" +
-  " truncated when a list was cut; full_result returns every record.";
-const INSERT_LISTS = ["entities", "relations", "preferences", "decisions", "warnings", "merges"] as const;
+  " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
+  " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
+  " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
+const INSERT_RECORDS = ["entities", "relations", "preferences", "decisions", "merges"] as const;
 const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
 type JsonList = Record<string, unknown>[];
 
@@ -172,20 +174,20 @@ function firstWarnings(warnings: JsonList): JsonList {
 }
 
 /**
- * Cut each list of an insert result to one page for an MCP reply, and count every list.
+ * Reduce each insert record to its id for an MCP reply, cut each list to one page, and count every list.
  *
  * @param data (Record<string, unknown>): the insert result as JSON.
  * @param fullResult (boolean): return the result as is.
- * @return (Record<string, unknown>): the result with each list cut to DEFAULT_PAGE_LIMIT items (warnings keep one
- *   per code), counts of each full list, and truncated true when a list was cut.
+ * @return (Record<string, unknown>): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
+ *   warnings (one per code), counts of each full list, and truncated true when a list was cut.
  */
 export function boundedInsert(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
   if (fullResult) return data;
   const counts: Record<string, unknown> = {};
   let truncated = false;
-  for (const key of INSERT_LISTS) {
+  for (const key of [...INSERT_RECORDS, "warnings"] as const) {
     const list = data[key] as JsonList;
-    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT);
+    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id);
     counts[key] = list.length;
     truncated ||= kept.length < list.length;
     data[key] = kept;
@@ -490,14 +492,15 @@ export const TOOLS: Tool[] = [
       "each indexed type it names as a base with EXTENDS, or IMPLEMENTS for an interface it implements. A route " +
       "registered with a literal path links its handler to an Endpoint with EXPOSES, and a client call to a literal " +
       "URL links its caller to the one Endpoint it matches with REQUESTS. paths are " +
-      "directories inside the server's working directory (default: the working directory itself) or remote git " +
-      "URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside the working " +
+      "directories inside the server's working directory (default: the working directory itself) or, when the " +
+      "server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside the working " +
       "directory is read, and the project is never run or built. Unchanged files cost no write. languages limits " +
       "the run to these language ids. remove_missing retires the files indexed before that this run did not index. " +
       "Returns counts by status, the files that changed, and the skipped files and notices.",
     input: { ref: z.string().nullish(), paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
     run: async (g, a) => {
-      const roots = codeRoots(a.paths);
+      const allowed = switchSetting((settings ?? settingsFromEnv()).allow_remote_code, "allow_remote_code");
+      const roots = codeRoots(a.paths, "index_code", allowed);
       return codeSummary(
         surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing, ref: a.ref })),
       );
@@ -507,14 +510,16 @@ export const TOOLS: Tool[] = [
     name: "sync_folder",
     description:
       "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
-      "is its path relative to directory, and only the files whose text changed are extracted again. directory is " +
-      "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
-      "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
-      "are skipped). remove_missing retires every other source in the namespace, so relations only it stated are " +
-      "invalidated. resolver and contradiction override the server's for this call. chunking markdown splits each " +
-      "changed file on headings, as insert_text does. Returns each source's status " +
-      "(added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
-      "source_skipped warning per file that could not be read as text.",
+      "is its path relative to directory, and only the files whose text or extraction settings changed are extracted " +
+      "again. directory is inside the server's working directory; nothing outside it is read, and a linked file that " +
+      "leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden " +
+      "directories are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now " +
+      "gone, so relations only they stated are invalidated. resolver and contradiction override the server's for " +
+      "this call. chunking markdown splits each changed file on headings, as insert_text does. force extracts every " +
+      "file again. Returns each source's status (added, updated, unchanged, removed) with its insert result or " +
+      "source diff, and every warning, with a " +
+      "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
+      "is; full_result returns every full record.",
     input: {
       directory: str,
       globs: optList,
@@ -522,6 +527,8 @@ export const TOOLS: Tool[] = [
       resolver,
       contradiction,
       chunking: z.enum(CHUNKINGS).default("tokens"),
+      force: z.boolean().default(false),
+      full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
       const inside = realPath(process.cwd());
@@ -537,8 +544,15 @@ export const TOOLS: Tool[] = [
         resolver: a.resolver,
         contradiction: a.contradiction,
         chunking: a.chunking,
+        force: a.force,
       };
-      return surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside));
+      const data = toJsonable(
+        surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside)),
+      );
+      for (const source of (data as { sources: JsonList }).sources) {
+        if (source.result) source.result = boundedInsert(source.result as Record<string, unknown>, a.full_result);
+      }
+      return data;
     },
   }),
   tool({
@@ -651,10 +665,19 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.entities.unmerge(a.merge_id),
   }),
   tool({
+    name: "retype_entity",
+    description:
+      "Give one entity a new type and the id type:<name part>: its relations move with every version, and its " +
+      "evidence, preferences, and decisions follow. Returns the entity, old_id, and old_type; retype_entity with the " +
+      "new id and old_type undoes it.",
+    input: { id: str, type: str },
+    run: (g, a) => g.entities.retype(a.id, a.type),
+  }),
+  tool({
     name: "update_entity",
     description:
       "Update an entity. aliases/properties/external_ids merge in; remove_aliases/remove_properties drop keys. " +
-      "type can change only its case or spacing (the type is part of the id).",
+      "type can change only its case or spacing (the type is part of the id); use retype_entity for a new type.",
     input: {
       id: str,
       name: optStr,
@@ -970,7 +993,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "graph_diff",
     description:
-      "List the history stored in the known-time window (since, until]; deletes and entity edits are not visible. " +
+      "List the history stored in the known-time window (since, until], deletes included; entity edits are not visible. " +
       "entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since, " +
       "until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists. " +
       "limit (default 50, also when null) pages the changes in timeline order; pass next_cursor back as cursor, " +
@@ -1403,12 +1426,41 @@ const READ_ONLY = [
   "check_citations",
   "maintenance_duplicate_entities",
 ];
+const CORE = [
+  "check_readiness",
+  "check_answerable",
+  "find_entities",
+  "retrieve",
+  "search",
+  "neighbors",
+  "find_path",
+  "insert_facts",
+  "insert_text",
+  "graph_diff",
+  "list_namespaces",
+  "use_namespace",
+];
+const ADMIN = [
+  "draft_schema_from_tables",
+  "suggest_schema",
+  "certify_relation",
+  "uncertify_relation",
+  "run_cypher",
+  "maintenance_decay",
+  "maintenance_prune",
+  "maintenance_dedupe_relations",
+  "maintenance_rename_type",
+  "maintenance_migrate_attributes",
+  "maintenance_duplicate_entities",
+];
+const ALIASES = ["upsert_text", "upsert_facts"];
 const DESTRUCTIVE = [
   "maintenance_prune",
   "maintenance_dedupe_relations",
   "maintenance_rename_type",
   "maintenance_migrate_attributes",
 ];
+const VERBATIM_FIELDS: Record<string, readonly string[]> = { run_cypher: ["rows"] };
 const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", "get_decision"];
 const IDEMPOTENT = [
   "insert_facts",
@@ -1441,13 +1493,31 @@ function toolAnnotations(name: string): ToolAnnotations {
 }
 
 /**
- * The tools a server registers: every tool, or in read-only mode the reads plus use_namespace.
+ * The index in TOOL_PROFILES of the smallest profile that serves a tool.
+ *
+ * @param name (string): the tool name.
+ * @return (number): 0 for core, 1 for write, 2 for admin, 3 for the aliases only all serves.
+ */
+function profileRank(name: string): number {
+  if (CORE.includes(name)) return 0;
+  if (ALIASES.includes(name)) return 3;
+  return ADMIN.includes(name) ? 2 : 1;
+}
+
+/**
+ * The tools a server registers: those of the profile, and in read-only mode only its reads plus use_namespace.
  *
  * @param readOnly (boolean): whether the server is read-only.
+ * @param tools (string): the tool profile: core, write, admin, or all.
  * @return (Tool[]): the tools, in TOOLS order.
  */
-export function servedTools(readOnly: boolean): Tool[] {
-  return TOOLS.filter((t) => !readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace");
+export function servedTools(readOnly: boolean, tools = "core"): Tool[] {
+  const rank = (TOOL_PROFILES as readonly string[]).indexOf(tools);
+  return TOOLS.filter(
+    (t) =>
+      profileRank(t.name) <= rank &&
+      (!readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace"),
+  );
 }
 
 interface CallToolRequest {
@@ -1472,6 +1542,28 @@ interface McpServerLike {
 }
 
 /**
+ * Drop every null, empty list, and empty object field from the objects in a JSON value, keeping list items.
+ *
+ * @param value (unknown): the JSON-ready value.
+ * @param keep (readonly string[]): top-level fields sent as they are, such as run_cypher's query rows.
+ * @return (unknown): the value without null or empty fields.
+ */
+export function compact(value: unknown, keep: readonly string[] = []): unknown {
+  if (Array.isArray(value)) return value.map((item) => compact(item));
+  if (value === null || typeof value !== "object") return value;
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [key, item] of Object.entries(value)) {
+    if (keep.includes(key)) {
+      out[key] = item;
+      continue;
+    }
+    const kept = compact(item);
+    if (kept !== null && (typeof kept !== "object" || Object.keys(kept).length > 0)) out[key] = kept;
+  }
+  return out;
+}
+
+/**
  * Run a tool and shape the outcome as an MCP tool result, so an unknown tool name is a tool error. A tool that can return null always wraps its result as {result}, found or not, as the Python server does.
  *
  * @param target (Tool | string): the tool, or its name.
@@ -1493,15 +1585,17 @@ async function respond(
   const { result, isError } = await graphScope.run(serverGraphs.get(hinted)!, () =>
     evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal)),
   );
-  const content = [{ type: "text", text: JSON.stringify(result, null, 2) }];
-  const nullable = !isError && NULLABLE.includes(typeof target === "string" ? target : target.name);
+  const name = typeof target === "string" ? target : target.name;
+  const sent = compact(result, isError ? [] : (VERBATIM_FIELDS[name] ?? []));
+  const content = [{ type: "text", text: JSON.stringify(sent) }];
+  const nullable = !isError && NULLABLE.includes(name);
   const structured =
-    !nullable && result !== null && typeof result === "object" && !Array.isArray(result) ? result : { result };
+    !nullable && sent !== null && typeof sent === "object" && !Array.isArray(sent) ? sent : { result: sent };
   return { content, structuredContent: structured, isError };
 }
 
 /**
- * Create an MCP server with every tool, or only the reads in read-only mode, requiring @modelcontextprotocol/sdk.
+ * Create an MCP server with the configured profile's tools, only its reads when read-only, requiring @modelcontextprotocol/sdk.
  *
  * @param name (string): the server name.
  * @return (McpServerLike): the server.
@@ -1519,12 +1613,13 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     "the MCP server needs '@modelcontextprotocol/sdk'",
     SelfGraphError,
   );
-  const readOnly = readOnlySetting((settings ?? settingsFromEnv()).read_only);
+  const current = settings ?? settingsFromEnv();
+  const readOnly = switchSetting(current.read_only);
   const instructions = readOnly ? READ_ONLY_INSTRUCTIONS : INSTRUCTIONS;
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
   const hinted = new Set<string>();
-  const tools = servedTools(readOnly);
+  const tools = servedTools(readOnly, toolsSetting(current.tools));
   for (const t of tools) {
     server.registerTool(
       t.name,
@@ -1654,6 +1749,22 @@ export function httpRefusal(
   return null;
 }
 
+/**
+ * The checked token, or a fresh random one announced once on stderr when none was set.
+ *
+ * @param token (string | null): the token from --token or SELFGRAPH_MCP_TOKEN, or null.
+ * @return (string): the bearer token every request must send.
+ */
+function httpToken(token: string | null): string {
+  if (token !== null) return token;
+  const made = randomBytes(32).toString("base64url");
+  process.stderr.write(
+    `selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ${made}'; ` +
+      "set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n",
+  );
+  return made;
+}
+
 interface HttpTransport {
   sessionId?: string;
   onclose?: () => void;
@@ -1661,19 +1772,38 @@ interface HttpTransport {
   close(): Promise<void>;
 }
 
+export interface SessionLimits {
+  idleMs: number;
+  maxSessions: number;
+}
+
+const SESSION_LIMITS: SessionLimits = { idleMs: 30 * 60 * 1000, maxSessions: 10_000 };
+
+interface HttpSession {
+  id: string;
+  server: McpServerLike;
+  transport: HttpTransport;
+  busy: number;
+  timer?: NodeJS.Timeout;
+}
+
 /**
  * Configure the backend and serve the tools over streamable HTTP at /mcp, one MCP session per client.
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
- * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send.
+ * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send;
+ *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr.
+ * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
  */
 export async function runHttp(
   value: GraphSettings | null = null,
   options: HttpOptions = {},
+  limits: SessionLimits = SESSION_LIMITS,
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
-  const { host, port, token } = httpOptions(options);
+  const { host, port, token: given } = httpOptions(options);
+  const token = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
     StreamableHTTPServerTransport: new (options: {
       sessionIdGenerator: () => string;
@@ -1686,30 +1816,69 @@ export async function runHttp(
   );
   await configure(checked);
   const loopback = isLoopback(host);
-  const sessions = new Map<string, HttpTransport>();
+  const sessions = new Map<string, HttpSession>();
+  let opening = 0;
   const send = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) =>
     res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
+  const rpcError = (res: ServerResponse, status: number, code: number, message: string) =>
+    send(res, status, { jsonrpc: "2.0", id: null, error: { code, message } });
+  const forget = (session: HttpSession) => {
+    clearTimeout(session.timer);
+    if (sessions.get(session.id) === session) sessions.delete(session.id);
+  };
+  const expire = (session: HttpSession) => {
+    forget(session);
+    return session.server.close().catch(() => undefined);
+  };
+  const hold = (session: HttpSession, res: ServerResponse) => {
+    clearTimeout(session.timer);
+    session.busy += 1;
+    res.once("close", () => {
+      session.busy -= 1;
+      if (session.busy === 0 && sessions.get(session.id) === session)
+        session.timer = setTimeout(() => void expire(session), limits.idleMs).unref();
+    });
+  };
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const refusal = httpRefusal(req.headers, loopback, token);
     if (refusal !== null) {
       const [status, error] = refusal;
+      process.stderr.write(
+        `selfgraph mcp: refused a request from ${req.socket.remoteAddress ?? "unknown"} with ${status}: ${error}\n`,
+      );
       return send(res, status, { error }, status === 401 ? { "www-authenticate": "Bearer" } : {});
     }
     if (new URL(req.url ?? "/", "http://localhost").pathname !== "/mcp")
       return res.writeHead(404, { "content-type": "text/plain" }).end("Not Found");
     const id = req.headers["mcp-session-id"];
-    const transport = typeof id === "string" ? sessions.get(id) : undefined;
-    if (transport !== undefined) return transport.handleRequest(req, res);
-    if (id !== undefined)
-      return send(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null });
-    const fresh = new StreamableHTTPServerTransport({
-      sessionIdGenerator: randomUUID,
-      onsessioninitialized: (sid) => sessions.set(sid, fresh),
-    });
-    fresh.onclose = () => sessions.delete(fresh.sessionId ?? "");
-    await (await buildServer()).connect(fresh);
-    await fresh.handleRequest(req, res);
-    if (fresh.sessionId === undefined) await fresh.close();
+    const session = typeof id === "string" ? sessions.get(id) : undefined;
+    if (session !== undefined) {
+      hold(session, res);
+      return session.transport.handleRequest(req, res);
+    }
+    if (id !== undefined) return rpcError(res, 404, -32600, "Session not found");
+    if (sessions.size + opening >= limits.maxSessions) return rpcError(res, 503, -32603, "Too many open sessions");
+    opening += 1;
+    try {
+      const server = await buildServer();
+      const fresh = new StreamableHTTPServerTransport({
+        sessionIdGenerator: randomUUID,
+        onsessioninitialized: (sid) => {
+          const opened: HttpSession = { id: sid, server, transport: fresh, busy: 0 };
+          sessions.set(sid, opened);
+          hold(opened, res);
+        },
+      });
+      fresh.onclose = () => {
+        const opened = sessions.get(fresh.sessionId ?? "");
+        if (opened?.server === server) forget(opened);
+      };
+      await server.connect(fresh);
+      await fresh.handleRequest(req, res);
+      if (fresh.sessionId === undefined) await server.close();
+    } finally {
+      opening -= 1;
+    }
   };
   const http = createServer((req, res) => {
     serve(req, res).catch(() => res.headersSent || send(res, 500, { error: "internal error" }));
@@ -1722,6 +1891,7 @@ export async function runHttp(
   return {
     url: `http://${shown}:${port}/mcp`,
     close: async () => {
+      await Promise.all([...sessions.values()].map(expire));
       http.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => resolve()));
       await close();

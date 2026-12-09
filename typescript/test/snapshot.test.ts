@@ -1,0 +1,156 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { beforeAll, expect, it } from "vitest";
+
+import { relationId, type SelfGraph, ValidationError } from "../src/index.js";
+import { toJsonable } from "../src/output.js";
+import {
+  buildCli,
+  forEachStore,
+  freshGraphs,
+  runCli,
+  SINGLE_EMPLOYER,
+  type StoreSpec,
+  tempDir,
+  worksAt,
+} from "./helpers.js";
+
+const ANN_ACME = relationId("person:ann", "WORKS_AT", "company:acme");
+const ANN_GLOBEX = relationId("person:ann", "WORKS_AT", "company:globex");
+const ANN = { type: "Person", name: "Ann" };
+const ACME = { type: "Company", name: "Acme" };
+
+async function instant(): Promise<Date> {
+  await new Promise((r) => setTimeout(r, 10));
+  const stamp = new Date();
+  await new Promise((r) => setTimeout(r, 10));
+  return stamp;
+}
+
+/**
+ * Fill a graph with a source passage, a retired relation version, and a merge, then take a time after all of it.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<Date>): a time after every write.
+ */
+async function fill(g: SelfGraph): Promise<Date> {
+  const facts = { entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme", 2020)] };
+  await g.insert.text("Ann works at Acme since 2020.", { source_id: "cv", facts });
+  const more = [
+    { type: "Company", name: "Globex" },
+    { type: "Person", name: "Annie" },
+  ];
+  await g.insert.facts({ entities: more, relations: [worksAt("person:ann", "company:globex", 2021)] });
+  await g.entities.merge("person:ann", "person:annie");
+  return instant();
+}
+
+/**
+ * Read what a restore must keep: search hits, as_of and known_at reads, relation versions, and merges.
+ *
+ * @param g (SelfGraph): the graph.
+ * @param held (Date): a time after the original writes.
+ * @return (Promise<Record<string, unknown>>): the reads.
+ */
+async function view(g: SelfGraph, held: Date): Promise<Record<string, unknown>> {
+  const ids = async (at: { as_of?: Date; known_at?: Date }) =>
+    (await g.retrieve("Ann", at)).subgraph.relations.map((r) => r.id).sort();
+  return {
+    hits: (await g.search("Ann Acme")).hits.map((hit) => [hit.kind, hit.id]),
+    as_of: await ids({ as_of: new Date("2020-06-01T00:00:00Z") }),
+    known_at: await ids({ known_at: held }),
+    versions: toJsonable(await g.relations.versions(ANN_ACME)),
+    merges: toJsonable((await g.entities.merges("person:ann")).items),
+  };
+}
+
+function suite(spec: StoreSpec) {
+  const open = freshGraphs(spec, "snapshot");
+  const employer = () => open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+
+  it("restores sources, passages, versions, merges, and timestamps", async () => {
+    const g = employer();
+    const held = await fill(g);
+    const rows = await g.exportSnapshot();
+    const back = employer();
+    expect(await back.importSnapshot(rows)).toEqual({ nodes: rows.length - 6, edges: 4 });
+    const again = await back.exportSnapshot();
+    expect(again[0]).toEqual({ kind: "snapshot", version: 1, namespace: back.namespace });
+    expect(again.slice(1)).toEqual(rows.slice(1));
+    const seen = await view(back, held);
+    expect(seen).toEqual(await view(g, held));
+    const version = (await g.relations.evidence(ANN_ACME)).items[0]!.source_version;
+    expect(seen.hits).toContainEqual(["passage", `${version}:chunk:0`]);
+    expect([seen.as_of, seen.known_at]).toEqual([[ANN_ACME], [ANN_GLOBEX]]);
+    const retired = (await back.relations.versions(ANN_ACME)).map((v) => v.invalidated_at?.toISOString());
+    expect(retired).toEqual(["2021-01-01T00:00:00.000Z"]);
+  });
+
+  it("needs an empty namespace and valid rows", async () => {
+    const g = employer();
+    await fill(g);
+    const rows = await g.exportSnapshot();
+    const err = await g.importSnapshot(rows).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ValidationError);
+    expect([(err as ValidationError).code, (err as ValidationError).field]).toEqual(["invalid_argument", "namespace"]);
+    expect((err as Error).message).toBe(
+      `cannot import a snapshot into namespace '${g.namespace}': it already holds data; import into an empty namespace`,
+    );
+    const bad: [unknown, string][] = [
+      [{ rows }, "snapshot must be a list of rows, got object"],
+      [[], "snapshot row 0 must be a header with kind 'snapshot' and version 1"],
+      [[{ ...rows[0], version: 2 }], "snapshot row 0 must be a header with kind 'snapshot' and version 1"],
+      [[rows[0], { ...rows[1], label: "Nope" }], "snapshot row 1 is not a valid node or edge row"],
+      [[rows[0], { ...rows.at(-1), from_id: null }], "snapshot row 1 is not a valid node or edge row"],
+    ];
+    for (const [given, message] of bad) {
+      const thrown = await employer()
+        .importSnapshot(given as Record<string, unknown>[])
+        .catch((e: unknown) => e);
+      expect([(thrown as Error).message, (thrown as ValidationError).field]).toEqual([message, "snapshot"]);
+    }
+  });
+
+  it("rejects an edge whose endpoint is not a node row", async () => {
+    const g = employer();
+    await g.insert.facts({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme", 2020)] });
+    const rows = await g.exportSnapshot();
+    const kept = rows.filter((r) => !(r.kind === "node" && (r.props as { id: string }).id === "company:acme"));
+    const edge = kept.findIndex((r) => r.kind === "edge" && r.to_id === "company:acme");
+    const thrown = await employer()
+      .importSnapshot(kept)
+      .catch((e: unknown) => e);
+    expect([(thrown as Error).message, (thrown as ValidationError).code, (thrown as ValidationError).field]).toEqual([
+      `snapshot row ${edge} is an edge whose to node Entity 'company:acme' is not a node row in the snapshot`,
+      "invalid_argument",
+      "snapshot",
+    ]);
+  });
+}
+
+await forEachStore("snapshot", suite);
+
+const dir = tempDir("sg-snapshot-cli-");
+const cli = (ns: string, args: string[]) =>
+  runCli(["--store", "kuzu", "--uri", join(dir, "cli.kuzu"), "--namespace", ns, ...args], {
+    env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined },
+  });
+
+beforeAll(buildCli);
+
+it("exports snapshot JSONL that import snapshot restores", () => {
+  const input = join(dir, "facts.json");
+  writeFileSync(input, JSON.stringify({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme")] }));
+  expect(cli("source", ["insert", "facts", input]).code).toBe(0);
+  const lines = (cli("source", ["export", "snapshot"]).out as string).trim().split("\n");
+  const rows = lines.map((line) => JSON.parse(line));
+  expect(rows[0]).toEqual({ kind: "snapshot", version: 1, namespace: "source" });
+  const file = join(dir, "graph.jsonl");
+  const count = (kind: string) => rows.filter((row) => row.kind === kind).length;
+  const counts = { nodes: count("node"), edges: count("edge") };
+  expect(cli("source", ["export", "snapshot", file]).out).toEqual({ file, ...counts });
+  expect(cli("copy", ["import", "snapshot", file]).out).toEqual({ file, ...counts });
+  const copied = (cli("copy", ["export", "snapshot"]).out as string).trim().split("\n");
+  expect(copied.slice(1)).toEqual(lines.slice(1));
+});

@@ -14,6 +14,7 @@ import {
   buildServer,
   callTool,
   close,
+  compact,
   configure as configureServer,
   isBlockedQuery,
   runStdio,
@@ -35,7 +36,7 @@ const TOOL_NAMES =
   create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
-  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
+  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve retype_entity run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation upsert_facts upsert_text use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -48,7 +49,7 @@ afterAll(close);
  * @return (Promise<void>): resolves once the server is configured.
  */
 function configure(settings: Partial<GraphSettings> = {}): Promise<void> {
-  return configureServer({ ...DEFAULT_SETTINGS, store: "kuzu", uri, ...settings });
+  return configureServer({ ...DEFAULT_SETTINGS, store: "kuzu", uri, tools: "all", ...settings });
 }
 
 /**
@@ -201,7 +202,7 @@ it("graph_diff returns stored changes and validates the window", async () => {
     until: "2100-01-01",
   });
   expect(result.entities_created.map((e) => e.id)).toEqual(["person:ann"]);
-  expect(result.limitations).toEqual(["Deletes and entity edits are not visible."]);
+  expect(result.limitations).toEqual(["Entity edits are not visible."]);
   expect((await callTool("graph_diff", { since: "2100-01-01", until: "1900-01-01" })).isError).toBe(true);
   await mcpOk("create_entity", { name: "Anvil", type: "Tool" });
   const anvil = await mcpOk<{ entities_created: { id: string }[] }>("graph_diff", {
@@ -250,14 +251,14 @@ it("graph_diff pages by default", async () => {
   expect(rest.next_cursor).toBeNull();
 });
 
-it("insert tools send one page of each list with counts", async () => {
+it("insert tools send ids and counts unless full_result", async () => {
   await configure({ namespace: uniqueNs("mcp_insert_page") });
   const small = await mcpOk<InsertReply>("insert_facts", { facts: A_KNOWS_B });
   expect([small.counts, small.truncated]).toEqual([
     { entities: 2, relations: 1, preferences: 0, decisions: 0, warnings: 0, merges: 0 },
     false,
   ]);
-  expect(small.relations.map((r) => r.id)).toEqual(["relation:ab"]);
+  expect([small.entities, small.relations]).toEqual([["t:a", "t:b"], ["relation:ab"]]);
   const count = DEFAULT_PAGE_LIMIT + 5;
   for (const tool of ["insert_facts", "upsert_facts"]) {
     const args = { facts: peopleAtMissingCompanies(count, tool), placeholders: true };
@@ -268,7 +269,7 @@ it("insert tools send one page of each list with counts", async () => {
     for (const key of ["entities", "relations"] as const) {
       expect(lean.counts[key]).toBe(full[key].length);
       expect(full[key].length).toBeGreaterThanOrEqual(count);
-      expect(lean[key].map((r) => r.id)).toEqual(full[key].slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id));
+      expect(lean[key]).toEqual(full[key].slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id));
     }
     expect([lean.counts.warnings, lean.warnings.length]).toEqual([count, DEFAULT_PAGE_LIMIT]);
     expect(new Set(lean.warnings.map((w) => w.code))).toEqual(new Set(["placeholder_created"]));
@@ -340,7 +341,11 @@ describe("MCP run_cypher guard", () => {
 
 it("enforces raw Cypher limits before store dispatch", async () => {
   const result = { columns: [], rows: [], counters: {}, warnings: [] };
-  const store = { initialize: vi.fn().mockResolvedValue(undefined), runCypher: vi.fn().mockResolvedValue(result) };
+  const store = {
+    initialize: vi.fn().mockResolvedValue(undefined),
+    getNode: vi.fn().mockResolvedValue(null),
+    runCypher: vi.fn().mockResolvedValue(result),
+  };
   const graph = new SelfGraph(store as unknown as GraphStore);
   const prefix = "RETURN 1 // ";
   const exactBytes = prefix + "é".repeat((65_536 - prefix.length) / 2);
@@ -363,8 +368,9 @@ it("enforces raw Cypher limits before store dispatch", async () => {
     `RETURN '${ignored}' AS \`${ignored}\` /* ${ignored} */`,
   ]) {
     await expect(graph.runCypher(query)).resolves.toEqual(result);
-    expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined);
+    expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined, { timeout: 30, max_rows: 10_000 });
   }
+  expect(store.getNode).toHaveBeenCalledWith("default", "GraphSchema", "GraphSchema");
 });
 
 /**
@@ -465,11 +471,12 @@ describe("MCP tools over Kuzu", () => {
     );
     const dated = "insert_facts create_relation update_relation create_preference update_preference create_decision";
     for (const name of [...dated.split(" "), "update_decision"]) expect(keys(name), name).toContain("event_time");
-    const inserted = await mcpOk<{ relations: Array<{ event_time: string }> }>("insert_facts", {
+    const inserted = await mcpOk<{ relations: string[] }>("insert_facts", {
       facts: A_KNOWS_B,
       event_time: "2020-05-01",
     });
-    expect(inserted.relations[0]!.event_time).toBe("2020-05-01T00:00:00Z");
+    const stored = await mcpOk("get_relation", { id: inserted.relations[0]! });
+    expect(stored.event_time).toBe("2020-05-01T00:00:00Z");
     const at = { event_time: "2020-01-02T03:04:05+00:00" };
     const rel = await mcpOk("create_relation", { from_entity: "t:b", type: "WORKS_AT", to_entity: "t:a", ...at });
     expect(rel.event_time).toMatch(/^2020-01-02T03:04:05/);
@@ -689,7 +696,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 57 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 58 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -783,15 +790,17 @@ describe("MCP tools over Kuzu", () => {
   it("takes a resolver on insert and unmerges by id", async () => {
     await configure({ namespace: "mcp_resolution" });
     await mcpOk("insert_facts", { facts: { entities: [{ type: "Person", name: "Robert", aliases: ["Bob"] }] } });
-    const res = await mcpOk<{ merges: Array<{ id: string }>; warnings: Array<{ code: string }> }>("insert_facts", {
+    const res = await mcpOk<{ merges: string[]; warnings: Array<{ code: string }> }>("insert_facts", {
       facts: { entities: [{ type: "Person", name: "Bob" }] },
       resolver: "default",
     });
     expect(res.warnings.map((w) => w.code)).toEqual(["entity_merged"]);
     const merges = await mcpOk<{ items: Array<{ id: string }> }>("entity_merges", { id: "person:robert" });
-    expect(merges.items.map((m) => m.id)).toEqual([res.merges[0]!.id]);
-    const out = await mcpOk<{ entity: { id: string } }>("unmerge_entity", { merge_id: res.merges[0]!.id });
+    expect(merges.items.map((m) => m.id)).toEqual(res.merges);
+    const out = await mcpOk<{ entity: { id: string } }>("unmerge_entity", { merge_id: res.merges[0]! });
     expect(out.entity.id).toBe("person:bob");
+    const moved = await mcpOk<{ entity: { id: string } }>("retype_entity", { id: "person:bob", type: "City" });
+    expect(moved.entity.id).toBe("city:bob");
   });
 
   it("puts the object in result for the tools that can return null, found or not, as the Python server does", async () => {
@@ -844,6 +853,34 @@ describe("MCP tools over Kuzu", () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it("sends compact JSON without null or empty fields", async () => {
+    await configure({ namespace: uniqueNs("mcp_compact") });
+    await mcpOk("insert_facts", { facts: A_KNOWS_B });
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const server = await buildServer();
+    const client = new Client({ name: "test", version: "0" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      const res = await client.callTool({ name: "get_entity", arguments: { id: "t:a" } });
+      const text = (res.content as Array<{ text: string }>)[0]!.text;
+      for (const part of ["\n", ": ", "null", "[]", "{}"]) expect(text).not.toContain(part);
+      expect(res.structuredContent).toEqual({ result: JSON.parse(text) });
+      expect(JSON.parse(text)).toMatchObject({ id: "t:a" });
+      expect("aliases" in JSON.parse(text)).toBe(false);
+      const cypher = await client.callTool({ name: "run_cypher", arguments: { query: "RETURN null AS x" } });
+      const rows = JSON.parse((cypher.content as Array<{ text: string }>)[0]!.text).rows;
+      expect([(cypher.structuredContent as { rows: unknown }).rows, rows]).toEqual([[{ x: null }], [{ x: null }]]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+    const value = { a: null, b: [], c: {}, d: { e: null, f: [{}] }, g: [null, 0, false, ""], h: { i: {} } };
+    expect(compact(value)).toEqual({ d: { f: [{}] }, g: [null, 0, false, ""] });
   });
 
   it("serves the schema through get_schema in either format, and null without one", async () => {

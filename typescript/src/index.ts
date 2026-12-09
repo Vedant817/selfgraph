@@ -54,6 +54,7 @@ export { DEFAULT_PROMPTS } from "./extraction/prompts.js";
 export * as ids from "./ids.js";
 export { decisionId, entityId, normalizeRelType, preferenceId, profileId, relationId } from "./ids.js";
 export type { InsertFactsOptions, InsertTextOptions, SyncOptions } from "./insert.js";
+export type { CypherLimits } from "./internal/cypherGuard.js";
 export { type Logger, type LogLevel, setLogger } from "./internal/log.js";
 export { buildEmbedder, buildLlmClient, buildProvider, type EmbedderArg, type LLMArg } from "./llm/index.js";
 export type { EmbeddingTask, LLMTask, LLMTasks } from "./llm/tasks.js";
@@ -130,6 +131,7 @@ export {
   type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
+  type RetypeResult,
   type SearchHit,
   type SearchPassage,
   type SearchResult,
@@ -145,6 +147,7 @@ export {
   TIMELINE_CHANGES,
   type TimelineChange,
   type TimelineEvent,
+  type Tombstone,
   type UnmergeResult,
   type UnsupportedSentence,
 } from "./models.js";

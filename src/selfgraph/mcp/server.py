@@ -9,12 +9,14 @@ import json
 import logging
 import os
 import re
+import secrets
+import sys
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from types import FunctionType
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_type_hints
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
@@ -37,8 +39,10 @@ from ..runtime import (
     DECISION_CLEARABLE,
     PREFERENCE_CLEARABLE,
     SYNC_GLOBS,
+    TOOL_PROFILES,
     GraphSettings,
-    _read_only,
+    _switch,
+    _tool_profile,
     bind_params,
     build_graph,
     check_settings,
@@ -112,17 +116,38 @@ def _is_blocked_query(query: str) -> bool:
     return any(head and _READ_OPENERS.match(head) is None for head in heads)
 
 
-def _json_result(result: Any, *, error: bool = False) -> Any:
-    """Send a result as one JSON text content alongside its structured form: an object as is, else {"result": ...}.
+_VERBATIM_FIELDS = {"run_cypher": ("rows",)}
+
+
+def compact(value: Any, keep: tuple[str, ...] = ()) -> Any:
+    """Drop every null, empty list, and empty object field from the objects in a JSON value, keeping list items.
+
+    @param value (Any): the JSON-ready value.
+    @param keep (tuple[str, ...]): top-level fields sent as they are, such as run_cypher's query rows.
+    @return (Any): the value without null or empty fields.
+    """
+    if isinstance(value, dict):
+        kept = ((key, item if key in keep else compact(item)) for key, item in value.items())
+        return {key: item for key, item in kept if key in keep or item not in (None, [], {})}
+    if isinstance(value, list):
+        return [compact(item) for item in value]
+    return value
+
+
+def _json_result(result: Any, *, error: bool = False, wrap: bool = False, keep: tuple[str, ...] = ()) -> Any:
+    """Send a result as one compact JSON text content alongside its structured form, without null or empty fields.
 
     @param result (Any): the JSON-ready result.
     @param error (bool): whether the call failed.
+    @param wrap (bool): put an object in {"result": ...} too, as for any other value.
+    @param keep (tuple[str, ...]): top-level fields sent as they are.
     @return (CallToolResult): the tool result.
     """
     from mcp.types import CallToolResult
 
-    text = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
-    structured = result if isinstance(result, dict) else {"result": result}
+    result = compact(result, keep)
+    text = json.dumps(result, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    structured = result if isinstance(result, dict) and not wrap else {"result": result}
     return CallToolResult.model_validate(
         {"content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": error}
     )
@@ -161,12 +186,13 @@ def _with_warning_hints(result: dict[str, Any], hinted: set[str]) -> dict[str, A
 
 
 def _tool(fn: Callable[..., Awaitable[Any]], hinted: set[str]) -> Callable[..., Awaitable[Any]]:
-    """Wrap a tool so an error fails the call with a structured error result and a null or list result is sent as JSON.
+    """Wrap a tool so an error fails the call with a structured error result and every result is sent as compact JSON.
 
     @param fn (Callable[..., Awaitable[Any]]): the tool coroutine to wrap.
     @param hinted (set[str]): the codes the server's session has seen.
     @return (Callable[..., Awaitable[Any]]): the wrapped tool.
     """
+    wrap = get_type_hints(fn).get("return", dict[str, Any]) != dict[str, Any]
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -178,9 +204,8 @@ def _tool(fn: Callable[..., Awaitable[Any]], hinted: set[str]) -> Callable[..., 
             uri = _settings.uri if _settings is not None else None
             base_url = _settings.llm_base_url if _settings is not None else None
             return _error_result(internal_error(exc, uri, base_url), fn.__name__, hinted)
-        if result is None or isinstance(result, list):
-            return _json_result(result)
-        return _with_warning_hints(result, hinted) if isinstance(result, dict) else result
+        hinted_result = _with_warning_hints(result, hinted) if isinstance(result, dict) else result
+        return _json_result(hinted_result, wrap=wrap, keep=_VERBATIM_FIELDS.get(fn.__name__, ()))
 
     return wrapper
 
@@ -400,7 +425,8 @@ async def check_answerable(
     )
 
 
-_INSERT_LISTS = ("entities", "relations", "preferences", "decisions", "warnings", "merges")
+_INSERT_RECORDS = ("entities", "relations", "preferences", "decisions", "merges")
+_INSERT_LISTS = (*_INSERT_RECORDS, "warnings")
 _SOURCE_DIFF_LISTS = ("kept", "added", "retired")
 
 
@@ -424,18 +450,19 @@ def _first_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str, Any]:
-    """Cut each list of an insert result to one page for an MCP reply, and count every list.
+    """Reduce each insert record to its id for an MCP reply, cut each list to one page, and count every list.
 
     @param data (dict[str, Any]): the insert result as JSON.
     @param full_result (bool): return the result as is.
-    @return (dict[str, Any]): the result with each list cut to DEFAULT_PAGE_LIMIT items (warnings keep one per code),
-        counts of each full list, and truncated true when a list was cut.
+    @return (dict[str, Any]): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
+        warnings (one per code), counts of each full list, and truncated true when a list was cut.
     """
     if full_result:
         return data
     counts: dict[str, Any] = {key: len(data[key]) for key in _INSERT_LISTS}
-    for key in _INSERT_LISTS:
-        data[key] = _first_warnings(data[key]) if key == "warnings" else data[key][:DEFAULT_PAGE_LIMIT]
+    for key in _INSERT_RECORDS:
+        data[key] = [record["id"] for record in data[key][:DEFAULT_PAGE_LIMIT]]
+    data["warnings"] = _first_warnings(data["warnings"])
     truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
     diff = data["source_diff"]
     if diff is not None:
@@ -478,9 +505,9 @@ async def insert_text(
     the new content of that source: relations only its older versions stated are retired, and source_diff lists
     the kept, added, and retired relation ids. chunking markdown splits the stored text on headings and keeps each
     chunk's section, which retrieve shows above its passages.
-    The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with
-    at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets
-    truncated when a list was cut; full_result returns every record.
+    The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
+    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
+    list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     g = await _graph_handle()
     data = to_jsonable(
@@ -533,9 +560,9 @@ async def insert_facts(
     for a reference that is neither in the facts nor in the graph, instead of failing, and reports each one as a
     placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
     cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
-    The reply keeps the first 50 items of each list (entities, relations, preferences, decisions, merges, warnings with
-    at least one of each code, and source_diff's kept, added, and retired), counts every list in counts, and sets
-    truncated when a list was cut; full_result returns every record.
+    The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
+    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
+    list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     at = parse_time(event_time, "event_time")
     g = await _graph_handle()
@@ -569,12 +596,14 @@ async def index_code(
     base with EXTENDS, or IMPLEMENTS for an interface it implements. A route registered with a literal path links its
     handler to an Endpoint with EXPOSES, and a client call to a literal URL links its caller to the one Endpoint it
     matches with REQUESTS. paths are directories inside the server's working directory (default: the working directory
-    itself) or remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside
-    the working directory is read, and the project is never run or built. Unchanged files cost no write. languages
-    limits the run to these language ids. remove_missing retires the files indexed before that this run did not index.
-    Returns counts by status, the files that changed, and the skipped files and notices.
+    itself) or, when the server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a
+    remote root; nothing outside the working directory is read, and the project is never run or built. Unchanged
+    files cost no write. languages limits the run to these language ids. remove_missing retires the files indexed
+    before that this run did not index. Returns counts by status, the files that changed, and the skipped files and
+    notices.
     """
-    roots = code_roots(paths)
+    allowed = _switch((_settings or settings_from_env()).allow_remote_code, "allow_remote_code")
+    roots = code_roots(paths, allow_remote=allowed)
     g = await _graph_handle()
     return code_summary(
         surfaced(await g.code.index(roots, languages=languages, remove_missing=remove_missing, ref=ref))
@@ -588,16 +617,19 @@ async def sync_folder(
     resolver: ResolverMode | None = None,
     contradiction: ContradictionMode | None = None,
     chunking: Chunking = "tokens",
+    force: StrictBool = False,
+    full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
-    its path relative to directory, and only the files whose text changed are extracted again. directory is inside the
-    server's working directory; nothing outside it is read, and a linked file that leads outside it is skipped. globs
-    picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories are skipped). remove_missing
-    retires every other source in the namespace, so relations only it stated are invalidated. resolver and
-    contradiction override the server's for this call. chunking markdown splits each changed file on headings, as
-    insert_text does. Returns each source's status (added, updated, unchanged,
-    removed) with its insert result or source diff, and every warning, with a source_skipped warning per file that
-    could not be read as text.
+    its path relative to directory, and only the files whose text or extraction settings changed are extracted again.
+    directory is inside the server's working directory; nothing outside it is read, and a linked file that leads
+    outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden
+    directories are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now gone,
+    so relations only they stated are invalidated. resolver and contradiction override the server's for this call.
+    chunking markdown splits each changed file on headings, as insert_text does. force extracts every file again.
+    Returns each source's status (added, updated, unchanged, removed) with its insert result or source diff, and every
+    warning, with a source_skipped warning per file that could not be read as text. Each insert result is cut as
+    insert_text's is; full_result returns every full record.
     """
     folder = Path(code_roots([directory], "sync_folder")[0])
     if not folder.is_dir():
@@ -609,9 +641,14 @@ async def sync_folder(
         "resolver": resolver,
         "contradiction": contradiction,
         "chunking": chunking,
+        "force": force,
     }
     result = await sync_files(g, folder, found, found.keys(), inside=os.path.realpath(os.getcwd()), **options)
-    return to_jsonable(surfaced(result))
+    data = to_jsonable(surfaced(result))
+    for source in data["sources"]:
+        if source["result"] is not None:
+            source["result"] = bounded_insert(source["result"], full_result)
+    return data
 
 
 async def code_impact(
@@ -724,6 +761,14 @@ async def unmerge_entity(merge_id: str) -> dict[str, Any]:
     return to_jsonable(await g.entities.unmerge(merge_id))
 
 
+async def retype_entity(id: str, type: str) -> dict[str, Any]:
+    """Give one entity a new type and the id type:<name part>: its relations move with every version, and its
+    evidence, preferences, and decisions follow. Returns the entity, old_id, and old_type; retype_entity with the
+    new id and old_type undoes it."""
+    g = await _graph_handle()
+    return to_jsonable(await g.entities.retype(id, type))
+
+
 async def update_entity(
     id: str,
     name: str | None = None,
@@ -735,7 +780,7 @@ async def update_entity(
     remove_properties: list[str] | None = None,
 ) -> dict[str, Any]:
     """Update an entity. aliases/properties/external_ids merge in; remove_aliases/remove_properties drop keys.
-    type can change only its case or spacing (the type is part of the id)."""
+    type can change only its case or spacing (the type is part of the id); use retype_entity for a new type."""
     g = await _graph_handle()
     fields = present(
         name=name,
@@ -1317,7 +1362,7 @@ async def graph_diff(
     limit: Integer | None = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
 ) -> dict[str, Any]:
-    """List the history stored in the known-time window (since, until]; deletes and entity edits are not visible.
+    """List the history stored in the known-time window (since, until], deletes included; entity edits are not visible.
     entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since,
     until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists.
     limit (default 50, also when null) pages the changes in timeline order; pass next_cursor back as cursor, with
@@ -1369,6 +1414,7 @@ TOOLS = [
     entity_merges,
     merge_entities,
     unmerge_entity,
+    retype_entity,
     update_entity,
     delete_entity,
     create_relation,
@@ -1431,6 +1477,38 @@ _READ_ONLY = frozenset(
         "maintenance_duplicate_entities",
     }
 )
+_CORE = frozenset(
+    {
+        "check_readiness",
+        "check_answerable",
+        "find_entities",
+        "retrieve",
+        "search",
+        "neighbors",
+        "find_path",
+        "insert_facts",
+        "insert_text",
+        "graph_diff",
+        "list_namespaces",
+        "use_namespace",
+    }
+)
+_ADMIN = frozenset(
+    {
+        "draft_schema_from_tables",
+        "suggest_schema",
+        "certify_relation",
+        "uncertify_relation",
+        "run_cypher",
+        "maintenance_decay",
+        "maintenance_prune",
+        "maintenance_dedupe_relations",
+        "maintenance_rename_type",
+        "maintenance_migrate_attributes",
+        "maintenance_duplicate_entities",
+    }
+)
+_ALIASES = frozenset({"upsert_text", "upsert_facts"})
 _DESTRUCTIVE = frozenset(
     {"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type", "maintenance_migrate_attributes"}
 )
@@ -1479,16 +1557,28 @@ def _annotations(name: str) -> dict[str, bool]:
     return {"destructiveHint": destructive, "idempotentHint": name.startswith("delete_") or name in _IDEMPOTENT}
 
 
-def _served_tools(read_only: bool) -> list[Callable[..., Awaitable[Any]]]:
-    """The tools a server registers: every tool, or in read-only mode the reads plus use_namespace.
+def _profile_rank(name: str) -> int:
+    """The index in TOOL_PROFILES of the smallest profile that serves a tool.
+
+    @param name (str): the tool name.
+    @return (int): 0 for core, 1 for write, 2 for admin, 3 for the aliases only all serves.
+    """
+    return 0 if name in _CORE else 3 if name in _ALIASES else 2 if name in _ADMIN else 1
+
+
+def _served_tools(read_only: bool, tools: str = "core") -> list[Callable[..., Awaitable[Any]]]:
+    """The tools a server registers: those of the profile, and in read-only mode only its reads plus use_namespace.
 
     @param read_only (bool): whether the server is read-only.
+    @param tools (str): the tool profile: core, write, admin, or all.
     @return (list[Callable[..., Awaitable[Any]]]): the tool functions, in TOOLS order.
     """
+    rank = TOOL_PROFILES.index(tools)
     return [
         fn
         for fn in TOOLS
-        if not read_only or "readOnlyHint" in _annotations(fn.__name__) or fn.__name__ == "use_namespace"
+        if _profile_rank(fn.__name__) <= rank
+        and (not read_only or "readOnlyHint" in _annotations(fn.__name__) or fn.__name__ == "use_namespace")
     ]
 
 
@@ -1579,14 +1669,15 @@ def _check_tool_name(server: Any, hinted: set[str]) -> None:
 
 
 def build_server(name: str = "selfgraph"):
-    """Create an MCP server with every tool, or only the reads in read-only mode. Requires selfgraph[mcp].
+    """Create an MCP server with the configured profile's tools, only its reads when read-only. Requires selfgraph[mcp].
 
     @param name (str): the server name.
     @return (MCPServer | FastMCP): the server.
     """
     from .. import __version__
 
-    read_only = _read_only((_settings or settings_from_env()).read_only)
+    settings = _settings or settings_from_env()
+    read_only = _switch(settings.read_only)
     instructions = READ_ONLY_INSTRUCTIONS if read_only else INSTRUCTIONS
     server_class = _server_class()
     if "version" in inspect.signature(server_class).parameters:
@@ -1597,7 +1688,7 @@ def build_server(name: str = "selfgraph"):
     logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
-    for fn in _served_tools(read_only):
+    for fn in _served_tools(read_only, _tool_profile(settings.tools)):
         kwargs: dict[str, Any] = {"structured_output": True} if "structured_output" in options else {}
         if "annotations" in options:
             from mcp.types import ToolAnnotations
@@ -1690,12 +1781,12 @@ def _http_refusal(headers: dict[str, str], loopback: bool, token: str | None) ->
     return None
 
 
-def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
-    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first.
+def _guarded(app: Any, loopback: bool, token: str) -> Any:
+    """Wrap an ASGI app so each HTTP request passes the Host, Origin, and token checks first, logging each refusal.
 
     @param app (Any): the MCP ASGI app.
     @param loopback (bool): whether the server is bound to a loopback host.
-    @param token (str | None): the bearer token the server needs, or None.
+    @param token (str): the bearer token the server needs.
     @return (Any): the guarded ASGI app.
     """
     from starlette.responses import JSONResponse
@@ -1706,6 +1797,8 @@ def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
             refusal = _http_refusal(headers, loopback, token)
             if refusal is not None:
                 status, message = refusal
+                client = (scope.get("client") or ("unknown",))[0]
+                print(f"selfgraph mcp: refused a request from {client} with {status}: {message}", file=sys.stderr)
                 extra = {"WWW-Authenticate": "Bearer"} if status == 401 else None
                 return await JSONResponse({"error": message}, status, extra)(scope, receive, send)
         await app(scope, receive, send)
@@ -1713,13 +1806,31 @@ def _guarded(app: Any, loopback: bool, token: str | None) -> Any:
     return guarded
 
 
-async def _serve_http(settings: GraphSettings, host: str, port: int, token: str | None) -> None:
+def _http_token(token: str | None) -> str:
+    """The checked token, or a fresh random one announced once on stderr when none was set.
+
+    @param token (str | None): the token from --token or SELFGRAPH_MCP_TOKEN, or None.
+    @return (str): the bearer token every request must send.
+    """
+    if token is not None:
+        return token
+    made = secrets.token_urlsafe(32)
+    print(
+        f"selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer {made}'; "
+        "set a fixed token with --token or SELFGRAPH_MCP_TOKEN",
+        file=sys.stderr,
+        flush=True,
+    )
+    return made
+
+
+async def _serve_http(settings: GraphSettings, host: str, port: int, token: str) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, then close the graph.
 
     @param settings (GraphSettings): the checked backend settings.
     @param host (str): the address to bind.
     @param port (int): the port.
-    @param token (str | None): the bearer token the server needs, or None.
+    @param token (str): the bearer token the server needs.
     @return (None): nothing.
     """
     import uvicorn
@@ -1742,7 +1853,9 @@ def run_http(
     @param settings (GraphSettings | None): the backend settings, or None to read the environment.
     @param host (str): the address to bind; a host that is not loopback needs a token.
     @param port (int | str): the port.
-    @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN.
+    @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN; with
+        neither on a loopback host, a random token is made and printed once on stderr.
     """
     checked = check_settings(settings or settings_from_env())
-    asyncio.run(_serve_http(checked, *_http_options(host, port, token)))
+    host, number, token = _http_options(host, port, token)
+    asyncio.run(_serve_http(checked, host, number, _http_token(token)))

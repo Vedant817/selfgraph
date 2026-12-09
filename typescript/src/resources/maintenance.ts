@@ -11,14 +11,12 @@ import type {
   DedupeResult,
   DuplicateEntityGroup,
   Entity,
-  InsertWarning,
   JsonValue,
   MigrateAttributesResult,
   PruneResult,
   Relation,
   RenameTypeResult,
 } from "../models.js";
-import { insertWarning } from "../models.js";
 import * as ops from "../ops.js";
 import { DefaultResolver, duplicateEntities } from "../resolution.js";
 import { canonicalEntityType, canonicalRelationType, relationIndex } from "../schema.js";
@@ -200,6 +198,7 @@ export class Maintenance extends Resource {
       throw new ValidationError("prune needs min_relevance or older_than; types and relation_types only narrow them");
     }
     const narrowed = types !== null || relTypes !== null;
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     const typeKey = (etype: string): string => ops.entityTypeKey(etype, (type) => canonicalEntityType(type, schema));
     const entityTypes = narrowed ? new Set((types ?? []).map(typeKey)) : null;
@@ -386,6 +385,7 @@ export class Maintenance extends Resource {
         throw new ValidationError(`max_comparisons must be >= 1, got ${maxComparisons}`, { field: "max_comparisons" });
       }
     }
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     return this.graph.read((store, ns) =>
       duplicateEntities(store, ns, resolver, {
@@ -416,7 +416,8 @@ export class Maintenance extends Resource {
     ops.requireChoice("kind", kind, ["entity", "relation"]);
     const dryRun = options.dry_run ?? true;
     requireBool("dry_run", dryRun);
-    const { schema, schemaMode } = this.graph;
+    await this.graph.ensureReady();
+    const { schema } = this.graph;
     let renamed: string;
     let declared: boolean;
     if (kind === "entity") {
@@ -429,12 +430,7 @@ export class Maintenance extends Resource {
       declared = schema === null || relationIndex(schema).has(renamed);
     }
     const rename = kind === "entity" ? m.renameEntityType : m.renameRelationType;
-    const warnings: InsertWarning[] = [];
-    if (!declared && schemaMode !== "off") {
-      const message = `${kind} type ${pyRepr(renamed)} is not in the schema`;
-      if (schemaMode === "strict") throw new ValidationError(message, { code: "schema_violation", field: "new" });
-      warnings.push(insertWarning(`unknown_${kind}_type`, message));
-    }
+    const warnings = this.typeWarnings(kind, renamed, declared, "new");
     const result = dryRun
       ? await this.graph.read((store, ns) => rename(store, ns, old, renamed, false))
       : await this.graph.write((tx, ns) => rename(tx, ns, old, renamed, true));
@@ -469,6 +465,7 @@ export class Maintenance extends Resource {
         throw new ValidationError("drop and default take key, with value only for default");
       requireJsonMapping("properties", { [key!]: value });
     }
+    await this.graph.ensureReady();
     const normalized = ops.entityTypeKey(type, (t) => canonicalEntityType(t, this.graph.schema));
     if (this.graph.schema !== null && !this.graph.schema.entities.some((t) => ops.entityTypeKey(t.name) === normalized))
       throw new ValidationError(`entity type ${pyRepr(normalized)} is not in the schema`, {

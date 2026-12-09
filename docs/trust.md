@@ -75,10 +75,15 @@ term. Schema types, definitions, and relation types match by name, alias, and
 graph holds something of that term: an entity of the type or a subtype, an
 entity of a definition's type, or a relation of the type. A term that only an
 unpopulated schema term matches is `schema_only` and counts as missing, so a
-schema alone never makes a question answerable. Matching is lexical,
-with the [retrieval seeding rules](retrieval.md#how-it-works): a word matches as
-a word, ignoring a plain plural ending, or as a substring when it has three or
-more letters. A [placeholder](inserting.md#references-to-entities-not-yet-inserted)
+schema alone never makes a question answerable. Matching is lexical. A name or
+alias matches on whole words, ignoring a plain plural ending, so "Ann" does not
+match "Joanne Smith". Types, definitions, relation types, and keys match with the
+[retrieval seeding rules](retrieval.md#how-it-works): a word matches as a word,
+ignoring a plain plural ending, or as a substring when it has three or more
+letters. When some term matches an entity, a relation type covers a term only
+when a walk of at most `depth` hops from a matched entity crosses a relation of
+that type, so "Where does Smith live?" stays `partial` when only Tim has a `LIVES_IN`.
+A [placeholder](inserting.md#references-to-entities-not-yet-inserted)
 never covers a term, since its name and type are read from its id, not given by a
 source. A path through one still connects the entities it links.
 

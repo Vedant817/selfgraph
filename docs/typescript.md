@@ -74,7 +74,7 @@ unchanged.
 | `SelfGraph(store, level="light", max_tier="balanced", embedder=e)`, `graph.tiers` | `new SelfGraph(store, { level: "light", max_tier: "balanced", embedder: e })`, `graph.tiers` |
 | `schema.to_ossie()` | `toOssie(schema)` |
 | `(await graph.diff(since)).timeline()` | `diffTimeline(await graph.diff(since))` |
-| `graph.check_answerable(q, terms=[...])`, `graph.readiness()`, `graph.namespaces()`, `graph.export_obsidian()`, `graph.export_facts()`, `graph.suggest_schema(extend=True)` | `graph.checkAnswerable(q, { terms: [...] })`, `graph.readiness()`, `graph.namespaces()`, `graph.exportObsidian()`, `graph.exportFacts()`, `graph.suggestSchema({ extend: true })` |
+| `graph.check_answerable(q, terms=[...])`, `graph.readiness()`, `graph.namespaces()`, `graph.export_obsidian()`, `graph.export_facts()`, `graph.export_snapshot()`, `graph.import_snapshot(rows)`, `graph.suggest_schema(extend=True)` | `graph.checkAnswerable(q, { terms: [...] })`, `graph.readiness()`, `graph.namespaces()`, `graph.exportObsidian()`, `graph.exportFacts()`, `graph.exportSnapshot()`, `graph.importSnapshot(rows)`, `graph.suggestSchema({ extend: true })` |
 | `graph.relations.certify(id, by="hr")` | `graph.relations.certify(id, { by: "hr" })` |
 
 `await using` needs TypeScript 5.2+ or Node 24+. In plain JavaScript on Node 20
@@ -128,6 +128,7 @@ Python:
 
 **Other.**
 
+- There is no `SQLiteStore` yet ([SQLite](backends.md#sqlite)).
 - Warnings go through `setLogger`, not Python's `logging`
   ([logging](errors.md#warnings-and-logging)).
 - `FalkorDBStore(host, port, options)` accepts only `graph`, `username`,

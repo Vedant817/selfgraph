@@ -269,6 +269,16 @@ export interface SourceVersion {
   created_at: Date;
 }
 
+export interface Tombstone {
+  id: string;
+  kind: "entity" | "relation";
+  type: string;
+  cause: "delete" | "prune" | "dedupe";
+  deleted_at: Date;
+  from_entity: string | null;
+  to_entity: string | null;
+}
+
 export const TIMELINE_CHANGES = [
   "entity_created",
   "relation_added",
@@ -283,13 +293,15 @@ export const TIMELINE_CHANGES = [
   "entity_merged",
   "entity_unmerged",
   "source_version_added",
+  "entity_deleted",
+  "relation_deleted",
 ] as const;
 export type TimelineChange = (typeof TIMELINE_CHANGES)[number];
 
 export interface TimelineEvent {
   at: Date;
   change: TimelineChange;
-  record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion;
+  record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion | Tombstone;
 }
 
 export interface GraphDiff {
@@ -308,6 +320,8 @@ export interface GraphDiff {
   entities_merged: MergeRecord[];
   entities_unmerged: MergeRecord[];
   source_versions_added: SourceVersion[];
+  entities_deleted: Tombstone[];
+  relations_deleted: Tombstone[];
   limitations: string[];
   next_cursor: string | null;
 }
@@ -326,7 +340,7 @@ export interface InsertResult {
   source_diff: SourceDiff | null;
 }
 
-export type SyncStatus = "unchanged" | "added" | "updated" | "removed";
+export type SyncStatus = "unchanged" | "added" | "updated" | "removed" | "failed";
 
 export interface SyncedSource {
   source_id: string;
@@ -473,6 +487,16 @@ export interface RenameTypeResult {
   decisions: number;
   /** The new ids that are already stored; an apply with any fails before writing. */
   conflicts: string[];
+  warnings: InsertWarning[];
+}
+
+export interface RetypeResult {
+  entity: Entity;
+  old_id: string;
+  old_type: string;
+  relations: number;
+  preferences: number;
+  decisions: number;
   warnings: InsertWarning[];
 }
 

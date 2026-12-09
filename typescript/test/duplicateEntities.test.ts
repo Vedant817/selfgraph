@@ -194,7 +194,7 @@ it("lists duplicate entities from the CLI", () => {
 });
 
 it("serves maintenance_duplicate_entities as a read-only MCP tool", async () => {
-  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: "mcp_dupes" });
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: "mcp_dupes", tools: "all" });
   expect((await callTool("insert_facts", { facts: { entities: PEOPLE }, resolver: "exact" })).isError).toBe(false);
   const { result } = await callTool("maintenance_duplicate_entities", { type: "Person", limit: 1 });
   expect(result).toEqual([{ entities: ADA, reason: "external_id", confidence: 1 }]);

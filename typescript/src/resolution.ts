@@ -69,6 +69,7 @@ const MAX_QUESTIONS = 3;
 const ALIAS_CONFIDENCE = 0.95;
 const PREFIX_LIMIT = 4;
 const PREFIX_SCALE = 0.1;
+const SCORE_SLACK = 1e-9;
 const DUPLICATE_REASONS = ["external_id", "alias", "similarity"];
 const SCORE_SLICE_MS = 10;
 const GENERATIONAL = new Set(["jr", "sr", "ii", "iii", "iv"]);
@@ -480,7 +481,7 @@ export async function findEntities(
       yield await runner.entitiesMatching(ns, [index]);
       return;
     }
-    yield* ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+    yield* ops.scanNodes(runner, ns, L_ENTITY);
   }
   const found: EntityMatch[] = [];
   for await (const rows of candidates()) {
@@ -541,7 +542,7 @@ export async function duplicateEntities(
   args.signal?.throwIfAborted();
   const wanted = args.type === null ? null : compatibleTypes(args.type, args.schema);
   const buckets = new Map<string, Entity[]>();
-  const pages = ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+  const pages = ops.scanNodes(runner, ns, L_ENTITY);
   for await (const rows of pages) {
     for (const ent of rows.map(decodeEntity)) {
       const tkey = ops.entityTypeKey(ent.type);
@@ -996,6 +997,196 @@ function rejectExternalIdClash(eid: string, index: number, clash: [string, strin
   );
 }
 
+const overlapCache = new Map<string, number | null>();
+
+/**
+ * The fewest shared characters two folded names of these lengths need for Jaro-Winkler to reach the floor. The bound takes no transpositions and the longest prefix bonus, so a pair sharing fewer characters scores below it.
+ *
+ * @param la (number): the first name's length in code points.
+ * @param lb (number): the second name's length in code points.
+ * @param floor (number): the similarity to reach.
+ * @return (number | null): the shared character count, or null when no pair of these lengths can reach the floor.
+ */
+function overlapNeeded(la: number, lb: number, floor: number): number | null {
+  const key = `${la},${lb},${floor}`;
+  const hit = overlapCache.get(key);
+  if (hit !== undefined) return hit;
+  const bonus = Math.min(PREFIX_LIMIT, la, lb) * PREFIX_SCALE;
+  let need: number | null = null;
+  for (let shared = 1; shared <= Math.min(la, lb); shared++) {
+    const jaro = (shared / la + shared / lb + 1) / 3;
+    if (jaro + bonus * (1 - jaro) >= floor - SCORE_SLACK) {
+      need = shared;
+      break;
+    }
+  }
+  if (overlapCache.size >= FORMS_CACHE_LIMIT) overlapCache.clear();
+  overlapCache.set(key, need);
+  return need;
+}
+
+/**
+ * The lowest name similarity a built-in resolver acts on, so only entities that can reach it are offered.
+ *
+ * @param resolver (EntityResolver): the resolver.
+ * @return (number | null): the floor, infinity when it never scores similarity, or null for a resolver of the caller's own, which is offered every compatible entity.
+ */
+function shortlistFloor(resolver: EntityResolver): number | null {
+  if (resolver instanceof LLMResolver && resolver.constructor === LLMResolver) return resolver.band[0];
+  if (resolver instanceof DefaultResolver && resolver.constructor === DefaultResolver) {
+    return resolver.fuzzy ? resolver.threshold : Number.POSITIVE_INFINITY;
+  }
+  return null;
+}
+
+/**
+ * Count each code point of a folded name.
+ *
+ * @param name (string): the name.
+ * @return (Map<string, number>): each code point and how often it occurs.
+ */
+function charCounts(name: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const char of folded(name)) counts.set(char, (counts.get(char) ?? 0) + 1);
+  return counts;
+}
+
+const add = <K, V>(map: Map<K, Set<V>>, key: K, value: V): void => {
+  const held = map.get(key);
+  if (held === undefined) map.set(key, new Set([value]));
+  else held.add(value);
+};
+const charKey = (tkey: string, length: number, char: string, nth: number): string =>
+  [tkey, length, char, nth].join("\u0000");
+
+export class Offers {
+  readonly entities = new Map<string, Entity>();
+  private readonly types = new Map<string, string>();
+  private readonly pooled = new Set<string>();
+  private readonly order = new Map<string, number>();
+  private readonly byType = new Map<string, Set<string>>();
+  private readonly byKey = new Map<string, Set<string>>();
+  private readonly byWord = new Map<string, Set<string>>();
+  private readonly byChar = new Map<string, Set<string>>();
+  private readonly lengths = new Map<string, Set<number>>();
+  private readonly counts = new Map<string, Map<string, number>>();
+
+  /**
+   * Index the stored and batch entities a candidate may merge into, by type, match key, word, and character.
+   *
+   * @param key ((etype: string) => string): the batch's cached entity type key.
+   */
+  constructor(private readonly key: (etype: string) => string) {}
+
+  /**
+   * Index an entity, or index it again under the aliases and external ids a fold added to it.
+   *
+   * @param ent (Entity): the entity.
+   * @param pooled (boolean): it is stored rather than earlier in the batch; read only on its first add.
+   */
+  add(ent: Entity, pooled = false): void {
+    for (const match of matchKeys(ent.name, ent.aliases, ent.external_ids)) add(this.byKey, match, ent.id);
+    if (this.entities.has(ent.id)) return;
+    const tkey = this.key(ent.type);
+    this.entities.set(ent.id, ent);
+    this.types.set(ent.id, tkey);
+    this.order.set(ent.id, this.order.size);
+    if (pooled) this.pooled.add(ent.id);
+    add(this.byType, tkey, ent.id);
+    for (const word of tokens(ids.spellSymbols(ent.name))) add(this.byWord, `${tkey}\u0000${word}`, ent.id);
+    const counts = charCounts(ent.name);
+    this.counts.set(ent.id, counts);
+    const length = [...counts.values()].reduce((a, b) => a + b, 0);
+    add(this.lengths, tkey, length);
+    for (const [char, n] of counts.size ? counts : new Map([["", 1]])) {
+      for (let nth = 1; nth <= n; nth++) add(this.byChar, charKey(tkey, length, char, nth), ent.id);
+    }
+  }
+
+  /**
+   * The entities of one type whose name similarity to a name can reach the floor. Token Jaccard needs a shared word, and Jaro-Winkler needs enough shared characters (see overlapNeeded), so an entity with neither is left out.
+   *
+   * @param name (string): the candidate's name.
+   * @param tkey (string): the type key.
+   * @param floor (number): the similarity to reach.
+   * @return (Set<string>): the entity ids, a superset of those that reach the floor.
+   */
+  similar(name: string, tkey: string, floor: number): Set<string> {
+    if (floor > 1) return new Set();
+    if (floor <= 0) return new Set(this.byType.get(tkey));
+    const out = new Set<string>();
+    for (const word of tokens(ids.spellSymbols(name))) {
+      for (const eid of this.byWord.get(`${tkey}\u0000${word}`) ?? []) out.add(eid);
+    }
+    const counts = charCounts(name);
+    const length = [...counts.values()].reduce((a, b) => a + b, 0);
+    if (!length) {
+      for (const eid of this.byChar.get(charKey(tkey, 0, "", 1)) ?? []) out.add(eid);
+      return out;
+    }
+    const held = [...counts].flatMap(([char, n]) => Array.from({ length: n }, (_, i) => [char, i + 1] as const));
+    for (const other of this.lengths.get(tkey) ?? []) {
+      const need = other ? overlapNeeded(length, other, floor) : null;
+      if (need === null) continue;
+      const postings = held
+        .map(([char, nth]) => this.byChar.get(charKey(tkey, other, char, nth)) ?? new Set<string>())
+        .sort((a, b) => a.size - b.size)
+        .slice(0, length - need + 1);
+      const seen = new Set<string>();
+      for (const posting of postings) {
+        for (const eid of posting) {
+          if (seen.has(eid)) continue;
+          seen.add(eid);
+          const theirs = this.counts.get(eid)!;
+          let shared = 0;
+          for (const [char, n] of counts) shared += Math.min(n, theirs.get(char) ?? 0);
+          if (shared >= need) out.add(eid);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The entities offered to the resolver for one candidate: stored ones in id order, then batch ones. A built-in resolver gets only the entities that share a match key with the candidate or whose name can reach its similarity floor, the only ones it can choose; a resolver of the caller's own gets every compatible one.
+   *
+   * @param ent (ParsedEntityInput): the candidate.
+   * @param compatible (Set<string>): the type keys it may merge with.
+   * @param fallback (boolean): it has the fallback type, so a surface match of any type is offered too.
+   * @param within (boolean): batch entities of a compatible type are offered.
+   * @param floor (number | null): the resolver's similarity floor, or null to offer every compatible entity.
+   * @return (Entity[]): the offered entities.
+   */
+  offer(
+    ent: ParsedEntityInput,
+    compatible: Set<string>,
+    fallback: boolean,
+    within: boolean,
+    floor: number | null,
+  ): Entity[] {
+    const found = new Set<string>();
+    for (const match of matchKeys(ent.name, ent.aliases, ent.external_ids)) {
+      for (const eid of this.byKey.get(match) ?? []) found.add(eid);
+    }
+    if (floor === null) {
+      for (const tkey of compatible) for (const eid of this.byType.get(tkey) ?? []) found.add(eid);
+    } else {
+      for (const eid of this.similar(ent.name, this.key(ent.type), floor)) found.add(eid);
+    }
+    const eligible = (eid: string): boolean => {
+      const e = this.entities.get(eid)!;
+      const tkey = this.types.get(eid)!;
+      if (this.pooled.has(eid)) return compatible.has(tkey) || (fallback && surfaceMatch(ent, e));
+      return (compatible.has(tkey) && within) || (fallback && !compatible.has(tkey) && surfaceMatch(ent, e));
+    };
+    const pooled = [...found].filter((eid) => this.pooled.has(eid)).sort(comparePy);
+    const batch = [...found]
+      .filter((eid) => !this.pooled.has(eid))
+      .sort((a, b) => this.order.get(a)! - this.order.get(b)!);
+    return [...pooled, ...batch].filter(eligible).map((eid) => this.entities.get(eid)!);
+  }
+}
+
 /**
  * Resolve each new entity without an explicit id against compatible stored and batch entities, and rewrite refs.
  *
@@ -1017,6 +1208,24 @@ export async function planResolution(
   schema: ParsedSchema | null,
   createdAt: Date,
 ): Promise<Resolution> {
+  const typeKeys = new Map<string, string>();
+  const key = (etype: string): string => {
+    let tkey = typeKeys.get(etype);
+    if (tkey === undefined) {
+      tkey = ops.entityTypeKey(etype);
+      typeKeys.set(etype, tkey);
+    }
+    return tkey;
+  };
+  const compatibles = new Map<string, Set<string>>();
+  const compatibleOf = (etype: string): Set<string> => {
+    let types = compatibles.get(etype);
+    if (types === undefined) {
+      types = compatibleTypes(etype, schema);
+      compatibles.set(etype, types);
+    }
+    return types;
+  };
   const keyed = facts.entities.map((ent) => {
     const etype = ops.cleanText(ent.type);
     const ename = ops.cleanText(ent.name);
@@ -1034,17 +1243,17 @@ export async function planResolution(
   const candidateTypes = new Set(keyed.filter((k) => !k.ent.id && !stored.has(k.eid)).map((k) => k.etype));
   if (!candidateTypes.size) return { facts, merges: [], warnings: [] };
   const wanted = new Set<string>();
-  for (const etype of candidateTypes) for (const t of compatibleTypes(etype, schema)) wanted.add(t);
+  for (const etype of candidateTypes) for (const t of compatibleOf(etype)) wanted.add(t);
   const fallbackForms = new Set(
     keyed
-      .filter((k) => ops.entityTypeKey(k.etype) === FALLBACK_KEY && !k.ent.id)
+      .filter((k) => key(k.etype) === FALLBACK_KEY && !k.ent.id)
       .flatMap((k) => [...formsOf(k.ent.name, k.ent.aliases)]),
   );
   const named = new Set(keyed.map((k) => k.eid));
   const keep = (props: Props): boolean =>
     named.has(props.id as string) ||
     (!props.placeholder &&
-      (wanted.has(ops.entityTypeKey(props.type as string)) ||
+      (wanted.has(key(props.type as string)) ||
         overlaps(formsOf(props.name as string, (props.aliases as string[] | null) ?? []), fallbackForms)));
   async function* candidates(): AsyncGenerator<Props[]> {
     if (
@@ -1058,12 +1267,15 @@ export async function planResolution(
       yield [...found.values(), ...(await runner.entitiesMatching(ns, keys))];
       return;
     }
-    yield* ops.keyset((after, limit) => runner.matchNodes(ns, L_ENTITY, { equals: {}, limit, id_gt: after }));
+    yield* ops.scanNodes(runner, ns, L_ENTITY);
   }
   const pool = new Map<string, Entity>();
   for await (const rows of candidates()) {
     for (const ent of rows.filter(keep).map(decodeEntity)) pool.set(ent.id, ent);
   }
+  const offers = new Offers(key);
+  for (const ent of pool.values()) offers.add(ent, true);
+  const floor = shortlistFloor(resolver);
 
   const within = resolver.within_batch ?? true;
   const batch = new Map<string, Entity>();
@@ -1072,11 +1284,7 @@ export async function planResolution(
   const entities: ParsedEntityInput[] = [...facts.entities];
   const redirected = new Map<number, [string, string]>();
   const order = keyed.map((_, i) => i);
-  order.sort(
-    (a, b) =>
-      Number(ops.entityTypeKey(keyed[a]!.etype) === FALLBACK_KEY) -
-      Number(ops.entityTypeKey(keyed[b]!.etype) === FALLBACK_KEY),
-  );
+  order.sort((a, b) => Number(key(keyed[a]!.etype) === FALLBACK_KEY) - Number(key(keyed[b]!.etype) === FALLBACK_KEY));
   for (const i of order) {
     const { ent, eid, etype, ename } = keyed[i]!;
     const merged = merges.get(eid);
@@ -1085,6 +1293,7 @@ export async function planResolution(
       const clash = externalIdClash(ent.external_ids, target.external_ids);
       if (clash !== null) rejectExternalIdClash(eid, i, clash);
       noteAdded(merged, absorbInto(target, ent, ename));
+      offers.add(target);
       merged.candidate = foldAbsorbed(merged.candidate, ent);
       entities[i] = redirect(ent, target);
       redirected.set(i, [target.id, ids.entityMergeId(target.id, eid)]);
@@ -1096,21 +1305,15 @@ export async function planResolution(
         const clash = externalIdClash(ent.external_ids, view.external_ids);
         if (clash !== null) rejectExternalIdClash(eid, i, clash);
         absorbInto(view, ent, ename, false);
-      } else if (ent.id && !stored.has(eid)) batch.set(eid, viewOf(ent, eid, etype, ename, createdAt));
+        offers.add(view);
+      } else if (ent.id && !stored.has(eid)) {
+        const view = viewOf(ent, eid, etype, ename, createdAt);
+        batch.set(eid, view);
+        offers.add(view);
+      }
       continue;
     }
-    const fallback = ops.entityTypeKey(etype) === FALLBACK_KEY;
-    const compatible = compatibleTypes(etype, schema);
-    const existing = [...pool.values()]
-      .filter((e) => compatible.has(ops.entityTypeKey(e.type)) || (fallback && surfaceMatch(ent, e)))
-      .sort((a, b) => comparePy(a.id, b.id));
-    existing.push(
-      ...[...batch.values()].filter(
-        (e) =>
-          (compatible.has(ops.entityTypeKey(e.type)) && within) ||
-          (fallback && !compatible.has(ops.entityTypeKey(e.type)) && surfaceMatch(ent, e)),
-      ),
-    );
+    const existing = offers.offer(ent, compatibleOf(etype), key(etype) === FALLBACK_KEY, within, floor);
     const decision = await resolver.resolve(ent, existing);
     if (
       typeof decision !== "object" ||
@@ -1122,7 +1325,9 @@ export async function planResolution(
       });
     }
     if (decision.target_id == null) {
-      batch.set(eid, viewOf(ent, eid, etype, ename, createdAt));
+      const view = viewOf(ent, eid, etype, ename, createdAt);
+      batch.set(eid, view);
+      offers.add(view);
       continue;
     }
     for (const [name, kind] of [
@@ -1160,6 +1365,7 @@ export async function planResolution(
       rewrites: [],
     };
     noteAdded(merge, absorbInto(target, ent, ename));
+    offers.add(target);
     merges.set(eid, merge);
     entities[i] = redirect(ent, target);
     redirected.set(i, [target.id, ids.entityMergeId(target.id, eid)]);
@@ -1765,7 +1971,7 @@ export async function mergeEntities(
   for (const tid of [...tids].sort(comparePy)) await ops.deleteTraceQuietly(runner, ns, tid);
   await runner.deleteNodes(ns, L_PROFILE, [profile]);
   await ops.deleteEvidence(runner, ns, absorbedId);
-  await runner.deleteNodes(ns, L_ENTITY, [absorbedId]);
+  await ops.deleteEntityNodes(runner, ns, [absorbedId]);
 
   const at = new Date();
   const candidate = parseOrThrow(

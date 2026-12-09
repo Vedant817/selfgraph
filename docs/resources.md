@@ -71,6 +71,10 @@ await graph.entities.update("company:acme", name="Acme Inc")
 await graph.entities.delete("company:acme")
 ```
 
+A delete leaves a tombstone for the entity and for each relation it takes with
+it, and `relations.delete` one for the relation, so
+[`diff`](retrieval.md#changes-between-known-times) lists them as deleted.
+
 `entities.list(name=...)` is an exact, case-sensitive match on the current name.
 To find an entity from a variant, use `entities.get(entity_id(type, name))`. The
 `type` filter ignores case and, with a schema, follows aliases.
@@ -95,24 +99,40 @@ still applies. An id without a non-empty prefix and slug is rejected.
 
 A derived entity id slugs both the type and name:
 
-- lowercased and stripped, then NFC-normalized, since lowercasing `İ` gives
-  `i` and a combining dot that can land out of order;
+- the type lowercased and stripped, then NFC-normalized, since lowercasing `İ`
+  gives `i` and a combining dot that can land out of order;
+- the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,
+  so full-width, ligature, and case variants (`Ａｃｍｅ`, `Straße`, `STRASSE`,
+  `İstanbul`) share one form;
 - whitespace runs turned into one hyphen;
 - `+` and `#` spelled out as the words `plus` and `sharp`;
 - a single dot that starts a word, before a letter or a digit, spelled out as
   the word `dot`;
-- other punctuation, symbols, and emoji dropped from the name. Combining marks,
-  such as the vowel signs of Devanagari or Thai, are part of the word and stay.
+- each run of symbols and emoji kept as a word of its own, except the marks
+  `©`, `®`, `℠`, and `™`, which are dropped;
+- other punctuation dropped from the name. Combining marks, such as the vowel
+  signs of Devanagari or Thai, are part of the word and stay.
 
-So `Acme` and `ACME` share an id, `Bob 😀` and `Bob` both become `person:bob`,
+So `Acme`, `ACME`, and `Acme™` share an id, `Straße` and `STRASSE` both become
+`person:strasse`, `Bob 😀` becomes `person:bob-😀` and stays apart from `Bob`,
 type `Per son` gives `per-son:bob`, and `राम` and `रीमा` stay apart as
 `person:राम` and `person:रीमा`. `C++`, `C#`, and `C` give `language:c-plus-plus`,
 `language:c-sharp`, and `language:c`, and `Disney+` gives `service:disney-plus`,
 so `C++` and `C plus plus` share an id. `.NET` gives `language:dot-net` and `NET`
 gives `language:net`. A dot inside a word is dropped as before, so `ASP.NET`
 gives `language:asp-net` and `Node.js` gives `language:node-js`. A dot after
-another dot, as in `..NET` or `...Then`, is dropped too. A name with
-nothing else left keeps its symbols (`person:😀`).
+another dot, as in `..NET` or `...Then`, is dropped too. The dot rule runs after
+NFKC, so the full-width `．NET` also gives `language:dot-net`, and `…NET`, which
+NFKC turns into `...NET`, gives `language:net`. A name with nothing else left
+keeps its punctuation (`person:!!!`).
+
+**Migration.** A graph written before names were NFKC-normalized and casefolded
+holds `Straße` under `person:straße` and `Bob 😀` under `person:bob`, and keeps
+those ids. An id call canonicalizes its argument first, so
+`entities.get("person:straße")` now looks for `person:strasse` and finds nothing.
+Ids made only of lowercase ASCII letters, digits, and hyphens do not move. To move the
+others, reinsert the sources into a fresh namespace, or rewrite the stored ids
+with raw Cypher.
 
 A graph written before `+` and `#` were spelled out holds `C++` under
 `language:c`, and keeps that id. `entities.get(entity_id("Language", "C++"))` now
@@ -125,13 +145,13 @@ In the same way, a graph written before a word-leading dot was spelled out holds
 and finds nothing, while an insert still lands on the old entity by name in every
 mode but `exact`.
 
-Both SDKs take what counts as a letter, a digit, or a combining mark, and the
-lowercase, uppercase, and case-folding mappings, from fixed tables of Unicode
-15.0, so none of them depends on the Python or Node version. A character added
+Both SDKs take what counts as a letter, a digit, a symbol, or a combining mark,
+and the lowercase, uppercase, and case-folding mappings, from fixed tables of
+Unicode 15.0, so none of them depends on the Python or Node version. A character added
 after 15.0, such as a CJK Extension I ideograph (15.1) or the Cyrillic capital
 Tje (16.0), is not a letter to the SDK and is dropped like punctuation on every
-runtime, so `王𮯰` and `王` share the id `person:王`. NFC normalization is the one
-step that still follows the runtime's Unicode data. Relation types and the
+runtime, so `王𮯰` and `王` share the id `person:王`. NFC and NFKC normalization
+are the steps that still follow the runtime's Unicode data. Relation types and the
 retrieval tokens use the same tables.
 
 **Organization names.** For organization-like types, the name also drops a
@@ -148,9 +168,11 @@ So `Acme Group` and `Acme Holdings` both become `company:acme` and merge. Pass a
 explicit `id` to keep them apart.
 
 **Explicit ids.** An explicit entity id is canonicalized wherever one is
-accepted. It is split at the first colon, and each part is NFC-normalized,
-lowercased, stripped, and has whitespace runs turned into one hyphen. So
-`Person:Jane Doe` names `person:jane-doe`. Punctuation is kept (`doc:v1.2`).
+accepted. It is split at the first colon, and each part is stripped and has
+whitespace runs turned into one hyphen. The type is lowercased and
+NFC-normalized, and the name NFKC-normalized and casefolded like a derived name.
+So `Person:Jane Doe` names `person:jane-doe` and `Person:Straße` names
+`person:strasse`. Punctuation is kept (`doc:v1.2`).
 `ids.canonical_entity_id(id)` (`ids.canonicalEntityId`) returns that form.
 
 | Explicit id | Result |
@@ -169,9 +191,10 @@ script, with their combining marks), digits, spaces, `_`, `-`, and `.`. These
 are reserved in any case and raise `ValidationError`:
 
 - entity types `Entity`, `Profile`, `DecisionTrace`, `DecisionStep`, `Source`,
-  `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, and `EntityMergeEntry`;
+  `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`, `EntityMergeEntry`,
+  `Tombstone`, and `EntityEmbedding`;
 - entity id prefixes `relation:`, `preference:`, `decision:`, `decisionstep:`, `profile:`,
-  `source:`, `sv:`, `evidence:`, and `entitymerge:`.
+  `source:`, `sv:`, `evidence:`, `entitymerge:`, `tombstone:`, and `entityembedding:`.
 
 ### Updating and deleting
 
@@ -181,9 +204,9 @@ raises `ValidationError`.
 | Field | Effect |
 |-------|--------|
 | `name` | Replaces the stored name. The id does not change. |
-| `type` | May change only case or spacing, since the type is part of the id. Any other type raises `ValidationError`. The stored type is kept, so `type="person"` on a `Person` is a no-op, unless the new type is a schema type name or alias, which stores the schema's type name. |
+| `type` | May change only case or spacing, since the type is part of the id. Any other type raises `ValidationError`; use [`entities.retype`](#changing-an-entitys-type). The stored type is kept, so `type="person"` on a `Person` is a no-op, unless the new type is a schema type name or alias, which stores the schema's type name. |
 | `aliases`, `remove_aliases` | Add or remove aliases. |
-| `properties`, `remove_properties` | Merge into or remove from the stored properties. |
+| `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
 | `external_ids` | Merges into the stored external ids. A blank key or value raises `ValidationError`. |
 
 Aliases are cleaned like names (trimmed, NFC-normalized) before they are stored
@@ -191,6 +214,29 @@ or compared, so `" Other"` is stored as `Other`. `remove_aliases` is cleaned the
 same way. Inserts, `create`, and `update` silently drop a blank alias, or one
 equal to the entity's name ignoring case. That includes a rename to one of its
 aliases.
+
+### Changing an entity's type
+
+`entities.retype(id, type)` gives one entity a new type and the id
+`<type>:<name part>`, so a city stored as `person:paris` becomes `city:paris`.
+It moves the entity as [`maintenance.rename_type`](maintenance.md#rename_type)
+moves a whole type: its relations keep every version, derived relation,
+preference, and decision ids are derived again, and its evidence, profile,
+decision links, and the merge records it survived follow. Other entities of the
+old type stay as they are.
+
+The result holds the moved `entity`, its `old_id` and `old_type`, and how many
+`relations`, `preferences`, and `decisions` moved. Retyping the new id back to
+`old_type` undoes it and restores every id. A new id that is already stored
+raises `ConflictError` before anything is written. With a schema, an alias
+becomes its type name, and an undeclared type gives an `unknown_entity_type`
+warning, or fails in strict mode. The CLI is `selfgraph entity retype ID TYPE`
+and the MCP tool is `retype_entity`.
+
+```python
+moved = await graph.entities.retype("person:paris", "City")
+await graph.entities.retype(moved.entity.id, moved.old_type)
+```
 
 Deleting an entity removes its relations, preferences, evidence, merge records,
 and any decision trace that references it. Two exceptions:

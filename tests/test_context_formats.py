@@ -4,6 +4,7 @@ import pytest
 from helpers import fresh_graph, kuzu_main, mcp_session, run
 
 from selfgraph import ValidationError
+from selfgraph.extraction.chunking import count_tokens
 
 
 def test_context_formats_share_records_and_trust_labels():
@@ -58,6 +59,19 @@ def test_context_formats_share_records_and_trust_labels():
         context_format=lambda data: f"{data.subgraph.relations[0].id}:{','.join(data.records[0].labels)}"
     ).context == (f"{relation_id}:certified,via_hub")
     assert json.loads(retrieve(context_format="json", budget_tokens=1).context) == []
+
+
+def test_entity_records_carry_aliases_and_properties():
+    graph = fresh_graph("context-entity-details")
+    entity = {"type": "Person", "name": "Ann", "aliases": ["Annie"], "properties": {"title": "CTO"}}
+    run(graph.insert.facts({"entities": [entity]}))
+    line = "Ann [Person] (aka Annie) {title=CTO}"
+    assert run(graph.retrieve("what is Ann's title")).context == f"GRAPH | {line}"
+    records = json.loads(run(graph.retrieve("what is Ann's title", context_format="json")).context)
+    assert records == [{"kind": "entity", "id": "person:ann", "text": line, "labels": [], "n": None}]
+    tight = run(graph.retrieve("what is Ann's title", budget_tokens=5))
+    assert count_tokens(tight.context) <= 5
+    assert tight.context_records == []
 
 
 def test_context_format_cli_mcp_and_validation(tmp_path, capsys):

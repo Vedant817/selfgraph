@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -16,8 +16,9 @@ from decimal import InvalidOperation
 from functools import partial
 from typing import Any
 
+from .._cypher_guard import cypher_rows_error, cypher_timeout_error, timeout_ms
 from .._execution import _ACTIVE
-from .._ops import _batches
+from .._ops import _PAGE, _batches
 from .._serde import L_ENTITY
 from ..errors import SelfGraphError, StoreError, ValidationError, escape_controls, mask_uri, split_scheme
 from ..ids import quote_label, require_identifier
@@ -373,6 +374,7 @@ _SCHEME_STORES = {
 
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
+    isolates_processes = True
 
     def __init__(self, path: str = "selfgraph_kuzu", **db_kwargs: Any) -> None:
         """Open a Kuzu store on a path, sharing one cached database per path in this process.
@@ -528,8 +530,24 @@ class KuzuStore(AutoCommitStore):
         """
         self._leases -= 1
 
-    async def _execute(self, query: str, params: Mapping[str, Any] | None = None, *, raw: bool = False) -> CypherResult:
-        """Execute one statement on the shared connection and normalize its result."""
+    async def _execute(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        raw: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Execute one statement on the shared connection and normalize its result, within any timeout and row cap.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, Any] | None): its parameters.
+        @param raw (bool): the statement is a caller's raw Cypher.
+        @param timeout (float | None): seconds the statement may run, set on the connection for it alone.
+        @param max_rows (int | None): most rows it may return, checked before any row is read.
+        @return (CypherResult): the rows.
+        """
 
         def _exec(conn: Any) -> tuple[list[str], list[dict]]:
             if raw:
@@ -541,9 +559,21 @@ class KuzuStore(AutoCommitStore):
             else:
                 target = query
             try:
-                qr = conn.execute(target, parameters=dict(params or {}))
+                if timeout is not None:
+                    conn.set_query_timeout(timeout_ms(timeout))
+                try:
+                    qr = conn.execute(target, parameters=dict(params or {}))
+                except RuntimeError as exc:
+                    if timeout is not None and str(exc) == "Interrupted.":
+                        raise cypher_timeout_error(timeout) from exc
+                    raise
+                finally:
+                    if timeout is not None:
+                        conn.set_query_timeout(0)
                 if isinstance(qr, list):
                     raise StoreError(_MULTI_STATEMENT)
+                if max_rows is not None and qr.get_num_tuples() > max_rows:
+                    raise cypher_rows_error(max_rows)
                 columns = qr.get_column_names()
                 rows = []
                 while qr.has_next():
@@ -648,11 +678,27 @@ class KuzuStore(AutoCommitStore):
         time.sleep(_CLOCK_TICK)
         return conn.execute(_NOW).get_next() == first
 
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw statement, stopping it at the Kuzu query timeout and checking the row cap before reading rows.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, JsonValue] | None): its parameters.
+        @param timeout (float | None): seconds it may run, or None for no limit.
+        @param max_rows (int | None): most rows it may return, or None for no cap.
+        @return (CypherResult): the rows.
+        """
         if _non_empty_statements(query) > 1:
             raise StoreError(_MULTI_STATEMENT)
         _require_typed_params(params)
-        return await self._run(query, params, raw=True)
+        await self._flush_writes()
+        return await self._execute(query, params, raw=True, timeout=timeout, max_rows=max_rows)
 
     async def initialize(self) -> None:
         """Create the node, relationship, and entity key tables if they do not exist, and index entities stored
@@ -965,6 +1011,50 @@ class KuzuStore(AutoCommitStore):
             params,
         )
         return docs(res.rows)
+
+    async def iter_nodes(self, ns: str, label: str, *, page: int = _PAGE) -> AsyncIterator[list[dict]]:
+        """Yield every node of one label in id order, read by one query instead of one query per page.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param page (int): the most rows per page.
+        @return (AsyncIterator[list[dict]]): each non-empty page of node properties.
+        """
+        res = await self._run(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label "
+            "RETURN n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns ORDER BY n.id",
+            {"ns": ns, "label": label},
+        )
+        for rows in _batches(docs(res.rows), page):
+            yield rows
+
+    async def iter_edges(
+        self, ns: str, *, from_label: str, to_label: str | None = None, current_only: bool = False, page: int = _PAGE
+    ) -> AsyncIterator[list[dict]]:
+        """Yield every edge between two labels in id order, read by one query instead of one query per page.
+
+        @param ns (str): namespace.
+        @param from_label (str): source node label.
+        @param to_label (str | None): destination node label, or None for any.
+        @param current_only (bool): read only current versions.
+        @param page (int): the most rows per page.
+        @return (AsyncIterator[list[dict]]): each non-empty page of edge rows, ordered as match_edges orders them.
+        """
+        where = ["r.ns = $ns", "a.label = $fl"]
+        params: dict[str, Any] = {"ns": ns, "fl": from_label}
+        if to_label is not None:
+            where.append("b.label = $tl")
+            params["tl"] = to_label
+        if current_only:
+            where.append("r.is_current = true")
+        res = await self._run(
+            f"MATCH (a:N)-[r:R]->(b:N) WHERE {' AND '.join(where)} "
+            "RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et "
+            "ORDER BY r.sid, r.revision, a.id, b.id, r.etype",
+            params,
+        )
+        for rows in _batches([edge_row(r) for r in res.rows], page):
+            yield rows
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.

@@ -265,7 +265,7 @@ function suite(spec: StoreSpec): void {
     expect(diff.relations_added.map((r) => [r.id, r.revision])).toEqual([[first.id, 1]]);
     expect(diff.relations_revised.map((r) => [r.id, r.revision])).toEqual([[first.id, 2]]);
     expect(diff.entities_created.map((e) => e.id)).toEqual(["company:acme", "person:ann"]);
-    expect(diff.limitations).toEqual(["Deletes and entity edits are not visible."]);
+    expect(diff.limitations).toEqual(["Entity edits are not visible."]);
     const boundary = await g.diff(first.created_at, second.created_at);
     expect(boundary.relations_added).toEqual([]);
     expect(boundary.relations_revised.map((r) => r.revision)).toEqual([2]);
@@ -308,6 +308,7 @@ function suite(spec: StoreSpec): void {
     });
     const edges = vi.spyOn(g.store, "matchEdges");
     const nodes = vi.spyOn(g.store, "matchNodes");
+    const streamed = g.store instanceof KuzuStore ? vi.spyOn(g.store, "iterNodes") : null;
     const writes = vi.spyOn(g.store, "upsertNode").mockImplementation(async () => {
       throw new Error("diff wrote");
     });
@@ -316,7 +317,10 @@ function suite(spec: StoreSpec): void {
       expect(result.entities_created).toHaveLength(505);
       expect(new Set(result.relations_added.map((r) => r.id)).size).toBe(505);
       expect(edges.mock.calls.every(([, o]) => Array.isArray(o?.from_in))).toBe(true);
-      expect(nodes.mock.calls.some(([, , o]) => typeof o?.id_gt === "string")).toBe(true);
+      if (streamed) {
+        expect(streamed).toHaveBeenCalled();
+        expect(nodes.mock.calls.some(([, , o]) => typeof o?.id_gt === "string")).toBe(false);
+      } else expect(nodes.mock.calls.some(([, , o]) => typeof o?.id_gt === "string")).toBe(true);
       expect(writes).not.toHaveBeenCalled();
     } finally {
       vi.restoreAllMocks();
@@ -471,6 +475,54 @@ function suite(spec: StoreSpec): void {
     expect((await g.diff("1900-01-01", "2100-01-01")).relations_retired.length).toBeGreaterThan(1);
     await g.relations.delete(b.id);
     expect((await g.diff("1900-01-01", "2100-01-01")).relations_added.some((r) => r.id === b.id)).toBe(false);
+  });
+  it("reports deleted, pruned, and deduped entities and relations", async () => {
+    const g = open();
+    for (const [name, type] of [
+      ["Ann", "Person"],
+      ["Bob", "Person"],
+      ["Acme", "Company"],
+      ["Old", "Temp"],
+    ]) {
+      await g.entities.create(name!, type!);
+    }
+    const works = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const knows = await g.relations.create("person:ann", "KNOWS", "person:bob");
+    const likes = await g.relations.create("person:bob", "LIKES", "company:acme");
+    for (const id of ["relation:x1", "relation:x2"]) {
+      await g.relations.create("person:bob", "KNOWS", "company:acme", { id });
+    }
+    const start = await instant();
+    await g.relations.delete(knows.id);
+    await g.entities.delete("person:ann");
+    await g.maintenance.prune({ older_than: start, types: ["Temp"], dry_run: false });
+    await g.maintenance.prune({ older_than: start, relation_types: ["LIKES"], dry_run: false });
+    await g.maintenance.dedupeRelations({ dry_run: false });
+    const end = await instant();
+    const d = await g.diff(start, end);
+    expect(d.entities_deleted.map((t) => [t.id, t.kind, t.type, t.cause])).toEqual([
+      ["person:ann", "entity", "Person", "delete"],
+      ["temp:old", "entity", "Temp", "prune"],
+    ]);
+    expect(
+      Object.fromEntries(d.relations_deleted.map((t) => [t.id, [t.cause, t.from_entity, t.type, t.to_entity]])),
+    ).toEqual({
+      [knows.id]: ["delete", "person:ann", "KNOWS", "person:bob"],
+      [works.id]: ["delete", "person:ann", "WORKS_AT", "company:acme"],
+      [likes.id]: ["prune", "person:bob", "LIKES", "company:acme"],
+      "relation:x2": ["dedupe", "person:bob", "KNOWS", "company:acme"],
+    });
+    expect(d.limitations).toEqual(["Entity edits are not visible."]);
+    const changes = diffTimeline(d).map((e) => e.change);
+    expect([
+      changes.filter((c) => c === "entity_deleted").length,
+      changes.filter((c) => c === "relation_deleted").length,
+    ]).toEqual([2, 4]);
+    const bob = await g.diff(start, end, { entity: "person:bob" });
+    expect(bob.entities_deleted).toEqual([]);
+    expect(bob.relations_deleted.map((t) => t.id).sort()).toEqual([knows.id, likes.id, "relation:x2"].sort());
+    const before = await g.diff(new Date(start.getTime() - 60_000), start);
+    expect([before.entities_deleted, before.relations_deleted]).toEqual([[], []]);
   });
 }
 await forEachStore("graph diff", suite);

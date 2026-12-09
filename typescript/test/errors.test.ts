@@ -281,7 +281,10 @@ describe("error codes", () => {
       invalid_resolver_decision: () =>
         g.insert.facts({ entities: [{ name: "Cy", type: "Person" }] }, { resolver: resolver as never }),
       read_only_query: () => TOOLS.find((t) => t.name === "run_cypher")!.run(g, { query: "CREATE (n)" } as never),
+      remote_code_disabled: () =>
+        TOOLS.find((t) => t.name === "index_code")!.run(g, { paths: ["https://example.test/team/app.git"] } as never),
       cypher_query_limit: () => g.runCypher(`RETURN 1 // ${" ".repeat(65_536)}`),
+      cypher_run_limit: () => g.runCypher("UNWIND range(1, 2) AS i RETURN i", null, { max_rows: 1 }),
       scan_too_large: () => g.maintenance.duplicateEntities({ max_comparisons: 1 }),
       missing_package: () =>
         buildLlmClient({ provider: "cerebras", model: "m", api_key: "k" }).generate({

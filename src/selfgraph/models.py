@@ -51,6 +51,7 @@ __all__ = [
     "DedupeGroup",
     "DedupeResult",
     "RenameTypeResult",
+    "RetypeResult",
     "MigrateAttributesResult",
     "DuplicateEntityGroup",
     "CypherResult",
@@ -99,6 +100,7 @@ __all__ = [
     "CodeNotice",
     "CodeIndexResult",
     "SourceVersion",
+    "Tombstone",
     "TermCoverage",
     "AnswerabilityReport",
     "LintIssue",
@@ -574,6 +576,16 @@ class SourceVersion(BaseModel):
     created_at: datetime
 
 
+class Tombstone(BaseModel):
+    id: str
+    kind: Literal["entity", "relation"]
+    type: str
+    cause: Literal["delete", "prune", "dedupe"]
+    deleted_at: datetime
+    from_entity: str | None = None
+    to_entity: str | None = None
+
+
 TimelineChange = Literal[
     "entity_created",
     "relation_added",
@@ -588,6 +600,8 @@ TimelineChange = Literal[
     "entity_merged",
     "entity_unmerged",
     "source_version_added",
+    "entity_deleted",
+    "relation_deleted",
 ]
 TIMELINE_CHANGES: tuple[str, ...] = get_args(TimelineChange)
 
@@ -595,7 +609,7 @@ TIMELINE_CHANGES: tuple[str, ...] = get_args(TimelineChange)
 class TimelineEvent(BaseModel):
     at: datetime
     change: TimelineChange
-    record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion
+    record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion | Tombstone
 
 
 class GraphDiff(BaseModel):
@@ -614,7 +628,9 @@ class GraphDiff(BaseModel):
     entities_merged: list[MergeRecord] = Field(default_factory=list)
     entities_unmerged: list[MergeRecord] = Field(default_factory=list)
     source_versions_added: list[SourceVersion] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=lambda: ["Deletes and entity edits are not visible."])
+    entities_deleted: list[Tombstone] = Field(default_factory=list)
+    relations_deleted: list[Tombstone] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=lambda: ["Entity edits are not visible."])
     next_cursor: str | None = None
 
     def timeline(self) -> list[TimelineEvent]:
@@ -641,7 +657,7 @@ class InsertResult(BaseModel):
     source_diff: SourceDiff | None = None
 
 
-SyncStatus = Literal["unchanged", "added", "updated", "removed"]
+SyncStatus = Literal["unchanged", "added", "updated", "removed", "failed"]
 
 
 class SyncedSource(BaseModel):
@@ -788,6 +804,16 @@ class RenameTypeResult(BaseModel):
     preferences: int = 0
     decisions: int = 0
     conflicts: list[str] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(default_factory=list)
+
+
+class RetypeResult(BaseModel):
+    entity: Entity
+    old_id: str
+    old_type: str
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
     warnings: list[InsertWarning] = Field(default_factory=list)
 
 

@@ -140,12 +140,34 @@ check cannot read.
 `run_cypher` runs a single read. Write through the typed tools instead. Do not
 reword the query to get a write past the guard.
 
+#### `remote_code_disabled`
+
+This MCP server does not fetch remote git URLs. Index a directory inside the
+server's working directory instead, or ask the user to restart the server with
+`--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.
+
+`index_code` raises it with `field="paths"` for an `http://`, `https://`,
+`ssh://`, or `git://` URL or an SSH path such as `git@example.test:team/app.git`,
+before git runs, unless the server was started with
+[the opt-in](mcp.md#indexing-code). `file:` URLs inside the working directory
+are local and stay allowed. The SDK and CLI `code index` are not affected.
+
 #### `cypher_query_limit`
 
 Shorten the Cypher statement or reduce its delimiter nesting before trying again.
 
 Raw Cypher is limited to 65,536 UTF-8 bytes and 32 nested delimiters. The
 error identifies which limit the `query` exceeded.
+
+#### `cypher_run_limit`
+
+The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.
+
+`run_cypher` runs each query with a timeout of 30 seconds and a cap of
+10,000 rows unless the graph's `cypher_timeout` and `cypher_max_rows`
+options or the call's own `timeout` and `max_rows` set others. The `field` is `timeout` or `max_rows`, naming the limit that stopped
+the query. See [backends](backends.md#raw-cypher-limits) for which stores
+apply the timeout.
 
 #### `scan_too_large`
 
@@ -323,7 +345,7 @@ This store reads tables that the application owns, so it refuses every write. Ch
 
 #### `unsupported_read`
 
-This store reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.
+This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.
 
 #### `graph_unavailable`
 
@@ -566,12 +588,20 @@ still extracted.
 
 #### `source_skipped`
 
-`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character,
-or cannot be read, and left its source as it is. Save the file as UTF-8 text, or
+`sync` skipped a file that is not valid UTF-8, holds a NUL character, or cannot
+be read, and left its source as it is. Save the file as UTF-8 text, or
 narrow `--glob` to leave it out.
 
 The MCP `sync_folder` tool also skips a linked file that leads outside the
 server's working directory.
+
+#### `source_failed`
+
+`insert.sync` could not sync a source, so it was left as it is and
+`remove_missing` retired nothing in that call. The message names the source and
+the failure. Sync again once the cause is fixed.
+
+The source gets the status `failed`, and the sources after it still run.
 
 #### `credential_file_readable`
 

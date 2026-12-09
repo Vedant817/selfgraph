@@ -2,7 +2,8 @@
 name: selfgraph
 description: >-
   Build and read a versioned knowledge graph from text with SelfGraph.
-  Use for graph memory, typed facts, source passages, traversal, and code indexing.
+  Use for graph memory, typed facts, source passages, traversal, and code indexing,
+  and as long-term memory for a coding agent through the MCP server.
 ---
 
 # SelfGraph
@@ -11,6 +12,7 @@ Use the Python or TypeScript API. Calls are async; Python also has `SyncSelfGrap
 Keep one namespace per tenant. Every read and write stays inside its namespace.
 Ids are deterministic. `insert.facts` upserts idempotently; `create` fails for an
 existing record, except that entity placeholders can be filled and retired relations reasserted.
+To use the MCP server as your memory (when to recall, what to save), read `references/memory.md`.
 
 ## Setup
 

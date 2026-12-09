@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import email.utils
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
 
@@ -35,6 +38,8 @@ _MISSING_KEY = re.compile(r"missing .*api key|api_key client option must be set|
 _KEY_ENV = {"gemini": "GEMINI_API_KEY or GOOGLE_API_KEY", "google": "GEMINI_API_KEY or GOOGLE_API_KEY"}
 _RERAISED = ("API call failed on attempt", "Max retries exceeded")
 _SUMMARY_LIMIT = 300
+_RETRY_DELAY = 2.0
+_RETRY_AFTER_LIMIT = 60.0
 
 
 def _drop_reraised(record: logging.LogRecord) -> bool:
@@ -165,6 +170,47 @@ def _fatal(exc: BaseException, config: LLMConfig, model: str) -> ExtractionError
     return None
 
 
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """Read the wait a response asks for from its retry-after-ms or Retry-After header.
+
+    @param headers (Mapping[str, str]): the response headers.
+    @return (float | None): the wait in seconds, or None when neither header holds a time.
+    """
+    if (ms := headers.get("retry-after-ms")) is not None:
+        try:
+            return float(ms) / 1000
+        except ValueError:
+            pass
+    value = headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        parsed = email.utils.parsedate_tz(value)
+        return None if parsed is None else email.utils.mktime_tz(parsed) - time.time()
+
+
+def _retry_delay(exc: BaseException, attempt: int) -> float | None:
+    """Pick the wait before retrying a server 408, a 409, a 429 or a 5xx, honouring the provider's Retry-After.
+
+    @param exc (BaseException): the raised error.
+    @param attempt (int): the zero-based number of the attempt that failed.
+    @return (float | None): the wait in seconds, or None when the error is not retryable.
+    """
+    backoff = _RETRY_DELAY * 2**attempt
+    for err in _causes(exc):
+        status = getattr(err, "status_code", None)
+        headers = getattr(err, "litellm_response_headers", None) or getattr(
+            getattr(err, "response", None), "headers", None
+        )
+        if not isinstance(status, int) or not (status in (409, 429) or status >= 500 or (status == 408 and headers)):
+            continue
+        wait = _retry_after({k.lower(): v for k, v in headers.items()}) if headers else None
+        return wait if wait is not None and wait >= 0 and (wait < _RETRY_AFTER_LIMIT or wait < backoff) else backoff
+    return None
+
+
 def _require_provider(provider: str, known: list[str]) -> None:
     """Reject a provider litellm does not route to, suggesting the closest known one.
 
@@ -221,6 +267,7 @@ class _UnifiedLLMClient:
         self.base_url = config.base_url
         prefixed = config.model.lower().startswith(f"{config.provider.lower()}/")
         self._model = config.model if prefixed else f"{config.provider}/{config.model}"
+        self.model_id = self._model
         family = self._model.split("/", 1)[0].lower()
         mode = instructor.Mode.JSON if family in _JSON_MODE_PROVIDERS else instructor.Mode.TOOLS
         if mode is instructor.Mode.TOOLS and _rejects_forced_tools(self._model):
@@ -239,7 +286,7 @@ class _UnifiedLLMClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        kwargs = {"max_retries": self._config.max_retries, "drop_params": True}
+        kwargs = {"max_retries": self._config.max_retries, "num_retries": 0, "drop_params": True}
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
         if self._config.api_key is not None:
@@ -248,15 +295,18 @@ class _UnifiedLLMClient:
             kwargs["api_base"] = self._config.base_url
         if self._config.timeout is not None:
             kwargs["timeout"] = self._config.timeout
-        try:
-            return await self._client.chat.completions.create(
-                model=self._model, messages=messages, response_model=output, **kwargs
-            )
-        except Exception as exc:
-            fatal = _fatal(exc, self._config, self._model)
-            if fatal is not None:
-                raise fatal from exc
-            raise
+        for attempt in range(self._config.max_retries + 1):
+            try:
+                return await self._client.chat.completions.create(
+                    model=self._model, messages=messages, response_model=output, **kwargs
+                )
+            except Exception as exc:
+                fatal = _fatal(exc, self._config, self._model)
+                if fatal is not None:
+                    raise fatal from exc
+                if attempt == self._config.max_retries or (delay := _retry_delay(exc, attempt)) is None:
+                    raise
+                await asyncio.sleep(delay)
 
 
 def model_shorthand(value: str) -> LLMConfig:
@@ -274,6 +324,7 @@ def model_shorthand(value: str) -> LLMConfig:
 class _LibraryEmbedder:
     def __init__(self, config: LLMConfig) -> None:
         self._config = config
+        self.model = config.model
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts.

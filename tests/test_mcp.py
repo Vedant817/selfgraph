@@ -260,7 +260,7 @@ def test_raw_cypher_limits_before_store_dispatch():
         f"RETURN '{ignored}' AS `{ignored}` /* {ignored} */",
     ):
         assert run(graph.run_cypher(query)) == CypherResult()
-        store.run_cypher.assert_awaited_with(query, None)
+        store.run_cypher.assert_awaited_with(query, None, timeout=30.0, max_rows=10_000)
 
 
 def test_event_time_and_metadata_reach_the_sdk_and_empty_updates_fail():
@@ -306,7 +306,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 57
+    assert len(names) == len(TOOL_NAMES) == 58
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -563,7 +563,7 @@ def test_a_session_gets_each_code_hint_once_and_each_new_warning_code_hint(serve
 
 
 def test_whole_floats_pass_as_integers_and_integers_as_numbers(server):
-    assert json.loads(run(server.call_tool("list_entities", {"limit": 5.0})).content[0].text)["items"] == []
+    assert json.loads(run(server.call_tool("list_entities", {"limit": 5.0})).content[0].text) == {}
     decay = json.loads(run(server.call_tool("maintenance_decay", {"half_life_days": 7})).content[0].text)
     assert decay["half_life_days"] == 7
 
@@ -599,10 +599,11 @@ def test_run_cypher_rejects_an_empty_kuzu_param_with_the_parameter_field(server)
 
 def test_facts_evidence_versions_dry_runs_and_decision_steps():
     with mcp_session():
-        out = run(srv.insert_facts(AB_FACTS, source_id="s1", event_time="2020-05-01"))
+        out = run(srv.insert_facts(AB_FACTS, source_id="s1", event_time="2020-05-01", full_result=True))
         assert out["relations"][0]["event_time"] == "2020-05-01T00:00:00Z"
-        again = run(srv.insert_facts(AB_FACTS, source_id="s2"))
+        again = run(srv.insert_facts(AB_FACTS, source_id="s2", full_result=True))
         assert again["relations"][0]["event_time"] == "2020-05-01T00:00:00Z"
+        assert run(srv.insert_facts(AB_FACTS, source_id="s2"))["relations"] == ["relation:ab"]
         assert run(srv.get_entity("t:a"))["source_count"] == 2
         first = run(srv.entity_evidence("t:a", limit=1))
         rest = run(srv.entity_evidence("t:a", limit=1, cursor=first["next_cursor"]))
@@ -673,11 +674,11 @@ def test_retrieve_tool_sends_context_and_seed_ids_and_the_subgraph_only_on_reque
     sdk = run(srv._graph.retrieve("A", budget_tokens=50))
     result = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50}))
     assert json.loads(result.content[0].text) == result.structured_content
-    assert list(result.structured_content) == ["reason", "query", "strategy", "seeds", "context", "tiers", "hubs"]
+    assert list(result.structured_content) == ["query", "strategy", "seeds", "context", "tiers"]
     assert result.structured_content["seeds"] == [{"id": s.id, "score": s.score} for s in sdk.seeds]
     assert result.structured_content["context"] == sdk.context
     full = run(server.call_tool("retrieve", {"query": "A", "budget_tokens": 50, "include_subgraph": True}))
-    assert full.structured_content == srv.to_jsonable(sdk)
+    assert full.structured_content == srv.compact(srv.to_jsonable(sdk))
     assert [r["id"] for r in full.structured_content["subgraph"]["relations"]] == ["relation:ab"]
 
 
@@ -689,7 +690,7 @@ def test_graph_diff_tool_pages_by_default(server):
         first = run(server.call_tool("graph_diff", args)).structured_content
         assert len(first["entities_created"]) == srv.DEFAULT_PAGE_LIMIT and first["next_cursor"]
     rest = run(server.call_tool("graph_diff", {"since": "2000-01-01", "cursor": first["next_cursor"]}))
-    assert len(rest.structured_content["entities_created"]) == 5 and rest.structured_content["next_cursor"] is None
+    assert len(rest.structured_content["entities_created"]) == 5 and "next_cursor" not in rest.structured_content
 
 
 def _people_at_missing_companies(count, prefix="p"):
@@ -708,14 +709,14 @@ def _people_at_missing_companies(count, prefix="p"):
 
 
 @needs_mcp
-def test_insert_tools_send_one_page_of_each_list_with_counts(server):
+def test_insert_tools_send_ids_and_counts_unless_full_result(server):
     small = run(server.call_tool("insert_facts", {"facts": AB_FACTS})).structured_content
     assert (small["counts"], small["truncated"]) == (
         {"entities": 2, "relations": 1, "preferences": 0, "decisions": 0, "warnings": 0, "merges": 0},
         False,
     )
-    assert [e["id"] for e in small["entities"]] == ["t:a", "t:b"]
-    assert [r["id"] for r in small["relations"]] == ["relation:ab"]
+    assert (small["entities"], small["relations"]) == (["t:a", "t:b"], ["relation:ab"])
+    assert "preferences" not in small and "source_diff" not in small
     count = srv.DEFAULT_PAGE_LIMIT + 5
     hinted = None
     for tool in ("insert_facts", "upsert_facts"):
@@ -730,7 +731,7 @@ def test_insert_tools_send_one_page_of_each_list_with_counts(server):
         assert lean["truncated"] is True
         for key in ("entities", "relations"):
             assert lean["counts"][key] == len(full[key]) >= count
-            assert [r["id"] for r in lean[key]] == [r["id"] for r in full[key][: srv.DEFAULT_PAGE_LIMIT]]
+            assert lean[key] == [r["id"] for r in full[key][: srv.DEFAULT_PAGE_LIMIT]]
         assert lean["counts"]["warnings"] == count and len(lean["warnings"]) == srv.DEFAULT_PAGE_LIMIT
         assert {w["code"] for w in lean["warnings"]} == {"placeholder_created"}
     assert hinted == {"placeholder_created": WARNING_HINTS["placeholder_created"]}
@@ -746,6 +747,21 @@ def test_insert_text_cuts_the_source_diff_and_counts_it(server):
     replaced = run(server.call_tool("insert_text", args)).structured_content
     assert replaced["counts"]["source_diff"] == {"kept": 0, "added": 0, "retired": srv.DEFAULT_PAGE_LIMIT + 5}
     assert len(replaced["source_diff"]["retired"]) == srv.DEFAULT_PAGE_LIMIT and replaced["truncated"] is True
+
+
+@needs_mcp
+def test_results_are_compact_json_without_null_or_empty_fields(server):
+    run(server.call_tool("insert_facts", {"facts": AB_FACTS}))
+    result = run(server.call_tool("get_entity", {"id": "t:a"}))
+    text = result.content[0].text
+    assert "\n" not in text and ": " not in text and "null" not in text and "[]" not in text and "{}" not in text
+    assert result.structured_content == {"result": json.loads(text)}
+    assert json.loads(text)["id"] == "t:a" and "aliases" not in json.loads(text)
+    assert run(server.call_tool("get_entity", {"id": "t:zz"})).structured_content == {"result": None}
+    cypher = run(server.call_tool("run_cypher", {"query": "RETURN null AS x"}))
+    assert cypher.structured_content["rows"] == json.loads(cypher.content[0].text)["rows"] == [{"x": None}]
+    value = {"a": None, "b": [], "c": {}, "d": {"e": None, "f": [{}]}, "g": [None, 0, False, ""], "h": {"i": {}}}
+    assert srv.compact(value) == {"d": {"f": [{}]}, "g": [None, 0, False, ""]}
 
 
 def test_insert_reply_keeps_one_warning_of_each_code():

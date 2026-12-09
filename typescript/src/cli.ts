@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,7 @@ import { CHUNKINGS, type Chunking } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { SelfGraph } from "./client.js";
 import { SKIPPED_NAMES } from "./code/files.js";
-import { remoteName } from "./code/remote.js";
+import { inside, remoteName } from "./code/remote.js";
 import { CONTEXT_FORMATS, type ContextFormat } from "./context.js";
 import { DIAGRAM_FORMATS, type DiagramFormat, neighborsDot, neighborsMermaid } from "./diagram.js";
 import { diffTimeline, diffTimelineView } from "./diff.js";
@@ -28,8 +28,9 @@ import {
   SERVER_COMMAND,
 } from "./install.js";
 import { log, setLogger } from "./internal/log.js";
-import { isPlainObject, pyRepr } from "./internal/py.js";
+import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
+import { summarizeError } from "./llm/index.js";
 import { runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
@@ -452,6 +453,81 @@ function writeError(exc: unknown): string {
   return kinds[(exc as NodeJS.ErrnoException).code ?? ""] ?? (exc as Error).message;
 }
 
+const VAULT_MANIFEST = ".selfgraph-export.json";
+
+/**
+ * Read the note paths an earlier export recorded in the vault, keeping only Markdown paths inside it.
+ *
+ * @param directory (string): the vault folder.
+ * @return (Set<string>): the recorded paths, or none when the record is missing or unreadable.
+ */
+function exportedNotes(directory: string): Set<string> {
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(readFileSync(join(directory, VAULT_MANIFEST), "utf8"));
+  } catch {
+    return new Set();
+  }
+  const notes = isPlainObject(recorded) ? recorded.notes : undefined;
+  return new Set(
+    (Array.isArray(notes) ? notes : []).filter(
+      (path): path is string =>
+        typeof path === "string" &&
+        path.endsWith(".md") &&
+        path.split("/").every((part) => !["", ".", ".."].includes(part) && !/[\\:]/.test(part)),
+    ),
+  );
+}
+
+/**
+ * Write the namespace as an Obsidian vault, removing the notes an earlier export wrote that this one does not.
+ *
+ * @param g (SelfGraph): the open graph.
+ * @param directory (string): the vault folder.
+ * @param force (boolean): whether to write into a non-empty folder.
+ * @return (Promise<object>): the directory, the count of notes written, and the count of stale notes removed.
+ */
+async function exportObsidian(g: SelfGraph, directory: string, force: boolean) {
+  const notes = await g.exportObsidian();
+  let removed = 0;
+  try {
+    if (!force && statSync(directory, { throwIfNoEntry: false })?.isDirectory() && readdirSync(directory).length) {
+      throw new ValidationError(
+        `cannot write the vault to ${pyRepr(directory)}: the directory is not empty; pass --force to write into it`,
+        { field: "directory" },
+      );
+    }
+    mkdirSync(directory, { recursive: true });
+    const root = realpathSync(directory);
+    for (const path of [...exportedNotes(directory)].filter((p) => !Object.hasOwn(notes, p)).sort(comparePy)) {
+      const target = join(directory, path);
+      try {
+        if (!inside(realpathSync(dirname(target)), root)) continue;
+        unlinkSync(target);
+        removed++;
+      } catch (exc) {
+        if ((exc as NodeJS.ErrnoException).code !== "ENOENT") throw exc;
+      }
+    }
+    for (const [path, text] of Object.entries(notes)) {
+      const target = join(directory, path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, text, "utf8");
+    }
+    writeFileSync(join(directory, VAULT_MANIFEST), `${dumps({ notes: Object.keys(notes).sort(comparePy) })}\n`, "utf8");
+  } catch (exc) {
+    if (exc instanceof SelfGraphError) throw exc;
+    throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${writeError(exc)}`, {
+      field: "directory",
+    });
+  }
+  return {
+    directory: normalize(directory).replace(/(.)\/+$/, "$1"),
+    notes: Object.keys(notes).length,
+    removed,
+  };
+}
+
 /**
  * Open the graph from the command's settings, run one call, print its JSON, and close the graph.
  *
@@ -484,6 +560,7 @@ function inserted<T extends InsertResult | SyncResult | CodeIndexResult>(result:
 type SyncFlags = {
   glob: string[];
   removeMissing?: true;
+  force?: true;
   watch?: number | true;
   resolver?: string;
   contradiction?: string;
@@ -526,6 +603,7 @@ async function syncCliFiles(
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
     chunking: o.chunking,
+    force: o.force === true,
   });
   return inserted(result);
 }
@@ -550,18 +628,27 @@ function changedLine(status: string, name: string, diff: SourceDiff | null): str
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
  * @param o (SyncFlags): the sync command's flags; watch holds the seconds between polls, or true for 2.
- * @return (AsyncGenerator<string>): one line per source each sync added, updated, or removed.
+ * @return (AsyncGenerator<string>): one line per source each sync added, updated, removed, or failed.
  */
 export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlags): AsyncGenerator<string> {
   const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
   const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    const found = scanFolder(folder, globs);
+    let found = scanFolder(folder, globs);
     const changed = new Set([...found].filter(([path, stamp]) => seen?.get(path) !== stamp).map(([path]) => path));
     const gone = seen !== null && o.removeMissing === true && [...seen.keys()].some((path) => !found.has(path));
     if (seen === null || changed.size || gone) {
-      for (const source of (await syncCliFiles(graph, folder, o, found.keys(), changed)).sources) {
+      let result: SyncResult;
+      try {
+        result = await syncCliFiles(graph, folder, o, found.keys(), changed);
+      } catch (exc) {
+        log(`sync failed: ${summarizeError(exc)}`);
+        await sleep(seconds * 1000);
+        continue;
+      }
+      if (seen !== null && result.sources.some((s) => s.status === "failed")) found = new Map([...seen, ...found]);
+      for (const source of result.sources) {
         if (source.status !== "unchanged") yield changedLine(source.status, source.source_id, source.source_diff);
       }
     }
@@ -715,7 +802,7 @@ const callResolver = () =>
 function entityCommands(program: Command<[], GlobalOptions>): void {
   const ent = program
     .command("entity")
-    .description("create/get/list/find/evidence/merges/merge/unmerge/update/delete entities");
+    .description("create/get/list/find/evidence/merges/merge/unmerge/retype/update/delete entities");
   ent
     .command("create")
     .description("create an entity; fail if its id exists, except a placeholder is filled")
@@ -789,10 +876,14 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
     .description("reverse a merge by merge id")
     .action((id, _o, cmd) => emit(cmd, (g) => g.entities.unmerge(id)));
   ent
+    .command("retype <id> <type>")
+    .description("give one entity a new type and id, keeping its relations and history")
+    .action((id, type, _o, cmd) => emit(cmd, (g) => g.entities.retype(id, type)));
+  ent
     .command("update <id>")
     .description("change an entity's name, type, aliases, external ids, or properties")
     .option("--name <name>")
-    .option("--type <type>", "change the type's case or spacing only (the type is part of the id)")
+    .option("--type <type>", "change the type's case or spacing only; use entity retype for a new type")
     .option("--alias <alias>", "add an alias (repeatable)", collect, [])
     .option("--external-id <SYSTEM=ID>", "set an external id (repeatable)", collect, [])
     .option("--prop <KEY=VALUE>", `set property (repeatable)${JSON_VALUE}`, collect, [])
@@ -1198,7 +1289,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--llm-base-url <url>")
     .option("--llm-timeout <seconds>", "seconds to wait for each LLM call (default 120)")
     .option("--llm-concurrency <n>", "chunks to extract at once, each running the enabled LLM passes (default 4)")
-    .option("--schema <path>", "schema JSON file applied to every insert, or inline JSON when it starts with '{'")
+    .option(
+      "--schema <path>",
+      "schema JSON file applied to every insert and stored for the namespace, or inline JSON when it starts with '{'",
+    )
     .option("--instructions <path>", "extraction instructions JSON file, or inline JSON when it starts with '{'")
     .option("--prompts <path>", "extraction prompt templates JSON file, or inline JSON when it starts with '{'")
     .addOption(
@@ -1250,10 +1344,21 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option("--host <host>", "HTTP address to bind (default 127.0.0.1)")
     .option("--port <port>", "HTTP port (default 8765)")
-    .option("--token <token>", "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    .option(
+      "--token <token>",
+      "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on stderr)",
+    )
     .option(
       "--read-only",
       "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",
+    )
+    .option(
+      "--allow-remote-code",
+      "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)",
+    )
+    .option(
+      "--tools <profile>",
+      "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)",
     )
     .configureHelp({ showGlobalOptions: true })
     .action(async (o: { transport?: string; host?: string; port?: string; token?: string }, cmd) => {
@@ -1267,12 +1372,12 @@ export function buildParser(): Command<[], GlobalOptions> {
     .command("install")
     .summary("add the MCP server to an agent's config")
     .description(
-      "add the MCP server to an agent's config; the global options given here go into its env as SELFGRAPH_* variables",
+      "add the MCP server and memory instructions to an agent's config; the global options given here go into its env as SELFGRAPH_* variables",
     )
     .argument("[AGENT...]", `${AGENTS.join(", ")} (default: every agent whose config folder exists)`)
     .option("--global", "write the user-level config")
     .option("--dry-run", "print what would change and write nothing")
-    .option("--remove", "remove the selfgraph server, and the Claude Code skill")
+    .option("--remove", "remove the selfgraph server, the Claude Code skill, and the memory instructions")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
       const settings = connectSettings(cmd);
@@ -1343,6 +1448,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .action((_o, cmd) =>
       emit(cmd, async (g) => {
+        if (g.schema === null) await g.initialize();
         if (g.schema === null) process.stderr.write(`note: ${NO_SCHEMA}\n`);
         return g.schema;
       }),
@@ -1396,6 +1502,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .action((o, cmd) =>
       emit(cmd, async (g) => {
+        if (g.schema === null) await g.initialize();
         if (g.schema === null)
           throw new ValidationError(`no schema to export; ${NO_SCHEMA}`, { code: "schema_required" });
         return o.to === "ossie" ? toOssie(g.schema) : toNeo4jOntology(g.schema);
@@ -1447,23 +1554,11 @@ export function buildParser(): Command<[], GlobalOptions> {
   exporter
     .command("obsidian <directory>")
     .description("write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
-    .action((directory, _o, cmd) =>
-      emit(cmd, async (g) => {
-        const notes = await g.exportObsidian();
-        try {
-          for (const [path, text] of Object.entries(notes)) {
-            const target = join(directory, path);
-            mkdirSync(dirname(target), { recursive: true });
-            writeFileSync(target, text, "utf8");
-          }
-        } catch (exc) {
-          throw new ValidationError(`cannot write the vault to ${pyRepr(directory)}: ${writeError(exc)}`, {
-            field: "directory",
-          });
-        }
-        return { directory: normalize(directory).replace(/(.)\/+$/, "$1"), notes: Object.keys(notes).length };
-      }),
-    );
+    .option(
+      "--force",
+      "write into a non-empty DIRECTORY, overwriting notes of the same name and removing the notes an earlier export wrote that this one does not",
+    )
+    .action((directory: string, o, cmd) => emit(cmd, (g) => exportObsidian(g, directory, o.force === true)));
   exporter
     .command("facts [file]")
     .description("write the namespace's current state as insert facts JSON to FILE, or stdout")
@@ -1477,6 +1572,40 @@ export function buildParser(): Command<[], GlobalOptions> {
           throw new ValidationError(`cannot write the facts to ${pyRepr(file)}: ${writeError(exc)}`, { field: "file" });
         }
         return { file, ...Object.fromEntries(Object.entries(facts).map(([key, items]) => [key, items.length])) };
+      }),
+    );
+  exporter
+    .command("snapshot [file]")
+    .description("write every stored row of the namespace, history included, as JSONL to FILE, or stdout")
+    .action((file: string | undefined, _o, cmd) =>
+      emit(cmd, async (g) => {
+        const rows = await g.exportSnapshot();
+        const text = rows.map((row) => pyJsonDumps(row, { sortKeys: true, ensureAscii: false })).join("\n");
+        if (file === undefined) return new Text(text);
+        try {
+          writeFileSync(file, `${text}\n`, "utf8");
+        } catch (exc) {
+          throw new ValidationError(`cannot write the snapshot to ${pyRepr(file)}: ${writeError(exc)}`, {
+            field: "file",
+          });
+        }
+        const count = (kind: string) => rows.filter((row) => row.kind === kind).length;
+        return { file, nodes: count("node"), edges: count("edge") };
+      }),
+    );
+  program
+    .command("import")
+    .description("restore an export")
+    .command("snapshot <file>")
+    .description("restore snapshot JSONL from FILE ('-' for stdin) into an empty namespace")
+    .action((file: string, _o, cmd) =>
+      emit(cmd, async (g) => {
+        const rows = readText(file)
+          .split("\n")
+          .map((line, i) => [line, i + 1] as const)
+          .filter(([line]) => line.trim())
+          .map(([line, n]) => parseJson(line, ` in ${pyRepr(file)} line ${n}`, "file"));
+        return { file, ...(await g.importSnapshot(rows as Record<string, unknown>[])) };
       }),
     );
   maintenanceCommands(program);
@@ -1547,6 +1676,9 @@ export function buildParser(): Command<[], GlobalOptions> {
         for (const m of result.entities_unmerged)
           lines.push(`- merge ${m.id}: ${m.absorbed_id} out of ${m.survivor_id}`);
         for (const v of result.source_versions_added) lines.push(`+ source ${v.source_id} version ${v.id}`);
+        for (const t of result.entities_deleted) lines.push(`x entity ${t.id} (${t.cause})`);
+        for (const t of result.relations_deleted)
+          lines.push(`x relation ${t.id} (${t.cause}): ${t.from_entity} -[${t.type}]-> ${t.to_entity}`);
         lines.push(
           `${result.entities_created.length} entities created, ${result.relations_added.length} relations added, ` +
             `${result.relations_revised.length} revised, ${result.relations_retired.length} retired, ` +
@@ -1554,7 +1686,8 @@ export function buildParser(): Command<[], GlobalOptions> {
             `${result.preferences_added.length} preferences added, ${result.preferences_revised.length} revised, ` +
             `${result.decisions_created.length} decisions created, ${result.decisions_updated.length} updated, ` +
             `${result.entities_merged.length} merges, ${result.entities_unmerged.length} unmerges, ` +
-            `${result.source_versions_added.length} source versions added`,
+            `${result.source_versions_added.length} source versions added, ` +
+            `${result.entities_deleted.length} entities deleted, ${result.relations_deleted.length} relations deleted`,
         );
         return new Text([...lines, ...more].join("\n"));
       }),
@@ -1770,7 +1903,11 @@ export function buildParser(): Command<[], GlobalOptions> {
       collect,
       [],
     )
-    .option("--remove-missing", "retire every other source in the namespace: relations only it stated are invalidated")
+    .option(
+      "--remove-missing",
+      "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are invalidated",
+    )
+    .option("--force", "extract every file again, even when its text and extraction settings are unchanged")
     .option(
       "--watch [SECONDS]",
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",

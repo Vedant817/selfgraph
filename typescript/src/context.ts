@@ -1,5 +1,5 @@
 import { ValidationError } from "./errors.js";
-import { contextPayload } from "./internal/payload.js";
+import { contextPayload, quoteFence } from "./internal/payload.js";
 import type { ContextData, ContextLabel, ContextRecord } from "./models.js";
 
 export const CONTEXT_FORMATS = ["prompt", "compact", "markdown", "json"] as const;
@@ -28,9 +28,7 @@ export function promptLine(record: ContextRecord, n: number | null, multiline = 
 
 function markdownLine(record: ContextRecord): string {
   const text = promptLine(record, record.n, false);
-  let width = 1;
-  for (const [run] of text.matchAll(/`+/g)) width = Math.max(width, run.length + 1);
-  const fence = "`".repeat(width);
+  const fence = quoteFence(text, "`", 1);
   return `- ${fence} ${text} ${fence}`;
 }
 

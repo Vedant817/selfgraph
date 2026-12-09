@@ -92,7 +92,12 @@ SOURCE | GRAPH [certified] | Ann -[CEO_OF]-> Acme
 GRAPH | Ann -[WORKS_AT]-> Acme {note=[certified]}
 GRAPH [certified] (via hub) | Ann -[WORKS_AT]-> Acme
 GRAPH | Acme [Company]
+GRAPH | Ann [Person] (aka Annie) {title=CTO}
 ```
+
+An entity record names the entity and its type, then its aliases after `aka`
+and its properties in braces, as a relation record shows its properties.
+Each part appears only when present and counts toward `budget_tokens`.
 
 With [`numbered`](#citing-the-context), every header ends with ` #n` before the
 ` | `, as in `SOURCE #1 | ` on each line of the first passage and
@@ -242,8 +247,15 @@ TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 `result.tiers["seeds"]` names the tier that ran. With no schema, `synonyms` has
 nothing to add and reports `bm25`.
 
+Every tier leaves out an entity whose evidence all comes from replaced source
+versions and that no current relation names, such as a function of a deleted
+file. An entity with no evidence, such as one created by hand, still seeds.
+Reading `as_of` a time keeps such entities, and `entity_ids` seeds whatever it
+names.
+
 **Embeddings.** Pass any object with an async `embed(texts)` that returns one
-vector per text. SelfGraph ships no embedder and stores no vectors.
+vector per text. SelfGraph ships no embedder. It stores each entity's vector in
+the graph so a new process does not embed the graph again.
 
 ```python
 class MyEmbedder:
@@ -253,14 +265,23 @@ class MyEmbedder:
 graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 ```
 
-- Each entity's text is embedded once per process and reused until the text
-  changes. The cache lives in memory on the graph object.
+- Each entity's vector is stored in an `EntityEmbedding` node with a digest of
+  the embedder's `model` name (when it has a string `model` attribute) and the
+  entity's text. It is reused, by any process, until either changes, so an edit
+  re-embeds only the edited entities. Vectors read are also kept in memory on
+  the graph object. Deleting an entity deletes its vector.
+- A stored vector whose length differs from the query vector is embedded again.
+  Give a custom embedder a `model` attribute so that switching to another model
+  of the same length re-embeds the graph.
+- A store that refuses the write, such as the read-only `PgHydraDBStore`, keeps
+  the vectors in memory only.
 - Every entity is scored by cosine similarity to the query, and the top `k`
   join the BM25 seeds by reciprocal rank fusion.
-- The first query embeds the whole namespace, so cost grows with the graph.
+- The first query embeds every entity without a stored vector. Every query
+  still scores every entity by brute force, so cost grows with the graph.
 - Every vector must have the same length as the query vector. A mismatch raises
   `ValidationError` (`embedding vectors must have the same dimensions`) and
-  caches nothing.
+  stores nothing.
 
 ## Reranking
 
@@ -361,6 +382,7 @@ CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
 | Preferences (also) | Left out when the subject or value entity no longer exists. |
 | Decisions | The trace's effective time is at or before T, and every entity it names is visible at T. |
 | Entities | First stored by T, or an endpoint, subject, value, or about entity of a relation or preference version valid at T. |
+| Entity properties | The properties stored at T. A property change takes effect when it is written, so it has no `event_time`. |
 | Passages | Their source version's effective time (the insert's `event_time`, else when it was stored) is at or before T, and no [replacing version](inserting.md#replacing-a-source) took effect by T. |
 
 What follows from these rules:
@@ -395,16 +417,18 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | A certification | The one in force at `known_at`, from the relation's `certifications`; one made later reads as uncertified, and one removed later as still certified. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
-| Passages | Their source version was stored by `known_at`, the evidence linking it to the entity was recorded by then, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. |
+| Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
+| Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
 undone: a delete, a merge or unmerge, a decay score, a decision update, or an
-entity's changed properties read as they are now.
+entity's changed name, aliases, or external ids read as they are now.
 
 ## How it works
 
 1. **Seed.** Score entities against the query and take the top `k`, or start
-   from the supplied entity ids.
+   from the supplied entity ids. A query also scores every source passage, so
+   a fact held only in passage text is quoted even when no entity names it.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
    PageRank ranking. Return up to `max_nodes` entities in the subgraph.
 3. **Assemble.** Order source passages by relevance and graph records by
@@ -532,6 +556,15 @@ the notes into a folder you can open as a vault.
 - A decision note, in `decisions/`, links its actor, outcome, alternatives, and
   steps in order.
 
+`selfgraph export obsidian DIR` refuses a `DIR` that is not empty, so it never
+replaces a hand-written note by accident. With `--force` it writes into it,
+overwriting notes of the same name. It records the notes it wrote in
+`DIR/.selfgraph-export.json`, and the next export removes the recorded notes it
+no longer writes, such as those of deleted or merged entities. Notes it did not
+write are left alone, and so is a recorded note whose folder resolves outside
+`DIR`, such as one behind a symlink. A missing `DIR` is created, even for an
+empty namespace.
+
 ## Export as facts
 
 ```python
@@ -558,6 +591,38 @@ await other_graph.insert.facts(facts, placeholders=True)
 Inserting an export into an empty namespace, with the same settings, and
 exporting again gives the same JSON.
 
+## Snapshot backup and restore
+
+```python
+rows = await graph.export_snapshot()  # TypeScript: await graph.exportSnapshot()
+await other_graph.import_snapshot(rows)  # TypeScript: await otherGraph.importSnapshot(rows)
+```
+
+`export_snapshot` reads every stored row of the namespace, and
+`import_snapshot` writes them back, so a restored graph answers `as_of`,
+`known_at`, and passage search the way the original did. Use it for backups and
+for moving a namespace to another store.
+
+- The first row is a header, `{"kind": "snapshot", "version": 1, "namespace": ...}`.
+  Then come a `node` row per stored node, with its `label` and stored `props`,
+  and an `edge` row per stored edge version, with its `type`, `from_label`,
+  `from_id`, `to_label`, `to_id`, and `props`.
+- It keeps what `export_facts` leaves out: retired relation versions, sources,
+  source versions and their passages, evidence, merge records, profiles, and
+  decisions, with every stored timestamp and id.
+- `import_snapshot` writes the rows as stored, in one transaction, without
+  extraction, merging, or schema checks. The namespace must hold no data, and
+  may differ from the one in the header. Every edge row's endpoints must be
+  node rows in the same snapshot, or nothing is written.
+- The stored schema travels as a `GraphSchema` node row. A namespace that
+  stores only its schema counts as empty. When the importing graph has a schema,
+  passed or stored, it keeps that one and skips the snapshot's; otherwise it
+  restores the snapshot's schema and uses it.
+
+`selfgraph export snapshot FILE` writes the rows as JSONL, one row per line, to
+`FILE`, or to stdout without one. `selfgraph import snapshot FILE` restores
+them into the active namespace; `-` reads stdin.
+
 ## Changes between known times
 
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of
@@ -581,9 +646,19 @@ read against one now, so `graph.diff("7d", "1d")` covers exactly six days.
 | `entities_merged` | `MergeRecord` | `created_at` |
 | `entities_unmerged` | `MergeRecord` | `reverted_at` |
 | `source_versions_added` | `SourceVersion` | `created_at` |
+| `entities_deleted` | `Tombstone` of an entity | `deleted_at` |
+| `relations_deleted` | `Tombstone` of a relation | `deleted_at` |
 
 A `SourceVersion` holds the stored `id`, `source_id`, `media_type`, `metadata`,
 `event_time`, and `created_at` of one version of a source.
+
+A `Tombstone` records one delete: the deleted `id`, its `kind` (`entity` or
+`relation`), its `type`, the `cause` (`delete`, `prune`, or `dedupe`), and
+`deleted_at`; a relation's also holds `from_entity` and `to_entity`. Every
+entity delete, relation delete, prune, and `dedupe_relations` writes one per
+deleted entity and relation, including the relations an entity delete takes with
+it. A deleted relation is listed once, not once per version. Tombstones are kept,
+so an id deleted, recreated, and deleted again has one per delete.
 
 ### One entity
 
@@ -594,7 +669,7 @@ empty lists rather than an error.
 
 | List | Kept when the entity is |
 |------|-------------------------|
-| `entities_created` | the entity |
+| `entities_created`, `entities_deleted` | the entity |
 | `relations_*` | `from_entity` or `to_entity` |
 | `preferences_*` | `subject_entity`, `value_entity`, or `about_entity` |
 | `decisions_*` | `actor_entity`, `outcome_entity`, an alternative, or an endpoint of a step |
@@ -618,7 +693,7 @@ for event in d.timeline():
 | Field | Holds |
 |-------|-------|
 | `at` | the known time that put the change in the window: the field in the table above, and for certifications the first `at` or `until` inside the window |
-| `change` | `entity_created`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, or `source_version_added` |
+| `change` | `entity_created`, `relation_added`, `relation_revised`, `relation_retired`, `relation_certified`, `relation_uncertified`, `preference_added`, `preference_revised`, `decision_created`, `decision_updated`, `entity_merged`, `entity_unmerged`, `source_version_added`, `entity_deleted`, or `relation_deleted` |
 | `record` | the record from the matching list, unchanged |
 
 Events are ordered by `at`, then by `change` in the order above, then id, then
@@ -658,13 +733,14 @@ still shows. A relation version certified by one verifier and then by another
 in the window is in both certification lists. A decision stores only its latest
 update time, so an update is listed only in the window that holds the latest one.
 Relation and preference lists are sorted by id and revision, retired relations by
-id and retirement time, and the others by id.
+id and retirement time, deleted entities and relations by id and `deleted_at`, and
+the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
-log. Deletes and entity edits are not visible. The result includes
-`limitations: ["Deletes and entity edits are not visible."]`. Deleted records
-and overwritten retirement history cannot be recovered.
-A delete-triggered restoration is visible as a new relation revision, but the
-deleted record and the deletion event are not.
+log. Entity edits are not visible. The result includes
+`limitations: ["Entity edits are not visible."]`. A delete is listed as a
+tombstone, but the deleted record and overwritten retirement history cannot be
+recovered. A delete-triggered restoration is visible as a new relation revision.
+Deleted preferences and decisions are not listed.
 Returned records reflect their stored values, not their historical values.
 TypeScript uses `await graph.diff(since, until, { entity })`. Both SDKs return the same fields.

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { STORE_CLOSED_MESSAGE, StoreError, ValidationError } from "../errors.js";
+import type { CypherLimits } from "../internal/cypherGuard.js";
 import { comparePy, pyRepr, pyStrip } from "../internal/py.js";
 import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow, JsonValue } from "../models.js";
@@ -230,7 +231,19 @@ abstract class CypherRunner {
    */
   protected abstract _run(query: string, params?: Record<string, unknown> | null): Promise<CypherResult>;
 
-  async runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult> {
+  /**
+   * Run one raw Cypher statement (backend-specific escape hatch); a store without a query timeout ignores it, and the graph checks max_rows on the result.
+   *
+   * @param query (string): the statement.
+   * @param params (Record<string, JsonValue> | null): the query parameters.
+   * @param _limits (CypherLimits): timeout and max_rows, applied by stores that support them.
+   * @return (CypherResult): the rows.
+   */
+  async runCypher(
+    query: string,
+    params?: Record<string, JsonValue> | null,
+    _limits: CypherLimits = {},
+  ): Promise<CypherResult> {
     return this._run(query, params);
   }
 
@@ -266,6 +279,7 @@ type AbstractConstructor<T> = abstract new (...args: any[]) => T;
 
 export interface AutoCommit {
   readonly lockRefreshesReads: boolean;
+  readonly isolatesProcesses: boolean;
   lockNode(ns: string, label: string, id: string): Promise<void>;
   transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T>;
   writeQueueKey(): object;
@@ -282,6 +296,7 @@ const writeQueues = new WeakMap<object, Promise<unknown>>();
 export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & AbstractConstructor<AutoCommit> {
   abstract class AutoCommitted extends Base implements AutoCommit {
     readonly lockRefreshesReads = false;
+    readonly isolatesProcesses: boolean = false;
 
     async lockNode(_ns: string, _label: string, _id: string): Promise<void> {}
 

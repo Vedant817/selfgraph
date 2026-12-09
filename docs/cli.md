@@ -50,7 +50,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 | `--llm-provider`, `--llm-model`, `--llm-api-key`, `--llm-base-url` | LLM settings for `insert text`. A provider-prefixed model such as `openai/gpt-4o-mini` needs no `--llm-provider`. Routers such as `openrouter`, and any `--llm-base-url`, take vendor-prefixed models. |
 | `--llm-timeout` | Seconds to wait for each LLM call, default 120. A positive decimal or exponent number in ASCII digits, such as `30`, `1.5`, or `1e1`; no underscores, no `0x` prefix. |
 | `--llm-concurrency` | Chunks `insert text` extracts at once, default 4, each running four LLM calls. A positive integer in ASCII digits, at most 9007199254740991. Results merge in chunk order. |
-| `--schema` | A [schema](schema.md) JSON file applied to every insert, or inline JSON when the value starts with `{`. |
+| `--schema` | A [schema](schema.md) JSON file applied to every insert and stored for the namespace, or inline JSON when the value starts with `{`. Without it, the namespace's stored schema applies. |
 | `--instructions`, `--prompts` | Extraction instructions and prompt templates, as a JSON file or inline JSON ([custom prompts](inserting.md#custom-prompts)). |
 | `--schema-mode` | `warn` (default), `strict`, or `off`. |
 | `--level` | `light`, `balanced` (default), or `max`. Sets every capability's default [tier](tiers.md). |
@@ -58,6 +58,8 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 | `--resolver` | [Entity resolution](resolution.md) on insert: `exact`, `default`, `fuzzy`, or `llm`. Default: by level. |
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
 | `--read-only` | After `mcp` only: serve only the read tools ([read-only mode](mcp.md#read-only-mode)). `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on`, and `0`, `false`, `no`, or `off`, in any letter case. |
+| `--allow-remote-code` | After `mcp` only: let `index_code` fetch remote git URLs as the server's user ([indexing code](mcp.md#indexing-code)). Off by default. `SELFGRAPH_ALLOW_REMOTE_CODE` takes the same words as `SELFGRAPH_READ_ONLY`. |
+| `--tools` | After `mcp` only: the [tool profile](mcp.md#tool-profiles) to serve, `core` (the default), `write`, `admin`, or `all`, in any letter case. Default: `$SELFGRAPH_TOOLS`, else `core`. |
 
 ### Validation
 
@@ -73,7 +75,7 @@ A bad setting fails with exit code 2 even when the command needs no graph.
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
 | `--schema-mode strict` without a schema | `schema_mode 'strict' needs a schema` |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
-| Unknown store, mode, timeout, concurrency, or `SELFGRAPH_READ_ONLY` value | An error. |
+| Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_ALLOW_REMOTE_CODE`, or `SELFGRAPH_TOOLS` value | An error. |
 
 `kuzu` ignores `--auth` and `--database`. Passing either flag prints a warning
 such as `warning: --database is ignored by store kuzu` on stderr. The same
@@ -85,16 +87,18 @@ settings from the environment are ignored silently.
 |---------|------|
 | `init` | Checks the connection, creates the store's indexes or constraints where the backend has them, and prints the store and namespace in use. |
 | `version` | Prints the installed version as JSON. `--version` or `-V` prints it bare. |
-| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags, or over streamable HTTP with `--transport http`, `--host`, `--port`, and `--token` ([over HTTP](mcp.md#over-http)). `--read-only` serves only the read tools. |
+| `mcp` | Runs the [MCP](mcp.md) server over stdio with the global flags, or over streamable HTTP with `--transport http`, `--host`, `--port`, and `--token` ([over HTTP](mcp.md#over-http)). `--tools` picks the [tool profile](mcp.md#tool-profiles), `--read-only` serves only its read tools, and `--allow-remote-code` lets `index_code` fetch remote git URLs. |
 | `install` | Adds the MCP server to an agent's config. See [`install`](#install). |
 | `schema codegen FILE` | Emits [typed models](schema.md#generating-typed-models) in the CLI's SDK language. `-` reads schema JSON from stdin. |
 | `schema from-tables FILE` | Drafts schema JSON from table metadata, reading no rows and opening no connection. `-` reads stdin. |
-| `schema` | Prints the active schema, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). `schema suggest` [suggests a schema](schema.md#suggesting-a-schema-from-the-graph) from the stored types, with `--extend`, `--min-count N`, and `--format selfgraph` or `neo4j`. Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
+| `schema` | Prints the active schema, `--schema` or else the namespace's stored one, or `null` with a hint on stderr. `schema import FILE` and `schema export` convert from and to a [Neo4j graph schema](schema.md#neo4j-graph-schema-interop); `schema export --to ossie` prints an [Apache Ossie ontology](schema.md#apache-ossie-export). `schema suggest` [suggests a schema](schema.md#suggesting-a-schema-from-the-graph) from the stored types, with `--extend`, `--min-count N`, and `--format selfgraph` or `neo4j`. Importing a file that is already a SelfGraph schema fails with a hint to pass it as `--schema`. |
 | `readiness` | Prints whether the store is reachable and the namespace holds data, with counts (also by entity and relation type) and lint ([readiness](trust.md#readiness)). |
 | `namespaces` | Prints `active`, the `--namespace` in use, and `namespaces`: each namespace in the store that holds entities, sources, or decisions, with its entity and current relation counts. The MCP `list_namespaces` tool prints the same ([several graphs](mcp.md#several-graphs)). |
 | `check-answerable` | Judges whether the graph holds what a question asks about. Unquoted words join into one question; `--term` (repeatable) checks given phrases instead, with `--as-of`, `--known-at`, and `--depth` ([check_answerable](trust.md#check_answerable)). |
-| `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault, overwriting notes of the same name ([Export to Obsidian](retrieval.md#export-to-obsidian)). |
+| `export obsidian DIR` | Writes the namespace into `DIR` as an Obsidian vault and prints the directory, the notes written, and the stale notes removed ([Export to Obsidian](retrieval.md#export-to-obsidian)). It refuses a non-empty `DIR` unless `--force` is given. |
 | `export facts [FILE]` | Writes the namespace's current state as facts that `insert facts` reads back, to `FILE` or to stdout ([Export as facts](retrieval.md#export-as-facts)). With `FILE`, it prints the file and the count of each list. |
+| `export snapshot [FILE]` | Writes every stored row of the namespace, history and timestamps included, as JSONL to `FILE` or to stdout ([Snapshot backup and restore](retrieval.md#snapshot-backup-and-restore)). With `FILE`, it prints the file and the node and edge counts. |
+| `import snapshot FILE` | Restores a snapshot from `FILE`, or `-` for stdin, into the active namespace, which must hold no data, and prints the node and edge counts. |
 | `query` | Runs one raw Cypher statement in the backend's own dialect. See [`query`](#query). |
 | `retrieve` | Retrieves context for a query. See [`retrieve`](#retrieve). |
 | `check-citations ANSWER_FILE --evidence FILE` | Checks the `[n]` citations in an answer file, or `-` for stdin, against the JSON `retrieve --numbered` printed, and prints the report ([citing the context](retrieval.md#citing-the-context)). It opens no store. |
@@ -106,7 +110,7 @@ settings from the environment are ignored silently.
 | `code index DIR...` | Indexes source code into the graph, writing only the files that changed, once or with `--watch` until interrupted. See [`code index`](#code-index). |
 | `code hook install [DIR...]` | Writes git hooks that index the code again after each commit, merge, and checkout. See [`code hook install`](#code-hook-install). |
 | `code impact ID` | Follows calls from a code entity transitively. See [`code impact`](#code-impact). |
-| `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `update`, `delete`. `list --placeholder` lists only placeholders. |
+| `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `retype ID TYPE`, `update`, `delete`. `list --placeholder` lists only placeholders. |
 | `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
@@ -133,19 +137,23 @@ rather than library settings ([errors](errors.md#messages)).
 ### `install`
 
 `install [AGENT ...] [--global] [--dry-run] [--remove]` writes the `selfgraph`
-server entry into each agent's MCP config.
+server entry into each agent's MCP config, and a memory block into its
+instructions file.
 
 | Argument | Meaning |
 |----------|---------|
 | `AGENT` | `claude`, `cursor`, `vscode`, `gemini`, `windsurf`, or `codex`. Default: every agent whose config folder exists in the scope. |
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
-| `--remove` | Delete the `selfgraph` entry, and the Claude Code skill, keeping the rest. |
+| `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. |
 
 The connection flags you pass go into the entry's `env` as `SELFGRAPH_*`
 variables. It prints one line per file, such as `claude: wrote .mcp.json`, then
 a reminder to restart or reload the agent. A file that does not parse fails
-with exit code 2 before any file is written. File locations and the credential
+with exit code 2 before any file is written. In Python, a server that could not
+start fails with code `missing_package` and exit code 1 before any file is
+written: the Python that runs it lacks `mcp`, or the package its store needs,
+such as `kuzu`. The message names the command that installs them. File locations and the credential
 rule are in [MCP quick setup](mcp.md#quick-setup).
 
 ### `retrieve`
@@ -235,8 +243,9 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. |
-| `--remove-missing` | | Retire every other source in the namespace, such as a deleted file. |
+| `--glob PATTERN` | `**/*.md` and `**/*.txt` | Files to sync, repeatable. `**/` matches any number of directories, while `*` and `?` stay within one name, so `*.md` matches only the top level. Matching takes time linear in the path length, whatever the glob. |
+| `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. |
+| `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
@@ -244,22 +253,28 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 - Hidden directories, whose names start with `.`, are skipped. A link to a file
   is followed, a link to a directory is not.
 - Files are read as UTF-8 text; other formats are not parsed. A file that is not
-  valid UTF-8, is empty, holds a NUL character, or cannot be read is skipped with
-  a [`source_skipped`](errors.md#source_skipped) warning, and its source is left
+  valid UTF-8, holds a NUL character, or cannot be read is skipped with a
+  [`source_skipped`](errors.md#source_skipped) warning, and its source is left
   as it is, even with `--remove-missing`.
+- A file that is empty, or holds only whitespace, retires its source, so the
+  relations only it stated are invalidated and it reports `removed`.
 - Without `--watch`, it prints the sync result as JSON and each warning on
   stderr as `selfgraph: CODE: message`, like the inserts.
 - With `--watch`, it syncs once, then checks each file's modification time and
   size every `SECONDS` and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
   source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
-  and runs until interrupted.
+  and runs until interrupted. A source that fails prints `failed notes/a.md` and
+  its `source_failed` warning, and is synced again when its file changes; a file
+  deleted in that poll is retired at the next one. A sync that fails as a whole
+  logs `selfgraph: sync failed: ...` on stderr and is tried again at the next
+  poll.
 - A `DIR` that is not a directory, or a `SECONDS` that is not a positive number,
   fails with exit code 2.
 
-`--remove-missing` retires every source in the namespace that is not a file
-under `DIR`, including ones written by `insert text` or `insert facts`. Give a
-synced folder its own `--namespace` when the graph holds other sources.
+`--remove-missing` retires only the sources an earlier sync of the same `DIR`
+wrote. Sources written by `insert text`, `insert facts`, `code index`, or a sync
+of another folder stay as they are. The folder is matched by its real path.
 
 The MCP [`sync_folder`](mcp.md#syncing-a-folder) tool runs the same sync without
 `--watch`, on a directory inside the server's working directory.
@@ -476,6 +491,7 @@ methods (`runCypher`) and options in a trailing object
 | `entities.find(external_id={"crm": "42"})` | `entity find --external-id crm=42` | `find_entities` `external_id` |
 | `entities.evidence`, `merges`, `unmerge(merge_id)` | `entity evidence`, `merges`, `unmerge` | `entity_evidence`, `entity_merges`, `unmerge_entity` |
 | `entities.merge(survivor_id, absorbed_id)` | `entity merge SURVIVOR ABSORBED` | `merge_entities` `survivor_id`, `absorbed_id` |
+| `entities.retype(id, type)` | `entity retype ID TYPE` | `retype_entity` `id`, `type` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
@@ -488,7 +504,7 @@ methods (`runCypher`) and options in a trailing object
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=, chunking=)` | `sync DIR --remove-missing --chunking` (reads the files) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]` (reads the files) |
+| `insert.sync(sources, remove_missing=, folder=, chunking=, force=)` | `sync DIR --remove-missing --chunking --force` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]` (reads the files, `directory` is the folder) |
 | `insert.text(..., chunking=)` | `insert text --chunking` | `insert_text` `chunking` |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |
@@ -520,7 +536,8 @@ selfgraph diff --since 2026-01-01T00:00:00Z --limit 100 --cursor CURSOR
 The default output lists one line per change: `+` for created entities, added
 relations, preferences, decisions, merges, and source versions; `~` for revised
 relations and preferences and updated decisions; `-` for retired relations (with
-`invalidated_by`) and undone merges; `*` for certified and uncertified relations.
+`invalidated_by`) and undone merges; `*` for certified and uncertified relations;
+`x` for deleted entities and relations, with the cause.
 A last line counts each list. `--json` returns the typed result as JSON.
 The known-time window is `(since, until]`; `until` defaults to now.
 `--entity ID` keeps only the changes that involve that entity
@@ -533,7 +550,7 @@ follow, a last line `Next cursor: CURSOR`; pass it as `--cursor` with the same
 `--since` and `--entity` for the next page ([pages](retrieval.md#pages)). With
 `--json` the result carries `next_cursor`; `--timeline --json` with `--limit` or
 `--cursor` prints `since`, `until`, `events`, `limitations`, and `next_cursor`.
-Deletes and entity edits are not visible. JSON includes this note in `limitations`.
+Entity edits are not visible. JSON includes this note in `limitations`.
 See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 

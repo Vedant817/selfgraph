@@ -21,7 +21,6 @@ from ..models import (
     DeleteResult,
     DuplicateEntityGroup,
     Entity,
-    InsertWarning,
     MigrateAttributesResult,
     PruneResult,
     Relation,
@@ -174,6 +173,7 @@ class Maintenance(Resource):
         if min_relevance is None and older_than is None:
             raise ValidationError("prune needs min_relevance or older_than; types and relation_types only narrow them")
         narrowed = types is not None or relation_types is not None
+        await self._c._ensure_ready()
         type_key = partial(_ops.entity_type_key, canonical=partial(canonical_entity_type, schema=self._c.schema))
         entity_types = {type_key(t) for t in types or ()} if narrowed else None
         rel_types = (
@@ -403,6 +403,7 @@ class Maintenance(Resource):
         _ops._require_text("new type", new)
         _ops._require_choice("kind", kind, frozenset({"entity", "relation"}))
         _ops._require_bool("dry_run", dry_run)
+        await self._c._ensure_ready()
         schema = self._c.schema
         if kind == "entity":
             new = canonical_entity_type(_ops._clean_text(new), schema)
@@ -414,12 +415,7 @@ class Maintenance(Resource):
             _ops._reject_reserved_rel_type(new, new)
             declared = schema is None or new in _relation_index(schema)
             rename = _m.rename_relation_type
-        warnings = []
-        if not declared and self._c._schema_mode != "off":
-            message = f"{kind} type {new!r} is not in the schema"
-            if self._c._schema_mode == "strict":
-                raise ValidationError(message, code="schema_violation", field="new")
-            warnings.append(InsertWarning(code=f"unknown_{kind}_type", message=message))
+        warnings = self._type_warnings(kind, new, declared, "new")
         if dry_run:
             result = await rename(await self._c._reader(), self._c.namespace, old, new, False)
         else:
@@ -457,6 +453,7 @@ class Maintenance(Resource):
             if from_key is not None or to_key is not None or (action == "drop" and value is not None):
                 raise ValidationError("drop and default take key, with value only for default")
             value = _ops._require_json_mapping("properties", {key: value})[key]
+        await self._c._ensure_ready()
         canonical = partial(canonical_entity_type, schema=self._c.schema)
         type = _ops.entity_type_key(type, canonical=canonical)
         if self._c.schema is not None and type not in {_ops.entity_type_key(t.name) for t in self._c.schema.entities}:

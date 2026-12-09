@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import dataclasses
 import errno
+import json
 import logging
 import math
 import os
@@ -25,6 +26,7 @@ from ._install import (
     apply_changes,
     apply_hooks,
     install_llm,
+    missing_server_packages,
     missing_store_package,
     plan_hooks,
     plan_install,
@@ -32,7 +34,7 @@ from ._install import (
 )
 from .citations import check_citations
 from .code._files import SKIPPED_NAMES
-from .code._remote import remote_name
+from .code._remote import _inside, remote_name
 from .errors import (
     WARNING_HINTS,
     NotFoundError,
@@ -43,6 +45,7 @@ from .errors import (
     surface_hint,
 )
 from .extraction.chunking import CHUNKINGS
+from .llm.base import summarize_error
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
@@ -92,6 +95,8 @@ _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names di
   Kuzu (one node table N, the record as JSON in doc):
     selfgraph query "MATCH (n:N {label: 'Entity', ns: \\$ns}) RETURN n.id, n.doc LIMIT 5" --param ns=default"""
 _READ_ONLY_HELP = "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)"
+_REMOTE_CODE_HELP = "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)"
+_TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -311,6 +316,8 @@ async def _check_citations(graph, args):
 
 async def _schema(graph, args):
     if graph.schema is None:
+        await graph.initialize()
+    if graph.schema is None:
         print(f"note: {_NO_SCHEMA}", file=sys.stderr)
     return graph.schema
 
@@ -394,6 +401,10 @@ async def _diff(graph, args):
     lines += [f"+ merge {m.id}: {m.absorbed_id} into {m.survivor_id}" for m in result.entities_merged]
     lines += [f"- merge {m.id}: {m.absorbed_id} out of {m.survivor_id}" for m in result.entities_unmerged]
     lines += [f"+ source {v.source_id} version {v.id}" for v in result.source_versions_added]
+    lines += [f"x entity {t.id} ({t.cause})" for t in result.entities_deleted]
+    lines += [
+        f"x relation {t.id} ({t.cause}): {t.from_entity} -[{t.type}]-> {t.to_entity}" for t in result.relations_deleted
+    ]
     lines.append(
         f"{len(result.entities_created)} entities created, {len(result.relations_added)} relations added, "
         f"{len(result.relations_revised)} revised, {len(result.relations_retired)} retired, "
@@ -401,7 +412,8 @@ async def _diff(graph, args):
         f"{len(result.preferences_added)} preferences added, {len(result.preferences_revised)} revised, "
         f"{len(result.decisions_created)} decisions created, {len(result.decisions_updated)} updated, "
         f"{len(result.entities_merged)} merges, {len(result.entities_unmerged)} unmerges, "
-        f"{len(result.source_versions_added)} source versions added"
+        f"{len(result.source_versions_added)} source versions added, "
+        f"{len(result.entities_deleted)} entities deleted, {len(result.relations_deleted)} relations deleted"
     )
     return _Text("\n".join(lines + more))
 
@@ -499,6 +511,8 @@ async def _schema_import(graph, args):
 
 async def _schema_export(graph, args):
     if graph.schema is None:
+        await graph.initialize()
+    if graph.schema is None:
         raise ValidationError(f"no schema to export; {_NO_SCHEMA}", code="schema_required")
     return graph.schema.to_ossie() if args.target == "ossie" else graph.schema.to_neo4j_ontology()
 
@@ -542,14 +556,91 @@ async def _export_facts(graph, args):
     return {"file": args.file, **{key: len(items) for key, items in facts.items()}}
 
 
+async def _export_snapshot(graph, args):
+    """Export every stored row of the namespace as snapshot JSONL, printed or written to the file argument.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with file or None.
+    @return (Any): the JSONL without a file, else the file and the node and edge counts.
+    """
+    rows = await graph.export_snapshot()
+    text = "\n".join(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in rows)
+    if args.file is None:
+        return _Text(text)
+    try:
+        Path(args.file).write_text(f"{text}\n", encoding="utf-8")
+    except OSError as exc:
+        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
+        raise ValidationError(f"cannot write the snapshot to {args.file!r}: {kind}", field="file") from exc
+    kinds = [row["kind"] for row in rows]
+    return {"file": args.file, "nodes": kinds.count("node"), "edges": kinds.count("edge")}
+
+
+async def _import_snapshot(graph, args):
+    """Restore snapshot JSONL from the file argument, or stdin for '-', into the empty active namespace.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with file.
+    @return (dict): the file and the node and edge counts.
+    """
+    lines = read_text(args.file).split("\n")
+    rows = [parse_json(line, f" in {args.file!r} line {i}", "file") for i, line in enumerate(lines, 1) if line.strip()]
+    return {"file": args.file, **await graph.import_snapshot(rows)}
+
+
+_VAULT_MANIFEST = ".selfgraph-export.json"
+
+
+def _exported_notes(folder: Path) -> set[str]:
+    """Read the note paths an earlier export recorded in the vault, keeping only Markdown paths inside it.
+
+    @param folder (Path): the vault folder.
+    @return (set[str]): the recorded paths, or none when the record is missing or unreadable.
+    """
+    try:
+        recorded = json.loads((folder / _VAULT_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    notes = recorded.get("notes") if isinstance(recorded, dict) else None
+    return {
+        path
+        for path in (notes if isinstance(notes, list) else [])
+        if isinstance(path, str)
+        and path.endswith(".md")
+        and all(part not in ("", ".", "..") and not {"\\", ":"} & set(part) for part in path.split("/"))
+    }
+
+
 async def _export_obsidian(graph, args):
+    """Write the namespace as an Obsidian vault, removing the notes an earlier export wrote that this one does not.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with directory and force.
+    @return (dict[str, Any]): the directory, the count of notes written, and the count of stale notes removed.
+    """
     folder = Path(args.directory)
     notes = await graph.export_obsidian()
+    removed = 0
     try:
+        if not args.force and folder.is_dir() and any(folder.iterdir()):
+            raise ValidationError(
+                f"cannot write the vault to {str(folder)!r}: the directory is not empty; pass --force to write into it",
+                field="directory",
+            )
+        folder.mkdir(parents=True, exist_ok=True)
+        root = os.path.realpath(folder)
+        for path in sorted(_exported_notes(folder) - notes.keys()):
+            target = folder / path
+            if not _inside(os.path.realpath(target.parent), root):
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                target.unlink()
+                removed += 1
         for path, text in notes.items():
             target = folder / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
+        (folder / _VAULT_MANIFEST).write_text(f"{dumps({'notes': sorted(notes)})}\n", encoding="utf-8")
     except OSError as exc:
         code = exc.errno
         if code == errno.EEXIST and exc.filename is not None and Path(exc.filename) != folder:
@@ -558,7 +649,7 @@ async def _export_obsidian(graph, args):
         raise ValidationError(
             f"cannot write the vault to {str(folder)!r}: {kind or exc.strerror or exc}", field="directory"
         ) from exc
-    return {"directory": str(folder), "notes": len(notes)}
+    return {"directory": str(folder), "notes": len(notes), "removed": removed}
 
 
 def _seconds(value: str) -> float:
@@ -595,6 +686,7 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
         chunking=args.chunking,
+        force=args.force,
     )
     return _inserted(result)
 
@@ -616,7 +708,7 @@ async def _watch(graph, args) -> AsyncIterator[str]:
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command; watch holds the seconds between polls.
-    @return (AsyncIterator[str]): one line per source each sync added, updated, or removed.
+    @return (AsyncIterator[str]): one line per source each sync added, updated, removed, or failed.
     """
     folder = Path(args.directory)
     globs = [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS]
@@ -626,7 +718,15 @@ async def _watch(graph, args) -> AsyncIterator[str]:
         changed = {path for path, stamp in found.items() if seen is None or seen.get(path) != stamp}
         gone = seen is not None and args.remove_missing and bool(seen.keys() - found.keys())
         if seen is None or changed or gone:
-            for source in (await _sync_files(graph, args, folder, found, changed)).sources:
+            try:
+                result = await _sync_files(graph, args, folder, found, changed)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger("selfgraph").warning("sync failed: %s", summarize_error(exc))
+                await asyncio.sleep(args.watch)
+                continue
+            if seen is not None and any(source.status == "failed" for source in result.sources):
+                found = seen | found
+            for source in result.sources:
                 if source.status != "unchanged":
                     yield _changed_line(source.status, source.source_id, source.source_diff)
         seen = found
@@ -859,7 +959,13 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-base-url", {}),
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
         ("--llm-concurrency", {"help": "chunks to extract at once, each running the enabled LLM passes (default 4)"}),
-        ("--schema", {"help": "schema JSON file applied to every insert, or inline JSON when it starts with '{'"}),
+        (
+            "--schema",
+            {
+                "help": "schema JSON file applied to every insert and stored for the namespace, "
+                "or inline JSON when it starts with '{'"
+            },
+        ),
         ("--instructions", {"help": "extraction instructions JSON file, or inline JSON when it starts with '{'"}),
         ("--prompts", {"help": "extraction prompt templates JSON file, or inline JSON when it starts with '{'"}),
         ("--schema-mode", {"choices": get_args(SchemaMode), "help": "default warn; strict needs --schema"}),
@@ -911,20 +1017,30 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--transport", choices=["stdio", "http"], default="stdio", help="default stdio")
     mcp.add_argument("--host", default="127.0.0.1", help="HTTP address to bind (default 127.0.0.1)")
     mcp.add_argument("--port", default="8765", help="HTTP port (default 8765)")
-    mcp.add_argument("--token", help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    mcp.add_argument(
+        "--token",
+        help="bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on "
+        "stderr)",
+    )
     mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
+    mcp.add_argument("--allow-remote-code", action="store_true", default=None, help=_REMOTE_CODE_HELP)
+    mcp.add_argument("--tools", help=_TOOLS_HELP)
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (
-        "add the MCP server to an agent's config; the global options given here go into its env as SELFGRAPH_* "
-        "variables"
+        "add the MCP server and memory instructions to an agent's config; the global options given here go into "
+        "its env as SELFGRAPH_* variables"
     )
     ins = sub.add_parser("install", help="add the MCP server to an agent's config", description=install_help)
     agents_help = f"{', '.join(AGENTS)} (default: every agent whose config folder exists)"
     ins.add_argument("agents", nargs="*", metavar="AGENT", help=agents_help)
     ins.add_argument("--global", dest="user", action="store_true", help="write the user-level config")
     ins.add_argument("--dry-run", action="store_true", help="print what would change and write nothing")
-    ins.add_argument("--remove", action="store_true", help="remove the selfgraph server, and the Claude Code skill")
+    ins.add_argument(
+        "--remove",
+        action="store_true",
+        help="remove the selfgraph server, the Claude Code skill, and the memory instructions",
+    )
     _add_globals(ins, nested=True, listed=True)
     ins.set_defaults(func=None)
     llm = sub.add_parser("llm", help="configure LLM extraction").add_subparsers(dest="llm_action", required=True)
@@ -986,10 +1102,25 @@ def build_parser() -> argparse.ArgumentParser:
     ex = sub.add_parser("export", help="export the graph").add_subparsers(dest="target", required=True)
     eo = ex.add_parser("obsidian", help="write the namespace as an Obsidian vault of Markdown notes into DIRECTORY")
     eo.add_argument("directory")
+    eo.add_argument(
+        "--force",
+        action="store_true",
+        help="write into a non-empty DIRECTORY, overwriting notes of the same name and removing the notes "
+        "an earlier export wrote that this one does not",
+    )
     eo.set_defaults(func=_export_obsidian)
     ef = ex.add_parser("facts", help="write the namespace's current state as insert facts JSON to FILE, or stdout")
     ef.add_argument("file", nargs="?")
     ef.set_defaults(func=_export_facts)
+    es = ex.add_parser(
+        "snapshot", help="write every stored row of the namespace, history included, as JSONL to FILE, or stdout"
+    )
+    es.add_argument("file", nargs="?")
+    es.set_defaults(func=_export_snapshot)
+    im = sub.add_parser("import", help="restore an export").add_subparsers(dest="target", required=True)
+    ims = im.add_parser("snapshot", help="restore snapshot JSONL from FILE ('-' for stdin) into an empty namespace")
+    ims.add_argument("file")
+    ims.set_defaults(func=_import_snapshot)
 
     query_help = "run one raw Cypher statement; it can write and is not scoped to the namespace"
     q = sub.add_parser(
@@ -1245,7 +1376,15 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument(
         "--remove-missing",
         action="store_true",
-        help="retire every other source in the namespace: relations only it stated are invalidated",
+        help=(
+            "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are "
+            "invalidated"
+        ),
+    )
+    sy.add_argument(
+        "--force",
+        action="store_true",
+        help="extract every file again, even when its text and extraction settings are unchanged",
     )
     sy.add_argument(
         "--watch",
@@ -1323,7 +1462,7 @@ def build_parser() -> argparse.ArgumentParser:
     hi.set_defaults(func=None)
 
     ent = sub.add_parser(
-        "entity", help="create/get/list/find/evidence/merges/merge/unmerge/update/delete entities"
+        "entity", help="create/get/list/find/evidence/merges/merge/unmerge/retype/update/delete entities"
     ).add_subparsers(dest="action", required=True)
     ec = ent.add_parser("create", help="create an entity; fail if its id exists, except a placeholder is filled")
     ec.add_argument("--name", required=True)
@@ -1375,10 +1514,14 @@ def build_parser() -> argparse.ArgumentParser:
     em.add_argument("absorbed")
     em.set_defaults(func=lambda g, a: g.entities.merge(a.survivor, a.absorbed))
     _id_command(ent, "entities", "unmerge", help="reverse a merge by merge id")
+    er = ent.add_parser("retype", help="give one entity a new type and id, keeping its relations and history")
+    er.add_argument("id")
+    er.add_argument("type")
+    er.set_defaults(func=lambda g, a: g.entities.retype(a.id, a.type))
     eu = ent.add_parser("update", help="change an entity's name, type, aliases, external ids, or properties")
     eu.add_argument("id")
     eu.add_argument("--name")
-    eu.add_argument("--type", help="change the type's case or spacing only (the type is part of the id)")
+    eu.add_argument("--type", help="change the type's case or spacing only; use entity retype for a new type")
     eu.add_argument("--alias", action="append", help="add an alias (repeatable)")
     eu.add_argument("--external-id", action="append", metavar="SYSTEM=ID", help="set an external id (repeatable)")
     eu.add_argument("--prop", action="append", metavar="KEY=VALUE", help=f"set property (repeatable){_JSON_VALUE}")
@@ -1730,13 +1873,14 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         cwd=Path.cwd(),
         home=Path.home(),
     )
+    missing = None if args.remove else missing_server_packages([c.store for c in changes if c.store])
+    if missing:
+        raise ValidationError(missing, code="missing_package")
     print("\n".join(apply_changes(changes, dry_run=args.dry_run)), flush=True)
     if changes and not args.remove and store_kind(settings) == "hydradb":
         auth = parse_auth(settings.auth)
         if auth is None or not auth[1].strip():
             print(f"warning: {HYDRADB_INSTALL_WARNING}", file=sys.stderr)
-    if not args.remove:
-        _warn_missing_store_packages(changes)
     return 0
 
 

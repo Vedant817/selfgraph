@@ -21,6 +21,7 @@ import type { SyncOptions } from "./insert.js";
 import { casefold } from "./internal/casefold.js";
 import { blankLexicalTokens } from "./internal/cypherGuard.js";
 import { descriptorPath, realPath } from "./internal/filePath.js";
+import { ANY, DIRS, Glob, literal, NAME_STAR, PATH_STAR, type Token } from "./internal/glob.js";
 import { log } from "./internal/log.js";
 import { comparePy, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES } from "./labels.js";
@@ -90,6 +91,8 @@ export interface GraphSettings {
   level: string | null;
   max_tier: string | null;
   read_only: boolean | string | null;
+  allow_remote_code: boolean | string | null;
+  tools: string | null;
 }
 
 export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
@@ -115,6 +118,8 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   level: null,
   max_tier: null,
   read_only: null,
+  allow_remote_code: null,
+  tools: null,
 });
 
 const IGNORED_BY_STORE: Record<string, ReadonlyArray<"auth" | "database">> = {
@@ -164,9 +169,14 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
  *
  * @param paths (readonly string[] | null | undefined): directories relative to the working directory, or null for the directory itself.
  * @param tool (string): the tool name the error messages start with.
+ * @param allowRemote (boolean): whether index_code may fetch network git URLs.
  * @return (string[]): the real paths; throws ValidationError when the working directory is the home or filesystem root, or a path leads outside it.
  */
-export function codeRoots(paths: readonly string[] | null | undefined, tool = "index_code"): string[] {
+export function codeRoots(
+  paths: readonly string[] | null | undefined,
+  tool = "index_code",
+  allowRemote = false,
+): string[] {
   const base = realPath(process.cwd());
   if (base === realPath(homedir()) || dirname(base) === base) {
     throw new ValidationError(
@@ -177,7 +187,16 @@ export function codeRoots(paths: readonly string[] | null | undefined, tool = "i
   return (paths ?? ["."]).map((path) => {
     if (tool === "index_code") {
       path = checkedSource(path);
-      if (remoteName(path) !== null) return path;
+      if (remoteName(path) !== null) {
+        if (!allowRemote && !path.toLowerCase().startsWith("file:")) {
+          throw new ValidationError(
+            `${tool} fetches remote git URLs only when the server is started with --allow-remote-code; ` +
+              `${pyRepr(maskUri(path))} is a remote URL`,
+            { code: "remote_code_disabled", field: "paths" },
+          );
+        }
+        return path;
+      }
     }
     let real = resolve(base, path);
     try {
@@ -216,32 +235,40 @@ export function codeSummary(result: CodeIndexResult): Record<string, unknown> {
 
 export const SYNC_GLOBS = ["**/*.md", "**/*.txt"];
 
+const SYNC_TOKENS = new Map<string, readonly Token[]>([
+  ["**/", DIRS],
+  ["**", [PATH_STAR]],
+  ["*", [NAME_STAR]],
+  ["?", [ANY]],
+]);
+
 /**
  * Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
  *
  * @param pattern (string): the glob, such as notes/?.txt.
- * @return (RegExp): the pattern, anchored at both ends.
+ * @return (Glob): the glob, for test.
  */
-export function globPattern(pattern: string): RegExp {
-  const tokens = new Map([
-    ["**/", "(?:.*/)?"],
-    ["**", ".*"],
-    ["*", "[^/]*"],
-    ["?", "[^/]"],
-  ]);
-  const parts = pattern.split(/(\*\*\/|\*\*|\*|\?)/);
-  const body = parts.map((part) => tokens.get(part) ?? part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("");
-  return new RegExp(`^(?:${body})$`, "su");
+export function globPattern(pattern: string): Glob {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < pattern.length) {
+    const part =
+      [...SYNC_TOKENS.keys()].find((key) => pattern.startsWith(key, i)) ??
+      String.fromCodePoint(pattern.codePointAt(i)!);
+    tokens.push(...(SYNC_TOKENS.get(part) ?? [literal(part)]));
+    i += part.length;
+  }
+  return new Glob(tokens);
 }
 
 /**
  * Find the files under a folder whose relative path matches a glob, skipping hidden directories.
  *
  * @param folder (string): the folder.
- * @param globs (RegExp[]): the compiled globs.
+ * @param globs (Glob[]): the compiled globs.
  * @return (Map<string, string>): each relative path, with forward slashes, and its mtime and size.
  */
-export function scanFolder(folder: string, globs: RegExp[]): Map<string, string> {
+export function scanFolder(folder: string, globs: Glob[]): Map<string, string> {
   const found = new Map<string, string>();
   const pending: Array<[string, string]> = [[folder, ""]];
   while (pending.length) {
@@ -305,7 +332,6 @@ async function sourceText(
   } catch {
     return [null, "it is not valid UTF-8 text"];
   }
-  if (!pyStrip(text)) return [null, "it is empty"];
   if (isUnstorable(text)) return [null, "it holds a NUL character"];
   return [text, null];
 }
@@ -317,7 +343,7 @@ async function sourceText(
  * @param folder (string): the synced folder.
  * @param paths (Iterable<string>): every file found, by relative path.
  * @param changed (ReadonlySet<string>): the files to read and sync.
- * @param options (SyncOptions): remove_missing, resolver, contradiction, and chunking for insert.sync.
+ * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync.
  * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
  * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
  */
@@ -338,7 +364,7 @@ export async function syncFiles(
       skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
     }
   }
-  const result = await graph.insert.sync(sources, options);
+  const result = await graph.insert.sync(sources, { ...options, folder: realPath(folder) });
   result.warnings.unshift(...skipped);
   return result;
 }
@@ -555,7 +581,7 @@ export async function checkedCypher(
   try {
     result = await graph.runCypher(query, params);
   } catch (exc) {
-    if (!(exc instanceof StoreError)) throw exc;
+    if (!(exc instanceof StoreError) || exc.code === "cypher_run_limit") throw exc;
     const notes = await cypherNotes(graph, query);
     if (notes.length) {
       const Same = exc.constructor as typeof StoreError;
@@ -805,21 +831,42 @@ const READ_ONLY_WORDS = new Map<string, boolean>([
 ]);
 
 /**
- * Parse the MCP read-only setting: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
+ * Parse an MCP switch such as read_only: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
  *
  * @param value (boolean | string | null): the setting, or null or empty for off.
- * @return (boolean): whether the MCP server serves only the read tools.
+ * @param field (string): the setting's name for the error.
+ * @return (boolean): whether the switch is on.
  */
-export function readOnlySetting(value: boolean | string | null): boolean {
+export function switchSetting(value: boolean | string | null, field = "read_only"): boolean {
   if (value == null || typeof value === "boolean") return value === true;
   const parsed = typeof value === "string" ? READ_ONLY_WORDS.get(pyStrip(value).toLowerCase()) : undefined;
   if (parsed === undefined) {
     throw new ValidationError(
-      `read_only must be true or false (1, true, yes, on, 0, false, no, off), got ${pyRepr(value)}`,
-      { code: "invalid_setting", field: "read_only" },
+      `${field} must be true or false (1, true, yes, on, 0, false, no, off), got ${pyRepr(value)}`,
+      { code: "invalid_setting", field },
     );
   }
   return parsed;
+}
+
+export const TOOL_PROFILES = ["core", "write", "admin", "all"] as const;
+
+/**
+ * Parse the MCP tool profile setting: core, write, admin, or all in any case.
+ *
+ * @param value (string | null): the setting, or null or empty for core.
+ * @return (string): the profile whose tools the MCP server serves.
+ */
+export function toolsSetting(value: string | null): string {
+  const text = typeof value === "string" ? pyStrip(value).toLowerCase() : value;
+  if (text == null || text === "") return "core";
+  if (!(TOOL_PROFILES as readonly unknown[]).includes(text)) {
+    throw new ValidationError(`tools must be one of core, write, admin, all, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field: "tools",
+    });
+  }
+  return text as string;
 }
 
 /**
@@ -921,7 +968,9 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (settings.resolver != null) requireResolver(settings.resolver);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
-  const read_only = readOnlySetting(settings.read_only);
+  const read_only = switchSetting(settings.read_only);
+  const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
+  const tools = toolsSetting(settings.tools);
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));
   const llm = buildLlm(settings);
   if (llm === null && !Object.keys(tasks).length) {
@@ -945,5 +994,5 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   );
   const prompts = asInput(ExtractionPrompts, jsonSetting(settings.prompts, "prompts"), "prompts");
   checkPrompts(prompts);
-  return { ...settings, schema, instructions, prompts, read_only, llm_tasks: tasks };
+  return { ...settings, schema, instructions, prompts, read_only, allow_remote_code, tools, llm_tasks: tasks };
 }

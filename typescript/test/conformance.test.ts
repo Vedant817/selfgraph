@@ -23,7 +23,9 @@ import {
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
+  storedSchemaBytes,
   supersede,
+  syncGlobs,
   tokenChunks,
   unmerge,
 } from "./conformance/ts_side.js";
@@ -189,6 +191,11 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     },
   );
 
+  it("stores the same schema JSON bytes in both languages", async () => {
+    const result = await storedSchemaBytes();
+    expect(result).toEqual(py("stored_schema", "-", "-"));
+  });
+
   it.skipIf(!live.get("kuzu"))(
     "reads a stored graph read-only and survives a failed read-only open the same way in both languages",
     async () => {
@@ -213,6 +220,12 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     const result = codeIgnore();
     expect(result.languages.slice(0, 3)).toEqual(["python", "typescript", "tsx"]);
     expect(result).toEqual(py("code_ignore", "-", "-"));
+  });
+
+  it("matches sync globs the same in both languages, without backtracking", () => {
+    const result = syncGlobs();
+    expect(result[5]).toEqual([true, false]);
+    expect(result).toEqual(py("sync_globs", "-", "-"));
   });
 
   it("walks a code tree into the same files, skips, notices and errors in both languages", async () => {

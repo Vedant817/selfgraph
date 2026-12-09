@@ -142,6 +142,17 @@ function suite(spec: StoreSpec): void {
     expect(found.evidence![0].text).toBe("HTTP2Parser [Function]");
   });
 
+  it("retrieve quotes a passage no entity reaches", async () => {
+    const g = open();
+    const memo = "Ann leads the team at Acme. The quarterly budget was cut by forty percent because revenue fell.";
+    await g.insert.text(memo, { source_id: "memo" });
+    await g.insert.text("Bob plays chess in Paris.", { source_id: "other" });
+    const found = await g.retrieve("why was the budget cut", { numbered: true });
+    expect(found.seeds).toEqual([]);
+    expect(found.reason).toBeNull();
+    expect(found.evidence!.map((e) => [e.kind, e.text])).toEqual([["passage", memo]]);
+  });
+
   it("passage BM25 ranks concise evidence above word overlap", async () => {
     const g = open();
     const long = `Ann works at Acme. quartz ${"padding ".repeat(40)}`;

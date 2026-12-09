@@ -7,8 +7,16 @@ does two things:
 - Every write is checked against it: `insert.text`, `insert.facts`, and entity
   and relation `create` and `update`, from the library, CLI, or MCP.
 
-By default it only reports violations. It lives in the SDK and writes nothing to
-the store.
+By default it only reports violations.
+
+The schema is stored per namespace. The first write of a graph opened with a
+schema stores it, and a graph opened without one loads the namespace's stored
+schema when it first touches the store, so every client on the namespace, such
+as the MCP server next to an SDK app, applies the same aliases and `max_count`
+rules. A graph opened with a schema that differs from the stored one logs a
+warning, uses the schema it was given, and replaces the stored one on its next
+write. Reads store nothing. `graph.schema` reports the stored schema once the
+graph has touched the store, which `initialize()` and `async with` do.
 
 The schema defines types; stored items only name them. `EntityType` and
 `RelationType` are schema definitions, while `Entity.type` and `Relation.type`
@@ -369,8 +377,11 @@ A retired relation reads as described in [Relations](resources.md#relations).
 `relations.create`, or an insert with an effective time at or after its
 invalidation, reasserts it as the next revision. That revision is checked
 against what is current now. An insert with an earlier effective time leaves it
-retired, so replaying the same inputs is idempotent. Under `supersede`, a
-`relations.create` reassertion settles the relation's `max_count` endpoints
+retired, so replaying the same inputs is idempotent. Under `supersede`, an
+insert without `event_time` that restates a relation unchanged keeps its stored
+time, so it stays retired by the relation that displaced it, while one a
+[replaced source](inserting.md#replacing-a-source) retired comes back. Under
+`supersede`, a `relations.create` reassertion settles the relation's `max_count` endpoints
 again, so it ends the same relations an insert of that fact would.
 
 ## CLI and MCP

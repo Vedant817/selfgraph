@@ -40,7 +40,7 @@ def test_cli_read_only_flag_and_bad_variable(capsys, monkeypatch):
 @needs_mcp
 def test_read_only_server_lists_only_reads_and_refuses_writes():
     with mcp_session(prefix="ro"):
-        assert len(run(srv.build_server().list_tools())) == 57
+        assert len(run(srv.build_server().list_tools())) == 58
         assert srv.build_server().instructions == srv.INSTRUCTIONS
     try:
         with mcp_session(prefix="ro", read_only="true"):
@@ -68,5 +68,80 @@ def test_read_only_server_lists_only_reads_and_refuses_writes():
                 assert result.structured_content["error"] == f"unknown tool {name!r}"
                 assert result.structured_content["code"] == "invalid_argument"
             assert run(server.call_tool("check_readiness", {})).structured_content["reachable"] is True
+    finally:
+        run(srv.configure())
+
+
+CORE = [
+    "check_answerable",
+    "check_readiness",
+    "find_entities",
+    "find_path",
+    "graph_diff",
+    "insert_facts",
+    "insert_text",
+    "list_namespaces",
+    "neighbors",
+    "retrieve",
+    "search",
+    "use_namespace",
+]
+TOOLS_MESSAGE = "tools must be one of core, write, admin, all, got"
+
+
+def _names(read_only, tools):
+    """The names of the tools a server serves, in TOOLS order.
+
+    @param read_only (bool): whether the server is read-only.
+    @param tools (str): the tool profile.
+    @return (list[str]): the names.
+    """
+    return [fn.__name__ for fn in srv._served_tools(read_only, tools)]
+
+
+def test_tools_setting_parses_profiles_and_rejects_others(monkeypatch):
+    for value, expected in ((None, "core"), ("", "core"), (" ALL ", "all"), ("write", "write")):
+        assert check_settings(GraphSettings(tools=value)).tools == expected
+    monkeypatch.setenv("SELFGRAPH_TOOLS", "admin")
+    assert check_settings(settings_from_env()).tools == "admin"
+    for bad in ("everything", 1):
+        with pytest.raises(ValidationError) as exc:
+            check_settings(GraphSettings(tools=bad))
+        assert (exc.value.code, exc.value.field) == ("invalid_setting", "tools")
+        assert str(exc.value) == f"{TOOLS_MESSAGE} {bad!r}"
+
+
+def test_tool_profiles_nest_and_keep_the_aliases_for_all():
+    assert sorted(_names(False, "core")) == CORE
+    assert sorted(_names(True, "core")) == [n for n in CORE if not n.startswith("insert_")]
+    assert _names(False, "all") == [fn.__name__ for fn in srv.TOOLS]
+    for smaller, larger in (("core", "write"), ("write", "admin"), ("admin", "all")):
+        assert set(_names(False, smaller)) < set(_names(False, larger))
+    assert "create_entity" in _names(False, "write") and "maintenance_prune" not in _names(False, "write")
+    assert "retype_entity" in _names(False, "write") and "retype_entity" not in _names(False, "core")
+    assert {"maintenance_prune", "run_cypher", "certify_relation"} <= set(_names(False, "admin"))
+    assert not {"upsert_text", "upsert_facts"} & set(_names(False, "admin"))
+
+
+def test_cli_tools_flag_and_bad_variable(capsys, monkeypatch):
+    seen = []
+    monkeypatch.setattr(srv, "run_stdio", seen.append)
+    assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp", "--tools", "Write"]) == 0
+    assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp"]) == 0
+    assert [s.tools for s in seen] == ["write", "core"]
+    monkeypatch.setenv("SELFGRAPH_TOOLS", "every")
+    for command in ("version", "mcp"):
+        assert main(["--store", "kuzu", "--uri", "x.kuzu", command]) == 2
+        assert f"error[invalid_setting]: {TOOLS_MESSAGE} 'every'" in capsys.readouterr().err
+
+
+@needs_mcp
+def test_default_server_lists_the_core_tools_and_refuses_the_rest():
+    try:
+        with mcp_session(prefix="tools", tools=None):
+            server = srv.build_server()
+            assert sorted(t.name for t in run(server.list_tools())) == CORE
+            result = run(server.call_tool("upsert_facts", {}))
+            assert result.is_error and result.structured_content["error"] == "unknown tool 'upsert_facts'"
     finally:
         run(srv.configure())

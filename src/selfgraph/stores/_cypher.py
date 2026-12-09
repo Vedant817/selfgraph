@@ -387,11 +387,20 @@ class CypherRunner:
         if self._closed:
             raise StoreError(STORE_CLOSED_MESSAGE, code="store_closed")
 
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
-        """Run one raw Cypher statement (backend-specific escape hatch).
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw Cypher statement (backend-specific escape hatch); a store without a query timeout ignores it.
 
         @param query (str): the statement.
         @param params (Mapping[str, JsonValue] | None): query parameters.
+        @param timeout (float | None): seconds it may run, applied by stores that support one.
+        @param max_rows (int | None): most rows it may return, which the graph checks on the result.
         @return (CypherResult): the rows.
         """
         return await self._run(query, params)
@@ -399,6 +408,7 @@ class CypherRunner:
 
 class AutoCommitStore(CypherRunner):
     lock_refreshes_reads = False
+    isolates_processes = False
 
     async def lock_node(self, ns: str, label: str, id: str) -> None:
         """No-op: writes are already serialized per store by transaction, so a read after it sees nothing new.

@@ -18,6 +18,8 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from ._cypher_guard import blank_lexical_tokens
+from ._glob import ANY, DIRS, NAME_STAR, PATH_STAR, Glob, Token
+from ._glob import literal as glob_literal
 from ._maintenance import scan_entities, scan_relations
 from ._ops import (
     DECISION_CLEARABLE,
@@ -108,6 +110,7 @@ _READ_ONLY_WORDS = {
     **dict.fromkeys(("1", "true", "yes", "on"), True),
     **dict.fromkeys(("", "0", "false", "no", "off"), False),
 }
+TOOL_PROFILES = ("core", "write", "admin", "all")
 _Hinted = TypeVar("_Hinted", InsertResult, SyncResult, CodeIndexResult, PruneResult)
 
 
@@ -135,6 +138,8 @@ class GraphSettings:
     level: str | None = None
     max_tier: str | None = None
     read_only: bool | str | None = None
+    allow_remote_code: bool | str | None = None
+    tools: str | None = None
 
 
 SETTING_KEYS = tuple(f.name for f in fields(GraphSettings))
@@ -337,6 +342,8 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
     try:
         result = await graph.run_cypher(query, params)
     except StoreError as exc:
+        if exc.code == "cypher_run_limit":
+            raise
         notes = await _cypher_notes(graph, query)
         if notes:
             raise type(exc)(f"{exc}; {'; '.join(notes)}", code=exc.code) from exc
@@ -615,22 +622,39 @@ def _llm_concurrency(value: int | str | None) -> int:
     return text
 
 
-def _read_only(value: bool | str | None) -> bool:
-    """Parse the MCP read-only setting: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
+def _switch(value: bool | str | None, field: str = "read_only") -> bool:
+    """Parse an on or off setting such as read_only: a boolean, or 1, true, yes, on, 0, false, no, off in any case.
 
     @param value (bool | str | None): the setting, or None or empty for off.
-    @return (bool): whether the MCP server serves only the read tools.
+    @param field (str): the setting's name for the error.
+    @return (bool): whether the switch is on.
     """
     if value is None or isinstance(value, bool):
         return bool(value)
     text = value.strip().lower() if isinstance(value, str) else None
     if text not in _READ_ONLY_WORDS:
         raise ValidationError(
-            f"read_only must be true or false (1, true, yes, on, 0, false, no, off), got {value!r}",
+            f"{field} must be true or false (1, true, yes, on, 0, false, no, off), got {value!r}",
             code="invalid_setting",
-            field="read_only",
+            field=field,
         )
     return _READ_ONLY_WORDS[text]
+
+
+def _tool_profile(value: str | None) -> str:
+    """Parse the MCP tool profile setting: core, write, admin, or all in any case.
+
+    @param value (str | None): the setting, or None or empty for core.
+    @return (str): the profile whose tools the MCP server serves.
+    """
+    text = value.strip().lower() if isinstance(value, str) else value
+    if text is None or text == "":
+        return "core"
+    if text not in TOOL_PROFILES:
+        raise ValidationError(
+            f"tools must be one of core, write, admin, all, got {value!r}", code="invalid_setting", field="tools"
+        )
+    return text
 
 
 def _build_llm(settings: GraphSettings) -> LLMConfig | None:
@@ -720,7 +744,9 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         require_resolver(settings.resolver)
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
-    read_only = _read_only(settings.read_only)
+    read_only = _switch(settings.read_only)
+    allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
+    tools = _tool_profile(settings.tools)
     tasks = check_llm_tasks(_json_setting(settings.llm_tasks, "llm_tasks"))
     llm = _build_llm(settings)
     if llm is None and not tasks:
@@ -741,7 +767,14 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     prompts = as_input(ExtractionPrompts, _json_setting(settings.prompts, "prompts"), "prompts")
     check_prompts(prompts)
     return replace(
-        settings, schema=schema, instructions=instructions, prompts=prompts, read_only=read_only, llm_tasks=tasks
+        settings,
+        schema=schema,
+        instructions=instructions,
+        prompts=prompts,
+        read_only=read_only,
+        allow_remote_code=allow_remote_code,
+        tools=tools,
+        llm_tasks=tasks,
     )
 
 
@@ -827,11 +860,12 @@ async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | 
     raise NotFoundError("Relation", rid, f"{invalidated_note(latest)}; {hint}")
 
 
-def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
+def code_roots(paths: list[str] | None, tool: str = "index_code", allow_remote: bool = False) -> list[str]:
     """Resolve the directories an MCP index_code or sync_folder call names, keeping them inside the working directory.
 
     @param paths (list[str] | None): directories relative to the working directory, or None for the directory itself.
     @param tool (str): the tool name the error messages start with.
+    @param allow_remote (bool): whether index_code may fetch network git URLs.
     @return (list[str]): the real paths; raises ValidationError when the working directory is the home or filesystem
         root, or a path leads outside it.
     """
@@ -846,6 +880,13 @@ def code_roots(paths: list[str] | None, tool: str = "index_code") -> list[str]:
         if tool == "index_code":
             path = checked_source(path)
             if remote_name(path) is not None:
+                if not allow_remote and not path.lower().startswith("file:"):
+                    raise ValidationError(
+                        f"{tool} fetches remote git URLs only when the server is started with --allow-remote-code; "
+                        f"{mask_uri(path)!r} is a remote URL",
+                        code="remote_code_disabled",
+                        field="paths",
+                    )
                 roots.append(path)
                 continue
         real = os.path.realpath(os.path.join(base, path))
@@ -884,22 +925,29 @@ def code_summary(result: CodeIndexResult) -> dict[str, Any]:
 SYNC_GLOBS = ("**/*.md", "**/*.txt")
 
 
-def sync_glob(pattern: str) -> re.Pattern[str]:
+_SYNC_TOKENS = {"**/": DIRS, "**": (PATH_STAR,), "*": (NAME_STAR,), "?": (ANY,)}
+
+
+def sync_glob(pattern: str) -> Glob:
     """Compile a glob over slash-separated relative paths: ** spans directories, * and ? stay within one name.
 
     @param pattern (str): the glob, such as notes/?.txt.
-    @return (re.Pattern[str]): the pattern, for fullmatch.
+    @return (Glob): the glob, for fullmatch.
     """
-    parts = re.split(r"(\*\*/|\*\*|\*|\?)", pattern)
-    tokens = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-    return re.compile("".join(tokens.get(part, re.escape(part)) for part in parts), re.DOTALL)
+    tokens: list[Token] = []
+    i = 0
+    while i < len(pattern):
+        part = next((part for part in _SYNC_TOKENS if pattern.startswith(part, i)), pattern[i])
+        tokens += _SYNC_TOKENS.get(part, (glob_literal(part),))
+        i += len(part)
+    return Glob(tokens)
 
 
-def scan_folder(folder: Path, globs: list[re.Pattern[str]]) -> dict[str, tuple[int, int]]:
+def scan_folder(folder: Path, globs: list[Glob]) -> dict[str, tuple[int, int]]:
     """Find the files under a folder whose relative path matches a glob, skipping hidden directories.
 
     @param folder (Path): the folder.
-    @param globs (list[re.Pattern[str]]): the compiled globs.
+    @param globs (list[Glob]): the compiled globs.
     @return (dict[str, tuple[int, int]]): each relative path, with forward slashes, and its mtime and size.
     """
     found: dict[str, tuple[int, int]] = {}
@@ -983,8 +1031,6 @@ def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | Non
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None, "it is not valid UTF-8 text"
-    if not text.strip():
-        return None, "it is empty"
     if _unstorable(text):
         return None, "it holds a NUL character"
     return text, None
@@ -1006,7 +1052,7 @@ async def sync_files(
     @param paths (Iterable[str]): every file found, by relative path.
     @param changed (Collection[str]): the files to read and sync.
     @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
-    @param options (Any): remove_missing, resolver, contradiction, and chunking for insert.sync.
+    @param options (Any): remove_missing, resolver, contradiction, chunking, and force for insert.sync.
     @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
     """
     sources: dict[str, str | None] = {}
@@ -1017,7 +1063,7 @@ async def sync_files(
         if reason is not None:
             message = f"{path} was skipped: {reason}"
             skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
-    result = await graph.insert.sync(sources, **options)
+    result = await graph.insert.sync(sources, folder=os.path.realpath(folder), **options)
     result.warnings[:0] = skipped
     return result
 

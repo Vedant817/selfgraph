@@ -6,7 +6,9 @@ from selfgraph.mcp import server as srv
 ROOT = Path(__file__).resolve().parents[1]
 DOC_GLOBS = ("*.md", "docs/*.md", "examples/*.md", "skill/**/*.md", "typescript/*.md")
 COUNT_CLAIM = re.compile(r"\b\d+ (?:\[?MCP\]?(?:\([^)]*\))? )?tools\b|\btool count\b|\b\d+ of the \d+\b", re.IGNORECASE)
-STATED_COUNTS = re.compile(r"Both servers register the same (\d+) tools\. Read-only mode serves (\d+) of them\.")
+STATED_COUNTS = re.compile(
+    r"Both servers register the same (\d+) tools with `--tools all`\. Read-only mode serves (\d+) of them\."
+)
 
 
 def read(path):
@@ -37,7 +39,7 @@ def test_mcp_docs_state_the_registered_tools():
     doc = read("docs/mcp.md")
     stated = STATED_COUNTS.search(tools_section(doc))
     assert stated is not None
-    assert (int(stated.group(1)), int(stated.group(2))) == (len(srv.TOOLS), len(srv._served_tools(True)))
+    assert (int(stated.group(1)), int(stated.group(2))) == (len(srv.TOOLS), len(srv._served_tools(True, "all")))
     assert sorted(tools_table(doc)) == sorted(fn.__name__ for fn in srv.TOOLS)
 
 

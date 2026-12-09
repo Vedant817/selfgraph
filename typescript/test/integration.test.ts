@@ -543,7 +543,7 @@ function suite(spec: StoreSpec) {
     expect(all.sort()).toEqual(["person:ada-lovelace", "person:charles-babbage"]);
 
     await expect(graph.entities.update(e.id, { type: "Mathematician" })).rejects.toThrow(
-      "type is part of the id 'person:ada-lovelace'; create a new entity to change its type",
+      "type is part of the id 'person:ada-lovelace'; use entities.retype to change its type",
     );
     const merged = await graph.entities.update(e.id, {
       type: "PERSON",
@@ -1847,7 +1847,7 @@ function suite(spec: StoreSpec) {
   it("matches queries across case folding, NFC, and CJK", async () => {
     await graph.entities.create("Hauptstraße", "Place", { properties: { city: "Berlin" } });
     await graph.entities.create("東京タワー", "Place");
-    expect((await graph.retrieve("HAUPTSTRASSE", { depth: 0 })).seeds[0]!.id).toBe("place:hauptstraße");
+    expect((await graph.retrieve("HAUPTSTRASSE", { depth: 0 })).seeds[0]!.id).toBe("place:hauptstrasse");
     expect((await graph.retrieve("東京", { depth: 0 })).seeds[0]!.id).toBe("place:東京タワー");
   });
 

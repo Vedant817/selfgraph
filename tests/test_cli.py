@@ -538,6 +538,63 @@ def test_export_obsidian_names_a_file_parent_not_a_directory_when_the_os_reports
     assert str(raised.value) == f"cannot write the vault to {str(parent)!r}: file exists"
 
 
+def test_export_obsidian_refuses_a_non_empty_directory_and_force_removes_only_its_own_stale_notes(capsys, tmp_path):
+    g = fresh_graph("export-force")
+    run(g.entities.create("Ann", "Person"))
+    run(g.entities.create("Bob", "Person"))
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "Ann.md").write_text("my notes")
+    capsys.readouterr()
+
+    with pytest.raises(SelfGraphError) as raised:
+        cli(g, ["export", "obsidian", str(vault)], capsys)
+    assert (raised.value.code, raised.value.field) == ("invalid_argument", "directory")
+    assert str(raised.value) == (
+        f"cannot write the vault to {str(vault)!r}: the directory is not empty; pass --force to write into it"
+    )
+    assert (vault / "Ann.md").read_text() == "my notes"
+
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys) == {
+        "directory": str(vault),
+        "notes": 2,
+        "removed": 0,
+    }
+    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": ["Ann.md", "Bob.md"]}
+    (vault / "Mine.md").write_text("hand written")
+    (tmp_path / "outside.md").write_text("outside")
+    (vault / ".selfgraph-export.json").write_text('{"notes": ["Ann.md", "Bob.md", "Mine2.md", "../outside.md"]}')
+    run(g.entities.delete("person:bob"))
+
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 1
+    assert sorted(p.name for p in vault.iterdir()) == [".selfgraph-export.json", "Ann.md", "Mine.md"]
+    assert (tmp_path / "outside.md").read_text() == "outside"
+
+
+def test_export_obsidian_creates_a_missing_directory_for_an_empty_namespace(capsys, tmp_path):
+    vault = tmp_path / "new" / "vault"
+
+    assert cli(fresh_graph("export-empty"), ["export", "obsidian", str(vault)], capsys) == {
+        "directory": str(vault),
+        "notes": 0,
+        "removed": 0,
+    }
+    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": []}
+
+
+def test_export_obsidian_force_skips_recorded_notes_behind_a_symlinked_folder(capsys, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("secret")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "link").symlink_to(outside, target_is_directory=True)
+    (vault / ".selfgraph-export.json").write_text('{"notes": ["link/secret.md"]}')
+
+    assert cli(fresh_graph("export-symlink"), ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 0
+    assert (outside / "secret.md").read_text() == "secret"
+
+
 def test_a_non_utf8_input_file_reports_a_coded_error(capsys, tmp_path):
     pytest.importorskip("kuzu")
     bad = tmp_path / "schema.json"
@@ -647,7 +704,7 @@ def test_typed_and_choice_flags_report_the_same_coded_error_as_typescript(capsys
     assert "usage:" not in err
 
 
-ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unmerge, update"
+ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, retype, unmerge, update"
 
 
 @pytest.mark.parametrize(
@@ -705,7 +762,7 @@ def test_version_and_help_text(capsys):
 
     assert flag_help("entity", "list", "--name") == "exact, case-sensitive match on the current name"
     assert flag_help("entity", "update", "--type") == (
-        "change the type's case or spacing only (the type is part of the id)"
+        "change the type's case or spacing only; use entity retype for a new type"
     )
     assert "ignored if absent" in flag_help("relation", "update", "--remove")
     assert "KEY=VALUE, VALUE parsed as JSON" in flag_help("entity", "create", "--prop")

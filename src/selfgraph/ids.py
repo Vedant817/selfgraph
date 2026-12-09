@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import ALNUM_CLASS, WORD_CLASS, lower, upper
+from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -31,6 +31,10 @@ __all__ = [
     "require_identifier",
 ]
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
 
 def _has_surrogate(text: str) -> bool:
     """Report whether text contains a lone surrogate code point, which cannot be UTF-8 encoded.
@@ -38,7 +42,7 @@ def _has_surrogate(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a surrogate character is present.
     """
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return _SURROGATE.search(text) is not None
 
 
 def _unstorable(text: str) -> bool:
@@ -47,7 +51,7 @@ def _unstorable(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a NUL or surrogate character is present.
     """
-    return "\x00" in text or _has_surrogate(text)
+    return _UNSTORABLE.search(text) is not None
 
 
 def _has_control(text: str) -> bool:
@@ -56,7 +60,7 @@ def _has_control(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a control or surrogate character is present.
     """
-    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return _CONTROL.search(text) is not None
 
 
 def _is_blank(value: str) -> bool:
@@ -253,7 +257,9 @@ _WS = re.compile(r"\s+")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MARK = re.compile(f"[{MARK_CLASS}]")
 _FORMAT = re.compile(f"[{FORMAT_CLASS}]")
-_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}]+")
+_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
+_SYMBOL = re.compile(f"[{SYMBOL_CLASS}]+")
+_TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
 _NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
 _LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
@@ -351,6 +357,24 @@ def normalize_text(value: str) -> str:
     return unicodedata.normalize("NFC", value)
 
 
+def _fold_name(value: str) -> str:
+    """NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
+
+    @param value (str): the text to fold.
+    @return (str): the NFKC-normalized, casefolded text.
+    """
+    return unicodedata.normalize("NFKC", casefold(unicodedata.normalize("NFKC", value).replace("\u0130", "i")))
+
+
+def _name_slug(text: str) -> str:
+    """Fold a name with _fold_name, strip it, and turn runs of whitespace into single hyphens.
+
+    @param text (str): the name to slugify.
+    @return (str): the folded, hyphenated name.
+    """
+    return _WS.sub("-", _fold_name(text).strip())
+
+
 def slug(text: str) -> str:
     """Lowercase ``text``, turn runs of whitespace into single hyphens, and NFC-normalize the result.
 
@@ -389,9 +413,10 @@ def _canonical_name(type: str, name: str) -> str:
     @return (str): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it,
         so suffix stripping keeps .Co as dot-co.
     """
+    name = _FORMAT.sub("", name)
     words: list[str] = []
-    for i, part in enumerate(_LEADING_DOT.split(normalize_text(lower(_FORMAT.sub("", name).strip())))):
-        part_words = _PUNCT.sub(" ", _spell_symbols(part)).split()
+    for i, part in enumerate(_LEADING_DOT.split(_fold_name(_TRADE_MARKS.sub("", name).strip()))):
+        part_words = _PUNCT.sub(" ", _SYMBOL.sub(r" \g<0> ", _spell_symbols(part))).split()
         if i and part_words:
             part_words[0] = f"{_DOT_WORD.strip()}-{part_words[0]}"
         words.extend(part_words)
@@ -400,7 +425,7 @@ def _canonical_name(type: str, name: str) -> str:
             words = words[1:]
         while len(words) > 1 and words[-1] in _ENTITY_SUFFIXES:
             words = words[:-1]
-    return "-".join(words) if words else slug(name)
+    return "-".join(words) if words else _name_slug(name)
 
 
 def _reject_type_colon(type: str) -> None:
@@ -434,7 +459,7 @@ def _canonical_id(eid: Any) -> Any:
     if not isinstance(eid, str) or ":" not in eid:
         return eid
     prefix, name = eid.split(":", 1)
-    return f"{slug(prefix)}:{slug(name)}"
+    return f"{slug(prefix)}:{_name_slug(name)}"
 
 
 def _require_entity_shape(eid: str) -> None:
@@ -453,8 +478,8 @@ def _require_entity_shape(eid: str) -> None:
 def canonical_entity_id(eid: str) -> str:
     """Canonicalise an explicit entity id the way entity_id shapes a derived one, so case and spacing variants match.
 
-    The type prefix and the name part, split at the first colon, are each NFC-normalized, lowercased, stripped,
-    and have whitespace runs turned into single hyphens.
+    The type prefix and the name part, split at the first colon, are each stripped and have whitespace runs turned
+    into single hyphens. The prefix is lowercased and NFC-normalized, the name NFKC-normalized and casefolded.
 
     @param eid (str): the entity id as given.
     @return (str): the canonical entity id; raises ValidationError when it is not a 'type:name' string with a
@@ -613,8 +638,50 @@ def entity_merge_id(survivor_id: str, absorbed_id: str) -> str:
     return f"entitymerge:{_hash(survivor_id, absorbed_id)}"
 
 
+def tombstone_id(kind: str, target_id: str, deleted_at: str) -> str:
+    """The id of the record of one delete: a hash of the deleted kind and id and the time it was deleted.
+
+    @param kind (str): "entity" or "relation".
+    @param target_id (str): the deleted id.
+    @param deleted_at (str): the delete time as stored ISO text.
+    @return (str): the derived tombstone id.
+    """
+    return f"tombstone:{_hash(kind, target_id, deleted_at)}"
+
+
+def embedding_id(entity_id: str) -> str:
+    """The id of the node that stores an entity's embedding vector.
+
+    @param entity_id (str): the entity id.
+    @return (str): the embedding node id.
+    """
+    return f"entityembedding:{entity_id}"
+
+
+def embedding_key(model: str | None, text: str) -> str:
+    """A digest of the embedder model and the embedded text, so a stored vector is reused only for both unchanged.
+
+    @param model (str | None): the embedder's model name, or None when it names none.
+    @param text (str): the embedded text.
+    @return (str): the digest.
+    """
+    return _hash(model, text)
+
+
 RESERVED_ID_PREFIXES = frozenset(
-    {"relation", "preference", "decision", "decisionstep", "profile", "source", "sv", "evidence", "entitymerge"}
+    {
+        "relation",
+        "preference",
+        "decision",
+        "decisionstep",
+        "profile",
+        "source",
+        "sv",
+        "evidence",
+        "entitymerge",
+        "tombstone",
+        "entityembedding",
+    }
 )
 
 

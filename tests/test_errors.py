@@ -232,7 +232,7 @@ def test_unsupported_hydradb_version_reaches_api_cli_and_mcp(monkeypatch, capsys
     assert caught.value.hint in err
 
     async def call():
-        await mcp_server.configure(settings_from_env())
+        await mcp_server.configure(settings_from_env(tools="all"))
         try:
             return await mcp_server.build_server().call_tool("get_schema", {})
         finally:
@@ -338,7 +338,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
             {"entities": [{"name": "Cy", "type": "Person"}]}, resolver=_Resolver("person:nobody")
         ),
         "read_only_query": lambda: run_cypher("CREATE (n)"),
+        "remote_code_disabled": lambda: mcp_server.index_code(paths=["https://example.test/team/app.git"]),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
+        "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
         "missing_package": lambda: _without_kuzu(monkeypatch, str(tmp_path / "missing")),
         "outdated_package": lambda: _old_kuzu(monkeypatch, str(tmp_path / "old")),

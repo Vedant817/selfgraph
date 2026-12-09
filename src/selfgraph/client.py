@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from functools import partial
@@ -12,12 +13,19 @@ from typing_extensions import Unpack
 
 from . import _ops, tiers
 from ._context import ContextFormat, ContextRenderer, validate_context_format
-from ._cypher_guard import check_cypher_limits
+from ._cypher_guard import (
+    CYPHER_MAX_ROWS,
+    CYPHER_TIMEOUT,
+    check_cypher_limits,
+    check_run_limits,
+    cypher_rows_error,
+)
 from ._diff import about_entity, decode_diff_cursor, graph_diff, page
 from ._execution import _WRITE_WARNINGS, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from ._snapshot import check_snapshot, restore_rows, snapshot_rows
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import CitationEvidence, check_citations
 from .code import Code
@@ -64,7 +72,7 @@ from .models import (
     check_options,
 )
 from .protocols import Extractor, GraphStore, Provider, Reranker
-from .provenance import record_source
+from .provenance import link_version, record_source
 from .resolution import (
     EntityResolver,
     ResolverMode,
@@ -107,6 +115,24 @@ _TX_RETRY_MAX_DELAY = 1.0
 _LEXICAL_NOTE = "the check is lexical; embedding seeds may still find what the missing terms ask about"
 
 _log = logging.getLogger("selfgraph")
+_UNISOLATED_WARNED: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+
+
+def _warn_unisolated(store: Any) -> None:
+    """Warn once per store object whose writes other processes or store objects on its graph can interleave.
+
+    @param store (Any): the graph store.
+    @return (None): nothing.
+    """
+    if getattr(store, "isolates_processes", True) is not False or _UNISOLATED_WARNED.get(id(store)) is store:
+        return
+    _UNISOLATED_WARNED[id(store)] = store
+    _log.warning(
+        "%s isolates writes only within one store object in one process; writers in other processes or "
+        "on other store objects for the same graph can exceed max_count and lose merges, so route writes "
+        "through one store object (docs/backends.md#concurrency)",
+        type(store).__name__,
+    )
 
 
 def _restated(
@@ -156,6 +182,8 @@ class _ConnectionOptions(TypedDict, total=False):
     level: tiers.Level | None
     max_tier: tiers.Level | None
     read_only: bool | str | None
+    allow_remote_code: bool | str | None
+    tools: str | None
 
 
 class _GraphOptions(TypedDict, total=False):
@@ -177,6 +205,8 @@ class _GraphOptions(TypedDict, total=False):
     rerank: tiers.RerankTier | None
     reranker: Reranker | None
     provider: Provider | None
+    cypher_timeout: float
+    cypher_max_rows: int
 
 
 class _RetrieveOptions(TypedDict, total=False):
@@ -225,6 +255,8 @@ class SelfGraph:
         rerank: tiers.RerankTier | None = None,
         reranker: Reranker | None = None,
         provider: Provider | None = None,
+        cypher_timeout: float = CYPHER_TIMEOUT,
+        cypher_max_rows: int = CYPHER_MAX_ROWS,
         **options: Unpack[_NoOptions],
     ) -> None:
         """Configure the graph and its defaults for inserts and queries.
@@ -251,6 +283,8 @@ class SelfGraph:
             reranker: Custom context reranker.
             provider: One object with generate, embed, and rerank that supplies llm, embedder, and reranking
                 when those are not given.
+            cypher_timeout: Default seconds a run_cypher query may run, 30 unless set.
+            cypher_max_rows: Default most rows a run_cypher query may return, 10000 unless set.
         """
         check_options(
             "SelfGraph",
@@ -274,12 +308,16 @@ class SelfGraph:
                 "rerank",
                 "reranker",
                 "provider",
+                "cypher_timeout",
+                "cypher_max_rows",
             ],
         )
         _require_namespace(namespace)
         require_schema_mode(schema_mode)
         tiers.require_level("level", level)
         tiers.require_level("max_tier", max_tier)
+        check_run_limits(cypher_timeout, cypher_max_rows, "cypher_")
+        self._cypher_limits = (cypher_timeout, cypher_max_rows)
         self.store = store
         self.namespace = namespace
         if provider is not None:
@@ -348,6 +386,7 @@ class SelfGraph:
         check_prompts(self._prompts)
         self._extractor = extractor
         self._schema = as_schema(schema)
+        self._schema_unsaved = self._schema is not None
         require_schema_for_mode(schema_mode, self._schema)
         self._schema_mode: SchemaMode = schema_mode
         self._ready = False
@@ -496,7 +535,25 @@ class SelfGraph:
         if self._closed:
             raise StoreError(CLOSED_MESSAGE, code="graph_closed")
         await self.store.initialize()
+        _warn_unisolated(self.store)
+        await self._load_schema()
         self._ready = True
+
+    async def _load_schema(self) -> None:
+        """Adopt the namespace's stored schema when none was passed, warning when the passed one differs.
+
+        @return (None): nothing.
+        """
+        stored = as_schema(await _ops.stored_schema(self.store, self.namespace))
+        if self._schema is None:
+            self._schema = stored
+        elif stored is not None and stored != self._schema:
+            _log.warning(
+                "namespace %r stores a different schema; "
+                "this graph uses the one passed and stores it on its next write",
+                self.namespace,
+            )
+        self._schema_unsaved = self._schema != stored
 
     async def _ensure_ready(self) -> None:
         """Initialize the store once on first use so callers need not call initialize.
@@ -539,18 +596,28 @@ class SelfGraph:
         await self.close()
 
     @_store_call
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
-        """Run one raw Cypher statement directly against the store, subject to size and nesting limits.
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw Cypher statement directly against the store, subject to size, nesting, time, and row limits.
 
         This runs the query verbatim: it can write, it is not scoped to the namespace, and it
         bypasses id derivation, versioning, and provenance. Prefer the typed resources for managed
         writes. The MCP run_cypher tool, by contrast, rejects write clauses. The query sees each
         backend's physical storage, including internal fields, and what it accepts differs per
-        backend; see docs/backends.md.
+        backend; see docs/backends.md. A query that runs past `timeout` or returns more than
+        `max_rows` rows raises StoreError with code cypher_run_limit.
 
         Args:
             query: the Cypher statement.
             params: query parameters.
+            timeout: seconds the query may run, or None for the graph's cypher_timeout.
+            max_rows: most rows the query may return, or None for the graph's cypher_max_rows.
 
         Returns:
             the resulting rows and counters.
@@ -561,8 +628,14 @@ class SelfGraph:
         if not query.strip():
             raise ValidationError("query cannot be empty")
         _ops._require_json_mapping("params", params, safe_ints=False)
+        timeout = self._cypher_limits[0] if timeout is None else timeout
+        max_rows = self._cypher_limits[1] if max_rows is None else max_rows
+        check_run_limits(timeout, max_rows)
         await self._ensure_ready()
-        return await self.store.run_cypher(query, params)
+        result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+        if len(result.rows) > max_rows:
+            raise cypher_rows_error(max_rows)
+        return result
 
     @overload
     async def retrieve(
@@ -848,12 +921,12 @@ class SelfGraph:
         """
         entity_id = canonical_entity_id(entity_id)
         require_hops("depth", depth)
+        await self._ensure_ready()
         follow = followed(direction, types, self.schema)
         _ops._require_int("limit", limit)
         if limit < 1:
             raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
         at = _ops.parse_as_of(as_of, known_at)
-        await self._ensure_ready()
         return await _neighbors(self, entity_id, depth=depth, direction=direction, types=follow, limit=limit, as_of=at)
 
     @traced_method("selfgraph.find_path", path_attributes)
@@ -887,9 +960,9 @@ class SelfGraph:
         """
         from_id, to_id = canonical_entity_id(from_id), canonical_entity_id(to_id)
         require_hops("max_depth", max_depth)
+        await self._ensure_ready()
         follow = followed(direction, types, self.schema)
         at = _ops.parse_as_of(as_of, known_at)
-        await self._ensure_ready()
         return await _find_path(self, from_id, to_id, max_depth=max_depth, direction=direction, types=follow, as_of=at)
 
     @_store_call
@@ -910,8 +983,8 @@ class SelfGraph:
         @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
         @param cursor (str | None): the next_cursor of a previous page of the same window and entity, or None.
         @param limit (int | None): the most changes in one page, 1 to 1000, in timeline order, or None for all.
-        @return (GraphDiff): the change lists per kind: entities, relations, certifications, and history, with
-            next_cursor set when a later page holds more.
+        @return (GraphDiff): the change lists per kind: entities, relations, certifications, deletes, and history,
+            with next_cursor set when a later page holds more.
         """
         at = now()
         start = _ops.parse_time(since, "since", at)
@@ -953,6 +1026,7 @@ class SelfGraph:
         indexes: list[LintIssue] = []
         try:
             reader = await self._reader()
+            fields["has_schema"] = self._schema is not None
             indexes = await index_lint(reader)
             counts, issues = await inspect(reader, self.namespace, self._schema)
         except StoreError as exc:
@@ -978,9 +1052,9 @@ class SelfGraph:
         _ops._require_int("min_count", min_count)
         if min_count < 1:
             raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
+        reader = await self._reader()
         if extend and self._schema is None:
             raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
-        reader = await self._reader()
         entities = await scan_entities(reader, self.namespace)
         relations = await scan_relations(reader, self.namespace)
         return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
@@ -1039,12 +1113,45 @@ class SelfGraph:
             await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None)),
         )
 
+    @_store_call
+    async def export_snapshot(self) -> list[dict[str, Any]]:
+        """Export every stored row of the namespace, for a backup that import_snapshot restores in full.
+
+        Unlike export_facts, the snapshot keeps retired relation versions, sources with their versions and passages,
+        evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph
+        answers as_of, known_at, and passage search as the original did.
+
+        @return (list[dict[str, Any]]): a header row, then a row per node and per edge, JSON-ready.
+        """
+        return await snapshot_rows(await self._reader(), self.namespace)
+
+    @_store_call
+    async def import_snapshot(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """Restore an export_snapshot into this graph's namespace, which must hold no data.
+
+        Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or
+        validated against the schema. The namespace may differ from the one the snapshot was exported from. The
+        snapshot's stored schema is restored and adopted only when this graph has none.
+
+        @param rows (list[dict[str, Any]]): the rows export_snapshot returned.
+        @return (dict[str, int]): the nodes and edges written.
+        """
+        checked = check_snapshot(rows)
+        written = await self._in_tx(lambda tx: restore_rows(tx, self.namespace, checked))
+        if self._schema is None:
+            await self._load_schema()
+        return written
+
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()
         for attempt in range(_MAX_TX_RETRIES):
             try:
                 async with self.store.transaction() as tx, _ops.claim_scope():
-                    return await fn(tx)
+                    if self._schema_unsaved and self._schema is not None:
+                        await _ops.store_schema(tx, self.namespace, self._schema)
+                    result = await fn(tx)
+                self._schema_unsaved = False
+                return result
             except TransientError as exc:
                 if attempt == _MAX_TX_RETRIES - 1:
                     raise TransientError(
@@ -1115,6 +1222,7 @@ class SelfGraph:
         @param fields (Any): the create_relation keyword arguments.
         @return (Relation): the created relation.
         """
+        await self._ensure_ready()
         mode, caps = self._contradiction_for(contradiction, self._schema)
         judged = mode == "llm"
         if judged:
@@ -1201,6 +1309,7 @@ class SelfGraph:
         placeholders: bool = False,
         restated: bool = False,
         chunking: Chunking = "tokens",
+        fingerprint: str | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1222,8 +1331,10 @@ class SelfGraph:
         @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
             what it no longer yields even when the text is unchanged.
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
+        @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @return (InsertResult): the insert result.
         """
+        await self._ensure_ready()
         created_at = now()
         ns = self.namespace
         warnings = list(warnings or [])
@@ -1294,6 +1405,7 @@ class SelfGraph:
             base_evidence = []
             prior = await _ops.source_targets(tx, ns, source_id) if replace_source and source_id else set()
 
+            incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
             if source_id is not None:
                 source_version, base_evidence = await record_source(
                     tx,
@@ -1305,6 +1417,7 @@ class SelfGraph:
                     created_at=created_at,
                     event_time=default_event_time,
                     chunking=chunking,
+                    incomplete=incomplete,
                 )
 
             await _ops.preserve_entity_writes(
@@ -1356,21 +1469,6 @@ class SelfGraph:
             if judgment is not None:
                 found.extend(await judgment(created_at))
 
-            diff = None
-            if replace_source and source_id is not None and source_version is not None:
-                produced = {r.id for r in relations}
-                at = aware(default_event_time or created_at)
-                incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
-                retired, notes = (
-                    ([], [])
-                    if incomplete
-                    else await _ops.replace_source(
-                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
-                    )
-                )
-                found.extend(notes)
-                diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
-
             preferences = await _ops.upsert_preferences(
                 tx, ns, list(resolved.preferences), default_event_time=default_event_time, created_at=created_at
             )
@@ -1409,6 +1507,24 @@ class SelfGraph:
                     evidence=base_evidence,
                     created_at=created_at,
                 )
+            diff = None
+            if replace_source and source_id is not None and source_version is not None:
+                produced = {r.id for r in relations}
+                at = aware(default_event_time or created_at)
+                retired, notes = (
+                    ([], [])
+                    if incomplete
+                    else await _ops.replace_source(
+                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
+                    )
+                )
+                found.extend(notes)
+                if conflicts == "supersede" and caps:
+                    relations = await _ops.restore_stated(tx, ns, retired, relations, caps, created_at)
+                diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
+
+            if source_id is not None and source_version is not None:
+                await link_version(tx, ns, source_id, source_version, fingerprint)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),
