@@ -173,12 +173,12 @@ export function isOrgType(type: string): boolean {
  * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
  *
  * @param text (string): the text to spell out.
- * @return (string): the NFKC-normalized text with + and #, and a dot that starts a word, replaced by a word set apart by spaces, so the resolver sees the same dots as the id rule.
+ * @return (string): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word, replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
  */
 export function spellSymbols(text: string): string {
   return SYMBOL_WORDS.reduce(
     (out, [symbol, word]) => out.replaceAll(symbol, word),
-    text.normalize("NFKC").replace(LEADING_DOT, DOT_WORD),
+    text.replace(TRADE_MARKS, "").normalize("NFKC").replace(LEADING_DOT, DOT_WORD),
   );
 }
 

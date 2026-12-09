@@ -397,10 +397,10 @@ def _spell_symbols(text: str) -> str:
     """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
 
     @param text (str): the text to spell out.
-    @return (str): the NFKC-normalized text with + and #, and a dot that starts a word, replaced by a word set apart
-        by spaces, so the resolver sees the same dots as the id rule.
+    @return (str): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word,
+        replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
     """
-    text = _LEADING_DOT.sub(_DOT_WORD, unicodedata.normalize("NFKC", text))
+    text = _LEADING_DOT.sub(_DOT_WORD, unicodedata.normalize("NFKC", _TRADE_MARKS.sub("", text)))
     for symbol, word in _SYMBOL_WORDS:
         text = text.replace(symbol, word)
     return text

@@ -602,6 +602,12 @@ function suite(spec: StoreSpec) {
     expect(await ids(g)).toEqual(["language:dot-net", "language:net"]);
   });
 
+  it("drops trademark marks like the id rule when fuzzy", () => {
+    expect(distinctNames("Adobe Photoshop \u2122.NET", "Adobe Photoshop NET")).toBe(true);
+    expect(nameSimilarity("Sims\u2122", "Sims")).toBe(1);
+    expect(nameSimilarity("Acme\u2120", "Acme")).toBe(1);
+  });
+
   it("merges within one batch only when fuzzy", async () => {
     const batch: Extraction = {
       entities: [

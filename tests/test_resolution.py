@@ -245,6 +245,12 @@ def test_fuzzy_keeps_full_width_leading_dot_names_apart(names):
     assert _ids(g) == ["language:dot-net", "language:net"]
 
 
+def test_fuzzy_drops_trademark_marks_like_the_id_rule():
+    assert distinct_names("Adobe Photoshop \u2122.NET", "Adobe Photoshop NET")
+    assert name_similarity("Sims\u2122", "Sims") == 1.0
+    assert name_similarity("Acme\u2120", "Acme") == 1.0
+
+
 def test_within_batch_needs_fuzzy():
     batch = {
         "entities": [IBM_SEED, {"type": "Company", "name": "Big Blue", "external_ids": {"ticker": "IBM"}}],
