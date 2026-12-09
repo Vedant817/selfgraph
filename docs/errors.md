@@ -181,6 +181,17 @@ compare more pairs than `max_comparisons`. The MCP tool
 `maintenance_duplicate_entities` sets `max_comparisons` to 1,000,000 by
 default. See [duplicate_entities](maintenance.md#duplicate_entities).
 
+#### `delete_limit`
+
+The prune would remove more entities and relations than `max_delete` allows, so it removed nothing. Review its dry run and narrow the criteria, such as an earlier `older_than` or `types`. Ask the user before you raise `max_delete`.
+
+An applied `maintenance.prune` raises it when its plan's `entity_ids` and
+`relation_ids` together number more than `max_delete`, before any delete. A
+dry run never raises it. The CLI flag is `--max-delete N`, and a failed prune
+exits nonzero. A [scheduled run](maintenance.md#schedule) that hits it deletes
+nothing that time, logs the failure, and runs again on time. See
+[prune](maintenance.md#prune).
+
 ### Graph state
 
 #### `not_found`

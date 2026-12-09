@@ -568,6 +568,7 @@ type PruneFlags = {
   orphaned: boolean;
   retiredBefore?: string;
   includeCertified: boolean;
+  maxDelete?: number;
   apply: boolean;
 };
 
@@ -1178,7 +1179,7 @@ function decisionCommands(program: Command<[], GlobalOptions>): void {
 }
 
 /**
- * Add the prune criteria and --apply to a prune or maintenance run command.
+ * Add the prune criteria, --max-delete, and --apply to a prune or maintenance run command.
  *
  * @param cmd (Command): the subcommand.
  * @return (Command): the same command with the prune flags.
@@ -1196,6 +1197,11 @@ function pruneFlags<A extends unknown[], O extends OptionValues, G extends Optio
       timeArg("retired_before"),
     )
     .option("--include-certified", "also remove certified relations and the entities they connect", false)
+    .option(
+      "--max-delete <n>",
+      "with --apply, fail with delete_limit and remove nothing when the plan lists more than N entities and relations, not counting cascaded preferences, decisions, or evidence (default none)",
+      intArg("--max-delete"),
+    )
     .option("--apply", "remove what the plan lists", false);
 }
 
@@ -1214,6 +1220,7 @@ function pruneArgs(o: PruneFlags): PruneOptions {
     orphaned: o.orphaned,
     retired_before: o.retiredBefore,
     include_certified: o.includeCertified,
+    max_delete: o.maxDelete,
     dry_run: !o.apply,
   };
 }

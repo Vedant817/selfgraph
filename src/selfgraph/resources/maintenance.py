@@ -127,26 +127,31 @@ class Maintenance(Resource):
         orphaned: bool = False,
         retired_before: datetime | str | None = None,
         include_certified: bool = False,
+        max_delete: int | None = None,
         dry_run: bool = True,
         **options: Unpack[_NoOptions],
     ) -> PruneResult:
         """Remove entities and current relations that are below a relevance, older than a time, or orphaned.
 
-        Every given criterion among min_relevance, older_than, and orphaned must hold. orphaned matches entities that
-        no current relation, current preference, decision, live merge record, or evidence record references, and no
-        relation directly. retired_before also compacts history on its own: a relation a contradiction retired
-        before that time is deleted with every version, and every other relation loses each older version whose
-        successor was written before it, keeping its newest version. An item never scored by decay has no relevance
-        and never matches min_relevance. types narrows the entities to these entity types and relation_types the
-        relations to these relation types; neither is a criterion on its own. Given only one of them, the
-        other kind is not matched directly, so types alone removes no relation except those of a removed
-        entity, and relation_types alone removes no entity. Removal goes through the normal deletes, so a
-        removed entity takes its relations, evidence, preferences, and decisions with it; those cascaded
-        relations, current or retired, are listed too. Without retired_before only current relations are
-        matched: a relation a contradiction invalidated stays as history unless its entity is removed. Removal
-        runs in batches of up to 1000 ids per transaction. A certified relation, and each entity it connects, is
-        kept and listed in certified unless include_certified is set. merge_ids lists the live merge records a
-        removed entity takes with it, whose unmerge is then lost.
+        Every given criterion among min_relevance, older_than, and orphaned must hold. orphaned matches entities that no
+        current relation, current preference, decision, live merge record, or evidence record references, and no
+        relation directly. retired_before also compacts history on its own: a relation a contradiction retired before
+        that time is deleted with every version, and every other relation loses each older version whose successor was
+        written before it, keeping its newest version. An item never scored by decay has no relevance and never matches
+        min_relevance. With older_than, a relation version, current or retired, whose latest timestamp is not before it
+        keeps both its endpoints, so a newer relation is never removed through an old entity; this covers relations
+        only, and newer preferences and decisions still go with their old entities. types narrows the entities to these
+        entity types and relation_types the relations to these relation types; neither is a criterion on its own. Given
+        only one of them, the other kind is not matched directly, so types alone removes no relation except those of a
+        removed entity, and relation_types alone removes no entity. Removal goes through the normal deletes, so a
+        removed entity takes its relations, evidence, preferences, and decisions with it; those cascaded relations,
+        current or retired, are listed too. Without retired_before only current relations are matched: a relation a
+        contradiction invalidated stays as history unless its entity is removed. Removal runs in batches of up to 1000
+        ids per transaction. A certified relation, and each entity it connects, is kept and listed in certified unless
+        include_certified is set. merge_ids lists the live merge records a removed entity takes with it, whose unmerge
+        is then lost. With max_delete, an applied prune whose plan removes more entities and relations than that fails
+        with delete_limit before it deletes anything; it counts the planned entities and relations, not cascaded
+        preference versions, decisions, or evidence.
 
         @param min_relevance (float | None): remove items whose relevance is below this.
         @param older_than (datetime | str | None): remove items whose latest timestamp is before this; at most one
@@ -158,6 +163,8 @@ class Maintenance(Resource):
         @param retired_before (datetime | str | None): remove relation versions retired before this; at most one
             minute ahead.
         @param include_certified (bool): also remove certified relations and the entities they connect.
+        @param max_delete (int | None): the most entities and relations an applied prune may remove, at least 0, or
+            None for no bound.
         @param dry_run (bool): list what would be removed without removing it; True by default.
         @return (PruneResult): the entity and relation ids removed, or that would be, the certified relations kept,
             how many versions each trimmed relation loses, the merge records lost, and delete counts (no deleted block
@@ -174,6 +181,7 @@ class Maintenance(Resource):
                 "orphaned",
                 "retired_before",
                 "include_certified",
+                "max_delete",
                 "dry_run",
             ],
         )
@@ -193,6 +201,12 @@ class Maintenance(Resource):
         _ops._require_bool("orphaned", orphaned)
         _ops._require_bool("include_certified", include_certified)
         _ops._require_bool("dry_run", dry_run)
+        if max_delete is not None:
+            _ops._require_int("max_delete", max_delete)
+            if max_delete < 0:
+                raise ValidationError(
+                    f"max_delete must be >= 0, got {_ids.number_text(max_delete)}", field="max_delete"
+                )
         current = min_relevance is not None or older_than is not None or orphaned
         if not current and before is None:
             raise ValidationError(
@@ -222,6 +236,9 @@ class Maintenance(Resource):
         def relation_matches(r: Relation) -> bool:
             return not orphaned and matches(r.relevance, (r.created_at, r.event_time), r.type, rel_types)
 
+        def recent(r: Relation) -> bool:
+            return cutoff is not None and _m.epoch_ms(_m.latest((r.created_at, r.event_time))) >= _m.epoch_ms(cutoff)
+
         ns = self._c.namespace
         reader = await self._c._reader()
         relations = await _m.scan_relations(reader, ns)
@@ -231,9 +248,11 @@ class Maintenance(Resource):
         hit_rels = {r.id for r in relations if relation_matches(r)}
         certified = [] if include_certified else [r for r in relations if r.certified_at is not None]
         kept = {r.id for r in certified}
-        doomed = sorted(hit - {eid for r in certified for eid in (r.from_entity, r.to_entity)})
+        touching = await _m.versions_touching(reader, ns, sorted(hit))
+        holding = [*certified, *filter(recent, touching)]
+        doomed = sorted(hit - {eid for r in holding for eid in (r.from_entity, r.to_entity)})
         gone = set(doomed)
-        cascaded = await _m.relations_touching(reader, ns, doomed)
+        cascaded = _m.taken_by(touching, doomed)
         direct = sorted(r.id for r in relations if r.id in hit_rels and r.id not in cascaded and r.id not in kept)
         merges = await _m.scan_live_merges(reader, ns)
         result = PruneResult(
@@ -262,6 +281,14 @@ class Maintenance(Resource):
             result.note = _UNSCORED
         if dry_run:
             return result
+        planned = len(result.entity_ids) + len(result.relation_ids)
+        if max_delete is not None and planned > max_delete:
+            raise ValidationError(
+                f"prune would delete {len(result.entity_ids)} entities and {len(result.relation_ids)} relations in "
+                f"namespace {ns!r}, {planned} in all, more than max_delete {int(max_delete)}; nothing was deleted",
+                code="delete_limit",
+                field="max_delete",
+            )
         counts = dict(_ops._NO_DELETES)
         removed: list[str] = []
         taken: set[str] = set()
@@ -269,7 +296,7 @@ class Maintenance(Resource):
         kept_now = set(result.certified)
         retired: dict[str, int] = {}
         for op, ids, still in (
-            (partial(_m.prune_entities, orphaned=orphaned), doomed, entity_matches),
+            (partial(_m.prune_entities, orphaned=orphaned, holds=recent), doomed, entity_matches),
             (_m.prune_relations, direct, relation_matches),
         ):
             for batch in _ops._batches(ids):

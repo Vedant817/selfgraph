@@ -216,20 +216,31 @@ async def _current_touching(runner: Any, ns: str, eids: list[str]) -> dict[str, 
     return found
 
 
-async def relations_touching(runner: Any, ns: str, eids: list[str]) -> set[str]:
-    """Read the ids of the relations with any version, current or retired, that starts or ends at some entities.
+async def versions_touching(runner: Any, ns: str, eids: list[str]) -> list[Relation]:
+    """Read every relation version, current or retired, that starts or ends at some entities.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param eids (list[str]): the entity ids.
-    @return (set[str]): the relation ids.
+    @return (list[Relation]): the relation versions.
     """
-    return {
-        edge["props"]["id"]
+    return [
+        _ops._relation_of(edge)
         for side in ("from_in", "to_in")
         for edge in await _ops._edges_into(runner, ns, L_ENTITY, L_ENTITY, side, eids)
         if _ops._is_relation_type(edge["type"])
-    }
+    ]
+
+
+def taken_by(versions: list[Relation], doomed: Iterable[str]) -> set[str]:
+    """Return the ids of the relations with a version that starts or ends at some entities.
+
+    @param versions (list[Relation]): relation versions.
+    @param doomed (Iterable[str]): the entity ids.
+    @return (set[str]): the relation ids.
+    """
+    gone = set(doomed)
+    return {r.id for r in versions if r.from_entity in gone or r.to_entity in gone}
 
 
 async def prune_entities(
@@ -239,16 +250,17 @@ async def prune_entities(
     still_matches: Callable[[Entity], bool],
     include_certified: bool,
     caps: Mapping[str, _ops.RelationCap],
-    orphaned: bool = False,
+    orphaned: bool,
+    holds: Callable[[Relation], bool],
 ) -> PruneBatch:
     """Delete the entities a prune planned, after checking the plan again under their locks.
 
-    Each entity is read again with the current relations that touch it, and those relations' source entities are
-    locked too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity
-    that no longer matches, or that a certified relation now connects (unless include_certified), is kept. The
-    relations listed are those with a current or retired version the deleted entities took with them, including any
-    created since the scan, and the merges listed are the live merge records they took with them, including any made
-    since the scan.
+    Each entity is read again with the current relations that touch it, and those relations' source entities are locked
+    too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity that no longer
+    matches, or that a certified relation (unless include_certified) or a current or retired relation version holds
+    keeps now connects, is kept. The relations listed are those with a current or retired version the deleted entities
+    took with them, including any created since the scan, and the merges listed are the live merge records they took
+    with them, including any made since the scan.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -257,6 +269,7 @@ async def prune_entities(
     @param include_certified (bool): also delete entities a certified relation connects.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
     @param orphaned (bool): also keep an entity that a current relation or an evidence record now references.
+    @param holds (Callable[[Relation], bool]): whether a relation version, current or retired, keeps both its endpoints.
     @return (PruneBatch): the delete counts, the entities, relations, and live merge records deleted, and the
         certified relations kept.
     """
@@ -271,9 +284,10 @@ async def prune_entities(
         live = await _unreferenced(runner, ns, live)
     touching = await _current_touching(runner, ns, live)
     certified = [] if include_certified else [r for r in touching.values() if r.certified_at is not None]
-    held = {eid for r in certified for eid in (r.from_entity, r.to_entity)}
+    versions = await versions_touching(runner, ns, live)
+    held = {eid for r in [*certified, *filter(holds, versions)] for eid in (r.from_entity, r.to_entity)}
     doomed = sorted(eid for eid in live if eid not in held)
-    taken = sorted(await relations_touching(runner, ns, doomed))
+    taken = sorted(taken_by(versions, doomed))
     merges = {
         row["id"]
         for side in ("survivor_id", "absorbed_id")

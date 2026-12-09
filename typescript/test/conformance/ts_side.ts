@@ -3432,6 +3432,10 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     prune_older_than_text: await errorOf(() => graph.maintenance.prune({ older_than: "soon" })),
     prune_retired_before_text: await errorOf(() => graph.maintenance.prune({ retired_before: "soon" })),
     prune_needs_criterion: await errorOf(() => graph.maintenance.prune({ types: ["Person"] })),
+    prune_max_delete_negative: await errorOf(() => graph.maintenance.prune({ orphaned: true, max_delete: -1 })),
+    prune_max_delete_exceeded: await errorOf(() =>
+      graph.maintenance.prune({ older_than: new Date(), max_delete: 0, dry_run: false }),
+    ),
     pref_strength_whole: await errorOf(() =>
       graph.preferences.create("person:jane-doe", "database", "database:hydradb", { strength: 2 }),
     ),

@@ -1274,16 +1274,21 @@ async def maintenance_prune(
     orphaned: StrictBool = False,
     retired_before: str | None = None,
     include_certified: StrictBool = False,
+    max_delete: NonNegativeInteger | None = None,
     dry_run: StrictBool = True,
 ) -> dict[str, Any]:
     """Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched
     before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only
     one, the other kind is not matched). orphaned keeps only entities nothing references. retired_before also drops
-    relation versions retired before that time (retired_versions counts them per relation). Needs min_relevance,
+    relation versions retired before that time (retired_versions counts them per relation). A relation, current or
+    retired, last touched at or after older_than keeps both its endpoints; newer preferences and decisions still go
+    with their entities. Needs min_relevance,
     older_than, orphaned, or retired_before. Certified relations and the entities they
     connect are kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge
     a removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like
-    delete_entity."""
+    delete_entity. With max_delete, an apply whose plan lists more entities and relations than that fails with
+    delete_limit and removes nothing; it does not count cascaded preference versions, decisions, or evidence. Ask the
+    user before raising it."""
     g = await _graph_handle()
     cutoff = parse_time(older_than, "older_than")
     result = await g.maintenance.prune(
@@ -1294,6 +1299,7 @@ async def maintenance_prune(
         orphaned=orphaned,
         retired_before=parse_time(retired_before, "retired_before"),
         include_certified=include_certified,
+        max_delete=max_delete,
         dry_run=dry_run,
     )
     return to_jsonable(surfaced(result))

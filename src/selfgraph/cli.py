@@ -442,6 +442,7 @@ def _prune_args(args) -> dict[str, Any]:
         "orphaned": args.orphaned,
         "retired_before": args.retired_before,
         "include_certified": args.include_certified,
+        "max_delete": args.max_delete,
         "dry_run": not args.apply,
     }
 
@@ -512,7 +513,7 @@ def _evidence(items: list[str] | None) -> list[Any] | None:
 
 
 def _add_prune_flags(p: argparse.ArgumentParser) -> None:
-    """Add the prune criteria and --apply to a prune or maintenance run parser.
+    """Add the prune criteria, --max-delete, and --apply to a prune or maintenance run parser.
 
     @param p (argparse.ArgumentParser): the subcommand parser.
     @return (None): nothing.
@@ -527,6 +528,13 @@ def _add_prune_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--include-certified", action="store_true", help="also remove certified relations and the entities they connect"
+    )
+    p.add_argument(
+        "--max-delete",
+        type=int,
+        metavar="N",
+        help="with --apply, fail with delete_limit and remove nothing when the plan lists more than N entities and "
+        "relations, not counting cascaded preferences, decisions, or evidence (default none)",
     )
     p.add_argument("--apply", action="store_true", help="remove what the plan lists")
 

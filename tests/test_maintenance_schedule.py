@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 
 import pytest
 from helpers import fresh_graph, run
@@ -50,6 +51,27 @@ def test_maintenance_run_applies_the_given_criteria_only():
     )
     retired = build_parser().parse_args(["maintenance", "run", "--every", "1d", "--retired-before", "7d"])
     assert (retired.orphaned, retired.retired_before) == (False, "7d")
+
+
+def test_maintenance_run_past_max_delete_logs_a_failure_and_deletes_nothing(caplog):
+    g = fresh_graph("mt-run-limit")
+    run(g.entities.create("Lonely", "Person"))
+    argv = ["maintenance", "run", "--every", "1m", "--orphaned", "--max-delete", "0", "--apply"]
+    args = build_parser().parse_args(argv)
+    args.every = 0.01
+    lines = _maintenance_loop(g, args)
+
+    async def first_failure():
+        step = asyncio.ensure_future(anext(lines))
+        while not caplog.messages:
+            await asyncio.sleep(0.01)
+        step.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await step
+
+    run(asyncio.wait_for(first_failure(), 10))
+    assert caplog.messages[0].startswith("maintenance failed: ValidationError: prune would delete 1 entities")
+    assert len(run(g.entities.list()).items) == 1
 
 
 @pytest.mark.parametrize("value", ["0m", "3w", "6", "1s"])

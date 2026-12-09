@@ -6,6 +6,7 @@ import re
 import socket
 import sys
 import types
+from datetime import datetime, timezone
 from decimal import InvalidOperation
 from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
@@ -343,6 +344,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
         "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
+        "delete_limit": lambda: g.maintenance.prune(older_than=datetime.now(timezone.utc), max_delete=0, dry_run=False),
         "missing_package": lambda: _without_kuzu(monkeypatch, str(tmp_path / "missing")),
         "outdated_package": lambda: _old_kuzu(monkeypatch, str(tmp_path / "old")),
         "not_found": lambda: g.entities.delete("person:nobody"),
