@@ -35,6 +35,8 @@ from .models import (
     DecisionTrace,
     DedupeGroup,
     Entity,
+    EntityInput,
+    Extraction,
     LintIssue,
     MigrateAttributesResult,
     Preference,
@@ -646,21 +648,27 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     return await _retype(runner, ns, entities, _ops._clean_text(old), new, apply)
 
 
-async def retype_entity(runner: Any, ns: str, eid: str, new: str) -> RetypeResult:
+async def retype_entity(
+    runner: Any, ns: str, eid: str, new: str, schema_check: _ops.SchemaCheck | None = None
+) -> RetypeResult:
     """Give one entity a new type and id, and move everything that references it to the new id, as a rename does.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param eid (str): the entity id.
     @param new (str): the new type, already validated.
+    @param schema_check (SchemaCheck | None): checks the entity under its new type against the schema before the write.
     @return (RetypeResult): the entity under its new id, its old id and type, and what moved.
     """
     eid = _ids.canonical_entity_id(eid)
     entity = await _ops.get_entity(runner, ns, eid)
     if entity is None:
         raise await _ops.missing_entity(runner, ns, eid)
-    moved = await _retype(runner, ns, [entity], entity.type, new, True)
     nid = f"{_ids.slug(new)}:{eid.split(':', 1)[1]}"
+    if schema_check is not None:
+        subject = EntityInput.model_construct(id=nid, type=new, name=entity.name, properties=entity.properties)
+        await schema_check(runner, Extraction(entities=[subject]))
+    moved = await _retype(runner, ns, [entity], entity.type, new, True)
     return RetypeResult(
         entity=await _ops.get_entity(runner, ns, nid),
         old_id=eid,
@@ -999,18 +1007,37 @@ async def migrate_attributes(
     key: str | None,
     value: Any,
     apply: bool,
+    canonical: Callable[[str], str] | None = None,
+    schema_check: _ops.SchemaCheck | None = None,
 ) -> MigrateAttributesResult:
-    """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan, raising on a clash."""
+    """Rename, drop, or default one property key on every entity of a type, checking the result against the schema.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param type (str): the type key to match, as entity_type_key gives it.
+    @param action (str): "rename", "drop", or "default".
+    @param from_key (str | None): the key rename moves.
+    @param to_key (str | None): the key rename moves it to.
+    @param key (str | None): the key drop removes or default sets.
+    @param value (Any): the value default sets.
+    @param apply (bool): write the change; False only plans it.
+    @param canonical (Callable[[str], str] | None): maps a stored type to its schema type name, as entities.list does.
+    @param schema_check (SchemaCheck | None): checks the changed entities against the schema, counting only new
+        violations.
+    @return (MigrateAttributesResult): what changes, raising ConflictError on apply when a rename target is taken.
+    """
     result = MigrateAttributesResult(dry_run=not apply)
     planned = []
+    subjects: list[EntityInput] = []
+    befores: list[EntityInput] = []
     for entity in await scan_entities(runner, ns):
-        if _ops.entity_type_key(entity.type) != type:
+        if _ops.entity_type_key(entity.type, canonical) != type:
             continue
         if apply:
             await runner.lock_node(ns, L_ENTITY, entity.id)
             stored = await runner.get_node(ns, L_ENTITY, entity.id)
             entity = decode_entity(stored) if stored else None
-            if entity is None or _ops.entity_type_key(entity.type) != type:
+            if entity is None or _ops.entity_type_key(entity.type, canonical) != type:
                 continue
         props = entity.properties
         updates = {}
@@ -1032,15 +1059,22 @@ async def migrate_attributes(
                 continue
             updates[key] = value
         result.entities += 1
+        properties = {k: v for k, v in props.items() if k not in removes} | updates
+        subjects.append(
+            EntityInput.model_construct(id=entity.id, type=entity.type, name=entity.name, properties=properties)
+        )
+        befores.append(EntityInput.model_construct(id=entity.id, type=entity.type, name=entity.name, properties=props))
         if apply:
             fields = entity.model_dump(exclude={"warnings"})
-            fields["properties"] = {k: v for k, v in props.items() if k not in removes} | updates
+            fields["properties"] = properties
             fields["updated_at"] = _ops.now()
             encoded = encode_entity_props(ns=ns, **fields) | _ops.property_history(
                 stored, fields["properties"], fields["updated_at"]
             )
             planned.append((entity.id, updates, removes, encoded, entity.type))
     result.conflicts.sort()
+    if schema_check is not None and subjects:
+        await schema_check(runner, Extraction(entities=subjects), Extraction(entities=befores))
     if not apply:
         return result
     if result.conflicts:

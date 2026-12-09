@@ -4,8 +4,9 @@ A schema describes the entity and relation types you expect. It is optional. It
 does two things:
 
 - Its catalogs go into the LLM prompt, so `insert.text` prefers your types.
-- Every write is checked against it: `insert.text`, `insert.facts`, and entity
-  and relation `create` and `update`, from the library, CLI, or MCP.
+- Every write is checked against it: `insert.text`, `insert.facts`, entity and
+  relation `create` and `update`, `entities.retype`, and
+  `maintenance.migrate_attributes`, from the library, CLI, or MCP.
 
 By default it only reports violations.
 
@@ -171,7 +172,7 @@ use the graph-level schema and mode.
 | Mode | Effect |
 |------|--------|
 | `warn` (default) | The write proceeds. An insert adds each violation to `result.warnings`. `create` and `update` log each one at WARNING on the `selfgraph` logger as `schema warning [<code>]: <message>` (TypeScript writes `selfgraph: schema warning [<code>]: <message>` to stderr). |
-| `strict` | Any violation raises `ValidationError` before anything is written. `strict` without a schema is itself a `ValidationError` (CLI exit code 2; the MCP server does not start). |
+| `strict` | Any violation raises `ValidationError` before anything is written. `strict` uses the schema passed or, without one, the namespace's stored schema. With neither, the first call that touches the store raises `ValidationError` with code `schema_required` (CLI exit code 2; an MCP tool call returns it). |
 | `off` | No schema checks run, cardinality included. The extraction catalog is still used. [Contradiction](#contradictions) checks still run under their own option. |
 
 How checks are applied:

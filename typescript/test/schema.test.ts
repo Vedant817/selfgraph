@@ -7,7 +7,6 @@ import { buildGraph } from "../src/client.js";
 import { toOssie } from "../src/export.js";
 import { relationId } from "../src/ids.js";
 import { FalkorDBStore, KuzuStore, type LLMClient, SelfGraph, toNeo4jOntology, ValidationError } from "../src/index.js";
-import { runStdio } from "../src/mcp.js";
 import { EntityInput, Extraction, parseOrThrow } from "../src/models.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { asSchema, renderSchemaCatalog, Schema, validateAgainstSchema } from "../src/schema.js";
@@ -699,10 +698,9 @@ describe("schema through the client", () => {
       /schema_mode/,
     );
     const message = /^schema_mode 'strict' needs a schema$/;
-    expect(memory({ schema_mode: "strict" })).toThrow(message);
+    await expect(memory({ schema_mode: "strict" })().initialize()).rejects.toThrow(message);
     await expect(open().insert.facts({ entities: [] }, { schema_mode: "strict" })).rejects.toThrow(message);
     await expect(open().insert.text("Jane met Bob.", { schema_mode: "strict" })).rejects.toThrow(message);
-    await expect(runStdio({ ...DEFAULT_SETTINGS, store: "kuzu", schema_mode: "strict" })).rejects.toThrow(message);
   });
 
   it("loads the schema setting from a file or an object", async () => {

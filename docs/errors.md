@@ -106,8 +106,8 @@ SDK's `embedder` option. Do not switch to another tier unless the user asks.
 #### `schema_required`
 
 Strict schema mode, exporting the schema, or suggesting what it lacks needs a
-schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema
-mode `warn` unless the user asks.
+schema. Pass one: the `schema` option, `--schema`, or a schema stored in the
+namespace. Do not switch to schema mode `warn` unless the user asks.
 
 #### `schema_violation`
 

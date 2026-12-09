@@ -304,6 +304,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     denied = type("PostgresError", (Exception,), {"sqlstate": "42501"})("permission denied for table people")
     llm = LLMConfig(provider="openai", model="gpt-4o-mini")
     strict = {"schema": {"entities": [{"name": "Person"}]}, "schema_mode": "strict"}
+    bare = SelfGraph(store=g.store, namespace=unique_ns("bare"), schema_mode="strict")
     triggers = {
         "credential_in_project": lambda: plan_install(
             ["cursor"],
@@ -320,7 +321,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "invalid_setting": lambda: check_settings(GraphSettings(store="bogus")),
         "llm_required": lambda: check_settings(GraphSettings(level="max")),
         "embedder_required": lambda: SelfGraph(store=g.store, seeds="embeddings"),
-        "schema_required": lambda: check_settings(GraphSettings(schema_mode="strict")),
+        "schema_required": lambda: bare.entities.list(),
         "schema_violation": lambda: g.insert.facts({"entities": [{"name": "Bo", "type": "Robot"}]}, **strict),
         "immutable_identity": lambda: g.entities.update("person:ada", type="Robot"),
         "unknown_reference": lambda: g.relations.create("person:ada", "KNOWS", "person:nobody"),
@@ -468,7 +469,6 @@ def test_a_non_string_top_level_key_is_a_coded_error(facts):
     [
         ({"store": "bogus"}, "invalid_setting", "store"),
         ({"level": "max"}, "llm_required", None),
-        ({"schema_mode": "strict"}, "schema_required", None),
         ({"llm_timeout": "-1"}, "invalid_setting", "llm_timeout"),
     ],
 )

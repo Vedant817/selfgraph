@@ -39,7 +39,7 @@ import { parseOrThrow } from "../src/models.js";
 import { checkSettings, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
 import { kuzuError } from "../src/stores/kuzu.js";
-import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, withKuzuVersion } from "./helpers.js";
+import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVersion } from "./helpers.js";
 import { callProviderMessage } from "./llmServer.js";
 
 const DOCS = readFileSync(new URL("../../docs/errors.md", import.meta.url), "utf8");
@@ -246,6 +246,7 @@ describe("error codes", () => {
       connection: new Lazy(async () => ({ graph: { query: () => Promise.reject(new Error("Query timed out")) } })),
     });
     const strict = { schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" as const };
+    const bare = new SelfGraph(g.store, { namespace: uniqueNs("bare"), schema_mode: "strict" });
     const failing = { generate: () => Promise.reject(new Error("boom")) };
     const resolver = { resolve: async () => ({ target_id: "person:nobody", confidence: 1, reason: "test" }) };
     const triggers: Record<string, () => unknown> = {
@@ -264,7 +265,7 @@ describe("error codes", () => {
       invalid_setting: () => checkSettings(settingsFromEnv({ store: "bogus" }, {})),
       llm_required: () => checkSettings(settingsFromEnv({ level: "max" }, {})),
       embedder_required: () => new SelfGraph(g.store, { seeds: "embeddings" }),
-      schema_required: () => checkSettings(settingsFromEnv({ schema_mode: "strict" }, {})),
+      schema_required: () => bare.entities.list(),
       schema_violation: () => g.insert.facts({ entities: [{ name: "Bo", type: "Robot" }] }, strict),
       immutable_identity: () => g.entities.update("person:ada", { type: "Robot" }),
       unknown_reference: () => g.relations.create("person:ada", "KNOWS", "person:nobody"),
@@ -416,7 +417,6 @@ describe("error codes", () => {
   it.each([
     [{ store: "bogus" }, "invalid_setting", "store"],
     [{ level: "max" }, "llm_required", undefined],
-    [{ schema_mode: "strict" }, "schema_required", undefined],
     [{ llm_timeout: "-1" }, "invalid_setting", "llm_timeout"],
   ] as const)("fails settings %o with %s", (overrides, code, field) => {
     expect(() => checkSettings(settingsFromEnv(overrides, {}))).toThrow(expect.objectContaining({ code, field }));

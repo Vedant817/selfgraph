@@ -179,8 +179,13 @@ one INFO line. Each deleted duplicate leaves a tombstone with cause `dedupe`, wh
 
 `migrate_attributes(type, action, from_key=None, to_key=None, key=None, value=None, dry_run=True)`
 changes entity properties only, within the graph namespace. Type matching ignores
-case and accepts schema aliases. A type absent from a configured schema raises
-`schema_violation`; without a schema an unmatched type returns an empty plan.
+case and matches the entities `entities.list(type=...)` does: with a schema, the
+type or any of its aliases matches entities stored under either. A type absent
+from a configured schema raises `schema_violation`; without a schema an unmatched
+type returns an empty plan. The changed entities are checked against the schema
+as `entities.update` checks them, in a dry run too: only violations the migration
+introduces count, such as dropping a required property or defaulting a `datetime`
+to a number. Strict mode raises `schema_violation` and writes nothing.
 
 - **Rename:** `action="rename", from_key="old", to_key="new"` moves each value
   unchanged. If both keys exist, both remain and the entity id appears in `conflicts`.
@@ -238,6 +243,13 @@ of the id is kept as it is. Everything that names the old id moves with it:
 A new id that is already stored is a conflict: the dry run lists it in
 `conflicts`, and the apply raises `ConflictError` before writing anything. A
 rename that changes only letter case keeps every id.
+
+The rename rewrites history. Past versions of the moved relations,
+preferences, and decisions take the new ids too, so a `known_at` read from
+before the rename finds `organization:acme`, not `company:acme`, the old
+relation ids no longer resolve, and `diff` across the rename reports no change.
+Export a [snapshot](retrieval.md#snapshot-backup-and-restore) first to keep the
+old ids.
 
 To retype one entity, use [`entities.retype`](resources.md#changing-an-entitys-type).
 

@@ -813,7 +813,6 @@ def test_strict_mode_needs_a_schema(tmp_path, capsys):
         lambda: new_graph(schema_mode="strict"),
         lambda: run(g.insert.facts({"entities": []}, schema_mode="strict")),
         lambda: run(g.insert.text("Jane met Bob.", schema_mode="strict")),
-        lambda: srv.run_stdio(store_settings(schema_mode="strict")),
     ):
         with pytest.raises(ValidationError, match="^schema_mode 'strict' needs a schema$"):
             call()

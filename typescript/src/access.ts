@@ -22,6 +22,7 @@ import {
   enforceSchema,
   type ParsedSchema,
   requireContradictionMode,
+  requireSchemaForMode,
   type SchemaMode,
   warnSchema,
 } from "./schema.js";
@@ -179,6 +180,7 @@ export class GraphAccess {
     await this.store.initialize();
     warnUnisolated(this.store);
     await this.loadSchema();
+    requireSchemaForMode(this.schemaMode, this.schema);
   }
 
   /**

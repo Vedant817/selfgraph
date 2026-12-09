@@ -486,8 +486,6 @@ describe("built CLI against Kuzu", () => {
       expect(res.code, args.join(" ")).toBe(2);
       expect(res.err).toContain(message);
     }
-    const strict = cli(["--schema-mode", "strict", "version"], { env: cleared });
-    expect([strict.code, strict.err]).toEqual([2, expect.stringContaining("schema_mode 'strict' needs a schema")]);
     expect(cli(["--level", "max", "--max-tier", "light", "version"], { env: cleared }).code).toBe(0);
     const llm = { SELFGRAPH_LLM_PROVIDER: "openai", SELFGRAPH_LLM_MODEL: "gpt-4o-mini" };
     for (const args of [

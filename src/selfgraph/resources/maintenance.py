@@ -490,7 +490,13 @@ class Maintenance(Resource):
         dry_run: bool = True,
         **options: Unpack[_NoOptions],
     ) -> MigrateAttributesResult:
-        """Migrate keys. @param type (str): type. @return (MigrateAttributesResult): plan."""
+        """Rename, drop, or default one property key on every entity of a type, as entities.list(type=...) matches it.
+
+        The changed entities are checked against the schema as entities.update checks them, failing in strict mode.
+
+        @param type (str): the entity type, ignoring letter case; with a schema, an alias matches its type.
+        @return (MigrateAttributesResult): how many entities change and the rename targets already taken.
+        """
         check_options("maintenance.migrateAttributes", options, ["from_key", "to_key", "key", "value", "dry_run"])
         _ops._require_text("type", type)
         _ops._require_choice("action", action, frozenset({"default", "drop", "rename"}), attach=True)
@@ -511,7 +517,7 @@ class Maintenance(Resource):
         type = _ops.entity_type_key(type, canonical=canonical)
         if self._c.schema is not None and type not in {_ops.entity_type_key(t.name) for t in self._c.schema.entities}:
             raise ValidationError(f"entity type {type!r} is not in the schema", code="schema_violation", field="type")
-        args = (type, action, from_key, to_key, key, value, not dry_run)
+        args = (type, action, from_key, to_key, key, value, not dry_run, canonical, self._c._schema_check)
         if dry_run:
             return await _m.migrate_attributes(await self._c._reader(), self._c.namespace, *args)
         return await self._c._write(_m.migrate_attributes, *args)
