@@ -120,7 +120,7 @@ export type GraphOp<T> = (store: GraphPrimitives, ns: string) => Promise<T>;
 export class GraphAccess {
   private readonly ready: Lazy<void>;
   private closed = false;
-  private schemaUnsaved: boolean;
+  schemaUnsaved: boolean;
 
   /**
    * One namespace of a store, initialized on first use, with reads and retried transactional writes.

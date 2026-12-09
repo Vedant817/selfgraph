@@ -4,6 +4,17 @@ import pytest
 from helpers import WORKS_AT_SPEC, cli, fresh_graph, instant, run, utc, works_at
 
 from selfgraph import ValidationError, relation_id
+from selfgraph._serde import (
+    L_CHUNK,
+    L_ENTITY,
+    L_EVIDENCE,
+    L_MERGE,
+    L_SCHEMA,
+    L_SOURCE,
+    L_SOURCE_VERSION,
+    L_TOMBSTONE,
+    LABELS,
+)
 from selfgraph.runtime import to_jsonable
 
 ANN_ACME = relation_id("person:ann", "WORKS_AT", "company:acme")
@@ -102,3 +113,48 @@ def test_cli_exports_snapshot_jsonl_that_import_snapshot_restores(capsys, tmp_pa
     back = _graph()
     assert cli(back, ["import", "snapshot", path], capsys) == {"file": path, **counts, "nodes": len(rows) - 6}
     assert run(back.export_snapshot())[1:] == rows[1:]
+
+
+async def _stored(store, ns):
+    """Count the nodes of each label and the edges of each label pair the store holds for a namespace.
+
+    @param store (Any): the graph store.
+    @param ns (str): namespace.
+    @return (dict[str, int]): the nonzero counts by label or label pair.
+    """
+    counts = {label: (await store.count_nodes_by_ns(label)).get(ns, 0) for label in LABELS}
+    for a in LABELS:
+        for b in LABELS:
+            counts[f"{a}->{b}"] = (await store.count_edges_by_ns(a, b)).get(ns, 0)
+    return {key: n for key, n in counts.items() if n}
+
+
+def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(capsys):
+    g, since = _filled()
+    kept, _ = _filled()
+    run(g.entities.delete("company:globex"))
+    held = run(_stored(g.store, g.namespace))
+    labels = {L_ENTITY, L_SOURCE, L_SOURCE_VERSION, L_CHUNK, L_EVIDENCE, L_MERGE, L_TOMBSTONE, L_SCHEMA}
+    assert labels | {f"{L_ENTITY}->{L_ENTITY}"} <= held.keys()
+    assert run(g.diff(since)).entities_deleted
+    other = (run(kept.export_snapshot()), run(_stored(kept.store, kept.namespace)))
+    rows = run(g.export_snapshot())
+    nodes = sum(row["kind"] == "node" for row in rows)
+    assert run(g.drop_namespace()) == {"nodes": nodes}
+    assert run(_stored(g.store, g.namespace)) == {}
+    assert run(g.export_snapshot())[1:] == []
+    assert run(g.diff(since)).entities_deleted == []
+    assert (run(kept.export_snapshot()), run(_stored(kept.store, kept.namespace))) == other
+    assert [n.namespace for n in run(g.namespaces()) if n.namespace in (g.namespace, kept.namespace)] == [
+        kept.namespace
+    ]
+    run(g.import_snapshot(rows))
+    assert run(g.export_snapshot()) == rows
+    assert cli(g, ["drop-namespace", "--yes"], capsys) == {"namespace": g.namespace, "nodes": nodes}
+    assert run(_stored(g.store, g.namespace)) == {}
+    run(g.insert.facts({"entities": ENTITIES}))
+    assert run(_stored(g.store, g.namespace)) == {L_ENTITY: 2, L_SCHEMA: 1}
+    from selfgraph.cli import build_parser
+
+    with pytest.raises(ValidationError, match="^the following arguments are required: --yes$"):
+        build_parser().parse_args(["drop-namespace"])

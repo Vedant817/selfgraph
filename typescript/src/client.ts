@@ -86,7 +86,7 @@ import {
   suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
-import { checkSnapshot, restoreRows, type SnapshotRow, snapshotRows } from "./snapshot.js";
+import { checkSnapshot, dropRows, restoreRows, type SnapshotRow, snapshotRows } from "./snapshot.js";
 import {
   clamp,
   type ExtractionTier,
@@ -694,6 +694,17 @@ export class SelfGraph {
     const written = await this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
     if (this.schema === null) await this.graph.loadSchema();
     return written;
+  }
+
+  /**
+   * Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
+   *
+   * @return ({ nodes: number }): the nodes deleted.
+   */
+  async dropNamespace(): Promise<{ nodes: number }> {
+    const dropped = await this.graph.write((tx, ns) => dropRows(tx, ns));
+    this.graph.schemaUnsaved = this.schema !== null;
+    return dropped;
   }
 
   /**

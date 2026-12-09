@@ -157,3 +157,16 @@ export async function restoreRows(
     [...groups.values()].reduce((n, g) => n + g.rows.length, 0);
   return { nodes: count(nodes), edges: count(edges) };
 }
+
+/**
+ * Delete every stored node of a namespace with its edges, history, tombstones, and stored schema included.
+ *
+ * @param runner (GraphPrimitives): the store, inside a transaction.
+ * @param ns (string): the namespace to drop.
+ * @return ({ nodes: number }): the nodes deleted.
+ */
+export async function dropRows(runner: GraphPrimitives, ns: string): Promise<{ nodes: number }> {
+  let nodes = 0;
+  for (const label of SNAPSHOT_LABELS) nodes += await runner.deleteNodesBy(ns, label, {});
+  return { nodes };
+}

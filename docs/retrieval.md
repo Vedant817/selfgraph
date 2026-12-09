@@ -625,6 +625,32 @@ for moving a namespace to another store.
 `FILE`, or to stdout without one. `selfgraph import snapshot FILE` restores
 them into the active namespace; `-` reads stdin.
 
+## Dropping a namespace
+
+```python
+await graph.drop_namespace()  # TypeScript: await graph.dropNamespace()
+```
+
+`drop_namespace` deletes everything the graph's namespace stores: entities,
+relations with their retired versions, tombstones, sources, source versions,
+passages, evidence, merge records, profiles, preferences, decisions, embeddings,
+edge keys, and the stored schema. It returns `{"nodes": n}`, the nodes deleted.
+Afterwards no id or name of the namespace is left in the store, `diff` lists
+nothing, `namespaces` leaves it out, and `import_snapshot` accepts it as empty.
+Other namespaces are untouched. `SyncSelfGraph` has the same method.
+
+The transactional stores drop the namespace in one transaction. On the
+auto-commit backends (HydraDB, Kuzu, FalkorDB) a store failure partway through
+can leave part of the namespace stored; run the drop again to finish it.
+
+The graph keeps the schema it holds, passed or stored, and stores it again on
+its next write. A drop cannot be undone; take an `export_snapshot` first to keep
+a backup. The read-only Postgres store refuses it with `read_only_store`, as it
+refuses every write.
+
+`selfgraph drop-namespace --yes` drops the active `--namespace` and prints the
+namespace and the nodes deleted. Without `--yes` it fails and deletes nothing.
+
 ## Changes between known times
 
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of

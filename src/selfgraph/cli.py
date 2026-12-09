@@ -656,6 +656,15 @@ async def _import_snapshot(graph, args):
     return {"file": args.file, **await graph.import_snapshot(rows)}
 
 
+async def _drop_namespace(graph):
+    """Drop the active namespace.
+
+    @param graph (SelfGraph): the open graph.
+    @return (dict): the namespace and the nodes deleted.
+    """
+    return {"namespace": graph.namespace, **await graph.drop_namespace()}
+
+
 _VAULT_MANIFEST = ".selfgraph-export.json"
 
 
@@ -1172,6 +1181,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "namespaces", help="list the store's namespaces that hold data, with counts, and the active one"
     ).set_defaults(func=lambda g, a: namespace_listing(g))
+    dn = sub.add_parser(
+        "drop-namespace",
+        help="delete everything the active namespace stores, history, tombstones, and schema included",
+    )
+    dn.add_argument("--yes", action="store_true", required=True, help="confirm the drop, which cannot be undone")
+    dn.set_defaults(func=lambda g, a: _drop_namespace(g))
     ca = sub.add_parser(
         "check-answerable", help="judge whether the graph holds what a question asks about; words join into one"
     )

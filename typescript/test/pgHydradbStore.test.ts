@@ -231,6 +231,7 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     expect(await codeOf(() => g.entities.create("Eve", "Person"))).toBe("read_only_store");
     expect(await codeOf(() => g.insert.facts({ entities: [{ type: "Person", name: "Eve" }] }))).toBe("read_only_store");
     expect(await codeOf(() => g.store.upsertNode("default", "Entity", "person:9", {}))).toBe("read_only_store");
+    expect(await codeOf(() => g.dropNamespace())).toBe("read_only_store");
     expect(await codeOf(() => g.entities.list())).toBe("unsupported_read");
     expect(await codeOf(() => g.runCypher("MATCH (n) RETURN n"))).toBe("unsupported_read");
     const grants = await owner(

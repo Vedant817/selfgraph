@@ -1633,6 +1633,11 @@ export function buildParser(): Command<[], GlobalOptions> {
     .description("list the store's namespaces that hold data, with counts, and the active one")
     .action((_o, cmd) => emit(cmd, (g) => namespaceListing(g)));
   program
+    .command("drop-namespace")
+    .description("delete everything the active namespace stores, history, tombstones, and schema included")
+    .requiredOption("--yes", "confirm the drop, which cannot be undone")
+    .action((_o, cmd) => emit(cmd, async (g) => ({ namespace: g.namespace, ...(await g.dropNamespace()) })));
+  program
     .command("check-answerable <question...>")
     .description("judge whether the graph holds what a question asks about; words join into one")
     .option("--term <phrase>", "a key phrase to check instead of the question's words (repeatable)", collect, [])
