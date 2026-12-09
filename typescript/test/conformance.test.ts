@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ids, KuzuStore, type Readiness, SelfGraph } from "../src/index.js";
 import { KUZU, live, mask, PY, py, specs, ts } from "./conformance/helpers.js";
@@ -23,15 +24,19 @@ import {
   pinnedUnicode,
   SUPERSEDE_SCHEMA,
   schemaWarnings,
+  sqliteRead,
+  sqliteRows,
+  sqliteWrite,
   storedSchemaBytes,
   supersede,
   syncGlobs,
   tokenChunks,
   unmerge,
 } from "./conformance/ts_side.js";
-import { tempKuzu, uniqueNs } from "./helpers.js";
+import { tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
 const PROJECT_ID = "3f2b8c1e-8f5c-4c2a-9d7e-1a2b3c4d5e6f";
+const SQLITE_DIR = tempDir("selfgraph-conf-sqlite-");
 
 describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   it("enforces the same minimum HydraDB version in both languages", async () => {
@@ -44,6 +49,22 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       "accepted",
       "accepted",
     ]);
+  });
+
+  it.skipIf(!live.get("sqlite"))("writes byte-identical SQLite files that the other SDK reads", async () => {
+    const [tsPath, pyPath] = [join(SQLITE_DIR, "ts.sqlite"), join(SQLITE_DIR, "py.sqlite")];
+    await sqliteWrite(tsPath);
+    const result = py("sqlite_files", tsPath, pyPath) as Record<string, unknown>;
+    expect(result.py_rows).toEqual(sqliteRows(tsPath));
+    expect(sqliteRows(pyPath)).toEqual(result.py_rows);
+    expect(await sqliteRead(pyPath)).toEqual(result.py_reads_ts);
+    expect(result.py_reads_ts).toMatchObject({
+      nodes: [{ id: "t:a" }, { id: "t:b" }],
+      edges: [
+        { type: "KNOWS", props: { note: "replaced", revision: 2, is_current: false } },
+        { type: "LIKES", props: { tags: ["x", { y: 1 }] } },
+      ],
+    });
   });
 
   it.skipIf(!live.get("kuzu"))("keeps scalar and rendering determinism identical in both SDKs", async () => {

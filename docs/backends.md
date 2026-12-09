@@ -63,12 +63,17 @@ the default yet, and SelfGraph does not copy a Kuzu graph into it.
 relation id, and endpoints. It writes the same ids and records as every other
 store.
 
-- It is in the Python SDK only for now, as a class you pass to
-  `SelfGraph(store=...)`. The `store` setting, the CLI, and the MCP server do not
-  name it yet.
-- Download size: none. It uses the standard library `sqlite3` module, so it
-  needs no extra. Kuzu, by contrast, is about 12 MB as a Python wheel and
-  downloads about 185 MB for Node, which unpacks to about 530 MB.
+- It is a class you pass to `SelfGraph(store=...)` in Python or
+  `new SelfGraph(store)` in TypeScript. The `store` setting, the CLI, and the MCP
+  server do not name it yet.
+- Both SDKs write the same tables and the same JSON, so either SDK reads a file
+  the other wrote.
+- Download size: none. Python uses the standard library `sqlite3` module and
+  TypeScript uses Node's built-in `node:sqlite`, so it needs no extra or npm
+  package. In TypeScript it needs Node 22.13 or later; an older Node raises
+  [`missing_package`](errors.md#missing_package). Kuzu, by contrast, is about
+  12 MB as a Python wheel and downloads about 185 MB for Node, which unpacks to
+  about 530 MB.
 - Disk size: about 0.8 MB for 1,000 entities and 1,000 relations, where Kuzu
   takes about 11 MB for the same graph.
 - It runs in write-ahead log mode, so other processes can read the file while
