@@ -393,6 +393,8 @@ _NEAR_MISS = [
     ("GPT-4o followed GPT-4.", ["thing:gpt-4o", "thing:gpt-4"]),
     ("Ann uses .NET. Zed uses NET.", ["thing:ann", "thing:dot-net", "thing:zed", "thing:net"]),
     ("Kim uses ..NET.", ["thing:kim", "thing:net"]),
+    ("Ann uses \uff0eNET. Zed uses NET.", ["thing:ann", "thing:dot-net", "thing:zed", "thing:net"]),
+    ("Kim uses \u2026NET and Ivo uses \u2025\uff0eNET.", ["thing:kim", "thing:net", "thing:ivo"]),
     ("He left...Alice stayed.", ["thing:alice"]),
     ("I called Wren ...Odo answered.", ["thing:wren", "thing:odo"]),
     ("Microsoft .NET and ASP.NET ship.", ["thing:microsoft-dot-net", "thing:asp-net"]),

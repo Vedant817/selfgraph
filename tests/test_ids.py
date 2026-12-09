@@ -182,6 +182,32 @@ def test_leading_dot_stays_in_derived_ids():
     assert ids.entity_id("Company", "Acme, Inc.") == "company:acme"
 
 
+def test_leading_dot_rule_runs_after_nfkc():
+    names = [
+        "\uff0eNET",
+        "\u2024NET",
+        "\ufe52NET",
+        ".\uff2e\uff25\uff34",
+        "\uff2e\uff25\uff34",
+        "\u2026NET",
+        "\u2025NET",
+    ]
+    assert [ids.entity_id("Language", name) for name in names] == [
+        "language:dot-net",
+        "language:dot-net",
+        "language:dot-net",
+        "language:dot-net",
+        "language:net",
+        "language:net",
+        "language:net",
+    ]
+    assert ids.entity_id("Thing", "\u33c7.NET") == "thing:co-net"
+    assert ids.entity_id("Thing", "\U0001f600.NET") == "thing:\U0001f600-dot-net"
+    assert (
+        ids.entity_id("Thing", "STRASSE .NET") == ids.entity_id("Thing", "Stra\u00dfe .NET") == "thing:strasse-dot-net"
+    )
+
+
 def test_leading_dot_word_is_not_a_legal_suffix():
     names = [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"]
     assert [ids.entity_id("Company", name) for name in names] == [

@@ -108,6 +108,26 @@ it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart, a
   expect(entityId("Company", "Acme, Inc.")).toBe("company:acme");
 });
 
+it("spells a word-leading dot after NFKC, so full-width dots count and ellipses do not", () => {
+  expect(
+    ["\uff0eNET", "\u2024NET", "\ufe52NET", ".\uff2e\uff25\uff34", "\uff2e\uff25\uff34", "\u2026NET", "\u2025NET"].map(
+      (n) => entityId("Language", n),
+    ),
+  ).toEqual([
+    "language:dot-net",
+    "language:dot-net",
+    "language:dot-net",
+    "language:dot-net",
+    "language:net",
+    "language:net",
+    "language:net",
+  ]);
+  expect(entityId("Thing", "\u33c7.NET")).toBe("thing:co-net");
+  expect(entityId("Thing", "\u{1f600}.NET")).toBe("thing:\u{1f600}-dot-net");
+  expect(entityId("Thing", "STRASSE .NET")).toBe("thing:strasse-dot-net");
+  expect(entityId("Thing", "Stra\u00dfe .NET")).toBe("thing:strasse-dot-net");
+});
+
 it("does not read a word after a leading dot as a legal suffix", () => {
   expect(
     [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"].map((n) => entityId("Company", n)),

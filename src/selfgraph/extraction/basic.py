@@ -30,7 +30,10 @@ _TYPE_MAP = {
     "LANGUAGE": "Language",
 }
 _WORD = rf"[{WORD_CLASS}&.'\-{MARK_CLASS}]"
-_NAME = rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}.])\.)?[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
+_DOT = ".\u2024\ufe52\uff0e"
+_ENDS_IN_DOT = _DOT + "\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30"
+_DOT_START = rf"(?<![{WORD_CLASS}{MARK_CLASS}{_ENDS_IN_DOT}])[{_DOT}]"
+_NAME = rf"(?:{_DOT_START})?[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
 _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
 _CAP = re.compile(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
 _CASELESS = re.compile(CASELESS_LETTER)
