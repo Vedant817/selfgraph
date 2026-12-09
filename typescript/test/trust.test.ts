@@ -121,6 +121,40 @@ function suite(spec: StoreSpec): void {
     await expect(g.checkAnswerable("  ")).rejects.toThrow("question must be a non-empty string");
   });
 
+  it("does not report dates in a question as missing terms", async () => {
+    const g = await employment();
+    await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2024)] });
+    for (const question of [
+      "where does Ann work in 2025",
+      "where did Ann work on March 3rd, 2024",
+      "where does Ann work",
+    ]) {
+      const report = await g.checkAnswerable(question);
+      expect([report.verdict, report.missing, report.terms.map((t) => t.term)]).toEqual([
+        "answerable",
+        [],
+        ["ann", "work"],
+      ]);
+    }
+    expect((await g.checkAnswerable("x", { terms: ["Ann", "2025"] })).missing).toEqual(["2025"]);
+    for (const [question, missing] of [
+      ["where does June work", ["june"]],
+      ["where does Jan work", ["jan"]],
+      ["who founded Sun", ["founded", "sun"]],
+      ["did Ann fly the Boeing 747", ["fly", "boeing", "747"]],
+      ["where does Ann work in June 2024", []],
+      ["where did Ann work on the 31st 2024", []],
+      ["where did Ann work on the 3rd of March", []],
+      ["where did Ann work in June of 2024", []],
+      ["where did Ann work on the 3rd of March 2024", []],
+      ["who founded Sun in 2024", ["founded", "sun"]],
+      ["does Ann use Windows 95 and 98", ["use", "windows", "95", "98"]],
+      ["did Ann work on Apollo 11 in 1969", ["apollo", "11"]],
+    ] as const) {
+      expect((await g.checkAnswerable(question)).missing, question).toEqual(missing);
+    }
+  });
+
   it("matches names on whole tokens and relation terms near the named entities", () => {
     const entities = [
       entity("person:joanne", "Joanne Smith", "Person"),

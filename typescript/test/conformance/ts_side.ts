@@ -122,7 +122,7 @@ import {
 import { storedSchema, storeSchema } from "../../src/ops.js";
 import { dumps } from "../../src/output.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
-import { tokens } from "../../src/retrieval.js";
+import { tokenList, tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
   checkSettings,
@@ -1978,6 +1978,82 @@ export function pinnedUnicode(): {
     lowered: PINNED_UNICODE_TEXTS.map(lower),
     tokens: PINNED_UNICODE_TEXTS.map((text) => [...tokens(text)].sort(comparePy)),
   };
+}
+
+const TERM_FOLDING_TEXTS = [
+  "José travaille au Café Münster à Zürich. Her résumé is naïve.",
+  "安妮在阿克米公司工作。他们生产火箭。",
+  "アクメ社のロケット iPhone手机 2025年 회사에서 일한다",
+  "王\u{20001}\u{31350} 火 Đà Nẵng ǰ İstanbul Ёлка Ελλάδα",
+  "Мой дом, мои книги. Thé à la menthe.",
+];
+const TERM_FOLDING_QUERIES = [
+  "cafe",
+  "Café",
+  "jose",
+  "zurich",
+  "resume",
+  "naive",
+  "火箭",
+  "安妮",
+  "阿克米公司",
+  "Bob Cafe",
+  "thé",
+  "мои",
+  "мой",
+];
+const TERM_FOLDING_QUESTIONS = [
+  "Where does Ann Lee work in 2025?",
+  "Where did Ann Lee work on March 3rd, 2024?",
+  "Where does Ann Lee work in Zurich?",
+  "Who is José at Acme?",
+  "Where does June work?",
+  "Who founded Sun?",
+  "Did Ann Lee fly the Boeing 747?",
+  "Where was Ann Lee in June 2024?",
+  "Who founded Sun in 2024?",
+  "Does Ann Lee use Windows 95 and 98?",
+  "Did Ann Lee work on Apollo 11 in 1969?",
+  "Where was Ann Lee on the 3rd of March?",
+  "Where was Ann Lee in June of 2024?",
+];
+
+/**
+ * Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
+ *
+ * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }>): the tokens of each text, the hits of each query, and the answerability of each question.
+ */
+export async function termFolding(): Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }> {
+  const g = new SelfGraph(new KuzuStore(":memory:"));
+  try {
+    const none = { entities: [], relations: [] };
+    for (const [i, text] of TERM_FOLDING_TEXTS.entries())
+      await g.insert.text(text, { source_id: `t${i}`, facts: none });
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Bob Café" },
+        { type: "Person", name: "Ann Lee" },
+        { type: "Person", name: "José" },
+        { type: "Company", name: "Acme" },
+        { type: "Drink", name: "Thé" },
+      ],
+      relations: [{ from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    const hits = [];
+    for (const q of TERM_FOLDING_QUERIES) {
+      hits.push((await g.search(q)).hits.map((h) => [h.kind, h.id, h.score, h.matched]));
+    }
+    const answerable = [];
+    for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
+    answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    return {
+      tokens: TERM_FOLDING_TEXTS.map(tokenList),
+      hits,
+      answerable: toJsonable(answerable),
+    };
+  } finally {
+    await g.close();
+  }
 }
 
 const EXPORT_FACTS: Extraction = {

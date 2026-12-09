@@ -44,6 +44,7 @@ export function py(
     | "code_jvm"
     | "code_scala_csharp"
     | "pinned_unicode"
+    | "term_folding"
     | "kuzu_statements"
     | "kuzu_cut_update"
     | "kuzu_cut_delete"

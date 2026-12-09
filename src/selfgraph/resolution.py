@@ -61,7 +61,7 @@ from .models import (
     UnmergeResult,
 )
 from .protocols import LLMClient
-from .retrieval import _fold, _tokens
+from .retrieval import _fold, _name_tokens
 from .schema import Schema, _entity_index, _lineage, _require_mode, canonical_entity_type
 
 __all__ = [
@@ -168,7 +168,7 @@ def token_jaccard(a: str, b: str) -> float:
     @param b (str): the second text.
     @return (float): the overlap in [0, 1], 0 when either side has no tokens.
     """
-    ta, tb = _tokens(_ids._spell_symbols(a)), _tokens(_ids._spell_symbols(b))
+    ta, tb = _name_tokens(_ids._spell_symbols(a)), _name_tokens(_ids._spell_symbols(b))
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / len(ta | tb)
@@ -1031,7 +1031,7 @@ class _Offers:
         if pooled:
             self._pooled.add(ent.id)
         self._by_type.setdefault(tkey, []).append(ent.id)
-        for word in _tokens(_ids._spell_symbols(ent.name)):
+        for word in _name_tokens(_ids._spell_symbols(ent.name)):
             self._by_word.setdefault((tkey, word), set()).add(ent.id)
         counts = self._counts[ent.id] = Counter(_fold(ent.name.strip()))
         length = counts.total()
@@ -1055,7 +1055,7 @@ class _Offers:
             return set()
         if floor <= 0:
             return set(self._by_type.get(tkey, ()))
-        out = set().union(*(self._by_word.get((tkey, w), ()) for w in _tokens(_ids._spell_symbols(name))))
+        out = set().union(*(self._by_word.get((tkey, w), ()) for w in _name_tokens(_ids._spell_symbols(name))))
         counts = Counter(_fold(name.strip()))
         length = counts.total()
         if not length:

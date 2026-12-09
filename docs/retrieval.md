@@ -351,6 +351,10 @@ found.hits[0].id  # "function:billing.chargecard"
   scored by BM25 against the chunk text. A text in several versions is listed
   once. Its `id` is the chunk id, and `passage` holds `source_id`,
   `source_version`, and `text`.
+- Matching ignores letter case and accents on Latin letters, so `cafe` finds
+  `Café`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
+  Japanese, and Korean text is matched by overlapping character pairs, so `火箭`
+  finds a passage that holds it inside a longer run.
 - Matching is code aware: a query word with an inner case change also counts
   as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
   `chargeCard` as a substring. Passages and the `lexical` rerank split both

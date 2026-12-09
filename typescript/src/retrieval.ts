@@ -116,6 +116,26 @@ export const FILLER = new Set(
   ).split(" "),
 );
 
+const ACCENT = /([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+/gu;
+const CJK =
+  "\\u{1100}-\\u{11ff}\\u{3005}\\u{3007}\\u{3021}-\\u{3029}\\u{3038}-\\u{303b}\\u{3041}-\\u{30ff}\\u{3131}-\\u{318e}\\u{31f0}-\\u{31ff}" +
+  "\\u{3400}-\\u{4dbf}\\u{4e00}-\\u{9fff}\\u{ac00}-\\u{d7a3}\\u{f900}-\\u{faff}\\u{ff66}-\\u{ff9f}\\u{20000}-\\u{323af}";
+const CJK_PART = new RegExp(`([${CJK}]+)|[^${CJK}]+`, "gu");
+const YEAR = /^[12][0-9]{3}$/u;
+const ORDINAL = /^[0-9]{1,2}(?:st|nd|rd|th)$/u;
+const SHORT = /^[0-9]{1,2}$/u;
+const DATE_BRIDGE = new Set(["of", "the"]);
+const DATE_PARTNERS: Record<string, string[]> = {
+  name: ["ordinal", "number", "year"],
+  ordinal: ["name", "year"],
+  number: ["name", "ordinal"],
+};
+const DAY_NAME = new RegExp(
+  "^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?" +
+    "|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?" +
+    "|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)$",
+  "u",
+);
 const PAGE = 500;
 const MAX_POOL = 5000;
 const SEED_PAGE = 5000;
@@ -156,25 +176,81 @@ export function fold(text: string): string {
 }
 
 /**
- * Split text into casefolded Unicode letter and digit tokens in order, dropping stopwords.
+ * Fold text like fold and drop the accents U+0300 to U+036F on Latin letters, so cafe and café compare equal.
  *
- * @param text (string): the text to tokenize.
- * @return (string[]): the content tokens, repeats kept.
+ * @param text (string): the text to fold.
+ * @return (string): the NFC-normalized, casefolded text without accents on its Latin letters.
  */
-export function tokenList(text: string): string[] {
-  return wordRuns(fold(text).replace(CLITIC, (ending) => (ending.startsWith("n") ? ending : ""))).filter(
+function plain(text: string): string {
+  return normalizeText(fold(text).normalize("NFD").replace(ACCENT, "$1"));
+}
+
+/**
+ * Split folded text into its letter and digit runs in order, dropping stopwords and endings other than n't.
+ *
+ * @param folded (string): the folded text.
+ * @return (string[]): the content runs, repeats kept.
+ */
+function runs(folded: string): string[] {
+  return wordRuns(folded.replace(CLITIC, (ending) => (ending.startsWith("n") ? ending : ""))).filter(
     (t) => !STOPWORDS.has(t),
   );
 }
 
 /**
- * Split text into casefolded Unicode letter and digit tokens, dropping stopwords.
+ * Split folded text into content runs like runs, then drop their accents, so a stopword is judged as written.
+ *
+ * @param folded (string): the folded text.
+ * @return (string[]): the accent-free content runs, repeats kept.
+ */
+function plainRuns(folded: string): string[] {
+  return runs(folded).map((t) => (NON_ASCII.test(t) ? plain(t) : t));
+}
+
+/**
+ * Split a run so each stretch of CJK characters becomes its overlapping character pairs, a lone one kept whole.
+ *
+ * @param run (string): one content run.
+ * @return (string[]): the run's tokens, in order.
+ */
+function grams(run: string): string[] {
+  const out: string[] = [];
+  for (const m of run.matchAll(CJK_PART)) {
+    const chars = Array.from(m[0]);
+    if (m[1] === undefined || chars.length === 1) out.push(m[0]);
+    else for (let i = 0; i < chars.length - 1; i++) out.push(chars[i] + chars[i + 1]);
+  }
+  return out;
+}
+
+/**
+ * Split text into accent-free casefolded letter and digit tokens in order, CJK as character pairs, no stopwords.
+ *
+ * @param text (string): the text to tokenize.
+ * @return (string[]): the content tokens, repeats kept.
+ */
+export function tokenList(text: string): string[] {
+  return plainRuns(fold(text)).flatMap(grams);
+}
+
+/**
+ * Split text into search tokens like tokenList.
  *
  * @param text (string): the text to tokenize.
  * @return (Set<string>): the distinct content tokens.
  */
 export function tokens(text: string): Set<string> {
   return new Set(tokenList(text));
+}
+
+/**
+ * Split text into casefolded letter and digit runs, keeping accents and CJK runs whole, for name similarity.
+ *
+ * @param text (string): the text to tokenize.
+ * @return (Set<string>): the distinct content runs.
+ */
+export function nameTokens(text: string): Set<string> {
+  return new Set(runs(fold(text)));
 }
 
 /**
@@ -195,7 +271,7 @@ function stemSet(words: Iterable<string>): Set<string> {
  */
 function shortTokens(text: string): Set<string> {
   const out = new Set<string>();
-  for (const t of wordRuns(fold(text).replace(CLITIC, ""))) if (cpLen(t) === 1) out.add(t);
+  for (const t of wordRuns(plain(text).replace(CLITIC, ""))) if (cpLen(t) === 1) out.add(t);
   return out;
 }
 
@@ -226,8 +302,8 @@ type EntityDoc = [folded: string, tokens: string[]];
  * @return (EntityDoc): the folded searchable text and its content tokens, repeats kept.
  */
 function entityDoc(e: Entity): EntityDoc {
-  const folded = fold(entityText(e));
-  return [folded, tokenList(folded)];
+  const text = entityText(e);
+  return [plain(text), tokenList(text)];
 }
 
 type Kept = [candidates: Array<[Entity, EntityDoc]>, units: number];
@@ -260,7 +336,7 @@ function keepSeedCandidates(
     if (
       !doc[1].some((token) => queryStems.has(stem(token))) &&
       grepScore(queryTokens, doc[0]) === 0 &&
-      (exact.size === 0 || !exact.has(fold(entity.name)))
+      (exact.size === 0 || !exact.has(plain(entity.name)))
     )
       continue;
     units += doc[0].length + 16 * doc[1].length + SEED_ENTRY_UNITS + Math.ceil(cpLen(JSON.stringify(entity)) / 8);
@@ -446,14 +522,15 @@ function seedScores(
     let folded: string;
     let doc: string[];
     if (docs === null) {
-      folded = fold(entityText(entity));
-      doc = queryTokens.size ? tokenList(folded) : [];
+      const text = entityText(entity);
+      folded = plain(text);
+      doc = queryTokens.size ? tokenList(text) : [];
     } else {
       [folded, doc] = docs[i];
     }
     i += 1;
     const lexical = terms.size ? bm25(terms, idf, doc, avgdl) : 0;
-    const named = exact.size > 0 && exact.has(fold(entity.name)) ? 1 : 0;
+    const named = exact.size > 0 && exact.has(plain(entity.name)) ? 1 : 0;
     const score = lexical + GREP_WEIGHT * (grepScore(queryTokens, folded) + named);
     if (score > 0) scored.push([entity, score / naturalLog(Math.E + entity.source_count)]);
   }
@@ -2472,7 +2549,7 @@ export async function findPath(
 }
 
 /**
- * Split text into content tokens like tokenList, dropping possessive and contraction endings but "won't"/"can't".
+ * Split text into accent-free content runs, dropping possessive and contraction endings but "won't"/"can't".
  *
  * @param text (string): the question, name, or synonym.
  * @return (string[]): the content tokens, repeats kept.
@@ -2482,11 +2559,11 @@ function termWords(text: string): string[] {
   const words: string[] = [];
   let last = 0;
   for (const m of folded.matchAll(IRREGULAR)) {
-    words.push(...tokenList(folded.slice(last, m.index).replace(CLITIC, "")));
+    words.push(...plainRuns(folded.slice(last, m.index).replace(CLITIC, "")));
     words.push(m[0].replace(/[’ʼ]/g, "'"));
     last = m.index + m[0].length;
   }
-  return [...words, ...tokenList(folded.slice(last).replace(CLITIC, ""))];
+  return [...words, ...plainRuns(folded.slice(last).replace(CLITIC, ""))];
 }
 
 /**
@@ -2519,6 +2596,51 @@ function questionTerms(question: string, names: Iterable<string>): string[] {
 }
 
 /**
+ * Classify a folded word as a year, a month or weekday name, an ordinal, a short number, or none of them.
+ *
+ * @param word (string): the folded word.
+ * @return (string): "year", "name", "ordinal", "number", or "".
+ */
+function dateKind(word: string): string {
+  for (const [kind, pattern] of [
+    ["year", YEAR],
+    ["name", DAY_NAME],
+    ["ordinal", ORDINAL],
+    ["number", SHORT],
+  ] as const) {
+    if (pattern.test(word)) return kind;
+  }
+  return "";
+}
+
+/**
+ * Find the question words that read as a date: a year, or a day or month beside one, maybe across of or the.
+ *
+ * @param question (string): the question.
+ * @return (Set<string>): the date words.
+ */
+function dateWords(question: string): Set<string> {
+  const words = wordRuns(fold(question).replace(CLITIC, ""));
+  const kinds = words.map(dateKind);
+  const size = words.length;
+  const before: string[] = new Array(size).fill("");
+  const after: string[] = new Array(size).fill("");
+  for (let i = 1; i < size; i++) {
+    before[i] = DATE_BRIDGE.has(words[i - 1]) ? before[i - 1] : kinds[i - 1];
+    const j = size - 1 - i;
+    after[j] = DATE_BRIDGE.has(words[j + 1]) ? after[j + 1] : kinds[j + 1];
+  }
+  const dated = kinds.map(
+    (kind, i) =>
+      kind === "year" || (DATE_PARTNERS[kind] ?? []).some((partner) => partner === before[i] || partner === after[i]),
+  );
+  for (let i = 0; i < size; i++) {
+    dated[i] ||= kinds[i] === "name" && [i - 1, i + 1].some((j) => kinds[j] === "name" && dated[j] === true);
+  }
+  return new Set(words.filter((_, i) => dated[i]));
+}
+
+/**
  * Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long enough and substring is set, as a substring.
  *
  * @param words (string[]): the term's content tokens.
@@ -2527,8 +2649,8 @@ function questionTerms(question: string, names: Iterable<string>): string[] {
  * @return (boolean): true when the text covers the term.
  */
 function covers(words: string[], text: string, substring = true): boolean {
-  const folded = fold(text);
-  const stems = new Set([...tokens(text)].map(stem));
+  const folded = plain(text);
+  const stems = new Set(plainRuns(fold(text)).map(stem));
   return words.every((t) => stems.has(stem(t)) || (substring && grepScore(new Set([t]), folded) > 0));
 }
 
@@ -2618,6 +2740,7 @@ export function answerability(
       ...entities.flatMap((e) => [e.name, ...e.aliases]),
       ...Object.values(found).flatMap((named) => [...named.keys()]),
     ]);
+  const dates = explicit ? new Set<string>() : dateWords(question);
   const held = groundedTerms(
     schema,
     entities.map((e) => e.type),
@@ -2636,14 +2759,14 @@ export function answerability(
   const matches = new Map<string, readonly [string[], boolean, string[]]>();
   const linked = new Map<string, Set<string>>();
   for (const term of asked) {
-    const folded = pyStrip(fold(term));
-    const runs = wordRuns(folded);
-    const words = runs.filter((t) => !STOPWORDS.has(t));
+    const folded = pyStrip(plain(term));
+    const runs = wordRuns(fold(term));
+    const words = runs.filter((t) => !explicit || !STOPWORDS.has(t)).map(plain);
     const exact = explicit && (cpLen(folded) === 1 || (runs.length > 0 && !words.length));
     let matched: string[];
     if (exact) {
       matched = entities
-        .filter((e) => [e.name, ...e.aliases].some((n) => pyStrip(fold(n)) === folded))
+        .filter((e) => [e.name, ...e.aliases].some((n) => pyStrip(plain(n)) === folded))
         .map((e) => e.id);
     } else {
       matched = words.length
@@ -2703,6 +2826,7 @@ export function answerability(
         certified = declared.some(([, c]) => c);
       }
     }
+    if (status === "missing" && dates.has(term)) continue;
     coverage.push({ term, status, matches: [...new Set(matched)].sort(comparePy).slice(0, MAX_MATCHES), certified });
   }
   const named = [...linked.keys()];

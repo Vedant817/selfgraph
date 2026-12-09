@@ -30,6 +30,7 @@ import {
   storedSchemaBytes,
   supersede,
   syncGlobs,
+  termFolding,
   tokenChunks,
   unmerge,
 } from "./conformance/ts_side.js";
@@ -276,6 +277,34 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     expect(pinned.entity_ids.slice(0, 4)).toEqual(["person:王", "company:王", "person:王", "company:王"]);
     expect(pinned).toEqual(py("pinned_unicode", "-", "-"));
   });
+
+  it.skipIf(!live.get("kuzu"))(
+    "folds accents, pairs CJK characters, and skips dates in questions the same way in both languages",
+    async () => {
+      const result = await termFolding();
+      expect(result.tokens[1]).toContain("火箭");
+      expect(result.hits[0]!.map((hit) => hit[0])).toEqual(["entity", "passage"]);
+      expect(result.hits[10]!.map((hit) => hit[1])).toEqual(["drink:thé", expect.any(String)]);
+      expect(result.tokens[4]).toEqual(["мой", "дом", "мои", "книги", "the", "a", "la", "menthe"]);
+      expect((result.answerable as Array<{ missing: string[] }>).map((r) => r.missing)).toEqual([
+        [],
+        [],
+        ["zurich"],
+        [],
+        ["june"],
+        ["founded", "sun"],
+        ["fly", "boeing", "747"],
+        [],
+        ["founded", "sun"],
+        ["use", "windows", "95", "98"],
+        ["apollo", "11"],
+        [],
+        [],
+        ["2025"],
+      ]);
+      expect(result).toEqual(py("term_folding", "-", "-"));
+    },
+  );
 
   it("gives every error code the same CLI exit code in both languages", () => {
     expect(exitCodes()).toEqual(py("exit_codes", "-", "-"));

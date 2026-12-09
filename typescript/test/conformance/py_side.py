@@ -94,7 +94,7 @@ from selfgraph.models import (
     validation_error,
 )
 from selfgraph.resources._common import encode_cursor
-from selfgraph.retrieval import _tokens
+from selfgraph.retrieval import _token_list, _tokens
 from selfgraph.runtime import (
     SYNC_GLOBS,
     TOOL_PROFILES,
@@ -1743,6 +1743,65 @@ def pinned_unicode():
         "relation_types": [ids.normalize_rel_type(text) for text in PINNED_UNICODE_TEXTS],
         "lowered": [lower(text) for text in PINNED_UNICODE_TEXTS],
         "tokens": [sorted(_tokens(text)) for text in PINNED_UNICODE_TEXTS],
+    }
+
+
+TERM_FOLDING_TEXTS = [
+    "José travaille au Café Münster à Zürich. Her résumé is naïve.",
+    "安妮在阿克米公司工作。他们生产火箭。",
+    "アクメ社のロケット iPhone手机 2025年 회사에서 일한다",
+    "王\U00020001\U00031350 火 Đà Nẵng ǰ İstanbul Ёлка Ελλάδα",
+    "Мой дом, мои книги. Thé à la menthe.",
+]
+TERM_FOLDING_QUERIES = [
+    *("cafe", "Café", "jose", "zurich", "resume", "naive", "火箭", "安妮", "阿克米公司", "Bob Cafe"),
+    *("thé", "мои", "мой"),
+]
+TERM_FOLDING_QUESTIONS = [
+    "Where does Ann Lee work in 2025?",
+    "Where did Ann Lee work on March 3rd, 2024?",
+    "Where does Ann Lee work in Zurich?",
+    "Who is José at Acme?",
+    "Where does June work?",
+    "Who founded Sun?",
+    "Did Ann Lee fly the Boeing 747?",
+    "Where was Ann Lee in June 2024?",
+    "Who founded Sun in 2024?",
+    "Does Ann Lee use Windows 95 and 98?",
+    "Did Ann Lee work on Apollo 11 in 1969?",
+    "Where was Ann Lee on the 3rd of March?",
+    "Where was Ann Lee in June of 2024?",
+]
+
+
+async def term_folding():
+    """Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
+
+    @return (dict): the tokens of each text, the hits of each query, and the answerability of each question.
+    """
+    async with SelfGraph(KuzuStore(":memory:")) as g:
+        none = {"entities": [], "relations": []}
+        for i, text in enumerate(TERM_FOLDING_TEXTS):
+            await g.insert.text(text, source_id=f"t{i}", facts=none)
+        await g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Person", "name": "Bob Café"},
+                    {"type": "Person", "name": "Ann Lee"},
+                    {"type": "Person", "name": "José"},
+                    {"type": "Company", "name": "Acme"},
+                    {"type": "Drink", "name": "Thé"},
+                ],
+                "relations": [{"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:acme"}],
+            }
+        )
+        hits = [(await g.search(q)).hits for q in TERM_FOLDING_QUERIES]
+        answerable = [await g.check_answerable(q) for q in TERM_FOLDING_QUESTIONS]
+        answerable.append(await g.check_answerable("x", terms=["Ann Lee", "2025"]))
+    return {
+        "tokens": [_token_list(text) for text in TERM_FOLDING_TEXTS],
+        "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
+        "answerable": to_jsonable(answerable),
     }
 
 
@@ -6237,6 +6296,9 @@ async def main():
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "term_folding":
+        json.dump(await term_folding(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "kuzu_isolation":
         from selfgraph import KuzuStore, ValidationError

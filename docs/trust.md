@@ -64,8 +64,18 @@ one term, and every other word is its own term.
 Stopwords and filler such as "where", "tell", and "me" are dropped, and so are the
 possessive and contraction endings `'s`, `n't`, `'ll`, `'re`, `'ve`, `'d`, and `'m`, in the
 question and in names and synonyms alike, so "Ann's" is the term `ann` and "Ann's Bakery"
-is one term; "won't" and "can't" stay whole. An agent can
-pass its own `terms` instead.
+is one term; "won't" and "can't" stay whole. Accents on Latin letters are dropped
+after stopwords, so `jose` matches `José` and `thé` stays a term. A date word that
+matches nothing is left out of `terms` and `missing`: a year from 1000 to 2999;
+an English month or weekday name or an ordinal such as `3rd` next to a year;
+and a month or weekday name next to an ordinal or a one or two digit number, or
+the other way round. In both cases `of` or `the` may sit between them. So "in
+2025", "in June 2024", "June of 2024", "on March 3rd, 2024" and "the 3rd of
+March" are left out, while "Where does June work?" still reports `june`, "Sun in 2024" keeps
+`sun`, and "Boeing 747", "Windows 95 and 98" and "Apollo 11 in 1969" keep their
+numbers. Numeric dates written with `-` or `/` (such as `2024-03-03`), quarter
+names such as `Q3`, and lists of days joined by "and" are not recognised as
+dates. An agent can pass its own `terms` instead, and each one is checked.
 
 Each term is matched, in order, against entity names and aliases, then entity
 types, then [definitions](ontology.md#terms), then relation types, then property
