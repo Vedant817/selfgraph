@@ -3019,6 +3019,33 @@ async def repeated_id_replays(graph):
     return runs
 
 
+async def rows_folded(graph):
+    """Insert rows of one call that share an id, and report the rows_folded warnings of each case.
+
+    @param graph (SelfGraph): the graph whose store hosts the isolated case.
+    @return (dict): the warning codes and messages, by case.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_rows_folded")
+    ann, pasta = {"type": "Person", "name": "Ann"}, {"type": "Food", "name": "Pasta"}
+    rel = {"from_entity": "person:ann", "type": "LIKES", "to_entity": "food:pasta"}
+    rid = ids.relation_id("person:ann", "LIKES", "food:pasta")
+    cases = {
+        "bool_int": {"entities": [{**ann, "properties": {"x": True}}, {**ann, "properties": {"x": 1}}]},
+        "nested": {"entities": [{**ann, "properties": {"x": [True]}}, {**ann, "properties": {"x": [1]}}]},
+        "evidence_only": {
+            "entities": [ann, pasta],
+            "relations": [{**rel, "evidence": [{"source_id": f"doc-{n}", "quote": f"q {n}"}]} for n in range(2)],
+        },
+        "explicit_id": {
+            "entities": [{**ann, "id": "person:ann"}, ann, pasta],
+            "relations": [{**rel, "id": rid}, rel],
+        },
+    }
+    return {
+        case: [[w.code, w.message] for w in (await g.insert.facts(facts)).warnings] for case, facts in cases.items()
+    }
+
+
 async def canonical_fact_ids(graph):
     """Read inserted facts through helpers given noncanonical entity references.
 
@@ -3954,6 +3981,7 @@ async def write(graph):
     }
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
+    out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
     out["passage_seeds"] = await passage_seeds(graph)

@@ -486,7 +486,7 @@ function suite(spec: StoreSpec): void {
       { type: "Company", name: "Acme Inc" },
     ];
     const result = await g.insert.facts({ entities: variants, relations: [annAt("acme"), annAt("acme")] });
-    expect(result.warnings).toEqual([]);
+    expect(result.warnings.map((w) => w.code)).toEqual(["rows_folded"]);
     expect(new Set(result.relations.map((r) => r.id))).toEqual(new Set([ACME]));
     const schema: Schema = { ...SPEC, entities: [...SPEC.entities!, { name: "Manager", parent: "Person" }] };
     const rels = [annAt("acme"), { ...annAt("globex"), from_entity: "manager:ann" }];

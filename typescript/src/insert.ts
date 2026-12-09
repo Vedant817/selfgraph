@@ -332,7 +332,7 @@ export class Insert {
       }
       const maxCount = mode === "strict" && conflicts !== "off";
       const checked = await enforceSchema(tx, ns, resolved, activeSchema, mode, true, maxCount, null, true);
-      const found: InsertWarning[] = [];
+      const found = extracted ? [] : ops.foldedWarnings(canonical);
       if (mode === "strict" && conflicts === "warn")
         await ops.requireMaxCount(tx, ns, caps, resolved.relations, source.default_event_time, createdAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);

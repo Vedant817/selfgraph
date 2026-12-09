@@ -709,7 +709,7 @@ def test_insert_checks_merged_properties_and_treats_none_as_missing_for_required
             }
         )
     )
-    assert seeded.warnings == []
+    assert [w.code for w in seeded.warnings] == ["rows_folded"]
 
     extended = run(
         strict.insert.facts(
@@ -785,7 +785,7 @@ def test_insert_checks_merged_properties_and_treats_none_as_missing_for_required
             }
         )
     )
-    assert folded_rel.warnings == []
+    assert [w.code for w in folded_rel.warnings] == ["rows_folded"]
     assert folded_rel.relations[0].properties == {"role": "mentor", "since": 2021}
 
     resolved_res = run(

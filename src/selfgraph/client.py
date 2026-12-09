@@ -1390,7 +1390,7 @@ class SelfGraph:
                     resolution = trim_resolution(resolution, resolved)
             max_count = mode == "strict" and conflicts != "off"
             checked = await enforce_schema(tx, ns, resolved, active_schema, mode, max_count=max_count, upsert=True)
-            found: list[InsertWarning] = []
+            found = [] if extracted else _ops.folded_warnings(canonical)
             if mode == "strict" and conflicts == "warn":
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, default_event_time, created_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
