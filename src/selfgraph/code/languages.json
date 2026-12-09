@@ -210,7 +210,8 @@
         "struct_declaration": "struct",
         "interface_declaration": "interface",
         "enum_declaration": "enum",
-        "namespace_declaration": "namespace"
+        "namespace_declaration": "namespace",
+        "file_scoped_namespace_declaration": {"kind": "namespace", "rest": true}
       },
       "calls": {"invocation_expression": null, "object_creation_expression": {"field": "type"}},
       "arguments": {"lists": ["argument_list"], "lambdas": []},

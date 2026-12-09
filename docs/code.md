@@ -39,7 +39,7 @@ namespace.
 |--------|---------|---------|
 | `roots` | | One directory, or up to eight that form one graph. With several, each path starts with its root's directory name, so the roots need different names and must not overlap. |
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
-| `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`. Files of other languages are skipped as `not_selected`. |
+| `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
 | `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language or grammar. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
@@ -101,7 +101,7 @@ to check. Git output and URLs are omitted from errors.
 | Rust | `rust` | `.rs` | functions (methods inside `impl`, named by its type), structs, unions, enums, traits, type aliases, modules | `use` | calls |
 | C | `c` | `.c` `.h` | function definitions, structs, unions, enums with a body, typedefs | `#include` | calls |
 | C++ | `cpp` | `.cc` `.cpp` `.cxx` `.hpp` `.hh` `.hxx` `.cu` `.cuh` | as C, plus classes, namespaces, and `Type::method` definitions | `#include` | calls |
-| C# | `c_sharp` | `.cs` | classes, records, structs, interfaces, enums, namespaces, methods, constructors | `using` | calls, `new` |
+| C# | `c_sharp` | `.cs` | classes, records, structs, interfaces, enums, namespaces (block and file-scoped), methods, constructors | `using` | calls, `new` |
 | Kotlin | `kotlin` | `.kt` `.kts` | classes, interfaces, objects, type aliases, functions (extension functions are named by receiver type) | `import` | calls |
 | Ruby | `ruby` | `.rb` `.rake` | modules, classes, methods, singleton methods | `require`, `require_relative` | calls |
 | PHP | `php` | `.php` `.phtml` | namespaces, classes, interfaces, traits, enums, functions, methods | `use` | function, method, and static calls, `new` |
@@ -318,7 +318,7 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Language | Routes | Method |
 |----------|--------|--------|
 | Python | `@<router>.get`, `.post`, `.put`, `.patch`, `.delete`, or `.route` on a function, such as `@app.get("/items/{id}")` | the decorator name; `route` reads `methods=[...]` and is `GET` without it |
-| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete` | the method name |
+| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()` | the method name |
 | Java | `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, `@RequestMapping` on a method, after the class's `@RequestMapping` path | the annotation; `@RequestMapping` reads `method = RequestMethod.X` |
 | Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
 
@@ -613,7 +613,7 @@ load. The resolver reads these captures:
 | `@local.scope` | A node that opens a scope. |
 | `@local.definition` | A name bound in the innermost scope, with `@local.type` for its declared type, `@local.elems` for the element type of a variadic parameter, and `@local.value` for the expression it holds. `.field` binds an attribute of the enclosing class, `.loop` an element of `@local.value`, `.enter` what a context manager yields. |
 | `@local.bound` | A generic type parameter, with `@local.type` for a trait that bounds it. |
-| `@local.package` | The package or file-scoped namespace a file declares. |
+| `@local.package` | The package a file declares. |
 | `@local.params` | A function's parameter list, with the function as `@local.owner`. |
 | `@import.module` | An import's module, with `@import.prefix` for the path a nested import list sits under, `@import.name` for the member it imports, `@local.definition.import` or `@import.default` for the local name, `@import.star` for a wildcard, `@import.global` for a C# `global using`, and `@import.reexport` on a statement that re-exports. `@import.path` stands for `@import.module` when the path is the node's repeated `path` children. |
 | `@local.base` | A base type of the enclosing class, or of `@local.owner`. The grammars' own `@reference.class`, `@reference.implementation`, and `@reference.interface` captures on nodes that are not calls count too. |

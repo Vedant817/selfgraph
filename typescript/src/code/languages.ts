@@ -27,6 +27,7 @@ export type DeclarationSpec =
       name_types?: string[];
       head?: HeadRule;
       prefix?: string;
+      rest?: boolean;
     };
 
 export interface CallSpec {

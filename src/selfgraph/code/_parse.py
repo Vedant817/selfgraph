@@ -120,14 +120,17 @@ class _Text:
         """
         return self.data[node.start_byte : node.end_byte].decode("utf-8")
 
-    def span(self, node: Any) -> Span:
-        """Where a syntax node sits, in characters and 1-based lines and columns.
+    def span(self, node: Any, last: Any = None) -> Span:
+        """Where a syntax node sits, or the run from it to the end of another, in characters and 1-based lines and
+        columns.
 
         @param node (Any): the node.
+        @param last (Any): the node the span ends with, None for the node itself.
         @return (Span): its span.
         """
-        start, end = self.offset(node.start_byte), self.offset(node.end_byte)
-        row, end_row = node.start_point[0], node.end_point[0]
+        last = node if last is None else last
+        start, end = self.offset(node.start_byte), self.offset(last.end_byte)
+        row, end_row = node.start_point[0], last.end_point[0]
         return Span(
             start=start,
             end=end,
@@ -629,21 +632,26 @@ def _routes(
     owners: list[dict[str, Any]],
     text: _Text,
     decls: dict[tuple[int, int], int],
+    receivers: set[str],
 ) -> list[Route]:
     """Turn the route captures of a file into routes, one per method, skipping any whose path or methods are not
-    literal.
+    literal or whose receiver is not a known app or router.
 
     @param language (str): the language id.
     @param found (dict[int, dict[str, Any]]): the route captures, by the start of their verb.
     @param owners (list[dict[str, Any]]): the captures of the classes whose mapping prefixes the routes inside them.
     @param text (_Text): the file text.
     @param decls (dict[tuple[int, int], int]): the declarations, by span.
+    @param receivers (set[str]): the names the file binds to an app or router.
     @return (list[Route]): the routes, in document order.
     """
     out: list[Route] = []
     for _, caps in sorted(found.items()):
         handler = caps.get("route.handler")
+        receiver = caps.get("route.receiver")
         if handler is None:
+            continue
+        if "route.named" not in caps and receiver is not None and text.node(receiver) not in receivers:
             continue
         path = _literal(text.node(caps["route.path"])) if "route.path" in caps else ""
         verb = _HTTP["verbs"][text.node(caps["route.verb"])]
@@ -822,6 +830,7 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
     routes: dict[int, dict[str, Any]] = {}
     owners: dict[int, dict[str, Any]] = {}
     requests: dict[int, dict[str, Any]] = {}
+    apps: list[tuple[str, str]] = []
     for _, caps in tree_sitter.QueryCursor(query).matches(root):
 
         def one(name: str, caps: dict[str, list[Any]] = caps) -> Any:
@@ -837,6 +846,10 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
         for node in caps.get("local.scope", []):
             span = text.span(node)
             scopes.add((span.start, span.end))
+        app = one("route.app")
+        if app is not None:
+            apps.append((text.node(app), text.node(one("route.factory"))))
+            continue
         anchor = one("route.owner") or one("route.verb")
         if anchor is not None:
             bucket = owners if "route.owner" in caps else routes
@@ -955,7 +968,13 @@ def _resolution(language: str, t: dict[str, Any], root: Any, text: _Text, model:
             if node is not None:
                 out.append(Binding(key[7:], text.node(node), "", text.span(node)))
     model.scopes = sorted(scopes)
-    model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls)
+    express = {
+        b.name or b.value.partition("#")[2]
+        for b in out
+        if b.kind == "import" and b.value.partition("#")[0] == "express"
+    }
+    receivers = {name for name, factory in apps if factory in express}
+    model.routes = _routes(language, routes, [owners[k] for k in sorted(owners)], text, decls, receivers)
     model.requests = _requests(requests, text)
     model.bindings = sorted([*model.bindings, *out], key=lambda b: (b.span.start, b.span.end, b.kind, b.name, b.value))
 
@@ -1154,6 +1173,8 @@ def parse_file(source: SourceFile) -> FileModel:
             elif name:
                 if kind == "function" and (owner_type or (owner is not None and owner.kind in _METHOD_OWNERS)):
                     kind = "method"
+                spec = t["declarations"].get(node.type)
+                last = node.parent if isinstance(spec, dict) and spec.get("rest") and node.parent else node
                 body = text.node(node)
                 model.declarations.append(
                     Declaration(
@@ -1162,7 +1183,7 @@ def parse_file(source: SourceFile) -> FileModel:
                         qualified=prefix + "." + name if prefix else name,
                         parent=parent,
                         owner_type=owner_type,
-                        span=text.span(node),
+                        span=text.span(node, last),
                         signature=body.split("\n", 1)[0].rstrip()[: _LIMITS["signature"]],
                         excerpt=body[: _LIMITS["declaration"]],
                     )
@@ -1171,7 +1192,7 @@ def parse_file(source: SourceFile) -> FileModel:
                     mapping = _table(node, text, model)
                     if mapping is not None:
                         model.bindings.append(mapping)
-                stack.append((len(model.declarations) - 1, node.end_byte))
+                stack.append((len(model.declarations) - 1, last.end_byte))
                 continue
         if declared is not None and "elixir" in t:
             continue
