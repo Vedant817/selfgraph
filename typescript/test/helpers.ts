@@ -45,7 +45,7 @@ export function tempDir(prefix: string): string {
 const HOLD_LOCK = `
 const mod = await import("kuzu");
 const kuzu = mod.default ?? mod;
-const db = new kuzu.Database(process.env.KUZU_HOLD);
+const db = new kuzu.Database(process.env.KUZU_HOLD, 0, true, process.env.KUZU_HOLD_READ_ONLY === "1");
 await new kuzu.Connection(db).init();
 console.log("ready");
 setInterval(() => {}, 1000);
@@ -55,12 +55,13 @@ setInterval(() => {}, 1000);
  * Hold a Kuzu database open in another process, so a second open of the path fails on the file lock.
  *
  * @param path (string): the database path.
+ * @param readOnly (boolean): hold it read-only, which lets other processes open it read-only too.
  * @return (Promise<() => Promise<void>>): ends the process and so frees the lock.
  */
-export async function holdKuzuLock(path: string): Promise<() => Promise<void>> {
+export async function holdKuzuLock(path: string, readOnly = false): Promise<() => Promise<void>> {
   const child = spawn(process.execPath, ["--input-type=module", "-e", HOLD_LOCK], {
     cwd: fileURLToPath(new URL("..", import.meta.url)),
-    env: { ...process.env, KUZU_HOLD: path },
+    env: { ...process.env, KUZU_HOLD: path, KUZU_HOLD_READ_ONLY: readOnly ? "1" : "0" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   await new Promise<void>((resolve, reject) => {

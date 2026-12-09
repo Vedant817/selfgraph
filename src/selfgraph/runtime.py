@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -538,15 +539,36 @@ def _falkor_store(uri: str, settings: GraphSettings) -> GraphStore:
     )
 
 
+def _default_kuzu_path() -> str:
+    """The default Kuzu file: one per project, the nearest folder up to home holding .git, else this folder.
+
+    @return (str): ~/.selfgraph/projects/<folder name>-<hash of its path>.kuzu, or ~/.selfgraph/default.kuzu when
+        the project is the home folder or the filesystem root.
+    """
+    home = os.path.expanduser("~")
+    top = os.path.realpath(home)
+    root = here = os.path.realpath(os.getcwd())
+    while not os.path.exists(os.path.join(root, ".git")) and root != top and os.path.dirname(root) != root:
+        root = os.path.dirname(root)
+    if not os.path.exists(os.path.join(root, ".git")):
+        root = here
+    if root == top or os.path.dirname(root) == root:
+        return os.path.join(home, ".selfgraph", "default.kuzu")
+    digest = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    return os.path.join(home, ".selfgraph", "projects", f"{os.path.basename(root)}-{digest}.kuzu")
+
+
 def _build_store(settings: GraphSettings) -> GraphStore:
     kind = store_kind(settings)
     for key in ignored_settings(settings):
         _log.warning("%s is ignored by store %s", key, kind)
     if kind == "kuzu":
-        from .stores.kuzu import KuzuStore
+        from .stores.kuzu import KuzuStore, _open_here
 
-        path = settings.uri or os.path.join(os.path.expanduser("~"), ".selfgraph", "default.kuzu")
+        path = os.path.expanduser(settings.uri or _default_kuzu_path())
         try:
+            if _switch(settings.read_only) and os.path.exists(path) and not _open_here(path):
+                return KuzuStore(path, read_only=True)
             return KuzuStore(path)
         except StoreError as exc:
             if settings.store or exc.code != "missing_package":

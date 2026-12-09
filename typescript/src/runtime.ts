@@ -1,6 +1,7 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
 import { checkedSource, remoteName } from "./code/remote.js";
 import {
@@ -60,7 +61,7 @@ import { parseAuth } from "./stores/bolt.js";
 import { CypherStore, Neo4jStore } from "./stores/cypher.js";
 import { FalkorDBStore } from "./stores/falkordb.js";
 import { HydraDBStore } from "./stores/hydradb.js";
-import { KuzuStore } from "./stores/kuzu.js";
+import { databasePath, KuzuStore, openHere } from "./stores/kuzu.js";
 import { PgHydraDBStore } from "./stores/pgHydradb.js";
 import { clamp, type Level, PRESETS, requireLevel } from "./tiers.js";
 import { checkOptions, isUnstorable, MAX_JSON_DEPTH, requireCleanJson, requireNamespace } from "./validate.js";
@@ -786,7 +787,23 @@ function requireStoreUri(kind: string, uri: string | null): void {
 }
 
 /**
- * Construct the store the settings name without connecting; unnamed, a URI means HydraDB and no URI an embedded Kuzu file under ~/.selfgraph.
+ * The default Kuzu file: one per project, the nearest folder up to home holding .git, else this folder.
+ *
+ * @return (string): ~/.selfgraph/projects/<folder name>-<hash of its path>.kuzu, or ~/.selfgraph/default.kuzu when the project is the home folder or the filesystem root.
+ */
+function defaultKuzuPath(): string {
+  const top = existsSync(homedir()) ? realPath(homedir()) : resolve(homedir());
+  const here = realPath(process.cwd());
+  let root = here;
+  while (!existsSync(join(root, ".git")) && root !== top && dirname(root) !== root) root = dirname(root);
+  if (!existsSync(join(root, ".git"))) root = here;
+  if (root === top || dirname(root) === root) return join(homedir(), ".selfgraph", "default.kuzu");
+  const digest = createHash("sha256").update(root).digest("hex").slice(0, 12);
+  return join(homedir(), ".selfgraph", "projects", `${basename(root)}-${digest}.kuzu`);
+}
+
+/**
+ * Construct the store the settings name without connecting; unnamed, a URI means HydraDB and no URI an embedded Kuzu file for this project under ~/.selfgraph.
  *
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (GraphStore): the store.
@@ -795,7 +812,10 @@ export function buildStore(settings: GraphSettings): GraphStore {
   const kind = storeKind(settings);
   for (const key of ignoredSettings(settings)) log(`${key} is ignored by store ${kind}`);
   if (kind === "kuzu") {
-    return new KuzuStore(settings.uri || join(homedir(), ".selfgraph", "default.kuzu"));
+    const path = settings.uri || defaultKuzuPath();
+    return switchSetting(settings.read_only) && existsSync(databasePath(path)) && !openHere(path)
+      ? new KuzuStore(path, { read_only: true })
+      : new KuzuStore(path);
   }
   const server = SERVER_STORES[kind];
   if (server === undefined) throw unknownStore(settings);

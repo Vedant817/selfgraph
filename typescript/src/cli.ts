@@ -1279,7 +1279,10 @@ export function buildParser(): Command<[], GlobalOptions> {
         .choices(STORES)
         .argParser(choiceArg("--store", STORES)),
     )
-    .option("--uri <uri>", "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu")
+    .option(
+      "--uri <uri>",
+      "Bolt URI for neo4j/cypher/hydradb, host:port for falkordb, file path for kuzu (default: one per project under ~/.selfgraph/projects)",
+    )
     .option(
       "--auth <auth>",
       "'user:password', or a bare token (user neo4j); falkordb takes 'user:password' or a bare password for the default user; ignored by kuzu",

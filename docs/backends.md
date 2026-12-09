@@ -137,9 +137,12 @@ cluster-only option that a standalone server rejects.
   process holding many can run out of address space. Pass `max_db_size` (a
   positive integer of bytes), as in `KuzuStore("graph.kuzu", max_db_size=1 << 30)`,
   or close each graph when done.
-- Kuzu allows one process per database. While an MCP server or script holds the
-  file, another process fails with a lock error. Route access through one
-  long-lived process, or use a server backend.
+- Kuzu allows one process to write a database, or several to read it. A store
+  opened without `read_only` on a file another process holds opens it
+  read-only instead, and its writes raise `read_only_store`. That works only
+  while every holder reads: a process holding the file read-write blocks every
+  other open with `store_locked`. Route writes through one long-lived process,
+  or use a server backend.
 
 ## From settings
 
@@ -158,11 +161,21 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 
 | Setting | Rules |
 |---------|-------|
-| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), or `kuzu`. Unset: embedded Kuzu at `~/.selfgraph/default.kuzu` when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
+| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), or `kuzu`. Unset: embedded Kuzu at the project's default file (below) when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
 | `uri` | Kuzu: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
+
+The default Kuzu file belongs to the project: the working directory, or the
+nearest folder above it up to the home folder, that holds `.git`, else the
+working directory. It is
+`~/.selfgraph/projects/<folder name>-<first 12 hex digits of the SHA-256 of its
+real path>.kuzu`, the same in both SDKs, so the CLI and an MCP server started in
+one project share a graph and separate projects never do. In the home folder or
+the filesystem root it is `~/.selfgraph/default.kuzu`. With `read_only` set (the
+MCP read-only mode), an existing Kuzu file opens read-only, so it never blocks
+other readers.
 
 A FalkorDB `uri` is `host:port`, or a `redis://`, `rediss://`, `falkor://`, or
 `falkors://` URL such as `redis://user:password@host:port`. `rediss://` and
@@ -349,6 +362,7 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | Nothing speaks Bolt at the URI | `could not connect to <uri>: ...`, after at most 10 s |
 | `store="neo4j"` or `cypher` pointed at a HydraDB server | the parse error from `initialize`, ending `if this is a HydraDB server use store 'hydradb'` |
 | Another process has the Kuzu database open | the Kuzu lock error, ending `Kuzu allows one process at a time` |
+| A write to a Kuzu database opened read-only | `Kuzu query failed: this Kuzu database is open read-only and refuses writes` (code `read_only_store`) |
 | Kuzu cannot reserve memory for another database | the Kuzu mmap error, ending `pass a smaller max_db_size` |
 | A kuzu package older than 0.11.3 | `KuzuStore needs kuzu 0.11.3 or later, found <version>; pip install "kuzu>=0.11.3"` (code `outdated_package`; TypeScript ends `npm install kuzu@^0.11.3`) |
 | A second `KuzuStore` on an open path with other options | `KuzuStore('<path>') is already open with different options: <option> <open> vs <new>` (`ValidationError`) |
