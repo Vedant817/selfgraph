@@ -16,6 +16,7 @@ from ._serde import (
     L_MERGE_ENTRY,
     L_PROFILE,
     L_SOURCE,
+    L_SOURCE_VERSION,
     L_TRACE,
     R_CONSIDERED,
     _dumps,
@@ -976,7 +977,8 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     @param ns (str): namespace.
     @param schema (Schema | None): the schema to check types against, or None.
     @return (tuple[dict[str, Any], list[LintIssue]]): the counts of entities, current relations, current
-        preferences, decisions, and sources, entities and current relations by type, and the lint issues.
+        preferences, decisions, and sources with a version not replaced, entities and current relations by type, and the
+        lint issues.
     """
     entities = await scan_entities(runner, ns)
     relations = await scan_relations(runner, ns)
@@ -985,13 +987,15 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     )
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
+    versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
+    live = {row["source_id"] for row in versions if row.get("replaced_by") is None}
     evidence = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, order_by="id"))
     counts = {
         "entities": len(entities),
         "relations": len(relations),
         "preferences": len(preferences),
         "decisions": len(decisions),
-        "sources": len(sources),
+        "sources": sum(row["source_id"] in live for row in sources),
         "entity_types": _by_type(entities),
         "relation_types": _by_type(relations),
     }

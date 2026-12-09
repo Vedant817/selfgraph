@@ -21,6 +21,7 @@ import {
   L_MERGE_ENTRY,
   L_PROFILE,
   L_SOURCE,
+  L_SOURCE_VERSION,
   L_TRACE,
   preferenceStanceOf,
   R_CONSIDERED,
@@ -1112,7 +1113,7 @@ function byType(items: Array<{ type: string }>): Record<string, number> {
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param schema (ParsedSchema | null): the schema to check types against, or null.
- * @return ([ReadinessCounts, LintIssue[]]): the counts of entities, current relations, current preferences, decisions, and sources, entities and current relations by type, and the lint issues.
+ * @return ([ReadinessCounts, LintIssue[]]): the counts of entities, current relations, current preferences, decisions, and sources with a version not replaced, entities and current relations by type, and the lint issues.
  */
 export async function inspect(
   runner: GraphPrimitives,
@@ -1124,13 +1125,15 @@ export async function inspect(
   const preferences = await ops.scan((skip, limit) => ops.listPreferences(runner, ns, { skip, limit }));
   const decisions = await ops.scan((skip, limit) => ops.listTraces(runner, ns, { skip, limit }));
   const sources = await ops.scan(ops.nodeListing(runner, ns, L_SOURCE, {}));
+  const versions = await ops.scan(ops.nodeListing(runner, ns, L_SOURCE_VERSION, {}));
+  const live = new Set(versions.filter((row) => (row.replaced_by ?? null) === null).map((row) => row.source_id));
   const evidence = await ops.scan(ops.nodeListing(runner, ns, L_EVIDENCE, {}));
   const counts = {
     entities: entities.length,
     relations: relations.length,
     preferences: preferences.length,
     decisions: decisions.length,
-    sources: sources.length,
+    sources: sources.filter((row) => live.has(row.source_id)).length,
     entity_types: byType(entities),
     relation_types: byType(relations),
   };

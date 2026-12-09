@@ -769,6 +769,54 @@ async def _nodes_by_id(runner: Any, ns: str, label: str, ids: list[str]) -> dict
     return found
 
 
+async def _evidence_versions(runner: Any, ns: str, rows: list[dict]) -> dict[str, dict]:
+    """Fetch the stored source versions that some evidence records came from.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rows (list[dict]): evidence records.
+    @return (dict[str, dict]): each stored version by id; hand-added evidence has none.
+    """
+    versions = _dedup_list(row["source_version"] for row in rows if row.get("source_version"))
+    return await _nodes_by_id(runner, ns, L_SOURCE_VERSION, versions)
+
+
+async def _live_sources(runner: Any, ns: str, rows: list[dict]) -> dict[str, set[str]]:
+    """Group the distinct sources of some evidence records by target, leaving out records from replaced versions.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rows (list[dict]): evidence records.
+    @return (dict[str, set[str]]): each target's sources.
+    """
+    versions = await _evidence_versions(runner, ns, rows)
+    out: dict[str, set[str]] = {}
+    for row in rows:
+        if not versions.get(row.get("source_version"), {}).get("replaced_by"):
+            out.setdefault(row["target_id"], set()).add(row["source_id"])
+    return out
+
+
+async def _write_source_counts(runner: Any, ns: str, counts: Mapping[str, int]) -> None:
+    """Store each entity's and current relation's source count where it differs from the stored one.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param counts (Mapping[str, int]): the source count of each entity or relation id.
+    @return (None): nothing.
+    """
+    entities = await _nodes_by_id(runner, ns, L_ENTITY, list(counts))
+    for eid, props in entities.items():
+        if props.get("source_count") != counts[eid]:
+            await runner.upsert_nodes(
+                ns, L_ENTITY, [(eid, {**props, "source_count": counts[eid]})], extra_label=props["type"]
+            )
+    for rid in counts.keys() - entities.keys():
+        edge = await runner.get_current_edge(ns, rid)
+        if edge is not None and _is_relation_type(edge["type"]) and edge["props"].get("source_count") != counts[rid]:
+            await runner.update_current_edge(ns, rid, {"source_count": counts[rid]})
+
+
 DIRECT = ""
 
 
@@ -854,6 +902,7 @@ async def _plan_evidence(
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
     Records are looked up by id first; only a target missing a record is then read for the sources it already has.
+    Evidence from a replaced source version does not count, so a removed source stops counting.
     The count is the distinct sources the target's evidence will hold, not an increment on the stored count, so a
     write retried after one that stopped between the count and the evidence ends on the same number. A target with
     no stored version has no stored evidence, so targets in new_targets skip both lookups.
@@ -877,9 +926,7 @@ async def _plan_evidence(
     known = [evid for evid, (target, *_) in pending.items() if target not in new_targets]
     stored = await _nodes_by_id(runner, ns, L_EVIDENCE, known)
     unstored = _dedup_list(pending[evid][0] for evid in known if evid not in stored)
-    sources_of: dict[str, set[str]] = {}
-    for props in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", unstored):
-        sources_of.setdefault(props["target_id"], set()).add(props["source_id"])
+    sources_of = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", unstored))
     records: list[tuple[str, dict]] = []
     counts: dict[str, int] = {}
     for evid, (target, ev, statements) in pending.items():
@@ -4452,7 +4499,7 @@ _Sourced = TypeVar("_Sourced", Entity, Relation)
 
 
 async def with_known_sources(runner: Any, ns: str, records: list[_Sourced], known: datetime | None) -> list[_Sourced]:
-    """Count distinct sources whose evidence was recorded by the knowledge cutoff.
+    """Count distinct sources whose evidence was recorded by the knowledge cutoff from a version not replaced by then.
 
     @param runner (Any): graph reader.
     @param ns (str): namespace.
@@ -4462,11 +4509,30 @@ async def with_known_sources(runner: Any, ns: str, records: list[_Sourced], know
     """
     if known is None or not records:
         return records
+    rows = [
+        row
+        for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [r.id for r in records])
+        if _known_by(from_iso(row.get("created_at")), known)
+    ]
+    versions = await _evidence_versions(runner, ns, rows)
     sources: dict[str, set[str]] = {}
-    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [r.id for r in records]):
-        if _known_by(from_iso(row.get("created_at")), known):
+    for row in rows:
+        if not _replaced_by(versions.get(row.get("source_version")), known):
             sources.setdefault(row["target_id"], set()).add(row["source_id"])
     return [r.model_copy(update={"source_count": len(sources.get(r.id, ()))}) for r in records]
+
+
+def _replaced_by(version: dict | None, known: datetime) -> bool:
+    """Report whether a source version stood replaced as the graph knew it at a cutoff.
+
+    @param version (dict | None): the stored source version, or None for hand-added evidence.
+    @param known (datetime): the knowledge cutoff.
+    @return (bool): True when a replacement was written by then and not undone by then.
+    """
+    return version is not None and any(
+        _known_by(from_iso(r["known_at"]), known) and not (r.get("until") and _known_by(from_iso(r["until"]), known))
+        for r in _loads(version.get("replacements_json"), [])
+    )
 
 
 def property_history(
@@ -4919,7 +4985,9 @@ async def _supersede_source(
     known: datetime,
     restated: bool = False,
 ) -> tuple[list[str], list[InsertWarning]]:
-    """Retire the candidates no current evidence supports, and mark every version of the source but one replaced.
+    """Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
+    recount the sources of each candidate unless restated and, when the kept version was replaced before, of each of
+    its targets.
 
     A relation or preference is retired at the effective time, and a decision is marked reversed.
 
@@ -4975,7 +5043,8 @@ async def _supersede_source(
     await retire_relations(runner, ns, retirements, known)
     known_at = to_iso(known)
     marks = []
-    for row in await _version_nodes(runner, ns, source_id):
+    rows = await _version_nodes(runner, ns, source_id)
+    for row in rows:
         history = _loads(row.get("replacements_json"), [])
         if row["id"] == keep and row.get("replaced_by") is not None:
             history[-1]["until"] = known_at
@@ -4989,6 +5058,18 @@ async def _supersede_source(
             marks.append((row["id"], {**row, **mark}))
     if marks:
         await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)
+    counts = (
+        {}
+        if restated
+        else {rid: len({r["source_id"] for r in support.get(rid, []) if active(r)}) for rid in candidates}
+    )
+    if any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
+        equals = {"source_id": source_id, "source_version": keep}
+        fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
+        restored = sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)} - counts.keys())
+        live = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", restored))
+        counts.update((target, len(live.get(target, ()))) for target in restored)
+    await _write_source_counts(runner, ns, counts)
     return retired, warnings
 
 
