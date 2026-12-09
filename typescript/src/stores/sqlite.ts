@@ -90,8 +90,11 @@ function whereEquals(alias: string, equals: Props | null | undefined, where: str
   }
 }
 
+const WRITE_QUEUES = new Map<string, object>();
+
 export class SQLiteStore extends AutoCommitStore implements GraphStore {
   readonly queryLabels: readonly string[] = [];
+  override readonly isolatesProcesses = true;
   readonly path: string;
   private readonly db: DatabaseSync;
   private inTransaction = false;
@@ -123,6 +126,21 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
         cause: exc,
       });
     }
+  }
+
+  /**
+   * Share one write queue with every store object on this file, so they take turns instead of waiting on its lock.
+   *
+   * @return (object): the key of the file's write queue, or this store for an in-memory database.
+   */
+  override writeQueueKey(): object {
+    if (this.path === ":memory:") return this;
+    let key = WRITE_QUEUES.get(this.path);
+    if (key === undefined) {
+      key = {};
+      WRITE_QUEUES.set(this.path, key);
+    }
+    return key;
   }
 
   protected async _run(): Promise<CypherResult> {

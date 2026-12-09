@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from helpers import run
 
-from selfgraph import SelfGraph
+from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.stores.falkordb import FalkorDBStore
 from selfgraph.stores.hydradb import HydraDBStore
 from selfgraph.stores.kuzu import KuzuStore
@@ -38,13 +38,21 @@ def _warnings(caplog, store: _Store) -> list[str]:
     return [r.getMessage() for r in caplog.records]
 
 
-def test_only_kuzu_isolates_processes_among_auto_commit_stores():
+def test_only_kuzu_and_sqlite_isolate_processes_among_auto_commit_stores():
     assert FalkorDBStore.isolates_processes is False
     assert HydraDBStore.isolates_processes is False
     assert KuzuStore.isolates_processes is True
+    assert SQLiteStore.isolates_processes is True
 
 
 def test_only_an_unisolated_store_warns_once_at_startup(caplog):
     assert _warnings(caplog, _Store(False)) == [WARNING.format("_Store")]
     assert _warnings(caplog, _Store(True)) == []
     assert _warnings(caplog, _Store()) == []
+
+
+def test_a_sqlite_store_does_not_warn(caplog, tmp_path):
+    for path in (":memory:", str(tmp_path / "graph.sqlite")):
+        store = SQLiteStore(path)
+        assert _warnings(caplog, store) == []
+        run(store.close())
