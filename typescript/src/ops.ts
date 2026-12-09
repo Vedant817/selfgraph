@@ -552,11 +552,19 @@ export async function storeEmbeddings(
     const id = ids.embeddingId(eid);
     return [id, { id, entity_id: eid, key, vector }];
   });
+  const all = rows.map(([id]) => id);
+  let existing = new Set<string>();
+  try {
+    if (runner.nodesExist) existing = await runner.nodesExist(ns, L_EMBEDDING, all);
+  } catch (exc) {
+    if (!(exc instanceof StoreError)) throw exc;
+    existing = new Set(all);
+  }
   const written: string[] = [];
   try {
     for (const batch of batches(rows)) {
       await runner.upsertNodes(ns, L_EMBEDDING, batch);
-      written.push(...batch.map(([id]) => id));
+      written.push(...batch.map(([id]) => id).filter((id) => !existing.has(id)));
     }
   } catch (exc) {
     if (!(exc instanceof StoreError)) throw exc;

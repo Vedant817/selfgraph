@@ -125,9 +125,38 @@ def test_independent_read_does_not_rotate_during_pinned_read():
     asyncio.run(check())
 
 
-def test_a_refused_embedding_batch_removes_the_batches_before_it():
+def test_a_refused_embedding_batch_removes_new_vectors_but_keeps_stored_ones():
     from selfgraph import StoreError, _ops
     from selfgraph._serde import L_EMBEDDING
+
+    async def check():
+        store = KuzuStore(":memory:", max_db_size=1 << 30, buffer_pool_size=64 << 20)
+        try:
+            await store.initialize()
+            await _ops.store_embeddings(store, "default", {"t:0": ("old", [0.1])})
+            real = store.upsert_nodes
+            calls = {"n": 0}
+
+            async def flaky(ns, label, rows, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise StoreError("refused")
+                return await real(ns, label, rows, **kwargs)
+
+            store.upsert_nodes = flaky
+            await _ops.store_embeddings(
+                store, "default", {"t:0": ("new", [0.9]), **{f"t:{i}": ("key", [0.5]) for i in range(1, 1001)}}
+            )
+            kept = await store.match_nodes("default", L_EMBEDDING)
+            assert [(row["id"], row["key"]) for row in kept] == [("entityembedding:t:0", "new")]
+        finally:
+            await store.close()
+
+    asyncio.run(check())
+
+
+def test_a_failed_embedding_cleanup_does_not_escape():
+    from selfgraph import StoreError, _ops
 
     async def check():
         store = KuzuStore(":memory:", max_db_size=1 << 30, buffer_pool_size=64 << 20)
@@ -142,9 +171,12 @@ def test_a_refused_embedding_batch_removes_the_batches_before_it():
                     raise StoreError("refused")
                 return await real(ns, label, rows, **kwargs)
 
+            async def refuse_delete(*args, **kwargs):
+                raise StoreError("no delete")
+
             store.upsert_nodes = flaky
+            store.delete_nodes = refuse_delete
             await _ops.store_embeddings(store, "default", {f"t:{i}": ("key", [0.5]) for i in range(1001)})
-            assert await store.match_nodes("default", L_EMBEDDING) == []
         finally:
             await store.close()
 
