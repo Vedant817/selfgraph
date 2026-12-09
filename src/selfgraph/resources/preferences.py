@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping
-from datetime import datetime
+from datetime import date
 from typing import Any
 
 from typing_extensions import Unpack
@@ -27,7 +27,7 @@ class Preferences(Resource):
         about_entity: str | None = None,
         strength: float | None = None,
         properties: Mapping[str, JsonValue] | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         **options: Unpack[_NoOptions],
     ) -> Preference:
         """Create a preference; fail if its id exists, except one its opposite stance retired is reasserted.
@@ -140,7 +140,7 @@ class Preferences(Resource):
         strength: float | None = None,
         properties: Mapping[str, JsonValue] | None = None,
         remove_properties: Iterable[str] = (),
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         clear: Iterable[str] = (),
         **extra: object,
     ) -> Preference:
@@ -157,7 +157,7 @@ class Preferences(Resource):
         @param strength (float | None): the new strength.
         @param properties (Mapping[str, JsonValue] | None): properties to merge.
         @param remove_properties (Iterable[str]): property keys to drop.
-        @param event_time (datetime | str | None): the new valid time.
+        @param event_time (date | str | None): the new valid time.
         @param clear (Iterable[str]): fields to clear: strength, about_entity, or event_time.
         @return (Preference): the new current version.
         """

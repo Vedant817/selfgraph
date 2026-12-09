@@ -118,7 +118,7 @@ type Option = import("@commander-js/extra-typings").Option;
 const Option = CommanderOption as typeof import("@commander-js/extra-typings").Option;
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
-const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";
+const ISO = "ISO 8601 such as 2021, 2021-06, or 2021-06-01T09:00, no offset means UTC, or relative such as 7d";
 const NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA";
 const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_argument",

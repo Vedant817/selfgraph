@@ -6,7 +6,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Any, NamedTuple, TypeVar, get_args
 
@@ -288,15 +288,18 @@ def parse_interval(value: Any, field: str) -> int:
 
 
 def parse_time(value: Any, field: str, at: datetime | None = None, *, relative: bool = True) -> datetime | None:
-    """Accept a datetime, ISO 8601 text in the grammar of _parse_iso (a Z or an offset is honored, none is UTC), or a
-    relative time: a positive whole number of minutes (m), hours (h), days (d), or weeks (w) before now, such as 7d.
+    """Accept a datetime, a date (midnight UTC), ISO 8601 text in the grammar of _parse_iso (a Z or an offset is
+    honored, none is UTC), or a relative time: a positive whole number of minutes (m), hours (h), days (d), or weeks
+    (w) before now, such as 7d.
 
-    @param value (Any): a datetime, ISO 8601 or relative text, or None.
+    @param value (Any): a datetime, a date, ISO 8601 or relative text, or None.
     @param field (str): the parameter name, for the error.
     @param at (datetime | None): the now a relative time counts back from, or None for the current UTC time.
     @param relative (bool): accept the relative form; False reads ISO 8601 only.
     @return (datetime | None): the datetime, the parsed timezone-aware time, or None.
     """
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     if not isinstance(value, str):
         _require_datetime(field, value)
         return value

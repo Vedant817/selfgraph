@@ -5,7 +5,7 @@ import os
 import stat
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -288,8 +288,8 @@ class Code:
         types: list[str] | None = None,
         max_depth: int | None = None,
         limit: int = 500,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> ImpactResult:
         """Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
 
@@ -298,8 +298,8 @@ class Code:
         @param types (list[str] | None): the relation types to follow; None follows CALLS and CONSTRUCTS.
         @param max_depth (int | None): the most hops, or None to follow until nothing new is reached.
         @param limit (int): the most entities to return, nearest first, then by id.
-        @param as_of (datetime | str | None): walk the relations valid at this time, or None for the current ones.
-        @param known_at (datetime | str | None): walk only what the graph held at this time; alone, it also sets as_of.
+        @param as_of (date | str | None): walk the relations valid at this time, or None for the current ones.
+        @param known_at (date | str | None): walk only what the graph held at this time; alone, it also sets as_of.
         @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached
             it, and whether limit cut the list; raises NotFoundError when the entity does not exist.
         """

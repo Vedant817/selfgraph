@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import threading
 from collections.abc import Coroutine, Iterable, Iterator, Mapping
-from datetime import datetime
+from datetime import date
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, overload
 
 from typing_extensions import Unpack
@@ -89,7 +89,7 @@ if TYPE_CHECKING:
             *,
             id: str | None = None,
             properties: Mapping[str, JsonValue] | None = None,
-            event_time: datetime | str | None = None,
+            event_time: date | str | None = None,
             evidence: Iterable[EvidenceInput] = (),
             contradiction: ContradictionMode | None = None,
             placeholders: bool = False,

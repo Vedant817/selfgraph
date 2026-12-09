@@ -5,7 +5,7 @@ import logging
 import random
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime
+from datetime import date, datetime
 from functools import partial
 from typing import Any, Literal, TypedDict, overload
 
@@ -218,8 +218,8 @@ class _RetrieveOptions(TypedDict, total=False):
     k: int
     max_nodes: int
     budget_tokens: int
-    as_of: datetime | str | None
-    known_at: datetime | str | None
+    as_of: date | str | None
+    known_at: date | str | None
     seeds: tiers.SeedTier | None
     skip_hubs: bool
     numbered: bool | int
@@ -666,8 +666,8 @@ class SelfGraph:
         k: int = 20,
         max_nodes: int = 200,
         budget_tokens: int = 3000,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
         seeds: tiers.SeedTier | None = None,
         skip_hubs: bool = False,
         numbered: bool | int = False,
@@ -792,8 +792,8 @@ class SelfGraph:
         k: int = 20,
         seeds: tiers.SeedTier | None = None,
         rerank: tiers.RerankTier | None = None,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> SearchResult:
         """Rank the entities and source passages that match a query, without walking the graph or building context.
         See also entities.find for identity lookup, retrieve for context, and check_answerable for coverage rather than
@@ -849,8 +849,8 @@ class SelfGraph:
         question: str,
         *,
         terms: list[str] | None = None,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
         depth: int = 3,
         **options: Unpack[_NoOptions],
     ) -> AnswerabilityReport:
@@ -904,8 +904,8 @@ class SelfGraph:
         direction: Literal["out", "in", "both"] = "both",
         types: list[str] | None = None,
         limit: int = 100,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> NeighborsResult:
         """List the entities within depth hops of one entity, nearest first, with the relations walked to them.
         See also retrieve(entity_ids=) for budgeted context; this walks from a known entity with direction and relation
@@ -946,8 +946,8 @@ class SelfGraph:
         max_depth: int = 4,
         direction: Literal["out", "in", "both"] = "both",
         types: list[str] | None = None,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> PathResult:
         """Find one shortest path between two entities; among equal paths, the lowest ids at each step win.
 
@@ -975,8 +975,8 @@ class SelfGraph:
     @_store_call
     async def diff(
         self,
-        since: datetime | str,
-        until: datetime | str | None = None,
+        since: date | str,
+        until: date | str | None = None,
         *,
         entity: str | None = None,
         cursor: str | None = None,
@@ -984,8 +984,8 @@ class SelfGraph:
     ) -> GraphDiff:
         """List the history stored in the known-time window (since, until], defaulting until to now.
 
-        @param since (datetime | str): exclusive lower bound, naive times read as UTC.
-        @param until (datetime | str | None): inclusive upper bound, or now; with a cursor, the cursor's.
+        @param since (date | str): exclusive lower bound, naive times read as UTC.
+        @param until (date | str | None): inclusive upper bound, or now; with a cursor, the cursor's.
             With a cursor, a relative since or until is read as the cursor's, so every page keeps one window.
         @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
         @param cursor (str | None): the next_cursor of a previous page of the same window and entity, or None.

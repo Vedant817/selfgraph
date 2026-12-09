@@ -75,8 +75,8 @@ links, and an [MCP error result](mcp.md#errors) carries them as fields.
 
 An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.
 
-A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1
-to 9999, and the message says so when a time is at fault.
+A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
+`2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.
