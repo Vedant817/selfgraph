@@ -367,31 +367,43 @@ async function currentTouching(
 }
 
 /**
- * Read the ids of the relations with any version, current or retired, that starts or ends at some entities.
+ * Read every relation version, current or retired, that starts or ends at some entities.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param eids (readonly string[]): the entity ids.
- * @return (Set<string>): the relation ids.
+ * @return (Relation[]): the relation versions.
  */
-export async function relationsTouching(
+export async function versionsTouching(
   runner: GraphPrimitives,
   ns: string,
   eids: readonly string[],
-): Promise<Set<string>> {
-  const found = new Set<string>();
+): Promise<Relation[]> {
+  const found: Relation[] = [];
   for (const side of ["from_in", "to_in"] as const) {
     for (const edge of await ops.edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, side, eids)) {
-      if (!EDGE_TYPES.has(edge.type)) found.add(edge.props.id as string);
+      if (!EDGE_TYPES.has(edge.type)) found.push(ops.relationOf(edge));
     }
   }
   return found;
 }
 
 /**
+ * Return the ids of the relations with a version that starts or ends at some entities.
+ *
+ * @param versions (readonly Relation[]): relation versions.
+ * @param doomed (Iterable<string>): the entity ids.
+ * @return (Set<string>): the relation ids.
+ */
+export function takenBy(versions: readonly Relation[], doomed: Iterable<string>): Set<string> {
+  const gone = new Set(doomed);
+  return new Set(versions.filter((r) => gone.has(r.from_entity) || gone.has(r.to_entity)).map((r) => r.id));
+}
+
+/**
  * Delete the entities a prune planned, after checking the plan again under their locks.
  *
- * Each entity is read again with the current relations that touch it, and those relations' source entities are locked too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity that no longer matches, or that a certified relation now connects (unless includeCertified), is kept. The relations listed are those with a current or retired version the deleted entities took with them, including any created since the scan, and the merges listed are the live merge records they took with them, including any made since the scan.
+ * Each entity is read again with the current relations that touch it, and those relations' source entities are locked too, so a concurrent certify or edit either lands before the check or waits for the delete. An entity that no longer matches, or that a certified relation (unless includeCertified) or a current or retired relation version holds keeps now connects, is kept. The relations listed are those with a current or retired version the deleted entities took with them, including any created since the scan, and the merges listed are the live merge records they took with them, including any made since the scan.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -400,6 +412,7 @@ export async function relationsTouching(
  * @param includeCertified (boolean): also delete entities a certified relation connects.
  * @param caps (ReadonlyMap<string, ops.RelationCap>): the schema's max_count limits, to settle endpoints after deletes.
  * @param orphaned (boolean): also keep an entity that a current relation or an evidence record now references.
+ * @param holds ((r: Relation) => boolean): whether a relation version, current or retired, keeps both its endpoints.
  * @return (PruneBatch): the delete counts, the entities, relations, and live merge records deleted, and the certified relations kept.
  */
 export async function pruneEntities(
@@ -409,7 +422,8 @@ export async function pruneEntities(
   stillMatches: (e: Entity) => boolean,
   includeCertified: boolean,
   caps: ReadonlyMap<string, ops.RelationCap>,
-  orphaned = false,
+  orphaned: boolean,
+  holds: (r: Relation) => boolean,
 ): Promise<PruneBatch> {
   for (const eid of eids) await runner.lockNode(ns, L_ENTITY, eid);
   const planned = new Set(eids);
@@ -424,9 +438,10 @@ export async function pruneEntities(
   if (orphaned) live = await unreferenced(runner, ns, live);
   const touching = await currentTouching(runner, ns, live);
   const certified = includeCertified ? [] : [...touching.values()].filter((r) => r.certified_at !== null);
-  const held = new Set(certified.flatMap((r) => [r.from_entity, r.to_entity]));
+  const versions = await versionsTouching(runner, ns, live);
+  const held = new Set([...certified, ...versions.filter(holds)].flatMap((r) => [r.from_entity, r.to_entity]));
   const doomed = live.filter((eid) => !held.has(eid)).sort(comparePy);
-  const taken = [...(await relationsTouching(runner, ns, doomed))].sort(comparePy);
+  const taken = [...takenBy(versions, doomed)].sort(comparePy);
   const merges = new Set<string>();
   for (const side of ["survivor_id", "absorbed_id"]) {
     for (const row of await ops.nodesWhere(runner, ns, L_MERGE, side, doomed)) {

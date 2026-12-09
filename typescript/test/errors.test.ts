@@ -287,6 +287,7 @@ describe("error codes", () => {
       cypher_query_limit: () => g.runCypher(`RETURN 1 // ${" ".repeat(65_536)}`),
       cypher_run_limit: () => g.runCypher("UNWIND range(1, 2) AS i RETURN i", null, { max_rows: 1 }),
       scan_too_large: () => g.maintenance.duplicateEntities({ max_comparisons: 1 }),
+      delete_limit: () => g.maintenance.prune({ older_than: new Date(), max_delete: 0, dry_run: false }),
       missing_package: () =>
         buildLlmClient({ provider: "cerebras", model: "m", api_key: "k" }).generate({
           system: "",

@@ -58,7 +58,7 @@ scores.
 
 ## prune
 
-`prune(min_relevance=None, older_than=None, types=None, relation_types=None, orphaned=False, retired_before=None, include_certified=False, dry_run=True)`
+`prune(min_relevance=None, older_than=None, types=None, relation_types=None, orphaned=False, retired_before=None, include_certified=False, max_delete=None, dry_run=True)`
 removes entities and current relations that match every criterion given, and
 compacts history with `retired_before`. At least one of `min_relevance`,
 `older_than`, `orphaned`, or `retired_before` is required.
@@ -66,7 +66,7 @@ compacts history with `retired_before`. At least one of `min_relevance`,
 | Argument | Matches |
 |----------|---------|
 | `min_relevance` | Items whose `relevance` is below this, a number in `[0, 1]`. Items never scored do not match. |
-| `older_than` | Items whose latest timestamp is before this time. A time more than one minute ahead raises `ValidationError`. |
+| `older_than` | Items whose latest timestamp is before this time. A relation, current or retired, whose latest timestamp is not before it keeps both its endpoints. A time more than one minute ahead raises `ValidationError`. |
 | `orphaned` | Entities that no current relation, current preference, decision, live merge record, or evidence record references. No relation matches. |
 | `types` | Narrows the entities to these entity types, ignoring letter case; with a schema, an alias matches its type. Not a criterion on its own. |
 | `relation_types` | Narrows the relations to these relation types, normalized like any relation type. Not a criterion on its own. |
@@ -83,6 +83,17 @@ Each narrowing filter applies only to its own kind:
 The relations of a pruned entity always go with it. So `types=["Tool"],
 relation_types=["NOPE"]` still lists the matching `Tool` entities and their
 relations.
+
+An entity's age reads only its own timestamps, so with `older_than` a relation
+version that is not older than the cutoff keeps both its endpoints, whether it
+is current or a [contradiction](schema.md#contradictions) retired it. An old
+entity that a new relation touches stays, and so does the new relation. The
+check runs again under the locks of an applied prune, so a relation created
+since the scan keeps its endpoints too.
+
+This covers relations only. A preference or decision created after the cutoff
+does not keep its old subject, value, or actor entity, so it goes with that
+entity like any other cascade.
 
 Removal goes through the normal deletes, so a pruned entity takes what
 [`entities.delete`](resources.md#updating-and-deleting) takes. A relation a
@@ -124,6 +135,15 @@ so the merge can no longer be undone. The plan lists those records in
 The `PruneResult` lists `entity_ids` and `relation_ids`, including relations
 removed with an endpoint, current or retired. Once applied, it adds `deleted` counts, and one line is
 logged at INFO on the `selfgraph` logger.
+
+`max_delete` bounds an applied prune. When the plan's `entity_ids` and
+`relation_ids` together number more than it, the prune raises `ValidationError`
+with code [`delete_limit`](errors.md#delete_limit) before it deletes anything,
+and the CLI exits 1. A dry run never raises it. It counts relations, not the
+versions that `retired_versions` trims, and it does not count the preference
+versions, decisions, or evidence records that the planned entities take with
+them. Set it on a scheduled prune so a run
+that would remove far more than usual fails instead.
 
 An applied prune checks its plan again in each write transaction, under the
 entities' locks. An item that a concurrent write changed so it no longer
@@ -345,12 +365,14 @@ is given, so nothing is deleted unless you ask.
 ```bash
 selfgraph maintenance run --every 6h
 selfgraph maintenance run --every 1d --retired-before 90d --apply
+selfgraph maintenance run --every 1d --older-than 180d --max-delete 500 --apply
 ```
 
 Each run prints one line on stdout, such as
 `prune dry_run=true entities=2 relations=1 retired_versions=4`, with a prune
 `note` after a `;`. A run that fails prints `selfgraph: maintenance failed: <error>`
-on stderr, and the next run goes ahead on time.
+on stderr, and the next run goes ahead on time. A run past `--max-delete` fails
+this way with `delete_limit` and deletes nothing.
 
 The MCP server runs the same schedule in the background with
 `--maintenance-every INTERVAL` (or `SELFGRAPH_MAINTENANCE_EVERY`), taking the
@@ -370,7 +392,7 @@ worker rather than a request path.
 selfgraph maintenance decay --half-life-days 14 --apply
 selfgraph maintenance prune --older-than 2025-01-01 --type Session
 selfgraph maintenance prune --older-than 2025-01-01 --relation-type VISITED
-selfgraph maintenance prune --min-relevance 0.05 --apply
+selfgraph maintenance prune --min-relevance 0.05 --max-delete 1000 --apply
 selfgraph maintenance prune --orphaned --retired-before 2025-01-01 --apply
 selfgraph maintenance dedupe-relations --apply
 selfgraph maintenance rename-type Company Organization --apply

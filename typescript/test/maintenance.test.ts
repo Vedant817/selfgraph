@@ -426,6 +426,64 @@ function suite(spec: StoreSpec) {
     expect([byRel.entity_ids, byRel.relation_ids]).toEqual([[], [gadget.id]]);
   });
 
+  it("keeps the endpoints of a relation newer than older_than", async () => {
+    const g = open();
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 10));
+    for (const name of ["a", "b", "c"]) await g.entities.create(name, "T", { id: `t:${name}` });
+    await pause();
+    const cutoff = new Date();
+    await pause();
+    const fresh = (await g.relations.create("t:a", "KNOWS", "t:b")).id;
+    const plan = await g.maintenance.prune({ older_than: cutoff });
+    expect([plan.entity_ids, plan.relation_ids]).toEqual([["t:c"], []]);
+    const done = await g.maintenance.prune({ older_than: cutoff, dry_run: false });
+    expect([done.entity_ids, done.relation_ids]).toEqual([["t:c"], []]);
+    expect(await g.relations.get(fresh)).not.toBeNull();
+    expect(sorted((await g.entities.list()).items.map((e) => e.id))).toEqual(["t:a", "t:b"]);
+  });
+
+  it("keeps the endpoints of a retired relation newer than older_than", async () => {
+    const g = open({ contradiction: "supersede", schema: SINGLE_EMPLOYER });
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 10));
+    await g.insert.facts({ entities: ANN_AT_ACME.entities });
+    await pause();
+    const cutoff = new Date();
+    await pause();
+    const ids: string[] = [];
+    for (const company of ["acme", "globex"]) {
+      ids.push((await g.insert.facts({ relations: [worksAt("person:ann", `company:${company}`)] })).relations[0]!.id);
+    }
+    expect((await g.relations.list()).items.map((r) => r.id)).toEqual([ids[1]]);
+    const plan = await g.maintenance.prune({ older_than: cutoff });
+    expect([plan.entity_ids, plan.relation_ids]).toEqual([[], []]);
+    const done = await g.maintenance.prune({ older_than: cutoff, dry_run: false });
+    expect([done.entity_ids, done.relation_ids]).toEqual([[], []]);
+    expect(await g.entities.get("company:acme")).not.toBeNull();
+    expect(sorted((await g.relations.list({ include_invalidated: true })).items.map((r) => r.id))).toEqual(sorted(ids));
+  });
+
+  it("fails an applied prune past max_delete with delete_limit and deletes nothing", async () => {
+    const g = open();
+    for (const name of ["a", "b", "c"]) await g.entities.create(name, "T", { id: `t:${name}` });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const cutoff = new Date();
+    const all = ["t:a", "t:b", "t:c"];
+    expect((await g.maintenance.prune({ older_than: cutoff, max_delete: 0 })).entity_ids).toEqual(all);
+    const over = await g.maintenance.prune({ older_than: cutoff, max_delete: 2, dry_run: false }).catch((e) => e);
+    expect([over.code, over.field, over.message.split("\n")[0]]).toEqual([
+      "delete_limit",
+      "max_delete",
+      `prune would delete 3 entities and 0 relations in namespace '${g.namespace}', 3 in all, more than ` +
+        "max_delete 2; nothing was deleted",
+    ]);
+    expect((await g.entities.list()).items).toHaveLength(3);
+    for (const bad of [-1, "2", true]) {
+      const invalid = await g.maintenance.prune({ older_than: cutoff, max_delete: bad as never }).catch((e) => e);
+      expect([invalid.code, invalid.field]).toEqual(["invalid_argument", "max_delete"]);
+    }
+    expect((await g.maintenance.prune({ older_than: cutoff, max_delete: 3, dry_run: false })).entity_ids).toEqual(all);
+  });
+
   it("matches types ignoring letter case and through schema aliases", async () => {
     const g = open({ schema: { entities: [{ name: "Company", aliases: ["org"] }, { name: "Person" }] } });
     await g.entities.create("Acme", "Company");

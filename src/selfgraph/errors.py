@@ -46,6 +46,7 @@ ErrorCode = Literal[
     "cypher_query_limit",
     "cypher_run_limit",
     "scan_too_large",
+    "delete_limit",
     "missing_package",
     "outdated_package",
     "not_found",
@@ -161,6 +162,11 @@ HINTS: dict[ErrorCode, str] = {
         "The duplicate scan would compare more same-type entity pairs than `max_comparisons` allows, so it did "
         "not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise "
         "`max_comparisons`: the scan time grows with the square of the largest type's size."
+    ),
+    "delete_limit": (
+        "The prune would remove more entities and relations than `max_delete` allows, so it removed nothing. "
+        "Review its dry run and narrow the criteria, such as an earlier `older_than` or `types`. Ask the user "
+        "before you raise `max_delete`."
     ),
     "missing_package": (
         "An optional package is not installed. Run the install command in the message, or ask the user to."

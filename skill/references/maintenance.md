@@ -10,7 +10,10 @@ groups = await graph.maintenance.duplicate_entities(type="Company")
 
 `decay` stores a `relevance` score in `[0, 1)` on entities and current relations without a new version;
 retrieval uses it only to break seed ties. `prune` needs `min_relevance` or `older_than` and deletes through
-the normal cascades. `dedupe_relations` merges parallel relations with the same endpoints and type into the
+the normal cascades; with `older_than` a newer relation, current or retired, keeps both its endpoints (newer
+preferences and decisions do not), and `max_delete=N` fails an apply with `delete_limit`, deleting nothing, when
+the plan lists more than N entities and relations.
+`dedupe_relations` merges parallel relations with the same endpoints and type into the
 lowest id, moving decision steps to the survivor; it never deletes a decision. All three are dry runs unless
 `dry_run=False` (CLI `--apply`). `duplicate_entities(type=None, threshold=0.92, limit=100)` is read only: it
 groups stored entities the fuzzy default resolver would merge (shared external id, name or alias match, or a

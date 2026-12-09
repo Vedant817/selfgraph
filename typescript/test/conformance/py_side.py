@@ -3002,6 +3002,10 @@ async def choice_errors(graph):
         "prune_older_than_text": await error_of(graph.maintenance.prune(older_than="soon")),
         "prune_retired_before_text": await error_of(graph.maintenance.prune(retired_before="soon")),
         "prune_needs_criterion": await error_of(graph.maintenance.prune(types=["Person"])),
+        "prune_max_delete_negative": await error_of(graph.maintenance.prune(orphaned=True, max_delete=-1)),
+        "prune_max_delete_exceeded": await error_of(
+            graph.maintenance.prune(older_than=datetime.now(timezone.utc), max_delete=0, dry_run=False)
+        ),
         "pref_strength_whole": await error_of(
             graph.preferences.create("person:jane-doe", "database", "database:hydradb", strength=2.0)
         ),
