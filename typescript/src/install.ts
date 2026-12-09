@@ -973,7 +973,7 @@ const isStorePackage = (spec: string): boolean => STORE_PACKAGE_NAMES.includes(p
  *
  * @param previous (unknown): the existing entry's arguments.
  * @param next (string[]): the new arguments, with the package of the entry's store when it needs one. The default
- *   ones keep the existing arguments, and others replace them. Either way, only the store package in next stays, and
+ *   ones keep the existing arguments and add any default package they lack, and others replace them. Either way, only the store package in next stays, and
  *   an existing spec of it, such as a pinned version, wins.
  * @return (string[]): the arguments to write.
  */
@@ -984,7 +984,7 @@ function keepArgs(previous: unknown, next: string[]): string[] {
   const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
   const defaults = packagesOf(SERVER_ARGS);
   if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
-    return withPackages(previous, [...PLATFORM_PACKAGES, ...wanted], store);
+    return withPackages(previous, [...defaults, ...wanted], store);
   const pinned = packagesOf(previous).filter((pkg) => isStorePackage(pkg) && store(pkg));
   return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
 }
