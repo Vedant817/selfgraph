@@ -454,6 +454,7 @@ function whereDocAnyOf(
 
 export class KuzuStore extends AutoCommitStore implements GraphStore {
   readonly queryLabels: readonly string[] = ["N", "R"];
+  readonly relationEdge = "R";
   override readonly isolatesProcesses = true;
   private readonly path: string;
   private readonly cacheKey: string | symbol;

@@ -906,6 +906,35 @@ function suite(spec: StoreSpec): void {
     expect((await open().checkAnswerable("zebra")).note).toBeNull();
   });
 
+  it.runIf(spec.name === "kuzu" || spec.name === "hydradb")("notes the edge type for a typed pattern", async () => {
+    const edge = spec.name === "kuzu" ? "R" : "RELATES";
+    const g = await employment();
+    await g.insert.facts({ relations: [worksAt("person:ann", "company:acme")] });
+    const expected: Array<[string, string | null]> = [
+      [
+        "WORKS_AT",
+        `relationship type 'WORKS_AT' is not an edge type in this store; match [r:${edge}] and filter on r.etype = 'WORKS_AT'`,
+      ],
+      [
+        "EMPLOYED_BY",
+        `relationship type 'EMPLOYED_BY' is not stored in namespace '${g.namespace}'; stored: WORKS_AT; match [r:${edge}] and filter on r.etype`,
+      ],
+      [edge, null],
+    ];
+    for (const [rtype, note] of expected) {
+      const query = `MATCH (p)-[r:${rtype}]->(c) WHERE r.etype = 'NONE' RETURN p.id AS who`;
+      let notes: string[];
+      try {
+        notes = (await checkedCypher(g, query)).warnings;
+      } catch (exc) {
+        if (!(exc instanceof StoreError)) throw exc;
+        notes = [exc.message];
+      }
+      if (note) expect(notes.join(" ")).toContain(note);
+      else expect(notes.join(" ")).not.toContain("relationship type");
+    }
+  });
+
   it("explains an empty or failed Cypher query", async () => {
     const g = await employment();
     await g.insert.facts({ relations: [worksAt("person:ann", "company:acme")] });

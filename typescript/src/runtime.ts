@@ -618,12 +618,10 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   const ns = graph.namespace;
   const entities = await scanEntities(graph.store, ns);
   const relations = await scanRelations(graph.store, ns);
-  const physical = new Set([
-    ...LABELS,
-    ...EDGE_TYPES,
-    ...PREFERENCE_EDGE_TYPES,
-    ...((graph.store as { queryLabels?: readonly string[] }).queryLabels ?? []),
-  ]);
+  const store = graph.store as { queryLabels?: readonly string[]; relationEdge?: string };
+  const edge = store.relationEdge;
+  const advice = `match [r:${edge}] and filter on r.etype`;
+  const physical = new Set([...LABELS, ...EDGE_TYPES, ...PREFERENCE_EDGE_TYPES, ...(store.queryLabels ?? [])]);
   const notes: string[] = [];
   const kinds: Array<[string, string[], string[]]> = [
     ["label", labels, [...new Set(entities.map((e) => e.type))].sort(comparePy)],
@@ -632,9 +630,14 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   for (const [kind, used, stored] of kinds) {
     const listed = stored.slice(0, LISTED_NAMES).join(", ") || "none";
     for (const name of used) {
-      if (!physical.has(name) && !stored.includes(name)) {
-        notes.push(`${kind} ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listed}`);
+      const onEdge = kind !== "label" && !!edge && name !== edge;
+      if (physical.has(name) || stored.includes(name)) {
+        if (onEdge)
+          notes.push(`${kind} ${pyRepr(name)} is not an edge type in this store; ${advice} = ${pyRepr(name)}`);
+        continue;
       }
+      const note = `${kind} ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listed}`;
+      notes.push(onEdge ? `${note}; ${advice}` : note);
     }
   }
   const names = new Set(entities.map((e) => e.name));
@@ -652,7 +655,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
 /**
  * Run a Cypher query and, when it returns no rows or fails, explain likely mistakes.
  *
- * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
+ * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
  *
  * @param graph (SelfGraph): the open graph.
  * @param query (string): the Cypher query.

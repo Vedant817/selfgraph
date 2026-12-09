@@ -310,6 +310,8 @@ def _engine_label(label: str | None) -> str | None:
 
 class HydraDBStore(AutoCommitStore):
     parallel_reads = 4
+    query_labels = (_EDGE,)
+    relation_edge = _EDGE
 
     def __init__(
         self,
