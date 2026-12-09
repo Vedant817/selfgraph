@@ -55,8 +55,10 @@ const optStr = (v: unknown): string | null => (v === undefined || v === null ? n
 const optNum = (v: unknown): number | null => {
   if (v === undefined || v === null) return null;
   const n = Number(v);
-  if (Number.isNaN(n)) throw new Error();
-  return n;
+  if (!Number.isNaN(n)) return n;
+  const text = typeof v === "string" ? v.trim().toLowerCase() : "";
+  if (text === "nan" || text === "+nan" || text === "-nan") return n;
+  throw new Error();
 };
 const date = (v: unknown): Date => {
   const value = fromIso(v);
