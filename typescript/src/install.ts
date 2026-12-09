@@ -20,10 +20,21 @@ import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
 import { llmPackages } from "./llm/index.js";
-import { buildLlm, DEFAULT_SETTINGS, type GraphSettings, parseJson, storeKind } from "./runtime.js";
+import {
+  buildLlm,
+  DEFAULT_SETTINGS,
+  type GraphSettings,
+  parseJson,
+  storeKind,
+  switchSetting,
+  version,
+} from "./runtime.js";
 
 const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
+const MEMORY = "references/memory.md";
+const READ_ONLY_MEMORY = "references/memory-read-only.md";
+const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
 const TOML_TABLE = "mcp_servers.selfgraph";
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
@@ -85,18 +96,19 @@ export const AGENTS = Object.keys(AGENT_SPECS);
 export const HYDRADB_INSTALL_WARNING =
   "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server.";
 export const SERVER_COMMAND = "npx";
+const PACKAGE_SPEC = `${PACKAGE}@${version}`;
 const PLATFORM_PACKAGES = ["darwin", "win32"].includes(process.platform) ? ["koffi"] : [];
 export const SERVER_ARGS = [
   "-y",
   "-p",
-  "@hydradb/selfgraph",
+  PACKAGE_SPEC,
   "-p",
   "@modelcontextprotocol/sdk",
   ...PLATFORM_PACKAGES.flatMap((name) => ["-p", name]),
   "selfgraph",
   "mcp",
 ];
-export const HOOK_COMMAND = ["npx", "--no", "@hydradb/selfgraph"];
+export const HOOK_COMMAND = ["npx", "--no", PACKAGE];
 const STORE_PACKAGES: Record<string, string> = { kuzu: "kuzu", falkordb: "falkordb", postgres: "pg" };
 const STORE_PACKAGE_NAMES = Object.values(STORE_PACKAGES);
 
@@ -205,6 +217,92 @@ function skillFiles(): Record<string, string> {
 }
 
 /**
+ * The TypeScript skill files install writes, with the memory reference that matches the server.
+ *
+ * @param readOnly (boolean): whether the server is read-only, so the memory reference names no write tool.
+ * @return (Record<string, string>): relative paths and text.
+ */
+function installedSkill(readOnly: boolean): Record<string, string> {
+  const all = skillFiles();
+  const files = Object.fromEntries(
+    Object.entries(all).filter(
+      ([rel]) => !rel.startsWith("typescript/") && !rel.startsWith("examples/") && rel !== READ_ONLY_MEMORY,
+    ),
+  );
+  return { ...files, "SKILL.md": all["typescript/SKILL.md"]!, ...(readOnly && { [MEMORY]: all[READ_ONLY_MEMORY]! }) };
+}
+
+/**
+ * The --tools and --read-only flags an entry keeps: those given, else those its args already had.
+ *
+ * @param previous (string[]): the existing entry's args.
+ * @param tools (string | null): the tool profile given, or null to keep the existing one.
+ * @param readOnly (boolean): whether --read-only was given; an existing one is kept either way.
+ * @return (string[]): the flags to append to the server args.
+ */
+function profileFlags(previous: string[], tools: string | null, readOnly: boolean): string[] {
+  const after = previous.slice(commandAt(previous) + 1);
+  const given = tools;
+  for (const [i, arg] of after.entries()) {
+    const [name, value] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg];
+    if (name === "--tools" && given === null && (value !== undefined || i + 1 < after.length))
+      tools = value ?? after[i + 1]!;
+  }
+  const locked = readOnly || after.includes("--read-only");
+  return [...(tools ? ["--tools", tools] : []), ...(locked ? ["--read-only"] : [])];
+}
+
+/**
+ * Drop the --tools and --read-only flags after the selfgraph command.
+ *
+ * @param args (string[]): the arguments.
+ * @return (string[]): the arguments without them.
+ */
+function withoutProfile(args: string[]): string[] {
+  const at = commandAt(args);
+  const out = args.slice(0, at + 1);
+  for (let i = at + 1; i < args.length; i++) {
+    if (args[i] === "--tools") i++;
+    else if (args[i] !== "--read-only" && !args[i]!.startsWith("--tools=")) out.push(args[i]!);
+  }
+  return out;
+}
+
+/**
+ * Read the existing entry's args, leaving a config that does not parse for the merge to report.
+ *
+ * @param text (string | null): the config text, or null when the file does not exist.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @param shown (string): the file as shown to the user.
+ * @return (string[]): the args, or none.
+ */
+function previousArgs(text: string | null, key: string | null, shown: string): string[] {
+  try {
+    return entryArgs(text ?? "", key, shown);
+  } catch (exc) {
+    if (exc instanceof ValidationError && exc.field !== "args") return [];
+    throw exc;
+  }
+}
+
+/**
+ * Report whether an entry serves read-only: --read-only in its args, or SELFGRAPH_READ_ONLY on in its env.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (boolean): true when read-only, or when its env value does not parse.
+ */
+function entryReadOnly(text: string, key: string | null): boolean {
+  if (entryArgs(text, key).includes("--read-only")) return true;
+  try {
+    return switchSetting(entryEnv(text, key).SELFGRAPH_READ_ONLY ?? null);
+  } catch (exc) {
+    if (exc instanceof ValidationError) return true;
+    throw exc;
+  }
+}
+
+/**
  * Merge or remove the selfgraph server in a JSON config, preserving its existing environment.
  *
  * @param text (string | null): the file's text, or null when it does not exist.
@@ -239,8 +337,13 @@ function merge(text: string | null, key: string, entry: Record<string, unknown> 
       ...(previous.env as Record<string, unknown> | undefined),
       ...(entry.env as Record<string, unknown> | undefined),
     };
-    if (previous.command === SERVER_COMMAND && entry.command === SERVER_COMMAND)
-      entry = { ...entry, args: keepArgs(previous.args, entry.args as string[]) };
+    if (previous.command === SERVER_COMMAND && entry.command === SERVER_COMMAND) {
+      const next = entry.args as string[];
+      entry = {
+        ...entry,
+        args: [...withoutProfile(keepArgs(previous.args, next)), ...profileFlags(next, null, false)],
+      };
+    }
     data[key] = { ...servers, [SERVER]: { ...previous, ...entry, ...(Object.keys(env).length && { env }) } };
   }
   return `${JSON.stringify(data, null, 2)}\n`;
@@ -420,14 +523,13 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
     for (const [index, [first, parts]] of headers.entries()) {
       if (parts.join(".") !== TOML_TABLE) continue;
       const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
-      if (!/^command\s*=\s*"npx"\s*$/m.test(table)) continue;
-      const args = /^args\s*=\s*(\[[^\n]*\])/m.exec(table)?.[1];
-      if (args) {
-        try {
-          const prior = parseJson(args, "");
-          entry = { ...entry, args: keepArgs(prior, entry.args) };
-        } catch {}
-      }
+      const prior = entryArgs(text ?? "", null, shown);
+      if (!/^command\s*=\s*("npx"|'npx')\s*$/m.test(table) || !prior.length) continue;
+      const next: string[] = entry.args;
+      entry = {
+        ...entry,
+        args: [...withoutProfile(keepArgs(prior, next)), ...profileFlags(next, null, false)],
+      };
     }
   }
   const blocks: Array<[number, number]> = [];
@@ -551,6 +653,8 @@ export function planInstall(
     cwd: string;
     home: string;
     existingOnly?: boolean;
+    tools?: string | null;
+    readOnly?: boolean;
   },
 ): Change[] {
   const settings = Object.entries(options.settings);
@@ -594,6 +698,7 @@ export function planInstall(
           }),
         };
     const notes = agent.notes?.[scope];
+    let locked = false;
     for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : []), ...(notes ? [notes] : [])]) {
       const path = join(roots[scope], rel);
       const shown = scope === "project" ? rel : `~/${rel}`;
@@ -601,22 +706,28 @@ export function planInstall(
       let text: string | null;
       let files: Record<string, string> | undefined;
       if (rel === notes) {
-        const block = options.remove ? null : `${NOTES_START}\n${skillFiles()["references/memory.md"]}${NOTES_END}\n`;
+        const block = options.remove ? null : `${NOTES_START}\n${installedSkill(locked)[MEMORY]}${NOTES_END}\n`;
         text = mergeBlock(old, block, NOTES_BLOCK, rel.endsWith(".mdc") ? MDC_HEAD : "");
       } else if (rel !== SKILL) {
         const write = (value: ServerEntry | null) =>
           agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
+        if (entry)
+          entry.args = [
+            ...options.args,
+            ...profileFlags(previousArgs(old, agent.key, shown), options.tools ?? null, options.readOnly === true),
+          ];
         text = write(entry);
         const pkg =
           entry?.command === SERVER_COMMAND && text !== null
             ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
             : null;
         if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
+        if (entry && text !== null) locked = entryReadOnly(text, agent.key);
       } else if (options.remove) {
         text = null;
         files = {};
       } else {
-        files = skillFiles();
+        files = installedSkill(locked);
         text = files["SKILL.md"]!;
       }
       const isPrivate = scope === "user" && rel === agent.files[scope];
@@ -974,14 +1085,14 @@ const isStorePackage = (spec: string): boolean => STORE_PACKAGE_NAMES.includes(p
  * @param previous (unknown): the existing entry's arguments.
  * @param next (string[]): the new arguments, with the package of the entry's store when it needs one. The default
  *   ones keep the existing arguments and add any default package they lack, and others replace them. Either way, only the store package in next stays, and
- *   an existing spec of it, such as a pinned version, wins.
+ *   an existing spec of it, such as a pinned version, wins, while an unversioned @hydradb/selfgraph takes this package's version.
  * @return (string[]): the arguments to write.
  */
 function keepArgs(previous: unknown, next: string[]): string[] {
   if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
   const wanted = packagesOf(next).filter(isStorePackage);
   const names = wanted.map(packageName);
-  const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
+  const store = (spec: string) => (!isStorePackage(spec) || names.includes(packageName(spec))) && spec !== PACKAGE;
   const defaults = packagesOf(SERVER_ARGS);
   if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
     return withPackages(previous, [...defaults, ...wanted], store);
@@ -989,7 +1100,48 @@ function keepArgs(previous: unknown, next: string[]): string[] {
   return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
 }
 
-const TOML_STRING = /^[ \t]*=[ \t]*("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*')/;
+const TOML_ITEM = /"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/y;
+const TOML_STRING = new RegExp(`^[ \\t]*=[ \\t]*(${TOML_ITEM.source})`);
+const TOML_GAP = /(?:[ \t\r\n]|#[^\n]*)*/y;
+
+/**
+ * Match a sticky pattern at a position.
+ *
+ * @param pattern (RegExp): a sticky pattern.
+ * @param text (string): the text.
+ * @param at (number): where the match starts.
+ * @return (RegExpExecArray | null): the match, or null when there is none.
+ */
+function stickyAt(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+/**
+ * Read a TOML array of strings after a key, on one line or across several.
+ *
+ * @param text (string): the table text.
+ * @param at (number): where the `=` after the key starts.
+ * @return (string[] | null): the strings, or null when the value is not an array of strings.
+ */
+function tomlStrings(text: string, at: number): string[] | null {
+  const opened = stickyAt(/[ \t]*=[ \t]*\[/y, text, at);
+  if (!opened) return null;
+  const out: string[] = [];
+  let i = at + opened[0].length;
+  for (;;) {
+    i += stickyAt(TOML_GAP, text, i)![0].length;
+    if (text.startsWith("]", i)) return out;
+    const item = stickyAt(TOML_ITEM, text, i);
+    const value = item ? tomlText(item[0]) : null;
+    if (item === null || value === null) return null;
+    out.push(value);
+    i += item[0].length;
+    i += stickyAt(TOML_GAP, text, i)![0].length;
+    if (text.startsWith(",", i)) i++;
+    else if (!text.startsWith("]", i)) return null;
+  }
+}
 
 /**
  * Decode a TOML string value: basic, literal, or either multi-line form.
@@ -1053,9 +1205,10 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
  *
  * @param text (string): the config text.
  * @param key (string | null): the object that holds the servers, or null for a TOML file.
- * @return (string[]): the args, or none when they are not a list of strings.
+ * @param shown (string): the file as shown to the user.
+ * @return (string[]): the args, or none when they are not a list of strings; TOML args that do not parse throw.
  */
-export function entryArgs(text: string, key: string | null): string[] {
+export function entryArgs(text: string, key: string | null, shown = ""): string[] {
   let args: unknown = null;
   if (key !== null) {
     const data = parseJson(text, "") as Record<string, unknown>;
@@ -1068,9 +1221,16 @@ export function entryArgs(text: string, key: string | null): string[] {
     for (const [index, [first, parts]] of headers.entries()) {
       if (parts.join(".") !== TOML_TABLE) continue;
       const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
-      try {
-        args = parseJson(/^args\s*=\s*(\[[^\n]*\])/m.exec(table)?.[1] ?? "null", "");
-      } catch {}
+      for (let at = 0; at < table.length; at = table.indexOf("\n", at) + 1 || table.length) {
+        const name = tomlKey(table, at);
+        if (name?.[0].length !== 1 || name[0][0] !== "args") continue;
+        args = tomlStrings(table, name[1]);
+        if (args === null)
+          throw new ValidationError(
+            `cannot update ${pyRepr(shown)}: ${TOML_TABLE} args is not an array of strings; fix or remove it`,
+            { code: "invalid_setting", field: "args" },
+          );
+      }
     }
   }
   return Array.isArray(args) && args.every((value) => typeof value === "string") ? args : [];

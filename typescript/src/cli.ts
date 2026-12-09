@@ -1477,17 +1477,25 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--global", "write the user-level config")
     .option("--dry-run", "print what would change and write nothing")
     .option("--remove", "remove the selfgraph server, the Claude Code skill, and the memory instructions")
+    .option(
+      "--tools <profile>",
+      "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)",
+    )
+    .option("--read-only", "serve only the read tools; an entry that already is stays read-only")
     .configureHelp({ showGlobalOptions: true })
     .action(async (agents: string[], o, cmd) => {
       const settings = connectSettings(cmd);
+      const { tools: _, ...given } = givenSettings(cmd, settings);
       const changes = planInstall(agents, {
         user: o.global === true,
         remove: o.remove === true,
         command: SERVER_COMMAND,
         args: SERVER_ARGS,
-        settings: givenSettings(cmd, settings),
+        settings: given,
         cwd: process.cwd(),
         home: homedir(),
+        tools: o.tools === undefined ? null : settings.tools,
+        readOnly: o.readOnly === true,
       });
       await writeOut(`${applyChanges(changes, o.dryRun === true).join("\n")}\n`);
       if (changes.length && !o.remove && storeKind(settings) === "hydradb" && !parseAuth(settings.auth)?.[1].trim())

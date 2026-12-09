@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from selfgraph.runtime import SETTING_KEYS
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = (ROOT / ("skill/SKILL.md" if (ROOT / "skill/SKILL.md").is_file() else "SKILL.md")).read_text(encoding="utf-8")
 MEMORY = (ROOT / ("skill/" if (ROOT / "skill").is_dir() else "") / "references/memory.md").read_text(encoding="utf-8")
+READ_ONLY_MEMORY = (ROOT / "skill/references/memory-read-only.md").read_text(encoding="utf-8")
 CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n'
 
 
@@ -204,6 +206,67 @@ def test_skill_directory_is_installed_repaired_and_removed(capsys, dirs):
     assert reference.read_text() == text
     assert install(capsys, "claude", "--remove")[0] == 0
     assert not target.exists()
+
+
+@pytest.mark.parametrize("flags", [[], ["--read-only"], ["--tools", "write"], ["--tools", "all", "--read-only"]])
+def test_installed_instructions_name_only_the_tools_the_entry_serves(capsys, dirs, flags):
+    from selfgraph.mcp.server import TOOLS, _served_tools
+
+    project, _ = dirs
+    assert install(capsys, "claude", "codex", *flags)[0] == 0
+    profile = flags[1] if "--tools" in flags else "core"
+    served = {fn.__name__ for fn in _served_tools("--read-only" in flags, profile)}
+    texts = [p.read_text(encoding="utf-8") for p in (project / ".claude/skills/selfgraph").rglob("*.md")]
+    texts.append((project / "AGENTS.md").read_text(encoding="utf-8"))
+    named = {word for text in texts for word in re.findall(r"`([a-z_]+)`", text)} & {fn.__name__ for fn in TOOLS}
+    assert "retrieve" in named and named <= served
+    assert not (project / ".claude/skills/selfgraph/typescript").exists()
+
+
+def test_install_takes_and_keeps_tools_and_read_only(capsys, dirs):
+    project, _ = dirs
+    path = project / ".mcp.json"
+    entry = {
+        "command": "selfgraph",
+        "args": ["mcp", "--read-only", "--tools", "write"],
+        "timeout": 90,
+        "env": {"V": "x"},
+    }
+    path.write_text(json.dumps({"mcpServers": {"selfgraph": entry}}))
+    assert install(capsys, "claude")[0] == 0
+    server = json.loads(path.read_text())["mcpServers"]["selfgraph"]
+    assert server == {**entry, "type": "stdio", "args": ["mcp", "--tools", "write", "--read-only"]}
+    assert (project / ".claude/skills/selfgraph/references/memory.md").read_text(encoding="utf-8") == READ_ONLY_MEMORY
+    assert install(capsys, "claude", "--tools", "Admin")[0] == 0
+    assert json.loads(path.read_text())["mcpServers"]["selfgraph"]["args"] == ["mcp", "--tools", "admin", "--read-only"]
+    assert install(capsys, "claude")[1][0] == "claude: unchanged .mcp.json"
+    assert install(capsys, "codex", "--tools", "write", "--read-only")[0] == 0
+    assert 'args = ["mcp", "--tools", "write", "--read-only"]' in (project / ".codex/config.toml").read_text()
+    assert READ_ONLY_MEMORY in (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert install(capsys, "codex")[1][0] == "codex: unchanged .codex/config.toml"
+    assert install(capsys, "claude", "--tools", "full")[0] == 2
+
+
+def test_codex_rerun_reads_multi_line_and_literal_args_and_takes_the_last_tools(capsys, dirs):
+    project, _ = dirs
+    path = project / ".codex/config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = [\n  'mcp', # server\n  '--tools', \"write\",\n"
+        "  '''--tools=admin''',\n  \"--read-only\",\n]\n"
+    )
+    assert install(capsys, "codex")[0] == 0
+    assert 'args = ["mcp", "--tools", "admin", "--read-only"]' in path.read_text()
+    assert READ_ONLY_MEMORY in (project / "AGENTS.md").read_text(encoding="utf-8")
+    path.write_text("[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = ['mcp', 1]\n")
+    before = snapshot(project)
+    code, out, err = install(capsys, "codex")
+    assert (code, out) == (2, [])
+    assert err[0] == (
+        "error[invalid_setting]: cannot update '.codex/config.toml': mcp_servers.selfgraph args is not an array of "
+        "strings; fix or remove it"
+    )
+    assert snapshot(project) == before
 
 
 @pytest.fixture

@@ -1498,7 +1498,11 @@ export function codeHooks(): {
       cwd: temp,
       home: temp,
     });
-    const skill = skillChanges[1]!.files;
+    const skill = Object.fromEntries(
+      Object.entries(skillChanges[1]!.files!).filter(
+        ([rel]) => rel.startsWith("references/") || rel.startsWith("scripts/"),
+      ),
+    );
     const path = join(temp, ".cursor/mcp.json");
     mkdirSync(dirname(path));
     writeFileSync(path, '{"mcpServers":{"selfgraph":{"env":{"SELFGRAPH_STORE":"kuzu","SELFGRAPH_URI":"graph.kuzu"}}}}');
@@ -1515,7 +1519,46 @@ export function codeHooks(): {
       config: JSON.parse(changes[0]!.text!),
       preview: applyChanges(changes, true),
       credential_preview: [] as string[],
+      profile: [] as unknown[],
     };
+    const locked = join(temp, "profile");
+    mkdirSync(locked);
+    writeFileSync(
+      join(locked, ".mcp.json"),
+      '{"mcpServers":{"selfgraph":{"args":["mcp","--tools=write","--read-only"],"timeout":90}}}',
+    );
+    for (const tools of [null, "admin"]) {
+      const changes = planInstall(["claude"], {
+        user: false,
+        remove: false,
+        command: "selfgraph",
+        args: ["mcp"],
+        settings: {},
+        cwd: locked,
+        home: locked,
+        tools,
+      });
+      install.profile.push([JSON.parse(changes[0]!.text!), changes[1]!.files!["references/memory.md"]]);
+    }
+    mkdirSync(join(locked, ".codex"));
+    writeFileSync(
+      join(locked, ".codex/config.toml"),
+      "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = [\n  'mcp', '--tools', \"write\",\n" +
+        "  '''--tools=admin''', # last wins\n  \"--read-only\",\n]\n",
+    );
+    for (const tools of [null, "core"]) {
+      const changes = planInstall(["codex"], {
+        user: false,
+        remove: false,
+        command: "selfgraph",
+        args: ["mcp"],
+        settings: {},
+        cwd: locked,
+        home: locked,
+        tools,
+      });
+      install.profile.push([changes[0]!.text, changes[1]!.text]);
+    }
     const existingConfig = {
       mcpServers: {
         selfgraph: {

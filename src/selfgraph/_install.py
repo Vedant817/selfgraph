@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError, mask_uri
-from .runtime import GraphSettings, parse_json, store_kind
+from .runtime import GraphSettings, _switch, parse_json, store_kind
 
 __all__ = [
     "AGENTS",
@@ -36,6 +36,8 @@ __all__ = [
 
 _SERVER = "selfgraph"
 _SKILL = ".claude/skills/selfgraph/SKILL.md"
+_MEMORY = "references/memory.md"
+_READ_ONLY_MEMORY = "references/memory-read-only.md"
 _SECRETS = ("auth", "llm_api_key")
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -174,7 +176,9 @@ def missing_server_packages(stores: Sequence[str]) -> str | None:
     )
 
 
-_TOML_STRING = re.compile(r"[ \t]*=[ \t]*(\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')")
+_TOML_ITEM = re.compile(r"\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*'")
+_TOML_STRING = re.compile(rf"[ \t]*=[ \t]*({_TOML_ITEM.pattern})")
+_TOML_GAP = re.compile(r"(?:[ \t\r\n]|#[^\n]*)*")
 
 
 def _toml_text(raw: str) -> str | None:
@@ -195,12 +199,41 @@ def _toml_text(raw: str) -> str | None:
         return None
 
 
-def _entry_args(text: str, key: str | None) -> list[str]:
+def _toml_strings(text: str, at: int) -> list[str] | None:
+    """Read a TOML array of strings after a key, on one line or across several.
+
+    @param text (str): the table text.
+    @param at (int): where the `=` after the key starts.
+    @return (list[str] | None): the strings, or None when the value is not an array of strings.
+    """
+    opened = re.compile(r"[ \t]*=[ \t]*\[").match(text, at)
+    if not opened:
+        return None
+    out: list[str] = []
+    i = opened.end()
+    while True:
+        i = _TOML_GAP.match(text, i).end()
+        if text.startswith("]", i):
+            return out
+        item = _TOML_ITEM.match(text, i)
+        value = _toml_text(item[0]) if item else None
+        if item is None or value is None:
+            return None
+        out.append(value)
+        i = _TOML_GAP.match(text, item.end()).end()
+        if text.startswith(",", i):
+            i += 1
+        elif not text.startswith("]", i):
+            return None
+
+
+def _entry_args(text: str, key: str | None, shown: str = "") -> list[str]:
     """Read the selfgraph entry's args from a config file's text.
 
     @param text (str): the config text.
     @param key (str | None): the object that holds the servers, or None for a TOML file.
-    @return (list[str]): the args, or none when they are not a list of strings.
+    @param shown (str): the file as shown to the user.
+    @return (list[str]): the args, or none when they are not a list of strings; TOML args that do not parse raise.
     """
     args: Any = None
     if key is not None:
@@ -215,11 +248,19 @@ def _entry_args(text: str, key: str | None) -> list[str]:
             if parts != list(_TOML_TABLE):
                 continue
             table = "".join(lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)])
-            found = re.search(r"^args\s*=\s*(\[[^\n]*\])", table, re.M)
-            try:
-                args = parse_json(found[1]) if found else None
-            except ValidationError:
-                args = None
+            at = 0
+            while at < len(table):
+                name = _toml_key(table, at)
+                if name and name[0] == ["args"]:
+                    args = _toml_strings(table, name[1])
+                    if args is None:
+                        raise ValidationError(
+                            f"cannot update {shown!r}: {'.'.join(_TOML_TABLE)} args is not an array of strings; "
+                            "fix or remove it",
+                            code="invalid_setting",
+                            field="args",
+                        )
+                at = table.find("\n", at) + 1 or len(table)
     return list(args) if isinstance(args, list) and all(isinstance(a, str) for a in args) else []
 
 
@@ -272,6 +313,54 @@ def _entry_env(text: str, key: str | None) -> dict[str, str]:
                 at = value.end()
             at = table.find("\n", at) + 1 or len(table)
     return out
+
+
+def _profile_flags(previous: Sequence[str], tools: str | None, read_only: bool) -> list[str]:
+    """The --tools and --read-only flags an entry keeps: those given, else those its args already had.
+
+    @param previous (Sequence[str]): the existing entry's args.
+    @param tools (str | None): the tool profile given, or None to keep the existing one.
+    @param read_only (bool): whether --read-only was given; an existing one is kept either way.
+    @return (list[str]): the flags to append to the server args.
+    """
+    given = tools
+    for i, arg in enumerate(previous):
+        name, sep, value = arg.partition("=")
+        if name == "--tools" and given is None and (sep or i + 1 < len(previous)):
+            tools = value if sep else previous[i + 1]
+    read_only = read_only or "--read-only" in previous
+    return [*(["--tools", tools] if tools else []), *(["--read-only"] if read_only else [])]
+
+
+def _previous_args(text: str | None, key: str | None, shown: str) -> list[str]:
+    """Read the existing entry's args, leaving a config that does not parse for the merge to report.
+
+    @param text (str | None): the config text, or None when the file does not exist.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @param shown (str): the file as shown to the user.
+    @return (list[str]): the args, or none.
+    """
+    try:
+        return _entry_args(text or "", key, shown)
+    except ValidationError as exc:
+        if exc.field == "args":
+            raise
+        return []
+
+
+def _entry_read_only(text: str, key: str | None) -> bool:
+    """Report whether an entry serves read-only: --read-only in its args, or SELFGRAPH_READ_ONLY on in its env.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (bool): True when read-only, or when its env value does not parse.
+    """
+    if "--read-only" in _entry_args(text, key):
+        return True
+    try:
+        return _switch(_entry_env(text, key).get("SELFGRAPH_READ_ONLY"))
+    except ValidationError:
+        return True
 
 
 def server_command() -> tuple[str, list[str]]:
@@ -366,6 +455,17 @@ def _skill_files() -> dict[str, str]:
         if (path / "SKILL.md").is_file():
             return collect(path)
     raise ValidationError("skill directory is missing from this install; reinstall selfgraph")
+
+
+def _installed_skill(read_only: bool) -> dict[str, str]:
+    """The Python skill files install writes, with the memory reference that matches the server.
+
+    @param read_only (bool): whether the server is read-only, so the memory reference names no write tool.
+    @return (dict[str, str]): relative paths and text.
+    """
+    files = {rel: text for rel, text in _skill_files().items() if not rel.startswith("typescript/")}
+    read_only_memory = files.pop(_READ_ONLY_MEMORY)
+    return {**files, _MEMORY: read_only_memory} if read_only else files
 
 
 def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str) -> str | None:
@@ -689,6 +789,8 @@ def plan_install(
     cwd: Path,
     home: Path,
     existing_only: bool = False,
+    tools: str | None = None,
+    read_only: bool = False,
 ) -> list[Change]:
     """Work out every file install would write or remove, reading them all before anything is written.
 
@@ -701,6 +803,8 @@ def plan_install(
     @param cwd (Path): the project folder.
     @param home (Path): the user's home folder.
     @param existing_only (bool): update only entries that already hold this server.
+    @param tools (str | None): the tool profile to serve, or None to keep the entry's.
+    @param read_only (bool): serve read-only; an entry that already is stays read-only.
     @return (list[Change]): one change per file, in output order.
     """
     secret = _secret(settings)
@@ -737,6 +841,7 @@ def plan_install(
             if settings:
                 entry["env"] = {f"SELFGRAPH_{key.upper()}": value for key, value in settings.items()}
         notes = agent.notes.get(scope)
+        locked = False
         for rel in [agent.files[scope], *([_SKILL] if name == "claude" else []), *([notes] if notes else [])]:
             path = roots[scope] / rel
             shown = rel if scope == "project" else f"~/{rel}"
@@ -744,17 +849,20 @@ def plan_install(
             files = None
             store = None
             if rel == notes:
-                block = None if remove else f"{_NOTES_START}\n{_skill_files()['references/memory.md']}{_NOTES_END}\n"
+                block = None if remove else f"{_NOTES_START}\n{_installed_skill(locked)[_MEMORY]}{_NOTES_END}\n"
                 new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "")
             elif rel != _SKILL:
+                if entry is not None:
+                    entry["args"] = [*args, *_profile_flags(_previous_args(old, agent.key, shown), tools, read_only)]
                 new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
+                    locked = _entry_read_only(new, agent.key)
             elif remove:
                 new = None
                 files = {}
             else:
-                files = _skill_files()
+                files = _installed_skill(locked)
                 new = files["SKILL.md"]
             if old is not None or new is not None:
                 changed = new != old or any(

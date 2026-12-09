@@ -17,14 +17,13 @@ groups stored entities the fuzzy default resolver would merge (shared external i
 similar name `distinct_names` keeps together, so `Project 12` and `Project 13` never pair), highest confidence
 first; pass two ids of a group to `entities.merge`. Its similarity pass compares every same-type pair, so
 `max_comparisons=N` fails it with `scan_too_large` past N pairs (MCP default 1,000,000); narrow with `type`.
-CLI `selfgraph maintenance duplicate-entities`, MCP `maintenance_duplicate_entities`. `rename_type(old, new, dry_run=True)` gives every entity of type `old` the
+CLI `selfgraph maintenance duplicate-entities`. `rename_type(old, new, dry_run=True)` gives every entity of type `old` the
 type `new` and id `<new>:<name part>`, moving its relations (every version), preferences, decisions, evidence,
 and merge records to the new id; a new id already stored is listed in `conflicts` and the apply raises
 `ConflictError` before writing. `kind="relation"` renames a relation type instead, keeping every version and
-deriving its ids again. CLI `selfgraph maintenance rename-type OLD NEW [--relation] --apply`, MCP
-`maintenance_rename_type`. `migrate_attributes(type, action, from_key=None, to_key=None, key=None, value=None,
+deriving its ids again. CLI `selfgraph maintenance rename-type OLD NEW [--relation] --apply`.
+`migrate_attributes(type, action, from_key=None, to_key=None, key=None, value=None,
 dry_run=True)` renames, drops, or defaults entity properties in the namespace. Rename clashes keep both keys
 and report entity ids. Null counts as present. CLI `selfgraph maintenance migrate-attributes TYPE ACTION`
-takes `--from-key`, `--to-key`, `--key`, `--value` (JSON or text), and `--apply`. MCP
-`maintenance_migrate_attributes` is destructive, idempotent, and excluded in read-only mode. TypeScript uses
+takes `--from-key`, `--to-key`, `--key`, `--value` (JSON or text), and `--apply`. TypeScript uses
 `migrateAttributes(type, action, options)`. See `docs/maintenance.md`.

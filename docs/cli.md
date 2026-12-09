@@ -137,7 +137,7 @@ rather than library settings ([errors](errors.md#messages)).
 
 ### `install`
 
-`install [AGENT ...] [--global] [--dry-run] [--remove]` writes the `selfgraph`
+`install [AGENT ...] [--global] [--dry-run] [--remove] [--tools PROFILE] [--read-only]` writes the `selfgraph`
 server entry into each agent's MCP config, and a memory block into its
 instructions file.
 
@@ -147,6 +147,8 @@ instructions file.
 | `--global` | Write the user-level file instead of the project's. `vscode` has none. |
 | `--dry-run` | Print what would change and write nothing. |
 | `--remove` | Delete the `selfgraph` entry, the Claude Code skill, and the memory block, keeping the rest. |
+| `--tools PROFILE` | Serve `core`, `write`, `admin`, or `all`. Default: the profile the entry already has, else `core`. |
+| `--read-only` | Serve only the read tools. An entry that already is stays read-only on a rerun. |
 
 The connection flags you pass go into the entry's `env` as `SELFGRAPH_*`
 variables. It prints one line per file, such as `claude: wrote .mcp.json`, then

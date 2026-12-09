@@ -107,6 +107,8 @@ _MAINTENANCE_PRUNE_HELP = (
     "no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false"
 )
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
+_INSTALL_TOOLS_HELP = "tool profile the server serves: core, write, admin, or all (default: the entry's, else core)"
+_INSTALL_READ_ONLY_HELP = "serve only the read tools; an entry that already is stays read-only"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
     "entities": "Entity",
@@ -1129,6 +1131,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="remove the selfgraph server, the Claude Code skill, and the memory instructions",
     )
+    ins.add_argument("--tools", help=_INSTALL_TOOLS_HELP)
+    ins.add_argument("--read-only", action="store_true", default=None, help=_INSTALL_READ_ONLY_HELP)
     _add_globals(ins, nested=True, listed=True)
     ins.set_defaults(func=None)
     llm = sub.add_parser("llm", help="configure LLM extraction").add_subparsers(dest="llm_action", required=True)
@@ -1966,9 +1970,11 @@ def _install(args: argparse.Namespace, given: dict[str, str], settings: GraphSet
         remove=args.remove,
         command=command,
         args=server_args,
-        settings=given,
+        settings={key: value for key, value in given.items() if key not in ("tools", "read_only")},
         cwd=Path.cwd(),
         home=Path.home(),
+        tools=settings.tools if args.tools is not None else None,
+        read_only=args.read_only is True,
     )
     missing = None if args.remove else missing_server_packages([c.store for c in changes if c.store])
     if missing:

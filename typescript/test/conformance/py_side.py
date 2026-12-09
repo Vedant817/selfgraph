@@ -1312,7 +1312,7 @@ def code_hooks():
             cwd=Path(temp),
             home=Path(temp),
         )
-        skill = changes[1].files
+        skill = {rel: text for rel, text in changes[1].files.items() if rel.startswith(("references/", "scripts/"))}
         path = Path(temp) / ".cursor/mcp.json"
         path.parent.mkdir()
         path.write_text('{"mcpServers":{"selfgraph":{"env":{"SELFGRAPH_STORE":"kuzu","SELFGRAPH_URI":"graph.kuzu"}}}}')
@@ -1327,6 +1327,43 @@ def code_hooks():
             home=Path(temp),
         )
         install = {"config": json.loads(changes[0].text), "preview": apply_changes(changes, dry_run=True)}
+        locked = Path(temp) / "profile"
+        locked.mkdir()
+        (locked / ".mcp.json").write_text(
+            '{"mcpServers":{"selfgraph":{"args":["mcp","--tools=write","--read-only"],"timeout":90}}}'
+        )
+        install["profile"] = []
+        for tools in (None, "admin"):
+            changes = plan_install(
+                ["claude"],
+                user=False,
+                remove=False,
+                command="selfgraph",
+                args=["mcp"],
+                settings={},
+                cwd=locked,
+                home=locked,
+                tools=tools,
+            )
+            install["profile"].append([json.loads(changes[0].text), changes[1].files["references/memory.md"]])
+        (locked / ".codex").mkdir()
+        (locked / ".codex/config.toml").write_text(
+            "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = [\n  'mcp', '--tools', \"write\",\n"
+            "  '''--tools=admin''', # last wins\n  \"--read-only\",\n]\n"
+        )
+        for tools in (None, "core"):
+            changes = plan_install(
+                ["codex"],
+                user=False,
+                remove=False,
+                command="selfgraph",
+                args=["mcp"],
+                settings={},
+                cwd=locked,
+                home=locked,
+                tools=tools,
+            )
+            install["profile"].append([changes[0].text, changes[1].text])
         existing_config = {
             "mcpServers": {
                 "selfgraph": {
