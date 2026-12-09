@@ -64,6 +64,7 @@ from .runtime import (
     current_relation,
     dumps,
     ignored_settings,
+    maintain,
     namespace_listing,
     parse_json,
     parse_time,
@@ -72,6 +73,7 @@ from .runtime import (
     read_text,
     require_changes,
     scan_folder,
+    scheduled_prune,
     settings_from_env,
     store_kind,
     surfaced,
@@ -96,6 +98,14 @@ _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names di
     selfgraph query "MATCH (n:N {label: 'Entity', ns: \\$ns}) RETURN n.id, n.doc LIMIT 5" --param ns=default"""
 _READ_ONLY_HELP = "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)"
 _REMOTE_CODE_HELP = "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)"
+_MAINTENANCE_EVERY_HELP = (
+    "prune in the background now and then every INTERVAL, from 1m to 2w, such as 6h (default "
+    "$SELFGRAPH_MAINTENANCE_EVERY, else never)"
+)
+_MAINTENANCE_PRUNE_HELP = (
+    "maintenance_prune arguments for each background run, as a JSON object (default $SELFGRAPH_MAINTENANCE_PRUNE; with "
+    "no criterion, orphans and history retired over 30d ago); plans only unless dry_run is false"
+)
 _TOOLS_HELP = "tool profile to serve: core, write, admin, or all (default $SELFGRAPH_TOOLS, else core)"
 _NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"
 _OBJECT_TYPES = {
@@ -418,19 +428,55 @@ async def _diff(graph, args):
     return _Text("\n".join(lines + more))
 
 
+def _prune_args(args) -> dict[str, Any]:
+    """The graph.maintenance.prune arguments a parsed prune or maintenance run command asks for.
+
+    @param args (argparse.Namespace): the parsed command.
+    @return (dict[str, Any]): the keyword arguments for prune.
+    """
+    return {
+        "min_relevance": args.min_relevance,
+        "older_than": args.older_than,
+        "types": args.type,
+        "relation_types": args.relation_type,
+        "orphaned": args.orphaned,
+        "retired_before": args.retired_before,
+        "include_certified": args.include_certified,
+        "dry_run": not args.apply,
+    }
+
+
 async def _prune(graph, args):
-    return surfaced(
-        await graph.maintenance.prune(
-            min_relevance=args.min_relevance,
-            older_than=args.older_than,
-            types=args.type,
-            relation_types=args.relation_type,
-            orphaned=args.orphaned,
-            retired_before=args.retired_before,
-            include_certified=args.include_certified,
-            dry_run=not args.apply,
-        )
-    )
+    return surfaced(await graph.maintenance.prune(**_prune_args(args)))
+
+
+async def _maintenance_loop(graph, args) -> AsyncIterator[str]:
+    """Run maintenance now and then every --every, yielding a line per run and logging a run that fails.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed maintenance run command; every holds the seconds between runs.
+    @return (AsyncIterator[str]): one line per run that finished.
+    """
+    prune = scheduled_prune(_prune_args(args))
+    while True:
+        try:
+            line = await maintain(graph, prune)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("selfgraph").warning("maintenance failed: %s", summarize_error(exc))
+        else:
+            yield line
+        await asyncio.sleep(args.every)
+
+
+async def _maintenance_run(graph, args) -> None:
+    """Run maintenance on a schedule until interrupted, printing a line per run.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed maintenance run command.
+    @return (None): nothing.
+    """
+    async for line in _maintenance_loop(graph, args):
+        print(line, flush=True)
 
 
 def _metadata(items: list[str] | None) -> dict[str, Any] | None:
@@ -463,6 +509,26 @@ def _evidence(items: list[str] | None) -> list[Any] | None:
         value = parse_json(item, " in --evidence", "evidence")
         out.extend(value if isinstance(value, list) else [value])
     return out
+
+
+def _add_prune_flags(p: argparse.ArgumentParser) -> None:
+    """Add the prune criteria and --apply to a prune or maintenance run parser.
+
+    @param p (argparse.ArgumentParser): the subcommand parser.
+    @return (None): nothing.
+    """
+    p.add_argument("--min-relevance", type=float, help="remove items whose relevance is below this")
+    p.add_argument("--older-than", type=_time("older_than"), help=f"remove items last touched before this ({_ISO})")
+    p.add_argument("--type", action="append", help="only consider entities of this type (repeatable)")
+    p.add_argument("--relation-type", action="append", help="only consider relations of this type (repeatable)")
+    p.add_argument("--orphaned", action="store_true", help="remove only entities nothing references")
+    p.add_argument(
+        "--retired-before", type=_time("retired_before"), help=f"remove relation versions retired before this ({_ISO})"
+    )
+    p.add_argument(
+        "--include-certified", action="store_true", help="also remove certified relations and the entities they connect"
+    )
+    p.add_argument("--apply", action="store_true", help="remove what the plan lists")
 
 
 def _add_evidence(p: argparse.ArgumentParser, verb: str = "") -> None:
@@ -667,6 +733,18 @@ def _seconds(value: str) -> float:
     if not seconds > 0 or math.isinf(seconds):
         raise argparse.ArgumentTypeError(f"--watch expects a positive number of seconds, got {value!r}")
     return seconds
+
+
+def _interval(value: str) -> int:
+    """An argparse type for --every: an interval from 1m to 2w, as seconds.
+
+    @param value (str): the flag value.
+    @return (int): the seconds.
+    """
+    try:
+        return _ops.parse_interval(value, "every")
+    except ValidationError as exc:
+        raise argparse.ArgumentTypeError(exc.args[0]) from exc
 
 
 async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: Collection[str]) -> SyncResult:
@@ -1033,6 +1111,8 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
     mcp.add_argument("--allow-remote-code", action="store_true", default=None, help=_REMOTE_CODE_HELP)
     mcp.add_argument("--tools", help=_TOOLS_HELP)
+    mcp.add_argument("--maintenance-every", metavar="INTERVAL", help=_MAINTENANCE_EVERY_HELP)
+    mcp.add_argument("--maintenance-prune", metavar="JSON", help=_MAINTENANCE_PRUNE_HELP)
     _add_globals(mcp, nested=True, listed=True)
     mcp.set_defaults(func=None)
     install_help = (
@@ -1251,19 +1331,22 @@ def build_parser() -> argparse.ArgumentParser:
     mp = mta.add_parser(
         "prune", help="remove low-relevance, old, or orphaned items and retired history; prints the plan unless --apply"
     )
-    mp.add_argument("--min-relevance", type=float, help="remove items whose relevance is below this")
-    mp.add_argument("--older-than", type=_time("older_than"), help=f"remove items last touched before this ({_ISO})")
-    mp.add_argument("--type", action="append", help="only consider entities of this type (repeatable)")
-    mp.add_argument("--relation-type", action="append", help="only consider relations of this type (repeatable)")
-    mp.add_argument("--orphaned", action="store_true", help="remove only entities nothing references")
-    mp.add_argument(
-        "--retired-before", type=_time("retired_before"), help=f"remove relation versions retired before this ({_ISO})"
-    )
-    mp.add_argument(
-        "--include-certified", action="store_true", help="also remove certified relations and the entities they connect"
-    )
-    mp.add_argument("--apply", action="store_true", help="remove what the plan lists")
+    _add_prune_flags(mp)
     mp.set_defaults(func=_prune)
+    mn = mta.add_parser(
+        "run",
+        help="prune now and then every INTERVAL until interrupted, printing a line per run; with no prune criterion, "
+        "prunes orphans and history retired over 30d ago; plans only unless --apply",
+    )
+    mn.add_argument(
+        "--every",
+        required=True,
+        type=_interval,
+        metavar="INTERVAL",
+        help="time between runs, from 1m to 2w, such as 30m, 6h, or 1d",
+    )
+    _add_prune_flags(mn)
+    mn.set_defaults(func=_maintenance_run)
     mc = mta.add_parser("dedupe-relations", help="merge duplicate parallel relations; prints the plan unless --apply")
     mc.add_argument("--apply", action="store_true", help="merge the groups the plan lists")
     mc.set_defaults(func=lambda g, a: g.maintenance.dedupe_relations(dry_run=not a.apply))
@@ -2023,10 +2106,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "mcp":
             from .mcp.server import run_http, run_stdio
 
+            given = {"maintenance_every": args.maintenance_every, "maintenance_prune": args.maintenance_prune}
+            schedule = {key: value for key, value in given.items() if value is not None}
             if args.transport == "http":
-                run_http(settings, host=args.host, port=args.port, token=args.token)
+                run_http(settings, host=args.host, port=args.port, token=args.token, **schedule)
             else:
-                run_stdio(settings)
+                run_stdio(settings, **schedule)
             return 0
         given = {key: v for key, v in flags.items() if v is not None and key not in ignored}
         if args.command in ("llm", "install"):

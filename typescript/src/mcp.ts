@@ -16,6 +16,7 @@ import { realPath } from "./internal/filePath.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
 import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
+import { summarizeError } from "./llm/index.js";
 import {
   type ContextEvidence,
   DEFAULT_STANCE,
@@ -33,6 +34,7 @@ import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges } from "./ops.
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
+import { PRUNE_KEYS, type PruneOptions } from "./resources/maintenance.js";
 import {
   type Direction,
   IMPACT_DEFAULTS,
@@ -51,9 +53,12 @@ import {
   currentRelation,
   type GraphSettings,
   globPattern,
+  maintain,
   namespaceListing,
+  parseJson,
   SYNC_GLOBS,
   scanFolder,
+  scheduledPrune,
   settingsFromEnv,
   surfaced,
   switchSetting,
@@ -65,7 +70,7 @@ import {
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
 import { fromTables } from "./tables.js";
 import type { RerankTier, SeedTier } from "./tiers.js";
-import { checkOptions, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
+import { checkOptions, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
 const WB_END = `(?![${PY_WORD_CLASS}])`;
@@ -1639,13 +1644,85 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   return server;
 }
 
+export interface MaintenanceOptions {
+  maintenanceEvery?: string | null;
+  maintenancePrune?: string | null;
+}
+
+export interface Schedule {
+  seconds: number;
+  prune: PruneOptions;
+}
+
+/**
+ * Check the background maintenance options, falling back to SELFGRAPH_MAINTENANCE_EVERY and _PRUNE.
+ *
+ * @param checked (GraphSettings): the checked backend settings.
+ * @param options (MaintenanceOptions): the interval between runs and the maintenance_prune arguments as a JSON object; a missing one reads the environment.
+ * @return (Schedule | null): the seconds between runs and the prune arguments, or null for no background maintenance.
+ */
+export function maintenanceSchedule(checked: GraphSettings, options: MaintenanceOptions): Schedule | null {
+  const every = options.maintenanceEvery ?? process.env.SELFGRAPH_MAINTENANCE_EVERY;
+  if (!every) return null;
+  const seconds = parseInterval(every, "maintenance_every");
+  const text = options.maintenancePrune ?? process.env.SELFGRAPH_MAINTENANCE_PRUNE;
+  const prune = text ? parseJson(text, " in maintenance_prune", "maintenance_prune") : {};
+  if (prune === null || typeof prune !== "object" || Array.isArray(prune))
+    throw new ValidationError("maintenance_prune must be a JSON object", {
+      code: "invalid_setting",
+      field: "maintenance_prune",
+    });
+  checkOptions("maintenance_prune", prune, PRUNE_KEYS);
+  if ((prune as PruneOptions).dry_run === false && switchSetting(checked.read_only))
+    throw new ValidationError(
+      "a read-only server cannot apply maintenance; drop dry_run false from maintenance_prune",
+      {
+        code: "invalid_setting",
+        field: "maintenance_prune",
+      },
+    );
+  return { seconds, prune: scheduledPrune(prune as PruneOptions) };
+}
+
+/**
+ * Run maintenance now and then every interval on unref'd timers, printing a line per run, or its failure, on stderr.
+ *
+ * @param plan (Schedule | null): the seconds between runs and the prune arguments, or null for none.
+ * @return (() => Promise<void>): stops the timer and waits for a run in progress.
+ */
+export function startMaintenance(plan: Schedule | null): () => Promise<void> {
+  if (plan === null) return async () => undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<void> = Promise.resolve();
+  let stopped = false;
+  const tick = async () => {
+    let line: string;
+    try {
+      line = await maintain(await graph.get(), plan.prune);
+    } catch (exc) {
+      line = `maintenance failed: ${summarizeError(exc)}`;
+    }
+    process.stderr.write(`selfgraph mcp: ${line}\n`);
+    if (!stopped) timer = setTimeout(() => (running = tick()), plan.seconds * 1000).unref();
+  };
+  timer = setTimeout(() => (running = tick()), 0).unref();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await running;
+  };
+}
+
 /**
  * Configure the backend and serve the tools over stdio until the client disconnects.
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
+ * @param options (MaintenanceOptions): prune in the background now and then every maintenanceEvery, such as 6h, with the maintenance_prune arguments in maintenancePrune; with no criterion, orphans and history retired over 30d ago, planned only. A missing option reads SELFGRAPH_MAINTENANCE_EVERY or SELFGRAPH_MAINTENANCE_PRUNE.
  */
-export async function runStdio(value: GraphSettings | null = null): Promise<void> {
-  await configure(checkSettings(value ?? settingsFromEnv()));
+export async function runStdio(value: GraphSettings | null = null, options: MaintenanceOptions = {}): Promise<void> {
+  const checked = checkSettings(value ?? settingsFromEnv());
+  const plan = maintenanceSchedule(checked, options);
+  await configure(checked);
   const server = await buildServer();
   const { StdioServerTransport } = await loadOptional<{ StdioServerTransport: new () => unknown }>(
     "@modelcontextprotocol/sdk/server/stdio.js",
@@ -1653,7 +1730,9 @@ export async function runStdio(value: GraphSettings | null = null): Promise<void
     SelfGraphError,
   );
   await server.connect(new StdioServerTransport());
+  const stop = startMaintenance(plan);
   await new Promise<void>((resolve) => process.stdin.once("close", resolve));
+  await stop();
   await close();
 }
 
@@ -1695,7 +1774,7 @@ function originHost(value: string): string | undefined {
   }
 }
 
-export interface HttpOptions {
+export interface HttpOptions extends MaintenanceOptions {
   host?: string;
   port?: number | string;
   token?: string | null;
@@ -1798,7 +1877,8 @@ interface HttpSession {
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
  * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send;
- *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr.
+ *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr;
+ *   maintenanceEvery and maintenancePrune as for runStdio.
  * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
  */
@@ -1809,6 +1889,7 @@ export async function runHttp(
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
   const { host, port, token: given } = httpOptions(options);
+  const plan = maintenanceSchedule(checked, options);
   const token = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
     StreamableHTTPServerTransport: new (options: {
@@ -1894,9 +1975,11 @@ export async function runHttp(
     http.listen(port, host, resolve);
   });
   const shown = isIPv6(host) ? `[${host}]` : host;
+  const stop = startMaintenance(plan);
   return {
     url: `http://${shown}:${port}/mcp`,
     close: async () => {
+      await stop();
       await Promise.all([...sessions.values()].map(expire));
       http.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => resolve()));

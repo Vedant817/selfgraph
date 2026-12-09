@@ -271,6 +271,22 @@ def is_relative_time(value: Any) -> bool:
     return isinstance(value, str) and _RELATIVE_TIME.fullmatch(value) is not None
 
 
+def parse_interval(value: Any, field: str) -> int:
+    """Read an interval written like a relative time, from 1m to 2w, such as 30m, 6h, or 1d, as seconds.
+
+    @param value (Any): the interval text.
+    @param field (str): the parameter name, for the error.
+    @return (int): the seconds.
+    """
+    match = _RELATIVE_TIME.fullmatch(value) if isinstance(value, str) else None
+    minutes = 0 if match is None else int(match[1]) * _RELATIVE_MINUTES[match[2]]
+    if not 0 < minutes <= _RELATIVE_MINUTES["w"] * 2:
+        raise ValidationError(
+            f"invalid {field}: {value!r} is not an interval from 1m to 2w such as 30m, 6h, or 1d", field=field
+        )
+    return minutes * 60
+
+
 def parse_time(value: Any, field: str, at: datetime | None = None, *, relative: bool = True) -> datetime | None:
     """Accept a datetime, ISO 8601 text in the grammar of _parse_iso (a Z or an offset is honored, none is UTC), or a
     relative time: a positive whole number of minutes (m), hours (h), days (d), or weeks (w) before now, such as 7d.

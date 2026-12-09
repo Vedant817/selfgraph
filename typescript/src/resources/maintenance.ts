@@ -69,7 +69,7 @@ export interface RenameTypeOptions {
 }
 
 const DECAY_KEYS = keysOf<DecayOptions>({ half_life_days: true, now: true, dry_run: true });
-const PRUNE_KEYS = keysOf<PruneOptions>({
+export const PRUNE_KEYS = keysOf<PruneOptions>({
   min_relevance: true,
   older_than: true,
   types: true,

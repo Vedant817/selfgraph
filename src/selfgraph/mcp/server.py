@@ -26,11 +26,13 @@ from pydantic_core import core_schema
 
 from .._cypher_guard import _BLANK, blank_lexical_tokens, check_cypher_limits
 from .._diff import timeline_view
+from .._ops import parse_interval
 from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
+from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT
@@ -50,11 +52,14 @@ from ..runtime import (
     code_roots,
     code_summary,
     current_relation,
+    maintain,
     namespace_listing,
+    parse_json,
     parse_time,
     present,
     require_changes,
     scan_folder,
+    scheduled_prune,
     settings_from_env,
     surfaced,
     sync_files,
@@ -1706,13 +1711,85 @@ def build_server(name: str = "selfgraph"):
     return server
 
 
-def run_stdio(settings: GraphSettings | None = None) -> None:
+def _schedule(settings: GraphSettings, every: str | None, prune: str | None) -> tuple[float, dict[str, Any]] | None:
+    """Check the background maintenance options, falling back to SELFGRAPH_MAINTENANCE_EVERY and _PRUNE.
+
+    @param settings (GraphSettings): the checked backend settings.
+    @param every (str | None): the interval between runs, or None to read the environment.
+    @param prune (str | None): the maintenance_prune arguments as a JSON object, or None to read the environment.
+    @return (tuple[float, dict[str, Any]] | None): the seconds between runs and the prune arguments, or None for no
+        background maintenance.
+    """
+    every = os.environ.get("SELFGRAPH_MAINTENANCE_EVERY") if every is None else every
+    if not every:
+        return None
+    seconds = parse_interval(every, "maintenance_every")
+    prune = os.environ.get("SELFGRAPH_MAINTENANCE_PRUNE") if prune is None else prune
+    options = parse_json(prune, " in maintenance_prune", "maintenance_prune") if prune else {}
+    if not isinstance(options, dict):
+        raise ValidationError(
+            "maintenance_prune must be a JSON object", code="invalid_setting", field="maintenance_prune"
+        )
+    check_options("maintenance_prune", options, inspect.signature(maintenance_prune).parameters)
+    if options.get("dry_run") is False and _switch(settings.read_only):
+        raise ValidationError(
+            "a read-only server cannot apply maintenance; drop dry_run false from maintenance_prune",
+            code="invalid_setting",
+            field="maintenance_prune",
+        )
+    return seconds, scheduled_prune(options)
+
+
+async def _maintain(every: float, prune: dict[str, Any]) -> None:
+    """Run maintenance now and then every interval, printing a line per run, or its failure, on stderr.
+
+    @param every (float): the seconds between runs.
+    @param prune (dict[str, Any]): the prune arguments.
+    @return (None): nothing; runs until cancelled.
+    """
+    while True:
+        try:
+            line = await maintain(await _graph_handle(), prune)
+        except Exception as exc:  # noqa: BLE001
+            line = f"maintenance failed: {summarize_error(exc)}"
+        print(f"selfgraph mcp: {line}", file=sys.stderr, flush=True)
+        await asyncio.sleep(every)
+
+
+async def _maintained(serve: Callable[[], Awaitable[Any]], schedule: tuple[float, dict[str, Any]] | None) -> None:
+    """Serve until the transport stops, running background maintenance meanwhile and cancelling it on shutdown.
+
+    @param serve (Callable[[], Awaitable[Any]]): starts the transport and returns when it stops.
+    @param schedule (tuple[float, dict[str, Any]] | None): the seconds between runs and the prune arguments, or None.
+    @return (None): nothing.
+    """
+    task = None if schedule is None else asyncio.create_task(_maintain(*schedule))
+    try:
+        await serve()
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.wait([task])
+
+
+def run_stdio(
+    settings: GraphSettings | None = None,
+    *,
+    maintenance_every: str | None = None,
+    maintenance_prune: str | None = None,
+) -> None:
     """Configure the backend and serve the tools over stdio (blocks).
 
     @param settings (GraphSettings | None): the backend settings, or None to read the environment.
+    @param maintenance_every (str | None): prune in the background now and then every interval, such as 6h, or None
+        to read SELFGRAPH_MAINTENANCE_EVERY; unset means never.
+    @param maintenance_prune (str | None): the maintenance_prune arguments of each run as a JSON object, or None to
+        read SELFGRAPH_MAINTENANCE_PRUNE; with no criterion, orphans and history retired over 30d ago, planned only.
     """
-    asyncio.run(configure(check_settings(settings or settings_from_env())))
-    build_server().run()
+    checked = check_settings(settings or settings_from_env())
+    schedule = _schedule(checked, maintenance_every, maintenance_prune)
+    asyncio.run(configure(checked))
+    asyncio.run(_maintained(build_server().run_stdio_async, schedule))
 
 
 def _is_loopback(name: str | None) -> bool:
@@ -1830,13 +1907,16 @@ def _http_token(token: str | None) -> str:
     return made
 
 
-async def _serve_http(settings: GraphSettings, host: str, port: int, token: str) -> None:
+async def _serve_http(
+    settings: GraphSettings, host: str, port: int, token: str, schedule: tuple[float, dict[str, Any]] | None
+) -> None:
     """Serve the tools over streamable HTTP at /mcp until interrupted, then close the graph.
 
     @param settings (GraphSettings): the checked backend settings.
     @param host (str): the address to bind.
     @param port (int): the port.
     @param token (str): the bearer token the server needs.
+    @param schedule (tuple[float, dict[str, Any]] | None): the background maintenance, or None.
     @return (None): nothing.
     """
     import uvicorn
@@ -1846,13 +1926,20 @@ async def _serve_http(settings: GraphSettings, host: str, port: int, token: str)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token)
     try:
-        await uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")).serve()
+        server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+        await _maintained(server.serve, schedule)
     finally:
         await close()
 
 
 def run_http(
-    settings: GraphSettings | None = None, *, host: str = "127.0.0.1", port: int | str = 8765, token: str | None = None
+    settings: GraphSettings | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int | str = 8765,
+    token: str | None = None,
+    maintenance_every: str | None = None,
+    maintenance_prune: str | None = None,
 ) -> None:
     """Configure the backend and serve the tools over streamable HTTP at /mcp (blocks).
 
@@ -1861,7 +1948,10 @@ def run_http(
     @param port (int | str): the port.
     @param token (str | None): the bearer token every request must send, or None to read SELFGRAPH_MCP_TOKEN; with
         neither on a loopback host, a random token is made and printed once on stderr.
+    @param maintenance_every (str | None): as for run_stdio.
+    @param maintenance_prune (str | None): as for run_stdio.
     """
     checked = check_settings(settings or settings_from_env())
     host, number, token = _http_options(host, port, token)
-    asyncio.run(_serve_http(checked, host, number, _http_token(token)))
+    schedule = _schedule(checked, maintenance_every, maintenance_prune)
+    asyncio.run(_serve_http(checked, host, number, _http_token(token), schedule))

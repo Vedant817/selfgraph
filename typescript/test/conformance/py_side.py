@@ -35,7 +35,7 @@ from selfgraph import (
     neighbors_mermaid,
 )
 from selfgraph._install import apply_changes, hook_block, merge_hook, plan_install
-from selfgraph._ops import parse_time, store_schema, stored_schema
+from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
 from selfgraph._tracing import (
     insert_attributes,
@@ -1148,6 +1148,7 @@ def schema_warnings():
         "mcp_read_only": mcp_read_only(),
         "iso_times": iso_times(),
         "relative_times": relative_times(),
+        "intervals": intervals(),
         "terms_subtypes": [
             sorted(expand_tokens(_tokens(q), sub_schema, _tokens))
             for sub_schema in [
@@ -1767,6 +1768,20 @@ def iso_times():
     for text in ISO_TIMES:
         try:
             out.append(json_iso(parse_time(text, "as_of")))
+        except ValidationError as exc:
+            out.append(str(exc))
+    return out
+
+
+def intervals():
+    """Read each RELATIVE_TIMES string as a maintenance interval.
+
+    @return (list[int | str]): each interval in seconds, or the validation error.
+    """
+    out = []
+    for text in RELATIVE_TIMES:
+        try:
+            out.append(parse_interval(text, "every"))
         except ValidationError as exc:
             out.append(str(exc))
     return out

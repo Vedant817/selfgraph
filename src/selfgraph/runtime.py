@@ -91,6 +91,8 @@ __all__ = [
     "DECISION_CLEARABLE",
     "PREFERENCE_CLEARABLE",
     "surfaced",
+    "scheduled_prune",
+    "maintain",
     "blank_lexical_tokens",
     "bind_params",
     "ignored_settings",
@@ -112,6 +114,8 @@ _READ_ONLY_WORDS = {
     **dict.fromkeys(("", "0", "false", "no", "off"), False),
 }
 TOOL_PROFILES = ("core", "write", "admin", "all")
+SCHEDULED_PRUNE = {"orphaned": True, "retired_before": "30d"}
+_PRUNE_CRITERIA = ("min_relevance", "older_than", "orphaned", "retired_before")
 _Hinted = TypeVar("_Hinted", InsertResult, SyncResult, CodeIndexResult, PruneResult)
 
 
@@ -387,6 +391,33 @@ def surfaced(result: _Hinted) -> _Hinted:
     elif result.note is not None:
         result.note = surface_hint(result.note)
     return result
+
+
+def scheduled_prune(options: Mapping[str, Any]) -> dict[str, Any]:
+    """The prune arguments of a scheduled maintenance run: the given ones, or with no criterion set, orphans and the
+    history retired over 30 days ago added to them.
+
+    @param options (Mapping[str, Any]): graph.maintenance.prune arguments.
+    @return (dict[str, Any]): the arguments each run passes to prune.
+    """
+    if any(options.get(key) is not None and options.get(key) is not False for key in _PRUNE_CRITERIA):
+        return dict(options)
+    return {**options, **SCHEDULED_PRUNE}
+
+
+async def maintain(graph: SelfGraph, prune: Mapping[str, Any]) -> str:
+    """Run one scheduled maintenance pass, a prune, and describe it in one line.
+
+    @param graph (SelfGraph): the open graph.
+    @param prune (Mapping[str, Any]): the prune arguments, from scheduled_prune.
+    @return (str): the counts of entities, relations, and retired versions the prune removed, or would on a dry run.
+    """
+    result = surfaced(await graph.maintenance.prune(**prune))
+    line = (
+        f"prune dry_run={str(result.dry_run).lower()} entities={len(result.entity_ids)} "
+        f"relations={len(result.relation_ids)} retired_versions={sum(result.retired_versions.values())}"
+    )
+    return line if result.note is None else f"{line}; {result.note}"
 
 
 def present(**fields: Any) -> dict[str, Any]:

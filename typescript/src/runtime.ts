@@ -49,6 +49,7 @@ import {
 import { invalidatedNote } from "./ops.js";
 import type { GraphStore } from "./protocols.js";
 import { requireResolver } from "./resolution.js";
+import type { PruneOptions } from "./resources/maintenance.js";
 import {
   asSchema,
   type ParsedSchema,
@@ -383,6 +384,38 @@ export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult |
     result.note = surfaceHint(result.note);
   }
   return result;
+}
+
+export const SCHEDULED_PRUNE: Readonly<PruneOptions> = Object.freeze({ orphaned: true, retired_before: "30d" });
+const PRUNE_CRITERIA = ["min_relevance", "older_than", "orphaned", "retired_before"] as const;
+
+/**
+ * The prune arguments of a scheduled maintenance run: the given ones, or with no criterion set, orphans and the history retired over 30 days ago added to them.
+ *
+ * @param options (PruneOptions): graph.maintenance.prune arguments.
+ * @return (PruneOptions): the arguments each run passes to prune.
+ */
+export function scheduledPrune(options: PruneOptions): PruneOptions {
+  const given = PRUNE_CRITERIA.some(
+    (key) => options[key] !== undefined && options[key] !== null && options[key] !== false,
+  );
+  return given ? { ...options } : { ...options, ...SCHEDULED_PRUNE };
+}
+
+/**
+ * Run one scheduled maintenance pass, a prune, and describe it in one line.
+ *
+ * @param graph (SelfGraph): the open graph.
+ * @param prune (PruneOptions): the prune arguments, from scheduledPrune.
+ * @return (Promise<string>): the counts of entities, relations, and retired versions the prune removed, or would on a dry run.
+ */
+export async function maintain(graph: SelfGraph, prune: PruneOptions): Promise<string> {
+  const result = surfaced(await graph.maintenance.prune(prune));
+  const versions = Object.values(result.retired_versions).reduce((sum, n) => sum + n, 0);
+  const line =
+    `prune dry_run=${result.dry_run} entities=${result.entity_ids.length} ` +
+    `relations=${result.relation_ids.length} retired_versions=${versions}`;
+  return result.note === null ? line : `${line}; ${result.note}`;
 }
 
 /**
