@@ -1,0 +1,25 @@
+name: windows file url
+
+on:
+  push:
+    branches: [ci/windows-file-url]
+
+jobs:
+  check:
+    name: file url root on ${{ matrix.ref }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main, fix/windows-file-url]
+    env:
+      SELFGRAPH_TEST_STORE: kuzu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,tokenizer,kuzu]"
+      - run: python -m pytest tests/test_code_remote.py::test_remote_mcp_roots_preserve_urls_and_local_containment -q
