@@ -3374,6 +3374,7 @@ export interface ContradictionOptions {
  * @param ns (string): the namespace.
  * @param options (ContradictionOptions): the mode and the max_count limits.
  * @param ends (Iterable<readonly [string, string, string]>): (normalized type, source id, destination id) of each write.
+ * @param drop (ReadonlySet<string>): the ids of retired relations no source states any more, left out of the history.
  * @return ([Contradictions | null, Map<string, EdgeRow>]): the tracker, or null when off, and the rows read.
  */
 async function contradictionCheck(
@@ -3381,6 +3382,7 @@ async function contradictionCheck(
   ns: string,
   options: ContradictionOptions,
   ends: Iterable<readonly [string, string, string]>,
+  drop: ReadonlySet<string> = new Set(),
 ): Promise<[Contradictions | null, Map<string, EdgeRow>]> {
   const { contradiction = "off", caps } = options;
   if (contradiction === "off" || !caps?.size) return [null, new Map()];
@@ -3390,7 +3392,7 @@ async function contradictionCheck(
     caps,
     contradiction,
     [...existing.values()].map(relationOf),
-    [...history.values()].map(relationOf),
+    [...history.values()].filter((edge) => !drop.has(idOf(edge.props))).map(relationOf),
     new Map([...every].map(([rid, edges]) => [rid, edges.map(relationOf)])),
   );
   return [tracker, new Map([...history, ...existing])];
@@ -3474,7 +3476,7 @@ export async function retireRelations(
 /**
  * Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
  *
- * A relation that comes back is a new current revision. With inPlace the retired version becomes current again under its own revision, and one another relation still retires keeps its revision with the new pointer.
+ * A relation that comes back is a new current revision. With inPlace the retired version becomes current again under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation only turns away no longer displaces the others, unless keep names it.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -3482,7 +3484,8 @@ export async function retireRelations(
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @param at (Date): the write's timestamp, the created_at of each restored revision.
  * @param inPlace (boolean): undo a retirement inside the version list instead of adding a revision, as unmerge does.
- * @param only (ReadonlySet<string> | null): the ids that may come back, or null for any.
+ * @param only (((ids: string[]) => Promise<ReadonlySet<string>>) | null): given the ids that would come back, reads those that may, or null for any.
+ * @param keep (ReadonlySet<string>): the ids only turns away that a source still states.
  * @return (number): how many relations came back.
  */
 export async function resettleEndpoints(
@@ -3492,7 +3495,8 @@ export async function resettleEndpoints(
   caps: ReadonlyMap<string, RelationCap> | null | undefined,
   at: Date,
   inPlace = false,
-  only: ReadonlySet<string> | null = null,
+  only: ((ids: string[]) => Promise<ReadonlySet<string>>) | null = null,
+  keep: ReadonlySet<string> = new Set(),
 ): Promise<number> {
   const limits = caps ?? new Map<string, RelationCap>();
   const slotsOf = (edge: EdgeRow) => capSlots(limits, edge.type, edge.from_id, edge.to_id);
@@ -3513,10 +3517,9 @@ export async function resettleEndpoints(
   }
   const freed = new Set(moved.flatMap((edge) => slotsOf(edge).map(([slot]) => JSON.stringify(slot))));
   const movedIds = new Set(moved.map((edge) => idOf(edge.props)));
-  const stale = [...found.values()].filter(
+  let stale = [...found.values()].filter(
     (edge) =>
       !movedIds.has(idOf(edge.props)) &&
-      (only === null || only.has(idOf(edge.props))) &&
       !edge.props.is_current &&
       edge.props.invalidated_at &&
       slotsOf(edge).some(([slot]) => {
@@ -3524,6 +3527,13 @@ export async function resettleEndpoints(
         return freed.has(key) && members.get(key)!.has(edge.props.invalidated_by as string);
       }),
   );
+  const drop = new Set<string>();
+  if (only !== null && stale.length) {
+    const allowed = await only(stale.map((edge) => idOf(edge.props)));
+    for (const edge of stale)
+      if (!allowed.has(idOf(edge.props)) && !keep.has(idOf(edge.props))) drop.add(idOf(edge.props));
+    stale = stale.filter((edge) => allowed.has(idOf(edge.props)));
+  }
   const gone = new Set(moved.map((edge) => idOf(edge.props)));
   const older = new Map<string, EdgeWrite>();
   for (const [rid, edges] of inPlace ? every : []) {
@@ -3542,6 +3552,7 @@ export async function resettleEndpoints(
     ns,
     { contradiction: "supersede", caps: limits },
     endsOf(stale),
+    drop,
   );
   for (const edge of stale) {
     const rel = relationOf(edge);
@@ -3580,10 +3591,11 @@ export async function resettleEndpoints(
 }
 
 /**
- * Settle again the max_count endpoints of relations a source version retired, bringing back what it reasserts.
+ * Settle again the endpoints of relations a source version retired, restoring what it or another source states.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
  * @param retired (readonly string[]): the ids of the relations the source version retired.
  * @param written (Relation[]): the relations the insert wrote from the source version, in input order.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
@@ -3593,23 +3605,51 @@ export async function resettleEndpoints(
 export async function restoreStated(
   runner: Runner,
   ns: string,
+  sourceId: string,
   retired: readonly string[],
   written: Relation[],
   caps: ReadonlyMap<string, RelationCap> | null | undefined,
   at: Date,
 ): Promise<Relation[]> {
-  const edges = [];
-  for (const rid of retired) edges.push(newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType)));
   const stated = new Set(
     written
       .filter((rel) => toIso(rel.invalidated_known_at) === toIso(at) || reasserts(rel, rel.event_time ?? at))
       .map((rel) => rel.id),
   );
-  const live = edges.filter((edge): edge is EdgeRow => edge !== null);
-  if (!(await resettleEndpoints(runner, ns, live, caps, at, false, stated))) return written;
+  const allowed = async (ids: string[]) => new Set([...stated, ...(await statedElsewhere(runner, ns, sourceId, ids))]);
+  const keep = new Set(written.map((rel) => rel.id));
+  if (!(await resettleRetired(runner, ns, retired, caps, at, allowed, keep))) return written;
   const out = [];
   for (const rel of written) out.push(rel.is_current ? rel : ((await newestRelation(runner, ns, rel.id)) ?? rel));
   return out;
+}
+
+/**
+ * Settle again the max_count endpoints of some retired relations, read by id (see resettleEndpoints).
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param retired (readonly string[]): the retired relation ids.
+ * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
+ * @param at (Date): the write's timestamp, the created_at of each restored revision.
+ * @param only ((ids: string[]) => Promise<ReadonlySet<string>>): given the ids that would come back, reads those that may.
+ * @param keep (ReadonlySet<string>): the ids only turns away that a source still states.
+ * @return (number): how many relations came back.
+ */
+async function resettleRetired(
+  runner: Runner,
+  ns: string,
+  retired: readonly string[],
+  caps: ReadonlyMap<string, RelationCap> | null | undefined,
+  at: Date,
+  only: (ids: string[]) => Promise<ReadonlySet<string>>,
+  keep: ReadonlySet<string> = new Set(),
+): Promise<number> {
+  if (!caps?.size) return 0;
+  const edges = [];
+  for (const rid of retired) edges.push(newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType)));
+  const live = edges.filter((edge): edge is EdgeRow => edge !== null);
+  return resettleEndpoints(runner, ns, live, caps, at, false, only, keep);
 }
 
 /**
@@ -4977,6 +5017,7 @@ export async function replaceSource(
  * @param sourceId (string): the source id.
  * @param at (Date): when the source stopped stating its facts.
  * @param known (Date): the timestamp of the write.
+ * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @return ([string[], InsertWarning[]] | null): the retired relation ids and one warning per decision, or null when no version of the source is current.
  */
 export async function removeSource(
@@ -4985,12 +5026,70 @@ export async function removeSource(
   sourceId: string,
   at: Date,
   known: Date,
+  caps: ReadonlyMap<string, RelationCap> | null = null,
 ): Promise<[string[], InsertWarning[]] | null> {
   await lockKeys(runner, ns, [ids.sourceNodeId(sourceId)]);
   const current = unreplaced(await versionNodes(runner, ns, sourceId));
   if (!current.length) return null;
   const stale = await sourceTargets(runner, ns, sourceId);
-  return supersedeSource(runner, ns, sourceId, null, current.at(-1)!, stale, at, known);
+  const [retired, warnings] = await supersedeSource(runner, ns, sourceId, null, current.at(-1)!, stale, at, known);
+  await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
+  return [retired, warnings];
+}
+
+/**
+ * Read the evidence of some targets, and tell which records still count once a source keeps only one version.
+ *
+ * Evidence recorded by hand has no stored version and always counts.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param keep (string | null): the version of the source that stays current, or null when none does.
+ * @param ids (readonly string[]): the target ids.
+ * @param restated (boolean): evidence from this source no longer counts, whatever its version.
+ * @return ([Map<string, Props[]>, (r: Props) => boolean]): the evidence rows by target id, and whether a row still counts.
+ */
+async function sourceSupport(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  keep: string | null,
+  ids: readonly string[],
+  restated = false,
+): Promise<[Map<string, Props[]>, (r: Props) => boolean]> {
+  const support = new Map<string, Props[]>();
+  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", ids)) {
+    const target = row.target_id as string;
+    support.set(target, [...(support.get(target) ?? []), row]);
+  }
+  const others = dedupList(
+    [...support.values()]
+      .flat()
+      .filter((r) => r.source_id !== sourceId)
+      .map((r) => r.source_version as string),
+  );
+  const replaced = new Set(
+    [...(await nodesById(runner, ns, L_SOURCE_VERSION, others))].filter(([, row]) => row.replaced_by).map(([sv]) => sv),
+  );
+  const active = (r: Props): boolean =>
+    r.source_version === `${r.source_id}:manual` ||
+    (r.source_id === sourceId ? !restated && r.source_version === keep : !replaced.has(r.source_version as string));
+  return [support, active];
+}
+
+/**
+ * Keep the relations no source withdrew besides one: stated by hand, by a current version of another source, or with no evidence at all.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source whose evidence does not count.
+ * @param ids (string[]): the relation ids.
+ * @return (Set<string>): the ids kept.
+ */
+async function statedElsewhere(runner: Runner, ns: string, sourceId: string, ids: string[]): Promise<Set<string>> {
+  const [support, active] = await sourceSupport(runner, ns, sourceId, null, ids);
+  return new Set(ids.filter((rid) => !support.get(rid)?.length || support.get(rid)!.some(active)));
 }
 
 /**
@@ -5019,23 +5118,7 @@ async function supersedeSource(
   restated = false,
 ): Promise<[string[], InsertWarning[]]> {
   const candidates = [...new Set(stale)].sort(comparePy);
-  const support = new Map<string, Props[]>();
-  for (const row of await nodesWhere(runner, ns, L_EVIDENCE, "target_id", candidates)) {
-    const target = row.target_id as string;
-    support.set(target, [...(support.get(target) ?? []), row]);
-  }
-  const others = dedupList(
-    [...support.values()]
-      .flat()
-      .filter((r) => r.source_id !== sourceId)
-      .map((r) => r.source_version as string),
-  );
-  const replaced = new Set(
-    [...(await nodesById(runner, ns, L_SOURCE_VERSION, others))].filter(([, row]) => row.replaced_by).map(([sv]) => sv),
-  );
-  const active = (r: Props): boolean =>
-    r.source_version === `${r.source_id}:manual` ||
-    (r.source_id === sourceId ? !restated && r.source_version === keep : !replaced.has(r.source_version as string));
+  const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
     keep === null
       ? `source ${sourceId} was removed`

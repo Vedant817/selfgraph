@@ -394,7 +394,9 @@ class Code:
             if not isinstance(path, str) or path in kept or "digest" not in entity.properties:
                 continue
             at = now()
-            removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=path, at=at, known=at))
+            removed = await self._c._in_tx(
+                partial(_ops.remove_source, ns=ns, source_id=path, at=at, known=at, caps=self._c._caps())
+            )
             if removed is None:
                 continue
             retired, notes = removed

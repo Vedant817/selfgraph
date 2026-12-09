@@ -87,7 +87,10 @@ print(result.source_diff)  # kept, added, and retired relation ids
   revision, under `contradiction="supersede"` too. There, a relation the new
   text states that a retired relation had displaced at a `max_count` endpoint
   comes back as well, so text that goes from A to B and back to A ends with A
-  current.
+  current. So does one another source still states, or one stated by hand or
+  with no evidence, as after [deleting](schema.md#contradictions) the relation
+  that displaced it. A source that `sync` or the code index removes settles its
+  endpoints the same way.
 
 `replace_source` needs a `source_id`. Preferences carry no evidence, so they are
 not retired.

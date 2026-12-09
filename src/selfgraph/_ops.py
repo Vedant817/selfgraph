@@ -3266,6 +3266,7 @@ async def _contradiction_check(
     contradiction: str,
     caps: Mapping[str, RelationCap] | None,
     ends: Iterable[tuple[str, str, str]],
+    drop: Collection[str] = (),
 ) -> tuple[Contradictions | None, dict[str, dict]]:
     """Prepare the contradiction check for a write, reading the current relations it can conflict with.
 
@@ -3277,6 +3278,7 @@ async def _contradiction_check(
     @param contradiction (str): "off", "warn", "supersede", or "strict".
     @param caps (Mapping[str, RelationCap] | None): the max_count limits, or None without a schema.
     @param ends (Iterable[tuple[str, str, str]]): (normalized type, source id, destination id) of each write.
+    @param drop (Collection[str]): the ids of retired relations no source states any more, left out of the history.
     @return (tuple[Contradictions | None, dict[str, dict]]): the tracker, or None when off, and each relation's
         newest edge row at the constrained endpoints by id, current or retired, in read order.
     """
@@ -3305,6 +3307,7 @@ async def _contradiction_check(
         if not e["props"]["is_current"]
         and e["props"].get("invalidated_at")
         and not _by_source(e["props"].get("invalidated_by"))
+        and e["props"]["id"] not in drop
     ]
     versions = {rid: [_relation_of(e) for e in edges] for rid, edges in every.items()}
     return Contradictions(caps, contradiction, current, history, versions), found
@@ -3409,12 +3412,14 @@ async def resettle_endpoints(
     at: datetime,
     *,
     in_place: bool = False,
-    only: Collection[str] | None = None,
+    only: Callable[[list[str]], Awaitable[Collection[str]]] | None = None,
+    keep: Collection[str] = (),
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
     A relation that comes back is a new current revision. With in_place the retired version becomes current again
-    under its own revision, and one another relation still retires keeps its revision with the new pointer.
+    under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation
+    only turns away no longer displaces the others, unless keep names it.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -3423,7 +3428,9 @@ async def resettle_endpoints(
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param at (datetime): the write's timestamp, the created_at of each restored revision.
     @param in_place (bool): undo a retirement inside the version list instead of adding a revision, as unmerge does.
-    @param only (Collection[str] | None): the ids that may come back, or None for any.
+    @param only (Callable[[list[str]], Awaitable[Collection[str]]] | None): given the ids that would come back, reads
+        those that may, or None for any.
+    @param keep (Collection[str]): the ids only turns away that a source still states.
     @return (int): how many relations came back.
     """
     caps = caps or {}
@@ -3444,7 +3451,6 @@ async def resettle_endpoints(
         edge
         for edge in found.values()
         if edge["props"]["id"] not in moved_ids
-        and (only is None or edge["props"]["id"] in only)
         and not edge["props"]["is_current"]
         and edge["props"].get("invalidated_at")
         and any(
@@ -3452,13 +3458,18 @@ async def resettle_endpoints(
             for key, _ in _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"])
         )
     ]
+    drop: set[str] = set()
+    if only is not None and stale:
+        allowed = await only([e["props"]["id"] for e in stale])
+        drop = {e["props"]["id"] for e in stale if e["props"]["id"] not in allowed} - set(keep)
+        stale = [e for e in stale if e["props"]["id"] in allowed]
     older = _clear_older_pointers(every, found, {e["props"]["id"] for e in moved}) if in_place else []
     if not stale:
         if older:
             await runner.create_edges(ns, L_ENTITY, L_ENTITY, older)
         return 0
     ends = [(e["type"], e["from_id"], e["to_id"]) for e in stale]
-    tracker, found = await _contradiction_check(runner, ns, "supersede", caps, ends)
+    tracker, found = await _contradiction_check(runner, ns, "supersede", caps, ends, drop)
     for edge in stale:
         rel = _relation_of(edge)
         tracker.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel))
@@ -3504,26 +3515,58 @@ async def resettle_endpoints(
 async def restore_stated(
     runner: Any,
     ns: str,
+    source_id: str,
     retired: Iterable[str],
     written: list[Relation],
     caps: Mapping[str, RelationCap] | None,
     at: datetime,
 ) -> list[Relation]:
-    """Settle again the max_count endpoints of relations a source version retired, bringing back what it reasserts.
+    """Settle again the endpoints of relations a source version retired, restoring what it or another source states.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
+    @param source_id (str): the source id.
     @param retired (Iterable[str]): the ids of the relations the source version retired.
     @param written (list[Relation]): the relations the insert wrote from the source version, in input order.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param at (datetime): the write's timestamp, the created_at of each restored revision.
     @return (list[Relation]): the written relations, each read again when it came back.
     """
-    edges = [await _newest_edge(runner, ns, rid, _is_relation_type) for rid in retired]
-    only = {r.id for r in written if r.invalidated_known_at == at or _reasserts(r, aware(r.event_time or at))}
-    if not await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only):
+    stated = {r.id for r in written if r.invalidated_known_at == at or _reasserts(r, aware(r.event_time or at))}
+
+    async def allowed(ids: list[str]) -> set[str]:
+        return stated | await _stated_elsewhere(runner, ns, source_id, ids)
+
+    if not await _resettle_retired(runner, ns, retired, caps, at, allowed, {r.id for r in written}):
         return written
     return [rel if rel.is_current else await _newest_relation(runner, ns, rel.id) for rel in written]
+
+
+async def _resettle_retired(
+    runner: Any,
+    ns: str,
+    retired: Iterable[str],
+    caps: Mapping[str, RelationCap] | None,
+    at: datetime,
+    only: Callable[[list[str]], Awaitable[Collection[str]]],
+    keep: Collection[str] = (),
+) -> int:
+    """Settle again the max_count endpoints of some retired relations, read by id (see resettle_endpoints).
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param retired (Iterable[str]): the retired relation ids.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param at (datetime): the write's timestamp, the created_at of each restored revision.
+    @param only (Callable[[list[str]], Awaitable[Collection[str]]]): given the ids that would come back, reads those
+        that may.
+    @param keep (Collection[str]): the ids only turns away that a source still states.
+    @return (int): how many relations came back.
+    """
+    if not caps:
+        return 0
+    edges = [await _newest_edge(runner, ns, rid, _is_relation_type) for rid in retired]
+    return await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only, keep=keep)
 
 
 async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: Mapping[str, str]) -> None:
@@ -4747,17 +4790,24 @@ async def replace_source(
 
 
 async def remove_source(
-    runner: Any, ns: str, source_id: str, at: datetime, known: datetime
+    runner: Any,
+    ns: str,
+    source_id: str,
+    at: datetime,
+    known: datetime,
+    caps: Mapping[str, RelationCap] | None = None,
 ) -> tuple[list[str], list[InsertWarning]] | None:
     """Retire a source that is gone, as replace_source retires what a new version no longer states: every current
     version, linked or not, is marked replaced by the newest of them, which each retired relation stores as
-    invalidated_by.
+    invalidated_by. The retired relations' max_count endpoints are then settled again, bringing back a relation they
+    had displaced that another source still states.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the source id.
     @param at (datetime): when the source stopped stating its facts.
     @param known (datetime): the timestamp of the write.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @return (tuple[list[str], list[InsertWarning]] | None): the retired relation ids and one warning per decision, or
         None when no version of the source is current.
     """
@@ -4766,7 +4816,57 @@ async def remove_source(
     if not current:
         return None
     stale = await source_targets(runner, ns, source_id)
-    return await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+    retired, warnings = await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+    await _resettle_retired(runner, ns, retired, caps, known, partial(_stated_elsewhere, runner, ns, source_id))
+    return retired, warnings
+
+
+async def _source_support(
+    runner: Any, ns: str, source_id: str, keep: str | None, ids: Iterable[str], restated: bool = False
+) -> tuple[dict[str, list[dict]], Callable[[dict], bool]]:
+    """Read the evidence of some targets, and tell which records still count once a source keeps only one version.
+
+    Evidence recorded by hand has no stored version and always counts.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param keep (str | None): the version of the source that stays current, or None when none does.
+    @param ids (Iterable[str]): the target ids.
+    @param restated (bool): evidence from this source no longer counts, whatever its version.
+    @return (tuple[dict[str, list[dict]], Callable[[dict], bool]]): the evidence rows by target id, and whether a row
+        still counts.
+    """
+    support: dict[str, list[dict]] = {}
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", list(ids)):
+        support.setdefault(row["target_id"], []).append(row)
+    others = _dedup_list(r["source_version"] for rows in support.values() for r in rows if r["source_id"] != source_id)
+    replaced = {
+        sv for sv, row in (await _nodes_by_id(runner, ns, L_SOURCE_VERSION, others)).items() if row.get("replaced_by")
+    }
+
+    def active(r: dict) -> bool:
+        if r["source_version"] == f"{r['source_id']}:manual":
+            return True
+        if r["source_id"] == source_id:
+            return not restated and r["source_version"] == keep
+        return r["source_version"] not in replaced
+
+    return support, active
+
+
+async def _stated_elsewhere(runner: Any, ns: str, source_id: str, ids: list[str]) -> set[str]:
+    """Keep the relations no source withdrew besides one: stated by hand, by a current version of another source, or
+    with no evidence at all.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source whose evidence does not count.
+    @param ids (list[str]): the relation ids.
+    @return (set[str]): the ids kept.
+    """
+    support, active = await _source_support(runner, ns, source_id, None, ids)
+    return {rid for rid in ids if not support.get(rid) or any(map(active, support[rid]))}
 
 
 async def _supersede_source(
@@ -4794,21 +4894,7 @@ async def _supersede_source(
     @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
     """
     candidates = sorted(set(stale))
-    support: dict[str, list[dict]] = {}
-    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", candidates):
-        support.setdefault(row["target_id"], []).append(row)
-    others = _dedup_list(r["source_version"] for rows in support.values() for r in rows if r["source_id"] != source_id)
-    replaced = {
-        sv for sv, row in (await _nodes_by_id(runner, ns, L_SOURCE_VERSION, others)).items() if row.get("replaced_by")
-    }
-
-    def active(r: dict) -> bool:
-        if r["source_version"] == f"{r['source_id']}:manual":
-            return True
-        if r["source_id"] == source_id:
-            return not restated and r["source_version"] == keep
-        return r["source_version"] not in replaced
-
+    support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
     if keep is None:
         reason = f"source {source_id} was removed"
     elif restated:
