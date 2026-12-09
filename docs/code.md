@@ -61,6 +61,8 @@ On MCP, local repository URLs are resolved and checked against the server's
 working directory before any checkout or fetch. This includes `file://`,
 `file:/absolute/path`, and `file:relative/path` forms. Percent escapes are decoded
 and symbolic links are resolved on the source, so neither can bypass containment.
+The repository's git directory and the common directory its `.git/commondir`
+names must resolve inside the working directory too.
 Every source in the call is checked before the first checkout. An outside source
 raises `invalid_argument` with `field="roots"`. True network URLs and SSH paths
 remain remote. SDK and CLI calls may index file URLs outside their working directory.

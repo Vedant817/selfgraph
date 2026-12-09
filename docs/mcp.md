@@ -553,7 +553,8 @@ model access edges use the same [code conventions](code.md#table-mappings).
   embedding, set `allow_remote_code` in the settings passed to `configure()`.
 - File URLs and local repository URL forms are decoded, resolved and checked
   against the server's working directory before any clone or temporary checkout.
-  Sources outside it, including symbolic links that escape it, fail with
+  Sources outside it, including symbolic links that escape it and a git
+  directory or `.git/commondir` that points outside it, fail with
   `invalid_argument` and `field="roots"`. The check applies to the original source;
   checking the temporary checkout cannot establish containment. HTTP, HTTPS, SSH
   and git network URLs remain exempt from local containment.

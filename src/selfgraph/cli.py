@@ -727,6 +727,11 @@ async def _export_obsidian(graph, args):
             )
         folder.mkdir(parents=True, exist_ok=True)
         root = os.path.realpath(folder)
+        for path in [*notes, _VAULT_MANIFEST]:
+            if not _inside(os.path.realpath(folder / path), root):
+                raise ValidationError(
+                    f"cannot write the vault to {str(folder)!r}: {path!r} resolves outside it", field="directory"
+                )
         for path in sorted(_exported_notes(folder) - notes.keys()):
             target = folder / path
             if not _inside(os.path.realpath(target.parent), root):

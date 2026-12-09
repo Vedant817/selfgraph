@@ -148,6 +148,25 @@ def test_mcp_rejects_local_source_whose_git_points_outside(tmp_path, monkeypatch
     assert (caught.value.code, caught.value.field) == ("invalid_argument", "roots")
 
 
+@pytest.mark.usefixtures("no_git")
+def test_mcp_rejects_local_source_whose_commondir_points_outside(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    git(outside, "init")
+    decoy = work / "decoy" / ".git"
+    decoy.mkdir(parents=True)
+    (decoy / "HEAD").write_text("ref: refs/heads/main\n")
+    (decoy / " inner").symlink_to(outside / ".git")
+    (decoy / "inner").mkdir()
+    monkeypatch.chdir(work)
+    for commondir in ("../../../outside/.git\n", " inner\n", "inner\nx\n"):
+        (decoy / "commondir").write_text(commondir)
+        with pytest.raises(ValidationError, match="local code repository must resolve inside") as caught:
+            code_roots([decoy.parent.as_uri()])
+        assert (caught.value.code, caught.value.field) == ("invalid_argument", "roots")
+
+
 def test_remote_git_ignores_external_config_and_template_hooks(repository, tmp_path):
     root, _ = repository
     outside = tmp_path / "outside.git"

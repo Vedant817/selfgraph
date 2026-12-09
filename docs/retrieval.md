@@ -586,7 +586,9 @@ overwriting notes of the same name. It records the notes it wrote in
 `DIR/.selfgraph-export.json`, and the next export removes the recorded notes it
 no longer writes, such as those of deleted or merged entities. Notes it did not
 write are left alone, and so is a recorded note whose folder resolves outside
-`DIR`, such as one behind a symlink. A missing `DIR` is created, even for an
+`DIR`, such as one behind a symlink. It refuses to write at all, with
+`invalid_argument` and `field="directory"`, when a note or the record would
+resolve outside `DIR` through a symlink. A missing `DIR` is created, even for an
 empty namespace.
 
 ## Export as facts

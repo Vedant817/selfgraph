@@ -652,6 +652,26 @@ def test_export_obsidian_force_skips_recorded_notes_behind_a_symlinked_folder(ca
     assert (outside / "secret.md").read_text() == "secret"
 
 
+@pytest.mark.parametrize("planted", ["Ann.md", ".selfgraph-export.json", "dangling"])
+def test_export_obsidian_force_refuses_a_note_whose_link_points_outside_the_vault(capsys, tmp_path, planted):
+    g = fresh_graph(f"export-escape-{planted}")
+    run(g.entities.create("Ann", "Person"))
+    outside = tmp_path / "outside.txt"
+    outside.write_text("precious")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    name, target = ("Ann.md", tmp_path / "missing.md") if planted == "dangling" else (planted, outside)
+    (vault / name).symlink_to(target)
+    capsys.readouterr()
+
+    with pytest.raises(SelfGraphError) as raised:
+        cli(g, ["export", "obsidian", str(vault), "--force"], capsys)
+    assert (raised.value.code, raised.value.field) == ("invalid_argument", "directory")
+    assert str(raised.value) == f"cannot write the vault to {str(vault)!r}: {name!r} resolves outside it"
+    assert outside.read_text() == "precious"
+    assert not (tmp_path / "missing.md").exists()
+
+
 def test_a_non_utf8_input_file_reports_a_coded_error(capsys, tmp_path):
     pytest.importorskip("kuzu")
     bad = tmp_path / "schema.json"
