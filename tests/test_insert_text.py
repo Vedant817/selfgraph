@@ -96,6 +96,23 @@ def test_issue_360_unions_aliases_from_every_mention(multiple_chunks):
     assert result.warnings == []
 
 
+def test_importing_a_replaced_version_without_history_does_not_crash():
+    source = fresh_graph("supersede")
+    restored = fresh_graph("supersede-import")
+
+    async def check():
+        await source.insert.text("one", source_id="s1")
+        await source.insert.text("two", source_id="s1", replace_source=True)
+        rows = await source.export_snapshot()
+        for row in rows:
+            if row["kind"] == "node" and row["label"] == "SourceVersion" and row["props"].get("replaced_by"):
+                row["props"].pop("replacements_json", None)
+        await restored.import_snapshot(rows)
+        return await restored.insert.text("one", source_id="s1", replace_source=True)
+
+    assert run(check()) is not None
+
+
 def test_replace_source_preserves_facts_when_one_chunk_call_fails():
     llm = extracting_llm([("Person", "Jane"), ("Company", "Acme"), ("Company", "Globex")])
     calls = 0
