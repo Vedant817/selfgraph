@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -21,7 +20,7 @@ from .._ops import (
 )
 from .._serde import EDGE_TYPES, preference_stance_of
 from .._tracing import traced
-from .._unicode import LETTER_CLASS, lower
+from .._unicode import LETTER_CLASS, LazyPattern, lower
 from ..errors import ExtractionError, ValidationError
 from ..llm.base import resolve_llm, summarize_error
 from ..llm.tasks import LLMTasks, check_llm_tasks, extraction_models
@@ -231,7 +230,7 @@ _DecisionsOut = DecisionsOut
 
 _log = logging.getLogger("selfgraph")
 _FALLBACK_TYPE = "Thing"
-_LETTER = re.compile(f"[{LETTER_CLASS}]")
+_LETTER = LazyPattern(f"[{LETTER_CLASS}]")
 
 
 def _norm(name: str) -> str:

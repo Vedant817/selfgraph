@@ -58,7 +58,7 @@ from ._serde import (
     preference_stance_of,
     to_iso,
 )
-from ._unicode import ALNUM_CLASS, casefold, lower
+from ._unicode import ALNUM_CLASS, LazyPattern, casefold, lower
 from .errors import RETYPE_HINT, ConflictError, NotFoundError, StoreError, TransientError, ValidationError
 from .ids import _has_control, _has_surrogate, type_name
 from .models import (
@@ -83,7 +83,7 @@ from .models import (
 )
 
 _RESERVED_LABELS = frozenset(lower(t) for t in LABELS)
-_ALNUM = re.compile(f"[{ALNUM_CLASS}]")
+_ALNUM = LazyPattern(f"[{ALNUM_CLASS}]")
 _NO_DELETES = {
     "deleted_entities": 0,
     "deleted_relation_versions": 0,

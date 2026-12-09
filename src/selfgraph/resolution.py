@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-import re
 import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -38,7 +37,7 @@ from ._serde import (
     to_iso,
 )
 from ._tracing import traced
-from ._unicode import DECIMAL_CLASS, LETTER_CLASS
+from ._unicode import DECIMAL_CLASS, LETTER_CLASS, LazyPattern
 from .errors import ExtractionError, NotFoundError, ValidationError, needs_llm
 from .extraction.extractor import _FALLBACK_TYPE
 from .llm.base import LLMArg, resolve_llm
@@ -90,8 +89,8 @@ _PREFIX_SCALE = 0.1
 _SCORE_SLACK = 1e-9
 _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
-_DIGITS = re.compile(f"[{DECIMAL_CLASS}]+")
-_NUMBERS = re.compile(f"[{DECIMAL_CLASS}]+[{LETTER_CLASS}]*")
+_DIGITS = LazyPattern(f"[{DECIMAL_CLASS}]+")
+_NUMBERS = LazyPattern(f"[{DECIMAL_CLASS}]+[{LETTER_CLASS}]*")
 _SYMBOL_WORDS = frozenset(word.strip() for _, word in _ids._SYMBOL_WORDS)
 _SCAN_SLOTS = threading.BoundedSemaphore(2)
 _SCAN_POLL_S = 0.05
