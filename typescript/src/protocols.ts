@@ -133,6 +133,7 @@ export interface GraphPrimitives {
   lockKeys?(ns: string, keys: readonly string[]): Promise<void>;
   readonly lockRefreshesReads?: boolean;
   readonly isolatesProcesses?: boolean;
+  readonly waitsForWriters?: boolean;
   upsertNode(ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions): Promise<void>;
   /**
    * Merge many nodes of one label by id and set their properties, optionally adding a second label to each.

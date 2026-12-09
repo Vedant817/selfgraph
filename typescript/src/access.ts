@@ -320,7 +320,7 @@ export class GraphAccess {
         this.schemaUnsaved = false;
         return written;
       } catch (exc) {
-        if (!(exc instanceof TransientError)) throw exc;
+        if (!(exc instanceof TransientError) || this.store.waitsForWriters) throw exc;
         if (attempt === MAX_TX_RETRIES - 1) {
           throw new TransientError(
             `write contention: could not commit after ${MAX_TX_RETRIES} retries; ` +

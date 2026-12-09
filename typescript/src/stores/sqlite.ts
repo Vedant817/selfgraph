@@ -95,6 +95,7 @@ const WRITE_QUEUES = new Map<string, object>();
 export class SQLiteStore extends AutoCommitStore implements GraphStore {
   readonly queryLabels: readonly string[] = [];
   override readonly isolatesProcesses = true;
+  readonly waitsForWriters = true;
   readonly path: string;
   private readonly db: DatabaseSync;
   private inTransaction = false;

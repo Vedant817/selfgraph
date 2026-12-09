@@ -2,6 +2,7 @@ import asyncio
 import logging
 import sqlite3
 import threading
+import time
 
 import pytest
 from helpers import AB_FACTS, run
@@ -45,8 +46,8 @@ def test_sqlite_store_rolls_back_a_failed_transaction_and_refuses_cypher():
     run(store.close())
 
 
-def _lock(store):
-    store._conn.execute("PRAGMA busy_timeout = 0")
+def _lock(store, busy_ms=0):
+    store._conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     holder = sqlite3.connect(store.path, isolation_level=None, check_same_thread=False)
     holder.execute("BEGIN IMMEDIATE")
     return holder
@@ -67,10 +68,22 @@ def test_sqlite_store_maps_a_locked_database_to_a_retryable_write_conflict(tmp_p
     run(store.close())
 
 
-def test_sqlite_store_write_retries_until_another_writer_releases_the_lock(tmp_path):
-    g = SelfGraph(store=SQLiteStore(str(tmp_path / "graph.sqlite")), namespace="sq")
+def test_sqlite_write_waits_for_another_writer_once_and_names_the_file(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
     run(g.initialize())
-    holder = _lock(g.store)
+    holder = _lock(g.store, 200)
+    started = time.monotonic()
+    with pytest.raises(TransientError) as exc:
+        run(g.entities.create("Bob", "Person"))
+    assert time.monotonic() - started < 1
+    assert (exc.value.code, str(exc.value)) == (
+        "write_conflict",
+        f"SQLite database {path!r} is locked by another writer",
+    )
+    holder.rollback()
+    holder.close()
+    holder = _lock(g.store, 5000)
     release = threading.Timer(0.1, holder.rollback)
     release.start()
     run(g.insert.facts(AB_FACTS))
