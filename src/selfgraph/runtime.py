@@ -39,6 +39,7 @@ from .code._remote import checked_source, remote_name
 from .errors import (
     MALFORMED_USERINFO_ESCAPE,
     STORE_KUZU_HINT,
+    STORE_SQLITE_HINT,
     NotFoundError,
     StoreError,
     ValidationError,
@@ -467,19 +468,26 @@ def ignored_settings(settings: GraphSettings) -> list[str]:
 
 
 def _require_server_uri(kind: str, uri: str) -> None:
-    """Reject a server store URI with an unencoded user or password, or a scheme-less one that is a Kuzu path.
+    """Reject a server store URI with an unencoded user or password, or a scheme-less Kuzu or SQLite path.
 
     @param kind (str): the resolved store name.
     @param uri (str): the configured URI.
     @return (None): nothing; raises ValidationError on a path or on an unencoded user or password.
     """
     require_encoded_userinfo(uri)
-    if not split_scheme(uri)[0] and (uri.endswith(".kuzu") or "/" in uri or os.sep in uri):
-        raise ValidationError(
-            f"{mask_uri(uri)!r} is not a URI for the {kind!r} store; this looks like a Kuzu path; {STORE_KUZU_HINT}",
-            code="invalid_setting",
-            field="uri",
-        )
+    if split_scheme(uri)[0]:
+        return
+    if uri.endswith(".kuzu"):
+        engine, hint = "Kuzu", STORE_KUZU_HINT
+    elif uri == ":memory:" or (kind != "falkordb" and uri.endswith((".sqlite", ".db"))) or "/" in uri or os.sep in uri:
+        engine, hint = "SQLite", STORE_SQLITE_HINT
+    else:
+        return
+    raise ValidationError(
+        f"{mask_uri(uri)!r} is not a URI for the {kind!r} store; this looks like a {engine} path; {hint}",
+        code="invalid_setting",
+        field="uri",
+    )
 
 
 def _falkor_address(uri: str) -> tuple[Any, int | None, bool]:

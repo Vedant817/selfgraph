@@ -21,6 +21,7 @@ import {
   needsLlm,
   requireEncodedUserinfo,
   STORE_KUZU_HINT,
+  STORE_SQLITE_HINT,
   StoreError,
   settingHint,
   splitScheme,
@@ -855,8 +856,7 @@ function pyRefusesNetloc(rest: string): boolean {
 }
 
 /**
- * Require a server store's address: present, with its user and password encoded, not a Kuzu path, and for FalkorDB a
- * host:port or redis:// style URL.
+ * Require a server store's address: set, with encoded userinfo, not a file path, and for FalkorDB a host:port or URL.
  *
  * @param kind (string): the resolved server store name.
  * @param uri (string | null): the configured URI.
@@ -869,11 +869,20 @@ function requireStoreUri(kind: string, uri: string | null): void {
     );
   }
   requireEncodedUserinfo(uri);
-  if (!splitScheme(uri)[0] && (uri.endsWith(".kuzu") || uri.includes("/") || uri.includes(sep))) {
-    throw new ValidationError(
-      `${pyRepr(maskUri(uri))} is not a URI for the ${pyRepr(kind)} store; this looks like a Kuzu path; ${STORE_KUZU_HINT}`,
-      { code: "invalid_setting", field: "uri" },
-    );
+  if (!splitScheme(uri)[0]) {
+    const kuzu = uri.endsWith(".kuzu");
+    if (
+      kuzu ||
+      uri === ":memory:" ||
+      (kind !== "falkordb" && (uri.endsWith(".sqlite") || uri.endsWith(".db"))) ||
+      uri.includes("/") ||
+      uri.includes(sep)
+    ) {
+      throw new ValidationError(
+        `${pyRepr(maskUri(uri))} is not a URI for the ${pyRepr(kind)} store; this looks like a ${kuzu ? "Kuzu" : "SQLite"} path; ${kuzu ? STORE_KUZU_HINT : STORE_SQLITE_HINT}`,
+        { code: "invalid_setting", field: "uri" },
+      );
+    }
   }
   if (kind === "falkordb") falkorAddress(uri);
 }

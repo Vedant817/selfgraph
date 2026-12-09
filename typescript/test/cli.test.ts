@@ -393,6 +393,9 @@ describe("built CLI against Kuzu", () => {
       [["--instructions", "{nope"], {}, "invalid JSON in the inline instructions"],
       [["--instructions", join(dir, "nofile.json")], {}, "cannot read"],
       [["--uri", "graph.kuzu"], {}, "this looks like a Kuzu path; pass --store kuzu (or SELFGRAPH_STORE=kuzu)"],
+      [["--uri", "./g.sqlite"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
+      [["--uri", "g.db"], {}, "'g.db' is not a URI for the 'hydradb' store; this looks like a SQLite path"],
+      [["--uri", ":memory:"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
       [["--store", "falkordb", "--uri", "bolt://h:6379"], {}, "the 'falkordb' store expects host:port or a redis://"],
     ] as Array<[string[], Record<string, string>, string]>) {
       for (const command of ["version", "mcp"]) {
@@ -975,6 +978,7 @@ describe("CLI settings", () => {
       { username: "u", password: "p w" },
     ]);
     expect(built({ uri: "db", auth: "tok" })).toEqual(["db", 6379, "selfgraph", { password: "tok" }]);
+    expect(built({ uri: "cache.db" })).toEqual(["cache.db", 6379, "selfgraph", {}]);
     expect(built({ uri: "redis://u:p%40w@db:6390" })).toEqual([
       "db",
       6390,
@@ -1037,8 +1041,14 @@ describe("CLI settings", () => {
       SelfGraph.connect({ store: "kuzu", uri: join(dir, "warn.kuzu"), database: "x" }).close(),
     );
     expect(warnings).toContain("selfgraph: database is ignored by store kuzu");
-    for (const uri of ["graph.kuzu", join(dir, "db")]) {
-      expect(() => SelfGraph.connect({ uri })).toThrow('this looks like a Kuzu path; pass store: "kuzu"');
+    for (const [uri, engine, store] of [
+      ["graph.kuzu", "Kuzu", "kuzu"],
+      [join(dir, "db"), "SQLite", "sqlite"],
+      ["g.sqlite", "SQLite", "sqlite"],
+      ["g.db", "SQLite", "sqlite"],
+      [":memory:", "SQLite", "sqlite"],
+    ]) {
+      expect(() => SelfGraph.connect({ uri })).toThrow(`this looks like a ${engine} path; pass store: "${store}"`);
     }
   });
 
