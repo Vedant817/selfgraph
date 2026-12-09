@@ -151,7 +151,7 @@ _FILLER = frozenset(
 )
 _IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLASS}])")
 _CLITIC = LazyPattern(
-    rf"(?<=[{WORD_CLASS}])n['’ʼ]t(?![{WORD_CLASS}])|(?<=[{WORD_CLASS}])['’ʼ](?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
+    rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
@@ -189,6 +189,8 @@ _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
 _EMBED_CACHE = 50_000
+_PASSAGE_CACHE = 20_000
+_passage_docs: dict[str, tuple[int, dict[str, int]]] = {}
 _RRF_K = 60
 _CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
 KINDS = ("entity", "passage")
@@ -277,6 +279,8 @@ def _grams(run: str) -> list[str]:
     @param run (str): one content run.
     @return (list[str]): the run's tokens, in order.
     """
+    if run.isascii():
+        return [run]
     out: list[str] = []
     for m in _CJK_PART.finditer(run):
         part = m[0]
@@ -484,12 +488,27 @@ def _corpus_stats(
         frequency.
     """
     terms = _stems(query)
+    return _count_stats(terms, ((len(doc), _term_counts(terms, doc)) for doc in docs), stats)
+
+
+def _count_stats(
+    terms: set[str], docs: Iterable[tuple[int, dict[str, int]]], stats: tuple[int, int, dict[str, int]] | None = None
+) -> tuple[int, int, dict[str, int]]:
+    """Accumulate corpus statistics like _corpus_stats from documents already counted by stem.
+
+    @param terms (set[str]): the query stems.
+    @param docs (Iterable[tuple[int, dict[str, int]]]): each document's token count and stem counts.
+    @param stats (tuple[int, int, dict[str, int]] | None): the statistics so far, or None to start.
+    @return (tuple[int, int, dict[str, int]]): the document count, total length, and each query stem's document
+        frequency.
+    """
     n, total, df = stats or (0, 0, dict.fromkeys(terms, 0))
-    for doc in docs:
+    for length, counts in docs:
         n += 1
-        total += len(doc)
-        for token in _term_counts(terms, doc):
-            df[token] += 1
+        total += length
+        for token in terms:
+            if token in counts:
+                df[token] += 1
     return n, total, df
 
 
@@ -534,11 +553,47 @@ def _bm25(terms: set[str], idf: dict[str, float], doc: list[str], avgdl: float) 
     @param avgdl (float): the corpus's average document length.
     @return (float): the score.
     """
-    norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * len(doc) / avgdl)
+    return _bm25_counts(terms, idf, (len(doc), _term_counts(terms, doc)), avgdl)
+
+
+def _bm25_counts(terms: set[str], idf: dict[str, float], doc: tuple[int, dict[str, int]], avgdl: float) -> float:
+    """Score one document by Okapi BM25 like _bm25, from its token count and stem counts in first-occurrence order.
+
+    @param terms (set[str]): the query stems.
+    @param idf (dict[str, float]): each query stem's weight, from _weights.
+    @param doc (tuple[int, dict[str, int]]): the document's token count and stem counts.
+    @param avgdl (float): the corpus's average document length.
+    @return (float): the score.
+    """
+    length, counts = doc
+    norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * length / avgdl)
     score = 0.0
-    for t, f in _term_counts(terms, doc).items():
-        score += idf[t] * f * (_BM25_K1 + 1) / (f + norm)
+    for t, f in counts.items():
+        if t in terms:
+            score += idf[t] * f * (_BM25_K1 + 1) / (f + norm)
     return round(score, _SCORE_DIGITS)
+
+
+def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int]]:
+    """Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+
+    @param section (str): the chunk's section, or "".
+    @param text (str): the chunk's stripped text.
+    @return (tuple[int, dict[str, int]]): the chunk's token count and stem counts in first-occurrence order.
+    """
+    identity = f"{section}\n{text}"
+    key = content_hash(identity.encode())
+    doc = _passage_docs.get(key)
+    if doc is None:
+        tokens = _token_list(_code_words(identity))
+        counts: dict[str, int] = {}
+        for token in map(stem, tokens):
+            counts[token] = counts.get(token, 0) + 1
+        doc = len(tokens), counts
+        if len(_passage_docs) >= _PASSAGE_CACHE:
+            _passage_docs.clear()
+        _passage_docs[key] = doc
+    return doc
 
 
 def _seed_scores(
@@ -1250,16 +1305,16 @@ async def _collect_passages(
                 passage = _quoted(section, text)
                 digest = content_hash(passage.encode())
                 if digest not in seen_texts:
-                    docs.append(_token_list(_code_words(f"{section}\n{text}")))
+                    docs.append(_passage_doc(section, text))
                     seen_texts.add(digest)
-        stats = _corpus_stats(query_tokens, docs, stats)
+        stats = _count_stats(terms, docs, stats)
     idf, avgdl = _weights(stats or (0, 0, {}))
     seen_texts.clear()
     best: dict[str, tuple[float, int, str]] = {}
     for batch in _ops._batches(list(sv_dist)):
         for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
             for section, text, cid in texts:
-                score = _bm25(terms, idf, _token_list(_code_words(f"{section}\n{text}")), avgdl)
+                score = _bm25_counts(terms, idf, _passage_doc(section, text), avgdl)
                 passage = _quoted(section, text)
                 key = (-score, sv_dist[sv], cid)
                 if score > 0 and (passage not in best or key < best[passage]):
@@ -1725,15 +1780,14 @@ async def retrieve(
     )
 
 
-def _matched(tokens: set[str], folded: str, doc: list[str]) -> list[str]:
+def _matched(tokens: set[str], folded: str, stems: Collection[str]) -> list[str]:
     """List the query tokens a hit holds: by stem among its tokens, or as a substring as the grep boost counts.
 
     @param tokens (set[str]): the query tokens.
     @param folded (str): the hit's folded text, or "" to skip substrings.
-    @param doc (list[str]): the hit's tokens.
+    @param stems (Collection[str]): the stems of the hit's tokens.
     @return (list[str]): the matched tokens, sorted.
     """
-    stems = _stems(doc)
     return sorted(t for t in tokens if stem(t) in stems or _grep_score({t}, folded))
 
 
@@ -1750,24 +1804,24 @@ async def _passage_hits(
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
-    found: dict[str, tuple[str, SearchPassage, list[str]]] = {}
+    found: dict[str, tuple[str, SearchPassage, tuple[int, dict[str, int]]]] = {}
     seen_texts: set[str] = set()
     async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}
         docs = []
         for sv, chunks in (await _chunk_texts(graph, ns, list(versions))).items():
             for section, text, cid in chunks:
-                doc = _token_list(_code_words(f"{section}\n{text}"))
+                doc = _passage_doc(section, text)
                 identity = f"{section}\n{text}"
                 if identity not in seen_texts:
                     docs.append(doc)
                     seen_texts.add(identity)
-                if (text not in found or cid < found[text][0]) and not terms.isdisjoint(_stems(doc)):
+                if (text not in found or cid < found[text][0]) and not terms.isdisjoint(doc[1]):
                     passage = SearchPassage(
                         source_id=versions[sv]["source_id"], source_version=sv, section=section, text=text
                     )
                     found[text] = (cid, passage, doc)
-        stats = _corpus_stats(query_tokens, docs, stats)
+        stats = _count_stats(terms, docs, stats)
     if stats is None:
         return []
     idf, avgdl = _weights(stats)
@@ -1775,8 +1829,8 @@ async def _passage_hits(
         SearchHit(
             kind="passage",
             id=cid,
-            score=_bm25(terms, idf, doc, avgdl),
-            matched=_matched(query_tokens, "", doc),
+            score=_bm25_counts(terms, idf, doc, avgdl),
+            matched=_matched(query_tokens, "", doc[1]),
             passage=p,
         )
         for cid, p, doc in found.values()
@@ -1815,8 +1869,9 @@ async def search(
         keep = None if wanted is None else (lambda e: key(e.type) in wanted)
         scored, tier, tokens = await _seed(graph, ns, query, k, seeds, as_of, valid, keep, code=True)
         for e, score in scored:
+            folded, doc = _entity_doc(e)
             hits.append(
-                SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, *_entity_doc(e)), entity=e)
+                SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, folded, _stems(doc)), entity=e)
             )
     if "passage" in kinds:
         hits += await _passage_hits(graph, ns, _tokens(_code_words(query)), k, as_of)

@@ -374,7 +374,10 @@ found.hits[0].id  # "function:billing.chargecard"
 
 **Cost.** Entities cost what seeding costs. Passages read every chunk of the
 quotable source versions once, a page of versions at a time, and keep only the
-chunks that share a word with the query.
+chunks that share a word with the query. Each chunk's words are counted once
+per process and kept in memory by its section and text, up to 20,000 chunks, so
+later `search` and `retrieve` calls reuse them instead of splitting every chunk
+again. An edited chunk has new text and is counted afresh.
 
 CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
 
