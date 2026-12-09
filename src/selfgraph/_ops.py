@@ -1492,6 +1492,39 @@ def placeholder_warning(entity: Entity) -> InsertWarning:
     )
 
 
+def folded_warnings(facts: Extraction) -> list[InsertWarning]:
+    """The insert warnings that report differing entity or relation rows of one call that share an id.
+
+    @param facts (Extraction): the validated facts, with canonical entity ids.
+    @return (list[InsertWarning]): a "rows_folded" warning per shared id whose rows differ in more than their
+        evidence, which is joined, with booleans distinct from numbers, entities first, in first-appearance order.
+    """
+    warnings = []
+    for kind, keyed, advice in (
+        (
+            "entity",
+            [(ent.id or _ids.entity_id(ent.type, ent.name), ent) for ent in facts.entities],
+            "later properties win",
+        ),
+        (
+            "relation",
+            [(rel.id or _ids.relation_id(rel.from_entity, rel.type, rel.to_entity), rel) for rel in facts.relations],
+            "give each row its own id to keep them apart",
+        ),
+    ):
+        groups: dict[str, list[Any]] = {}
+        for key, row in keyed:
+            groups.setdefault(key, []).append({**row.model_dump(exclude={"evidence"}), "id": key})
+        warnings.extend(
+            InsertWarning(
+                code="rows_folded", message=f"{len(rows)} {kind} rows share id {key!r} and were stored as one; {advice}"
+            )
+            for key, rows in groups.items()
+            if any(not _json_equal(row, rows[0]) for row in rows)
+        )
+    return warnings
+
+
 async def upsert_placeholders(runner: Any, ns: str, eids: list[str], created_at: datetime) -> list[Entity]:
     """Store a placeholder entity, with no evidence, for each id the graph does not hold yet.
 

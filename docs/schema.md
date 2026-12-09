@@ -231,6 +231,7 @@ result full of `dropped_off_schema` warnings.
 | `certified_dropped` | A write changed a certified relation, so its new revision is not certified. |
 | `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, so it was retired. |
 | `placeholder_created` | With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored for it. See [References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted). |
+| `rows_folded` | Differing entity or relation rows in one `insert.facts` call share an id, so they were stored as one. |
 
 Cardinality is counted per insert call, over that batch's relations only. So:
 

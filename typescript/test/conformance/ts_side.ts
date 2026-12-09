@@ -3539,6 +3539,44 @@ async function repeatedIdReplays(graph: SelfGraph): Promise<unknown[]> {
 }
 
 /**
+ * Insert rows of one call that share an id, and report the rows_folded warnings of each case.
+ *
+ * @param graph (SelfGraph): the graph whose store hosts the isolated case.
+ * @return (Promise<Record<string, unknown>>): the warning codes and messages, by case.
+ */
+async function rowsFolded(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_rows_folded` });
+  const ann = { type: "Person", name: "Ann" };
+  const pasta = { type: "Food", name: "Pasta" };
+  const rel = { from_entity: "person:ann", type: "LIKES", to_entity: "food:pasta" };
+  const rid = ids.relationId("person:ann", "LIKES", "food:pasta");
+  const cases = {
+    bool_int: {
+      entities: [
+        { ...ann, properties: { x: true } },
+        { ...ann, properties: { x: 1 } },
+      ],
+    },
+    nested: {
+      entities: [
+        { ...ann, properties: { x: [true] } },
+        { ...ann, properties: { x: [1] } },
+      ],
+    },
+    evidence_only: {
+      entities: [ann, pasta],
+      relations: [0, 1].map((n) => ({ ...rel, evidence: [{ source_id: `doc-${n}`, quote: `q ${n}` }] })),
+    },
+    explicit_id: { entities: [{ ...ann, id: "person:ann" }, ann, pasta], relations: [{ ...rel, id: rid }, rel] },
+  };
+  const out: Record<string, unknown> = {};
+  for (const [name, facts] of Object.entries(cases)) {
+    out[name] = (await g.insert.facts(facts)).warnings.map((w) => [w.code, w.message]);
+  }
+  return out;
+}
+
+/**
  * Read inserted facts through helpers given noncanonical entity references.
  *
  * @param graph (SelfGraph): the graph whose store hosts the isolated case.
@@ -4546,6 +4584,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   };
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
+  out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
   out.markdown_chunking = await markdownChunking(graph);
   out.passage_seeds = await passageSeeds(graph);

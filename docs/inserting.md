@@ -449,6 +449,12 @@ relation the insert creates, and the last one is the [mark](trust.md#certificati
 in force when it has no `until`. A relation already in the graph keeps its own;
 use `relations.certify` to mark it.
 
+Rows of one call that share an id are stored as one, with later properties
+winning, and the result reports a `rows_folded` warning per shared id whose rows
+differ. An entity's id comes from its type and name, and a relation's from its
+endpoints and type, so two `WORKS_AT` stints between the same pair fold unless
+each row has its own `id`.
+
 `event_time` (CLI `--event-time`) is the default for relations, preferences, and
 decisions that carry none. Time arguments take a datetime, ISO 8601 text, or a
 [relative time](#relative-times) such as `7d`. No offset means UTC.

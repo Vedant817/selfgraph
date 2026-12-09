@@ -126,6 +126,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the source changed on purpose.",
   placeholder_created:
     "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
+  rows_folded:
+    "Differing entity or relation rows in one insert share an id, so they were stored as one and later properties won. Give each row its own `id` to keep them apart, or merge the rows yourself.",
   extraction_partial_failure:
     "Some extraction calls or items failed, and the rest was inserted. The message names the failure, the source, and the chunk. Insert that chunk again once the cause is fixed.",
   dropped_reserved_relation:

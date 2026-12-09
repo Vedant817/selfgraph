@@ -1345,6 +1345,36 @@ export function placeholderWarning(entity: Entity): InsertWarning {
 }
 
 /**
+ * The insert warnings that report differing entity or relation rows of one call that share an id.
+ *
+ * @param facts (ParsedExtraction): the validated facts, with canonical entity ids.
+ * @return (InsertWarning[]): a "rows_folded" warning per shared id whose rows differ in more than their evidence, which is joined, with booleans distinct from numbers, entities first, in first-appearance order.
+ */
+export function foldedWarnings(facts: ParsedExtraction): InsertWarning[] {
+  const kinds: [string, [string, object][], string][] = [
+    ["entity", facts.entities.map((e) => [e.id || ids.entityId(e.type, e.name), e]), "later properties win"],
+    [
+      "relation",
+      facts.relations.map((r) => [r.id || ids.relationId(r.from_entity, r.type, r.to_entity), r]),
+      "give each row its own id to keep them apart",
+    ],
+  ];
+  return kinds.flatMap(([kind, keyed, advice]) => {
+    const groups = new Map<string, unknown[]>();
+    for (const [key, row] of keyed)
+      groups.set(key, [...(groups.get(key) ?? []), { ...row, id: key, evidence: undefined }]);
+    return [...groups]
+      .filter(([, rows]) => rows.some((row) => !deepEqual(row, rows[0])))
+      .map(([key, rows]) =>
+        insertWarning(
+          "rows_folded",
+          `${rows.length} ${kind} rows share id ${pyRepr(key)} and were stored as one; ${advice}`,
+        ),
+      );
+  });
+}
+
+/**
  * Store a placeholder entity, with no evidence, for each id the graph does not hold yet.
  *
  * @param runner (Runner): the graph runner.

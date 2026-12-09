@@ -965,7 +965,7 @@ describe("schema through the client", () => {
         },
       ],
     });
-    expect(seeded.warnings).toEqual([]);
+    expect(seeded.warnings.map((w) => w.code)).toEqual(["rows_folded"]);
 
     const extended = await strict.insert.facts({
       entities: [{ type: "Person", name: "Jane", properties: { city: "SF" } }],
@@ -1028,7 +1028,7 @@ describe("schema through the client", () => {
         },
       ],
     });
-    expect(foldedRel.warnings).toEqual([]);
+    expect(foldedRel.warnings.map((w) => w.code)).toEqual(["rows_folded"]);
     expect(foldedRel.relations[0]?.properties).toEqual({ role: "mentor", since: 2021 });
 
     const resolvedRes = await strict.insert.facts({
