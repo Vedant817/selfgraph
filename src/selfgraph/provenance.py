@@ -31,7 +31,7 @@ async def record_source(
     chunking: Chunking = "tokens",
     incomplete: bool = False,
 ) -> tuple[str, list[Evidence]]:
-    """Write the source, content-addressed version, and chunks; return the version id and its base evidence.
+    """Write the source, content-addressed version, and chunks, leaving the version unlinked until link_version.
 
     @param runner (Any): the graph runner used to write nodes and relationships.
     @param ns (str): the namespace the source belongs to.
@@ -68,15 +68,6 @@ async def record_source(
         )
     elif bool(stored.get("incomplete")) != incomplete:
         await runner.upsert_node(ns, L_SOURCE_VERSION, sv, {**stored, "incomplete": incomplete or None})
-    await runner.create_edge(
-        ns,
-        R_HAS_VERSION,
-        L_SOURCE,
-        source_node,
-        L_SOURCE_VERSION,
-        sv,
-        {"ns": ns, "id": child_edge_id(R_HAS_VERSION, sv), "revision": 1},
-    )
 
     chunks = []
     for chunk in chunk_by(parsed_text, chunking):
@@ -104,3 +95,22 @@ async def record_source(
     )
 
     return sv, [Evidence(source_id=source_id, source_version=sv, chunk_id=None)]
+
+
+async def link_version(runner: Any, ns: str, source_id: str, version: str) -> None:
+    """Link a recorded version to its source as the insert's last write, so a failed insert leaves it unlisted.
+
+    @param runner (Any): the graph runner used to write the relationship.
+    @param ns (str): the namespace the source belongs to.
+    @param source_id (str): the stable id of the source.
+    @param version (str): the source version id record_source returned.
+    """
+    await runner.create_edge(
+        ns,
+        R_HAS_VERSION,
+        L_SOURCE,
+        _ids.source_node_id(source_id),
+        L_SOURCE_VERSION,
+        version,
+        {"ns": ns, "id": child_edge_id(R_HAS_VERSION, version), "revision": 1},
+    )

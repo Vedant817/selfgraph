@@ -8,7 +8,7 @@ import type { GraphPrimitives, NodeRow } from "./protocols.js";
 import { evidenceOf } from "./serde.js";
 
 /**
- * Write the source, content-addressed version, and chunk structure and return the source version with its base evidence.
+ * Write the source, content-addressed version, and chunks, leaving the version unlinked until linkVersion.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -50,11 +50,6 @@ export async function recordSource(
   } else if (Boolean(stored.incomplete) !== incomplete) {
     await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, incomplete: incomplete || null });
   }
-  await runner.createEdge(ns, R_HAS_VERSION, L_SOURCE, sourceNode, L_SOURCE_VERSION, sv, {
-    ns,
-    id: childEdgeId(R_HAS_VERSION, sv),
-    revision: 1,
-  });
 
   await loadTokenizer();
   const chunks: NodeRow[] = chunkBy(text, args.chunking ?? "tokens").map((chunk) => {
@@ -81,4 +76,25 @@ export async function recordSource(
   );
 
   return [sv, [evidenceOf({ source_id: sourceId, source_version: sv, chunk_id: null })]];
+}
+
+/**
+ * Link a recorded version to its source as the insert's last write, so a failed insert leaves it unlisted.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the stable id of the source.
+ * @param version (string): the source version id recordSource returned.
+ */
+export async function linkVersion(
+  runner: GraphPrimitives,
+  ns: string,
+  sourceId: string,
+  version: string,
+): Promise<void> {
+  await runner.createEdge(ns, R_HAS_VERSION, L_SOURCE, ids.sourceNodeId(sourceId), L_SOURCE_VERSION, version, {
+    ns,
+    id: childEdgeId(R_HAS_VERSION, version),
+    revision: 1,
+  });
 }

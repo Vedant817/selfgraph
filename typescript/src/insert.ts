@@ -35,7 +35,7 @@ import {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { Extractor, LLMClient } from "./protocols.js";
-import { recordSource } from "./provenance.js";
+import { linkVersion, recordSource } from "./provenance.js";
 import {
   type EntityResolver,
   mergeWarnings,
@@ -388,29 +388,6 @@ export class Insert {
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
 
-      let diff: SourceDiff | null = null;
-      if (source.replace_source && source.source_id !== null && sourceVersion !== null) {
-        const produced = new Set(relations.map((r) => r.id));
-        const at = source.default_event_time ?? createdAt;
-        const [retired, notes] = incomplete
-          ? [[], []]
-          : await ops.replaceSource(
-              tx,
-              ns,
-              source.source_id,
-              sourceVersion,
-              [...prior].filter((id) => !produced.has(id)),
-              at,
-              createdAt,
-              source.restated,
-            );
-        found.push(...notes);
-        if (conflicts === "supersede" && caps.size)
-          relations = await ops.restoreStated(tx, ns, retired, relations, caps, createdAt);
-        const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);
-        diff = { kept: sorted((id) => prior.has(id)), added: sorted((id) => !prior.has(id)), retired };
-      }
-
       const preferences = await ops.upsertPreferences(
         tx,
         ns,
@@ -445,6 +422,31 @@ export class Insert {
         resolution === null
           ? []
           : await saveMerges(tx, ns, resolution, source.source_id, sourceVersion, baseEvidence, createdAt);
+      let diff: SourceDiff | null = null;
+      if (source.replace_source && source.source_id !== null && sourceVersion !== null) {
+        const produced = new Set(relations.map((r) => r.id));
+        const at = source.default_event_time ?? createdAt;
+        const [retired, notes] = incomplete
+          ? [[], []]
+          : await ops.replaceSource(
+              tx,
+              ns,
+              source.source_id,
+              sourceVersion,
+              [...prior].filter((id) => !produced.has(id)),
+              at,
+              createdAt,
+              source.restated,
+            );
+        found.push(...notes);
+        if (conflicts === "supersede" && caps.size)
+          relations = await ops.restoreStated(tx, ns, retired, relations, caps, createdAt);
+        const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);
+        diff = { kept: sorted((id) => prior.has(id)), added: sorted((id) => !prior.has(id)), retired };
+      }
+      if (source.source_id !== null && sourceVersion !== null) {
+        await linkVersion(tx, ns, source.source_id, sourceVersion);
+      }
       return {
         source_id: source.source_id,
         source_version: sourceVersion,
