@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Driver } from "neo4j-driver";
+import { z } from "zod";
 import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
 import { main as cliMain, exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
@@ -108,6 +109,7 @@ import {
   httpRefusal,
   isBlockedQuery,
   servedTools,
+  TOOLS,
 } from "../../src/mcp.js";
 import {
   EntityInput,
@@ -700,6 +702,37 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
+ * List the bounds and enums every MCP tool schema advertises, per tool and argument.
+ *
+ * @return (Record<string, Record<string, Record<string, unknown>>>): {tool: {argument: {keyword: value}}} for each argument with a bound or an enum.
+ */
+function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>> {
+  const keys = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "enum", "const"];
+  type Part = Record<string, unknown> & { anyOf?: Part[]; items?: Part };
+  const bounds = (prop: Part) => {
+    const out: Record<string, unknown> = {};
+    for (const part of [prop, ...(prop.anyOf ?? [])]) {
+      for (const key of keys) if (key in part) out[key] = part[key];
+      for (const key of keys) if (part.items && key in part.items) out[`items.${key}`] = part.items[key];
+    }
+    return out;
+  };
+  const out: Record<string, Record<string, Record<string, unknown>>> = {};
+  for (const t of [...TOOLS].sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const props = (z.toJSONSchema(z.object(t.input), { io: "input" }) as { properties: Record<string, Part> })
+      .properties;
+    const found = Object.fromEntries(
+      Object.keys(props)
+        .sort()
+        .map((name) => [name, bounds(props[name] as Part)] as const)
+        .filter(([, b]) => Object.keys(b).length),
+    );
+    if (Object.keys(found).length) out[t.name] = found;
+  }
+  return out;
+}
+
+/**
  * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
  *
  * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
@@ -1048,6 +1081,7 @@ export function schemaWarnings(): {
     profiles: unknown[];
     profile_settings: unknown[];
   };
+  mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
   iso_times: string[];
   relative_times: string[];
   intervals: Array<number | string>;
@@ -1302,6 +1336,7 @@ export function schemaWarnings(): {
     llm_setting_errors: llmSettingErrors(),
     llm_task_settings: llmTaskSettings(),
     mcp_read_only: mcpReadOnly(),
+    mcp_tool_bounds: mcpToolBounds(),
     error_hints: HINTS,
     extraction_prompts: DEFAULT_PROMPTS,
     extraction_renders: [
