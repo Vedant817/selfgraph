@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { format, inspect } from "node:util";
 
 import { APICallError, LoadAPIKeyError } from "@ai-sdk/provider";
 import { MockLanguageModelV4 } from "ai/test";
@@ -19,7 +20,9 @@ import {
   ExtractionError,
   ids,
   KuzuStore,
+  LLMConfig,
   PromptTemplateError,
+  SecretStr,
   SelfGraph,
   ValidationError,
 } from "../src/index.js";
@@ -1262,6 +1265,43 @@ describe("LLM extraction through the AI SDK", () => {
     const summary = summarizeError(exc, "https://u:secret@llm.example/v1");
     expect(summary).not.toContain("secret");
     expect(summary).toContain("https://***@llm.example/v1");
+  });
+
+  it("masks the api key when the config is printed, serialized, or logged", async () => {
+    const secret = `sk-${"s3cr3t"}`;
+    const config = LLMConfig.parse({ provider: "openai", model: "gpt-4o-mini", api_key: secret });
+    const shown = [
+      inspect(config),
+      format("config: %s %o", config, config),
+      JSON.stringify(config),
+      `${config.api_key}`,
+    ];
+    for (const text of shown) expect(text).not.toContain(secret);
+    expect(inspect(config)).toContain("api_key: SecretStr('**********')");
+    expect(JSON.stringify(config)).toContain('"api_key":"**********"');
+    expect(config.api_key).toBeInstanceOf(SecretStr);
+    expect(LLMConfig.parse({ ...config }).api_key?.getSecretValue()).toBe(secret);
+    expect(() => buildLlmClient(JSON.parse(JSON.stringify(config)))).toThrow(
+      expect.objectContaining({
+        name: "ValidationError",
+        message: "invalid llm config: api_key: the masked placeholder is not a key; pass the real key",
+        code: "invalid_argument",
+        field: "api_key",
+      }),
+    );
+    const sent: (string | null)[] = [];
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      sent.push(new Headers(init.headers).get("authorization"));
+      return Response.json({ error: { message: "stop" } }, { status: 400 });
+    });
+    try {
+      await buildLlmClient({ ...config, max_retries: 0 })
+        .generate({ system: "", user: "hi", output: z.object({}) })
+        .catch(() => null);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(sent).toEqual([`Bearer ${secret}`]);
   });
 
   it("uses chat completions for the openai provider with a base_url and reports a refused connection as its root cause", async () => {

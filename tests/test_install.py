@@ -167,7 +167,7 @@ def test_llm_key_reference_resolves_at_runtime(monkeypatch):
             llm_base_url="http://127.0.0.1:8000",
         )
     )
-    assert config.api_key == "private-key"
+    assert config.api_key.get_secret_value() == "private-key"
     with pytest.raises(ValidationError, match="environment variable name"):
         _build_llm(GraphSettings(llm_api_key_env="bad name"))
 

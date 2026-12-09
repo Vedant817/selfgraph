@@ -81,7 +81,7 @@ def post(path, payload):
         f"{chat.base_url}/{path}",
         data=json.dumps(payload).encode(),
         headers={
-            "Authorization": f"Bearer {chat.api_key}",
+            "Authorization": f"Bearer {chat.api_key.get_secret_value()}",
             "Content-Type": "application/json",
         },
     )

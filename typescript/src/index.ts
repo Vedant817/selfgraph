@@ -135,6 +135,7 @@ export {
   type SearchHit,
   type SearchPassage,
   type SearchResult,
+  SecretStr,
   type SourceDiff,
   type SourceVersion,
   Stance,

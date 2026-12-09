@@ -714,11 +714,46 @@ function requireProvider(config: { provider: string; base_url?: string | null })
   });
 }
 
+const MASK = "**********";
+const inspectCustom = Symbol.for("nodejs.util.inspect.custom");
+
+export class SecretStr {
+  readonly #value: string;
+
+  constructor(value: string) {
+    this.#value = value;
+  }
+
+  /** Read the secret in clear. @return (string): the secret. */
+  getSecretValue(): string {
+    return this.#value;
+  }
+
+  toString(): string {
+    return MASK;
+  }
+
+  toJSON(): string {
+    return MASK;
+  }
+
+  [inspectCustom](): string {
+    return `SecretStr('${MASK}')`;
+  }
+}
+
+const optSecret = nullable(
+  z
+    .preprocess((v: string | SecretStr) => (v instanceof SecretStr ? v.getSecretValue() : v), z.string())
+    .refine((v) => v !== MASK, "the masked placeholder is not a key; pass the real key")
+    .transform((v) => new SecretStr(v)),
+);
+
 export const LLMConfig = z
   .strictObject({
     provider: z.string(),
     model: z.string(),
-    api_key: optString,
+    api_key: optSecret,
     base_url: optString,
     temperature: z.number().default(LLM_DEFAULTS.temperature),
     max_retries: z.number().int().min(0).default(LLM_DEFAULTS.max_retries),

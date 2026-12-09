@@ -42,6 +42,7 @@ import {
   LLM_DEFAULTS,
   LLMConfig,
   type NamespaceInfo,
+  type ParsedLLMConfig,
   type PruneResult,
   type Relation,
   type SyncResult,
@@ -950,9 +951,9 @@ export function llmConcurrency(value: number | string | null): number {
  * The LLM configuration the settings name, or null when none is set.
  *
  * @param settings (GraphSettings): the resolved LLM configuration.
- * @return (LLMConfig | null): the LLM configuration.
+ * @return (ParsedLLMConfig | null): the LLM configuration.
  */
-export function buildLlm(settings: GraphSettings): LLMConfig | null {
+export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
   if (
     settings.llm_api_key_env != null &&
     (typeof settings.llm_api_key_env !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(settings.llm_api_key_env))

@@ -141,6 +141,34 @@ def test_llm_config_errors_never_leak_the_api_key_in_a_traceback():
     assert secret not in tb(caught.value)
 
 
+def test_llm_config_masks_the_api_key_when_printed_dumped_or_logged(caplog, monkeypatch):
+    secret = "sk-" + "s3cr3t"
+    config = LLMConfig(provider="openai", model="gpt-4o-mini", api_key=secret)
+    with caplog.at_level(logging.INFO):
+        logging.getLogger("selfgraph.test").info("config: %s %r", config, config)
+    shown = [repr(config), str(config), str(config.model_dump()), config.model_dump_json(), caplog.text]
+    assert all(secret not in text for text in shown)
+    assert "api_key=SecretStr('**********')" in repr(config)
+    assert '"api_key":"**********"' in config.model_dump_json()
+    assert LLMConfig(**config.model_dump()).api_key.get_secret_value() == secret
+    with pytest.raises(ValidationError) as caught:
+        LLMConfig.model_validate_json(config.model_dump_json())
+    assert str(caught.value) == "invalid llm config: api_key: the masked placeholder is not a key; pass the real key"
+    assert (caught.value.code, caught.value.field) == ("invalid_argument", "api_key")
+    litellm = pytest.importorskip("litellm")
+    sent = {}
+
+    async def acompletion(**kwargs):
+        sent.update(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    llm = resolve_llm(config.model_copy(update={"max_retries": 0}))
+    with pytest.raises(Exception, match="stop"):
+        run(llm.generate(system="s", user="u", output=_RelationsOut))
+    assert sent["api_key"] == secret
+
+
 def test_errors_are_summarized_to_one_capped_line_and_gemini_gets_no_temperature():
     wrapped = InstructorRetryException(ValueError("\x1b[1mNo tool calls\x1b[0m\nModelResponse(...)"))
     assert summarize_error(wrapped) == "ValueError: No tool calls"

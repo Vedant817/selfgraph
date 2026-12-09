@@ -212,7 +212,7 @@ it("resolves a named key at runtime and installs the capability launch packages"
   };
   process.env.MY_KEY = "private-key";
   try {
-    expect(buildLlm(settings)?.api_key).toBe("private-key");
+    expect(buildLlm(settings)?.api_key?.getSecretValue()).toBe("private-key");
   } finally {
     delete process.env.MY_KEY;
   }
