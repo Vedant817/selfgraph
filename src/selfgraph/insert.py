@@ -307,7 +307,7 @@ class Insert:
             )
             warnings.extend(result.warnings)
         key = folder or ""
-        for source in [s for s in synced if s.status not in ("removed", "failed")]:
+        for source in [s for s in synced if s.status != "removed"]:
             await self._c._in_tx(partial(_ops.mark_synced, ns=ns, source_id=source.source_id, folder=key))
         if remove_missing and not any(s.status == "failed" for s in synced):
             for source_id in await _ops.source_ids(await self._c._reader(), ns, key):

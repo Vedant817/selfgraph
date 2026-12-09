@@ -694,7 +694,7 @@ export class Insert {
       warnings.push(...result.warnings);
     }
     const key = folder ?? "";
-    for (const source of synced.filter((s) => s.status !== "removed" && s.status !== "failed")) {
+    for (const source of synced.filter((s) => s.status !== "removed")) {
       await this.graph.write((tx, ns) => ops.markSynced(tx, ns, source.source_id, key));
     }
     if (removeMissing && !synced.some((s) => s.status === "failed")) {
