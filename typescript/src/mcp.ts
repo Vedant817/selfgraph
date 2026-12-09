@@ -56,6 +56,7 @@ import {
   maintain,
   namespaceListing,
   parseJson,
+  pinnedNamespace,
   SYNC_GLOBS,
   scanFolder,
   scheduledPrune,
@@ -245,6 +246,7 @@ function present<A extends Record<string, unknown>, K extends keyof A & string>(
   };
 }
 
+const MIN_TOKEN = 16;
 const READ_ONLY_MESSAGE =
   "run_cypher is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
   "UNWIND, RETURN, SHOW, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
@@ -350,7 +352,7 @@ export const TOOLS: Tool[] = [
       "List the namespaces in the store that hold data, each a separate graph, with its entity and current relation " +
       "counts. active is the namespace the other tools read and write; use_namespace switches it.",
     input: {},
-    run: (g) => namespaceListing(g),
+    run: (g) => namespaceListing(g, pinnedNamespace(settings ?? settingsFromEnv())),
   }),
   tool({
     name: "use_namespace",
@@ -1515,19 +1517,23 @@ function profileRank(name: string): number {
   return ADMIN.includes(name) ? 2 : 1;
 }
 
+const NAMESPACE_ESCAPES = ["use_namespace", "run_cypher"];
+
 /**
- * The tools a server registers: those of the profile, and in read-only mode only its reads plus use_namespace.
+ * The tools a server registers: the profile's, only its reads plus use_namespace when read-only, and when pinned to its namespace neither use_namespace nor run_cypher, which reads every namespace.
  *
  * @param readOnly (boolean): whether the server is read-only.
  * @param tools (string): the tool profile: core, write, admin, or all.
+ * @param pinned (boolean): whether the server keeps to its starting namespace.
  * @return (Tool[]): the tools, in TOOLS order.
  */
-export function servedTools(readOnly: boolean, tools = "core"): Tool[] {
+export function servedTools(readOnly: boolean, tools = "core", pinned = false): Tool[] {
   const rank = (TOOL_PROFILES as readonly string[]).indexOf(tools);
   return TOOLS.filter(
     (t) =>
       profileRank(t.name) <= rank &&
-      (!readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace"),
+      (!readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace") &&
+      !(pinned && NAMESPACE_ESCAPES.includes(t.name)),
   );
 }
 
@@ -1630,7 +1636,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
   const hinted = new Set<string>();
-  const tools = servedTools(readOnly, toolsSetting(current.tools));
+  const tools = servedTools(readOnly, toolsSetting(current.tools), pinnedNamespace(current));
   for (const t of tools) {
     server.registerTool(
       t.name,
@@ -1807,6 +1813,14 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
       { code: "invalid_setting", field: "token" },
     );
   }
+  const length = token === null ? 0 : [...token].length;
+  if (token !== null && length < MIN_TOKEN && !isLoopback(host)) {
+    throw new ValidationError(
+      `host ${pyRepr(host)} is not a loopback address, so the token must be at least ${MIN_TOKEN} characters, got ` +
+        `${length}; pass a random one, such as the output of openssl rand -hex 32`,
+      { code: "invalid_setting", field: "token" },
+    );
+  }
   return { host, port: n, token };
 }
 
@@ -1835,19 +1849,19 @@ export function httpRefusal(
 }
 
 /**
- * The checked token, or a fresh random one announced once on stderr when none was set.
+ * How requests authenticate, as the startup line ends: with the given token, or with a fresh random one when none was set.
  *
  * @param token (string | null): the token from --token or SELFGRAPH_MCP_TOKEN, or null.
- * @return (string): the bearer token every request must send.
+ * @return ([string, string]): the bearer token every request must send and the line's ending.
  */
-function httpToken(token: string | null): string {
-  if (token !== null) return token;
+function httpToken(token: string | null): [string, string] {
+  if (token !== null) return [token, "every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN"];
   const made = randomBytes(32).toString("base64url");
-  process.stderr.write(
-    `selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ${made}'; ` +
-      "set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n",
-  );
-  return made;
+  return [
+    made,
+    `no token was set, so every request must send 'Authorization: Bearer ${made}'; ` +
+      "set a fixed token with --token or SELFGRAPH_MCP_TOKEN",
+  ];
 }
 
 interface HttpTransport {
@@ -1890,7 +1904,7 @@ export async function runHttp(
   const checked = checkSettings(value ?? settingsFromEnv());
   const { host, port, token: given } = httpOptions(options);
   const plan = maintenanceSchedule(checked, options);
-  const token = httpToken(given);
+  const [token, auth] = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
     StreamableHTTPServerTransport: new (options: {
       sessionIdGenerator: () => string;
@@ -1975,9 +1989,11 @@ export async function runHttp(
     http.listen(port, host, resolve);
   });
   const shown = isIPv6(host) ? `[${host}]` : host;
+  const url = `http://${shown}:${port}/mcp`;
+  process.stderr.write(`selfgraph mcp: serving ${url}; ${auth}\n`);
   const stop = startMaintenance(plan);
   return {
-    url: `http://${shown}:${port}/mcp`,
+    url,
     close: async () => {
       await stop();
       await Promise.all([...sessions.values()].map(expire));

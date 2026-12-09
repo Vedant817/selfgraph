@@ -700,15 +700,16 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
- * Parse the read_only, allow_remote_code, and tools settings, list each profile's tools, and refuse remote roots.
+ * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
  */
 function mcpReadOnly(): {
   settings: unknown[];
   tools: string[];
   remote: unknown[];
   profiles: unknown[];
+  pinned: unknown[];
   profile_settings: unknown[];
 } {
   const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
@@ -720,12 +721,12 @@ function mcpReadOnly(): {
         return [exc.code, exc.field, surfaceHint(exc.message)];
       }
     });
-  const names = (readOnly: boolean, tools?: string) =>
-    servedTools(readOnly, tools)
+  const names = (readOnly: boolean, tools?: string, pinned?: boolean) =>
+    servedTools(readOnly, tools, pinned)
       .map((t) => t.name)
       .sort();
   const switches = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].flatMap((value) =>
-    ["read_only", "allow_remote_code"].map((field) => [value, field] as const),
+    ["read_only", "allow_remote_code", "pin_namespace"].map((field) => [value, field] as const),
   );
   const remote = [
     "https://user:secret@example.test/team/app.git",
@@ -746,6 +747,7 @@ function mcpReadOnly(): {
     tools: names(true),
     remote,
     profiles: TOOL_PROFILES.map((profile) => [profile, names(false, profile), names(true, profile)]),
+    pinned: TOOL_PROFILES.map((profile) => [profile, names(false, profile, true), names(true, profile, true)]),
     profile_settings: parsed(toolsSetting, [
       null,
       "",

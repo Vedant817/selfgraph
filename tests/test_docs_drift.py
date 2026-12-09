@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 from selfgraph.mcp import server as srv
+from selfgraph.runtime import GraphSettings, _pinned_namespace
 
 ROOT = Path(__file__).resolve().parents[1]
 DOC_GLOBS = ("*.md", "docs/*.md", "examples/*.md", "skill/**/*.md", "typescript/*.md")
@@ -39,7 +40,8 @@ def test_mcp_docs_state_the_registered_tools():
     doc = read("docs/mcp.md")
     stated = STATED_COUNTS.search(tools_section(doc))
     assert stated is not None
-    assert (int(stated.group(1)), int(stated.group(2))) == (len(srv.TOOLS), len(srv._served_tools(True, "all")))
+    read_only_count = len(srv._served_tools(True, "all", _pinned_namespace(GraphSettings(read_only=True))))
+    assert (int(stated.group(1)), int(stated.group(2))) == (len(srv.TOOLS), read_only_count)
     assert sorted(tools_table(doc)) == sorted(fn.__name__ for fn in srv.TOOLS)
 
 

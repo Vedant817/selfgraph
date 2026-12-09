@@ -1,13 +1,23 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { DEFAULT_SETTINGS, ValidationError } from "../src/index.js";
-import { buildServer, close, configure, INSTRUCTIONS, READ_ONLY_INSTRUCTIONS, servedTools, TOOLS } from "../src/mcp.js";
-import { checkSettings, settingsFromEnv } from "../src/runtime.js";
+import {
+  buildServer,
+  callTool,
+  close,
+  configure,
+  INSTRUCTIONS,
+  READ_ONLY_INSTRUCTIONS,
+  servedTools,
+  TOOLS,
+} from "../src/mcp.js";
+import { checkSettings, type GraphSettings, settingsFromEnv } from "../src/runtime.js";
 import { buildCli, CLI, cliError, runCli, tempKuzu } from "./helpers.js";
 
 const uri = tempKuzu("selfgraph-mcp-ro-");
 const READ_ONLY_MESSAGE = "read_only must be true or false (1, true, yes, on, 0, false, no, off), got";
 const TOOLS_MESSAGE = "tools must be one of core, write, admin, all, got";
+const PIN_MESSAGE = "pin_namespace must be true or false (1, true, yes, on, 0, false, no, off), got";
 const CORE = [
   "check_answerable",
   "check_readiness",
@@ -30,10 +40,15 @@ afterAll(close);
  *
  * @param readOnly (boolean | string | null): the read_only setting.
  * @param tools (string | null): the tools setting.
+ * @param over (Partial<GraphSettings>): other settings, such as namespace and pin_namespace.
  * @return (Promise<import("@modelcontextprotocol/sdk/client/index.js").Client>): the connected client.
  */
-async function connect(readOnly: boolean | string | null, tools: string | null = "all") {
-  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, read_only: readOnly, tools });
+async function connect(
+  readOnly: boolean | string | null,
+  tools: string | null = "all",
+  over: Partial<GraphSettings> = {},
+) {
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, read_only: readOnly, tools, ...over });
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const server = await buildServer();
@@ -89,9 +104,8 @@ describe("read-only MCP server", () => {
     try {
       const tools = (await client.listTools()).tools;
       const names = new Set(tools.map((t) => t.name));
-      expect(names.size).toBe(30);
-      for (const name of ["list_namespaces", "use_namespace", "retrieve", "check_citations"])
-        expect(names.has(name)).toBe(true);
+      expect(names.size).toBe(28);
+      for (const name of ["list_namespaces", "retrieve", "check_citations"]) expect(names.has(name)).toBe(true);
       for (const name of [
         "insert_facts",
         "create_entity",
@@ -135,7 +149,7 @@ describe("read-only MCP server", () => {
     ];
     await client.connect(new StdioClientTransport({ command: process.execPath, args }));
     try {
-      expect((await client.listTools()).tools).toHaveLength(30);
+      expect((await client.listTools()).tools).toHaveLength(28);
       expect(client.getInstructions()).toBe(READ_ONLY_INSTRUCTIONS);
     } finally {
       await client.close();
@@ -146,6 +160,94 @@ describe("read-only MCP server", () => {
         2,
         cliError("invalid_setting", `${READ_ONLY_MESSAGE} 'maybe'`, `selfgraph ${command}`, "read_only"),
       ]);
+    }
+  });
+});
+
+describe("MCP namespace pin", () => {
+  beforeAll(buildCli);
+
+  it("follows read_only unless pin_namespace is set and rejects a bad value", () => {
+    const parsed = (read_only: string | null, pin_namespace: string | null) =>
+      checkSettings({ ...DEFAULT_SETTINGS, read_only, pin_namespace }).pin_namespace;
+    expect([
+      parsed(null, null),
+      parsed("1", null),
+      parsed("1", ""),
+      parsed("1", " \t"),
+      parsed("1", "off"),
+      parsed(null, " Yes "),
+    ]).toEqual([false, true, true, true, false, true]);
+    expect(() => parsed(null, "maybe")).toThrow(`${PIN_MESSAGE} 'maybe'`);
+    const res = runCli(["--store", "kuzu", "--uri", uri, "mcp"], { env: { SELFGRAPH_PIN_NAMESPACE: "maybe" } });
+    expect([res.code, res.err]).toEqual([
+      2,
+      cliError("invalid_setting", `${PIN_MESSAGE} 'maybe'`, "selfgraph mcp", "pin_namespace"),
+    ]);
+  });
+
+  it("hides the other namespaces and the tools that reach them", async () => {
+    const pub = `pub-${Date.now()}`;
+    const secret = `secret-${Date.now()}`;
+    for (const [namespace, name] of [
+      [pub, "Ann"],
+      [secret, "Boss"],
+    ] as const) {
+      await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace, tools: "all" });
+      const facts = { entities: [{ name, type: "Person" }] };
+      expect((await callTool("insert_facts", { facts })).isError).toBe(false);
+    }
+    const pinned = await connect("true", "admin", { namespace: pub });
+    try {
+      const names = (await pinned.listTools()).tools.map((t) => t.name);
+      expect(names).toContain("list_namespaces");
+      expect(names.filter((n) => n === "use_namespace" || n === "run_cypher")).toEqual([]);
+      const listed = (await pinned.callTool({ name: "list_namespaces", arguments: {} })).structuredContent as {
+        active: string;
+        namespaces: { namespace: string }[];
+      };
+      expect([listed.active, listed.namespaces.map((n) => n.namespace)]).toEqual([pub, [pub]]);
+      for (const [name, args] of [
+        ["use_namespace", { namespace: secret }],
+        ["run_cypher", { query: "RETURN 1" }],
+      ] as const) {
+        const res = await pinned.callTool({ name, arguments: args });
+        expect([res.isError, (res.structuredContent as { error: string }).error]).toEqual([
+          true,
+          `unknown tool '${name}'`,
+        ]);
+      }
+    } finally {
+      await pinned.close();
+    }
+    const open = await connect("true", "admin", { namespace: pub, pin_namespace: "off" });
+    try {
+      const names = (await open.listTools()).tools.map((t) => t.name);
+      expect(names).toEqual(expect.arrayContaining(["use_namespace", "run_cypher"]));
+      const listed = (await open.callTool({ name: "list_namespaces", arguments: {} })).structuredContent as {
+        namespaces: { namespace: string }[];
+      };
+      expect(listed.namespaces.map((n) => n.namespace)).toEqual(expect.arrayContaining([pub, secret]));
+    } finally {
+      await open.close();
+    }
+  });
+
+  it("takes --pin-namespace and --no-pin-namespace on the CLI", async () => {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    for (const [flags, count] of [
+      [["--read-only", "--no-pin-namespace"], 30],
+      [["--pin-namespace"], 56],
+    ] as const) {
+      const client = new Client({ name: "test", version: "0" });
+      const args = [CLI, "--store", "kuzu", "--uri", tempKuzu("selfgraph-mcp-pin-cli-"), "mcp", ...flags];
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [...args, "--tools", "all"] }));
+      try {
+        expect((await client.listTools()).tools).toHaveLength(count);
+      } finally {
+        await client.close();
+      }
     }
   });
 });

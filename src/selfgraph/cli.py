@@ -96,7 +96,14 @@ _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names di
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.sid, n.name LIMIT 5' --param ns=default
   Kuzu (one node table N, the record as JSON in doc):
     selfgraph query "MATCH (n:N {label: 'Entity', ns: \\$ns}) RETURN n.id, n.doc LIMIT 5" --param ns=default"""
-_READ_ONLY_HELP = "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)"
+_READ_ONLY_HELP = (
+    "serve only the read tools and list_namespaces, plus use_namespace with --no-pin-namespace (default "
+    "$SELFGRAPH_READ_ONLY)"
+)
+_PIN_HELP = (
+    "keep every session in --namespace: list only it and drop use_namespace and run_cypher (default "
+    "$SELFGRAPH_PIN_NAMESPACE, else on with --read-only)"
+)
 _REMOTE_CODE_HELP = "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)"
 _MAINTENANCE_EVERY_HELP = (
     "prune in the background now and then every INTERVAL, from 1m to 2w, such as 6h (default "
@@ -1118,6 +1125,7 @@ def build_parser() -> argparse.ArgumentParser:
         "stderr)",
     )
     mcp.add_argument("--read-only", action="store_true", default=None, help=_READ_ONLY_HELP)
+    mcp.add_argument("--pin-namespace", action=argparse.BooleanOptionalAction, default=None, help=_PIN_HELP)
     mcp.add_argument("--allow-remote-code", action="store_true", default=None, help=_REMOTE_CODE_HELP)
     mcp.add_argument("--tools", help=_TOOLS_HELP)
     mcp.add_argument("--maintenance-every", metavar="INTERVAL", help=_MAINTENANCE_EVERY_HELP)

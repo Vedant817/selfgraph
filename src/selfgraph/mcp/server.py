@@ -43,6 +43,7 @@ from ..runtime import (
     SYNC_GLOBS,
     TOOL_PROFILES,
     GraphSettings,
+    _pinned_namespace,
     _switch,
     _tool_profile,
     bind_params,
@@ -94,6 +95,7 @@ _WORD_OR_NUMBER = re.compile(
 )
 _READ_OPENERS = re.compile(r"(MATCH|OPTIONAL|WITH|UNWIND|RETURN|SHOW|EXPLAIN|PROFILE)\b", re.IGNORECASE)
 _LEADING_BLANK = re.compile(r"^[\s\x00]+")
+_MIN_TOKEN = 16
 
 
 def _mask_cypher_names(query: str) -> str:
@@ -363,7 +365,7 @@ async def suggest_schema(
 async def list_namespaces() -> dict[str, Any]:
     """List the namespaces in the store that hold data, each a separate graph, with its entity and current relation
     counts. active is the namespace the other tools read and write; use_namespace switches it."""
-    return await namespace_listing(await _graph_handle())
+    return await namespace_listing(await _graph_handle(), _pinned_namespace(_settings or settings_from_env()))
 
 
 async def use_namespace(namespace: str) -> dict[str, Any]:
@@ -1520,6 +1522,7 @@ _ADMIN = frozenset(
     }
 )
 _ALIASES = frozenset({"upsert_text", "upsert_facts"})
+_NAMESPACE_ESCAPES = frozenset({"use_namespace", "run_cypher"})
 _DESTRUCTIVE = frozenset(
     {"maintenance_prune", "maintenance_dedupe_relations", "maintenance_rename_type", "maintenance_migrate_attributes"}
 )
@@ -1577,11 +1580,13 @@ def _profile_rank(name: str) -> int:
     return 0 if name in _CORE else 3 if name in _ALIASES else 2 if name in _ADMIN else 1
 
 
-def _served_tools(read_only: bool, tools: str = "core") -> list[Callable[..., Awaitable[Any]]]:
-    """The tools a server registers: those of the profile, and in read-only mode only its reads plus use_namespace.
+def _served_tools(read_only: bool, tools: str = "core", pinned: bool = False) -> list[Callable[..., Awaitable[Any]]]:
+    """The tools a server registers: the profile's, only its reads plus use_namespace when read-only, and when pinned
+    to its namespace neither use_namespace nor run_cypher, which reads every namespace.
 
     @param read_only (bool): whether the server is read-only.
     @param tools (str): the tool profile: core, write, admin, or all.
+    @param pinned (bool): whether the server keeps to its starting namespace.
     @return (list[Callable[..., Awaitable[Any]]]): the tool functions, in TOOLS order.
     """
     rank = TOOL_PROFILES.index(tools)
@@ -1590,6 +1595,7 @@ def _served_tools(read_only: bool, tools: str = "core") -> list[Callable[..., Aw
         for fn in TOOLS
         if _profile_rank(fn.__name__) <= rank
         and (not read_only or "readOnlyHint" in _annotations(fn.__name__) or fn.__name__ == "use_namespace")
+        and not (pinned and fn.__name__ in _NAMESPACE_ESCAPES)
     ]
 
 
@@ -1699,7 +1705,7 @@ def build_server(name: str = "selfgraph"):
     logging.getLogger("mcp").setLevel(logging.WARNING)
     options = inspect.signature(server.tool).parameters
     hinted: set[str] = set()
-    for fn in _served_tools(read_only, _tool_profile(settings.tools)):
+    for fn in _served_tools(read_only, _tool_profile(settings.tools), _pinned_namespace(settings)):
         kwargs: dict[str, Any] = {"structured_output": True} if "structured_output" in options else {}
         if "annotations" in options:
             from mcp.types import ToolAnnotations
@@ -1843,6 +1849,13 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
             code="invalid_setting",
             field="token",
         )
+    if token is not None and len(token) < _MIN_TOKEN and not _is_loopback(host):
+        raise ValidationError(
+            f"host {host!r} is not a loopback address, so the token must be at least {_MIN_TOKEN} characters, got "
+            f"{len(token)}; pass a random one, such as the output of openssl rand -hex 32",
+            code="invalid_setting",
+            field="token",
+        )
     return host, number, token
 
 
@@ -1889,44 +1902,52 @@ def _guarded(app: Any, loopback: bool, token: str) -> Any:
     return guarded
 
 
-def _http_token(token: str | None) -> str:
-    """The checked token, or a fresh random one announced once on stderr when none was set.
+def _http_banner(host: str, port: int, token: str | None) -> tuple[str, str]:
+    """The bearer token every request must send, a fresh random one when none was set, and the startup line naming
+    the endpoint and how requests authenticate.
 
+    @param host (str): the address the server binds.
+    @param port (int): the port.
     @param token (str | None): the token from --token or SELFGRAPH_MCP_TOKEN, or None.
-    @return (str): the bearer token every request must send.
+    @return (tuple[str, str]): the token and the line.
     """
+    bare = host.removeprefix("[").removesuffix("]")
+    try:
+        shown = f"[{bare}]" if ipaddress.ip_address(bare).version == 6 else host
+    except ValueError:
+        shown = host
+    url = f"selfgraph mcp: serving http://{shown}:{port}/mcp; "
     if token is not None:
-        return token
+        return token, f"{url}every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN"
     made = secrets.token_urlsafe(32)
-    print(
-        f"selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer {made}'; "
-        "set a fixed token with --token or SELFGRAPH_MCP_TOKEN",
-        file=sys.stderr,
-        flush=True,
+    return made, (
+        f"{url}no token was set, so every request must send 'Authorization: Bearer {made}'; "
+        "set a fixed token with --token or SELFGRAPH_MCP_TOKEN"
     )
-    return made
 
 
 async def _serve_http(
-    settings: GraphSettings, host: str, port: int, token: str, schedule: tuple[float, dict[str, Any]] | None
+    settings: GraphSettings, host: str, port: int, token: str | None, schedule: tuple[float, dict[str, Any]] | None
 ) -> None:
-    """Serve the tools over streamable HTTP at /mcp until interrupted, then close the graph.
+    """Serve the tools over streamable HTTP at /mcp until interrupted, announcing the endpoint once on stderr.
 
     @param settings (GraphSettings): the checked backend settings.
     @param host (str): the address to bind.
     @param port (int): the port.
-    @param token (str): the bearer token the server needs.
+    @param token (str | None): the bearer token the server needs, or None to make one.
     @param schedule (tuple[float, dict[str, Any]] | None): the background maintenance, or None.
     @return (None): nothing.
     """
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
 
+    token, line = _http_banner(host, port, token)
     await configure(settings)
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app = _guarded(build_server().streamable_http_app(transport_security=security), _is_loopback(host), token)
     try:
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+        print(line, file=sys.stderr, flush=True)
         await _maintained(server.serve, schedule)
     finally:
         await close()
@@ -1954,4 +1975,4 @@ def run_http(
     checked = check_settings(settings or settings_from_env())
     host, number, token = _http_options(host, port, token)
     schedule = _schedule(checked, maintenance_every, maintenance_prune)
-    asyncio.run(_serve_http(checked, host, number, _http_token(token), schedule))
+    asyncio.run(_serve_http(checked, host, number, token, schedule))

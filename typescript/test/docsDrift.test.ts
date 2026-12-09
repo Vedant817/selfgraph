@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
+import { DEFAULT_SETTINGS } from "../src/index.js";
 import { servedTools, TOOLS } from "../src/mcp.js";
+import { pinnedNamespace } from "../src/runtime.js";
 
 const ROOT = new URL("../../", import.meta.url);
 const DOC_DIRS: Array<[string, boolean]> = [
@@ -46,7 +48,8 @@ function toolsTable(doc: string): string[] {
 it("states the registered tools in the MCP docs", () => {
   const doc = read("docs/mcp.md");
   const stated = STATED_COUNTS.exec(toolsSection(doc));
-  expect([Number(stated?.[1]), Number(stated?.[2])]).toEqual([TOOLS.length, servedTools(true, "all").length]);
+  const pinned = pinnedNamespace({ ...DEFAULT_SETTINGS, read_only: true });
+  expect([Number(stated?.[1]), Number(stated?.[2])]).toEqual([TOOLS.length, servedTools(true, "all", pinned).length]);
   expect(toolsTable(doc).sort()).toEqual(TOOLS.map((t) => t.name).sort());
 });
 

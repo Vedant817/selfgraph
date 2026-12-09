@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ValidationError } from "../src/errors.js";
 import { DEFAULT_SETTINGS } from "../src/index.js";
-import { runHttp } from "../src/mcp.js";
+import { httpOptions, runHttp } from "../src/mcp.js";
 import { CLI, tempKuzu } from "./helpers.js";
 
 const FACTS = {
@@ -233,13 +233,16 @@ describe("MCP over HTTP", () => {
         lines.length = 0;
         const server = await runHttp(settings, { port: await freePort(), token: fixed ?? undefined });
         try {
-          const banner = lines
-            .join("")
-            .match(
-              /^selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ([A-Za-z0-9_-]{43})'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n$/,
+          const shown = lines.join("");
+          const banner = shown.match(
+            /^selfgraph mcp: serving (\S+); no token was set, so every request must send 'Authorization: Bearer ([A-Za-z0-9_-]{43})'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n$/,
+          );
+          if (fixed === null) expect(banner?.[1]).toBe(server.url);
+          else
+            expect(shown).toBe(
+              `selfgraph mcp: serving ${server.url}; every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN\n`,
             );
-          expect(banner === null).toBe(fixed !== null);
-          const token = fixed ?? banner![1]!;
+          const token = fixed ?? banner![2]!;
           lines.length = 0;
           expect(await post(server.url, {})).toEqual([401, '{"error":"a valid bearer token is required"}']);
           expect(lines).toEqual([
@@ -253,6 +256,31 @@ describe("MCP over HTTP", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("refuses a short token only off loopback", () => {
+    vi.stubEnv("SELFGRAPH_MCP_TOKEN", "");
+    const error = (() => {
+      try {
+        return httpOptions({ host: "0.0.0.0", token: "a" });
+      } catch (exc) {
+        return exc;
+      }
+    })();
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error).toMatchObject({
+      code: "invalid_setting",
+      field: "token",
+      message:
+        "host '0.0.0.0' is not a loopback address, so the token must be at least 16 characters, got 1; pass a " +
+        "random one, such as the output of openssl rand -hex 32",
+    });
+    expect(httpOptions({ host: "127.0.0.1", token: "a" })).toEqual({ host: "127.0.0.1", port: 8765, token: "a" });
+    expect(httpOptions({ host: "0.0.0.0", port: "8765", token: "x".repeat(16) })).toEqual({
+      host: "0.0.0.0",
+      port: 8765,
+      token: "x".repeat(16),
+    });
   });
 
   it.each(["SIGINT", "SIGTERM"] as const)("keeps the CLI server up until %s, then closes it", async (signal) => {

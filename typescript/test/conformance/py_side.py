@@ -631,7 +631,7 @@ def llm_setting_errors():
 
 
 def mcp_read_only():
-    """Parse the read_only, allow_remote_code, and tools settings, list each profile's tools, and refuse remote roots.
+    """Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
 
     @return (dict): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
     """
@@ -651,7 +651,7 @@ def mcp_read_only():
     switches = [
         (value, field)
         for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085")
-        for field in ("read_only", "allow_remote_code")
+        for field in ("read_only", "allow_remote_code", "pin_namespace")
     ]
     remote = []
     for url in ("https://user:secret@example.test/team/app.git", "git@example.test:team/app.git", "ssh://h/a.git"):
@@ -665,6 +665,7 @@ def mcp_read_only():
         "tools": names(True),
         "remote": remote,
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
+        "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
     }
 
