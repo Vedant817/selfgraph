@@ -5131,6 +5131,39 @@ async def code_impact(graph):
     ]
     await g.insert.facts({"entities": [{"type": "Function", "name": n} for n in "abcdefgx"], "relations": relations})
     await g.entities.delete("function:x")
+    java = {"language": "java"}
+    await g.insert.facts(
+        {
+            "entities": [
+                {"type": "Function", "name": "h"},
+                {"type": "Function", "name": "k"},
+                {"type": "Class", "name": "Service", "properties": java},
+                {"type": "Method", "name": "Service.Service", "properties": java},
+                {"type": "Method", "name": "Service.run", "properties": java},
+            ],
+            "relations": [
+                {"id": "relation:hs", "from_entity": "function:h", "type": "CONSTRUCTS", "to_entity": "class:service"},
+                {
+                    "id": "relation:sc",
+                    "from_entity": "class:service",
+                    "type": "CONTAINS",
+                    "to_entity": "method:service-service",
+                },
+                {
+                    "id": "relation:sr",
+                    "from_entity": "class:service",
+                    "type": "CONTAINS",
+                    "to_entity": "method:service-run",
+                },
+                {
+                    "id": "relation:ck",
+                    "from_entity": "method:service-service",
+                    "type": "CALLS",
+                    "to_entity": "function:k",
+                },
+            ],
+        }
+    )
 
     def walk(result):
         return [[r.entity.id, r.distance, r.via.id] for r in result.reached] + [result.truncated]
@@ -5144,6 +5177,9 @@ async def code_impact(graph):
                 walk(await g.code.impact("function:a", direction="out", max_depth=2)),
                 walk(await g.code.impact("function:a", direction="out", limit=3)),
                 walk(await g.code.impact("function:a", direction="out", as_of="2025-01-01")),
+                walk(await g.code.impact("function:h", direction="out")),
+                walk(await g.code.impact("function:k")),
+                walk(await g.code.impact("method:service-service", types=["CALLS"])),
             ],
             "full": await g.code.impact("Function:E", max_depth=1),
             "errors": [

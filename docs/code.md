@@ -279,7 +279,13 @@ A call on another call's result, such as `make().render()` or
 `graph.code.impact` follows `CALLS` and `CONSTRUCTS` from a code entity to a
 fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
 it lists everything that reaches the entity, which is what a change to it can
-break, and with `"out"` everything it reaches.
+break, and with `"out"` everything it reaches. While it follows `CONSTRUCTS`,
+the walk also takes the `CONTAINS` relation between a class and its
+constructor, so constructing a class reaches what the constructor calls, and
+the callers of a constructor include the code that builds its class. A
+constructor is a method named by the language's `initializers`, such as
+`__init__` or `constructor`, or with `named_initializers` a method named after
+its class, as in Java and C#.
 
 ```python
 callers = await graph.code.impact("function:src/app/models.py:format_name")
@@ -630,7 +636,9 @@ whether bare names reach fields (`implicit_fields`), whether argument counts
 pick overloads (`overloads`), whether extension functions resolve on receivers
 (`extensions`), whether enclosing namespaces are visible (`enclosing`), whether
 a class and an object of one name share members (`companions`), whether later
-bases win (`linearized`), constructor members (`constructors`), and under `modules` how an import maps to
+bases win (`linearized`), constructor members (`constructors`), the method
+names [impact](#impact) treats as constructors (`initializers`) and whether a
+method named after its class is one (`named_initializers`), and under `modules` how an import maps to
 files: its `separator`, the `suffixes` to try, where to `search`, `relative`
 dots, `directory` packages, `anchors` such as `crate`, a major `version` suffix
 the local name skips, and the project `configs` it reads. Outside `resolve`, a

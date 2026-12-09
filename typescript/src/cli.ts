@@ -2218,7 +2218,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact <id>")
-    .description("follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
     .option("--out", "follow what it reaches instead of what reaches it")
     .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
     .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])
