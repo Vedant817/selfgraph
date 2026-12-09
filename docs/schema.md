@@ -254,6 +254,15 @@ An empty schema reports nothing.
 - `to.max_count` caps those arriving at one entity.
 - Relation type aliases count toward their canonical type.
 - Conflicts within one insert are resolved in input order.
+- Relations with the same effective time rank by when they were written: a
+  later write wins, and within one insert the later input wins. A repeated
+  relation in one insert counts at its last position. Restating a stored
+  relation unchanged does not write it again, so replays keep the same current
+  relation. Any new revision counts as a later write, a metadata-only
+  `relations.update` included. Input order is not stored, so two relations
+  from one earlier insert that are both still current, under a `max_count`
+  above 1 or a mode other than `supersede`, tie on relation id when a later
+  `supersede` write must retire one of them.
 - Conflicts key on entity ids. `Acme Corp` and `Acme Inc` share `company:acme`.
   A `Manager` `Ann` beside a `Person` `Ann` is a different entity unless a
   resolver merges them.

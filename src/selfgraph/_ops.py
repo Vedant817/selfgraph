@@ -93,6 +93,7 @@ _NO_DELETES = {
 }
 _ENTITY_UPDATE_FIELDS = ("type", "name", "aliases", "external_ids", "properties", "remove_aliases", "remove_properties")
 _RELATION_UPDATE_FIELDS = ("set_properties", "remove_properties", "clear", "event_time", "evidence")
+_NEVER = datetime.min.replace(tzinfo=timezone.utc)
 _ENDPOINT_HINT = "create the entities first, then reference them by id ('type:name')"
 _DECISION_UPDATE_FIELDS = (
     "title",
@@ -2950,21 +2951,21 @@ class Contradictions:
             if rel.invalidated_by is not None and rel.invalidated_at is not None:
                 self._ended[rel.id] = (rel.invalidated_by, rel.invalidated_at)
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
-                self._past.setdefault(key, {})[rel.id] = self.rank(rel)
+                self._past.setdefault(key, {})[rel.id] = (*self.rank(rel), aware(rel.created_at))
         for rel in current:
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
-                self._seat(key, rel.id, self.rank(rel))
+                self._seat(key, rel.id, (*self.rank(rel), 0))
 
-    def rank(self, version: Relation) -> tuple[datetime]:
-        """Order a relation by effective time, leaving ties to its id, and record when it began.
+    def rank(self, version: Relation) -> tuple[datetime, datetime]:
+        """Order a relation by effective time, then a current version by write time, and record when it began.
 
         @param version (Relation): the relation version.
-        @return (tuple[datetime]): the sort key, newer last.
+        @return (tuple[datetime, datetime]): the sort key, newer last.
         """
         found = [v for v in self._versions.get(version.id, ()) if v.revision < version.revision] + [version]
         self._versions[version.id] = found
         self._starts[version.id] = _run_start(found)
-        return (effective_time(version),)
+        return (effective_time(version), aware(version.created_at) if version.is_current else _NEVER)
 
     def _fact_windows(
         self,
@@ -3152,19 +3153,19 @@ class Contradictions:
                     f"at {side} entity {endpoint} (max_count {limit})",
                 )
             )
-        self._order.setdefault(rid, len(self._order) + 1)
+        order = self._order.setdefault(rid, len(self._order) + 1)
         for key, _ in slots:
-            self._seat(key, rid, rank)
+            self._seat(key, rid, (*rank, order))
         return warnings
 
     def settle(self) -> tuple[dict[str, tuple[str, datetime]], list[InsertWarning]]:
         """Retire the oldest current relations beyond max_count at every endpoint a supersede-mode write touched.
 
-        The current relations at an endpoint, the ones just written included, rank by effective time, then
-        relation id, and all but the newest max_count are retired, except a certified relation,
-        which stays current with a "certified_kept" warning. A retired relation is invalidated by the fact that
-        displaced it in time order, the max_count-th newer fact at the endpoint with retired history counted, at
-        the time it displaced it (see _displaced_at). Each retired relation gets one warning:
+        The current relations at an endpoint, the ones just written included, rank as rank orders them, then by
+        their place in this write, then by relation id, and all but the newest max_count are retired, except a
+        certified relation, which stays current with a "certified_kept" warning. A retired relation is invalidated
+        by the fact that displaced it in time order, the max_count-th newer fact at the endpoint with retired
+        history counted, at the time it displaced it (see _displaced_at). Each retired relation gets one warning:
         "contradiction_out_of_order" when it was written by this write after that fact was current, else
         "relation_superseded".
 
@@ -3172,7 +3173,7 @@ class Contradictions:
             id that invalidated it and when, and the warnings.
         """
         retired: dict[str, tuple[str, datetime]] = {}
-        why: dict[str, tuple[tuple[str, str, str], int, str]] = {}
+        why: dict[str, tuple[tuple[str, str, str], int, str, bool]] = {}
         slots: list[InsertWarning | str] = []
         for key, limit in self._dirty.items():
             group = self._groups.get(key, {})
@@ -3199,7 +3200,8 @@ class Contradictions:
                 if old not in retired or at < retired[old][1]:
                     retired[old] = (by, at)
                     windows[old] = self._fact_windows(old, retired)
-                    why[old] = (key, limit, ranked[limit - 1] if len(ranked) >= limit else by)
+                    keeper = ranked[limit - 1] if len(ranked) >= limit else by
+                    why[old] = (key, limit, keeper, facts[keeper][0] == facts[old][0])
             for rid in self._past.get(key, {}):
                 newer = self._newer(facts, rid)
                 ended = retired.get(rid, self._ended.get(rid))
@@ -3217,14 +3219,16 @@ class Contradictions:
                 warnings.append(slot)
                 continue
             by = retired[slot][0]
-            (canonical, side, endpoint), limit, keeper = why[slot]
+            (canonical, side, endpoint), limit, keeper, tie = why[slot]
             self._drop(slot)
             if self._order.get(by, 0) < self._order.get(slot, 0):
                 warnings.append(
                     InsertWarning(
                         code="contradiction_out_of_order",
-                        message=f"relation {slot} is older than current {canonical} relation {keeper} "
-                        f"at {side} entity {endpoint}, so {keeper} stays current",
+                        message=f"relation {slot} "
+                        + ("has the same effective time as, and was written before," if tie else "is older than")
+                        + f" current {canonical} relation {keeper} at {side} entity {endpoint}, "
+                        f"so {keeper} stays current",
                     )
                 )
             else:
@@ -3690,14 +3694,14 @@ def _fold_relations(
 
     @param keyed (list[tuple]): each input as (id, type, relation, evidence, statements per evidence record or None).
     @param default_event_time (datetime | None): the event time an input without one is written at.
-    @return (list[tuple]): one entry per distinct id, in first-appearance order.
+    @return (list[tuple]): one entry per distinct id, in last-appearance order.
     """
     folded: dict[str, tuple[str, str, RelationInput, list[Evidence], list[list[str]] | None]] = {}
     for rid, rtype, rel, evidence, statements in keyed:
         if rid not in folded:
             folded[rid] = (rid, rtype, rel, list(evidence), None if statements is None else list(statements))
             continue
-        _, _, first, joined, joined_via = folded[rid]
+        _, _, first, joined, joined_via = folded.pop(rid)
         named = rel.event_time if rel.event_time is not None else default_event_time
         merged = first.model_copy(
             update={

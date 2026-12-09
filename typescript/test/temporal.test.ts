@@ -551,6 +551,73 @@ function suite(spec: StoreSpec): void {
     expect((await now.relations.versions(ACME))[0]?.invalidated_at).toEqual(rel.created_at);
   });
 
+  it("breaks equal effective times by input order, then by write order", async () => {
+    for (const year of [undefined, 2024]) {
+      for (const companies of [
+        ["acme", "globex"],
+        ["globex", "acme"],
+      ]) {
+        const [first, last] = companies.map((c) => ids.relationId("person:ann", "WORKS_AT", `company:${c}`));
+        const g = await graph("supersede");
+        const result = await insert(
+          g,
+          companies.map((c) => annAt(c!, year)),
+        );
+        expect(result.relations.map((r) => [r.id, r.is_current])).toEqual([
+          [first, false],
+          [last, true],
+        ]);
+        await insert(g, [annAt("initech", 2000)]);
+        await insert(
+          g,
+          companies.map((c) => annAt(c!, year)),
+        );
+        expect(await currentIds(g)).toEqual([last]);
+        const h = await graph("supersede");
+        await insert(h, [annAt(companies[0]!, 2024)]);
+        expect((await insert(h, [annAt(companies[1]!, 2024)])).relations[0]!.is_current).toBe(true);
+        await insert(h, [annAt(companies[0]!, 2024), annAt(companies[1]!, 2024)]);
+        expect(await currentIds(h)).toEqual([last]);
+        const d = await graph("supersede");
+        await insert(d, [annAt(companies[0]!, 2024), annAt(companies[1]!, 2024), annAt(companies[0]!, 2024)]);
+        expect(await currentIds(d)).toEqual([first]);
+        const k = await graph("supersede");
+        await insert(k, [annAt(companies[0]!, 2024)]);
+        const res = await insert(k, [annAt(companies[1]!, 2024), annAt(companies[0]!, 2024)]);
+        expect(res.warnings.map((w) => [w.code, w.message])).toEqual([
+          [
+            "contradiction_out_of_order",
+            `relation ${first} has the same effective time as, and was written before, current WORKS_AT relation ` +
+              `${last} at from entity person:ann, so ${last} stays current`,
+          ],
+        ]);
+      }
+    }
+  });
+
+  it("keeps retired equal-time history across a no-op write", async () => {
+    const orders = [
+      ["acme", "globex", "initech"],
+      ["acme", "initech", "globex"],
+      ["globex", "acme", "initech"],
+      ["globex", "initech", "acme"],
+      ["initech", "acme", "globex"],
+      ["initech", "globex", "acme"],
+    ];
+    for (const companies of orders) {
+      const g = await graph("supersede");
+      for (const c of companies) await insert(g, [annAt(c, 2024)]);
+      const rids = companies.map((c) => ids.relationId("person:ann", "WORKS_AT", `company:${c}`));
+      const history = () => Promise.all(rids.map((rid) => g.relations.versions(rid)));
+      expect(await currentIds(g)).toEqual([rids[2]]);
+      const before = await history();
+      await insert(g, [annAt(companies[2]!, 2024)]);
+      expect(await history()).toEqual(before);
+      await g.insert.facts({ entities: [{ type: "Company", name: "Hooli" }], relations: [annAt("hooli", 2000)] });
+      expect(await history()).toEqual(before);
+    }
+  });
+
   it("retrieve as_of reads revisions, invalidation, and entity existence", async () => {
     const g = await graph("supersede");
     const unchanged = await g.retrieve("Ann");

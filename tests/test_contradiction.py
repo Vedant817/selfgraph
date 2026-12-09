@@ -1,3 +1,4 @@
+import itertools
 import re
 
 import pytest
@@ -415,6 +416,51 @@ def test_equal_effective_times_are_not_out_of_order():
     first = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
     later = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=first.created_at))
     assert later.is_current and run(g.relations.get(ACME)) is None
+
+
+@pytest.mark.parametrize("companies", [("acme", "globex"), ("globex", "acme")], ids=["acme-first", "globex-first"])
+@pytest.mark.parametrize("year", [None, 2024], ids=["undated", "dated"])
+def test_equal_effective_times_follow_input_then_write_order(companies, year):
+    first, last = (ids.relation_id("person:ann", "WORKS_AT", f"company:{c}") for c in companies)
+    g = graph(contradiction="supersede")
+    result = insert(g, *(works_at(c, year) for c in companies))
+    assert [(r.id, r.is_current) for r in result.relations] == [(first, False), (last, True)]
+    insert(g, works_at("initech", 2000))
+    insert(g, *(works_at(c, year) for c in companies))
+    assert [r.id for r in run(g.relations.list()).items] == [last]
+    g = graph(contradiction="supersede")
+    insert(g, works_at(companies[0], 2024))
+    assert insert(g, works_at(companies[1], 2024)).relations[0].is_current
+    insert(g, works_at(companies[0], 2024), works_at(companies[1], 2024))
+    assert [r.id for r in run(g.relations.list()).items] == [last]
+    g = graph(contradiction="supersede")
+    insert(g, *(works_at(c, 2024) for c in (*companies, companies[0])))
+    assert [r.id for r in run(g.relations.list()).items] == [first]
+    g = graph(contradiction="supersede")
+    insert(g, works_at(companies[0], 2024))
+    result = insert(g, works_at(companies[1], 2024), works_at(companies[0], 2024))
+    assert [(w.code, w.message) for w in result.warnings] == [
+        (
+            "contradiction_out_of_order",
+            f"relation {first} has the same effective time as, and was written before, current WORKS_AT relation "
+            f"{last} at from entity person:ann, so {last} stays current",
+        )
+    ]
+
+
+def test_a_noop_write_keeps_retired_equal_time_history():
+    for companies in itertools.permutations(("acme", "globex", "initech")):
+        g = graph(contradiction="supersede")
+        for c in companies:
+            insert(g, works_at(c, 2024))
+        rids = [ids.relation_id("person:ann", "WORKS_AT", f"company:{c}") for c in companies]
+        assert [r.id for r in run(g.relations.list()).items] == rids[-1:]
+        before = {rid: run(g.relations.versions(rid)) for rid in rids}
+        insert(g, works_at(companies[-1], 2024))
+        assert {rid: run(g.relations.versions(rid)) for rid in rids} == before
+        hooli = {"entities": [{"type": "Company", "name": "Hooli"}], "relations": [works_at("hooli", 2000)]}
+        run(g.insert.facts(hooli))
+        assert {rid: run(g.relations.versions(rid)) for rid in rids} == before
 
 
 def test_a_supersede_reinsert_enforces_the_cap_on_existing_duplicates():
