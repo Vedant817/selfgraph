@@ -217,6 +217,30 @@ def test_check_answerable_reads_the_graph_now_and_as_of():
         run(g.check_answerable("  "))
 
 
+def test_check_answerable_does_not_report_dates_in_a_question_as_missing():
+    g = employment_graph("trust")
+    run(g.insert.facts({"relations": [works_at("acme", 2024)]}))
+    for question in ("where does Ann work in 2025", "where did Ann work on March 3rd, 2024", "where does Ann work"):
+        report = run(g.check_answerable(question))
+        assert (report.verdict, report.missing, [t.term for t in report.terms]) == ("answerable", [], ["ann", "work"])
+    assert run(g.check_answerable("x", terms=["Ann", "2025"])).missing == ["2025"]
+    for question, missing in (
+        ("where does June work", ["june"]),
+        ("where does Jan work", ["jan"]),
+        ("who founded Sun", ["founded", "sun"]),
+        ("did Ann fly the Boeing 747", ["fly", "boeing", "747"]),
+        ("where does Ann work in June 2024", []),
+        ("where did Ann work on the 31st 2024", []),
+        ("where did Ann work on the 3rd of March", []),
+        ("where did Ann work in June of 2024", []),
+        ("where did Ann work on the 3rd of March 2024", []),
+        ("who founded Sun in 2024", ["founded", "sun"]),
+        ("does Ann use Windows 95 and 98", ["use", "windows", "95", "98"]),
+        ("did Ann work on Apollo 11 in 1969", ["apollo", "11"]),
+    ):
+        assert run(g.check_answerable(question)).missing == missing, question
+
+
 def test_retrieve_lists_hubs_marks_lines_through_them_and_can_skip_them():
     g = fresh_graph("hubs")
     names = ["Ada", "Bo", *(f"Leaf{i}" for i in range(HUB_DEGREE))]

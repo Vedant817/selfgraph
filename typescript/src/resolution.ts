@@ -51,7 +51,7 @@ import {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, LLMClient, Props } from "./protocols.js";
-import { fold, tokens } from "./retrieval.js";
+import { fold, nameTokens } from "./retrieval.js";
 import { canonicalEntityType, entityIndex, lineage, type ParsedSchema, requireMode } from "./schema.js";
 import { decodeEntity, decodeEvidence } from "./serde.js";
 import { clamp, type Level } from "./tiers.js";
@@ -147,8 +147,8 @@ export function jaroWinkler(a: string, b: string): number {
  * @return (number): the overlap in [0, 1], 0 when either side has no tokens.
  */
 export function tokenJaccard(a: string, b: string): number {
-  const ta = tokens(ids.spellSymbols(a));
-  const tb = tokens(ids.spellSymbols(b));
+  const ta = nameTokens(ids.spellSymbols(a));
+  const tb = nameTokens(ids.spellSymbols(b));
   if (!ta.size || !tb.size) return 0;
   let shared = 0;
   for (const t of ta) if (tb.has(t)) shared++;
@@ -1093,7 +1093,7 @@ export class Offers {
     this.order.set(ent.id, this.order.size);
     if (pooled) this.pooled.add(ent.id);
     add(this.byType, tkey, ent.id);
-    for (const word of tokens(ids.spellSymbols(ent.name))) add(this.byWord, `${tkey}\u0000${word}`, ent.id);
+    for (const word of nameTokens(ids.spellSymbols(ent.name))) add(this.byWord, `${tkey}\u0000${word}`, ent.id);
     const counts = charCounts(ent.name);
     this.counts.set(ent.id, counts);
     const length = [...counts.values()].reduce((a, b) => a + b, 0);
@@ -1115,7 +1115,7 @@ export class Offers {
     if (floor > 1) return new Set();
     if (floor <= 0) return new Set(this.byType.get(tkey));
     const out = new Set<string>();
-    for (const word of tokens(ids.spellSymbols(name))) {
+    for (const word of nameTokens(ids.spellSymbols(name))) {
       for (const eid of this.byWord.get(`${tkey}\u0000${word}`) ?? []) out.add(eid);
     }
     const counts = charCounts(name);
