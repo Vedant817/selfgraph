@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import neo4j, { type Driver } from "neo4j-driver";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -373,6 +373,9 @@ describe("error codes", () => {
       ...errorLinks("not_found"),
     });
     expect([new TransientError().retryable, new StoreError().retryable]).toEqual([true, false]);
+    const [guide, section] = new NotFoundError("Entity", "person:nobody").agentGuide.split("#");
+    expect([isAbsolute(guide!), section]).toEqual([true, "not_found"]);
+    expect(readFileSync(guide!, "utf8")).toContain("#### `not_found`");
   });
 
   it("names the namespace and the closest id of the type for a missing entity", async () => {
@@ -426,7 +429,7 @@ it("gives actionable repair guidance for common coded errors", () => {
   for (const [code, hint] of [
     [
       "invalid_argument",
-      "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.",
+      "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.",
     ],
     [
       "unknown_key",

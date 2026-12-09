@@ -421,6 +421,9 @@ def test_an_error_carries_its_code_hint_retryability_and_both_docs_links():
         **error_links("not_found"),
     }
     assert [TransientError().retryable, StoreError().retryable] == [True, False]
+    guide, _, section = missing.agent_guide.partition("#")
+    assert pathlib.Path(guide).is_absolute() and section == "not_found"
+    assert f"#### `{section}`" in pathlib.Path(guide).read_text(encoding="utf-8")
 
 
 def test_a_missing_entity_names_the_namespace_and_the_closest_id_of_its_type():
@@ -517,7 +520,7 @@ def test_cypher_result_depth_is_a_coded_error(kind):
     [
         (
             "invalid_argument",
-            "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.",
+            "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.",
         ),
         (
             "unknown_key",

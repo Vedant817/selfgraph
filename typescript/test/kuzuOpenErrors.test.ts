@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { KuzuStore, SelfGraph, StoreError } from "../src/index.js";
 import { buildStore, DEFAULT_SETTINGS } from "../src/runtime.js";
-import { holdKuzuLock } from "./helpers.js";
+import { buildCli, holdKuzuLock, runCli } from "./helpers.js";
 
 const root = mkdtempSync(join(tmpdir(), "selfgraph-ts-open-"));
+beforeAll(buildCli);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 async function failure(call: () => Promise<unknown>): Promise<StoreError> {
@@ -21,6 +22,21 @@ async function failure(call: () => Promise<unknown>): Promise<StoreError> {
 }
 
 describe("kuzu open failures", () => {
+  it("reports a path whose directory cannot be created as invalid_setting on uri", async () => {
+    writeFileSync(join(root, "file"), "");
+    const path = join(root, "file", "dir", "g.kuzu");
+    const error = await failure(async () => new KuzuStore(path));
+    expect([error.code, error.field, error.message]).toEqual([
+      "invalid_setting",
+      "uri",
+      `could not open Kuzu database '${path}': cannot create directory '${join(root, "file", "dir")}' (ENOTDIR)`,
+    ]);
+    const run = runCli(["--store", "kuzu", "--uri", path, "readiness"], {
+      env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined },
+    });
+    expect([run.code, run.err.startsWith(`error[invalid_setting]: ${error.message}\n`)]).toEqual([2, true]);
+  });
+
   it("reports a database another process holds as store_locked, and opens once it is freed", async () => {
     const path = join(root, "lock.kuzu");
     const release = await holdKuzuLock(path);

@@ -1195,8 +1195,9 @@ def build_parser() -> argparse.ArgumentParser:
     ss.set_defaults(func=_schema_suggest)
 
     sub.add_parser(
-        "readiness", help="check the store is reachable and the namespace holds data, with counts and lint"
-    ).set_defaults(func=lambda g, a: g.readiness())
+        "readiness",
+        help="check the store is reachable and the namespace holds data, with counts and lint; exits 1 when not ready",
+    ).set_defaults(func=lambda g, a: g.readiness(), passed="ready")
     sub.add_parser(
         "namespaces", help="list the store's namespaces that hold data, with counts, and the active one"
     ).set_defaults(func=lambda g, a: namespace_listing(g))
@@ -1283,10 +1284,13 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--context-only", action="store_true", help="print only the context text, not the JSON result")
     rt.add_argument("--numbered", action="store_true", help="number each context record and list them in evidence")
     rt.set_defaults(func=_retrieve)
-    cc = sub.add_parser("check-citations", help="check an answer's [n] citations against retrieve --numbered evidence")
+    cc = sub.add_parser(
+        "check-citations",
+        help="check an answer's [n] citations against retrieve --numbered evidence; exits 1 when not ok",
+    )
     cc.add_argument("answer", metavar="ANSWER_FILE", help="the answer text file, or - for stdin")
     cc.add_argument("--evidence", required=True, metavar="FILE", help="the JSON that retrieve --numbered printed")
-    cc.set_defaults(func=_check_citations)
+    cc.set_defaults(func=_check_citations, passed="ok")
 
     se = sub.add_parser("search", help="rank the entities and passages matching a query; unquoted words join")
     se.add_argument("query", nargs="+")
@@ -1907,11 +1911,12 @@ async def dispatch(graph, args: argparse.Namespace) -> int:
 
     @param graph (SelfGraph | None): the open graph to run the command against.
     @param args (argparse.Namespace): the parsed command and its options.
-    @return (int): the process exit code.
+    @return (int): the process exit code, 1 when a check's result reports that it did not pass.
     """
     result = await args.func(graph, args)
     print(result if isinstance(result, _Text) else dumps(result), flush=True)
-    return 0
+    passed = getattr(args, "passed", None)
+    return 1 if passed is not None and getattr(result, passed) is False else 0
 
 
 class _StderrHandler(logging.Handler):

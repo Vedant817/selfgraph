@@ -1069,6 +1069,13 @@ describe("trust rules without a store", () => {
 });
 
 describe("readiness of an unreachable store", () => {
+  it("exits the CLI with 1, after printing the report", () => {
+    const run = runCli(["--store", "neo4j", "--uri", "bolt://127.0.0.1:1", "readiness"], {
+      env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined, SELFGRAPH_AUTH: "neo4j:x" },
+    });
+    expect([run.code, (run.out as Readiness).reachable]).toEqual([1, false]);
+  });
+
   it("reports it instead of throwing", async () => {
     const g = new SelfGraph(new Neo4jStore("bolt://127.0.0.1:1", { auth: ["neo4j", "x"] }));
     const report = await g.readiness();
@@ -1092,6 +1099,20 @@ describe("agent trust over the CLI and MCP", () => {
     runCli([...kuzu, ...args], { env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined } });
 
   beforeAll(buildCli);
+
+  it("exits readiness with 1 while the namespace is empty and 0 once it holds data", () => {
+    const ready = (...args: string[]) =>
+      runCli(["--store", "kuzu", "--uri", join(dir, "ready.kuzu"), ...args], {
+        env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined },
+      });
+    const empty = ready("readiness");
+    expect([empty.code, (empty.out as Readiness).ready]).toEqual([1, false]);
+    const facts = join(dir, "ready.json");
+    writeFileSync(facts, JSON.stringify({ entities: ENTITIES }));
+    expect(ready("insert", "facts", facts).code).toBe(0);
+    const full = ready("readiness");
+    expect([full.code, (full.out as Readiness).ready]).toEqual([0, true]);
+  });
 
   it("runs readiness, check-answerable, certify, Ossie export, hubs, replace-source, and the vault export", () => {
     const ontology = join(dir, "ann.json");
