@@ -380,7 +380,7 @@ export class Insert {
         (rel) => [rel, ops.relationEvidence(rel.evidence, baseEvidence, source.source_id, sourceVersion)] as const,
       );
       const via = resolution && items.map(([rel, ev]) => ev.map(() => statementsOf(resolution, rel)));
-      const relations = await ops.upsertRelations(tx, ns, items, source.default_event_time, createdAt, {
+      let relations = await ops.upsertRelations(tx, ns, items, source.default_event_time, createdAt, {
         contradiction: conflicts,
         caps,
         warnings: found,
@@ -405,6 +405,8 @@ export class Insert {
               source.restated,
             );
         found.push(...notes);
+        if (conflicts === "supersede" && caps.size)
+          relations = await ops.restoreStated(tx, ns, retired, relations, caps, createdAt);
         const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);
         diff = { kept: sorted((id) => prior.has(id)), added: sorted((id) => !prior.has(id)), retired };
       }

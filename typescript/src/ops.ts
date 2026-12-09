@@ -2630,6 +2630,14 @@ export const effectiveTime = (version: Relation | Preference | DecisionTrace): D
 const reasserts = (prev: Relation, effective: Date): boolean =>
   !prev.is_current && (prev.invalidated_at === null || epochMicros(effective) >= epochMicros(prev.invalidated_at));
 
+/**
+ * Tell whether a retirement was by a source version that stopped stating the relation, not by a rival.
+ *
+ * @param by (unknown): the retired version's invalidated_by.
+ * @return (boolean): true when a source version retired it.
+ */
+const bySource = (by: unknown): boolean => typeof by === "string" && by.startsWith("sv:");
+
 type Slot = readonly [string, string, string];
 type Rank = readonly [number];
 
@@ -3165,12 +3173,7 @@ async function constrainedCurrent(
     new Map(rows.filter((e) => e.props.is_current).map((e) => [idOf(e.props), e])),
     new Map(
       rows
-        .filter(
-          (e) =>
-            !e.props.is_current &&
-            e.props.invalidated_at &&
-            !(typeof e.props.invalidated_by === "string" && e.props.invalidated_by.startsWith("sv:")),
-        )
+        .filter((e) => !e.props.is_current && e.props.invalidated_at && !bySource(e.props.invalidated_by))
         .map((e) => [idOf(e.props), e]),
     ),
   ];
@@ -3424,6 +3427,7 @@ export async function retireRelations(
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @param at (Date): the write's timestamp, the created_at of each restored revision.
  * @param inPlace (boolean): undo a retirement inside the version list instead of adding a revision, as unmerge does.
+ * @param only (ReadonlySet<string> | null): the ids that may come back, or null for any.
  * @return (number): how many relations came back.
  */
 export async function resettleEndpoints(
@@ -3433,6 +3437,7 @@ export async function resettleEndpoints(
   caps: ReadonlyMap<string, RelationCap> | null | undefined,
   at: Date,
   inPlace = false,
+  only: ReadonlySet<string> | null = null,
 ): Promise<number> {
   const limits = caps ?? new Map<string, RelationCap>();
   const slotsOf = (edge: EdgeRow) => capSlots(limits, edge.type, edge.from_id, edge.to_id);
@@ -3456,6 +3461,7 @@ export async function resettleEndpoints(
   const stale = [...found.values()].filter(
     (edge) =>
       !movedIds.has(idOf(edge.props)) &&
+      (only === null || only.has(idOf(edge.props))) &&
       !edge.props.is_current &&
       edge.props.invalidated_at &&
       slotsOf(edge).some(([slot]) => {
@@ -3516,6 +3522,39 @@ export async function resettleEndpoints(
   precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
   if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
   return restored;
+}
+
+/**
+ * Settle again the max_count endpoints of relations a source version retired, bringing back what it reasserts.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param retired (readonly string[]): the ids of the relations the source version retired.
+ * @param written (Relation[]): the relations the insert wrote from the source version, in input order.
+ * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
+ * @param at (Date): the write's timestamp, the created_at of each restored revision.
+ * @return (Relation[]): the written relations, each read again when it came back.
+ */
+export async function restoreStated(
+  runner: Runner,
+  ns: string,
+  retired: readonly string[],
+  written: Relation[],
+  caps: ReadonlyMap<string, RelationCap> | null | undefined,
+  at: Date,
+): Promise<Relation[]> {
+  const edges = [];
+  for (const rid of retired) edges.push(newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType)));
+  const stated = new Set(
+    written
+      .filter((rel) => toIso(rel.invalidated_known_at) === toIso(at) || reasserts(rel, rel.event_time ?? at))
+      .map((rel) => rel.id),
+  );
+  const live = edges.filter((edge): edge is EdgeRow => edge !== null);
+  if (!(await resettleEndpoints(runner, ns, live, caps, at, false, stated))) return written;
+  const out = [];
+  for (const rel of written) out.push(rel.is_current ? rel : ((await newestRelation(runner, ns, rel.id)) ?? rel));
+  return out;
 }
 
 /**
@@ -3705,6 +3744,7 @@ export async function upsertRelations(
       if (
         unchanged &&
         prev.invalidated_at != null &&
+        !bySource(prev.invalidated_by) &&
         options.contradiction === "supersede" &&
         (named === null || toIso(effective) === toIso(prev.invalidated_at))
       )

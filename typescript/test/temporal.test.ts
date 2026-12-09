@@ -44,6 +44,40 @@ async function instant(): Promise<Date> {
   return stamp;
 }
 
+/**
+ * Replace source "note" with text stating one WORKS_AT relation of Ann, or none.
+ *
+ * @param g (SelfGraph): the graph.
+ * @param company (string | null): the company Ann works at, or null for no relation.
+ * @param version (number): a number that makes each text a new version.
+ * @param eventTime (Date | undefined): the insert's event time.
+ * @return (InsertResult): the insert result.
+ */
+const note = (g: SelfGraph, company: string | null, version: number, eventTime?: Date) =>
+  g.insert.text(`Ann works at ${company} v${version}.`, {
+    source_id: "note",
+    replace_source: true,
+    facts: { entities: PEOPLE, relations: company ? [annAt(company)] : [] },
+    ...(eventTime ? { event_time: eventTime } : {}),
+  });
+
+const currentIds = async (g: SelfGraph) => (await g.relations.list()).items.map((r) => r.id);
+
+/**
+ * Replace source "note" with Acme, then Globex, then Acme again, and check Acme ends current.
+ *
+ * @param g (SelfGraph): a graph with contradiction "supersede".
+ * @return (void): nothing.
+ */
+async function restatesEarlier(g: SelfGraph): Promise<void> {
+  await note(g, "acme", 0);
+  await note(g, "globex", 1);
+  const res = await note(g, "acme", 2);
+  expect(res.source_diff!.added).toEqual([ACME]);
+  expect(res.relations.map((r) => [r.id, r.is_current])).toEqual([[ACME, true]]);
+  expect(await currentIds(g)).toEqual([ACME]);
+}
+
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "temporal");
 
@@ -1507,6 +1541,36 @@ function suite(spec: StoreSpec): void {
     expect([co4!.is_current, co4!.invalidated_at]).toEqual([false, at(2015)]);
     const res = await g.retrieve("Ann", { as_of: new Date(Date.UTC(2015, 6, 1)) });
     expect(res.subgraph.relations.map((r) => r.id).sort()).toEqual([co[2]!, co[3]!].sort());
+  });
+
+  it("a source restating an earlier relation brings it back under supersede", () =>
+    restatesEarlier(open({ contradiction: "supersede" })));
+
+  it("a source restating an earlier capped relation brings it back under supersede", () =>
+    restatesEarlier(open({ contradiction: "supersede", schema: SPEC })));
+
+  for (const schema of [undefined, SPEC])
+    it(`a source restating a relation before its retirement leaves it retired (schema ${!!schema})`, async () => {
+      const g = open({ contradiction: "supersede", ...(schema ? { schema } : {}) });
+      await note(g, "acme", 0, new Date(Date.UTC(2020, 0, 1)));
+      await note(g, "globex", 1, new Date(Date.UTC(2020, 5, 1)));
+      const res = await note(g, "acme", 2, new Date(Date.UTC(2019, 0, 1)));
+      expect(res.relations.map((r) => [r.id, r.is_current])).toEqual([[ACME, false]]);
+      expect(await currentIds(g)).toEqual([]);
+    });
+
+  it("a replaced source brings back only the displaced relations it states", async () => {
+    let g = open({ contradiction: "supersede", schema: SPEC });
+    await note(g, "acme", 0, new Date(Date.UTC(2020, 2, 1)));
+    const res = await note(g, "globex", 1, at(2020));
+    expect(res.relations.map((r) => [r.id, r.is_current])).toEqual([[GLOBEX, true]]);
+    expect(await currentIds(g)).toEqual([GLOBEX]);
+
+    g = open({ contradiction: "supersede", schema: SPEC });
+    await note(g, "acme", 0);
+    await note(g, "globex", 1);
+    await note(g, null, 2);
+    expect(await currentIds(g)).toEqual([]);
   });
 
   it("rejects an invalid as_of and a closed graph", async () => {
