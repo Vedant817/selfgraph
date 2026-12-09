@@ -304,7 +304,7 @@ describe("built CLI against Kuzu", () => {
   });
 
   it("prints init, the version, and help, warning only about flags kuzu ignores", () => {
-    const ok = cli(["init"], { env: { HOME: join(dir, "home") } });
+    const ok = cli(["--store", "kuzu", "init"], { env: { HOME: join(dir, "home") } });
     expect(ok.code).toBe(0);
     expect(ok.out).toEqual({ ok: true, store: "kuzu", namespace: "default" });
     for (const flag of ["--version", "-V"]) {
@@ -486,8 +486,6 @@ describe("built CLI against Kuzu", () => {
       expect(res.code, args.join(" ")).toBe(2);
       expect(res.err).toContain(message);
     }
-    const strict = cli(["--schema-mode", "strict", "version"], { env: cleared });
-    expect([strict.code, strict.err]).toEqual([2, expect.stringContaining("schema_mode 'strict' needs a schema")]);
     expect(cli(["--level", "max", "--max-tier", "light", "version"], { env: cleared }).code).toBe(0);
     const llm = { SELFGRAPH_LLM_PROVIDER: "openai", SELFGRAPH_LLM_MODEL: "gpt-4o-mini" };
     for (const args of [
@@ -524,7 +522,7 @@ describe("built CLI against Kuzu", () => {
       [["relations"], "unknown command 'relations'"],
       [["query", "RETURN $a AS a, '$b' AS b"], "missing parameter $a"],
       [["maintenance", "decay", "--now", "soon"], "invalid now: 'soon' is not an ISO 8601 date or time"],
-      [["maintenance", "prune"], "prune needs min_relevance or older_than"],
+      [["maintenance", "prune"], "prune needs min_relevance, older_than, orphaned, or retired_before"],
       [["maintenance", "prune", "--older-than", "2999-01-01"], "older_than 2999-01-01T00:00:00Z is in the future"],
       [["schema", "export", "--to", "neo4j"], "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA"],
       [["--schema-mode", "strict", "entity", "list"], "schema_mode 'strict' needs a schema"],
@@ -567,6 +565,7 @@ describe("built CLI against Kuzu", () => {
       [["relation", "certify"], "the following arguments are required: id, --by", "relation certify"],
       [["check-answerable"], "the following arguments are required: question", "check-answerable"],
       [["code", "index"], "the following arguments are required: DIRECTORY", "code index"],
+      [["drop-namespace"], "the following arguments are required: --yes", "drop-namespace"],
       [["entity", "list", "--limit"], "expected one argument", "entity list", "limit"],
       [["entity", "create", "--name", "--type", "T"], "expected one argument", "entity create", "name"],
       [["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list"],
@@ -913,7 +912,7 @@ describe("CLI settings", () => {
   });
 
   it("resolves the store kind", () => {
-    expect(storeKind({ ...DEFAULT_SETTINGS })).toBe("kuzu");
+    expect(storeKind({ ...DEFAULT_SETTINGS })).toBe("sqlite");
     expect(storeKind({ ...DEFAULT_SETTINGS, uri: "bolt://x:1" })).toBe("hydradb");
     expect(storeKind({ ...DEFAULT_SETTINGS, store: "Neo4j", uri: "bolt://x:1" })).toBe("neo4j");
   });

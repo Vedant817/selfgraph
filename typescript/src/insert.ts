@@ -6,6 +6,7 @@ import { NERExtractor } from "./extraction/basic.js";
 import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr, pyStrip, utf8 } from "./internal/py.js";
+import { now } from "./internal/time.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
 import { L_SOURCE_VERSION, L_TRACE } from "./labels.js";
 import { summarizeError } from "./llm/index.js";
@@ -38,6 +39,8 @@ import type { Extractor, LLMClient } from "./protocols.js";
 import { linkVersion, recordSource } from "./provenance.js";
 import {
   type EntityResolver,
+  foldBridges,
+  mergeBridges,
   mergeWarnings,
   planResolution,
   type ResolverMode,
@@ -299,7 +302,7 @@ export class Insert {
     extraction: string | null = null,
     placeholders = false,
   ): Promise<InsertResult> {
-    const createdAt = new Date();
+    const createdAt = now();
     await this.graph.ensureReady();
     const activeSchema = schema ?? this.graph.schema;
     const mode = schemaMode ?? this.graph.schemaMode;
@@ -331,7 +334,7 @@ export class Insert {
       }
       const maxCount = mode === "strict" && conflicts !== "off";
       const checked = await enforceSchema(tx, ns, resolved, activeSchema, mode, true, maxCount, null, true);
-      const found: InsertWarning[] = [];
+      const found = extracted ? [] : ops.foldedWarnings(canonical);
       if (mode === "strict" && conflicts === "warn")
         await ops.requireMaxCount(tx, ns, caps, resolved.relations, source.default_event_time, createdAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
@@ -415,6 +418,7 @@ export class Insert {
         resolved.preferences,
         source.default_event_time,
         createdAt,
+        found,
       );
 
       const decisions = [];
@@ -466,9 +470,11 @@ export class Insert {
         diff = { kept: sorted((id) => prior.has(id)), added: sorted((id) => !prior.has(id)), retired };
       }
       if (source.source_id !== null && sourceVersion !== null) {
-        await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null);
+        await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null, incomplete);
       }
-      return {
+      const bridged =
+        resolution === null ? [] : await mergeBridges(tx, ns, resolution.bridges ?? [], activeSchema, source.source_id);
+      const result: InsertResult = {
         source_id: source.source_id,
         source_version: sourceVersion,
         created_at: createdAt,
@@ -488,6 +494,7 @@ export class Insert {
         tiers: used,
         source_diff: diff,
       };
+      return foldBridges(result, bridged);
     });
   }
 
@@ -769,7 +776,7 @@ export class Insert {
    * @param warnings (InsertWarning[]): the sync's warnings, appended to.
    */
   private async removeSynced(sourceId: string, synced: SyncedSource[], warnings: InsertWarning[]): Promise<void> {
-    const at = new Date();
+    const at = now();
     const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at));
     if (removed === null) return;
     const [retired, notes] = removed;

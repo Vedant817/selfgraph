@@ -256,7 +256,8 @@ class Entities(Resource):
         again; its evidence, profile, decision links, and the merge records it survived follow, as
         maintenance.rename_type moves a whole type. A new id that is already stored raises ConflictError before
         writing. Retyping the new id back to old_type undoes it. With a schema, an alias becomes its type name, and
-        a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode.
+        a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode; the entity
+        is checked against its new type's properties as entities.create checks it.
 
         Args:
             id: the entity id.
@@ -273,8 +274,9 @@ class Entities(Resource):
         _ops._validate_entity_identity(_ids.entity_id(type, type), type, type)
         declared = schema is None or type in {t.name for t in schema.entities}
         warnings = self._type_warnings("entity", type, declared, "type")
-        result = await self._c._write(_m.retype_entity, id, type)
-        result.warnings = warnings
+        check = self._c._schema_check if schema is not None and declared else None
+        result = await self._c._write(_m.retype_entity, id, type, check)
+        result.warnings = [*warnings, *result.warnings]
         return result
 
     def iterate(
@@ -369,7 +371,8 @@ class Entities(Resource):
         """Delete an entity, its relations, and any decision trace that references it.
 
         @param id (str): the entity id.
-        @return (DeleteResult): counts of entities, relation versions, and decisions removed.
+        @return (DeleteResult): counts of entities, relation versions, and decisions removed, with a certified_deleted
+            warning for each certified relation removed.
         """
         await self._c._ensure_ready()
         return DeleteResult(**await self._c._write(_ops.delete_entity, id, self._c._caps()))
@@ -380,7 +383,8 @@ class Entities(Resource):
         Ids that are not stored are skipped, so the counts say what was removed.
 
         @param ids (list[str]): the entity ids.
-        @return (DeleteResult): counts of entities, relation versions, and decisions removed, summed over the batch.
+        @return (DeleteResult): counts of entities, relation versions, and decisions removed, summed over the batch,
+            with a certified_deleted warning for each certified relation removed.
         """
         _ops._require_list("ids", ids)
         eids = [_ids.canonical_entity_id(eid) for eid in ids]

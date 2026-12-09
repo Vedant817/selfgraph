@@ -2,12 +2,15 @@ import asyncio
 import base64
 import errno
 import hashlib
+import inspect
 import io
 import json
 import logging
 import os
 import re
+import sqlite3
 import sys
+import typing
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError as PydanticValidationError
-from pydantic import validate_call
+from pydantic import create_model, validate_call
 
 from selfgraph import (
     EntityInput,
@@ -27,6 +30,7 @@ from selfgraph import (
     NotFoundError,
     Schema,
     SelfGraph,
+    SQLiteStore,
     ValidationError,
     _serde,
     check_citations,
@@ -35,7 +39,7 @@ from selfgraph import (
     neighbors_mermaid,
 )
 from selfgraph._install import apply_changes, hook_block, merge_hook, plan_install
-from selfgraph._ops import parse_time, store_schema, stored_schema
+from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
 from selfgraph._tracing import (
     insert_attributes,
@@ -92,7 +96,7 @@ from selfgraph.models import (
     validation_error,
 )
 from selfgraph.resources._common import encode_cursor
-from selfgraph.retrieval import _tokens
+from selfgraph.retrieval import _token_list, _tokens
 from selfgraph.runtime import (
     SYNC_GLOBS,
     TOOL_PROFILES,
@@ -259,6 +263,7 @@ TERM_QUESTIONS = [
     "which employers hired staff members named Hopper",
     "total for invoice lines and Works At",
     "Zoë ÅNGSTRÖM",
+    "members",
 ]
 TABLES = [
     {
@@ -629,7 +634,7 @@ def llm_setting_errors():
 
 
 def mcp_read_only():
-    """Parse the read_only, allow_remote_code, and tools settings, list each profile's tools, and refuse remote roots.
+    """Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
 
     @return (dict): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
     """
@@ -649,7 +654,7 @@ def mcp_read_only():
     switches = [
         (value, field)
         for value in (None, True, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085")
-        for field in ("read_only", "allow_remote_code")
+        for field in ("read_only", "allow_remote_code", "pin_namespace")
     ]
     remote = []
     for url in ("https://user:secret@example.test/team/app.git", "git@example.test:team/app.git", "ssh://h/a.git"):
@@ -663,8 +668,34 @@ def mcp_read_only():
         "tools": names(True),
         "remote": remote,
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
+        "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
     }
+
+
+def mcp_tool_bounds():
+    """List the bounds and enums every MCP tool schema advertises, per tool and argument.
+
+    @return (dict): {tool: {argument: {keyword: value}}} for each argument with a bound or an enum.
+    """
+    keys = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "enum", "const")
+
+    def bounds(prop):
+        out = {}
+        for part in (prop, *prop.get("anyOf", ())):
+            out |= {key: part[key] for key in keys if key in part}
+            out |= {f"items.{key}": part["items"][key] for key in keys if key in part.get("items", {})}
+        return out
+
+    out = {}
+    for fn in mcp_server._served_tools(False, "all"):
+        params = inspect.signature(fn).parameters
+        hints = typing.get_type_hints(fn, include_extras=True)
+        model = create_model(fn.__name__, **{name: (hints[name], p.default) for name, p in params.items()})
+        props = model.model_json_schema(mode="validation")["properties"]
+        if found := {name: bounds(prop) for name, prop in sorted(props.items()) if bounds(prop)}:
+            out[fn.__name__] = found
+    return dict(sorted(out.items()))
 
 
 TOKEN_CHUNK_TEXTS = [
@@ -1000,6 +1031,7 @@ def schema_warnings():
         {"entities": [{"name": "Person"}, {"name": "Company", "aliases": ["Person"]}]},
         {"entities": [{"name": "Company", "aliases": ["org"]}, {"name": "Team", "aliases": ["Org"]}]},
         {"entities": [{"name": "Straße"}, {"name": "Company", "aliases": ["STRASSE"]}]},
+        {"entities": [{"name": "Statute", "synonyms": ["law"]}, {"name": "Regulation", "synonyms": ["Law"]}]},
         *({"relations": [{"type": value}]} for value in ("!!!", "___", " - / ", "💥")),
         {"relations": [{"type": "WORKS_AT"}, {"type": "OWNS", "aliases": ["works at"]}]},
         {"relations": [{"type": "OWNS", "aliases": ["works-at"]}, {"type": "WORKS_AT"}]},
@@ -1146,8 +1178,10 @@ def schema_warnings():
         "llm_setting_errors": llm_setting_errors(),
         "llm_task_settings": llm_task_settings(),
         "mcp_read_only": mcp_read_only(),
+        "mcp_tool_bounds": mcp_tool_bounds(),
         "iso_times": iso_times(),
         "relative_times": relative_times(),
+        "intervals": intervals(),
         "terms_subtypes": [
             sorted(expand_tokens(_tokens(q), sub_schema, _tokens))
             for sub_schema in [
@@ -1278,7 +1312,14 @@ CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.
 
 
 HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's", "level": ""}
-HOOK_TEXTS = [None, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"]
+HOOK_TEXTS = [
+    None,
+    "",
+    "#!/bin/sh\necho mine",
+    "#!/bin/bash\n\necho one\n",
+    "echo one\r\n",
+    "#!/bin/sh\r\n# >>> selfgraph code hook >>>\r\nold\r\n# <<< selfgraph code hook <<<\r\necho two\r\n",
+]
 
 
 def code_hooks():
@@ -1309,7 +1350,7 @@ def code_hooks():
             cwd=Path(temp),
             home=Path(temp),
         )
-        skill = changes[1].files
+        skill = {rel: text for rel, text in changes[1].files.items() if rel.startswith(("references/", "scripts/"))}
         path = Path(temp) / ".cursor/mcp.json"
         path.parent.mkdir()
         path.write_text('{"mcpServers":{"selfgraph":{"env":{"SELFGRAPH_STORE":"kuzu","SELFGRAPH_URI":"graph.kuzu"}}}}')
@@ -1324,6 +1365,43 @@ def code_hooks():
             home=Path(temp),
         )
         install = {"config": json.loads(changes[0].text), "preview": apply_changes(changes, dry_run=True)}
+        locked = Path(temp) / "profile"
+        locked.mkdir()
+        (locked / ".mcp.json").write_text(
+            '{"mcpServers":{"selfgraph":{"args":["mcp","--tools=write","--read-only"],"timeout":90}}}'
+        )
+        install["profile"] = []
+        for tools in (None, "admin"):
+            changes = plan_install(
+                ["claude"],
+                user=False,
+                remove=False,
+                command="selfgraph",
+                args=["mcp"],
+                settings={},
+                cwd=locked,
+                home=locked,
+                tools=tools,
+            )
+            install["profile"].append([json.loads(changes[0].text), changes[1].files["references/memory.md"]])
+        (locked / ".codex").mkdir()
+        (locked / ".codex/config.toml").write_text(
+            "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = [\n  'mcp', '--tools', \"write\",\n"
+            "  '''--tools=admin''', # last wins\n  \"--read-only\",\n]\n"
+        )
+        for tools in (None, "core"):
+            changes = plan_install(
+                ["codex"],
+                user=False,
+                remove=False,
+                command="selfgraph",
+                args=["mcp"],
+                settings={},
+                cwd=locked,
+                home=locked,
+                tools=tools,
+            )
+            install["profile"].append([changes[0].text, changes[1].text])
         existing_config = {
             "mcpServers": {
                 "selfgraph": {
@@ -1719,6 +1797,14 @@ PINNED_UNICODE_TEXTS = [
     "dev",
     "Acme™ ®",
     "$100 ＋ ½",
+    "Repsol S.A.",
+    "Siemens Ａ.Ｇ.",
+    "Acme L.L.C",
+    "U.S. Steel N.V.",
+    "Sony K.K.",
+    "A.G. Edwards",
+    "S.A. Brain & Co",
+    "Banco S.A. de C.V.",
 ]
 
 
@@ -1740,6 +1826,65 @@ def pinned_unicode():
         "relation_types": [ids.normalize_rel_type(text) for text in PINNED_UNICODE_TEXTS],
         "lowered": [lower(text) for text in PINNED_UNICODE_TEXTS],
         "tokens": [sorted(_tokens(text)) for text in PINNED_UNICODE_TEXTS],
+    }
+
+
+TERM_FOLDING_TEXTS = [
+    "José travaille au Café Münster à Zürich. Her résumé is naïve.",
+    "安妮在阿克米公司工作。他们生产火箭。",
+    "アクメ社のロケット iPhone手机 2025年 회사에서 일한다",
+    "王\U00020001\U00031350 火 Đà Nẵng ǰ İstanbul Ёлка Ελλάδα",
+    "Мой дом, мои книги. Thé à la menthe.",
+]
+TERM_FOLDING_QUERIES = [
+    *("cafe", "Café", "jose", "zurich", "resume", "naive", "火箭", "安妮", "阿克米公司", "Bob Cafe"),
+    *("thé", "мои", "мой"),
+]
+TERM_FOLDING_QUESTIONS = [
+    "Where does Ann Lee work in 2025?",
+    "Where did Ann Lee work on March 3rd, 2024?",
+    "Where does Ann Lee work in Zurich?",
+    "Who is José at Acme?",
+    "Where does June work?",
+    "Who founded Sun?",
+    "Did Ann Lee fly the Boeing 747?",
+    "Where was Ann Lee in June 2024?",
+    "Who founded Sun in 2024?",
+    "Does Ann Lee use Windows 95 and 98?",
+    "Did Ann Lee work on Apollo 11 in 1969?",
+    "Where was Ann Lee on the 3rd of March?",
+    "Where was Ann Lee in June of 2024?",
+]
+
+
+async def term_folding():
+    """Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
+
+    @return (dict): the tokens of each text, the hits of each query, and the answerability of each question.
+    """
+    async with SelfGraph(KuzuStore(":memory:")) as g:
+        none = {"entities": [], "relations": []}
+        for i, text in enumerate(TERM_FOLDING_TEXTS):
+            await g.insert.text(text, source_id=f"t{i}", facts=none)
+        await g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Person", "name": "Bob Café"},
+                    {"type": "Person", "name": "Ann Lee"},
+                    {"type": "Person", "name": "José"},
+                    {"type": "Company", "name": "Acme"},
+                    {"type": "Drink", "name": "Thé"},
+                ],
+                "relations": [{"from_entity": "person:ann-lee", "type": "WORKS_AT", "to_entity": "company:acme"}],
+            }
+        )
+        hits = [(await g.search(q)).hits for q in TERM_FOLDING_QUERIES]
+        answerable = [await g.check_answerable(q) for q in TERM_FOLDING_QUESTIONS]
+        answerable.append(await g.check_answerable("x", terms=["Ann Lee", "2025"]))
+    return {
+        "tokens": [_token_list(text) for text in TERM_FOLDING_TEXTS],
+        "hits": [[[h.kind, h.id, h.score, h.matched] for h in found] for found in hits],
+        "answerable": to_jsonable(answerable),
     }
 
 
@@ -1767,6 +1912,20 @@ def iso_times():
     for text in ISO_TIMES:
         try:
             out.append(json_iso(parse_time(text, "as_of")))
+        except ValidationError as exc:
+            out.append(str(exc))
+    return out
+
+
+def intervals():
+    """Read each RELATIVE_TIMES string as a maintenance interval.
+
+    @return (list[int | str]): each interval in seconds, or the validation error.
+    """
+    out = []
+    for text in RELATIVE_TIMES:
+        try:
+            out.append(parse_interval(text, "every"))
         except ValidationError as exc:
             out.append(str(exc))
     return out
@@ -1803,7 +1962,78 @@ STORES = {
         auth=("neo4j", os.environ.get("SG_HYDRADB_TOKEN", "local-dev-auth-token-32-characters-long")),
     ),
     "kuzu": lambda p: __import__("selfgraph").KuzuStore(p),
+    "sqlite": lambda p: SQLiteStore(f"{p}.sqlite"),
 }
+
+SQLITE_NODES = [
+    ("t:a", {"id": "t:a", "name": "\u00c9mile \U0001f680", "nested": {"b": [1, 2.5, None, True], "q": 'a"b\\c\nd'}}),
+    ("t:b", {"id": "t:b", "name": "", "big": 9007199254740991, "neg": -3, "frac": 0.1, "off": False, "ctl": "\u0001"}),
+]
+SQLITE_EDGES = [
+    ("KNOWS", "t:a", "t:b", {"id": "relation:ab", "revision": 1, "is_current": True, "since": "\u0141\u00f3d\u017a"}),
+    ("KNOWS", "t:a", "t:b", {"id": "relation:ab", "revision": 1, "is_current": True, "note": "replaced"}),
+    ("LIKES", "t:b", "t:a", {"id": "relation:ba", "revision": 1, "is_current": None, "tags": ["x", {"y": 1}]}),
+]
+
+
+async def sqlite_write(path):
+    """Write the fixed SQLite fixture through the store primitives.
+
+    @param path (str): the database file.
+    @return (None): nothing.
+    """
+    store = SQLiteStore(path)
+    await store.initialize()
+    await store.upsert_nodes("conf", "Entity", SQLITE_NODES)
+    await store.create_edges("conf", "Entity", "Entity", SQLITE_EDGES)
+    await store.update_current_edge("conf", "relation:ab", {"is_current": False, "revision": 2})
+    await store.close()
+
+
+async def sqlite_read(path):
+    """Read the fixture back through the store primitives.
+
+    @param path (str): the database file.
+    @return (dict): the nodes and edges as the store returns them.
+    """
+    store = SQLiteStore(path)
+    await store.initialize()
+    nodes = await store.match_nodes("conf", "Entity")
+    edges = await store.match_edges("conf", from_label="Entity")
+    await store.close()
+    return {"nodes": nodes, "edges": edges}
+
+
+def sqlite_rows(path):
+    """Dump the schema and every row of a SQLite store file as stored.
+
+    @param path (str): the database file.
+    @return (dict): the schema statements, node rows, and edge rows.
+    """
+    conn = sqlite3.connect(path)
+    out = {
+        "schema": [r[0] for r in conn.execute("SELECT sql FROM sqlite_master ORDER BY name")],
+        "nodes": [list(r) for r in conn.execute("SELECT * FROM nodes ORDER BY ns, id")],
+        "edges": [list(r) for r in conn.execute("SELECT * FROM edges ORDER BY seq")],
+    }
+    conn.close()
+    return out
+
+
+async def sqlite_files(ts_path, py_path):
+    """Write the fixture with Python, then dump and read both the Python file and the TypeScript one.
+
+    @param ts_path (str): the file TypeScript wrote.
+    @param py_path (str): the file Python writes.
+    @return (dict): the raw rows and store reads of each file.
+    """
+    await sqlite_write(py_path)
+    return {
+        "py_rows": sqlite_rows(py_path),
+        "ts_rows": sqlite_rows(ts_path),
+        "py_reads_ts": await sqlite_read(ts_path),
+    }
+
 
 SUPERSEDE_SCHEMA = {
     "entities": [{"name": "Person"}, {"name": "Company"}],
@@ -2131,8 +2361,8 @@ async def synced_folder(graph):
         with open(os.path.join(base, "secret.md"), "w", encoding="utf-8") as handle:
             handle.write("Dan met Erin.")
         os.symlink(os.path.join(base, "secret.md"), os.path.join(root, "link.md"))
-        found = scan_folder(Path(root), [sync_glob(pattern) for pattern in SYNC_GLOBS])
-        result = await sync_files(graph, Path(root), found, found.keys(), inside=root)
+        scan = scan_folder(Path(root), [sync_glob(pattern) for pattern in SYNC_GLOBS])
+        result = await sync_files(graph, Path(root), scan, scan.found.keys(), inside=root)
         return {
             "sources": [[s.source_id, s.status] for s in result.sources],
             "skipped": [[w.source_id, w.message] for w in result.warnings if w.code == "source_skipped"],
@@ -2778,6 +3008,12 @@ async def choice_errors(graph):
         "prune_relevance_whole": await error_of(graph.maintenance.prune(min_relevance=2.0)),
         "prune_relevance_fraction": await error_of(graph.maintenance.prune(min_relevance=1.5)),
         "prune_older_than_text": await error_of(graph.maintenance.prune(older_than="soon")),
+        "prune_retired_before_text": await error_of(graph.maintenance.prune(retired_before="soon")),
+        "prune_needs_criterion": await error_of(graph.maintenance.prune(types=["Person"])),
+        "prune_max_delete_negative": await error_of(graph.maintenance.prune(orphaned=True, max_delete=-1)),
+        "prune_max_delete_exceeded": await error_of(
+            graph.maintenance.prune(older_than=datetime.now(timezone.utc), max_delete=0, dry_run=False)
+        ),
         "pref_strength_whole": await error_of(
             graph.preferences.create("person:jane-doe", "database", "database:hydradb", strength=2.0)
         ),
@@ -2889,6 +3125,33 @@ async def repeated_id_replays(graph):
             }
         )
     return runs
+
+
+async def rows_folded(graph):
+    """Insert rows of one call that share an id, and report the rows_folded warnings of each case.
+
+    @param graph (SelfGraph): the graph whose store hosts the isolated case.
+    @return (dict): the warning codes and messages, by case.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_rows_folded")
+    ann, pasta = {"type": "Person", "name": "Ann"}, {"type": "Food", "name": "Pasta"}
+    rel = {"from_entity": "person:ann", "type": "LIKES", "to_entity": "food:pasta"}
+    rid = ids.relation_id("person:ann", "LIKES", "food:pasta")
+    cases = {
+        "bool_int": {"entities": [{**ann, "properties": {"x": True}}, {**ann, "properties": {"x": 1}}]},
+        "nested": {"entities": [{**ann, "properties": {"x": [True]}}, {**ann, "properties": {"x": [1]}}]},
+        "evidence_only": {
+            "entities": [ann, pasta],
+            "relations": [{**rel, "evidence": [{"source_id": f"doc-{n}", "quote": f"q {n}"}]} for n in range(2)],
+        },
+        "explicit_id": {
+            "entities": [{**ann, "id": "person:ann"}, ann, pasta],
+            "relations": [{**rel, "id": rid}, rel],
+        },
+    }
+    return {
+        case: [[w.code, w.message] for w in (await g.insert.facts(facts)).warnings] for case, facts in cases.items()
+    }
 
 
 async def canonical_fact_ids(graph):
@@ -3826,6 +4089,7 @@ async def write(graph):
     }
     out["preference_delete_counts"] = await preference_delete_counts(graph)
     out["repeated_id_replays"] = await repeated_id_replays(graph)
+    out["rows_folded"] = await rows_folded(graph)
     out["placeholders"] = await placeholders(graph)
     out["markdown_chunking"] = await markdown_chunking(graph)
     out["passage_seeds"] = await passage_seeds(graph)
@@ -4466,6 +4730,10 @@ async def context_boundary(graph):
     for format in ("prompt", "compact", "markdown", "json"):
         alternate = await g.retrieve("Ann Acme", budget_tokens=4000, numbered=4, context_format=format)
         rendered[format] = to_jsonable([alternate.context, alternate.context_records, alternate.evidence])
+        for budget in (1, 60):
+            tight = await g.retrieve("Ann Acme", budget_tokens=budget, numbered=True, context_format=format)
+            fitted = [tight.context, tight.context_records, tight.evidence, tight.reason]
+            rendered[f"{format}_{budget}"] = to_jsonable(fitted)
     custom = await g.retrieve("Ann Acme", context_format=lambda data: ",".join(data.records[1].labels))
     return {
         "context": result.context,
@@ -6112,6 +6380,9 @@ async def main():
     if cmd == "kuzu_cut_delete":
         json.dump(await cut_decision_deletes(), sys.stdout)
         return
+    if cmd == "sqlite_files":
+        json.dump(await sqlite_files(sys.argv[2], sys.argv[3]), sys.stdout, ensure_ascii=False)
+        return
     if cmd == "hydradb_versions":
         json.dump(await hydradb_versions(), sys.stdout)
         return
@@ -6144,6 +6415,9 @@ async def main():
         return
     if cmd == "pinned_unicode":
         json.dump(pinned_unicode(), sys.stdout, ensure_ascii=False)
+        return
+    if cmd == "term_folding":
+        json.dump(await term_folding(), sys.stdout, ensure_ascii=False)
         return
     if cmd == "kuzu_isolation":
         from selfgraph import KuzuStore, ValidationError

@@ -6,8 +6,8 @@ library.
 
 | SDK | Needs |
 |-----|-------|
-| Python | `pip install "selfgraph[mcp]"`, or `"selfgraph[mcp,kuzu]"` for the default embedded Kuzu store |
-| TypeScript | the `@modelcontextprotocol/sdk` peer package, and `kuzu` for the default embedded Kuzu store |
+| Python | `pip install "selfgraph[mcp]"`; the default embedded SQLite store needs nothing more |
+| TypeScript | the `@modelcontextprotocol/sdk` peer package, on Node 22.13 or later for the default embedded SQLite store |
 
 ## Quick setup
 
@@ -34,10 +34,15 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   the user file, and `vscode --global` fails.
 - For `claude`, it also copies the SelfGraph skill to
   the `.claude/skills/selfgraph/` directory, or under `~/.claude/` with `--global`.
+  The TypeScript command writes the TypeScript version of the skill.
 - For the other agents, it adds a memory block to the agent's instructions file:
-  when to call `retrieve`, what to save with `upsert_text`, and how to keep one
-  namespace per project. The block sits between
+  when to call `retrieve`, what to save with `insert_text`, and how to keep one
+  namespace per project. The skill and the memory block name only tools that
+  every profile serves; for a read-only entry, the memory block says the server
+  cannot save and names no write tool. The block sits between
   `<!-- >>> selfgraph memory >>> -->` markers; the rest of the file is kept as is.
+  The block is found whether its lines end in LF or CRLF, and a CRLF block is
+  rewritten with CRLF, so a checkout with git `autocrlf` gets no second block.
 
   | Agent | Project file | User file (`--global`) |
   |-------|--------------|------------------------|
@@ -58,8 +63,21 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   its subtables are rewritten; comments and the rest of the file stay byte for
   byte. A file that does not parse is left alone, and the command fails before
   writing any file.
+- `--tools PROFILE` (`core`, `write`, `admin`, or `all`) and `--read-only` go
+  into the entry's `args` as the same `mcp` flags. A rerun without them keeps
+  the ones the entry already has, including ones added by hand; `--tools`
+  replaces the profile, and a read-only entry stays read-only until you edit
+  its `args` or `--remove` it.
 - `--dry-run` prints what would change. `--remove` deletes the `selfgraph` entry,
-  the skill, and the memory block, and deletes a file that is left empty.
+  the skill, and the memory block. It deletes a config file that held nothing
+  else and an instructions file left empty. A symlinked file is never deleted;
+  the emptied text is written through the link. For the skill it deletes only
+  the files install wrote, leaving a symlinked skill folder alone, then
+  `.claude/skills/selfgraph/` and `.claude/skills/` when they are left
+  empty, and prints a line such as
+  `claude: removed .claude/skills/selfgraph/` for each. Other folders, such as
+  `.cursor/rules/`, `.github/` or Windsurf's `memories/`, are kept even when
+  empty, since the agent or you may have made them.
 
 The Python command writes `selfgraph mcp`, or `python -m selfgraph mcp` with the
 current interpreter when the `selfgraph` on your path belongs to another
@@ -67,10 +85,12 @@ install. When that Python does not have `mcp` or the package the entry's store
 needs, such as `kuzu`, it fails with code `missing_package` before writing any
 file, and names the command that installs them. The TypeScript command writes
 the `npx` command below, and adds the package the store needs: `-p kuzu` for
-embedded Kuzu (the default), `-p falkordb`, or `-p pg`. Run again over an
+embedded Kuzu, `-p falkordb`, or `-p pg`. Run again over an
 existing `npx` entry, it keeps its arguments and adds whichever of
 `@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
-lack. Restart or reload the agent afterwards.
+lack. It pins `@hydradb/selfgraph` to the version that runs the install, and
+replaces an unversioned `@hydradb/selfgraph` with that pin; a version already
+in the entry is kept. Restart or reload the agent afterwards.
 
 ## Client config
 
@@ -95,11 +115,11 @@ launches it from its config:
 ```
 
 For TypeScript, use `"command": "npx"` with
-`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "-p", "kuzu", "selfgraph", "mcp"]`.
-The `-p kuzu` package is for embedded Kuzu, the default store. For FalkorDB use
-`-p falkordb`, and for Postgres use `-p pg`. Neo4j, Memgraph, and HydraDB need no
-extra package. The first start downloads `kuzu`
-(about 185 MB). If the client stops the server before the download completes,
+`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"]`.
+Neo4j, Memgraph, HydraDB, and SQLite, the default store on Node 22.13 or later,
+need no extra package. For embedded Kuzu add `-p kuzu`, for FalkorDB
+`-p falkordb`, and for Postgres `-p pg`. The first start with `kuzu` downloads
+about 185 MB. If the client stops the server before the download completes,
 start the server again.
 
 **Set variables in `env`.** Stdio clients start the server without your shell
@@ -110,11 +130,15 @@ The `env` block also keeps secrets out of `args`.
 `args` before `mcp`, as in `["--store", "kuzu", "--uri", "graph.kuzu", "mcp"]`.
 
 **Default store.** With no store and no URI from either, the server uses embedded
-Kuzu at `~/.selfgraph/default.kuzu`, not the backend your shell points at.
+SQLite, not the backend your shell points at. Each project gets its own file, named
+from the server's working directory as [Backends](backends.md#from-settings)
+describes, so agents in separate projects never share a graph. SQLite lets the
+CLI and other servers read the file while one writes; an old default Kuzu graph
+needs [switching](backends.md#switching-from-kuzu).
 
 **Startup.** The server [validates every setting](cli.md#validation) before it
 serves, as the CLI does. The backend need not be reachable until the first tool
-runs. A Kuzu file needs nothing running.
+runs. A SQLite or Kuzu file needs nothing running.
 
 The server reports the installed SelfGraph version in its server info. The Python
 server logs only warnings and errors from the MCP SDK on stderr.
@@ -124,6 +148,28 @@ server logs only warnings and errors from the MCP SDK on stderr.
 (`format: "neo4j"` for a Neo4j graph schema), so an agent can read the expected
 types before it writes. `--instructions` and `--prompts` steer `insert_text`
 extraction.
+
+## Background maintenance
+
+`selfgraph mcp --maintenance-every INTERVAL`, or `SELFGRAPH_MAINTENANCE_EVERY`
+in the entry's `env`, prunes in the background while the server is up: once at
+startup, then once per interval, from `1m` to `2w`. It is off by default.
+`--maintenance-prune JSON`, or `SELFGRAPH_MAINTENANCE_PRUNE`, holds the
+`maintenance_prune` arguments for each run as a JSON object. With no criterion,
+each run prunes orphans and the history retired over 30 days ago, as
+[`maintenance run`](maintenance.md#schedule) does. A run deletes only with
+`"dry_run": false`, which a read-only server refuses at startup. Add
+`"max_delete": N` to fail a run, with `delete_limit` and no deletes, whose plan
+lists more than N entities and relations.
+
+```bash
+selfgraph mcp --maintenance-every 6h --maintenance-prune '{"retired_before": "90d", "dry_run": false}'
+```
+
+Each run prints `selfgraph mcp: prune dry_run=... entities=N relations=N retired_versions=N`
+on stderr, or `selfgraph mcp: maintenance failed: <error>`, and the next run goes ahead.
+The timer stops when the server shuts down, and in TypeScript it never keeps the
+process alive.
 
 ## Over HTTP
 
@@ -149,12 +195,19 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
 - **Token.** Every request needs `Authorization: Bearer <token>`, compared in
   constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to `--token`, which
   other users can see in `ps` ([secrets](cli.md#secrets)).
-- **A token is always set.** On a loopback host with neither `--token` nor
-  `SELFGRAPH_MCP_TOKEN`, the server makes a random token at startup and prints
-  it once on stderr:
+- **Startup line.** The server prints one line on stderr with its URL and how
+  requests authenticate:
 
   ```text
-  selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN
+  selfgraph mcp: serving http://127.0.0.1:8765/mcp; every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN
+  ```
+
+- **A token is always set.** On a loopback host with neither `--token` nor
+  `SELFGRAPH_MCP_TOKEN`, the server makes a random token at startup and the
+  startup line prints it once:
+
+  ```text
+  selfgraph mcp: serving http://127.0.0.1:8765/mcp; no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN
   ```
 
   The token changes on each start, so set a fixed one for a client config you
@@ -164,15 +217,17 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
   stderr.
 - **Non-loopback hosts need a token you set.** A host other than `localhost`, an address
   in `127.0.0.0/8`, or `::1`, such as `0.0.0.0`, fails at startup with
-  `invalid_setting` unless a token is set. Serve it behind TLS, since the token
-  travels in a header.
+  `invalid_setting` unless a token of at least 16 characters is set. Make one
+  with `openssl rand -hex 32`. Serve it behind TLS, since the token travels in a
+  header.
 - **DNS rebinding.** On a loopback host, a request whose `Host` header, or
   `Origin` header when present, does not name a loopback address is refused with
   `403`, so a web page cannot reach the server through a name that resolves to it.
 - **Sessions.** Each MCP session over HTTP sends each error code's hint once, as a
   stdio session does, and keeps its own [citation](#citations) numbering and
-  evidence. All sessions share one graph, so `use_namespace` in one switches the
-  namespace for every client; it clears only its own session's evidence.
+  evidence. All sessions share one store connection, but each keeps its own
+  namespace: `use_namespace` switches only the session that calls it and clears
+  only that session's evidence. A new session starts in the server's namespace.
 - **Session limits.** A session with no request in flight for 30 minutes is
   closed, and at most 10,000 sessions are open at once, the defaults of the
   Python `mcp` package. A request with an expired or unknown session id gets
@@ -216,7 +271,7 @@ definitions it needs. Each profile adds to the one before it.
 - A tool outside the profile is not listed, and calling it fails as an
   [unknown tool](#errors).
 - [Read-only mode](#read-only-mode) applies on top: it serves the profile's
-  read tools plus `use_namespace`.
+  read tools, [pinned](#pinning-the-namespace) to the server's namespace.
 - When embedding, set `tools` in the settings passed to `configure()` before
   `build_server()` (`buildServer()`), which reads it once.
 
@@ -224,7 +279,9 @@ definitions it needs. Each profile adds to the one before it.
 
 `selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
 serves only the tools of the [profile](#tool-profiles) with `readOnlyHint`
-([annotations](#annotations)) plus `use_namespace`. [Tools](#tools) gives the count. An agent can then read the graph but not change it.
+([annotations](#annotations)) and [pins](#pinning-the-namespace) the server to
+its namespace, so it leaves out `run_cypher` too. [Tools](#tools) gives the count. An agent can then
+read the graph but not change it.
 
 - `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
@@ -232,14 +289,16 @@ serves only the tools of the [profile](#tool-profiles) with `readOnlyHint`
 - The upsert, insert, create, update, delete, merge, certify, `index_code`, and writing
   maintenance tools are not listed. Calling one by name fails as an
   [unknown tool](#errors).
-- `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
+- With `--no-pin-namespace`, `run_cypher` and `use_namespace` are served too.
+  `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
   guarantee, connect as a store user that can only read.
 - When embedding, set `read_only` in the settings passed to `configure()` before
   `build_server()` (`buildServer()`), which reads it once.
 
 ## Tools
 
-Both servers register the same 58 tools with `--tools all`. Read-only mode serves 30 of them.
+Both servers register the same 58 tools with `--tools all`. Read-only mode serves 28 of them.
+With `--no-pin-namespace` it also serves `use_namespace` and `run_cypher`.
 Arguments keep the library's names.
 Optional ones are in brackets.
 
@@ -282,15 +341,15 @@ default 50) and `[cursor]`.
 | `update_decision` | `id`, `[title]`, `[steps]`, `[actor_entity]`, `[summary]`, `[rationale]`, `[outcome_entity]`, `[alternative_entities]`, `[status]`, `[event_time]`, `[clear]` |
 | `list_decisions` | `[actor_entity]`, `[status]` |
 | `get_decision`, `delete_decision` | `id` |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]`, `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]` ([search](retrieval.md#search)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]` ([navigating](retrieval.md#navigating-the-graph)) |
 | `find_path` | `from_id`, `to_id`, `[max_depth]` (1 to 4, default 4), `[direction]` (default `both`), `[types]`, `[as_of]`, `[known_at]` |
-| `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]` (default 50), `[cursor]` ([changes between known times](#changes-between-known-times)) |
+| `graph_diff` | `since`, `[until]`, `[entity]`, `[timeline]`, `[limit]` (1 to 1000, default 50), `[cursor]` ([changes between known times](#changes-between-known-times)) |
 | `run_cypher` | `query`, `[params]` |
 | `maintenance_decay` | `[half_life_days]`, `[now]`, `[dry_run]` |
-| `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[include_certified]`, `[dry_run]` |
+| `maintenance_prune` | `[min_relevance]`, `[older_than]`, `[types]`, `[relation_types]`, `[orphaned]`, `[retired_before]`, `[include_certified]`, `[max_delete]`, `[dry_run]` |
 | `maintenance_dedupe_relations` | `[dry_run]` |
 | `maintenance_migrate_attributes` | `type`, `action` (`rename`, `drop`, or `default`), `[from_key]`, `[to_key]`, `[key]`, `[value]`, `[dry_run]` ([property migrations](maintenance.md#migrate_attributes)) |
 | `maintenance_rename_type` | `old`, `new`, `[kind]` (`entity` or `relation`), `[dry_run]` ([renaming a type](maintenance.md#rename_type)) |
@@ -392,8 +451,9 @@ the library:
 `update_relation` adds them to the existing evidence.
 
 **Updates** follow the [library rules](resources.md#clearing-fields). An omitted
-field keeps its value. In `update_decision`, an explicit `null` clears a field
-and `[]` empties `steps` or `alternative_entities`. `update_relation` ignores an
+field keeps its value. In `update_decision`, an explicit `null` also keeps it;
+name the field in `clear` to remove it. `[]` empties `steps` or
+`alternative_entities`. `update_relation` ignores an
 absent `remove_properties` key.
 
 **Reads.**
@@ -425,7 +485,8 @@ A keyword guard, not a sandbox, rejects:
 - any `\u` escape, since Neo4j decodes those before parsing (pass such text as a
   parameter).
 
-It is not scoped to the namespace, so filter on the `ns` property. Every `$name`
+It is not scoped to the namespace, so filter on the `ns` property. A
+[pinned](#pinning-the-namespace) server does not serve it. Every `$name`
 the query references must be in `params`, else it fails with
 `missing parameter $name`. Unused params are dropped. Results look as described
 in [Raw Cypher](backends.md#raw-cypher). A query that returns no rows, or that
@@ -453,6 +514,22 @@ graphs without a restart.
   file, which only one process can open at a time.
 - The other tools take no `namespace` argument. Switch first, then call them.
   `run_cypher` still sees every namespace.
+
+### Pinning the namespace
+
+`selfgraph mcp --pin-namespace`, or `SELFGRAPH_PIN_NAMESPACE=1` in the entry's
+`env`, keeps every session in the server's starting namespace, for a server
+shared by a team that should see one graph only.
+
+- `list_namespaces` lists only that namespace.
+- `use_namespace` and `run_cypher`, which reads every namespace, are not served.
+  Calling one fails as an [unknown tool](#errors).
+- [Read-only mode](#read-only-mode) pins by default. `--no-pin-namespace`, or
+  `SELFGRAPH_PIN_NAMESPACE=0`, turns it off.
+- The variable takes the same words as `SELFGRAPH_READ_ONLY`; empty follows
+  read-only mode. Anything else fails at startup with `invalid_setting`.
+- When embedding, set `pin_namespace` in the settings passed to `configure()`
+  before `build_server()` (`buildServer()`), which reads it once.
 
 ## Indexing code
 
@@ -521,7 +598,8 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   as `insert_text`'s does, unless `full_result` is true
   ([result size](#result-size)).
 - `remove_missing` retires only the sources an earlier sync of the same
-  directory wrote, so the tool is marked idempotent and not destructive, like
+  directory wrote for files no longer on disk, whatever `globs` matches, and
+  nothing when a subdirectory could not be read, so the tool is marked idempotent and not destructive, like
   `index_code`: nothing is deleted and syncing a file again adds it back.
 
 ## Embedding
@@ -533,8 +611,8 @@ process can exit, and the next call reopens it.
 |---------------------------------|---------------------------------------|
 | `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
-| `run_stdio(settings=None)`: configures and serves over stdio | `await runStdio(settings?)` |
-| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one | `await runHttp(settings?, { host?, port?, token? })`: resolves once listening to `{ url, close() }` |
+| `run_stdio(settings=None, *, maintenance_every=None, maintenance_prune=None)`: configures and serves over stdio, with [background maintenance](#background-maintenance) when `maintenance_every` or `SELFGRAPH_MAINTENANCE_EVERY` is set | `await runStdio(settings?, { maintenanceEvery?, maintenancePrune? })` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None, maintenance_every=None, maintenance_prune=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one | `await runHttp(settings?, { host?, port?, token?, maintenanceEvery?, maintenancePrune? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 
@@ -552,7 +630,7 @@ that failed, and its text is the same object as JSON:
   "hint": "The object does not exist in the namespace the message names. Check the id and the namespace, and use the `did you mean` suggestion when there is one. Do not create a placeholder object just to make the call pass.",
   "retryable": false,
   "docs": "https://github.com/hydra-db/selfgraph/blob/v<version>/docs/errors.md#not_found",
-  "agent_guide": "site-packages/selfgraph/errors.md#not_found",
+  "agent_guide": "/path/to/site-packages/selfgraph/errors.md#not_found",
   "tool": "update_entity"
 }
 ```
@@ -578,7 +656,13 @@ code.
   (`invalid arguments: format: expected 'selfgraph', 'neo4j' or 'ossie'`). Python and TypeScript give the
   same text and `field` for the same bad argument: a count below its minimum reads
   `invalid arguments: budget_tokens: must be >= 1`, and a number in a message has no
-  `.0` when it is whole (`min_relevance must be between 0 and 1, got 2`).
+  `.0` when it is whole (`evidence confidence must be between 0 and 1, got 2`).
+- Each tool's input schema carries the bounds and choices the call checks, so an
+  agent sees them before calling: a page `limit` is 1 to 1000, `depth` and
+  `max_depth` of `neighbors` and `find_path` are 1 to 4, `strategy`, `seeds`,
+  `rerank`, `context_format`, `direction`, `kind`, and `action` list their values,
+  and `strength`, `min_relevance`, and `threshold` are between 0 and 1. A value
+  outside them fails before the call runs (`invalid arguments: limit: must be <= 1000`).
 - An unknown argument names the closest one, and lists the tool's arguments when
   there are at most eight.
 - An unknown tool name fails as the result above, a `ValidationError` with code

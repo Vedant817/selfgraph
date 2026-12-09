@@ -62,6 +62,28 @@ function suite(spec: StoreSpec): void {
     return g;
   };
 
+  it("folds accents and finds CJK words", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("José works at Café Münster in Zürich.", { source_id: "fr", facts: none });
+    await g.insert.text("安妮在阿克米公司工作。他们生产火箭。", { source_id: "zh", facts: none });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Bob Café" }] });
+    for (const query of ["cafe", "Café", "CAFE"]) {
+      expect((await g.search(query)).hits.map((h) => [h.kind, h.matched])).toEqual([
+        ["entity", ["cafe"]],
+        ["passage", ["cafe"]],
+      ]);
+    }
+    for (const query of ["jose", "zurich", "火箭", "安妮"]) {
+      expect((await g.search(query)).hits.map((h) => h.kind)).toEqual(["passage"]);
+    }
+    await g.insert.facts({ entities: [{ type: "Drink", name: "Thé" }] });
+    expect((await g.search("thé")).hits.map((h) => h.id)).toEqual(["drink:thé"]);
+    await g.insert.text("Мой дом.", { source_id: "ru", facts: none });
+    expect((await g.search("мой")).hits.map((h) => h.kind)).toEqual(["passage"]);
+    expect((await g.search("мои")).hits).toEqual([]);
+  });
+
   it("tuned defaults rank the causing incident above generic systems", async () => {
     const g = await agentGraph();
     const found = await g.search("List every incident and the system that caused it.", { kinds: ["entity"], k: 8 });

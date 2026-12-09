@@ -15,7 +15,7 @@ import pytest
 import selfgraph
 from selfgraph import Neo4jStore, SelfGraph
 from selfgraph.client import _UNISOLATED_WARNED
-from selfgraph.errors import HINTS
+from selfgraph.errors import HINTS, _agent_guide
 
 
 def _env(*names, default=None):
@@ -48,6 +48,7 @@ HYDRADB_URI = _env("SG_HYDRADB_URI", "HYDRADB_URI", default="bolt://127.0.0.1:17
 HYDRADB_TOKEN = _env("SG_HYDRADB_TOKEN", "HYDRADB_TOKEN", default="local-dev-auth-token-32-characters-long")
 skip_on_falkordb = pytest.mark.skipif(FALKORDB, reason="raw Cypher delete semantics are Neo4j dialect")
 skip_on_generic = pytest.mark.skipif(not RAW_CYPHER, reason="raw Cypher is the Neo4j dialect, not a generic backend")
+skip_without_cypher = pytest.mark.skipif(SQLITE, reason="the sqlite store has no Cypher engine")
 WORKS_AT_SPEC = {
     "entities": [{"name": "Person"}, {"name": "Company"}],
     "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
@@ -140,6 +141,8 @@ def store_settings(**over):
         return GraphSettings(store="falkordb", uri=f"{FALKOR_HOST}:{FALKOR_PORT}", **over)
     if KUZU:
         return GraphSettings(store="kuzu", uri=KUZU_PATH, **over)
+    if SQLITE:
+        return GraphSettings(store="sqlite", uri=SQLITE_PATH, **over)
     return GraphSettings(store="neo4j", uri=NEO4J_URI, auth=_auth_str(), **over)
 
 
@@ -360,7 +363,7 @@ def error_links(code: str) -> dict[str, str]:
     return {
         "hint": HINTS[code],
         "docs": f"https://github.com/hydra-db/selfgraph/blob/v{selfgraph.__version__}/docs/errors.md#{code}",
-        "agent_guide": f"site-packages/selfgraph/errors.md#{code}",
+        "agent_guide": f"{_agent_guide()}#{code}",
     }
 
 

@@ -148,7 +148,8 @@ Each source gets one status:
 - Sources run one at a time in source id order, each in its own transaction. If
   a sync stops partway, run it again: the sources it finished are unchanged, and
   a source whose write failed is written again in full, since its new version is
-  linked, and its extraction fingerprint stored, only after every other write.
+  linked, its extraction fingerprint stored, and its incomplete mark cleared,
+  only after every other write.
 - A source that fails gets the status `failed` and a
   [`source_failed`](errors.md#source_failed) warning, and the sources after it
   still run. When any source failed, `remove_missing` retires nothing in that
@@ -190,6 +191,12 @@ The API key comes from one of:
 - `SELFGRAPH_LLM_API_KEY`, which `from_env`, the CLI, and the MCP server read
   (`--llm-api-key` on the command line);
 - the provider's own variable, such as `GEMINI_API_KEY`.
+
+`LLMConfig` holds `api_key` as a `SecretStr`, so printing, dumping, or logging the
+config shows `**********`. Read the key in clear with `config.api_key.get_secret_value()`
+(`config.api_key.getSecretValue()` on a parsed config in TypeScript).
+A JSON dump holds only the mask, so loading it back fails with `invalid_argument`
+on `api_key`; pass the real key again.
 
 | `LLMConfig` option | Default | CLI and MCP |
 |--------------------|---------|-------------|
@@ -447,6 +454,12 @@ A relation can list `certifications`, each `{by, at, until}`, as an
 relation the insert creates, and the last one is the [mark](trust.md#certification)
 in force when it has no `until`. A relation already in the graph keeps its own;
 use `relations.certify` to mark it.
+
+Rows of one call that share an id are stored as one, with later properties
+winning, and the result reports a `rows_folded` warning per shared id whose rows
+differ. An entity's id comes from its type and name, and a relation's from its
+endpoints and type, so two `WORKS_AT` stints between the same pair fold unless
+each row has its own `id`.
 
 `event_time` (CLI `--event-time`) is the default for relations, preferences, and
 decisions that carry none. Time arguments take a datetime, ISO 8601 text, or a

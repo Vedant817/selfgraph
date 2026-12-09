@@ -6,7 +6,15 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
 ## Scoring and assembly
 
 1. **Seed.** The query is split into Unicode words, NFC-normalized and
-   casefolded, with stopwords and possessive or contraction endings dropped.
+   casefolded, with stopwords and possessive or contraction endings dropped,
+   then the combining accents U+0300 to U+036F on Latin letters dropped, so
+   `cafe` matches `Café` while `thé` is not the stopword `the`, and Cyrillic `й`
+   and `ё` stay distinct from `и` and `е`. A run of
+   Chinese, Japanese, or Korean characters becomes its overlapping character
+   pairs, so `火箭` matches inside `他们生产火箭`; a lone character stays whole.
+   Entity and passage text split the same way. `check_answerable` drops the same
+   accents but keeps such runs whole, and entity resolution and `entities.find`
+   keep accents.
    Every entity is scored with BM25 plus a grep boost: a term that is a substring of the entity's text adds to its score.
    BM25 uses `k1=0.5` and `b=0.65`, rounds every score to nine decimal places so
    Python and TypeScript select and report identical values, and ignores a plain

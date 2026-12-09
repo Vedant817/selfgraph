@@ -5,6 +5,7 @@ import heapq
 import logging
 import math
 import re
+import unicodedata
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextvars import ContextVar
@@ -12,7 +13,7 @@ from functools import partial, wraps
 from typing import TYPE_CHECKING
 
 from . import _ops
-from ._context import ContextFormat, ContextRenderer, prompt_line, render_context
+from ._context import ContextFormat, ContextRenderer, fit_context, prompt_line
 from ._maintenance import scan_entities, scan_relations
 from ._ops import AsOf, _paged
 from ._serde import (
@@ -58,7 +59,7 @@ from .models import (
     TermCoverage,
 )
 from .schema import canonical_entity_type, canonical_relation_type
-from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, stem
+from .terms import definition_index, expand_tokens, grounded_terms, schema_forms, spells, stem
 
 _log = logging.getLogger("selfgraph")
 
@@ -152,6 +153,22 @@ _IRREGULAR = re.compile(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLAS
 _CLITIC = re.compile(
     rf"(?<=[{WORD_CLASS}])n['’ʼ]t(?![{WORD_CLASS}])|(?<=[{WORD_CLASS}])['’ʼ](?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
+_ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
+_CJK = (
+    "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
+)
+_CJK_PART = re.compile(f"([{_CJK}]+)|[^{_CJK}]+")
+_YEAR = re.compile("[12][0-9]{3}")
+_ORDINAL = re.compile("[0-9]{1,2}(?:st|nd|rd|th)")
+_SHORT = re.compile("[0-9]{1,2}")
+_DATE_BRIDGE = frozenset({"of", "the"})
+_DATE_PARTNERS = {"name": {"ordinal", "number", "year"}, "ordinal": {"name", "year"}, "number": {"name", "ordinal"}}
+_DAY_NAME = re.compile(
+    "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
+    "|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?"
+    "|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?"
+)
 _PAGE = 500
 _MAX_POOL = 5000
 _SEED_PAGE = 5000
@@ -223,26 +240,75 @@ def _fold(text: str) -> str:
     return normalize_text(casefold(normalize_text(text)))
 
 
-def _token_list(text: str) -> list[str]:
-    """Split text into casefolded Unicode letter and digit tokens in order, dropping stopwords.
+def _plain(text: str) -> str:
+    """Fold text like _fold and drop the accents U+0300 to U+036F on Latin letters, so cafe and café compare equal.
 
-    @param text (str): the text to tokenize.
-    @return (list[str]): the content tokens, repeats kept.
+    @param text (str): the text to fold.
+    @return (str): the NFC-normalized, casefolded text without accents on its Latin letters.
+    """
+    return normalize_text(_ACCENT.sub(r"\1", unicodedata.normalize("NFD", _fold(text))))
+
+
+def _runs(folded: str) -> list[str]:
+    """Split folded text into its letter and digit runs in order, dropping stopwords and endings other than n't.
+
+    @param folded (str): the folded text.
+    @return (list[str]): the content runs, repeats kept.
     """
     return [
         t
-        for t in _word_runs(_CLITIC.sub(lambda m: m[0] if m[0].startswith("n") else "", _fold(text)))
+        for t in _word_runs(_CLITIC.sub(lambda m: m[0] if m[0].startswith("n") else "", folded))
         if t not in _STOPWORDS
     ]
 
 
+def _plain_runs(folded: str) -> list[str]:
+    """Split folded text into content runs like _runs, then drop their accents, so a stopword is judged as written.
+
+    @param folded (str): the folded text.
+    @return (list[str]): the accent-free content runs, repeats kept.
+    """
+    return [t if t.isascii() else _plain(t) for t in _runs(folded)]
+
+
+def _grams(run: str) -> list[str]:
+    """Split a run so each stretch of CJK characters becomes its overlapping character pairs, a lone one kept whole.
+
+    @param run (str): one content run.
+    @return (list[str]): the run's tokens, in order.
+    """
+    out: list[str] = []
+    for m in _CJK_PART.finditer(run):
+        part = m[0]
+        out.extend([part] if m[1] is None or len(part) == 1 else [part[i : i + 2] for i in range(len(part) - 1)])
+    return out
+
+
+def _token_list(text: str) -> list[str]:
+    """Split text into accent-free casefolded letter and digit tokens in order, CJK as character pairs, no stopwords.
+
+    @param text (str): the text to tokenize.
+    @return (list[str]): the content tokens, repeats kept.
+    """
+    return [g for run in _plain_runs(_fold(text)) for g in _grams(run)]
+
+
 def _tokens(text: str) -> set[str]:
-    """Split text into casefolded Unicode letter and digit tokens, dropping stopwords.
+    """Split text into search tokens like _token_list.
 
     @param text (str): the text to tokenize.
     @return (set[str]): the distinct content tokens.
     """
     return set(_token_list(text))
+
+
+def _name_tokens(text: str) -> set[str]:
+    """Split text into casefolded letter and digit runs, keeping accents and CJK runs whole, for name similarity.
+
+    @param text (str): the text to tokenize.
+    @return (set[str]): the distinct content runs.
+    """
+    return set(_runs(_fold(text)))
 
 
 def _stems(tokens: Iterable[str]) -> set[str]:
@@ -260,7 +326,7 @@ def _short_tokens(text: str) -> set[str]:
     @param text (str): the text to tokenize.
     @return (set[str]): the distinct casefolded one-character tokens.
     """
-    return {t for t in _word_runs(_CLITIC.sub("", _fold(text))) if len(t) == 1}
+    return {t for t in _word_runs(_CLITIC.sub("", _plain(text))) if len(t) == 1}
 
 
 def _code_words(text: str) -> str:
@@ -289,8 +355,8 @@ def _entity_doc(e: Entity) -> tuple[str, list[str]]:
     @param e (Entity): the entity to describe.
     @return (tuple[str, list[str]]): the folded searchable text and its content tokens, repeats kept.
     """
-    folded = _fold(_entity_text(e))
-    return folded, _token_list(folded)
+    text = _entity_text(e)
+    return _plain(text), _token_list(text)
 
 
 def _keep_seed_candidates(
@@ -321,7 +387,7 @@ def _keep_seed_candidates(
         if (
             query_stems.isdisjoint(_stems(doc[1]))
             and _grep_score(query_tokens, doc[0]) == 0
-            and (not exact or _fold(entity.name) not in exact)
+            and (not exact or _plain(entity.name) not in exact)
         ):
             continue
         units += len(doc[0]) + 16 * len(doc[1]) + _SEED_ENTRY_UNITS + (len(entity.model_dump_json()) + 7) // 8
@@ -496,13 +562,13 @@ def _seed_scores(
     scored = []
     for i, entity in enumerate(entities):
         if docs is None:
-            folded = _fold(_entity_text(entity))
-            doc = _token_list(folded) if query_tokens else []
+            text = _entity_text(entity)
+            folded, doc = _plain(text), _token_list(text) if query_tokens else []
         else:
             folded, doc = docs[i]
         bm25 = _bm25(terms, idf, doc, avgdl) if terms else 0.0
         score = bm25 + _GREP_WEIGHT * (
-            _grep_score(query_tokens, folded) + (bool(exact) and _fold(entity.name) in exact)
+            _grep_score(query_tokens, folded) + (bool(exact) and _plain(entity.name) in exact)
         )
         if score > 0:
             scored.append((entity, score / _score_log(math.e + entity.source_count)))
@@ -1384,8 +1450,11 @@ async def _assemble(
             parts.append(f"rationale {d.rationale}")
         records.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts)))
 
-    entities = sorted(entities, key=lambda e: dist.get(e.id, far))
-    records.extend(ContextRecord(kind="entity", id=e.id, text=_entity_line(e)) for e in entities if not e.placeholder)
+    entities = sorted((e for e in entities if not e.placeholder), key=lambda e: dist.get(e.id, far))
+    nodes = [ContextRecord(kind="entity", id=e.id, text=_entity_line(e)) for e in entities]
+    best = seed_ids[0] if seed_ids else None
+    lead = [r for e, r in zip(entities, nodes, strict=True) if e.id == best and r.text != f"{e.name} [{e.type}]"]
+    records = [*records[: len(passages)], *lead, *records[len(passages) :], *(r for r in nodes if r not in lead)]
     if rerank is not None and records:
         records = await rerank(records)
     cut = False
@@ -1595,13 +1664,15 @@ async def retrieve(
         order,
         seed_ids,
     )
+    subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
+    context, records = fit_context(
+        context_format, ContextData(subgraph=subgraph, records=records), prompt, budget_tokens
+    )
     evidence = (
         [ContextEvidence(n=r.n, kind=r.kind, id=r.id, text=r.text) for r in records if r.n is not None]
         if numbered
         else None
     )
-    subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)
-    context = render_context(context_format, ContextData(subgraph=subgraph, records=records), prompt)
 
     _log.debug(
         "retrieve %r: %d seeds, %d entities, %d relations, %d passages",
@@ -2076,7 +2147,7 @@ async def find_path(
 
 
 def _term_words(text: str) -> list[str]:
-    """Split text into content tokens like _token_list, dropping possessive and contraction endings but "won't"/"can't".
+    """Split text into accent-free content runs, dropping possessive and contraction endings but "won't"/"can't".
 
     @param text (str): the question, name, or synonym.
     @return (list[str]): the content tokens, repeats kept.
@@ -2085,10 +2156,10 @@ def _term_words(text: str) -> list[str]:
     words: list[str] = []
     last = 0
     for m in _IRREGULAR.finditer(folded):
-        words += _token_list(_CLITIC.sub("", folded[last : m.start()]))
+        words += _plain_runs(_CLITIC.sub("", folded[last : m.start()]))
         words.append(m.group().replace("’", "'").replace("ʼ", "'"))
         last = m.end()
-    return words + _token_list(_CLITIC.sub("", folded[last:]))
+    return words + _plain_runs(_CLITIC.sub("", folded[last:]))
 
 
 def _question_terms(question: str, names: Iterable[str]) -> list[str]:
@@ -2115,6 +2186,42 @@ def _question_terms(question: str, names: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(terms))
 
 
+def _date_kind(word: str) -> str:
+    """Classify a folded word as a year, a month or weekday name, an ordinal, a short number, or none of them.
+
+    @param word (str): the folded word.
+    @return (str): "year", "name", "ordinal", "number", or "".
+    """
+    for kind, pattern in (("year", _YEAR), ("name", _DAY_NAME), ("ordinal", _ORDINAL), ("number", _SHORT)):
+        if pattern.fullmatch(word):
+            return kind
+    return ""
+
+
+def _date_words(question: str) -> set[str]:
+    """Find the question words that read as a date: a year, or a day or month beside one, maybe across of or the.
+
+    @param question (str): the question.
+    @return (set[str]): the date words.
+    """
+    words = _word_runs(_CLITIC.sub("", _fold(question)))
+    kinds = [_date_kind(w) for w in words]
+    size = len(words)
+    before, after = [""] * size, [""] * size
+    for i in range(1, size):
+        before[i] = before[i - 1] if words[i - 1] in _DATE_BRIDGE else kinds[i - 1]
+        j = size - 1 - i
+        after[j] = after[j + 1] if words[j + 1] in _DATE_BRIDGE else kinds[j + 1]
+    dated = [
+        kind == "year" or bool(_DATE_PARTNERS.get(kind, set()) & {before[i], after[i]}) for i, kind in enumerate(kinds)
+    ]
+    for i in range(size):
+        dated[i] = dated[i] or (
+            kinds[i] == "name" and any(0 <= j < size and kinds[j] == "name" and dated[j] for j in (i - 1, i + 1))
+        )
+    return {w for w, d in zip(words, dated, strict=True) if d}
+
+
 def _covers(words: list[str], text: str, substring: bool = True) -> bool:
     """Report whether every term token appears in a text as a token, ignoring a plain plural ending, or, when long
     enough and substring is set, as a substring.
@@ -2124,8 +2231,8 @@ def _covers(words: list[str], text: str, substring: bool = True) -> bool:
     @param substring (bool): also accept a token found inside a longer word.
     @return (bool): True when the text covers the term.
     """
-    folded = _fold(text)
-    stems = {stem(t) for t in _tokens(text)}
+    folded = _plain(text)
+    stems = {stem(t) for t in _plain_runs(_fold(text))}
     return all(stem(t) in stems or (substring and _grep_score({t}, folded)) for t in words)
 
 
@@ -2204,7 +2311,9 @@ def answerability(
     if terms is None:
         names = [n for e in entities for n in (e.name, *e.aliases)]
         terms = _question_terms(question, [*names, *(f for named in forms.values() for f in named)])
+    dates = set() if explicit else _date_words(question)
     held = grounded_terms(schema, (e.type for e in entities), (r.type for r in relations))
+    type_names = {e.type for e in entities} | {e.name for e in (schema.entities if schema is not None else ())}
     kinds: tuple[tuple[str, dict[str, list[tuple[str, bool]]]], ...] = (
         ("type", {**{e.type: [(e.type, False)] for e in entities}, **forms["type"]}),
         ("definition", forms["definition"]),
@@ -2214,12 +2323,12 @@ def answerability(
     matched: dict[str, tuple[list[str], bool, set[str]]] = {}
     linked: dict[str, set[str]] = {}
     for term in terms:
-        folded = _fold(term).strip()
-        runs = _word_runs(folded)
-        words = [t for t in runs if t not in _STOPWORDS]
+        folded = _plain(term).strip()
+        runs = _word_runs(_fold(term))
+        words = [_plain(t) for t in runs if not explicit or t not in _STOPWORDS]
         exact = explicit and (len(folded) == 1 or (bool(runs) and not words))
         if exact:
-            found = {e.id for e in entities if any(_fold(n).strip() == folded for n in (e.name, *e.aliases))}
+            found = {e.id for e in entities if any(_plain(n).strip() == folded for n in (e.name, *e.aliases))}
         else:
             found = {e.id for e in entities if words and any(_covers(words, n, False) for n in (e.name, *e.aliases))}
         matched[term] = (words, exact, found)
@@ -2244,8 +2353,18 @@ def answerability(
         status, certified = "entity" if found else "missing", False
         if not found and not exact:
             declared: list[tuple[str, bool]] = []
+            stems = _stems(_tokens(question) | _tokens(term))
             for kind, named in kinds:
-                covered = [form for form in named if words and _covers(words, form)]
+                covered = [
+                    form
+                    for form in named
+                    if words
+                    and (
+                        _covers(words, form)
+                        if kind != "type" or form in type_names
+                        else _covers(words, form, False) and spells(form, stems, _tokens)
+                    )
+                ]
                 hits = [hit for form in covered for hit in named[form]]
                 if kind == "definition":
                     live = [
@@ -2262,6 +2381,8 @@ def answerability(
                 declared = declared or [(t, c) for t, c in hits if kind != "relation" or t not in stored]
             if status == "missing" and declared:
                 status, found, certified = "schema_only", {t for t, _ in declared}, any(c for _, c in declared)
+        if status == "missing" and term in dates:
+            continue
         coverage.append(
             TermCoverage(term=term, status=status, matches=sorted(found)[:_MAX_MATCHES], certified=certified)
         )

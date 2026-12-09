@@ -8,7 +8,7 @@ import type { GraphPrimitives } from "../protocols.js";
 import { hasControl, keysOf, requireInt, typeName } from "../validate.js";
 
 const MAX_OFFSET = 2 ** 31;
-const MAX_LIMIT = 1000;
+export const MAX_PAGE_LIMIT = 1000;
 export const DEFAULT_PAGE_LIMIT = 50;
 
 /**
@@ -133,7 +133,8 @@ export function pageLimit(options: PageOptions): number {
   const limit: unknown = options.limit ?? DEFAULT_PAGE_LIMIT;
   requireInt("limit", limit);
   if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
-  if (limit > MAX_LIMIT) throw new ValidationError(`limit must be <= ${MAX_LIMIT}, got ${limit}`, { field: "limit" });
+  if (limit > MAX_PAGE_LIMIT)
+    throw new ValidationError(`limit must be <= ${MAX_PAGE_LIMIT}, got ${limit}`, { field: "limit" });
   return limit;
 }
 

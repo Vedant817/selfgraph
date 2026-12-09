@@ -54,10 +54,13 @@ the MCP tool. The CLI flag is `--context-format`. Four names are available.
 - `markdown` emits a list with each record in a code span.
 - `json` emits a JSON array of `context_records` in the context string.
 
-All renderers use the same records selected by the prompt token budget, after
-reranking and numbering. Alternate formatting can change the output token count.
-The prompt may fall back to a truncated line when no whole record fits. In
-that case `context_records` is empty and the JSON format emits `[]`.
+Records are selected by the prompt token budget, after reranking and numbering.
+Every built-in format then stays within `budget_tokens`: `compact`, `markdown`,
+and `json` keep the longest prefix of those records whose rendering fits, so a
+larger format holds fewer records. `context_records` and `evidence` list only the
+records the context holds. The prompt may fall back to a truncated line when no
+whole record fits. In that case `context_records` is empty and the JSON format
+emits `[]`. A custom renderer receives the prompt's records and is not trimmed.
 
 The SDKs also accept a synchronous function that takes `ContextData` with
 `subgraph` and `records` and returns a string. The `labels` array on a record
@@ -221,7 +224,7 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 
 | Field | Holds |
 |-------|-------|
-| `ok` | True when the other three lists are empty. |
+| `ok` | True when the answer has words and the other three lists are empty. |
 | `unknown` | Cited numbers that are not in the evidence, sorted. |
 | `uncited` | Sentences with no `[n]`. |
 | `unsupported` | Cited sentences with a term that none of their cited records hold, as `{sentence, cited, missing}`. |
@@ -290,7 +293,7 @@ before `budget_tokens` cuts them, so the best records survive a tight budget.
 
 | Tier | Scores each record by |
 |------|-----------------------|
-| `off` (default) | Nothing. Records keep the nearest first order. |
+| `off` (default) | Nothing. Records keep the nearest first order, with the best seed's entity record first when it has aliases or properties. |
 | `lexical` | BM25 of the query against the record's text, ignoring a plain plural ending. |
 | `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
 
@@ -351,6 +354,10 @@ found.hits[0].id  # "function:billing.chargecard"
   scored by BM25 against the chunk text. A text in several versions is listed
   once. Its `id` is the chunk id, and `passage` holds `source_id`,
   `source_version`, and `text`.
+- Matching ignores letter case and accents on Latin letters, so `cafe` finds
+  `Café`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
+  Japanese, and Korean text is matched by overlapping character pairs, so `火箭`
+  finds a passage that holds it inside a longer run.
 - Matching is code aware: a query word with an inner case change also counts
   as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
   `chargeCard` as a substring. Passages and the `lexical` rerank split both
@@ -421,8 +428,11 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
 
 `check_answerable` takes `known_at` too. Changes that keep no record are not
-undone: a delete, a merge or unmerge, a decay score, a decision update, or an
-entity's changed name, aliases, or external ids read as they are now.
+undone: a merge or unmerge, a decay score, a decision update, or an entity's
+changed name, aliases, or external ids read as they are now. A deleted entity or
+relation is gone at every `known_at`, while a relation the delete restored still
+reads as retired before the delete. If B superseded A and B is deleted, a
+`known_at` read from while B was current shows neither.
 
 ## How it works
 
@@ -521,18 +531,32 @@ From the CLI, run `selfgraph neighbors ID` and `selfgraph path FROM TO`, with
 
 ## Raw Cypher
 
-For queries the typed API does not cover, run Cypher directly:
+For queries the typed API does not cover, run Cypher directly. This counts the
+entities in the graph's namespace on Kuzu, the default store, and prints
+`[{'n': 1}]`:
 
 ```python
-result = await graph.run_cypher(
-    "MATCH (n:Entity {ns: $ns}) RETURN count(n) AS n",
-    {"ns": graph.namespace},
-)
-print(result.rows)
+import asyncio
+
+from selfgraph import KuzuStore, SelfGraph
+
+
+async def main() -> None:
+    async with SelfGraph(store=KuzuStore(":memory:")) as graph:
+        await graph.entities.create("Acme", "Company")
+        result = await graph.run_cypher(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = 'Entity' RETURN count(n) AS n",
+            {"ns": graph.namespace},
+        )
+        print(result.rows)
+
+
+asyncio.run(main())
 ```
 
 `run_cypher` speaks the store's dialect and sees its physical layout, so the
-query above differs per backend. See [Raw Cypher in Backends](backends.md#raw-cypher).
+query differs per backend: Neo4j, Memgraph, and FalkorDB match `(n:Entity)`.
+See [Raw Cypher in Backends](backends.md#raw-cypher).
 
 ## Export to Obsidian
 
@@ -614,6 +638,8 @@ for moving a namespace to another store.
   extraction, merging, or schema checks. The namespace must hold no data, and
   may differ from the one in the header. Every edge row's endpoints must be
   node rows in the same snapshot, or nothing is written.
+- Edge keys (`EdgeKey` nodes, Kuzu table `E`) are not exported; `import_snapshot`
+  writes them again as it writes the edges.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it
@@ -623,6 +649,32 @@ for moving a namespace to another store.
 `FILE`, or to stdout without one. `selfgraph import snapshot FILE` restores
 them into the active namespace; `-` reads stdin.
 
+## Dropping a namespace
+
+```python
+await graph.drop_namespace()  # TypeScript: await graph.dropNamespace()
+```
+
+`drop_namespace` deletes everything the graph's namespace stores: entities,
+relations with their retired versions, tombstones, sources, source versions,
+passages, evidence, merge records, profiles, preferences, decisions, embeddings,
+edge keys, and the stored schema. It returns `{"nodes": n}`, the nodes deleted.
+Afterwards no id or name of the namespace is left in the store, `diff` lists
+nothing, `namespaces` leaves it out, and `import_snapshot` accepts it as empty.
+Other namespaces are untouched. `SyncSelfGraph` has the same method.
+
+The transactional stores drop the namespace in one transaction. On the
+auto-commit backends (HydraDB, Kuzu, FalkorDB) a store failure partway through
+can leave part of the namespace stored; run the drop again to finish it.
+
+The graph keeps the schema it holds, passed or stored, and stores it again on
+its next write. A drop cannot be undone; take an `export_snapshot` first to keep
+a backup. The read-only Postgres store refuses it with `read_only_store`, as it
+refuses every write.
+
+`selfgraph drop-namespace --yes` drops the active `--namespace` and prints the
+namespace and the nodes deleted. Without `--yes` it fails and deletes nothing.
+
 ## Changes between known times
 
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of
@@ -630,6 +682,9 @@ stored change. `SyncSelfGraph` has the same method. The window is
 `(since, until]` on the known-time axis, not `event_time`. `until` defaults to
 now; naive times mean UTC. Both also take [relative times](inserting.md#relative-times)
 read against one now, so `graph.diff("7d", "1d")` covers exactly six days.
+Each write in one process is stamped at least a microsecond after the one before,
+even within one clock tick, so a write made after a diff returns falls after that
+diff's `until`, and passing `until` as the next `since` finds it.
 
 | List | Holds | In the window when |
 |------|-------|--------------------|

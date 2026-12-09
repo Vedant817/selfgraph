@@ -235,6 +235,9 @@ export function decodePreference(
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
       is_current: Boolean(props.is_current),
+      invalidated_at: fromIso(props.invalidated_at),
+      invalidated_by: optStr(props.invalidated_by),
+      invalidated_known_at: fromIso(props.invalidated_known_at),
     };
   } catch {
     throw storedDataError(props);

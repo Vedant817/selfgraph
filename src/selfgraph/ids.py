@@ -261,6 +261,7 @@ _PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
 _SYMBOL = re.compile(f"[{SYMBOL_CLASS}]+")
 _TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
 _NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_DOTTED = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}])(?:[a-z]\.)+[a-z]\.?$")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
 _LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
 _DOT_WORD = " dot "
@@ -406,6 +407,16 @@ def _spell_symbols(text: str) -> str:
     return text
 
 
+def _undot_suffix(match: re.Match[str]) -> str:
+    """Join a dotted abbreviation that ends a name and spells a corporate suffix, so S.A. folds like SA.
+
+    @param match (re.Match[str]): a run of single letters, each followed by a dot, at the end of the name.
+    @return (str): the joined suffix, or the run unchanged when it spells no suffix.
+    """
+    joined = match.group().replace(".", "")
+    return joined if joined in _ENTITY_SUFFIXES else match.group()
+
+
 def _canonical_name(type: str, name: str) -> str:
     """Canonicalise an entity name so cross-document surface variants collapse.
 
@@ -415,8 +426,11 @@ def _canonical_name(type: str, name: str) -> str:
         so suffix stripping keeps .Co as dot-co.
     """
     name = _FORMAT.sub("", name)
+    folded = _fold_name(_TRADE_MARKS.sub("", name).strip())
+    if _is_org_type(type):
+        folded = _DOTTED.sub(_undot_suffix, folded)
     words: list[str] = []
-    for i, part in enumerate(_LEADING_DOT.split(_fold_name(_TRADE_MARKS.sub("", name).strip()))):
+    for i, part in enumerate(_LEADING_DOT.split(folded)):
         part_words = _PUNCT.sub(" ", _SYMBOL.sub(r" \g<0> ", _spell_symbols(part))).split()
         if i and part_words:
             part_words[0] = f"{_DOT_WORD.strip()}-{part_words[0]}"

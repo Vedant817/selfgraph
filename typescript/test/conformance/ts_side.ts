@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Driver } from "neo4j-driver";
+import { z } from "zod";
 import { type Chunking, chunkMarkdown, loadTokenizer } from "../../src/chunking.js";
 import { main as cliMain, exitCodeFor, kv } from "../../src/cli.js";
 import { assignIds, type FileFacts, fileFacts } from "../../src/code/facts.js";
@@ -80,6 +81,7 @@ import {
   PgHydraDBStore,
   SelfGraph,
   SelfGraphError,
+  SQLiteStore,
   toJsonable,
   toNeo4jOntology,
   toOssie,
@@ -107,6 +109,7 @@ import {
   httpRefusal,
   isBlockedQuery,
   servedTools,
+  TOOLS,
 } from "../../src/mcp.js";
 import {
   EntityInput,
@@ -120,8 +123,8 @@ import {
 } from "../../src/models.js";
 import { storedSchema, storeSchema } from "../../src/ops.js";
 import { dumps } from "../../src/output.js";
-import type { GraphPrimitives, Props } from "../../src/protocols.js";
-import { tokens } from "../../src/retrieval.js";
+import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
+import { tokenList, tokens } from "../../src/retrieval.js";
 import {
   buildLlm,
   checkSettings,
@@ -146,7 +149,7 @@ import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { checkKuzuVersion, kuzuError } from "../../src/stores/kuzu.js";
 import { expandTokens, schemaForms } from "../../src/terms.js";
-import { parseTime } from "../../src/validate.js";
+import { parseInterval, parseTime } from "../../src/validate.js";
 import { holdKuzuLock, STORE_SPECS } from "../helpers.js";
 import { diffPages, diffWindows } from "./diff.js";
 
@@ -280,6 +283,7 @@ const TERM_QUESTIONS = [
   "which employers hired staff members named Hopper",
   "total for invoice lines and Works At",
   "Zoë ÅNGSTRÖM",
+  "members",
 ];
 const TABLES = [
   {
@@ -699,15 +703,47 @@ function llmSettingErrors(): unknown[] {
 }
 
 /**
- * Parse the read_only, allow_remote_code, and tools settings, list each profile's tools, and refuse remote roots.
+ * List the bounds and enums every MCP tool schema advertises, per tool and argument.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
+ * @return (Record<string, Record<string, Record<string, unknown>>>): {tool: {argument: {keyword: value}}} for each argument with a bound or an enum.
+ */
+function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>> {
+  const keys = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "enum", "const"];
+  type Part = Record<string, unknown> & { anyOf?: Part[]; items?: Part };
+  const bounds = (prop: Part) => {
+    const out: Record<string, unknown> = {};
+    for (const part of [prop, ...(prop.anyOf ?? [])]) {
+      for (const key of keys) if (key in part) out[key] = part[key];
+      for (const key of keys) if (part.items && key in part.items) out[`items.${key}`] = part.items[key];
+    }
+    return out;
+  };
+  const out: Record<string, Record<string, Record<string, unknown>>> = {};
+  for (const t of [...TOOLS].sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const props = (z.toJSONSchema(z.object(t.input), { io: "input" }) as { properties: Record<string, Part> })
+      .properties;
+    const found = Object.fromEntries(
+      Object.keys(props)
+        .sort()
+        .map((name) => [name, bounds(props[name] as Part)] as const)
+        .filter(([, b]) => Object.keys(b).length),
+    );
+    if (Object.keys(found).length) out[t.name] = found;
+  }
+  return out;
+}
+
+/**
+ * Parse the MCP switches and tools setting, list each profile's tools, pinned or not, and refuse remote roots.
+ *
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[] }): each value's parsed setting or error, the sorted tool names, and each remote root's outcome.
  */
 function mcpReadOnly(): {
   settings: unknown[];
   tools: string[];
   remote: unknown[];
   profiles: unknown[];
+  pinned: unknown[];
   profile_settings: unknown[];
 } {
   const parsed = <T>(parse: (value: T) => unknown, values: T[]) =>
@@ -719,12 +755,12 @@ function mcpReadOnly(): {
         return [exc.code, exc.field, surfaceHint(exc.message)];
       }
     });
-  const names = (readOnly: boolean, tools?: string) =>
-    servedTools(readOnly, tools)
+  const names = (readOnly: boolean, tools?: string, pinned?: boolean) =>
+    servedTools(readOnly, tools, pinned)
       .map((t) => t.name)
       .sort();
   const switches = [null, true, "", " Yes ", "ON", "1", "off", "maybe", "\u0131", "\u00a0on\u0085"].flatMap((value) =>
-    ["read_only", "allow_remote_code"].map((field) => [value, field] as const),
+    ["read_only", "allow_remote_code", "pin_namespace"].map((field) => [value, field] as const),
   );
   const remote = [
     "https://user:secret@example.test/team/app.git",
@@ -745,6 +781,7 @@ function mcpReadOnly(): {
     tools: names(true),
     remote,
     profiles: TOOL_PROFILES.map((profile) => [profile, names(false, profile), names(true, profile)]),
+    pinned: TOOL_PROFILES.map((profile) => [profile, names(false, profile, true), names(true, profile, true)]),
     profile_settings: parsed(toolsSetting, [
       null,
       "",
@@ -1045,8 +1082,10 @@ export function schemaWarnings(): {
     profiles: unknown[];
     profile_settings: unknown[];
   };
+  mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
   iso_times: string[];
   relative_times: string[];
+  intervals: Array<number | string>;
   terms_subtypes: unknown[];
   neo4j_dropped: string;
   ossie: { doc: unknown; warnings: string };
@@ -1166,6 +1205,12 @@ export function schemaWarnings(): {
         ],
       },
       { entities: [{ name: "Straße" }, { name: "Company", aliases: ["STRASSE"] }] },
+      {
+        entities: [
+          { name: "Statute", synonyms: ["law"] },
+          { name: "Regulation", synonyms: ["Law"] },
+        ],
+      },
       ...["!!!", "___", " - / ", "💥"].map((type) => ({ relations: [{ type }] })),
       { relations: [{ type: "WORKS_AT" }, { type: "OWNS", aliases: ["works at"] }] },
       { relations: [{ type: "OWNS", aliases: ["works-at"] }, { type: "WORKS_AT" }] },
@@ -1298,6 +1343,7 @@ export function schemaWarnings(): {
     llm_setting_errors: llmSettingErrors(),
     llm_task_settings: llmTaskSettings(),
     mcp_read_only: mcpReadOnly(),
+    mcp_tool_bounds: mcpToolBounds(),
     error_hints: HINTS,
     extraction_prompts: DEFAULT_PROMPTS,
     extraction_renders: [
@@ -1316,6 +1362,14 @@ export function schemaWarnings(): {
     iso_times: ISO_TIMES.map((text) => {
       try {
         return jsonIso(parseTime(text, "as_of"));
+      } catch (exc) {
+        if (!(exc instanceof ValidationError)) throw exc;
+        return exc.message;
+      }
+    }),
+    intervals: RELATIVE_TIMES.map((text) => {
+      try {
+        return parseInterval(text, "every");
       } catch (exc) {
         if (!(exc instanceof ValidationError)) throw exc;
         return exc.message;
@@ -1454,7 +1508,14 @@ const CODE_LANGUAGE_NAMES = [
 ];
 
 const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's", level: "" };
-const HOOK_TEXTS = [null, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"];
+const HOOK_TEXTS = [
+  null,
+  "",
+  "#!/bin/sh\necho mine",
+  "#!/bin/bash\n\necho one\n",
+  "echo one\r\n",
+  "#!/bin/sh\r\n# >>> selfgraph code hook >>>\r\nold\r\n# <<< selfgraph code hook <<<\r\necho two\r\n",
+];
 
 /**
  * Render code hook blocks and merge them into and out of hook scripts.
@@ -1488,7 +1549,11 @@ export function codeHooks(): {
       cwd: temp,
       home: temp,
     });
-    const skill = skillChanges[1]!.files;
+    const skill = Object.fromEntries(
+      Object.entries(skillChanges[1]!.files!).filter(
+        ([rel]) => rel.startsWith("references/") || rel.startsWith("scripts/"),
+      ),
+    );
     const path = join(temp, ".cursor/mcp.json");
     mkdirSync(dirname(path));
     writeFileSync(path, '{"mcpServers":{"selfgraph":{"env":{"SELFGRAPH_STORE":"kuzu","SELFGRAPH_URI":"graph.kuzu"}}}}');
@@ -1505,7 +1570,46 @@ export function codeHooks(): {
       config: JSON.parse(changes[0]!.text!),
       preview: applyChanges(changes, true),
       credential_preview: [] as string[],
+      profile: [] as unknown[],
     };
+    const locked = join(temp, "profile");
+    mkdirSync(locked);
+    writeFileSync(
+      join(locked, ".mcp.json"),
+      '{"mcpServers":{"selfgraph":{"args":["mcp","--tools=write","--read-only"],"timeout":90}}}',
+    );
+    for (const tools of [null, "admin"]) {
+      const changes = planInstall(["claude"], {
+        user: false,
+        remove: false,
+        command: "selfgraph",
+        args: ["mcp"],
+        settings: {},
+        cwd: locked,
+        home: locked,
+        tools,
+      });
+      install.profile.push([JSON.parse(changes[0]!.text!), changes[1]!.files!["references/memory.md"]]);
+    }
+    mkdirSync(join(locked, ".codex"));
+    writeFileSync(
+      join(locked, ".codex/config.toml"),
+      "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = [\n  'mcp', '--tools', \"write\",\n" +
+        "  '''--tools=admin''', # last wins\n  \"--read-only\",\n]\n",
+    );
+    for (const tools of [null, "core"]) {
+      const changes = planInstall(["codex"], {
+        user: false,
+        remove: false,
+        command: "selfgraph",
+        args: ["mcp"],
+        settings: {},
+        cwd: locked,
+        home: locked,
+        tools,
+      });
+      install.profile.push([changes[0]!.text, changes[1]!.text]);
+    }
     const existingConfig = {
       mcpServers: {
         selfgraph: {
@@ -1938,6 +2042,14 @@ const PINNED_UNICODE_TEXTS = [
   "dev",
   "Acme™ ®",
   "$100 ＋ ½",
+  "Repsol S.A.",
+  "Siemens Ａ.Ｇ.",
+  "Acme L.L.C",
+  "U.S. Steel N.V.",
+  "Sony K.K.",
+  "A.G. Edwards",
+  "S.A. Brain & Co",
+  "Banco S.A. de C.V.",
 ];
 
 /**
@@ -1968,6 +2080,82 @@ export function pinnedUnicode(): {
     lowered: PINNED_UNICODE_TEXTS.map(lower),
     tokens: PINNED_UNICODE_TEXTS.map((text) => [...tokens(text)].sort(comparePy)),
   };
+}
+
+const TERM_FOLDING_TEXTS = [
+  "José travaille au Café Münster à Zürich. Her résumé is naïve.",
+  "安妮在阿克米公司工作。他们生产火箭。",
+  "アクメ社のロケット iPhone手机 2025年 회사에서 일한다",
+  "王\u{20001}\u{31350} 火 Đà Nẵng ǰ İstanbul Ёлка Ελλάδα",
+  "Мой дом, мои книги. Thé à la menthe.",
+];
+const TERM_FOLDING_QUERIES = [
+  "cafe",
+  "Café",
+  "jose",
+  "zurich",
+  "resume",
+  "naive",
+  "火箭",
+  "安妮",
+  "阿克米公司",
+  "Bob Cafe",
+  "thé",
+  "мои",
+  "мой",
+];
+const TERM_FOLDING_QUESTIONS = [
+  "Where does Ann Lee work in 2025?",
+  "Where did Ann Lee work on March 3rd, 2024?",
+  "Where does Ann Lee work in Zurich?",
+  "Who is José at Acme?",
+  "Where does June work?",
+  "Who founded Sun?",
+  "Did Ann Lee fly the Boeing 747?",
+  "Where was Ann Lee in June 2024?",
+  "Who founded Sun in 2024?",
+  "Does Ann Lee use Windows 95 and 98?",
+  "Did Ann Lee work on Apollo 11 in 1969?",
+  "Where was Ann Lee on the 3rd of March?",
+  "Where was Ann Lee in June of 2024?",
+];
+
+/**
+ * Tokenize accented and CJK text, search it, and check dated questions, as search and term matching see them.
+ *
+ * @return (Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }>): the tokens of each text, the hits of each query, and the answerability of each question.
+ */
+export async function termFolding(): Promise<{ tokens: string[][]; hits: unknown[][][]; answerable: unknown }> {
+  const g = new SelfGraph(new KuzuStore(":memory:"));
+  try {
+    const none = { entities: [], relations: [] };
+    for (const [i, text] of TERM_FOLDING_TEXTS.entries())
+      await g.insert.text(text, { source_id: `t${i}`, facts: none });
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Bob Café" },
+        { type: "Person", name: "Ann Lee" },
+        { type: "Person", name: "José" },
+        { type: "Company", name: "Acme" },
+        { type: "Drink", name: "Thé" },
+      ],
+      relations: [{ from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:acme" }],
+    });
+    const hits = [];
+    for (const q of TERM_FOLDING_QUERIES) {
+      hits.push((await g.search(q)).hits.map((h) => [h.kind, h.id, h.score, h.matched]));
+    }
+    const answerable = [];
+    for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
+    answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    return {
+      tokens: TERM_FOLDING_TEXTS.map(tokenList),
+      hits,
+      answerable: toJsonable(answerable),
+    };
+  } finally {
+    await g.close();
+  }
 }
 
 const EXPORT_FACTS: Extraction = {
@@ -2240,7 +2428,7 @@ export async function cliUsageErrors(): Promise<Array<[string[], number, string[
  * A store pointed at the same database the Python side uses for a backend.
  *
  * @param name (string): the backend name.
- * @param kuzuPath (string): the Kuzu database path.
+ * @param kuzuPath (string): the Kuzu database path; SQLite uses it with .sqlite appended.
  * @return (GraphStore): the store.
  */
 export function conformanceStore(name: string, kuzuPath: string): GraphStore {
@@ -2249,7 +2437,70 @@ export function conformanceStore(name: string, kuzuPath: string): GraphStore {
       graph: "selfgraph_conformance",
     });
   if (name === "kuzu") return new KuzuStore(kuzuPath, { buffer_pool_size: 128 << 20 });
+  if (name === "sqlite") return new SQLiteStore(`${kuzuPath}.sqlite`);
   return STORE_SPECS.find((s) => s.name === name)!.make();
+}
+
+const SQLITE_NODES: NodeRow[] = [
+  ["t:a", { id: "t:a", name: "\u00c9mile \u{1f680}", nested: { b: [1, 2.5, null, true], q: 'a"b\\c\nd' } }],
+  ["t:b", { id: "t:b", name: "", big: 9007199254740991, neg: -3, frac: 0.1, off: false, ctl: "\u0001" }],
+];
+const SQLITE_EDGES: EdgeWrite[] = [
+  ["KNOWS", "t:a", "t:b", { id: "relation:ab", revision: 1, is_current: true, since: "\u0141\u00f3d\u017a" }],
+  ["KNOWS", "t:a", "t:b", { id: "relation:ab", revision: 1, is_current: true, note: "replaced" }],
+  ["LIKES", "t:b", "t:a", { id: "relation:ba", revision: 1, is_current: null, tags: ["x", { y: 1 }] }],
+];
+
+/**
+ * Write the fixed SQLite fixture through the store primitives.
+ *
+ * @param path (string): the database file.
+ */
+export async function sqliteWrite(path: string): Promise<void> {
+  const store = new SQLiteStore(path);
+  await store.initialize();
+  await store.upsertNodes("conf", "Entity", SQLITE_NODES);
+  await store.createEdges("conf", "Entity", "Entity", SQLITE_EDGES);
+  await store.updateCurrentEdge("conf", "relation:ab", { is_current: false, revision: 2 });
+  await store.close();
+}
+
+/**
+ * Read the fixture back through the store primitives.
+ *
+ * @param path (string): the database file.
+ * @return ({ nodes: Props[]; edges: EdgeRow[] }): the nodes and edges as the store returns them.
+ */
+export async function sqliteRead(path: string): Promise<{ nodes: Props[]; edges: EdgeRow[] }> {
+  const store = new SQLiteStore(path);
+  await store.initialize();
+  const nodes = await store.matchNodes("conf", "Entity");
+  const edges = await store.matchEdges("conf", { from_label: "Entity" });
+  await store.close();
+  return { nodes, edges };
+}
+
+/**
+ * Dump the schema and every row of a SQLite store file as stored.
+ *
+ * @param path (string): the database file.
+ * @return (Record<string, unknown[]>): the schema statements, node rows, and edge rows.
+ */
+export function sqliteRows(path: string): Record<string, unknown[]> {
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const db = new sqlite.DatabaseSync(path);
+  const all = (sql: string) =>
+    db
+      .prepare(sql)
+      .all()
+      .map((row) => Object.values(row));
+  const out = {
+    schema: all("SELECT sql FROM sqlite_master ORDER BY name").map(([sql]) => sql),
+    nodes: all("SELECT * FROM nodes ORDER BY ns, id"),
+    edges: all("SELECT * FROM edges ORDER BY seq"),
+  };
+  db.close();
+  return out;
 }
 
 export const STATEMENT_QUERIES = [
@@ -2927,8 +3178,8 @@ async function syncedFolder(graph: SelfGraph): Promise<object> {
     );
     writeFileSync(join(base, "secret.md"), "Dan met Erin.");
     symlinkSync(join(base, "secret.md"), join(root, "link.md"));
-    const found = scanFolder(root, SYNC_GLOBS.map(globPattern));
-    const result = await syncFiles(graph, root, found.keys(), new Set(found.keys()), {}, root);
+    const scan = scanFolder(root, SYNC_GLOBS.map(globPattern));
+    const result = await syncFiles(graph, root, scan, new Set(scan.found.keys()), {}, root);
     return {
       sources: result.sources.map((s) => [s.source_id, s.status]),
       skipped: result.warnings.filter((w) => w.code === "source_skipped").map((w) => [w.source_id, w.message]),
@@ -3357,6 +3608,12 @@ async function choiceErrors(graph: SelfGraph): Promise<Record<string, object | s
     prune_relevance_whole: await errorOf(() => graph.maintenance.prune({ min_relevance: 2 })),
     prune_relevance_fraction: await errorOf(() => graph.maintenance.prune({ min_relevance: 1.5 })),
     prune_older_than_text: await errorOf(() => graph.maintenance.prune({ older_than: "soon" })),
+    prune_retired_before_text: await errorOf(() => graph.maintenance.prune({ retired_before: "soon" })),
+    prune_needs_criterion: await errorOf(() => graph.maintenance.prune({ types: ["Person"] })),
+    prune_max_delete_negative: await errorOf(() => graph.maintenance.prune({ orphaned: true, max_delete: -1 })),
+    prune_max_delete_exceeded: await errorOf(() =>
+      graph.maintenance.prune({ older_than: new Date(), max_delete: 0, dry_run: false }),
+    ),
     pref_strength_whole: await errorOf(() =>
       graph.preferences.create("person:jane-doe", "database", "database:hydradb", { strength: 2 }),
     ),
@@ -3461,6 +3718,44 @@ async function repeatedIdReplays(graph: SelfGraph): Promise<unknown[]> {
     });
   }
   return runs;
+}
+
+/**
+ * Insert rows of one call that share an id, and report the rows_folded warnings of each case.
+ *
+ * @param graph (SelfGraph): the graph whose store hosts the isolated case.
+ * @return (Promise<Record<string, unknown>>): the warning codes and messages, by case.
+ */
+async function rowsFolded(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_rows_folded` });
+  const ann = { type: "Person", name: "Ann" };
+  const pasta = { type: "Food", name: "Pasta" };
+  const rel = { from_entity: "person:ann", type: "LIKES", to_entity: "food:pasta" };
+  const rid = ids.relationId("person:ann", "LIKES", "food:pasta");
+  const cases = {
+    bool_int: {
+      entities: [
+        { ...ann, properties: { x: true } },
+        { ...ann, properties: { x: 1 } },
+      ],
+    },
+    nested: {
+      entities: [
+        { ...ann, properties: { x: [true] } },
+        { ...ann, properties: { x: [1] } },
+      ],
+    },
+    evidence_only: {
+      entities: [ann, pasta],
+      relations: [0, 1].map((n) => ({ ...rel, evidence: [{ source_id: `doc-${n}`, quote: `q ${n}` }] })),
+    },
+    explicit_id: { entities: [{ ...ann, id: "person:ann" }, ann, pasta], relations: [{ ...rel, id: rid }, rel] },
+  };
+  const out: Record<string, unknown> = {};
+  for (const [name, facts] of Object.entries(cases)) {
+    out[name] = (await g.insert.facts(facts)).warnings.map((w) => [w.code, w.message]);
+  }
+  return out;
 }
 
 /**
@@ -4485,6 +4780,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   };
   out.preference_delete_counts = await preferenceDeleteCounts(graph);
   out.repeated_id_replays = await repeatedIdReplays(graph);
+  out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
   out.markdown_chunking = await markdownChunking(graph);
   out.passage_seeds = await passageSeeds(graph);
@@ -4660,6 +4956,10 @@ async function contextBoundary(graph: SelfGraph): Promise<unknown> {
   for (const format of ["prompt", "compact", "markdown", "json"] as const) {
     const alternate = await g.retrieve("Ann Acme", { budget_tokens: 4000, numbered: 4, context_format: format });
     rendered[format] = [alternate.context, alternate.context_records, alternate.evidence];
+    for (const budget of [1, 60]) {
+      const tight = await g.retrieve("Ann Acme", { budget_tokens: budget, numbered: true, context_format: format });
+      rendered[`${format}_${budget}`] = [tight.context, tight.context_records, tight.evidence, tight.reason];
+    }
   }
   const custom = await g.retrieve("Ann Acme", { context_format: ({ records }) => records[1]!.labels.join(",") });
   return {

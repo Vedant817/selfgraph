@@ -97,7 +97,7 @@ def decode_key_cursor(cursor: str | None, kind: str) -> str | None:
     return cursor_text(cursor, valid)
 
 
-_MAX_LIMIT = 1000
+MAX_PAGE_LIMIT = 1000
 DEFAULT_PAGE_LIMIT = 50
 
 
@@ -111,8 +111,8 @@ def page_limit(limit: Any) -> int:
     limit = int(limit)
     if limit < 1:
         raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
-    if limit > _MAX_LIMIT:
-        raise ValidationError(f"limit must be <= {_MAX_LIMIT}, got {limit}", field="limit")
+    if limit > MAX_PAGE_LIMIT:
+        raise ValidationError(f"limit must be <= {MAX_PAGE_LIMIT}, got {limit}", field="limit")
     return limit
 
 

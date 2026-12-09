@@ -9,7 +9,7 @@ from .._cypher_guard import cypher_timeout_error, timeout_ms
 from .._serde import L_EVIDENCE, LABELS
 from ..errors import StoreError, TransientError, connection_reason, escape_controls
 from ..models import CypherResult, JsonValue, check_options
-from ._cypher import WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
+from ._cypher import CONNECT_TIMEOUT, WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
 
 __all__ = ["FalkorDBStore"]
 
@@ -72,6 +72,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             p for p in inspect.signature(FalkorDB.__init__).parameters if p not in {"self", "host", "port"}
         ]
         check_options("FalkorDBStore", client_kwargs, ["graph", *client_options])
+        client_kwargs.setdefault("socket_connect_timeout", CONNECT_TIMEOUT)
         self._FalkorDB = FalkorDB
         self._host, self._port, self._graph_name, self._client_kwargs = host, port, graph, client_kwargs
         self._db: Any = None
@@ -143,7 +144,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             raise
 
     async def initialize(self) -> None:
-        """Create the FalkorDB graph key, then the id and evidence target indexes, so lookups by id skip a label scan.
+        """Create the FalkorDB graph key and the id and evidence target indexes, then backfill missing edge keys.
 
         @return (None): nothing.
         """
@@ -154,6 +155,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             except StoreError as exc:
                 if str(exc) != f"FalkorDB query failed: Attribute '{prop}' is already indexed":
                     raise
+        await self._backfill_edge_keys()
 
     async def close(self) -> None:
         """Close the underlying connection; later calls fail with StoreError."""

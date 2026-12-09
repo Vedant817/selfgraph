@@ -105,7 +105,7 @@ def test_376_evidence_rejects_coerced_offsets(offset, value):
         (
             lambda g: g.maintenance.prune(apply=True),
             "apply",
-            "unknown option 'apply' for maintenance.prune (valid options: min_relevance, older_than, types, relation_types, include_certified, dry_run)",
+            "unknown option 'apply' for maintenance.prune",
         ),
     ],
 )

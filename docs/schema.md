@@ -4,8 +4,9 @@ A schema describes the entity and relation types you expect. It is optional. It
 does two things:
 
 - Its catalogs go into the LLM prompt, so `insert.text` prefers your types.
-- Every write is checked against it: `insert.text`, `insert.facts`, and entity
-  and relation `create` and `update`, from the library, CLI, or MCP.
+- Every write is checked against it: `insert.text`, `insert.facts`, entity and
+  relation `create` and `update`, `entities.retype`, and
+  `maintenance.migrate_attributes`, from the library, CLI, or MCP.
 
 By default it only reports violations.
 
@@ -135,6 +136,7 @@ first problem by its path:
 |---------|---------|
 | Two entity types with the same name, ignoring case | `entities[1].name: duplicate entity type 'Person'` |
 | An entity type alias that is another type's name or alias, ignoring case | `entities[1].aliases[0]: 'Person' is already a name or alias of entity type 'Person'` |
+| An entity type synonym that is another type's name, alias, or synonym, ignoring case | `entities[1].synonyms[0]: 'Law' is already a name, alias, or synonym of entity type 'Statute'` |
 | A relation type alias that names another relation after normalization | `relations[1].aliases[0]: 'works at' is already a name or alias of relation type 'WORKS_AT'` |
 | A `parent` that is no entity type name or alias | `entities[1].parent: unknown type 'X'` |
 | A `parent` chain that loops back | `entities[0].parent: parent cycle 'A' -> 'B' -> 'A'` |
@@ -171,7 +173,7 @@ use the graph-level schema and mode.
 | Mode | Effect |
 |------|--------|
 | `warn` (default) | The write proceeds. An insert adds each violation to `result.warnings`. `create` and `update` log each one at WARNING on the `selfgraph` logger as `schema warning [<code>]: <message>` (TypeScript writes `selfgraph: schema warning [<code>]: <message>` to stderr). |
-| `strict` | Any violation raises `ValidationError` before anything is written. `strict` without a schema is itself a `ValidationError` (CLI exit code 2; the MCP server does not start). |
+| `strict` | Any violation raises `ValidationError` before anything is written. `strict` uses the schema passed or, without one, the namespace's stored schema. With neither, the first call that touches the store raises `ValidationError` with code `schema_required` (CLI exit code 2; an MCP tool call returns it). |
 | `off` | No schema checks run, cardinality included. The extraction catalog is still used. [Contradiction](#contradictions) checks still run under their own option. |
 
 How checks are applied:
@@ -228,9 +230,11 @@ result full of `dropped_off_schema` warnings.
 | `entity_merged` | Entity resolution folded an entity into another. See [Entity resolution](resolution.md). |
 | `merge_self_loop` | A merge would have joined both ends of a relation, so the relation was dropped. Unmerging restores it. |
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
-| `certified_dropped` | A write changed a certified relation, so its new revision is not certified. |
+| `certified_dropped` | A write, an insert or `relations.update`, changed a certified relation, so its new revision is not certified. |
+| `certified_deleted` | A relation or entity delete removed a certified relation. Returned in the delete result. |
 | `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, so it was retired. |
 | `placeholder_created` | With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored for it. See [References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted). |
+| `rows_folded` | Differing entity or relation rows in one `insert.facts` call share an id, so they were stored as one. |
 
 Cardinality is counted per insert call, over that batch's relations only. So:
 

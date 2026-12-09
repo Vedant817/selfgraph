@@ -16,7 +16,7 @@ import {
   cypherRowsError,
 } from "./internal/cypherGuard.js";
 import { pyStrip } from "./internal/py.js";
-import { epochMicros } from "./internal/time.js";
+import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
   pathAttributes,
@@ -79,14 +79,13 @@ import {
   asSchema,
   type ContradictionMode,
   type ParsedSchema,
-  requireSchemaForMode,
   requireSchemaMode,
   type Schema,
   type SchemaMode,
   suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
-import { checkSnapshot, restoreRows, type SnapshotRow, snapshotRows } from "./snapshot.js";
+import { checkSnapshot, dropRows, restoreRows, type SnapshotRow, snapshotRows } from "./snapshot.js";
 import {
   clamp,
   type ExtractionTier,
@@ -279,7 +278,9 @@ export class SelfGraph {
       taskCap(tasks.seeds, maxTier),
     );
     const rerank =
-      options.rerank == null && (reranker !== null || (provider !== null && maxTier === "max"))
+      options.rerank == null &&
+      (reranker !== null ||
+        (provider !== null && rerankEmbedder !== null && taskDefault(tasks, "rerank", preset.rerank) === "embeddings"))
         ? "custom"
         : rerankTier(
             options.rerank ?? taskDefault(tasks, "rerank", rerankDefault),
@@ -306,7 +307,6 @@ export class SelfGraph {
     this.store = store;
     this.namespace = namespace;
     const schema = asSchema(options.schema);
-    requireSchemaForMode(schemaMode, schema);
     this.graph = new GraphAccess(store, namespace, schema, schemaMode, contradiction, {
       llm: judgeLlm,
       llm_tasks: tasks,
@@ -441,7 +441,7 @@ export class SelfGraph {
    */
   async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
     checkOptions("diff", options, DIFF_KEYS);
-    const at = new Date();
+    const at = now();
     const start = parseTime(since, "since", at);
     const given = options.cursor != null && isRelativeTime(until) ? null : parseTime(until, "until", at);
     if (start === null) throw new ValidationError("since is required");
@@ -692,6 +692,17 @@ export class SelfGraph {
     const written = await this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
     if (this.schema === null) await this.graph.loadSchema();
     return written;
+  }
+
+  /**
+   * Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
+   *
+   * @return ({ nodes: number }): the nodes deleted.
+   */
+  async dropNamespace(): Promise<{ nodes: number }> {
+    const dropped = await this.graph.write((tx, ns) => dropRows(tx, ns));
+    this.graph.schemaUnsaved = this.schema !== null;
+    return dropped;
   }
 
   /**

@@ -1,7 +1,7 @@
 import importlib.util
 
 import pytest
-from helpers import mcp_session, run
+from helpers import mcp_session, run, unique_ns
 
 import selfgraph.mcp.server as srv
 from selfgraph.cli import main
@@ -47,7 +47,7 @@ def test_read_only_server_lists_only_reads_and_refuses_writes():
             server = srv.build_server()
             listed = run(server.list_tools())
             names = {t.name for t in listed}
-            assert len(names) == 30 and {"list_namespaces", "use_namespace", "retrieve", "check_citations"} <= names
+            assert len(names) == 28 and {"list_namespaces", "retrieve", "check_citations"} <= names
             assert not names & {
                 "insert_facts",
                 "create_entity",
@@ -143,5 +143,62 @@ def test_default_server_lists_the_core_tools_and_refuses_the_rest():
             assert sorted(t.name for t in run(server.list_tools())) == CORE
             result = run(server.call_tool("upsert_facts", {}))
             assert result.is_error and result.structured_content["error"] == "unknown tool 'upsert_facts'"
+    finally:
+        run(srv.configure())
+
+
+PIN_MESSAGE = "pin_namespace must be true or false (1, true, yes, on, 0, false, no, off), got"
+
+
+def test_pin_namespace_follows_read_only_unless_set(capsys, monkeypatch):
+    for read_only, pin, expected in (
+        (None, None, False),
+        ("1", None, True),
+        ("1", "", True),
+        ("1", " \t", True),
+        ("1", "off", False),
+    ):
+        settings = check_settings(GraphSettings(read_only=read_only, pin_namespace=pin))
+        assert settings.pin_namespace is expected
+    assert check_settings(GraphSettings(pin_namespace=" Yes ")).pin_namespace is True
+    with pytest.raises(ValidationError) as exc:
+        check_settings(GraphSettings(pin_namespace="maybe"))
+    assert (exc.value.code, exc.value.field, str(exc.value)) == (
+        "invalid_setting",
+        "pin_namespace",
+        f"{PIN_MESSAGE} 'maybe'",
+    )
+    seen = []
+    monkeypatch.setattr(srv, "run_stdio", seen.append)
+    for flags in (["--read-only"], ["--read-only", "--no-pin-namespace"], ["--pin-namespace"], []):
+        assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp", *flags]) == 0
+    assert [s.pin_namespace for s in seen] == [True, False, True, False]
+    monkeypatch.setenv("SELFGRAPH_PIN_NAMESPACE", "maybe")
+    assert main(["--store", "kuzu", "--uri", "x.kuzu", "mcp"]) == 2
+    assert f"error[invalid_setting]: {PIN_MESSAGE} 'maybe'" in capsys.readouterr().err
+
+
+@needs_mcp
+def test_pinned_server_hides_the_other_namespaces_and_their_escapes():
+    pub, secret = unique_ns("pub"), unique_ns("secret")
+    for namespace, name in ((pub, "Ann"), (secret, "Boss")):
+        facts = {"entities": [{"name": name, "type": "Person"}]}
+        with mcp_session(namespace=namespace) as server:
+            assert not run(server.build_server().call_tool("insert_facts", {"facts": facts})).is_error
+    try:
+        with mcp_session(namespace=pub, read_only="true", tools="admin") as server:
+            built = server.build_server()
+            names = {t.name for t in run(built.list_tools())}
+            assert "list_namespaces" in names and not names & {"use_namespace", "run_cypher"}
+            listed = run(built.call_tool("list_namespaces", {})).structured_content
+            assert listed["active"] == pub and [n["namespace"] for n in listed["namespaces"]] == [pub]
+            for name, args in (("use_namespace", {"namespace": secret}), ("run_cypher", {"query": "RETURN 1"})):
+                result = run(built.call_tool(name, args))
+                assert result.is_error and result.structured_content["error"] == f"unknown tool {name!r}"
+        with mcp_session(namespace=pub, read_only="true", pin_namespace="off", tools="admin") as server:
+            built = server.build_server()
+            assert {"use_namespace", "run_cypher"} <= {t.name for t in run(built.list_tools())}
+            listed = run(built.call_tool("list_namespaces", {})).structured_content
+            assert {pub, secret} <= {n["namespace"] for n in listed["namespaces"]}
     finally:
         run(srv.configure())

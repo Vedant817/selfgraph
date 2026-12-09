@@ -66,15 +66,18 @@ function suite(spec: StoreSpec) {
     const g = open({ resolver: "exact" });
     await g.insert.facts(FACTS, { placeholders: true });
     const full = await groups(g);
-    expect(await groups(g, { max_comparisons: 11 })).toEqual(full);
-    const err = await g.maintenance.duplicateEntities({ max_comparisons: 10 }).catch((e: unknown) => e);
+    expect(await groups(g, { max_comparisons: 16 })).toEqual(full);
+    const err = await g.maintenance.duplicateEntities({ max_comparisons: 15 }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ValidationError);
     expect(err).toMatchObject({ code: "scan_too_large", field: "max_comparisons" });
     expect((err as Error).message).toBe(
-      "duplicate_entities would compare 11 same-type entity pairs, more than max_comparisons 10; " +
+      "duplicate_entities would compare 16 same-type name and alias pairs, more than max_comparisons 15; " +
         "the largest type 'Person' has 4 entities",
     );
-    expect(await groups(g, { type: "Place", max_comparisons: 1 })).toEqual([[NYC, "alias", 0.95]]);
+    expect(await groups(g, { type: "Place", max_comparisons: 4 })).toEqual([[NYC, "alias", 0.95]]);
+    await expect(g.maintenance.duplicateEntities({ type: "Place", max_comparisons: 3 })).rejects.toThrow(
+      "compare 4 same-type name and alias pairs",
+    );
     expect(await open().maintenance.duplicateEntities({ max_comparisons: 1 })).toEqual([]);
     for (const max_comparisons of [0, 1.5]) {
       const bad = await g.maintenance.duplicateEntities({ max_comparisons }).catch((e: unknown) => e);

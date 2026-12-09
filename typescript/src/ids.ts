@@ -33,6 +33,7 @@ const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLA
 const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
 const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
+const DOTTED = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}])(?:[a-z]\\.)+[a-z]\\.?$`, "gu");
 export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
@@ -183,6 +184,17 @@ export function spellSymbols(text: string): string {
 }
 
 /**
+ * Join a dotted abbreviation that ends a name and spells a corporate suffix, so S.A. folds like SA.
+ *
+ * @param run (string): a run of single letters, each followed by a dot, at the end of the name.
+ * @return (string): the joined suffix, or the run unchanged when it spells no suffix.
+ */
+function undotSuffix(run: string): string {
+  const joined = run.replaceAll(".", "");
+  return ENTITY_SUFFIXES.has(joined) ? joined : run;
+}
+
+/**
  * Canonicalise an entity name so cross-document surface variants collapse.
  *
  * @param type (string): the entity type, which scopes suffix and article stripping.
@@ -191,15 +203,16 @@ export function spellSymbols(text: string): string {
  */
 export function canonicalName(type: string, rawName: string): string {
   const name = rawName.replace(FORMAT, "");
+  const org = isOrgType(type);
+  let folded = foldName(pyStrip(name.replace(TRADE_MARKS, "")));
+  if (org) folded = folded.replace(DOTTED, undotSuffix);
   let words: string[] = [];
-  foldName(pyStrip(name.replace(TRADE_MARKS, "")))
-    .split(LEADING_DOT)
-    .forEach((part, i) => {
-      const partWords = pySplit(spellSymbols(part).replace(SYMBOL, " $& ").replace(PUNCT, " "));
-      if (i > 0 && partWords.length > 0) partWords[0] = `${DOT_WORD.trim()}-${partWords[0]}`;
-      words.push(...partWords);
-    });
-  if (isOrgType(type)) {
+  folded.split(LEADING_DOT).forEach((part, i) => {
+    const partWords = pySplit(spellSymbols(part).replace(SYMBOL, " $& ").replace(PUNCT, " "));
+    if (i > 0 && partWords.length > 0) partWords[0] = `${DOT_WORD.trim()}-${partWords[0]}`;
+    words.push(...partWords);
+  });
+  if (org) {
     if (words.length > 0 && words[0] === "the") words = words.slice(1);
     while (words.length > 1 && ENTITY_SUFFIXES.has(words[words.length - 1]!)) words = words.slice(0, -1);
   }

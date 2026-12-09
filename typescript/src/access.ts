@@ -22,6 +22,7 @@ import {
   enforceSchema,
   type ParsedSchema,
   requireContradictionMode,
+  requireSchemaForMode,
   type SchemaMode,
   warnSchema,
 } from "./schema.js";
@@ -120,7 +121,7 @@ export type GraphOp<T> = (store: GraphPrimitives, ns: string) => Promise<T>;
 export class GraphAccess {
   private readonly ready: Lazy<void>;
   private closed = false;
-  private schemaUnsaved: boolean;
+  schemaUnsaved: boolean;
 
   /**
    * One namespace of a store, initialized on first use, with reads and retried transactional writes.
@@ -179,6 +180,7 @@ export class GraphAccess {
     await this.store.initialize();
     warnUnisolated(this.store);
     await this.loadSchema();
+    requireSchemaForMode(this.schemaMode, this.schema);
   }
 
   /**
