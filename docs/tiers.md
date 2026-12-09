@@ -48,9 +48,11 @@ never raises. The CLI and the MCP server run them at startup and exit with code 
 ## Rules
 
 **No silent escalation.** Passing `llm=` makes the LLM tiers available. It does
-not switch them on. The one exception is extraction: `insert.text` uses the LLM
-when one is passed, at any level. Pass `extraction="regex"` or `"spacy"` to keep
-it off.
+not switch them on. Passing `provider=` makes its reranker available the same
+way: retrieval calls `provider.rerank` only where reranking would otherwise run
+`embeddings`, such as `level="max"`. The one exception is extraction:
+`insert.text` uses the LLM when one is passed, at any level. Pass
+`extraction="regex"` or `"spacy"` to keep it off.
 
 **Cascade.** A higher tier runs the lower ones first and takes only what they
 could not decide. The `llm` resolver asks the model only about names in a middle

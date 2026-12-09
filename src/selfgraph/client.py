@@ -363,11 +363,15 @@ class SelfGraph:
                 seeds = "synonyms"
         self._seeds = self._seed_tier(seeds)
         self._strategy = preset["traversal"]
-        if rerank is None and (reranker is not None or (provider is not None and max_tier == "max")):
+        rerank_default = self._task_default("rerank", preset["rerank"])
+        scores_by_default = (
+            provider is not None and self._rerank_embedder is not None and rerank_default == "embeddings"
+        )
+        if rerank is None and (reranker is not None or scores_by_default):
             self._rerank = "custom"
         else:
             if rerank is None:
-                rerank = self._task_default("rerank", preset["rerank"])
+                rerank = rerank_default
                 if (
                     rerank == "embeddings"
                     and self._rerank_embedder is None
