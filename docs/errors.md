@@ -345,7 +345,7 @@ This store reads tables that the application owns, so it refuses every write. Ch
 
 #### `unsupported_read`
 
-This store reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.
+This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.
 
 #### `graph_unavailable`
 
