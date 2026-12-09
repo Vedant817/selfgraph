@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from datetime import datetime
 from functools import partial
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     from .client import SelfGraph
 
 __all__ = ["Insert"]
+
+_log = logging.getLogger("selfgraph")
 
 
 class Insert:
@@ -324,10 +327,8 @@ class Insert:
         ns = self._c.namespace
         synced: list[SyncedSource] = []
         warnings: list[InsertWarning] = []
-        for source_id in sorted(sources):
-            text = sources[source_id]
-            if text is None:
-                continue
+        given = sorted((source_id, text) for source_id, text in sources.items() if text is not None)
+        for position, (source_id, text) in enumerate(given, 1):
             if not text.strip():
                 await self._remove(source_id, synced, warnings, active, contradiction)
                 continue
@@ -340,6 +341,7 @@ class Insert:
             if same and fresh and not force:
                 synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                 continue
+            _log.info("syncing %s (%d/%d)", source_id, position, len(given))
             try:
                 result = await self._text(
                     text,

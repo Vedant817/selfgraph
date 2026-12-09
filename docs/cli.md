@@ -256,6 +256,7 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 | `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
 | `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
+| `--full-result` | | Print each insert result in full, every entity and relation record, instead of ids and counts. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
 
@@ -271,7 +272,13 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 - A file that is empty, or holds only whitespace, retires its source, so the
   relations only it stated are invalidated and it reports `removed`.
 - Without `--watch`, it prints the sync result as JSON and each warning on
-  stderr as `selfgraph: CODE: message`, like the inserts.
+  stderr as `selfgraph: CODE: message`, like the inserts. Each source's insert
+  result is bounded as the MCP tool bounds it ([result size](mcp.md#result-size)):
+  the first 50 ids of each list, the first warnings, `counts`, and `truncated`.
+  `--full-result` prints every record instead, which can be many times the size
+  of the synced text.
+- Before it extracts a file, it prints `selfgraph: syncing notes/a.md (3/12)` on
+  stderr: the file's place among the files it read.
 - With `--watch`, it syncs once, then checks each file's modification time and
   size every `SECONDS` and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
@@ -519,7 +526,7 @@ methods (`runCypher`) and options in a trailing object
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=, folder=, chunking=, force=)` | `sync DIR --remove-missing --chunking --force` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]` (reads the files, `directory` is the folder) |
+| `insert.sync(sources, remove_missing=, folder=, chunking=, force=)` | `sync DIR --remove-missing --chunking --force --full-result` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]`, `[full_result]` (reads the files, `directory` is the folder) |
 | `insert.text(..., chunking=)` | `insert text --chunking` | `insert_text` `chunking` |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |

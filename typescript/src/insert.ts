@@ -5,6 +5,7 @@ import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "
 import { NERExtractor } from "./extraction/basic.js";
 import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
+import { log } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { now } from "./internal/time.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
@@ -719,9 +720,11 @@ export class Insert {
     const settings = fingerprint(extractor, this.tierOf(extractor), chunking);
     const synced: SyncedSource[] = [];
     const warnings: InsertWarning[] = [];
-    for (const sourceId of Object.keys(sources).sort(comparePy)) {
-      const text = sources[sourceId];
-      if (text == null) continue;
+    const given = Object.keys(sources)
+      .filter((sourceId) => sources[sourceId] != null)
+      .sort(comparePy);
+    for (const [index, sourceId] of given.entries()) {
+      const text = sources[sourceId]!;
       if (!pyStrip(text)) {
         await this.removeSynced(sourceId, synced, warnings, active, textOptions.contradiction);
         continue;
@@ -742,6 +745,7 @@ export class Insert {
         });
         continue;
       }
+      log(`syncing ${sourceId} (${index + 1}/${given.length})`, "info");
       let result: InsertResult;
       try {
         result = await this.tracedText(text, { ...textOptions, source_id: sourceId, replace_source: true }, same);

@@ -454,16 +454,17 @@ _INSERT_LISTS = (*_INSERT_RECORDS, "warnings")
 _SOURCE_DIFF_LISTS = ("kept", "added", "retired")
 
 
-def _first_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the first warning of each code, then the earliest others, up to one page, in their order.
+def _first_warnings(warnings: list[dict[str, Any]], always: str | None = None) -> list[dict[str, Any]]:
+    """Keep every warning with code always and the first of each other code, then the earliest others, in order.
 
     @param warnings (list[dict[str, Any]]): the insert result's warnings.
-    @return (list[dict[str, Any]]): at most DEFAULT_PAGE_LIMIT warnings, or one per code when there are more codes.
+    @param always (str | None): the code whose warnings are never cut.
+    @return (list[dict[str, Any]]): at most DEFAULT_PAGE_LIMIT warnings, or more when the kept ones are more.
     """
     keep: set[int] = set()
     codes: set[Any] = set()
     for index, warning in enumerate(warnings):
-        if warning["code"] not in codes:
+        if warning["code"] not in codes or warning["code"] == always:
             codes.add(warning["code"])
             keep.add(index)
     for index in range(len(warnings)):
@@ -471,6 +472,18 @@ def _first_warnings(warnings: list[dict[str, Any]]) -> list[dict[str, Any]]:
             break
         keep.add(index)
     return [warning for index, warning in enumerate(warnings) if index in keep]
+
+
+def _cut_diff(diff: dict[str, Any]) -> dict[str, int]:
+    """Cut each list of a source diff to one page.
+
+    @param diff (dict[str, Any]): the source diff as JSON, cut in place.
+    @return (dict[str, int]): the full length of each list.
+    """
+    counts = {key: len(diff[key]) for key in _SOURCE_DIFF_LISTS}
+    for key in _SOURCE_DIFF_LISTS:
+        diff[key] = diff[key][:DEFAULT_PAGE_LIMIT]
+    return counts
 
 
 def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str, Any]:
@@ -488,12 +501,36 @@ def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str,
         data[key] = [record["id"] for record in data[key][:DEFAULT_PAGE_LIMIT]]
     data["warnings"] = _first_warnings(data["warnings"])
     truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
-    diff = data["source_diff"]
-    if diff is not None:
-        counts["source_diff"] = {key: len(diff[key]) for key in _SOURCE_DIFF_LISTS}
+    if data["source_diff"] is not None:
+        counts["source_diff"] = _cut_diff(data["source_diff"])
         truncated = truncated or any(count > DEFAULT_PAGE_LIMIT for count in counts["source_diff"].values())
-        for key in _SOURCE_DIFF_LISTS:
-            diff[key] = diff[key][:DEFAULT_PAGE_LIMIT]
+    return {**data, "counts": counts, "truncated": truncated}
+
+
+def bounded_sync(data: dict[str, Any], full_result: bool = False) -> dict[str, Any]:
+    """Bound a sync result: each insert result as bounded_insert does, each source diff, and the warnings.
+
+    @param data (dict[str, Any]): the sync result as JSON.
+    @param full_result (bool): return the result as is.
+    @return (dict[str, Any]): the sync result with each source's insert result bounded, the first DEFAULT_PAGE_LIMIT
+        ids of each source diff list with counts, every source_failed warning and the first others (one per code),
+        the count of every warning, and truncated true when any list was cut.
+    """
+    if full_result:
+        return data
+    truncated = False
+    for source in data["sources"]:
+        if source["result"] is not None:
+            source["result"] = bounded_insert(source["result"])
+            truncated = truncated or source["result"]["truncated"]
+        if source["source_diff"] is not None:
+            source["counts"] = {"source_diff": _cut_diff(source["source_diff"])}
+            truncated = truncated or any(
+                count > DEFAULT_PAGE_LIMIT for count in source["counts"]["source_diff"].values()
+            )
+    counts = {"warnings": len(data["warnings"])}
+    data["warnings"] = _first_warnings(data["warnings"], "source_failed")
+    truncated = truncated or len(data["warnings"]) < counts["warnings"]
     return {**data, "counts": counts, "truncated": truncated}
 
 
@@ -654,7 +691,8 @@ async def sync_folder(
     chunking markdown splits each changed file on headings, as insert_text does. force extracts every file again.
     Returns each source's status (added, updated, unchanged, removed) with its insert result or source diff, and every
     warning, with a source_skipped warning per file that could not be read as text. Each insert result is cut as
-    insert_text's is; full_result returns every full record.
+    insert_text's is, each source diff and the warnings are cut the same way and counted in counts, and truncated is
+    set when any list was cut; full_result returns every full record.
     """
     folder = Path(code_roots([directory], "sync_folder")[0])
     if not folder.is_dir():
@@ -669,11 +707,7 @@ async def sync_folder(
         "force": force,
     }
     result = await sync_files(g, folder, scan, scan.found.keys(), inside=os.path.realpath(os.getcwd()), **options)
-    data = to_jsonable(surfaced(result))
-    for source in data["sources"]:
-        if source["result"] is not None:
-            source["result"] = bounded_insert(source["result"], full_result)
-    return data
+    return bounded_sync(to_jsonable(surfaced(result)), full_result)
 
 
 async def code_impact(

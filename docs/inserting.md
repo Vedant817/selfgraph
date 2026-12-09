@@ -128,6 +128,8 @@ Each source gets one status:
   `source_diff`. A `removed` entry has a `source_diff` whose `retired` lists the
   retired relations, and no `source_version`.
 - `warnings` collects the warnings of every source, each with its `source_id`.
+- Each source that is extracted logs `syncing SOURCE_ID (N/M)` at INFO on the
+  `selfgraph` logger first, where `M` counts the sources given text.
 - A removed source is retired the way [`replace_source`](#replacing-a-source)
   retires an old version, as if the new text said nothing: relations only it
   stated get `invalidated_at` and, as `invalidated_by`, the source's last
