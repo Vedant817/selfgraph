@@ -369,7 +369,8 @@ class Entities(Resource):
         """Delete an entity, its relations, and any decision trace that references it.
 
         @param id (str): the entity id.
-        @return (DeleteResult): counts of entities, relation versions, and decisions removed.
+        @return (DeleteResult): counts of entities, relation versions, and decisions removed, with a certified_deleted
+            warning for each certified relation removed.
         """
         await self._c._ensure_ready()
         return DeleteResult(**await self._c._write(_ops.delete_entity, id, self._c._caps()))
@@ -380,7 +381,8 @@ class Entities(Resource):
         Ids that are not stored are skipped, so the counts say what was removed.
 
         @param ids (list[str]): the entity ids.
-        @return (DeleteResult): counts of entities, relation versions, and decisions removed, summed over the batch.
+        @return (DeleteResult): counts of entities, relation versions, and decisions removed, summed over the batch,
+            with a certified_deleted warning for each certified relation removed.
         """
         _ops._require_list("ids", ids)
         eids = [_ids.canonical_entity_id(eid) for eid in ids]

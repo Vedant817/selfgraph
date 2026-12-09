@@ -228,7 +228,8 @@ result full of `dropped_off_schema` warnings.
 | `entity_merged` | Entity resolution folded an entity into another. See [Entity resolution](resolution.md). |
 | `merge_self_loop` | A merge would have joined both ends of a relation, so the relation was dropped. Unmerging restores it. |
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
-| `certified_dropped` | A write changed a certified relation, so its new revision is not certified. |
+| `certified_dropped` | A write, an insert or `relations.update`, changed a certified relation, so its new revision is not certified. |
+| `certified_deleted` | A relation or entity delete removed a certified relation. Returned in the delete result. |
 | `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, so it was retired. |
 | `placeholder_created` | With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored for it. See [References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted). |
 

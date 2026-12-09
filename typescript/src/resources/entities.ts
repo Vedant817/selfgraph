@@ -304,7 +304,7 @@ export class Entities extends Resource {
    * Delete an entity, its relations and preferences, and any decision trace that references it.
    *
    * @param id (string): the entity id.
-   * @return (DeleteResult): counts of what was removed.
+   * @return (DeleteResult): counts of what was removed, with a certified_deleted warning for each certified relation removed.
    */
   async delete(id: string): Promise<DeleteResult> {
     return this.graph.write((tx, ns) => ops.deleteEntity(tx, ns, id, this.graph.caps()));
@@ -316,7 +316,7 @@ export class Entities extends Resource {
    * Ids that are not stored are skipped, so the counts say what was removed.
    *
    * @param ids (readonly string[]): the entity ids.
-   * @return (DeleteResult): counts of what was removed, summed over the batch.
+   * @return (DeleteResult): counts of what was removed, summed over the batch, with a certified_deleted warning for each certified relation removed.
    */
   async deleteMany(ids: readonly string[]): Promise<DeleteResult> {
     requireList("ids", ids);

@@ -592,6 +592,33 @@ def test_a_write_that_changes_a_certified_relation_warns_it_dropped_the_mark():
     assert run(g.relations.get(rel.id)).certified_at is None
 
 
+def test_an_update_or_delete_of_a_certified_relation_warns_the_mark_is_gone():
+    g = employment_graph("cert-gone", contradiction="supersede")
+    acme = run(g.insert.facts({"relations": [works_at("acme", 2020)]})).relations[0]
+    run(g.relations.certify(acme.id, by="hr"))
+    globex = run(g.insert.facts({"relations": [works_at("globex", 2022)]})).relations[0]
+    updated = run(
+        g.relations.update_many(
+            [{"id": acme.id, "set_properties": {"role": "cto"}}, {"id": globex.id, "set_properties": {"role": "eng"}}]
+        )
+    )
+    assert [[w.code for w in rel.warnings] for rel in updated] == [["certified_dropped"], []]
+    assert not updated[0].is_current
+    run(g.relations.certify(globex.id, by="hr"))
+    deleted = run(g.relations.delete(globex.id))
+    assert [(w.code, w.message) for w in deleted.warnings] == [
+        ("certified_deleted", f"relation {globex.id} was certified, but this delete removed it")
+    ]
+    assert deleted.restored_relations == 1
+    run(g.relations.certify(acme.id, by="hr"))
+    assert [w.code for w in run(g.relations.update(acme.id, set_properties={"role": "ceo"})).warnings] == [
+        "certified_dropped"
+    ]
+    run(g.relations.certify(acme.id, by="hr"))
+    assert [w.code for w in run(g.entities.delete("company:acme")).warnings] == ["certified_deleted"]
+    assert run(g.entities.delete("company:globex")).warnings == []
+
+
 def test_replace_source_ignores_support_from_a_replaced_version_of_another_source():
     g = fresh_graph("replace-two", extractor=LineExtractor())
     rid = run(g.insert.text("ann WORKS_AT acme", source_id="hr", event_time=utc(2024))).relations[0].id

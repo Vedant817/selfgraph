@@ -1999,14 +1999,14 @@ async def _repoint_steps(runner: Any, ns: str, tids: Iterable[str], moved: Mappi
 
 async def delete_entity(
     runner: Any, ns: str, eid: str, caps: Mapping[str, RelationCap] | None = None
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Delete an entity and everything attached to it, including the merge records it survived or was absorbed in.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param eid (str): entity id.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
-    @return (dict[str, int]): counts of what was removed and restored.
+    @return (dict[str, Any]): counts of what was removed and restored, and a warning per certified relation removed.
     """
     eid = _ids.canonical_entity_id(eid)
     counts = await delete_entities(runner, ns, [eid], caps)
@@ -2119,7 +2119,7 @@ async def bury(
 
 async def delete_entities(
     runner: Any, ns: str, eids: list[str], caps: Mapping[str, RelationCap] | None = None, cause: str = "delete"
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Delete many entities and everything attached to them, reading and deleting in batches.
 
     The result matches deleting them one by one: their relations with every version and the relations' evidence,
@@ -2137,9 +2137,9 @@ async def delete_entities(
     @param eids (list[str]): canonical entity ids.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param cause (str): what the tombstones record as the cause, "delete" or "prune".
-    @return (dict[str, int]): counts of what was removed and restored.
+    @return (dict[str, Any]): counts of what was removed and restored, and a warning per certified relation removed.
     """
-    counts = dict(_NO_DELETES)
+    counts: dict[str, Any] = dict(_NO_DELETES)
     stored = await _nodes_by_id(runner, ns, L_ENTITY, _dedup_list(eids))
     eids = list(stored)
     if not eids:
@@ -2215,6 +2215,7 @@ async def delete_entities(
     newest: dict[str, dict] = {}
     for edge in versions:
         _keep_newest(newest, edge)
+    counts["warnings"] = _certified_deleted(newest.values())
     at = now()
     await bury(runner, ns, cause, stored.values(), newest.values(), at)
     counts["restored_relations"] = await resettle_endpoints(runner, ns, newest.values(), caps, at)
@@ -2223,7 +2224,7 @@ async def delete_entities(
 
 async def delete_relations(
     runner: Any, ns: str, rids: list[str], caps: Mapping[str, RelationCap] | None = None, cause: str = "delete"
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Delete many relations with every version, skipping ids that are not stored, reading and deleting in batches.
 
     The result matches deleting them one by one, except that the max_count endpoints are settled once after every
@@ -2235,9 +2236,9 @@ async def delete_relations(
     @param rids (list[str]): relation ids.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param cause (str): what the tombstones record as the cause, "delete" or "prune".
-    @return (dict[str, int]): counts of what was removed and restored.
+    @return (dict[str, Any]): counts of what was removed and restored, and a warning per certified relation removed.
     """
-    counts = dict(_NO_DELETES)
+    counts: dict[str, Any] = dict(_NO_DELETES)
     versions = await _relation_versions(runner, ns, _dedup_list(rids))
     if not versions:
         return counts
@@ -2253,6 +2254,7 @@ async def delete_relations(
             counts["deleted_relation_versions"] += await delete_from(ns, batch, sources)
     await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", found)
     newest = [max(versions[rid], key=_revision) for rid in found]
+    counts["warnings"] = _certified_deleted(newest)
     at = now()
     await bury(runner, ns, cause, [], newest, at)
     counts["restored_relations"] = await resettle_endpoints(runner, ns, newest, caps, at)
@@ -3679,8 +3681,7 @@ async def upsert_relations(
                         "is_current": False,
                     }
                 if prev.is_current and prev.certified_at is not None and warnings is not None:
-                    message = f"relation {rid} was certified, but this write changed it, so its new revision is not"
-                    warnings.append(InsertWarning(code="certified_dropped", message=message))
+                    warnings.append(_certified_dropped(rid))
                 props = encode_relation_props(
                     ns=ns,
                     id=rid,
@@ -3916,9 +3917,10 @@ async def update_relations(
 ) -> list[Relation]:
     """Create a new version of many relations, settling their max_count endpoints again under supersede.
 
-    The mark belongs to the version: a later revision starts uncertified, and the superseded version keeps its open
-    certification, ended at the update in the same write that retires it. Every relation is read and every change
-    checked before anything is written, and the retired and new versions go out together, a batch per statement.
+    The mark belongs to the version: a later revision starts uncertified, with a certified_dropped warning on it, and
+    the superseded version keeps its open certification, ended at the update in the same write that retires it. Every
+    relation is read and every change checked before anything is written, and the retired and new versions go out
+    together, a batch per statement.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -3977,6 +3979,7 @@ async def update_relations(
     rows: list[tuple[str, str, str, dict]] = []
     written: list[tuple[Relation, dict, datetime | None]] = []
     results: dict[str, Relation] = {}
+    dropped: list[str] = []
     for rid, props, (_, _, when, _) in zip(rids, merged, changes, strict=True):
         current = currents[rid]
         new_event_time = when if when is not None else current.event_time
@@ -4004,6 +4007,8 @@ async def update_relations(
         ends = (current.type, current.from_entity, current.to_entity)
         if current.is_current:
             rows.append((*ends, {**stored[rid]["props"], **_certifications(current, created_at), "is_current": False}))
+            if current.certified_at is not None:
+                dropped.append(rid)
         rows.append((*ends, version))
         written.append((current, version, new_event_time))
     if rows:
@@ -4035,6 +4040,8 @@ async def update_relations(
     if settled:
         newest = await _reads(runner, *(partial(_newest_relation, runner, ns, rid) for rid in rids))
         results.update(zip(rids, newest, strict=True))
+    for rid in dropped:
+        results[rid].warnings.append(_certified_dropped(rid))
     return [results[rid] for rid in rids]
 
 
@@ -4388,20 +4395,43 @@ async def preferences_as_of(runner: Any, ns: str, as_of: AsOf) -> list[Preferenc
 
 async def delete_relation(
     runner: Any, ns: str, rid: str, caps: Mapping[str, RelationCap] | None = None
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Delete a relation and all of its versions, then settle its max_count endpoints again (see resettle_endpoints).
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param rid (str): relation id.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
-    @return (dict[str, int]): counts of what was removed and restored.
+    @return (dict[str, Any]): counts of what was removed and restored, and a warning per certified relation removed.
     """
     _ids._require_str("relation id", rid)
     counts = await delete_relations(runner, ns, [rid], caps)
     if not counts["deleted_relation_versions"]:
         raise NotFoundError("Relation", rid, namespace=ns)
     return counts
+
+
+def _certified_dropped(rid: str) -> InsertWarning:
+    """Warn that a write changed a certified relation, so its new revision is not certified.
+
+    @param rid (str): the relation id.
+    @return (InsertWarning): the certified_dropped warning.
+    """
+    message = f"relation {rid} was certified, but this write changed it, so its new revision is not"
+    return InsertWarning(code="certified_dropped", message=message)
+
+
+def _certified_deleted(edges: Iterable[dict]) -> list[InsertWarning]:
+    """Warn about each deleted relation whose current version was certified, in id order.
+
+    @param edges (Iterable[dict]): the newest edge row of each deleted relation.
+    @return (list[InsertWarning]): one certified_deleted warning per certified relation.
+    """
+    rids = sorted(e["props"]["id"] for e in edges if e["props"]["is_current"] and e["props"].get("certified_at"))
+    return [
+        InsertWarning(code="certified_deleted", message=f"relation {rid} was certified, but this delete removed it")
+        for rid in rids
+    ]
 
 
 def _certifications(rel: Relation, at: datetime, by: str | None = None) -> dict:

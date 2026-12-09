@@ -51,7 +51,10 @@ returned as well as logged. For example, creating a relation with endpoints
 reversed against its schema returns `endpoint_type_violation` warnings.
 Warnings describe that write call, are not stored on the resource, and are empty
 when a resource is read back. Batched writes return the call's warnings on each
-returned resource. Existing resource names and fields remain available.
+returned resource, except `certified_dropped`, which a relation update returns
+only on the relation whose certification it dropped. A relation or entity delete
+that removes a [certified](trust.md#certification) relation warns
+`certified_deleted`. Existing resource names and fields remain available.
 
 ## Entities
 
