@@ -217,7 +217,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
     return null;
   }
 
-  /** Create the id and namespace uniqueness constraints on every graph-schema label unless they exist, retrying lost races. */
+  /** Create the uniqueness constraints unless they exist, retrying lost races, then backfill edge keys; a busy store skips both. */
   async initialize(): Promise<void> {
     this.requireOpen();
     this.memgraph = false;
@@ -262,6 +262,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
         }
       }
     }
+    await this.backfillEdgeKeys();
   }
 
   /**

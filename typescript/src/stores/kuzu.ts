@@ -60,7 +60,12 @@ const SCHEMA = [
   "CREATE REL TABLE IF NOT EXISTS R(FROM N TO N, sid STRING, ns STRING, etype STRING, " +
     "is_current BOOLEAN, revision INT64, doc STRING)",
   "CREATE NODE TABLE IF NOT EXISTS K(pk STRING, ns STRING, key STRING, eid STRING, PRIMARY KEY(pk))",
+  "CREATE NODE TABLE IF NOT EXISTS E(pk STRING, src STRING, PRIMARY KEY(pk))",
 ];
+const EDGE_KEYS_DONE = "";
+const BACKFILL_EDGE_KEYS =
+  "MATCH (a:N)-[r:R]->(:N) WHERE r.sid IS NOT NULL AND r.ns IS NOT NULL " +
+  "WITH DISTINCT concat(r.ns, $sep, r.sid) AS k, a.pk AS src MERGE (e:E {pk: k}) ON CREATE SET e.src = src";
 const SEEK_BATCH = 256;
 
 interface KuzuQueryResult {
@@ -326,7 +331,8 @@ function readable(rows: CypherRow[]): NodeRow[] {
 
 const jv = (value: unknown): string => pyJsonDumps(value, { ensureAscii: false, default: pyStr });
 
-const BY_SID = "MATCH (a:N)-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid";
+const BY_SID = "MATCH (a:N {pk:$src})-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid";
+const MERGE_EDGE_KEY = " WITH a, row, row.k AS k MERGE (e:E {pk: k}) SET e.src = a.pk";
 const UPSERT_NODES =
   "UNWIND $rows AS row WITH row, row.pk AS k MERGE (n:N {pk: k}) " +
   "SET n.id = row.id, n.ns = $ns, n.label = $label, n.doc = row.doc";
@@ -346,7 +352,14 @@ const MERGE_EDGES =
 const CREATE_EDGES =
   "CREATE (a)-[r:R {sid: CAST(row.sid AS STRING), ns: $ns, etype: row.et, is_current: CAST(row.isc AS BOOL), " +
   "revision: CAST(row.rev AS INT64), doc: row.doc}]->(b)";
-const WRITES = new Set([UPSERT_NODES, UPSERT_NEW_NODES, MERGE_KEYS, EDGE_ROWS + MERGE_EDGES, EDGE_ROWS + CREATE_EDGES]);
+const WRITES = new Set([
+  UPSERT_NODES,
+  UPSERT_NEW_NODES,
+  MERGE_KEYS,
+  EDGE_ROWS + MERGE_EDGES + MERGE_EDGE_KEY,
+  EDGE_ROWS + CREATE_EDGES + MERGE_EDGE_KEY,
+  EDGE_ROWS + CREATE_EDGES,
+]);
 const BOTH_WAYS = ["(x:N {pk:$pk})-[r:R]->(o:N)", "(o:N)-[r:R]->(x:N {pk:$pk})"];
 
 function intLiteral(n: number): number {
@@ -745,6 +758,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     await this.conn.get();
     if (DATABASE_OPTIONS.get(this.cacheKey)?.read_only) return;
     for (const stmt of SCHEMA) await this._run(stmt);
+    await this.backfillEdgeKeys();
     if (toCount((await this._run("MATCH (k:K) RETURN count(*) AS n")).rows)) return;
     let after = "";
     for (;;) {
@@ -759,6 +773,13 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         await this.mergeKeys(ns, readable(page.rows.filter((r) => r.ns === ns)));
       }
     }
+  }
+
+  /** Write the missing edge keys of edges stored before the key table once, then a marker so later opens skip it. */
+  private async backfillEdgeKeys(): Promise<void> {
+    if ((await this._run("MATCH (e:E {pk:$pk}) RETURN e.pk AS pk", { pk: EDGE_KEYS_DONE })).rows.length) return;
+    await this._run(BACKFILL_EDGE_KEYS, { sep: "\x00" });
+    await this._run("MERGE (e:E {pk:$pk}) SET e.src = $pk", { pk: EDGE_KEYS_DONE });
   }
 
   /**
@@ -977,6 +998,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         f: pk(ns, fromId),
         t: pk(ns, toId),
         sid: props.id ?? null,
+        k: (props.id ?? null) === null ? null : pk(ns, String(props.id)),
         et: type,
         isc: props.is_current ?? null,
         rev: props.revision ?? null,
@@ -985,7 +1007,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       return [[row.sid === null, row.rev === null, row.isc === null], row] as const;
     });
     for (const [[noSid, noRev], batch] of writeBatches(keyed)) {
-      const write = noSid || noRev ? CREATE_EDGES : MERGE_EDGES;
+      const write = (noSid || noRev ? CREATE_EDGES : MERGE_EDGES) + (noSid ? "" : MERGE_EDGE_KEY);
       await this._run(EDGE_ROWS + write, { rows: batch, ns, fl: fromLabel, tl: toLabel });
     }
   }
@@ -1154,7 +1176,16 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
 
   async deleteNodes(ns: string, label: string, ids: readonly string[]): Promise<void> {
     if (!ids.length) return;
-    await this._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", { pks: ids.map((id) => pk(ns, id)) });
+    const pks = ids.map((id) => pk(ns, id));
+    const edges = await this._run(
+      "MATCH (n:N)-[r:R]-(:N) WHERE n.pk IN $pks AND r.sid IS NOT NULL RETURN DISTINCT r.sid AS sid",
+      { pks },
+    );
+    await this._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", { pks });
+    await this.dropEdgeKeys(
+      ns,
+      edges.rows.map((r) => r.sid as string),
+    );
     if (label === L_ENTITY) await this.dropKeys(ns, ids);
   }
 
@@ -1185,7 +1216,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     requireKeys(props);
     const sid = props.id ?? null;
     const rev = props.revision ?? null;
-    const params = {
+    const params: Props = {
       f: pk(ns, fromId),
       t: pk(ns, toId),
       sid,
@@ -1195,27 +1226,48 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       rev,
       doc: jv(props),
     };
-    const write =
+    let write =
       sid !== null && rev !== null
         ? "MERGE (a)-[r:R {sid:$sid, ns:$ns, revision:$rev}]->(b) SET r.etype=$et, r.is_current=$isc, r.doc=$doc"
         : "CREATE (a)-[r:R {sid:$sid, ns:$ns, etype:$et, is_current:$isc, revision:$rev, doc:$doc}]->(b)";
+    if (sid !== null) {
+      write += " WITH a MERGE (e:E {pk:$k}) SET e.src = a.pk";
+      params.k = pk(ns, String(sid));
+    }
     await this._run(`MATCH (a:N {pk:$f}), (b:N {pk:$t}) ${write}`, params);
     return true;
   }
 
+  /**
+   * Read an edge id's source node from the edge key table, so a by-id statement expands only that node.
+   *
+   * @param ns (string): namespace.
+   * @param id (string): edge id.
+   * @return (Promise<Props | null>): the parameters of a BY_SID statement, or null when no edge has that id.
+   */
+  private async bySid(ns: string, id: string): Promise<Props | null> {
+    const res = await this._run("MATCH (e:E {pk:$pk}) RETURN e.src AS src", { pk: pk(ns, id) });
+    const row = res.rows[0];
+    return row ? { ns, sid: id, src: row.src } : null;
+  }
+
   async getCurrentEdge(ns: string, id: string): Promise<EdgeRow | null> {
+    const params = await this.bySid(ns, id);
+    if (params === null) return null;
     const res = await this._run(
       `${BY_SID} AND r.is_current = true RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et`,
-      { ns, sid: id },
+      params,
     );
     const row = res.rows[0];
     return row ? edgeRow(row) : null;
   }
 
   async listEdgeVersions(ns: string, id: string): Promise<EdgeRow[]> {
+    const params = await this.bySid(ns, id);
+    if (params === null) return [];
     const res = await this._run(
       `${BY_SID} RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et, r.revision AS rev ORDER BY rev`,
-      { ns, sid: id },
+      params,
     );
     return res.rows.map(edgeRow);
   }
@@ -1260,9 +1312,10 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   async updateCurrentEdge(ns: string, id: string, props: Props): Promise<void> {
     requireKeys(props);
     const merged = await mergedCurrentEdge(this, ns, id, props);
-    if (merged === null) return;
+    const params = await this.bySid(ns, id);
+    if (merged === null || params === null) return;
     const assignments = ["r.doc = $doc"];
-    const params: Props = { ns, sid: id, doc: jv(merged) };
+    params.doc = jv(merged);
     for (const field of ["is_current", "revision"]) {
       if (Object.hasOwn(props, field)) {
         assignments.push(`r.${field} = $${field}`);
@@ -1272,14 +1325,12 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     await this._run(`${BY_SID} AND r.is_current = true SET ${assignments.join(", ")}`, params);
   }
 
-  private async countEdges(ns: string, id: string): Promise<number> {
-    const res = await this._run(`${BY_SID} RETURN count(*) AS n`, { ns, sid: id });
-    return toCount(res.rows);
-  }
-
   async deleteEdges(ns: string, id: string): Promise<number> {
-    const n = await this.countEdges(ns, id);
-    if (n) await this._run(`${BY_SID} DELETE r`, { ns, sid: id });
+    const params = await this.bySid(ns, id);
+    if (params === null) return 0;
+    const n = toCount((await this._run(`${BY_SID} RETURN count(*) AS n`, params)).rows);
+    if (n) await this._run(`${BY_SID} DELETE r`, params);
+    await this._run("MATCH (e:E {pk:$pk}) DELETE e", { pk: pk(ns, id) });
     return n;
   }
 
@@ -1375,9 +1426,28 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     return docs(res.rows);
   }
 
+  /**
+   * Delete the edge keys of deleted edges.
+   *
+   * @param ns (string): namespace.
+   * @param sids (readonly string[]): the deleted edge ids.
+   */
+  private async dropEdgeKeys(ns: string, sids: readonly string[]): Promise<void> {
+    const pks = [...new Set(sids)].sort(comparePy).map((sid) => pk(ns, sid));
+    if (pks.length) await this._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", { pks });
+  }
+
   async deleteEdgesTouchingByType(ns: string, _label: string, id: string, type: string): Promise<void> {
+    const params = { pk: pk(ns, id), ns, et: type };
+    const sids: string[] = [];
     for (const pattern of BOTH_WAYS) {
-      await this._run(`MATCH ${pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r`, { pk: pk(ns, id), ns, et: type });
+      const res = await this._run(
+        `MATCH ${pattern} WHERE r.ns = $ns AND r.etype = $et AND r.sid IS NOT NULL RETURN DISTINCT r.sid AS sid`,
+        params,
+      );
+      sids.push(...res.rows.map((r) => r.sid as string));
+      await this._run(`MATCH ${pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r`, params);
     }
+    await this.dropEdgeKeys(ns, sids);
   }
 }

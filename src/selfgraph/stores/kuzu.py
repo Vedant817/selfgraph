@@ -43,6 +43,12 @@ _SCHEMA = (
     "CREATE REL TABLE IF NOT EXISTS R(FROM N TO N, sid STRING, ns STRING, etype STRING, "
     "is_current BOOLEAN, revision INT64, doc STRING)",
     "CREATE NODE TABLE IF NOT EXISTS K(pk STRING, ns STRING, key STRING, eid STRING, PRIMARY KEY(pk))",
+    "CREATE NODE TABLE IF NOT EXISTS E(pk STRING, src STRING, PRIMARY KEY(pk))",
+)
+_EDGE_KEYS_DONE = ""
+_BACKFILL_EDGE_KEYS = (
+    "MATCH (a:N)-[r:R]->(:N) WHERE r.sid IS NOT NULL AND r.ns IS NOT NULL "
+    "WITH DISTINCT concat(r.ns, $sep, r.sid) AS k, a.pk AS src MERGE (e:E {pk: k}) ON CREATE SET e.src = src"
 )
 _SEEK_BATCH = 256
 _DATABASES: dict[object, Any] = {}
@@ -327,7 +333,8 @@ def _jv(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-_BY_SID = "MATCH (a:N)-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid"
+_BY_SID = "MATCH (a:N {pk:$src})-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid"
+_MERGE_EDGE_KEY = " WITH a, row, row.k AS k MERGE (e:E {pk: k}) SET e.src = a.pk"
 _UPSERT_NODES = (
     "UNWIND $rows AS row WITH row, row.pk AS k MERGE (n:N {pk: k}) "
     "SET n.id = row.id, n.ns = $ns, n.label = $label, n.doc = row.doc"
@@ -392,7 +399,14 @@ def _where_doc_any_of(ns: str, any_of: dict | None, where: list[str], params: di
             params[f"in{i}"] = [_jv(v) for v in values]
 
 
-_WRITES = (_UPSERT_NODES, _UPSERT_NEW_NODES, _MERGE_KEYS, _EDGE_ROWS + _MERGE_EDGES, _EDGE_ROWS + _CREATE_EDGES)
+_WRITES = (
+    _UPSERT_NODES,
+    _UPSERT_NEW_NODES,
+    _MERGE_KEYS,
+    _EDGE_ROWS + _MERGE_EDGES + _MERGE_EDGE_KEY,
+    _EDGE_ROWS + _CREATE_EDGES + _MERGE_EDGE_KEY,
+    _EDGE_ROWS + _CREATE_EDGES,
+)
 
 
 _SCHEME_STORES = {
@@ -739,6 +753,7 @@ class KuzuStore(AutoCommitStore):
             return
         for stmt in _SCHEMA:
             await self._run(stmt)
+        await self._backfill_edge_keys()
         if count_of((await self._run("MATCH (k:K) RETURN count(*) AS n")).rows):
             return
         after = ""
@@ -753,6 +768,16 @@ class KuzuStore(AutoCommitStore):
             after = page.rows[-1]["pk"]
             for ns in sorted({r["ns"] for r in page.rows}):
                 await self._merge_keys(ns, _readable(r for r in page.rows if r["ns"] == ns))
+
+    async def _backfill_edge_keys(self) -> None:
+        """Write the missing edge keys of edges stored before the key table once, then a marker so later opens skip it.
+
+        @return (None): nothing.
+        """
+        if (await self._run("MATCH (e:E {pk:$pk}) RETURN e.pk AS pk", {"pk": _EDGE_KEYS_DONE})).rows:
+            return
+        await self._run(_BACKFILL_EDGE_KEYS, {"sep": "\x00"})
+        await self._run("MERGE (e:E {pk:$pk}) SET e.src = $pk", {"pk": _EDGE_KEYS_DONE})
 
     async def _merge_keys(self, ns: str, rows: list[tuple[str, dict]]) -> None:
         """Write the key rows of some entities, one per entity and match key, so a rewrite merges in place.
@@ -945,6 +970,7 @@ class KuzuStore(AutoCommitStore):
                 "f": _pk(ns, from_id),
                 "t": _pk(ns, to_id),
                 "sid": props.get("id"),
+                "k": None if props.get("id") is None else _pk(ns, props["id"]),
                 "et": type,
                 "isc": props.get("is_current"),
                 "rev": props.get("revision"),
@@ -954,7 +980,7 @@ class KuzuStore(AutoCommitStore):
         ]
         keyed = (((r["sid"] is None, r["rev"] is None, r["isc"] is None), r) for r in edge_rows)
         for (no_sid, no_rev, _), batch in write_batches(keyed):
-            write = _CREATE_EDGES if no_sid or no_rev else _MERGE_EDGES
+            write = (_CREATE_EDGES if no_sid or no_rev else _MERGE_EDGES) + ("" if no_sid else _MERGE_EDGE_KEY)
             await self._run(_EDGE_ROWS + write, {"rows": batch, "ns": ns, "fl": from_label, "tl": to_label})
 
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
@@ -1114,9 +1140,32 @@ class KuzuStore(AutoCommitStore):
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self.delete_nodes(ns, label, [id])
 
+    async def _detach_delete(self, ns: str, pks: list[str]) -> None:
+        """Detach-delete nodes by primary key, then the edge keys of the edges they touched.
+
+        @param ns (str): namespace.
+        @param pks (list[str]): the node primary keys.
+        @return (None): nothing.
+        """
+        edges = await self._run(
+            "MATCH (n:N)-[r:R]-(:N) WHERE n.pk IN $pks AND r.sid IS NOT NULL RETURN DISTINCT r.sid AS sid", {"pks": pks}
+        )
+        await self._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", {"pks": pks})
+        await self._drop_edge_keys(ns, {r["sid"] for r in edges.rows})
+
+    async def _drop_edge_keys(self, ns: str, sids: set[str]) -> None:
+        """Delete the edge keys of deleted edges.
+
+        @param ns (str): namespace.
+        @param sids (set[str]): the deleted edge ids.
+        @return (None): nothing.
+        """
+        if sids:
+            await self._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", {"pks": [_pk(ns, sid) for sid in sorted(sids)]})
+
     async def delete_nodes(self, ns: str, label: str, ids: list[str]) -> None:
         if ids:
-            await self._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", {"pks": [_pk(ns, i) for i in ids]})
+            await self._detach_delete(ns, [_pk(ns, i) for i in ids])
             if label == L_ENTITY:
                 await self._drop_keys(ns, ids)
 
@@ -1127,7 +1176,7 @@ class KuzuStore(AutoCommitStore):
         res = await self._run(f"MATCH (n:N) WHERE {' AND '.join(where)} RETURN n.pk AS pk, n.id AS id", params)
         pks = [r["pk"] for r in res.rows]
         if pks:
-            await self._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", {"pks": pks})
+            await self._detach_delete(ns, pks)
             if label == L_ENTITY:
                 await self._drop_keys(ns, [r["id"] for r in res.rows])
         return len(pks)
@@ -1140,19 +1189,35 @@ class KuzuStore(AutoCommitStore):
         await self.create_edges(ns, from_label, to_label, [(type, from_id, to_id, props)])
         return True
 
+    async def _by_sid(self, ns: str, id: str) -> dict | None:
+        """Read an edge id's source node from the edge key table, so a by-id statement expands only that node.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @return (dict | None): the parameters of a _BY_SID statement, or None when no edge has that id.
+        """
+        res = await self._run("MATCH (e:E {pk:$pk}) RETURN e.src AS src", {"pk": _pk(ns, id)})
+        return {"ns": ns, "sid": id, "src": res.rows[0]["src"]} if res.rows else None
+
     async def get_current_edge(self, ns: str, id: str) -> dict | None:
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return None
         res = await self._run(
             f"{_BY_SID} AND r.is_current = true "
             f"RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et",
-            {"ns": ns, "sid": id},
+            params,
         )
         return edge_row(res.rows[0]) if res.rows else None
 
     async def list_edge_versions(self, ns: str, id: str) -> list[dict]:
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return []
         res = await self._run(
             f"{_BY_SID} RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, "
             "a.id AS fa, b.id AS tb, r.etype AS et, r.revision AS rev ORDER BY rev",
-            {"ns": ns, "sid": id},
+            params,
         )
         return [edge_row(r) for r in res.rows]
 
@@ -1189,10 +1254,11 @@ class KuzuStore(AutoCommitStore):
     async def update_current_edge(self, ns: str, id: str, props: dict) -> None:
         require_keys(props)
         merged = await merged_current_edge(self, ns, id, props)
-        if merged is None:
+        params = await self._by_sid(ns, id)
+        if merged is None or params is None:
             return
         assignments = ["r.doc = $doc"]
-        params: dict[str, Any] = {"ns": ns, "sid": id, "doc": _jv(merged)}
+        params["doc"] = _jv(merged)
         for field in ("is_current", "revision"):
             if field in props:
                 assignments.append(f"r.{field} = ${field}")
@@ -1200,13 +1266,20 @@ class KuzuStore(AutoCommitStore):
         await self._run(f"{_BY_SID} AND r.is_current = true SET {', '.join(assignments)}", params)
 
     async def count_edges(self, ns: str, id: str) -> int:
-        res = await self._run(f"{_BY_SID} RETURN count(*) AS n", {"ns": ns, "sid": id})
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return 0
+        res = await self._run(f"{_BY_SID} RETURN count(*) AS n", params)
         return count_of(res.rows)
 
     async def delete_edges(self, ns: str, id: str) -> int:
-        n = await self.count_edges(ns, id)
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return 0
+        n = count_of((await self._run(f"{_BY_SID} RETURN count(*) AS n", params)).rows)
         if n:
-            await self._run(f"{_BY_SID} DELETE r", {"ns": ns, "sid": id})
+            await self._run(f"{_BY_SID} DELETE r", params)
+        await self._run("MATCH (e:E {pk:$pk}) DELETE e", {"pk": _pk(ns, id)})
         return n
 
     async def match_edges(
@@ -1313,8 +1386,14 @@ class KuzuStore(AutoCommitStore):
         return docs(res.rows)
 
     async def delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None:
+        params = {"pk": _pk(ns, id), "ns": ns, "et": type}
+        sids: set[str] = set()
         for pattern in _BOTH_WAYS:
-            await self._run(
-                f"MATCH {pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r",
-                {"pk": _pk(ns, id), "ns": ns, "et": type},
+            res = await self._run(
+                f"MATCH {pattern} WHERE r.ns = $ns AND r.etype = $et AND r.sid IS NOT NULL "
+                "RETURN DISTINCT r.sid AS sid",
+                params,
             )
+            sids |= {r["sid"] for r in res.rows}
+            await self._run(f"MATCH {pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r", params)
+        await self._drop_edge_keys(ns, sids)

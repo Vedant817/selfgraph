@@ -4,11 +4,12 @@ from functools import partial
 from typing import Any
 
 from . import _ops
-from ._serde import L_ENTITY, L_SCHEMA, LABELS
+from ._serde import L_EDGE_KEY, L_ENTITY, L_SCHEMA, LABELS
 from .errors import ValidationError
 from .ids import type_name
 
 SNAPSHOT_VERSION = 1
+_SNAPSHOT_LABELS = tuple(label for label in LABELS if label != L_EDGE_KEY)
 
 
 def _local(props: dict) -> dict:
@@ -29,7 +30,7 @@ async def snapshot_rows(reader: Any, ns: str) -> list[dict[str, Any]]:
     """
     rows: list[dict[str, Any]] = [{"kind": "snapshot", "version": SNAPSHOT_VERSION, "namespace": ns}]
     held = []
-    for label in LABELS:
+    for label in _SNAPSHOT_LABELS:
         nodes = await _ops._paged(partial(reader.match_nodes, ns, label))
         held += [label] if nodes else []
         rows += ({"kind": "node", "label": label, "props": _local(props)} for props in nodes)
@@ -60,13 +61,13 @@ def _valid_row(row: Any) -> bool:
     if not isinstance(row, dict) or not isinstance(row.get("props"), dict):
         return False
     if row.get("kind") == "node":
-        return row.get("label") in LABELS and isinstance(row["props"].get("id"), str)
+        return row.get("label") in _SNAPSHOT_LABELS and isinstance(row["props"].get("id"), str)
     return (
         row.get("kind") == "edge"
         and isinstance(row.get("type"), str)
         and bool(row["type"])
-        and row.get("from_label") in LABELS
-        and row.get("to_label") in LABELS
+        and row.get("from_label") in _SNAPSHOT_LABELS
+        and row.get("to_label") in _SNAPSHOT_LABELS
         and isinstance(row.get("from_id"), str)
         and isinstance(row.get("to_id"), str)
     )
@@ -110,7 +111,7 @@ async def restore_rows(runner: Any, ns: str, rows: list[dict[str, Any]]) -> dict
     @param rows (list[dict[str, Any]]): node and edge rows from check_snapshot.
     @return (dict[str, int]): the nodes and edges written.
     """
-    for label in LABELS:
+    for label in _SNAPSHOT_LABELS:
         if label != L_SCHEMA and await runner.match_nodes(ns, label, limit=1):
             raise ValidationError(
                 f"cannot import a snapshot into namespace {ns!r}: it already holds data; "

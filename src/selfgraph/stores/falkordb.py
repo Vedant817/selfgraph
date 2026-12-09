@@ -143,7 +143,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             raise
 
     async def initialize(self) -> None:
-        """Create the FalkorDB graph key, then the id and evidence target indexes, so lookups by id skip a label scan.
+        """Create the FalkorDB graph key and the id and evidence target indexes, then backfill missing edge keys.
 
         @return (None): nothing.
         """
@@ -154,6 +154,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             except StoreError as exc:
                 if str(exc) != f"FalkorDB query failed: Attribute '{prop}' is already indexed":
                     raise
+        await self._backfill_edge_keys()
 
     async def close(self) -> None:
         """Close the underlying connection; later calls fail with StoreError."""
