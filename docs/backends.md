@@ -99,8 +99,8 @@ store.
 
 Any other shape raises `ValidationError` when the store is built.
 `connection_timeout` and `connection_acquisition_timeout` default to 10 seconds
-(`connectionTimeout` and `connectionAcquisitionTimeout` in TypeScript). Pass your
-own driver settings to change them.
+(`connectionTimeout` and `connectionAcquisitionTimeout` in TypeScript, also in
+seconds). Pass your own driver settings to change them.
 
 **`HydraDBStore`** takes its token bare or in the second slot of a pair.
 See [Run HydraDB locally](quickstart.md#run-hydradb-locally) for the address
@@ -123,6 +123,11 @@ Batch operations share this cost across records.
 rejects unknown ones. The TypeScript store accepts a
 [fixed option set](typescript.md#differences). It omits `readonly`, a
 cluster-only option that a standalone server rejects.
+
+Connecting to FalkorDB gives up after 10 seconds, whatever the read timeout
+(`socket_timeout`) is. In Python, set `socket_connect_timeout` in seconds to
+change it. In TypeScript, set `socket.connectTimeout` in milliseconds; it bounds
+the whole connect, including the client's own retries.
 
 **`KuzuStore`** needs no server.
 
@@ -373,6 +378,7 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | Wrong token or password on a Bolt store | `authentication failed for <uri>: check the token/password` |
 | Unknown database name | `database '<name>' not found` |
 | Nothing speaks Bolt at the URI | `could not connect to <uri>: ...`, after at most 10 s |
+| No FalkorDB server takes the connection | `failed connecting to FalkorDB at <host>:<port>: ...`, after at most 10 s |
 | `store="neo4j"` or `cypher` pointed at a HydraDB server | the parse error from `initialize`, ending `if this is a HydraDB server use store 'hydradb'` |
 | Another process has the Kuzu database open | the Kuzu lock error, ending `Kuzu allows one process at a time` |
 | A write to a Kuzu database opened read-only | `Kuzu query failed: this Kuzu database is open read-only and refuses writes` (code `read_only_store`) |

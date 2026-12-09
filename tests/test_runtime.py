@@ -270,6 +270,7 @@ def test_falkordb_settings_pass_credentials_and_graph():
 
     def built(**over):
         store = build_graph(GraphSettings(store="falkordb", **over)).store
+        assert store._client_kwargs.pop("socket_connect_timeout") == 10.0
         return store._host, store._port, store._graph_name, store._client_kwargs
 
     assert built(uri="db:6390") == ("db", 6390, "selfgraph", {})

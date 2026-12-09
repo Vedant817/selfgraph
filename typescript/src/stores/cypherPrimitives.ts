@@ -37,6 +37,7 @@ export const WRITE_COUNTER_NAMES: ReadonlyArray<readonly [CounterName, string]> 
   ["propertiesSet", "properties_set"],
 ];
 
+export const CONNECT_TIMEOUT = 10;
 const WRITE_BATCH = 500;
 const INTERNAL_PROPERTIES: ReadonlySet<string> = new Set(["_lock", "_keys"]);
 
