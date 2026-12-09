@@ -128,7 +128,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         timeout: float | None = None,
         max_rows: int | None = None,
     ) -> CypherResult:
-        """Run one raw statement with FalkorDB's per-query timeout.
+        """Run one raw statement with FalkorDB's per-query timeout, raising when the server's result cap cut it short.
 
         @param query (str): the statement.
         @param params (Mapping[str, JsonValue] | None): its parameters.
@@ -137,11 +137,30 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         @return (CypherResult): the rows.
         """
         try:
-            return await self._run(query, params, timeout=timeout)
+            result = await self._run(query, params, timeout=timeout)
         except TransientError as exc:
             if timeout is not None and "timed out" in str(exc).lower():
                 raise cypher_timeout_error(timeout) from exc
             raise
+        if result.rows and (max_rows is None or len(result.rows) <= max_rows):
+            cap = await self._resultset_size()
+            if cap is not None and 0 <= cap <= len(result.rows):
+                raise StoreError(
+                    f"run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of {cap} rows, "
+                    "which drops any rows past it",
+                    code="cypher_run_limit",
+                )
+        return result
+
+    async def _resultset_size(self) -> int | None:
+        """Read the server's RESULTSET_SIZE, the most rows FalkorDB returns for one query.
+
+        @return (int | None): the cap, negative when unlimited, or None when the server does not say.
+        """
+        try:
+            return int(await self._db.config_get("RESULTSET_SIZE"))
+        except Exception:  # noqa: BLE001
+            return None
 
     async def initialize(self) -> None:
         """Create the FalkorDB graph key and the id and evidence target indexes, then backfill missing edge keys.

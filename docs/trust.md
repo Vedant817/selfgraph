@@ -192,7 +192,10 @@ returns no rows. `warnings` names:
 - each label or relationship type the namespace never stored, with the stored
   ones;
 - each `name` literal no entity has exactly, when one differs only by letter
-  case or spacing.
+  case or spacing;
+- on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
+  `RELATES`), each relationship type used in a pattern, with a note to match that
+  edge type and filter on `r.etype`.
 
 When the backend rejects the query instead (Kuzu does for an unknown label), the
 same notes are appended to the error. The notes read every entity and relation,

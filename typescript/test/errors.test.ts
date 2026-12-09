@@ -443,6 +443,33 @@ describe("error codes", () => {
     expect(() => checkSettings(settingsFromEnv(overrides, {}))).toThrow(expect.objectContaining({ code, field }));
   });
 });
+it("raises cypher_run_limit when a FalkorDB result reaches the server RESULTSET_SIZE", async () => {
+  const threeRows = (cap: number | Error): FalkorDBStore => {
+    const query = async () => ({ headers: ["x"], data: [{ x: 1 }, { x: 2 }, { x: 3 }] });
+    const configGet = async () => {
+      if (cap instanceof Error) throw cap;
+      return ["RESULTSET_SIZE", cap];
+    };
+    const connection = new Lazy(async () => ({ graph: { query }, client: { configGet } }));
+    return Object.assign(new FalkorDBStore(), { connection });
+  };
+  await expect(threeRows(3).runCypher("RETURN 1", null, { max_rows: 10 })).rejects.toMatchObject({
+    code: "cypher_run_limit",
+    field: undefined,
+    message:
+      "run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of 3 rows, which drops any rows past it",
+  });
+  const under: Array<[number | Error, number | null]> = [
+    [-1, null],
+    [4, null],
+    [new Error("denied"), null],
+    [3, 2],
+  ];
+  for (const [cap, max_rows] of under) {
+    expect((await threeRows(cap).runCypher("RETURN 1", null, { max_rows })).rows).toHaveLength(3);
+  }
+});
+
 it("gives actionable repair guidance for common coded errors", () => {
   for (const [code, hint] of [
     [

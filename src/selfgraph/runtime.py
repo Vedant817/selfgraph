@@ -320,6 +320,8 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     ns = graph.namespace
     entities = await scan_entities(graph.store, ns)
     relations = await scan_relations(graph.store, ns)
+    edge = getattr(graph.store, "relation_edge", None)
+    advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
     notes = []
     for kind, used, stored in (
@@ -327,11 +329,14 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
         ("relationship type", types, sorted({r.type for r in relations})),
     ):
         listed = ", ".join(stored[:_LISTED_NAMES]) or "none"
-        notes += [
-            f"{kind} {name!r} is not stored in namespace {ns!r}; stored: {listed}"
-            for name in used
-            if name not in physical and name not in stored
-        ]
+        for name in used:
+            on_edge = kind != "label" and edge and name != edge
+            if name in physical or name in stored:
+                if on_edge:
+                    notes.append(f"{kind} {name!r} is not an edge type in this store; {advice} = {name!r}")
+                continue
+            note = f"{kind} {name!r} is not stored in namespace {ns!r}; stored: {listed}"
+            notes.append(f"{note}; {advice}" if on_edge else note)
     names = {e.name for e in entities}
     squashed: dict[str, str] = {}
     for name in sorted(names):
@@ -348,8 +353,9 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
 
     A note names each label or relationship type the namespace never stored (internal ones and the store's own
     physical names count as stored) and each name literal no entity has exactly while one differs only by letter
-    case or spacing. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The
-    checks read every entity and relation, so they run only then.
+    case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
+    match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a
+    failed query. The checks read every entity and relation, so they run only then.
 
     @param graph (SelfGraph): the open graph.
     @param query (str): the Cypher query.

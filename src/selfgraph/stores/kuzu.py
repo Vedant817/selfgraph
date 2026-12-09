@@ -441,6 +441,7 @@ _SCHEME_STORES = {
 
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
+    relation_edge = "R"
     isolates_processes = True
 
     def __init__(self, path: str = "selfgraph_kuzu", **db_kwargs: Any) -> None:

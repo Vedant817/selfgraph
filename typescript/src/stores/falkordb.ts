@@ -209,12 +209,47 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     return { columns, rows, counters, warnings: [] };
   }
 
+  /**
+   * Run one raw statement with FalkorDB's per-query timeout, throwing when the server's result cap cut it short.
+   *
+   * @param query (string): the statement.
+   * @param params (Record<string, JsonValue> | null): its parameters.
+   * @param limits (CypherLimits): the timeout, and the row cap the graph checks on the result.
+   * @return (CypherResult): the rows.
+   */
   override async runCypher(
     query: string,
     params?: Record<string, JsonValue> | null,
     limits: CypherLimits = {},
   ): Promise<CypherResult> {
-    return this._run(query, params, limits.timeout ?? null);
+    const result = await this._run(query, params, limits.timeout ?? null);
+    const rows = result.rows.length;
+    if (rows && (limits.max_rows == null || rows <= limits.max_rows)) {
+      const cap = await this.resultsetSize();
+      if (cap !== null && cap >= 0 && cap <= rows) {
+        throw new StoreError(
+          `run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of ${cap} rows, ` +
+            "which drops any rows past it",
+          { code: "cypher_run_limit" },
+        );
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Read the server's RESULTSET_SIZE, the most rows FalkorDB returns for one query.
+   *
+   * @return (number | null): the cap, negative when unlimited, or null when the server does not say.
+   */
+  private async resultsetSize(): Promise<number | null> {
+    try {
+      const reply = await (await this.connection.get()).client.configGet("RESULTSET_SIZE");
+      const cap = Number(reply[1]);
+      return Number.isInteger(cap) ? cap : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Create the graph key and the id and evidence target indexes, then backfill missing edge keys. */

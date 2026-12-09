@@ -103,10 +103,17 @@ class _BusyGraph:
         raise RuntimeError("Query timed out")
 
 
-def _busy_falkordb(monkeypatch):
-    """A FalkorDBStore, over a stand-in client module, whose graph times out every query.
+class _RowsGraph:
+    async def query(self, query, params):
+        return types.SimpleNamespace(header=[[1, "x"]], result_set=[[1], [2], [3]])
+
+
+def _busy_falkordb(monkeypatch, graph=None, resultset_size=-1):
+    """A FalkorDBStore over a stand-in client module whose graph times out every query, unless another is given.
 
     @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param graph (Any): the stand-in graph that answers queries, or None for one that times out.
+    @param resultset_size (Any): what the server reports for RESULTSET_SIZE, or an exception it raises.
     @return (FalkorDBStore): the store.
     """
     module = types.ModuleType("falkordb.asyncio")
@@ -116,8 +123,21 @@ def _busy_falkordb(monkeypatch):
     from selfgraph.stores.falkordb import FalkorDBStore
 
     store = FalkorDBStore()
-    store._graph = _BusyGraph()
+    store._graph = graph or _BusyGraph()
+    store._db = types.SimpleNamespace(config_get=AsyncMock(side_effect=[resultset_size]))
     return store
+
+
+def test_falkordb_run_cypher_raises_at_the_server_resultset_size(monkeypatch):
+    with pytest.raises(StoreError) as caught:
+        run(_busy_falkordb(monkeypatch, _RowsGraph(), 3).run_cypher("RETURN 1", max_rows=10))
+    assert caught.value.code == "cypher_run_limit" and caught.value.field is None
+    assert str(caught.value) == (
+        "run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of 3 rows, which drops any rows past it"
+    )
+    for cap, max_rows in ((-1, None), (4, None), (RuntimeError("denied"), None), (3, 2)):
+        store = _busy_falkordb(monkeypatch, _RowsGraph(), cap)
+        assert len(run(store.run_cypher("RETURN 1", max_rows=max_rows)).rows) == 3
 
 
 def _without_kuzu(monkeypatch, path):

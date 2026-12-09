@@ -334,7 +334,9 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
   JSON text, so a string compares against its quoted form (`'"Person"'`).
 - HydraDB runs a narrow openCypher subset. `RETURN` accepts only `alias.property`
   items and `count(*)`, so write `RETURN n.sid`, not `RETURN n`, and `count(*)`,
-  not `count(n)`. Match edges by `RELATES` and `r.etype`, not by relation type.
+  not `count(n)`. Match edges by `RELATES` and `r.etype`, not by relation type. A
+  typed pattern such as `[r:WORKS_AT]` matches nothing, and `selfgraph query` and the
+  MCP `run_cypher` tool say so in a warning.
 - HydraDB also stores `_SgEntityKey` nodes: an index of every entity's folded
   name, aliases, and external ids, which entity resolution looks up instead of
   reading every entity. They are not SelfGraph records, but carry the entity's
@@ -355,7 +357,7 @@ defaults. The cap raises; it never truncates.
 |-------|---------|---------|
 | Kuzu | The connection's query timeout, set for the raw query alone and cleared after it. | Checked before any row is read. |
 | Neo4j, Memgraph | The Bolt transaction timeout of the query's auto-commit transaction. Neo4j checks it periodically, so a query can finish or run a little past a very short timeout. Memgraph applies it only where its server honors the client timeout. | Checked after the rows are read. |
-| FalkorDB | FalkorDB's per-query `TIMEOUT`. The server may apply it to reads only. | Checked after the rows are read. |
+| FalkorDB | FalkorDB's per-query `TIMEOUT`. The server may apply it to reads only. | Checked after the rows are read. A result that reaches the server's `RESULTSET_SIZE`, which drops the rows past it, also raises. |
 | HydraDB | None: the store sends no timeout. | Checked after the rows are read. |
 | A custom store | Whatever its `run_cypher` does with `timeout`. | Checked after the rows are read. |
 

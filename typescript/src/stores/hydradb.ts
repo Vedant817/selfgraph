@@ -407,6 +407,8 @@ export type HydraDBStoreOptions = BoltStoreOptions;
 
 export class HydraDBStore extends AutoCommitStore implements GraphStore {
   readonly parallelReads = 4;
+  readonly queryLabels: readonly string[] = [EDGE];
+  readonly relationEdge = EDGE;
   private readonly driver: Driver;
   private readonly uri: string;
   private readonly database: string;

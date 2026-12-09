@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from helpers import (
     ANN_ACME_GLOBEX,
+    HYDRADB,
     KUZU,
     RAW_CYPHER,
     cli,
@@ -590,6 +591,29 @@ def test_checked_cypher_explains_an_empty_or_failed_query():
     if RAW_CYPHER:
         found = run(checked_cypher(g, "MATCH (p:Person) RETURN p.name AS name", None))
         assert found.rows and found.warnings == []
+
+
+def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
+    edge = "R" if KUZU else "RELATES" if HYDRADB else None
+    if edge is None:
+        pytest.skip("the store keeps each relation type as its own edge type")
+    g = employment_graph("edge-notes")
+    run(g.insert.facts({"relations": [works_at("acme")]}))
+    expected = {
+        "WORKS_AT": "relationship type 'WORKS_AT' is not an edge type in this store; "
+        f"match [r:{edge}] and filter on r.etype = 'WORKS_AT'",
+        "EMPLOYED_BY": f"relationship type 'EMPLOYED_BY' is not stored in namespace {g.namespace!r}; "
+        f"stored: WORKS_AT; match [r:{edge}] and filter on r.etype",
+        edge: None,
+    }
+    for rtype, note in expected.items():
+        query = f"MATCH (p)-[r:{rtype}]->(c) WHERE r.etype = 'NONE' RETURN p.id AS who"
+        try:
+            notes = run(checked_cypher(g, query, None)).warnings
+        except StoreError as exc:
+            notes = [str(exc)]
+        text = " ".join(notes)
+        assert (note in text) if note else "relationship type" not in text, text
 
 
 def test_cli_surfaces(tmp_path, capsys):
