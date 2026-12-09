@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIPv4, isIPv6 } from "node:net";
@@ -1655,6 +1655,22 @@ export function httpRefusal(
   return null;
 }
 
+/**
+ * The checked token, or a fresh random one announced once on stderr when none was set.
+ *
+ * @param token (string | null): the token from --token or SELFGRAPH_MCP_TOKEN, or null.
+ * @return (string): the bearer token every request must send.
+ */
+function httpToken(token: string | null): string {
+  if (token !== null) return token;
+  const made = randomBytes(32).toString("base64url");
+  process.stderr.write(
+    `selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ${made}'; ` +
+      "set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n",
+  );
+  return made;
+}
+
 interface HttpTransport {
   sessionId?: string;
   onclose?: () => void;
@@ -1681,7 +1697,8 @@ interface HttpSession {
  * Configure the backend and serve the tools over streamable HTTP at /mcp, one MCP session per client.
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
- * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send.
+ * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send;
+ *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr.
  * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
  */
@@ -1691,7 +1708,8 @@ export async function runHttp(
   limits: SessionLimits = SESSION_LIMITS,
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
-  const { host, port, token } = httpOptions(options);
+  const { host, port, token: given } = httpOptions(options);
+  const token = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
     StreamableHTTPServerTransport: new (options: {
       sessionIdGenerator: () => string;
@@ -1731,6 +1749,9 @@ export async function runHttp(
     const refusal = httpRefusal(req.headers, loopback, token);
     if (refusal !== null) {
       const [status, error] = refusal;
+      process.stderr.write(
+        `selfgraph mcp: refused a request from ${req.socket.remoteAddress ?? "unknown"} with ${status}: ${error}\n`,
+      );
       return send(res, status, { error }, status === 401 ? { "www-authenticate": "Bearer" } : {});
     }
     if (new URL(req.url ?? "/", "http://localhost").pathname !== "/mcp")

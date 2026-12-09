@@ -1260,7 +1260,10 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option("--host <host>", "HTTP address to bind (default 127.0.0.1)")
     .option("--port <port>", "HTTP port (default 8765)")
-    .option("--token <token>", "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN)")
+    .option(
+      "--token <token>",
+      "bearer token every HTTP request must send (default $SELFGRAPH_MCP_TOKEN, else a random one printed on stderr)",
+    )
     .option(
       "--read-only",
       "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",

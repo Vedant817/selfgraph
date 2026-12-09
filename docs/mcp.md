@@ -138,15 +138,28 @@ selfgraph --store kuzu --uri graph.kuzu mcp --transport http --port 8765
 | `--transport` | `stdio` (default) or `http`. |
 | `--host` | Address to bind, default `127.0.0.1`. |
 | `--port` | Port, default `8765`, from 1 to 65535. |
-| `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`. |
+| `--token` | Bearer token every request must send. Default `SELFGRAPH_MCP_TOKEN`, else a random token made at startup. |
 
 The command serves until it gets SIGINT or SIGTERM, then closes the graph and
 exits with status 130 (SIGINT) or 143 (SIGTERM).
 
-- **Token.** With a token, every request needs `Authorization: Bearer <token>`,
-  compared in constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to
-  `--token`, which other users can see in `ps` ([secrets](cli.md#secrets)).
-- **Non-loopback hosts need a token.** A host other than `localhost`, an address
+- **Token.** Every request needs `Authorization: Bearer <token>`, compared in
+  constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to `--token`, which
+  other users can see in `ps` ([secrets](cli.md#secrets)).
+- **A token is always set.** On a loopback host with neither `--token` nor
+  `SELFGRAPH_MCP_TOKEN`, the server makes a random token at startup and prints
+  it once on stderr:
+
+  ```text
+  selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN
+  ```
+
+  The token changes on each start, so set a fixed one for a client config you
+  keep.
+- **Refused requests are logged.** Each `401` or `403` prints
+  `selfgraph mcp: refused a request from <address> with <status>: <reason>` on
+  stderr.
+- **Non-loopback hosts need a token you set.** A host other than `localhost`, an address
   in `127.0.0.0/8`, or `::1`, such as `0.0.0.0`, fails at startup with
   `invalid_setting` unless a token is set. Serve it behind TLS, since the token
   travels in a header.
@@ -483,7 +496,7 @@ process can exit, and the next call reopens it.
 | `await configure(settings=None)`: sets the backend from `GraphSettings`, or the environment, and closes any open graph; its `read_only` decides the tools the next `build_server()` registers | `await configure(settings?)` |
 | `build_server()`: returns the server | `await buildServer()` |
 | `run_stdio(settings=None)`: configures and serves over stdio | `await runStdio(settings?)` |
-| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN` | `await runHttp(settings?, { host?, port?, token? })`: resolves once listening to `{ url, close() }` |
+| `run_http(settings=None, *, host="127.0.0.1", port=8765, token=None)`: configures and serves [over HTTP](#over-http) until interrupted; `token=None` reads `SELFGRAPH_MCP_TOKEN`, else makes and prints one | `await runHttp(settings?, { host?, port?, token? })`: resolves once listening to `{ url, close() }` |
 | `await close()` | `await close()` |
 | `TOOLS`: the tool functions | `TOOLS`, plus `callTool(tool, args, hinted?)`, which runs one tool without a server and resolves to `{ result, isError }`; pass the same `hinted` set across calls to send each code's hint once, as a server session does |
 
