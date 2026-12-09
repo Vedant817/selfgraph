@@ -290,7 +290,7 @@ class _UnifiedLLMClient:
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
         if self._config.api_key is not None:
-            kwargs["api_key"] = self._config.api_key
+            kwargs["api_key"] = self._config.api_key.get_secret_value()
         if self._config.base_url is not None:
             kwargs["api_base"] = self._config.base_url
         if self._config.timeout is not None:
@@ -340,11 +340,12 @@ class _LibraryEmbedder:
                 code="missing_package",
             ) from exc
         config = self._config
+        key = None if config.api_key is None else config.api_key.get_secret_value()
         prefix = f"{config.provider}/"
         model = config.model if config.model.lower().startswith(prefix.lower()) else f"{prefix}{config.model}"
         try:
             response = await aembedding(
-                model=model, input=texts, api_key=config.api_key, api_base=config.base_url, timeout=config.timeout
+                model=model, input=texts, api_key=key, api_base=config.base_url, timeout=config.timeout
             )
             return [item["embedding"] for item in sorted(response.data, key=lambda item: item["index"])]
         except Exception as exc:  # noqa: BLE001

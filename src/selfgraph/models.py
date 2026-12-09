@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SecretStr,
     SerializerFunctionWrapHandler,
     StrictFloat,
     field_validator,
@@ -1092,17 +1093,32 @@ def conflicting_prefix(provider: str, model: str, base_url: str | None) -> str |
     return prefix if known and _SAME_PROVIDER.get(own, own) != _SAME_PROVIDER.get(other, other) else None
 
 
+_SECRET_MASK = "**********"
+
+
 class LLMConfig(TopInputModel):
     input_label: ClassVar[str] = "llm config"
 
     provider: str
     model: str
-    api_key: str | None = None
+    api_key: SecretStr | None = None
     base_url: str | None = None
     temperature: float = 0.0
     max_retries: int = Field(default=3, ge=0)
     timeout: float | None = Field(default=LLM_TIMEOUT, gt=0)
     concurrency: int = Field(default=LLM_CONCURRENCY, ge=1)
+
+    @field_validator("api_key")
+    @classmethod
+    def _reject_masked_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Reject the mask a dumped config holds in place of the key.
+
+        @param value (SecretStr | None): the key.
+        @return (SecretStr | None): the key; raises ValueError when it is the mask.
+        """
+        if value is not None and value.get_secret_value() == _SECRET_MASK:
+            raise ValueError("the masked placeholder is not a key; pass the real key")
+        return value
 
     @model_validator(mode="after")
     def _validate_config(self) -> "LLMConfig":

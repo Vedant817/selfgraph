@@ -192,6 +192,12 @@ The API key comes from one of:
   (`--llm-api-key` on the command line);
 - the provider's own variable, such as `GEMINI_API_KEY`.
 
+`LLMConfig` holds `api_key` as a `SecretStr`, so printing, dumping, or logging the
+config shows `**********`. Read the key in clear with `config.api_key.get_secret_value()`
+(`config.api_key.getSecretValue()` on a parsed config in TypeScript).
+A JSON dump holds only the mask, so loading it back fails with `invalid_argument`
+on `api_key`; pass the real key again.
+
 | `LLMConfig` option | Default | CLI and MCP |
 |--------------------|---------|-------------|
 | `temperature` | 0 | |
