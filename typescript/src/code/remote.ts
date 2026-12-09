@@ -47,7 +47,7 @@ function runGit(args: string[], timeout: number): Promise<void> {
 }
 
 /** Report whether a real path is the working directory or sits under it. @param path (string): a real path. @param base (string): the real working directory. @return (boolean): true when path is base or a descendant of base. */
-function inside(path: string, base: string): boolean {
+export function inside(path: string, base: string): boolean {
   return path === base || path.startsWith(base.replace(/[\\/]+$/, "") + sep);
 }
 
