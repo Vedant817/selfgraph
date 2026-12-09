@@ -1683,7 +1683,7 @@ async def retrieve(
         len(passages),
     )
     reason = None
-    if not context:
+    if not records:
         if not seeds_scored:
             reason = await _empty_reason(graph.store, ns, "no_seeds_matched")
         else:

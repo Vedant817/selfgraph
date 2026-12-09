@@ -1895,7 +1895,7 @@ async function run(
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);
   const evidence = records.flatMap(({ n, kind, id, text }) => (n === null ? [] : [{ n, kind, id, text }]));
 
-  const reason = context
+  const reason = records.length
     ? null
     : !seedsScored.length
       ? await emptyReason(store, ns, "no_seeds_matched")
