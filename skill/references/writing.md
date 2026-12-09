@@ -5,7 +5,8 @@ res = await graph.insert.text(text, source_id="doc1", metadata={"url": "..."}, e
 ```
 
 To keep a set of texts in step, such as a folder of notes, `await graph.insert.sync({"notes/a.md": text, ...},
-remove_missing=True)` extracts only the sources whose text changed. Each entry in `result.sources` is
+remove_missing=True)` extracts only the sources whose text or extraction settings changed (`force=True`
+extracts them all again). Each entry in `result.sources` is
 `unchanged`, `added`, `updated`, or `removed`; a removed source's relations are retired as `replace_source`
 retires them, and nothing is deleted. CLI `selfgraph sync DIR [--watch]`, MCP `sync_folder` (only inside the
 server's working directory). See `docs/inserting.md`. Pass `chunking="markdown"` to either call to split

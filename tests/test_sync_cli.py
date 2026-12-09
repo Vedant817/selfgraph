@@ -104,14 +104,14 @@ def test_watch_retires_a_file_deleted_while_another_failed(tmp_path, monkeypatch
     (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
     (tmp_path / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
     g = fresh_graph("sync-watch-gone", extraction="regex")
-    text = g.insert.text
+    text = g.insert._text
 
     async def flaky(body, **options):
         if "BOOM" in body:
             raise RuntimeError("provider 500")
         return await text(body, **options)
 
-    monkeypatch.setattr(g.insert, "text", flaky)
+    monkeypatch.setattr(g.insert, "_text", flaky)
     lines = _watch(g, build_parser().parse_args(["sync", str(tmp_path), "--watch", "0.01", "--remove-missing"]))
     assert run(asyncio.wait_for(anext(lines), 10)) == "added a.md (1 added, 0 kept, 0 retired)"
     assert run(asyncio.wait_for(anext(lines), 10)) == "added b.md (1 added, 0 kept, 0 retired)"

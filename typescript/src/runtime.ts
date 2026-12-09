@@ -343,7 +343,7 @@ async function sourceText(
  * @param folder (string): the synced folder.
  * @param paths (Iterable<string>): every file found, by relative path.
  * @param changed (ReadonlySet<string>): the files to read and sync.
- * @param options (SyncOptions): remove_missing, resolver, contradiction, and chunking for insert.sync.
+ * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync.
  * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
  * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
  */

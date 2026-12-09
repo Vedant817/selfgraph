@@ -350,6 +350,17 @@ class AISDKClient implements LLMClient {
   }
 
   /**
+   * The provider and model this client calls, which the extraction fingerprint records.
+   *
+   * @return (string): the provider/model id.
+   */
+  get model_id(): string {
+    if (!("config" in this.source)) return `${this.source.provider}/${this.source.modelId}`;
+    const { provider, model } = this.source.config;
+    return model.toLowerCase().startsWith(`${provider.toLowerCase()}/`) ? model : `${provider}/${model}`;
+  }
+
+  /**
    * The configured base_url, for masking it out of a provider's error text.
    *
    * @return (string | null): the base_url, or null when none is set or the client wraps a prebuilt model.

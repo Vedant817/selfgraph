@@ -686,6 +686,7 @@ async def _sync_files(graph, args, folder: Path, paths: Iterable[str], changed: 
         resolver=args.call_resolver,
         contradiction=args.call_contradiction,
         chunking=args.chunking,
+        force=args.force,
     )
     return _inserted(result)
 
@@ -1379,6 +1380,11 @@ def build_parser() -> argparse.ArgumentParser:
             "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are "
             "invalidated"
         ),
+    )
+    sy.add_argument(
+        "--force",
+        action="store_true",
+        help="extract every file again, even when its text and extraction settings are unchanged",
     )
     sy.add_argument(
         "--watch",

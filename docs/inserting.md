@@ -114,9 +114,9 @@ Each source gets one status:
 
 | Status | When | Cost |
 |--------|------|------|
-| `unchanged` | The source's only current version has exactly this text and is complete. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
+| `unchanged` | The source's only current version has exactly this text, is complete, and was extracted with the same extraction settings. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
 | `added` | The source has no current version. | One `insert.text` with `replace_source`. |
-| `updated` | The source has a current version with other text, or an incomplete one. | One `insert.text` with `replace_source`, which retires what the new text no longer says. |
+| `updated` | The source has a current version with other text, or an incomplete one, or one with this text extracted with other settings, or `force` is set. | One `insert.text` with `replace_source`, which retires what the new text or extraction no longer says. |
 | `removed` | The text is empty, or `remove_missing` is set and the mapping does not name a source an earlier sync with the same `folder` wrote. | Its relations are retired. Nothing is extracted. |
 | `failed` | Syncing the source raised, for example when extraction failed. | It is left as it is. |
 
@@ -148,7 +148,7 @@ Each source gets one status:
 - Sources run one at a time in source id order, each in its own transaction. If
   a sync stops partway, run it again: the sources it finished are unchanged, and
   a source whose write failed is written again in full, since its new version is
-  linked only after every other write.
+  linked, and its extraction fingerprint stored, only after every other write.
 - A source that fails gets the status `failed` and a
   [`source_failed`](errors.md#source_failed) warning, and the sources after it
   still run. When any source failed, `remove_missing` retires nothing in that
@@ -157,6 +157,17 @@ Each source gets one status:
   id, and each text a string without NUL characters, or `None`.
 - `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,
   `resolver`, and `contradiction`, passed to each `insert.text`.
+- Each extracted source version stores `extraction_fingerprint`, a digest of the
+  extraction settings: the tier (`regex`, `spacy`, `llm`, or `custom`), the
+  chunking, and with an LLM each pass's model id and its prompts with the
+  instructions and schema catalog filled in. Changing any of them, such as
+  moving from `regex` to an LLM, makes the next sync extract an unchanged text
+  again as `updated`, and what the new extraction no longer yields is retired.
+  A version written by `insert.facts`, or by `insert.text` with `facts`, has no
+  fingerprint, so the next sync extracts it.
+- A client of your own has no model id, and a custom `extractor` counts as
+  one setting, so a change inside either is not seen. Pass `force=True`
+  (`{ force: true }` in TypeScript) to extract every given source again.
 
 From the command line, [`selfgraph sync`](cli.md#sync) syncs a folder of `.md`
 and `.txt` files once, or keeps watching it. An agent runs the same sync with the
@@ -609,10 +620,9 @@ and `sync`, `chunking` on the MCP `insert_text` and `sync_folder` tools) chunk t
 
 The default `"tokens"` writes the same chunks, ids, and offsets as before, with no
 `section`. Any other value raises `ValidationError` on `chunking`. Chunk ids hang
-off the content-addressed version, so text already stored keeps its chunks: `sync`
-reports it `unchanged`, and inserting the same text again with the other chunking
-overwrites chunks by index and leaves any extra ones. Give it another `source_id`
-instead.
+off the content-addressed version, so syncing or inserting the same text again
+with the other chunking overwrites chunks by index and leaves any extra ones. Give
+it another `source_id` instead.
 
 ## Unknown keys
 

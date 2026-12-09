@@ -560,6 +560,7 @@ function inserted<T extends InsertResult | SyncResult | CodeIndexResult>(result:
 type SyncFlags = {
   glob: string[];
   removeMissing?: true;
+  force?: true;
   watch?: number | true;
   resolver?: string;
   contradiction?: string;
@@ -602,6 +603,7 @@ async function syncCliFiles(
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
     chunking: o.chunking,
+    force: o.force === true,
   });
   return inserted(result);
 }
@@ -1901,6 +1903,7 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--remove-missing",
       "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are invalidated",
     )
+    .option("--force", "extract every file again, even when its text and extraction settings are unchanged")
     .option(
       "--watch [SECONDS]",
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
