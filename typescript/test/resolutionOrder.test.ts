@@ -127,7 +127,7 @@ function suite(spec: StoreSpec) {
 
   it("931: the dotted suffix scan is linear in the dotted run", () => {
     const started = performance.now();
-    expect(entityId("Company", `${"a.".repeat(20000)}!`)).toBe(`company:${Array(20000).fill("a").join("-")}`);
+    expect(entityId("Company", `${"a.".repeat(100000)}!`)).toBe(`company:${Array(100000).fill("a").join("-")}`);
     expect(performance.now() - started).toBeLessThan(1000);
     for (const [name, eid] of [
       ["Acmeb.S.A.", "company:acmeb"],
