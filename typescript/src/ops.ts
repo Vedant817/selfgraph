@@ -552,10 +552,21 @@ export async function storeEmbeddings(
     const id = ids.embeddingId(eid);
     return [id, { id, entity_id: eid, key, vector }];
   });
+  const written: string[] = [];
   try {
-    for (const batch of batches(rows)) await runner.upsertNodes(ns, L_EMBEDDING, batch);
+    for (const batch of batches(rows)) {
+      await runner.upsertNodes(ns, L_EMBEDDING, batch);
+      written.push(...batch.map(([id]) => id));
+    }
   } catch (exc) {
     if (!(exc instanceof StoreError)) throw exc;
+    if (written.length) {
+      try {
+        await runner.deleteNodes(ns, L_EMBEDDING, written);
+      } catch (cleanup) {
+        if (!(cleanup instanceof StoreError)) throw cleanup;
+      }
+    }
   }
 }
 

@@ -788,7 +788,10 @@ async def stored_embeddings(runner: Any, ns: str, keys: Mapping[str, str], size:
 
 
 async def store_embeddings(runner: Any, ns: str, vectors: Mapping[str, tuple[str, list[float]]]) -> None:
-    """Store entity vectors with their embedding keys; a store that refuses the write keeps none of them.
+    """Store entity vectors with their embedding keys; a store that refuses a write keeps none of them.
+
+    The vectors written earlier in the call are removed again when a later batch is refused, so a failed call
+    leaves no partial cache behind.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -800,10 +803,17 @@ async def store_embeddings(runner: Any, ns: str, vectors: Mapping[str, tuple[str
         (ids[eid], {"id": ids[eid], "entity_id": eid, "key": key, "vector": [float(x) for x in vector]})
         for eid, (key, vector) in vectors.items()
     ]
+    written: list[str] = []
     try:
         for batch in _batches(rows):
             await runner.upsert_nodes(ns, L_EMBEDDING, batch)
+            written.extend(row_id for row_id, _ in batch)
     except StoreError:
+        if written:
+            try:
+                await runner.delete_nodes(ns, L_EMBEDDING, written)
+            except StoreError:
+                pass
         return
 
 

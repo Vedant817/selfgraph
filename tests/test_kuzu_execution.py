@@ -123,3 +123,29 @@ def test_independent_read_does_not_rotate_during_pinned_read():
             await graph.close()
 
     asyncio.run(check())
+
+
+def test_a_refused_embedding_batch_removes_the_batches_before_it():
+    from selfgraph import StoreError, _ops
+    from selfgraph._serde import L_EMBEDDING
+
+    async def check():
+        store = KuzuStore(":memory:", max_db_size=1 << 30, buffer_pool_size=64 << 20)
+        try:
+            await store.initialize()
+            real = store.upsert_nodes
+            calls = {"n": 0}
+
+            async def flaky(ns, label, rows, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise StoreError("refused")
+                return await real(ns, label, rows, **kwargs)
+
+            store.upsert_nodes = flaky
+            await _ops.store_embeddings(store, "default", {f"t:{i}": ("key", [0.5]) for i in range(1001)})
+            assert await store.match_nodes("default", L_EMBEDDING) == []
+        finally:
+            await store.close()
+
+    asyncio.run(check())
