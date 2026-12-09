@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sqlite3
 import threading
 
@@ -77,6 +78,33 @@ def test_sqlite_store_write_retries_until_another_writer_releases_the_lock(tmp_p
     holder.close()
     assert run(g.entities.get("t:a")).name == "A"
     run(g.close())
+
+
+def test_sqlite_store_serializes_writers_on_separate_store_objects_without_warning(tmp_path, caplog):
+    path = str(tmp_path / "graph.sqlite")
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
+    }
+    graphs = [
+        SelfGraph(store=SQLiteStore(path), namespace="sq", schema=schema, contradiction="supersede") for _ in range(2)
+    ]
+    companies = [{"type": "Company", "name": f"C{i}"} for i in range(8)]
+
+    async def writers():
+        await graphs[0].insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *companies]})
+        await asyncio.gather(
+            *(graphs[i % 2].relations.create("person:ann", "WORKS_AT", f"company:c{i}") for i in range(8)),
+            *(graphs[i % 2].entities.update("person:ann", aliases=[f"ann{i}"]) for i in range(8)),
+        )
+
+    with caplog.at_level(logging.WARNING, logger="selfgraph"):
+        run(writers())
+    assert not [r for r in caplog.records if "isolates writes" in r.getMessage()]
+    assert len(run(graphs[1].relations.list()).items) == 1
+    assert len(run(graphs[1].entities.get("person:ann")).aliases) == 8
+    for g in graphs:
+        run(g.close())
 
 
 def test_sqlite_store_serves_a_read_while_a_large_write_runs(tmp_path):
