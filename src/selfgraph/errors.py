@@ -387,6 +387,7 @@ class SelfGraphError(Exception):
         """
         from . import __version__
 
+        # Only a dev build is unreleased; a release candidate links to its own tag, as in TypeScript.
         ref = "main" if "dev" in __version__ else f"v{__version__}"
         return f"{DOCS_URL.format(ref=ref)}#{self.code}"
 
