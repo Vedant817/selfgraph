@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from functools import partial
 
 import pytest
-from helpers import KUZU, extracting_llm, fresh_graph, new_graph, run, utc
+from helpers import KUZU, create_entities, extracting_llm, fresh_graph, instant, new_graph, run, utc
 
 from selfgraph import Entity, EntityInput, Extraction, Relation, ValidationError, _ops
 from selfgraph.extraction.chunking import count_tokens
@@ -66,6 +66,66 @@ def test_retrieve_reaches_decision():
     assert any(d.title == "Select the graph database" for d in res.subgraph.decisions)
     assert "HydraDB" in res.context
     assert "temporal graph history" in res.context
+
+
+def test_retrieve_collects_a_decision_without_steps_from_its_named_entities():
+    g = fresh_graph("nosteps")
+    create_entities(g, "Person:Jane", "Tool:Postgres", "Tool:MySQL", "Tool:Redis")
+    run(g.relations.create("person:jane", "USES", "tool:postgres"))
+    before = instant()
+    run(
+        g.decisions.create(
+            "Pick the database",
+            actor_entity="person:jane",
+            outcome_entity="tool:postgres",
+            alternative_entities=["tool:mysql"],
+            rationale="best temporal support",
+        )
+    )
+    line = "GRAPH | Decision: Pick the database; outcome Postgres; alternatives MySQL; rationale best temporal support"
+    assert line in run(g.retrieve("Jane")).context.splitlines()
+    for eid in ("person:jane", "tool:postgres", "tool:mysql"):
+        res = run(g.retrieve(entity_ids=[eid], depth=0))
+        assert [d.title for d in res.subgraph.decisions] == ["Pick the database"]
+        assert line in res.context.splitlines()
+    assert run(g.retrieve(entity_ids=["tool:redis"], depth=0)).subgraph.decisions == []
+    assert run(g.retrieve(entity_ids=["person:jane"], as_of=before)).subgraph.decisions == []
+    late = run(g.retrieve(entity_ids=["person:jane"], as_of=instant()))
+    assert [d.title for d in late.subgraph.decisions] == ["Pick the database"]
+
+
+def test_retrieve_orders_decisions_by_their_nearest_entity_and_caps_those_reached_through_entities():
+    g = fresh_graph("decisionrank")
+    topics = [f"Topic:T{i}" for i in range(20)]
+    create_entities(g, "Tool:Postgres", "Person:Jane", *topics)
+    run(g.relations.create("tool:postgres", "USED_BY", "person:jane"))
+    run(g.decisions.create("Choose Postgres over MySQL", outcome_entity="tool:postgres"))
+    for i in range(20):
+        run(g.decisions.create(f"Unrelated choice {i}", actor_entity="person:jane", outcome_entity=f"topic:t{i}"))
+    res = run(g.retrieve("Postgres", budget_tokens=60))
+    assert res.subgraph.decisions[0].title == "Choose Postgres over MySQL"
+    assert "GRAPH | Decision: Choose Postgres over MySQL; outcome Postgres" in res.context.splitlines()
+    capped = run(g.retrieve("Postgres", max_nodes=2))
+    assert len(capped.subgraph.decisions) == 2
+    assert capped.subgraph.decisions[0].title == "Choose Postgres over MySQL"
+
+
+def test_retrieve_caps_decisions_after_the_as_of_visibility_check():
+    g = fresh_graph("decisioncapasof")
+    create_entities(g, "Tool:Postgres", "Person:Jane", "Topic:X")
+    run(g.relations.create("tool:postgres", "USED_BY", "person:jane"))
+    cut = instant()
+    create_entities(g, "Tool:Late")
+    near = partial(
+        g.decisions.create, outcome_entity="tool:postgres", alternative_entities=["tool:late"], event_time=cut
+    )
+    for i in range(3):
+        run(near(f"Near {i}"))
+    for i in range(2):
+        run(g.decisions.create(f"Far {i}", actor_entity="person:jane", outcome_entity="topic:x", event_time=cut))
+    for max_nodes in (2, 50):
+        res = run(g.retrieve("Postgres", as_of=cut, max_nodes=max_nodes))
+        assert sorted(d.title for d in res.subgraph.decisions) == ["Far 0", "Far 1"]
 
 
 def test_retrieve_strategies_and_depth_bound_traversal():

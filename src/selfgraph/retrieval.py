@@ -1091,24 +1091,50 @@ def _ppr_rank(
     return {n: i for i, n in enumerate(sorted(nodes, key=lambda n: (-mass[n], n)))}
 
 
-async def _collect_decisions(graph: SelfGraph, ns: str, relation_ids: set[str], as_of: AsOf | None = None):
-    """Return decision traces that reference any of the given relations.
+def _decision_refs(d: DecisionTrace) -> list[str]:
+    """Return the entity ids a decision names: actor, outcome, alternatives, and step endpoints.
+
+    @param d (DecisionTrace): the decision trace.
+    @return (list[str]): the named entity ids.
+    """
+    steps = (eid for step in d.steps for eid in (step.from_entity, step.to_entity))
+    return [r for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities, *steps) if r]
+
+
+async def _collect_decisions(
+    graph: SelfGraph,
+    ns: str,
+    relation_ids: set[str],
+    dist: dict[str, int],
+    as_of: AsOf | None = None,
+) -> tuple[list[DecisionTrace], set[str]]:
+    """Return decision traces that use a collected relation as a step or name a reached entity, nearest first.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to search.
     @param relation_ids (set[str]): the relation ids collected during traversal.
+    @param dist (dict[str, int]): each reached entity's closeness rank, matched as actor, outcome, or alternative.
     @param as_of (AsOf | None): keep only traces effective by its valid time and written by its known time.
-    @return (list[DecisionTrace]): the matching decision traces.
+    @return (tuple[list[DecisionTrace], set[str]]): the matching traces, by nearest named entity then id, and the
+        ids of those reached through a step.
     """
-    if not relation_ids:
-        return []
-    tids = sorted(await _ops._traces_touching_relations(graph.store, ns, sorted(relation_ids)))
-    traces = await _ops.get_traces(graph.store, ns, tids)
-    return [
+    if not relation_ids and not dist:
+        return [], set()
+    stepped, named = await asyncio.gather(
+        _ops._traces_touching_relations(graph.store, ns, sorted(relation_ids)),
+        _ops._traces_naming_entities(graph.store, ns, sorted(dist)),
+    )
+    far = len(dist) + 1
+    traces = sorted(
+        await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)),
+        key=lambda t: (min((dist.get(r, far) for r in _decision_refs(t)), default=far), t.id),
+    )
+    visible = [
         t
         for t in traces
         if as_of is None or (_ops.effective_time(t) <= as_of.valid and _ops._known_by(t.created_at, as_of.known))
     ]
+    return visible, set(stepped)
 
 
 def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
@@ -1613,9 +1639,9 @@ async def retrieve(
         dist = {n: rank for n, rank in ranks.items() if rank < max_nodes}
         relations = _within(relations, dist)
 
-    _, decisions, preferences = await asyncio.gather(
+    _, (decisions, stepped), preferences = await asyncio.gather(
         _load(graph, ns, known, dist),
-        _collect_decisions(graph, ns, {r.id for r in relations}, as_of),
+        _collect_decisions(graph, ns, {r.id for r in relations}, dist, as_of),
         _collect_preferences(graph, ns, dist, valid),
     )
     entities = [known[eid] for eid in dist if eid in known]
@@ -1623,16 +1649,13 @@ async def retrieve(
         entities = await _ops.entities_as_of(graph.store, ns, entities, as_of)
 
     if as_of is not None and decisions:
-
-        def refs_of(d: DecisionTrace) -> list[str]:
-            steps = (eid for step in d.steps for eid in (step.from_entity, step.to_entity))
-            return [r for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities, *steps) if r]
-
-        refs = {r for d in decisions for r in refs_of(d)}
+        refs = {r for d in decisions for r in _decision_refs(d)}
         await _load(graph, ns, known, sorted(refs))
         found = [known[eid] for eid in sorted(refs) if eid in known]
         visible = await _visible_at(graph, ns, found, as_of, valid)
-        decisions = [d for d in decisions if all(r in visible for r in refs_of(d))]
+        decisions = [d for d in decisions if all(r in visible for r in _decision_refs(d))]
+    capped = stepped.union([d.id for d in decisions if d.id not in stepped][:max_nodes])
+    decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
     passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of)
     if query is not None:

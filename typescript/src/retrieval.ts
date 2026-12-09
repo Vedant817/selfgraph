@@ -1173,20 +1173,42 @@ async function load(
   for (const [eid, props] of await ops.nodesById(store, ns, L_ENTITY, missing)) known.set(eid, decodeEntity(props));
 }
 
+/**
+ * Return the entity ids a decision names: actor, outcome, alternatives, and step endpoints.
+ *
+ * @param d (DecisionTrace): the decision trace.
+ * @return (string[]): the named entity ids.
+ */
+const decisionRefs = (d: DecisionTrace): string[] =>
+  [
+    d.actor_entity,
+    d.outcome_entity,
+    ...d.alternative_entities,
+    ...d.steps.flatMap((step) => [step.from_entity, step.to_entity]),
+  ].filter((r): r is string => Boolean(r));
+
 async function collectDecisions(
   store: GraphPrimitives,
   ns: string,
   relationIds: Set<string>,
+  dist: Map<string, number>,
   asOf: ops.AsOf | null = null,
-): Promise<DecisionTrace[]> {
-  if (!relationIds.size) return [];
-  const tids = await ops.tracesTouchingRelations(store, ns, [...relationIds].sort(comparePy));
-  const traces = await ops.getTraces(store, ns, [...tids.keys()].sort(comparePy));
-  return traces.filter(
-    (t) =>
-      asOf === null ||
-      (epochMicros(ops.effectiveTime(t)) <= epochMicros(asOf.valid) && ops.knownBy(t.created_at, asOf.known)),
-  );
+): Promise<[DecisionTrace[], Set<string>]> {
+  if (!relationIds.size && !dist.size) return [[], new Set()];
+  const [stepped, named] = await Promise.all([
+    ops.tracesTouchingRelations(store, ns, [...relationIds].sort(comparePy)),
+    ops.tracesNamingEntities(store, ns, [...dist.keys()].sort(comparePy)),
+  ]);
+  const distOf = distanceIn(dist);
+  const nearest = (t: DecisionTrace): number => Math.min(dist.size + 1, ...decisionRefs(t).map(distOf));
+  const traces = (await ops.getTraces(store, ns, [...new Set([...stepped.keys(), ...named])].sort(comparePy)))
+    .sort((a, b) => nearest(a) - nearest(b) || comparePy(a.id, b.id))
+    .filter(
+      (t) =>
+        asOf === null ||
+        (epochMicros(ops.effectiveTime(t)) <= epochMicros(asOf.valid) && ops.knownBy(t.created_at, asOf.known)),
+    );
+  return [traces, new Set(stepped.keys())];
 }
 
 /**
@@ -1830,23 +1852,16 @@ async function run(
     relations = within(relations, dist);
   }
 
-  let [, decisions, preferences] = await Promise.all([
+  let [, [decisions, stepped], preferences] = await Promise.all([
     load(store, ns, known, dist.keys()),
-    collectDecisions(store, ns, new Set(relations.map((r) => r.id)), asOf),
+    collectDecisions(store, ns, new Set(relations.map((r) => r.id)), dist, asOf),
     collectPreferences(store, ns, dist.keys(), valid),
   ]);
   let entities = [...dist.keys()].flatMap((eid) => known.get(eid) ?? []);
   if (asOf !== null) entities = await ops.entitiesAsOf(store, ns, entities, asOf);
 
   if (asOf !== null && valid !== null && decisions.length) {
-    const refsOf = (d: DecisionTrace): string[] =>
-      [
-        d.actor_entity,
-        d.outcome_entity,
-        ...d.alternative_entities,
-        ...d.steps.flatMap((step) => [step.from_entity, step.to_entity]),
-      ].filter((r): r is string => Boolean(r));
-    const refs = [...new Set(decisions.flatMap(refsOf))].sort(comparePy);
+    const refs = [...new Set(decisions.flatMap(decisionRefs))].sort(comparePy);
     await load(store, ns, known, refs);
     const visible = await visibleAt(
       store,
@@ -1855,8 +1870,11 @@ async function run(
       asOf,
       valid,
     );
-    decisions = decisions.filter((d) => refsOf(d).every((r) => visible.has(r)));
+    decisions = decisions.filter((d) => decisionRefs(d).every((r) => visible.has(r)));
   }
+  const named = decisions.filter((d) => !stepped.has(d.id)).slice(0, maxNodes);
+  const capped = new Set([...stepped, ...named.map((d) => d.id)]);
+  decisions = decisions.filter((d) => capped.has(d.id));
   const shown = new Map(entities.map((e) => [e.id, e]));
   let passages = await collectPassages(store, ns, entities, dist, queryTokens, asOf);
   if (query !== null) passages = fusePassages(passages, await passageHits(store, ns, queryTokens, MAX_PASSAGES, asOf));

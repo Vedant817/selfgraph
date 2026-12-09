@@ -393,6 +393,8 @@ await graph.decisions.create(
 - In Python every field after `title` is keyword-only.
 - `steps` defaults to `[]`. Each is the id of an existing relation, possibly
   retired. They are kept in order and not checked to form a path.
+- `retrieve` collects a decision with or without steps: through a step relation
+  it keeps, or through its actor, outcome, or an alternative entity it reaches.
 - `status` defaults to `"completed"`.
 - The derived id hashes the actor and title. A second `create` with both equal
   raises `ConflictError`, while `insert.facts` and `insert.text` update the
