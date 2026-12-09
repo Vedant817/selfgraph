@@ -54,6 +54,123 @@ def test_replace_source_with_facts_retires_what_only_older_versions_stated():
     assert [relation.type for relation in second.relations] == ["JOINED"]
 
 
+MEMORY = {
+    "entities": [
+        {"type": "Person", "name": "Ann Lee"},
+        {"type": "Tool", "name": "Stripe"},
+        {"type": "Tool", "name": "Adyen"},
+        {"type": "Practice", "name": "Mocks"},
+    ],
+    "preferences": [
+        {
+            "subject_entity": "person:ann-lee",
+            "key": "practice",
+            "value_entity": "practice:mocks",
+            "stance": "disinterest",
+        }
+    ],
+    "decisions": [{"title": "Use Stripe", "outcome_entity": "tool:stripe", "status": "active"}],
+}
+ADYEN = {
+    "entities": [{"type": "Tool", "name": "Adyen"}],
+    "decisions": [{"title": "Use Adyen", "outcome_entity": "tool:adyen", "status": "active"}],
+}
+
+
+def test_replace_source_retires_preferences_and_reverses_decisions_only_older_versions_stated():
+    g = fresh_graph("replace-memory")
+    first = run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="note", facts=MEMORY))
+    [pref], [dec] = first.preferences, first.decisions
+    second = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    reason = "only older versions of source note stated it"
+    assert sorted((w.code, w.message) for w in second.warnings) == [
+        ("fact_retired_by_source", f"decision {dec.id} was marked reversed: {reason}"),
+        ("fact_retired_by_source", f"preference {pref.id} was retired: {reason}"),
+    ]
+    assert sorted((d.title, d.status) for d in run(g.decisions.list()).items) == [
+        ("Use Adyen", "active"),
+        ("Use Stripe", "reversed"),
+    ]
+    [retired] = run(g.preferences.versions(pref.id))
+    assert (retired.is_current, retired.invalidated_by) == (False, second.source_version)
+    assert "Mocks" not in run(g.retrieve("what does Ann think of mocks")).context
+    third = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    assert third.warnings == []
+
+
+def test_replace_source_keeps_preferences_and_decisions_another_source_states():
+    g = fresh_graph("replace-memory-kept")
+    first = run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="note", facts=MEMORY))
+    run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="other", facts=MEMORY))
+    second = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    assert second.warnings == []
+    assert run(g.preferences.get(first.preferences[0].id)).is_current
+    assert run(g.decisions.get(first.decisions[0].id)).status == "active"
+    third = run(g.insert.text("Use Adyen.", source_id="other", replace_source=True, facts=ADYEN))
+    assert [w.code for w in third.warnings] == ["fact_retired_by_source"] * 2
+    assert run(g.preferences.get(first.preferences[0].id)) is None
+    assert run(g.decisions.get(first.decisions[0].id)).status == "reversed"
+
+
+def test_replace_source_brings_back_a_preference_the_text_states_again():
+    g = fresh_graph("replace-memory-back")
+    first = run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="note", facts=MEMORY))
+    second = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    third = run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="note", replace_source=True, facts=MEMORY))
+    assert [p.is_current for p in third.preferences] == [True]
+    versions = run(g.preferences.versions(first.preferences[0].id))
+    assert sorted((v.is_current, v.invalidated_by) for v in versions) == [
+        (False, second.source_version),
+        (True, None),
+    ]
+    assert run(g.preferences.get(first.preferences[0].id)).is_current
+    assert run(g.decisions.get(first.decisions[0].id)).status == "active"
+
+
+@pytest.mark.parametrize("unmerge", [False, True])
+def test_replace_source_retires_preferences_and_decisions_an_entity_merge_moved(unmerge):
+    g = fresh_graph(f"replace-memory-merge-{unmerge}")
+    facts = {**MEMORY, "relations": [{"from_entity": "person:ann-lee", "type": "USES", "to_entity": "tool:stripe"}]}
+    facts["decisions"] = [{**MEMORY["decisions"][0], "actor_entity": "person:ann-lee"}]
+    first = run(g.insert.text("Ann avoids mocks. Ann uses Stripe.", source_id="note", facts=facts))
+    run(g.entities.create("Annie", "Person"))
+    moved = run(g.entities.merge("person:annie", "person:ann-lee"))
+    if unmerge:
+        run(g.entities.unmerge(moved.merges[0].id))
+    held = first if unmerge else moved
+    [rel], [pref], [dec] = held.relations, held.preferences, held.decisions
+    second = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    reason = "only older versions of source note stated it"
+    assert sorted(w.message for w in second.warnings) == [
+        f"decision {dec.id} was marked reversed: {reason}",
+        f"preference {pref.id} was retired: {reason}",
+        f"relation {rel.id} was retired: {reason}",
+    ]
+    assert run(g.preferences.get(pref.id)) is None
+    assert run(g.decisions.get(dec.id)).status == "reversed"
+
+
+def test_deleting_an_entity_drops_the_source_evidence_of_its_preferences_and_decisions():
+    g = fresh_graph("replace-memory-delete")
+    adyen = {"subject_entity": "person:ann-lee", "key": "tool", "value_entity": "tool:adyen"}
+    facts = {**MEMORY, "preferences": [*MEMORY["preferences"], adyen]}
+    first = run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="note", facts=facts))
+    [kept] = [p.id for p in first.preferences if p.value_entity == "tool:adyen"]
+    run(g.entities.delete("practice:mocks"))
+    run(g.entities.delete("tool:stripe"))
+    run(g.entities.create("Mocks", "Practice"))
+    run(g.entities.create("Stripe", "Tool"))
+    pref = run(g.preferences.create("person:ann-lee", "practice", "practice:mocks", stance="disinterest"))
+    dec = run(g.decisions.create("Use Stripe", outcome_entity="tool:stripe", status="active"))
+    assert {pref.id, kept} == {p.id for p in first.preferences}
+    assert dec.id == first.decisions[0].id
+    second = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    reason = "only older versions of source note stated it"
+    assert [w.message for w in second.warnings] == [f"preference {kept} was retired: {reason}"]
+    assert run(g.preferences.get(pref.id)).is_current
+    assert run(g.decisions.get(dec.id)).status == "active"
+
+
 def test_strict_mode_rejects_caller_facts_outside_the_schema():
     g = fresh_graph("strict", schema={"entities": [{"name": "Person"}]}, schema_mode="strict")
     with pytest.raises(ValidationError) as caught:

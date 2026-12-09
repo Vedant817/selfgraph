@@ -446,6 +446,9 @@ export class Insert {
         );
       }
 
+      const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
+      if (baseEvidence.length) await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt);
+
       const merges =
         resolution === null
           ? []
@@ -461,7 +464,7 @@ export class Insert {
               ns,
               source.source_id,
               sourceVersion,
-              [...prior].filter((id) => !produced.has(id)),
+              [...prior].filter((id) => !produced.has(id) && !stated.has(id)),
               at,
               createdAt,
               source.restated,

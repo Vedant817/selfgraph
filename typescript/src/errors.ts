@@ -138,7 +138,7 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   certified_deleted:
     "A delete removed a certified relation. Ask the user whether the fact still holds, and create and certify it again if it does.",
   fact_retired_by_source:
-    "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the source changed on purpose.",
+    "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked reversed for a decision. Nothing to fix if the source changed on purpose.",
   placeholder_created:
     "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
   rows_folded:

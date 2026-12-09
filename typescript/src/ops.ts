@@ -740,6 +740,29 @@ async function planEvidence(
 }
 
 /**
+ * Record an insert's source-level evidence for the preferences and decisions it stated, so replace_source can
+ * retire one that only replaced versions stated.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param targets (Iterable<string>): the preference and decision ids.
+ * @param evidence (readonly Evidence[]): the insert's source-level evidence.
+ * @param known (Date): the write's timestamp.
+ * @return (Promise<void>): nothing.
+ */
+export async function recordEvidence(
+  runner: Runner,
+  ns: string,
+  targets: Iterable<string>,
+  evidence: readonly Evidence[],
+  known: Date,
+): Promise<void> {
+  const items = [...targets].flatMap((t) => evidence.map((ev) => [t, ev] as const));
+  const [records] = await planEvidence(runner, ns, items, new Set());
+  await writeEvidence(runner, ns, records, known);
+}
+
+/**
  * Write evidence records, each new one stamped with the write that recorded it, for known_at reads.
  *
  * A stored record rewritten with more statements keeps the created_at it already has.
@@ -1790,7 +1813,7 @@ export async function deleteTraceQuietly(
 }
 
 /**
- * Delete decision traces in id order, each with the ids of its steps a lookup found.
+ * Delete decision traces in id order, each with the ids of its steps a lookup found, and their evidence.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -1806,6 +1829,7 @@ async function deleteTraces(
   for (const tid of [...traces.keys()].sort(comparePy)) {
     if (await deleteTraceQuietly(runner, ns, tid, traces.get(tid)!)) deleted += 1;
   }
+  await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", [...traces.keys()].sort(comparePy));
   return deleted;
 }
 
@@ -2196,6 +2220,8 @@ export async function deleteEntities(
   );
   for (const batch of batches(profiles)) await runner.deleteNodes(ns, L_PROFILE, batch);
   for (const batch of batches(evidence.map(idOf))) await runner.deleteNodes(ns, L_EVIDENCE, batch);
+  const gonePrefs = [...authored, ...valued].filter((e) => isPreferenceType(e.type)).map((e) => idOf(e.props));
+  await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", dedupList(gonePrefs));
   for (const batch of batches(eids)) await deleteEntityNodes(runner, ns, batch);
   for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
   for (const batch of batches(merges)) await runner.deleteNodes(ns, L_MERGE, batch);
@@ -4971,8 +4997,9 @@ export async function storeSchema(runner: Runner, ns: string, schema: ParsedSche
 
 /**
  * Make one version of a source replace its others: mark them replaced_at and replaced_by, so retrieval stops quoting
- * them, and retire the current relations among some candidates whose every evidence record is from one of them, as a
- * newer fact retires one: invalidated_at is set and nothing is deleted. Each version keeps its replacements, with when
+ * them, and retire the current relations and preferences among some candidates whose every evidence record is from
+ * one of them, as a newer fact retires one: invalidated_at is set and nothing is deleted. Such a decision is marked
+ * reversed. Each version keeps its replacements, with when
  * each was written and undone, in replacements_json for known_at reads.
  *
  * A relation with evidence from the given version, or from a version of another source that was not itself replaced,
@@ -5095,6 +5122,8 @@ async function statedElsewhere(runner: Runner, ns: string, sourceId: string, ids
 /**
  * Retire the candidates no current evidence supports, and mark every version of the source but one replaced.
  *
+ * A relation or preference is retired at the effective time, and a decision is marked reversed.
+ *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the source id.
@@ -5128,9 +5157,24 @@ async function supersedeSource(
   const retired: string[] = [];
   const retirements: Array<readonly [EdgeRow, string, Date]> = [];
   const warnings: InsertWarning[] = [];
-  for (const rid of candidates) {
-    if ((support.get(rid) ?? []).some(active)) continue;
+  const unstated = candidates.filter((rid) => !(support.get(rid) ?? []).some(active));
+  const traces = await nodesById(runner, ns, L_TRACE, unstated);
+  const ended = { invalidated_at: toIso(at), invalidated_by: by, invalidated_known_at: toIso(known) };
+  for (const rid of unstated) {
+    const trace = traces.get(rid);
+    if (trace !== undefined) {
+      if (trace.status !== "reversed") {
+        await runner.upsertNode(ns, L_TRACE, rid, { ...trace, status: "reversed", updated_at: toIso(known) });
+        warnings.push(insertWarning("fact_retired_by_source", `decision ${rid} was marked reversed: ${reason}`));
+      }
+      continue;
+    }
     const edge = await runner.getCurrentEdge(ns, rid);
+    if (edge !== null && isPreferenceType(edge.type)) {
+      await runner.updateCurrentEdge(ns, rid, { is_current: false, ...ended });
+      warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
+      continue;
+    }
     if (edge === null || !isRelationType(edge.type)) continue;
     if (edge.props.certified_at !== null && edge.props.certified_at !== undefined) {
       const message = `relation ${rid} is certified, so it stays current though source ${sourceId} no longer states it`;
@@ -5354,7 +5398,7 @@ export async function requirePreferenceIdentities(
 /**
  * Insert-semantics upsert of a preference: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current retires its opposite stance (see settlePreference).
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current retires its opposite stance (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -5412,7 +5456,12 @@ export async function upsertPreference(
     base.about_entity === aboutEntity &&
     deepEqual(base.properties, mergedProps);
   if (same && current !== null && toIso(current.event_time) === toIso(eventTime)) return current;
-  if (same && base.invalidated_at != null && (named === null || named.getTime() <= base.invalidated_at.getTime()))
+  if (
+    same &&
+    base.invalidated_at != null &&
+    !bySource(base.invalidated_by) &&
+    (named === null || named.getTime() <= base.invalidated_at.getTime())
+  )
     return base;
   const ends = { value_entity: pref.value_entity, profile_id: profileId, stance: pref.stance };
   const written = await writePreferenceVersion(runner, ns, ends, props, current !== null);
@@ -5681,6 +5730,7 @@ export async function deletePreference(runner: Runner, ns: string, pid: string):
   const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
   if (!versions.length) throw new NotFoundError("Preference", pid, undefined, { namespace: ns });
   const dropped = versions.length - authoredVersions(versions);
+  await deleteEvidence(runner, ns, pid);
   return { ...NO_DELETES, warnings: [], deleted_preference_versions: (await runner.deleteEdges(ns, pid)) - dropped };
 }
 
@@ -6141,6 +6191,7 @@ export async function deleteTrace(runner: Runner, ns: string, tid: string): Prom
   if (!(await deleteTraceQuietly(runner, ns, tid))) {
     throw new NotFoundError("DecisionTrace", tid, undefined, { namespace: ns });
   }
+  await deleteEvidence(runner, ns, tid);
   return { ...NO_DELETES, warnings: [], deleted_decisions: 1 };
 }
 

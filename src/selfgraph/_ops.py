@@ -900,6 +900,23 @@ async def _plan_evidence(
     return records, counts
 
 
+async def record_evidence(
+    runner: Any, ns: str, targets: Iterable[str], evidence: list[Evidence], known: datetime
+) -> None:
+    """Record an insert's source-level evidence for the preferences and decisions it stated, so replace_source can
+    retire one that only replaced versions stated.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param targets (Iterable[str]): the preference and decision ids.
+    @param evidence (list[Evidence]): the insert's source-level evidence.
+    @param known (datetime): the write's timestamp.
+    @return (None): nothing.
+    """
+    records, _ = await _plan_evidence(runner, ns, [(t, ev) for t in targets for ev in evidence], new_targets=set())
+    await _write_evidence(runner, ns, records, known)
+
+
 async def _write_evidence(runner: Any, ns: str, records: list[tuple[str, dict]], known: datetime) -> None:
     """Write evidence records, each new one stamped with the write that recorded it, for known_at reads.
 
@@ -1990,14 +2007,16 @@ async def _read_alongside(
 
 
 async def _delete_traces(runner: Any, ns: str, traces: Mapping[str, Collection[str]]) -> int:
-    """Delete decision traces in id order, each with the ids of its steps a lookup found.
+    """Delete decision traces in id order, each with the ids of its steps a lookup found, and their evidence.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param traces (Mapping[str, Collection[str]]): each trace id and its found step ids.
     @return (int): how many traces had a node or a found step removed.
     """
-    return sum([await _delete_trace_quietly(runner, ns, tid, traces[tid]) for tid in sorted(traces)])
+    deleted = sum([await _delete_trace_quietly(runner, ns, tid, traces[tid]) for tid in sorted(traces)])
+    await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(traces))
+    return deleted
 
 
 async def _traces_touching_relations(runner: Any, ns: str, rids: list[str]) -> dict[str, set[str]]:
@@ -2257,6 +2276,8 @@ async def delete_entities(
         await runner.delete_nodes(ns, L_PROFILE, batch)
     for batch in _batches([n["id"] for n in evidence]):
         await runner.delete_nodes(ns, L_EVIDENCE, batch)
+    gone_prefs = [e["props"]["id"] for e in (*authored, *valued) if _is_preference_type(e["type"])]
+    await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", _dedup_list(gone_prefs))
     for batch in _batches(eids):
         await delete_entity_nodes(runner, ns, batch)
     for batch in _batches([n["id"] for n in entries]):
@@ -4766,8 +4787,9 @@ async def replace_source(
     restated: bool = False,
 ) -> tuple[list[str], list[InsertWarning]]:
     """Make one version of a source replace its others: mark them replaced_at and replaced_by, so retrieval stops
-    quoting them, and retire the current relations among some candidates whose every evidence record is from one of
-    them, as a newer fact retires one: invalidated_at is set and nothing is deleted. Each version keeps its
+    quoting them, and retire the current relations and preferences among some candidates whose every evidence record
+    is from one of them, as a newer fact retires one: invalidated_at is set and nothing is deleted. Such a decision
+    is marked reversed. Each version keeps its
     replacements, with when each was written and undone, in replacements_json for known_at reads.
 
     A relation with evidence from the given version, or from a version of another source that was not itself
@@ -4885,6 +4907,8 @@ async def _supersede_source(
 ) -> tuple[list[str], list[InsertWarning]]:
     """Retire the candidates no current evidence supports, and mark every version of the source but one replaced.
 
+    A relation or preference is retired at the effective time, and a decision is marked reversed.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the source id.
@@ -4907,10 +4931,24 @@ async def _supersede_source(
     retired: list[str] = []
     retirements: list[tuple[dict, str, datetime]] = []
     warnings: list[InsertWarning] = []
-    for rid in candidates:
-        if any(map(active, support.get(rid, []))):
+    unstated = [rid for rid in candidates if not any(map(active, support.get(rid, [])))]
+    traces = await _nodes_by_id(runner, ns, L_TRACE, unstated)
+    ended = {"invalidated_at": to_iso(at), "invalidated_by": by, "invalidated_known_at": to_iso(known)}
+    for rid in unstated:
+        if rid in traces:
+            if traces[rid]["status"] != "reversed":
+                await runner.upsert_node(
+                    ns, L_TRACE, rid, {**traces[rid], "status": "reversed", "updated_at": to_iso(known)}
+                )
+                message = f"decision {rid} was marked reversed: {reason}"
+                warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
             continue
         edge = await runner.get_current_edge(ns, rid)
+        if edge is not None and _is_preference_type(edge["type"]):
+            await runner.update_current_edge(ns, rid, {"is_current": False, **ended})
+            message = f"preference {rid} was retired: {reason}"
+            warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
+            continue
         if edge is None or not _is_relation_type(edge["type"]):
             continue
         if edge["props"].get("certified_at") is not None:
@@ -5107,8 +5145,8 @@ async def upsert_preference(
 
     A preference an interrupted update left with no current version is written again from its newest version. One an
     opposite stance retired stays retired unless the write changes it or names an event time after its retirement,
-    and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current
-    retires its opposite stance (see _settle_preference).
+    one a replaced source retired is current again, and a reasserted one does not inherit the retired event time.
+    With settle, a preference that becomes current retires its opposite stance (see _settle_preference).
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -5165,7 +5203,12 @@ async def upsert_preference(
     )
     if same and current is not None and to_iso(current.event_time) == to_iso(event_time):
         return current
-    if same and base.invalidated_at is not None and (named is None or aware(named) <= base.invalidated_at):
+    if (
+        same
+        and base.invalidated_at is not None
+        and not _by_source(base.invalidated_by)
+        and (named is None or aware(named) <= base.invalidated_at)
+    ):
         return base
     written = await _write_preference_version(
         runner, ns, profile_id, pref.value_entity, pref.stance, props, retire=current is not None
@@ -5466,6 +5509,7 @@ async def delete_preference(runner: Any, ns: str, pid: str) -> dict[str, int]:
     if not versions:
         raise NotFoundError("Preference", pid, namespace=ns)
     dropped = len(versions) - _authored_versions(versions)
+    await _delete_evidence(runner, ns, pid)
     return {**_NO_DELETES, "deleted_preference_versions": await runner.delete_edges(ns, pid) - dropped}
 
 
@@ -5892,6 +5936,7 @@ async def delete_trace(runner: Any, ns: str, tid: str) -> dict[str, int]:
     _ids._require_str("decision id", tid)
     if not await _delete_trace_quietly(runner, ns, tid):
         raise NotFoundError("DecisionTrace", tid, namespace=ns)
+    await _delete_evidence(runner, ns, tid)
     return {**_NO_DELETES, "deleted_decisions": 1}
 
 

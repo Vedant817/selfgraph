@@ -581,7 +581,7 @@ async def merge_relations(
 
 
 async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None:
-    """Move the evidence of entities or relations that changed id onto their new ids, rederiving each evidence id.
+    """Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.

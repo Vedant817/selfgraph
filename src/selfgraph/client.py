@@ -1520,6 +1520,10 @@ class SelfGraph:
                     )
                 )
 
+            stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
+            if base_evidence:
+                await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
+
             merges = []
             if resolution is not None:
                 merges = await save_merges(
@@ -1539,7 +1543,7 @@ class SelfGraph:
                     ([], [])
                     if incomplete
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
+                        tx, ns, source_id, source_version, prior - produced - stated, at, created_at, restated
                     )
                 )
                 found.extend(notes)
