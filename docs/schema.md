@@ -277,6 +277,11 @@ included, are current afterwards, and a relation that stays retired is re-pointe
 to the one that now displaces it. A retirement by the LLM judge stays as it is
 (see [updating and deleting](resources.md#updating-and-deleting)).
 
+A source that stops stating a relation, through `replace_source`, `sync`, or the
+code index, settles its endpoints the same way. Only a relation still stated
+comes back: by the new text, another source, or hand, or with no evidence (see
+[replacing a source](inserting.md#replacing-a-source)).
+
 Moving a relation to another `event_time` settles its endpoints again the same
 way, under `supersede` and `llm`. That covers `relations.update` with a new
 `event_time` and an insert that restates a stored relation with a different

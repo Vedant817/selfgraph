@@ -61,6 +61,18 @@ const note = (g: SelfGraph, company: string | null, version: number, eventTime?:
     ...(eventTime ? { event_time: eventTime } : {}),
   });
 
+const employerLines: Extractor = {
+  extract: async (doc) => ({
+    entities: PEOPLE,
+    relations: doc.text.split("\n").map((line) => {
+      const [company, since] = line.replace("Ann works at ", "").split(" since ");
+      return { ...annAt(company!.toLowerCase()), event_time: since };
+    }),
+  }),
+};
+
+const employer = (company: string, year: number) => `Ann works at ${company} since ${year}-01-01`;
+
 const currentIds = async (g: SelfGraph) => (await g.relations.list()).items.map((r) => r.id);
 
 /**
@@ -1571,6 +1583,65 @@ function suite(spec: StoreSpec): void {
     await note(g, "globex", 1);
     await note(g, null, 2);
     expect(await currentIds(g)).toEqual([]);
+  });
+
+  it("a removed source brings back the relation another source still states", async () => {
+    let g = open({ contradiction: "supersede", schema: SPEC, extractor: employerLines });
+    await g.insert.sync(
+      { "acme.md": employer("Acme", 2020), "globex.md": employer("Globex", 2022) },
+      { remove_missing: true },
+    );
+    expect(await currentIds(g)).toEqual([GLOBEX]);
+    const res = await g.insert.sync({ "acme.md": employer("Acme", 2020) }, { remove_missing: true });
+    expect(res.sources.map((s) => [s.source_id, s.status])).toEqual([
+      ["acme.md", "unchanged"],
+      ["globex.md", "removed"],
+    ]);
+    expect(await currentIds(g)).toEqual([ACME]);
+
+    g = open({ contradiction: "supersede", schema: SPEC, extractor: employerLines });
+    await g.insert.sync({ "note.md": employer("Acme", 2020) }, { remove_missing: true });
+    await g.insert.sync({ "note.md": employer("Globex", 2022) }, { remove_missing: true });
+    await g.insert.sync({}, { remove_missing: true });
+    expect(await currentIds(g)).toEqual([]);
+  });
+
+  it("removed sources bring back the stated relation in any order", async () => {
+    const g = open({ contradiction: "supersede", schema: SPEC, extractor: employerLines });
+    const acme = employer("Acme", 2020);
+    const globex = employer("Globex", 2022);
+    await g.insert.sync({ "a.md": acme, "i.md": employer("Initech", 2021), "g.md": globex }, { remove_missing: true });
+    await g.insert.sync({ "a.md": acme, "g.md": globex }, { remove_missing: true });
+    expect(await currentIds(g)).toEqual([GLOBEX]);
+    await g.insert.sync({ "a.md": acme }, { remove_missing: true });
+    expect(await currentIds(g)).toEqual([ACME]);
+  });
+
+  it("a removed source settles under the call schema and mode", async () => {
+    const acme = employer("Acme", 2020);
+    const cases = [
+      [null, { schema: SPEC }, [ACME]],
+      [SPEC, { contradiction: "warn" as const }, []],
+    ] as const;
+    for (const [schema, options, expected] of cases) {
+      const g = open({ contradiction: "supersede", schema, extractor: employerLines });
+      await g.insert.sync({ "acme.md": acme, "globex.md": employer("Globex", 2022) }, { schema: SPEC });
+      expect(await currentIds(g)).toEqual([GLOBEX]);
+      await g.insert.sync({ "acme.md": acme }, { remove_missing: true, ...options });
+      expect(await currentIds(g)).toEqual(expected);
+    }
+  });
+
+  it("a source edit brings back the relation another source still states", async () => {
+    const g = open({ contradiction: "supersede", schema: SPEC });
+    await g.insert.text("Ann works at Acme.", {
+      source_id: "acme",
+      facts: { entities: PEOPLE, relations: [annAt("acme", 2020)] },
+    });
+    await note(g, "globex", 0);
+    expect(await currentIds(g)).toEqual([GLOBEX]);
+    await note(g, null, 1);
+    expect(await currentIds(g)).toEqual([ACME]);
   });
 
   it("reads entity property edits as of a time and known at a time", async () => {

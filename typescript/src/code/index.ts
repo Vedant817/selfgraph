@@ -375,7 +375,7 @@ export class Code {
       const path = entity.properties.path;
       if (typeof path !== "string" || kept.has(path) || !Object.hasOwn(entity.properties, "digest")) continue;
       const at = now();
-      const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, path, at, at));
+      const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, path, at, at, this.graph.caps()));
       if (removed === null) continue;
       const [retired, notes] = removed;
       files.push({

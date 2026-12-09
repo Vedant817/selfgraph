@@ -1544,7 +1544,7 @@ class SelfGraph:
                 )
                 found.extend(notes)
                 if conflicts == "supersede" and caps:
-                    relations = await _ops.restore_stated(tx, ns, retired, relations, caps, created_at)
+                    relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:

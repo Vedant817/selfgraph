@@ -318,7 +318,8 @@ class Insert:
                 raise ValidationError(f"sources[{source_id!r}] must be text without NUL characters")
         instructions = as_input(ExtractionInstructions, instructions, "instructions")
         prompts = as_input(ExtractionPrompts, prompts, "prompts")
-        extractor = self._c._build_extractor(instructions, prompts, schema=as_schema(schema), chunking=chunking)
+        active = as_schema(schema)
+        extractor = self._c._build_extractor(instructions, prompts, schema=active, chunking=chunking)
         fingerprint = _fingerprint(extractor, self._tier(extractor), chunking)
         ns = self._c.namespace
         synced: list[SyncedSource] = []
@@ -328,7 +329,7 @@ class Insert:
             if text is None:
                 continue
             if not text.strip():
-                await self._remove(source_id, synced, warnings)
+                await self._remove(source_id, synced, warnings, active, contradiction)
                 continue
             version = source_version_id(source_id, content_hash(text.encode("utf-8")))
             reader = await self._c._reader()
@@ -375,20 +376,33 @@ class Insert:
         if remove_missing and not any(s.status == "failed" for s in synced):
             for source_id in await _ops.source_ids(await self._c._reader(), ns, key):
                 if source_id not in sources:
-                    await self._remove(source_id, synced, warnings)
+                    await self._remove(source_id, synced, warnings, active, contradiction)
         return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
 
-    async def _remove(self, source_id: str, synced: list[SyncedSource], warnings: list[InsertWarning]) -> None:
+    async def _remove(
+        self,
+        source_id: str,
+        synced: list[SyncedSource],
+        warnings: list[InsertWarning],
+        schema: Schema | None,
+        contradiction: ContradictionMode | None,
+    ) -> None:
         """Retire a source as replace_source would, with a removed status and its warnings when a version was current.
 
         @param source_id (str): the source id.
         @param synced (list[SyncedSource]): the sync's statuses, appended to.
         @param warnings (list[InsertWarning]): the sync's warnings, appended to.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param contradiction (ContradictionMode | None): the per-call contradiction mode, or None for the graph's.
         @return (None): nothing.
         """
         at = now()
         ns = self._c.namespace
-        removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at))
+        mode, caps = self._c._contradiction_for(contradiction, schema if schema is not None else self._c._schema)
+        settle = caps if mode in ("supersede", "llm") else None
+        removed = await self._c._in_tx(
+            partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at, caps=settle)
+        )
         if removed is None:
             return
         retired, notes = removed

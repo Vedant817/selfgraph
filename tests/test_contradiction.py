@@ -14,7 +14,7 @@ from helpers import (
     works_at,
 )
 
-from selfgraph import ConflictError, NotFoundError, ValidationError, ids
+from selfgraph import ConflictError, Extraction, NotFoundError, ValidationError, ids
 from selfgraph.runtime import settings_from_env
 
 SPEC = {
@@ -1114,3 +1114,67 @@ def test_replaced_source_brings_back_only_the_displaced_relations_it_states():
     _note(g, "globex", 1)
     _note(g, None, 2)
     assert _current(g) == []
+
+
+class _EmployerLines:
+    async def extract(self, document):
+        """Read one "Ann works at COMPANY since DATE" relation per line.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        relations = []
+        for line in document.text.splitlines():
+            company, since = line.removeprefix("Ann works at ").split(" since ")
+            relations.append(works_at(company.lower(), event_time=since))
+        return Extraction.model_validate({"entities": PEOPLE, "relations": relations})
+
+
+def _employer(company, year):
+    return f"Ann works at {company} since {year}-01-01"
+
+
+def test_removed_source_brings_back_the_relation_another_source_still_states():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    acme = _employer("Acme", 2020)
+    run(g.insert.sync({"acme.md": acme, "globex.md": _employer("Globex", 2022)}, remove_missing=True))
+    assert _current(g) == [GLOBEX]
+    res = run(g.insert.sync({"acme.md": acme}, remove_missing=True))
+    assert [(s.source_id, s.status) for s in res.sources] == [("acme.md", "unchanged"), ("globex.md", "removed")]
+    assert _current(g) == [ACME]
+
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    run(g.insert.sync({"note.md": _employer("Acme", 2020)}, remove_missing=True))
+    run(g.insert.sync({"note.md": _employer("Globex", 2022)}, remove_missing=True))
+    run(g.insert.sync({}, remove_missing=True))
+    assert _current(g) == []
+
+
+def test_source_edit_brings_back_the_relation_another_source_still_states():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede")
+    facts = {"entities": PEOPLE, "relations": [works_at("acme", 2020)]}
+    run(g.insert.text("Ann works at Acme.", source_id="acme", facts=facts))
+    _note(g, "globex", 0)
+    assert _current(g) == [GLOBEX]
+    _note(g, None, 1)
+    assert _current(g) == [ACME]
+
+
+def test_removed_sources_bring_back_the_stated_relation_in_any_order():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    texts = {"a.md": _employer("Acme", 2020), "i.md": _employer("Initech", 2021), "g.md": _employer("Globex", 2022)}
+    run(g.insert.sync(texts, remove_missing=True))
+    run(g.insert.sync({"a.md": texts["a.md"], "g.md": texts["g.md"]}, remove_missing=True))
+    assert _current(g) == [GLOBEX]
+    run(g.insert.sync({"a.md": texts["a.md"]}, remove_missing=True))
+    assert _current(g) == [ACME]
+
+
+def test_removed_source_settles_under_the_call_schema_and_mode():
+    acme = _employer("Acme", 2020)
+    for graph_schema, options, expected in [(None, {"schema": SPEC}, [ACME]), (SPEC, {"contradiction": "warn"}, [])]:
+        g = fresh_graph("contra", schema=graph_schema, contradiction="supersede", extractor=_EmployerLines())
+        run(g.insert.sync({"acme.md": acme, "globex.md": _employer("Globex", 2022)}, schema=SPEC))
+        assert _current(g) == [GLOBEX]
+        run(g.insert.sync({"acme.md": acme}, remove_missing=True, **options))
+        assert _current(g) == expected
