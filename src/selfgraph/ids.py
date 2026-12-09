@@ -261,7 +261,9 @@ _PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
 _SYMBOL = re.compile(f"[{SYMBOL_CLASS}]+")
 _TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
 _NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
-_DOTTED = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}])(?:[a-z]\.)+[a-z]\.?$")
+_DOTTED = re.compile(
+    rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
+)
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
 _LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
 _DOT_WORD = " dot "

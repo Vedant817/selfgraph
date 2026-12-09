@@ -125,6 +125,19 @@ function suite(spec: StoreSpec) {
     expect(entityId("Person", "Repsol S.A.")).toBe("person:repsol-s-a");
   });
 
+  it("931: the dotted suffix scan is linear in the dotted run", () => {
+    const started = performance.now();
+    expect(entityId("Company", `${"a.".repeat(20000)}!`)).toBe(`company:${Array(20000).fill("a").join("-")}`);
+    expect(performance.now() - started).toBeLessThan(1000);
+    for (const [name, eid] of [
+      ["Acmeb.S.A.", "company:acmeb"],
+      ["X.Y.S.A.", "company:x-y-s-a"],
+      ["Acme X.S.A.", "company:acme-x-s-a"],
+    ]) {
+      expect(entityId("Company", name!)).toBe(eid);
+    }
+  });
+
   it("931: merge keeps the survivor's relation properties", async () => {
     const g = open({ resolver: "exact" });
     await g.entities.create("John Smith", "Person");

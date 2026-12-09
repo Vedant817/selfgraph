@@ -33,7 +33,10 @@ const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLA
 const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
 const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
-const DOTTED = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}])(?:[a-z]\\.)+[a-z]\\.?$`, "gu");
+const DOTTED = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])(?<![a-z]\\.)|(?<=[${WORD_CLASS}${MARK_CLASS}][a-z]\\.))(?:[a-z]\\.)+[a-z]\\.?$`,
+  "gu",
+);
 export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
