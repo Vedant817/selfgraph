@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -63,6 +63,12 @@ it("syncs a folder inside the MCP server's working directory", async () => {
       ["source_skipped", "outer.md", "outer.md was skipped: it leads outside the server's working directory"],
     ]);
     const args = { directory: "notes", globs: ["*.md"], remove_missing: true };
+    const narrowed = (await callTool("sync_folder", args)).result as Synced;
+    expect(narrowed.sources.map((s) => [s.source_id, s.status])).toEqual([
+      ["a.md", "unchanged"],
+      ["inner.md", "unchanged"],
+    ]);
+    rmSync(join(root, "notes", "b.txt"));
     const second = (await callTool("sync_folder", args)).result as Synced;
     expect(second.sources.map((s) => [s.source_id, s.status])).toEqual([
       ["a.md", "unchanged"],

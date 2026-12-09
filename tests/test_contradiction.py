@@ -386,7 +386,7 @@ def test_surface_variants_that_share_an_id_are_one_relation_not_a_conflict():
         {"type": "Company", "name": "Acme Inc"},
     ]
     result = run(g.insert.facts({"entities": ents, "relations": [works_at("acme"), works_at("acme")]}))
-    assert result.warnings == [] and {r.id for r in result.relations} == {ACME}
+    assert [w.code for w in result.warnings] == ["rows_folded"] and {r.id for r in result.relations} == {ACME}
 
 
 def test_a_child_type_with_the_same_name_is_a_different_entity_without_resolution():

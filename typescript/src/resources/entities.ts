@@ -1,5 +1,6 @@
 import { ValidationError } from "../errors.js";
-import { canonicalEntityId } from "../ids.js";
+import { canonicalEntityId, entityId } from "../ids.js";
+import { retypeEntity } from "../maintenance.js";
 import type {
   DeleteResult,
   Entity,
@@ -9,6 +10,7 @@ import type {
   JsonObject,
   MergeRecord,
   Page,
+  RetypeResult,
   UnmergeResult,
 } from "../models.js";
 import * as ops from "../ops.js";
@@ -203,6 +205,28 @@ export class Entities extends Resource {
   }
 
   /**
+   * Give one entity a new type and the id type:<name part>, keeping its relations and their history.
+   *
+   * Its relations move with every version; relation, preference, and decision ids derived from it are derived again; its evidence, profile, decision links, and the merge records it survived follow, as maintenance.renameType moves a whole type. A new id that is already stored throws ConflictError before writing. Retyping the new id back to old_type undoes it. With a schema, an alias becomes its type name, and a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode; the entity is checked against its new type's properties as entities.create checks it.
+   *
+   * @param id (string): the entity id.
+   * @param type (string): the new type.
+   * @return (RetypeResult): the entity under its new id, its old id and type, the relations, preferences, and decisions that moved, and schema warnings.
+   */
+  async retype(id: string, type: string): Promise<RetypeResult> {
+    requireStr("type", type);
+    await this.graph.ensureReady();
+    const { schema } = this.graph;
+    const renamed = canonicalEntityType(ops.cleanText(type), schema);
+    ops.validateEntityIdentity(entityId(renamed, renamed), renamed, renamed);
+    const declared = schema === null || schema.entities.some((t) => t.name === renamed);
+    const warnings = this.typeWarnings("entity", renamed, declared, "type");
+    const check = schema !== null && declared ? this.graph.schemaCheck : undefined;
+    const result = await this.graph.write((tx, ns) => retypeEntity(tx, ns, id, renamed, check));
+    return { ...result, warnings: [...warnings, ...result.warnings] };
+  }
+
+  /**
    * Yield every match across pages, following the list cursor.
    *
    * @param options (object): the list filters, and limit: the page size per fetch, not a cap; iteration yields every match.
@@ -281,7 +305,7 @@ export class Entities extends Resource {
    * Delete an entity, its relations and preferences, and any decision trace that references it.
    *
    * @param id (string): the entity id.
-   * @return (DeleteResult): counts of what was removed.
+   * @return (DeleteResult): counts of what was removed, with a certified_deleted warning for each certified relation removed.
    */
   async delete(id: string): Promise<DeleteResult> {
     return this.graph.write((tx, ns) => ops.deleteEntity(tx, ns, id, this.graph.caps()));
@@ -293,7 +317,7 @@ export class Entities extends Resource {
    * Ids that are not stored are skipped, so the counts say what was removed.
    *
    * @param ids (readonly string[]): the entity ids.
-   * @return (DeleteResult): counts of what was removed, summed over the batch.
+   * @return (DeleteResult): counts of what was removed, summed over the batch, with a certified_deleted warning for each certified relation removed.
    */
   async deleteMany(ids: readonly string[]): Promise<DeleteResult> {
     requireList("ids", ids);

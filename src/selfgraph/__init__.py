@@ -92,6 +92,7 @@ from .models import (
     RenameTypeResult,
     RetrievalResult,
     RetrievalSeed,
+    RetypeResult,
     SearchHit,
     SearchPassage,
     SearchResult,
@@ -119,6 +120,7 @@ if TYPE_CHECKING:
     from .stores.falkordb import FalkorDBStore
     from .stores.hydradb import HydraDBStore
     from .stores.kuzu import KuzuStore
+    from .stores.sqlite import SQLiteStore
 
 _LAZY = {
     "CypherStore": ("selfgraph.stores.cypher", "CypherStore"),
@@ -126,6 +128,7 @@ _LAZY = {
     "FalkorDBStore": ("selfgraph.stores.falkordb", "FalkorDBStore"),
     "HydraDBStore": ("selfgraph.stores.hydradb", "HydraDBStore"),
     "KuzuStore": ("selfgraph.stores.kuzu", "KuzuStore"),
+    "SQLiteStore": ("selfgraph.stores.sqlite", "SQLiteStore"),
 }
 
 
@@ -152,6 +155,7 @@ __all__ = [
     "FalkorDBStore",
     "HydraDBStore",
     "KuzuStore",
+    "SQLiteStore",
     "GraphStore",
     "LLMClient",
     "SameEntity",
@@ -180,6 +184,7 @@ __all__ = [
     "DedupeGroup",
     "DedupeResult",
     "RenameTypeResult",
+    "RetypeResult",
     "MigrateAttributesResult",
     "DuplicateEntityGroup",
     "CypherResult",

@@ -2,9 +2,11 @@ import asyncio
 import time
 
 import pytest
-from helpers import HYDRADB, fresh_graph, make_store, run
+from helpers import HYDRADB, fresh_graph, make_store, run, skip_without_cypher
 
 from selfgraph import SelfGraph, StoreError, ValidationError
+
+pytestmark = skip_without_cypher
 
 SLOW = "UNWIND range(1,1000) AS a UNWIND range(1,1000) AS b UNWIND range(1,1000) AS c RETURN sum(a*b+c) AS n"
 MEDIUM = "UNWIND range(1,1000) AS a UNWIND range(1,1000) AS b RETURN sum(a*b) AS n"

@@ -20,9 +20,11 @@
 ## Use as memory for your coding agent
 
 ```bash
-pip install "selfgraph[mcp,kuzu]"
+pip install "selfgraph[mcp]"
 selfgraph install            # or name agents: selfgraph install claude cursor codex
 ```
+
+The graph lives in one SQLite file per project, with no download. Upgrading from a release that stored it in Kuzu? Run `pip install "selfgraph[kuzu]"` and `selfgraph migrate` once ([switching from Kuzu](https://github.com/hydra-db/selfgraph/blob/main/docs/backends.md#switching-from-kuzu)).
 
 Then restart the agent. Install adds the MCP server and a short block that tells the agent when to recall and what to save. See [MCP quick setup](https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md#quick-setup).
 

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError, mask_uri
-from .runtime import GraphSettings, parse_json, store_kind
+from .runtime import GraphSettings, _switch, parse_json, store_kind
 
 __all__ = [
     "AGENTS",
@@ -36,16 +36,18 @@ __all__ = [
 
 _SERVER = "selfgraph"
 _SKILL = ".claude/skills/selfgraph/SKILL.md"
+_MEMORY = "references/memory.md"
+_READ_ONLY_MEMORY = "references/memory-read-only.md"
 _SECRETS = ("auth", "llm_api_key")
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS = ("post-commit", "post-merge", "post-checkout")
 _HOOK_START = "# >>> selfgraph code hook >>>"
 _HOOK_END = "# <<< selfgraph code hook <<<"
-_HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\n.*?^{re.escape(_HOOK_END)}\n?", re.M | re.S)
+_HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\r?\n.*?^{re.escape(_HOOK_END)}(?:\r?\n)?", re.M | re.S)
 _NOTES_START = "<!-- >>> selfgraph memory >>> -->"
 _NOTES_END = "<!-- <<< selfgraph memory <<< -->"
-_NOTES_BLOCK = re.compile(rf"^{re.escape(_NOTES_START)}\n.*?^{re.escape(_NOTES_END)}\n?", re.M | re.S)
+_NOTES_BLOCK = re.compile(rf"^{re.escape(_NOTES_START)}\r?\n.*?^{re.escape(_NOTES_END)}(?:\r?\n)?", re.M | re.S)
 _MDC_HEAD = "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n"
 _log = logging.getLogger(__name__)
 
@@ -174,7 +176,9 @@ def missing_server_packages(stores: Sequence[str]) -> str | None:
     )
 
 
-_TOML_STRING = re.compile(r"[ \t]*=[ \t]*(\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')")
+_TOML_ITEM = re.compile(r"\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*'")
+_TOML_STRING = re.compile(rf"[ \t]*=[ \t]*({_TOML_ITEM.pattern})")
+_TOML_GAP = re.compile(r"(?:[ \t\r\n]|#[^\n]*)*")
 
 
 def _toml_text(raw: str) -> str | None:
@@ -195,12 +199,41 @@ def _toml_text(raw: str) -> str | None:
         return None
 
 
-def _entry_args(text: str, key: str | None) -> list[str]:
+def _toml_strings(text: str, at: int) -> list[str] | None:
+    """Read a TOML array of strings after a key, on one line or across several.
+
+    @param text (str): the table text.
+    @param at (int): where the `=` after the key starts.
+    @return (list[str] | None): the strings, or None when the value is not an array of strings.
+    """
+    opened = re.compile(r"[ \t]*=[ \t]*\[").match(text, at)
+    if not opened:
+        return None
+    out: list[str] = []
+    i = opened.end()
+    while True:
+        i = _TOML_GAP.match(text, i).end()
+        if text.startswith("]", i):
+            return out
+        item = _TOML_ITEM.match(text, i)
+        value = _toml_text(item[0]) if item else None
+        if item is None or value is None:
+            return None
+        out.append(value)
+        i = _TOML_GAP.match(text, item.end()).end()
+        if text.startswith(",", i):
+            i += 1
+        elif not text.startswith("]", i):
+            return None
+
+
+def _entry_args(text: str, key: str | None, shown: str = "") -> list[str]:
     """Read the selfgraph entry's args from a config file's text.
 
     @param text (str): the config text.
     @param key (str | None): the object that holds the servers, or None for a TOML file.
-    @return (list[str]): the args, or none when they are not a list of strings.
+    @param shown (str): the file as shown to the user.
+    @return (list[str]): the args, or none when they are not a list of strings; TOML args that do not parse raise.
     """
     args: Any = None
     if key is not None:
@@ -215,11 +248,19 @@ def _entry_args(text: str, key: str | None) -> list[str]:
             if parts != list(_TOML_TABLE):
                 continue
             table = "".join(lines[first + 1 : headers[index + 1][0] if index + 1 < len(headers) else len(lines)])
-            found = re.search(r"^args\s*=\s*(\[[^\n]*\])", table, re.M)
-            try:
-                args = parse_json(found[1]) if found else None
-            except ValidationError:
-                args = None
+            at = 0
+            while at < len(table):
+                name = _toml_key(table, at)
+                if name and name[0] == ["args"]:
+                    args = _toml_strings(table, name[1])
+                    if args is None:
+                        raise ValidationError(
+                            f"cannot update {shown!r}: {'.'.join(_TOML_TABLE)} args is not an array of strings; "
+                            "fix or remove it",
+                            code="invalid_setting",
+                            field="args",
+                        )
+                at = table.find("\n", at) + 1 or len(table)
     return list(args) if isinstance(args, list) and all(isinstance(a, str) for a in args) else []
 
 
@@ -272,6 +313,54 @@ def _entry_env(text: str, key: str | None) -> dict[str, str]:
                 at = value.end()
             at = table.find("\n", at) + 1 or len(table)
     return out
+
+
+def _profile_flags(previous: Sequence[str], tools: str | None, read_only: bool) -> list[str]:
+    """The --tools and --read-only flags an entry keeps: those given, else those its args already had.
+
+    @param previous (Sequence[str]): the existing entry's args.
+    @param tools (str | None): the tool profile given, or None to keep the existing one.
+    @param read_only (bool): whether --read-only was given; an existing one is kept either way.
+    @return (list[str]): the flags to append to the server args.
+    """
+    given = tools
+    for i, arg in enumerate(previous):
+        name, sep, value = arg.partition("=")
+        if name == "--tools" and given is None and (sep or i + 1 < len(previous)):
+            tools = value if sep else previous[i + 1]
+    read_only = read_only or "--read-only" in previous
+    return [*(["--tools", tools] if tools else []), *(["--read-only"] if read_only else [])]
+
+
+def _previous_args(text: str | None, key: str | None, shown: str) -> list[str]:
+    """Read the existing entry's args, leaving a config that does not parse for the merge to report.
+
+    @param text (str | None): the config text, or None when the file does not exist.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @param shown (str): the file as shown to the user.
+    @return (list[str]): the args, or none.
+    """
+    try:
+        return _entry_args(text or "", key, shown)
+    except ValidationError as exc:
+        if exc.field == "args":
+            raise
+        return []
+
+
+def _entry_read_only(text: str, key: str | None) -> bool:
+    """Report whether an entry serves read-only: --read-only in its args, or SELFGRAPH_READ_ONLY on in its env.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (bool): True when read-only, or when its env value does not parse.
+    """
+    if "--read-only" in _entry_args(text, key):
+        return True
+    try:
+        return _switch(_entry_env(text, key).get("SELFGRAPH_READ_ONLY"))
+    except ValidationError:
+        return True
 
 
 def server_command() -> tuple[str, list[str]]:
@@ -368,14 +457,26 @@ def _skill_files() -> dict[str, str]:
     raise ValidationError("skill directory is missing from this install; reinstall selfgraph")
 
 
-def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str) -> str | None:
+def _installed_skill(read_only: bool) -> dict[str, str]:
+    """The Python skill files install writes, with the memory reference that matches the server.
+
+    @param read_only (bool): whether the server is read-only, so the memory reference names no write tool.
+    @return (dict[str, str]): relative paths and text.
+    """
+    files = {rel: text for rel, text in _skill_files().items() if not rel.startswith("typescript/")}
+    read_only_memory = files.pop(_READ_ONLY_MEMORY)
+    return {**files, _MEMORY: read_only_memory} if read_only else files
+
+
+def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
     """Merge or remove the selfgraph server in a JSON config, preserving its existing environment.
 
     @param text (str | None): the file's text, or None when it does not exist.
     @param key (str): the object that holds the servers, such as mcpServers.
     @param entry (Mapping[str, Any] | None): the server entry, or None to remove it.
     @param shown (str): the file as shown to the user.
-    @return (str | None): the new text, or the old one when nothing changes.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
     data: Any = {}
     if text and text.strip():
@@ -392,6 +493,8 @@ def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: s
         if not servers or _SERVER not in servers:
             return text
         del servers[_SERVER]
+        if drop and not servers and len(data) == 1:
+            return None
     else:
         previous = (servers or {}).get(_SERVER)
         if previous is None:
@@ -566,13 +669,14 @@ def _toml_layout(lines: list[str], shown: str) -> tuple[list[tuple[int, list[str
     return headers, quiet
 
 
-def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str) -> str | None:
+def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
     """Set or remove the [mcp_servers.selfgraph] table and its subtables, leaving the rest of the file as it is.
 
     @param text (str | None): the file's text, or None when it does not exist.
     @param entry (Mapping[str, Any] | None): the command, args, and optional env, or None to remove the table.
     @param shown (str): the file as shown to the user.
-    @return (str | None): the new text, or the old one when nothing changes.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
     lines = re.findall(r"[^\n]*\n|[^\n]+$", text or "")
     headers, quiet = _toml_layout(lines, shown)
@@ -639,7 +743,8 @@ def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str) -
             out.append(block)
         if keep[n]:
             out.append(line)
-    return "".join(out)
+    merged = "".join(out)
+    return None if drop and block is None and not merged.strip() else merged
 
 
 def _read(path: Path, shown: str) -> str | None:
@@ -689,6 +794,8 @@ def plan_install(
     cwd: Path,
     home: Path,
     existing_only: bool = False,
+    tools: str | None = None,
+    read_only: bool = False,
 ) -> list[Change]:
     """Work out every file install would write or remove, reading them all before anything is written.
 
@@ -701,6 +808,8 @@ def plan_install(
     @param cwd (Path): the project folder.
     @param home (Path): the user's home folder.
     @param existing_only (bool): update only entries that already hold this server.
+    @param tools (str | None): the tool profile to serve, or None to keep the entry's.
+    @param read_only (bool): serve read-only; an entry that already is stays read-only.
     @return (list[Change]): one change per file, in output order.
     """
     secret = _secret(settings)
@@ -737,24 +846,29 @@ def plan_install(
             if settings:
                 entry["env"] = {f"SELFGRAPH_{key.upper()}": value for key, value in settings.items()}
         notes = agent.notes.get(scope)
+        locked = False
         for rel in [agent.files[scope], *([_SKILL] if name == "claude" else []), *([notes] if notes else [])]:
             path = roots[scope] / rel
             shown = rel if scope == "project" else f"~/{rel}"
             old = _read(path, shown)
+            drop = not path.is_symlink()
             files = None
             store = None
             if rel == notes:
-                block = None if remove else f"{_NOTES_START}\n{_skill_files()['references/memory.md']}{_NOTES_END}\n"
-                new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "")
+                block = None if remove else f"{_NOTES_START}\n{_installed_skill(locked)[_MEMORY]}{_NOTES_END}\n"
+                new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "", drop)
             elif rel != _SKILL:
-                new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
+                if entry is not None:
+                    entry["args"] = [*args, *_profile_flags(_previous_args(old, agent.key, shown), tools, read_only)]
+                new = _merge(old, agent.key, entry, shown, drop) if agent.key else _merge_toml(old, entry, shown, drop)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
+                    locked = _entry_read_only(new, agent.key)
             elif remove:
-                new = None
+                new = old if path.parent.is_symlink() else None
                 files = {}
             else:
-                files = _skill_files()
+                files = _installed_skill(locked)
                 new = files["SKILL.md"]
             if old is not None or new is not None:
                 changed = new != old or any(
@@ -832,6 +946,25 @@ def _write_private(path: Path, data: bytes) -> bool:
     return readable
 
 
+def _left_empty(folder: Path, gone: set[Path]) -> list[Path]:
+    """List the real folders, from folder down, that removing these files leaves empty, deepest first.
+
+    @param folder (Path): the folder to check.
+    @param gone (set[Path]): the files about to be removed.
+    @return (list[Path]): the folders left empty, deepest first.
+    """
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    found: list[Path] = []
+    paths = sorted(folder.iterdir())
+    empty = bool(paths)
+    for path in paths:
+        below = _left_empty(path, gone)
+        found += below
+        empty = empty and (path in gone or path in below)
+    return [*found, folder] if empty else found
+
+
 def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
     """Write changed files, or print redacted unified diffs for a dry run.
 
@@ -847,22 +980,34 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
         lines.append(f"{c.agent}: {verb} {c.shown}")
         if dry_run and c.changed:
             lines.extend(_diff(c))
-        if dry_run or not c.changed:
+        if c.changed and c.files is not None and c.text is None:
+            gone = {c.path.parent / rel for rel in {**_installed_skill(False), **_installed_skill(True)}}
+            folders = _left_empty(c.path.parent, gone)
+            skills = c.path.parent.parent
+            if c.path.parent in folders and not skills.is_symlink() and [*skills.iterdir()] == [c.path.parent]:
+                folders.append(skills)
+            for path in () if dry_run else gone:
+                path.unlink(missing_ok=True)
+            for folder in folders:
+                try:
+                    if not dry_run:
+                        folder.rmdir()
+                except OSError:
+                    break
+                head = "~/" if c.shown.startswith("~/") else ""
+                name = head + folder.as_posix()[len(c.path.as_posix()) - len(c.shown) + len(head) :]
+                lines.append(f"{c.agent}: {verb} {name}/")
+        if dry_run or not c.changed or (c.files is not None and c.text is None):
             continue
         if c.files is not None:
-            if c.text is None:
-                shutil.rmtree(c.path.parent)
-            else:
-                for rel, text in c.files.items():
-                    target = c.path.parent / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(text, encoding="utf-8")
-                    if rel.startswith("scripts/"):
-                        target.chmod(target.stat().st_mode | 0o111)
+            for rel, text in c.files.items():
+                target = c.path.parent / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+                if rel.startswith("scripts/"):
+                    target.chmod(target.stat().st_mode | 0o111)
         elif c.text is None:
             c.path.unlink()
-            if not any(c.path.parent.iterdir()):
-                c.path.parent.rmdir()
         else:
             c.path.parent.mkdir(parents=True, exist_ok=True)
             if not c.private:
@@ -906,13 +1051,16 @@ def merge_hook(text: str | None, block: str | None) -> str | None:
     return _merge_block(text, block, _HOOK_BLOCK, "#!/bin/sh\n")
 
 
-def _merge_block(text: str | None, block: str | None, pattern: re.Pattern[str], head: str) -> str | None:
+def _merge_block(
+    text: str | None, block: str | None, pattern: re.Pattern[str], head: str, drop: bool = True
+) -> str | None:
     """Put a marked block into a file, replacing an earlier one, or take it out.
 
     @param text (str | None): the file's text, or None when it does not exist.
     @param block (str | None): the block, or None to remove it.
     @param pattern (re.Pattern[str]): matches the block from its start marker to its end marker.
     @param head (str): what a new file starts with before the block.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
     @return (str | None): the new text, or None when nothing but the head or a shebang would be left.
     """
     found = pattern.search(text or "")
@@ -920,9 +1068,11 @@ def _merge_block(text: str | None, block: str | None, pattern: re.Pattern[str], 
         if found is None or text is None:
             return text
         rest = text[: found.start()] + text[found.end() :]
-        left = rest.strip()
-        return None if left in ("", head.strip()) or (left.startswith("#!") and "\n" not in left) else rest
+        left = rest.strip().replace("\r\n", "\n")
+        return None if drop and (left in ("", head.strip()) or (left.startswith("#!") and "\n" not in left)) else rest
     if found is not None and text is not None:
+        if "\r\n" in found.group():
+            block = re.sub(r"\r?\n", "\r\n", block)
         return text[: found.start()] + block + text[found.end() :]
     if text is None or not text.strip():
         return head + block

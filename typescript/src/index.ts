@@ -131,9 +131,11 @@ export {
   type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
+  type RetypeResult,
   type SearchHit,
   type SearchPassage,
   type SearchResult,
+  SecretStr,
   type SourceDiff,
   type SourceVersion,
   Stance,
@@ -232,5 +234,6 @@ export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } 
 export { HydraDBStore, type HydraDBStoreOptions } from "./stores/hydradb.js";
 export { KuzuStore, type KuzuStoreOptions } from "./stores/kuzu.js";
 export { PgHydraDBStore, type PgHydraDBStoreOptions } from "./stores/pgHydradb.js";
+export { SQLiteStore } from "./stores/sqlite.js";
 export { type FromTablesOptions, fromTables } from "./tables.js";
 export type { ExtractionTier, Level, RerankTier, SeedTier } from "./tiers.js";

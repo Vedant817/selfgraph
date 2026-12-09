@@ -12,7 +12,7 @@ import { evidenceOf } from "./serde.js";
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, and whether a chunk failed extraction, which marks the version incomplete until a full extraction.
+ * @param args ({ source_id: string; parsed_text: string; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean }): the source id, parsed text, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, and whether a chunk failed extraction, which marks the version incomplete until linkVersion.
  * @return ([string, Evidence[]]): the source version id and the base evidence.
  */
 export async function recordSource(
@@ -47,8 +47,8 @@ export async function recordSource(
       metadata_json: pyJsonDumps(args.metadata ?? {}, { sortKeys: true, default: pyStr }),
       ...(incomplete ? { incomplete: true } : {}),
     });
-  } else if (Boolean(stored.incomplete) !== incomplete) {
-    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, incomplete: incomplete || null });
+  } else if (incomplete && !stored.incomplete) {
+    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, incomplete: true });
   }
 
   await loadTokenizer();
@@ -79,19 +79,33 @@ export async function recordSource(
 }
 
 /**
- * Link a recorded version to its source as the insert's last write, so a failed insert leaves it unlisted.
+ * Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the stable id of the source.
  * @param version (string): the source version id recordSource returned.
+ * @param fingerprint (string | null): the extraction settings that produced the facts, stored on the version when set.
+ * @param incomplete (boolean): a chunk failed extraction; false clears the incomplete mark a failed chunk left.
  */
 export async function linkVersion(
   runner: GraphPrimitives,
   ns: string,
   sourceId: string,
   version: string,
+  fingerprint: string | null = null,
+  incomplete = false,
 ): Promise<void> {
+  const stored = await runner.getNode(ns, L_SOURCE_VERSION, version);
+  const changes = {
+    ...(fingerprint === null || stored?.extraction_fingerprint === fingerprint
+      ? {}
+      : { extraction_fingerprint: fingerprint }),
+    ...(stored?.incomplete && !incomplete ? { incomplete: null } : {}),
+  };
+  if (stored !== null && Object.keys(changes).length) {
+    await runner.upsertNode(ns, L_SOURCE_VERSION, version, { ...stored, ...changes });
+  }
   await runner.createEdge(ns, R_HAS_VERSION, L_SOURCE, ids.sourceNodeId(sourceId), L_SOURCE_VERSION, version, {
     ns,
     id: childEdgeId(R_HAS_VERSION, version),

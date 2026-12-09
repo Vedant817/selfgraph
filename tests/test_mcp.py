@@ -10,10 +10,12 @@ from helpers import (
     HYDRADB,
     KUZU,
     RAW_CYPHER,
+    SQLITE,
     error_links,
     mcp_session,
     preference_update_recorder,
     run,
+    store_settings,
     unique_ns,
 )
 
@@ -21,6 +23,7 @@ import selfgraph
 import selfgraph.mcp.server as srv
 from selfgraph.errors import HINTS, WARNING_HINTS, SelfGraphError, ValidationError
 from selfgraph.models import CypherResult
+from selfgraph.runtime import check_settings
 
 _HAS_MCP = importlib.util.find_spec("mcp") is not None
 needs_mcp = pytest.mark.skipif(not _HAS_MCP, reason="mcp is not installed")
@@ -86,6 +89,14 @@ def test_namespace_tools_through_the_server(server):
     result = run(server.call_tool("use_namespace", {"namespace": target}))
     assert result.structured_content["empty"] is True
     assert run(server.call_tool("list_namespaces", {})).structured_content["active"] == target
+
+
+@needs_mcp
+def test_strict_server_without_a_schema_starts_and_fails_the_first_tool_call():
+    check_settings(store_settings(schema_mode="strict"))
+    with mcp_session(prefix="strict", schema_mode="strict"):
+        failure = tool_failure(srv.build_server(), "list_entities", {})
+    assert (failure["error"], failure["code"]) == ("schema_mode 'strict' needs a schema", "schema_required")
 
 
 def test_tools_build_and_read_graph():
@@ -306,7 +317,7 @@ def test_server_metadata_tools_and_annotations(server):
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.WARNING
     listed = run(server.list_tools())
     names = [t.name for t in listed]
-    assert len(names) == len(TOOL_NAMES) == 57
+    assert len(names) == len(TOOL_NAMES) == 58
     assert sorted(names) == sorted(TOOL_NAMES)
     tools = {t.name: t.annotations.model_dump(by_alias=True) for t in listed}
     for name in (
@@ -367,7 +378,7 @@ def test_call_tool_arguments_results_and_errors(server):
     assert [v["revision"] for v in json.loads(result.content[0].text)] == [1]
     assert result.structured_content == {"result": json.loads(result.content[0].text)}
     assert tool_failure(server, "list_entities", {"limit": 0}) == {
-        "error": "limit must be >= 1, got 0",
+        "error": "invalid arguments: limit: must be >= 1",
         "error_type": "ValidationError",
         "code": "invalid_argument",
         "field": "limit",
@@ -376,7 +387,7 @@ def test_call_tool_arguments_results_and_errors(server):
         "tool": "list_entities",
     }
     assert tool_failure(server, "list_entities", {"limit": -1}) == {
-        "error": "limit must be >= 1, got -1",
+        "error": "invalid arguments: limit: must be >= 1",
         "error_type": "ValidationError",
         "code": "invalid_argument",
         "field": "limit",
@@ -406,7 +417,7 @@ def test_call_tool_arguments_results_and_errors(server):
         )
     for flag in ("no", "false", "0", 0, None):
         for tool, args in (
-            ("maintenance_prune", {"min_relevance": 2.0}),
+            ("maintenance_prune", {"min_relevance": 0.5}),
             ("maintenance_decay", {}),
             ("maintenance_dedupe_relations", {}),
         ):
@@ -461,21 +472,34 @@ MCP_ERROR_CASES = [
     ("retrieve", {"query": "x", "k": 9007199254740992}, "invalid arguments: k: must be <= 9007199254740991", "k"),
     ("list_entities", {"limit": -9007199254740992}, "invalid arguments: limit: must be >= -9007199254740991", "limit"),
     (
+        "code_impact",
+        {"entity_id": "function:a", "max_depth": -9007199254740992},
+        "invalid arguments: max_depth: must be >= -9007199254740991",
+        "max_depth",
+    ),
+    (
+        "code_impact",
+        {"entity_id": "function:a", "max_depth": -9007199254740993},
+        "invalid arguments: max_depth: must be >= -9007199254740991",
+        "max_depth",
+    ),
+    ("maintenance_migrate_attributes", {"type": "T"}, "invalid arguments: action: field required", "action"),
+    (
         "retrieve",
         {"query": "x", "as_of": "soon"},
         "invalid as_of: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
         "as_of",
     ),
     ("check_answerable", {"question": "x", "depth": 0}, "invalid arguments: depth: must be >= 1", "depth"),
-    ("maintenance_decay", {"half_life_days": 0}, "half_life_days must be greater than 0, got 0", None),
-    ("maintenance_decay", {"half_life_days": -2.0}, "half_life_days must be greater than 0, got -2", None),
+    ("maintenance_decay", {"half_life_days": 0}, "invalid arguments: half_life_days: must be > 0", "half_life_days"),
+    ("maintenance_decay", {"half_life_days": -2.0}, "invalid arguments: half_life_days: must be > 0", "half_life_days"),
     (
         "maintenance_decay",
         {"now": "soon"},
         "invalid now: 'soon' is not an ISO 8601 date or time (e.g. 2024-01-02T03:04:05Z) or a relative time (e.g. 7d)",
         "now",
     ),
-    ("maintenance_prune", {"min_relevance": 2}, "min_relevance must be between 0 and 1, got 2", None),
+    ("maintenance_prune", {"min_relevance": 2}, "invalid arguments: min_relevance: must be <= 1", "min_relevance"),
     (
         "maintenance_prune",
         {"older_than": "soon"},
@@ -497,8 +521,8 @@ MCP_ERROR_CASES = [
     (
         "create_preference",
         {"subject_entity": "t:a", "key": "k", "value_entity": "t:b", "strength": 2},
-        "preference strength must be between 0 and 1, got 2",
-        None,
+        "invalid arguments: strength: must be <= 1",
+        "strength",
     ),
     (
         "create_relation",
@@ -520,6 +544,58 @@ MCP_ERROR_CASES = [
 def test_330_bad_arguments_give_the_same_error_text_and_field_as_typescript(server, tool, args, message, field):
     failure = tool_failure(server, tool, args)
     assert (failure["error"], failure["code"], failure.get("field")) == (message, "invalid_argument", field)
+
+
+SCHEMA_BOUND_CASES = [
+    ("list_entities", {"limit": 5000}, "limit: must be <= 1000"),
+    ("graph_diff", {"since": "1d", "limit": 0}, "limit: must be >= 1"),
+    ("neighbors", {"entity_id": "person:x", "depth": 9}, "depth: must be <= 4"),
+    ("find_path", {"from_id": "t:a", "to_id": "t:b", "direction": "up"}, "direction: expected 'out', 'in' or 'both'"),
+    ("retrieve", {"query": "x", "strategy": "bogus"}, "strategy: expected 'bfs', 'dfs' or 'ppr'"),
+    ("retrieve", {"query": "x", "seeds": "vectors"}, "seeds: expected 'bm25', 'synonyms' or 'embeddings'"),
+    (
+        "retrieve",
+        {"query": "x", "context_format": "html"},
+        "context_format: expected 'prompt', 'compact', 'markdown' or 'json'",
+    ),
+    ("search", {"query": "x", "kinds": ["edge"]}, "kinds[0]: expected 'entity' or 'passage'"),
+    ("code_impact", {"entity_id": "function:a", "max_depth": 0}, "max_depth: must be >= 1"),
+    ("code_impact", {"entity_id": "function:a", "max_depth": 1e300}, "max_depth: must be <= 9007199254740991"),
+    ("retrieve", {"query": "x", "k": -9007199254740992}, "k: must be >= -9007199254740991"),
+    ("retrieve", {"query": "x", "depth": -9007199254740992}, "depth: must be >= -9007199254740991"),
+    ("neighbors", {"entity_id": "person:x", "limit": 1e300}, "limit: must be <= 9007199254740991"),
+    ("maintenance_rename_type", {"old": "A", "new": "B", "kind": "edge"}, "kind: expected 'entity' or 'relation'"),
+    ("maintenance_duplicate_entities", {"threshold": 0}, "threshold: must be > 0"),
+]
+
+
+@needs_mcp
+@pytest.mark.parametrize(("tool", "args", "message"), SCHEMA_BOUND_CASES)
+def test_937_arguments_outside_the_schema_fail_with_the_typescript_text(server, tool, args, message):
+    failure = tool_failure(server, tool, args)
+    assert (failure["error"], failure["field"]) == (f"invalid arguments: {message}", message.split(":")[0])
+
+
+@needs_mcp
+def test_937_tool_schemas_carry_the_runtime_bounds_and_enums(server):
+    tools = {t.name: t.input_schema["properties"] for t in run(server.list_tools())}
+    assert (tools["list_entities"]["limit"]["minimum"], tools["list_entities"]["limit"]["maximum"]) == (1, 1000)
+    assert (tools["neighbors"]["depth"]["minimum"], tools["neighbors"]["depth"]["maximum"]) == (1, 4)
+    assert tools["find_path"]["max_depth"]["maximum"] == 4
+    assert tools["neighbors"]["direction"]["enum"] == ["out", "in", "both"]
+    assert tools["retrieve"]["strategy"]["anyOf"][0]["enum"] == ["bfs", "dfs", "ppr"]
+    assert tools["retrieve"]["context_format"]["enum"] == ["prompt", "compact", "markdown", "json"]
+
+
+@needs_mcp
+def test_937_graph_diff_timeline_returns_json_through_the_server(server):
+    run(server.call_tool("create_entity", {"name": "A", "type": "Person"}))
+    result = run(server.call_tool("graph_diff", {"since": "1d", "timeline": True}))
+    assert not result.is_error, result.content[0].text
+    view = json.loads(result.content[0].text)
+    assert view == result.structured_content
+    assert view["since"].endswith("Z") and view["until"].endswith("Z")
+    assert [(e["change"], e["record"]["id"]) for e in view["events"]] == [("entity_created", "person:a")]
 
 
 @needs_mcp
@@ -572,7 +648,7 @@ def test_run_cypher_needs_every_parameter_and_ids_need_their_prefix():
     with mcp_session():
         with pytest.raises(ValidationError, match=r"missing parameter \$a$"):
             run(srv.run_cypher("RETURN $a AS a, '$b' AS b // $c"))
-        if not HYDRADB:
+        if not (HYDRADB or SQLITE):
             assert run(srv.run_cypher("RETURN $a AS a", {"a": 1, "b": 2}))["rows"] == [{"a": 1}]
         for call, kind in (
             (srv.relation_evidence("my-rel"), "relation"),
@@ -758,8 +834,9 @@ def test_results_are_compact_json_without_null_or_empty_fields(server):
     assert result.structured_content == {"result": json.loads(text)}
     assert json.loads(text)["id"] == "t:a" and "aliases" not in json.loads(text)
     assert run(server.call_tool("get_entity", {"id": "t:zz"})).structured_content == {"result": None}
-    cypher = run(server.call_tool("run_cypher", {"query": "RETURN null AS x"}))
-    assert cypher.structured_content["rows"] == json.loads(cypher.content[0].text)["rows"] == [{"x": None}]
+    if not SQLITE:
+        cypher = run(server.call_tool("run_cypher", {"query": "RETURN null AS x"}))
+        assert cypher.structured_content["rows"] == json.loads(cypher.content[0].text)["rows"] == [{"x": None}]
     value = {"a": None, "b": [], "c": {}, "d": {"e": None, "f": [{}]}, "g": [None, 0, False, ""], "h": {"i": {}}}
     assert srv.compact(value) == {"d": {"f": [{}]}, "g": [None, 0, False, ""]}
 

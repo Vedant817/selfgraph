@@ -374,6 +374,25 @@ export function isRelativeTime(value: unknown): boolean {
   return typeof value === "string" && RELATIVE_TIME.test(value);
 }
 
+/**
+ * Read an interval written like a relative time, from 1m to 2w, such as 30m, 6h, or 1d, as seconds.
+ *
+ * @param value (unknown): the interval text.
+ * @param field (string): the parameter name, for the error.
+ * @return (number): the seconds.
+ */
+export function parseInterval(value: unknown, field: string): number {
+  const match = typeof value === "string" ? RELATIVE_TIME.exec(value) : null;
+  const ms = match ? Number(match[1]) * RELATIVE_MS[match[2] as keyof typeof RELATIVE_MS] : 0;
+  if (!(ms > 0 && ms <= RELATIVE_MS.w * 2)) {
+    throw new ValidationError(
+      `invalid ${field}: ${pyRepr(value)} is not an interval from 1m to 2w such as 30m, 6h, or 1d`,
+      { field },
+    );
+  }
+  return ms / 1000;
+}
+
 export function parseTime(value: string, field: string, at?: Date | null, relative?: boolean): Date;
 export function parseTime(value: unknown, field: string, at?: Date | null, relative?: boolean): Date | null;
 /**

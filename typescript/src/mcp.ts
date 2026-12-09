@@ -7,7 +7,7 @@ import { z } from "zod";
 import { CHUNKINGS } from "./chunking.js";
 import { checkCitations } from "./citations.js";
 import { buildGraph, SelfGraph } from "./client.js";
-import type { ContextFormat } from "./context.js";
+import { CONTEXT_FORMATS } from "./context.js";
 import { diffTimelineView } from "./diff.js";
 import { internalError, SelfGraphError, surfaceHint, ValidationError, WARNING_HINTS } from "./errors.js";
 import { toOssie } from "./export.js";
@@ -16,6 +16,7 @@ import { realPath } from "./internal/filePath.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
 import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
+import { summarizeError } from "./llm/index.js";
 import {
   type ContextEvidence,
   DEFAULT_STANCE,
@@ -32,15 +33,17 @@ import { toNeo4jOntology } from "./neo4jSchema.js";
 import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges } from "./ops.js";
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
-import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
+import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from "./resources/common.js";
+import { PRUNE_KEYS, type PruneOptions } from "./resources/maintenance.js";
 import {
-  type Direction,
+  DIRECTIONS,
   IMPACT_DEFAULTS,
+  KINDS,
+  MAX_DEPTH,
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
   RETRIEVE_DEFAULTS,
-  type SearchKind,
-  type Strategy,
+  STRATEGIES,
 } from "./retrieval.js";
 import {
   bindParams,
@@ -51,19 +54,25 @@ import {
   currentRelation,
   type GraphSettings,
   globPattern,
+  maintain,
   namespaceListing,
+  parseJson,
+  pinnedNamespace,
   SYNC_GLOBS,
   scanFolder,
+  scheduledPrune,
   settingsFromEnv,
   surfaced,
   switchSetting,
   syncFiles,
+  TOOL_PROFILES,
+  toolsSetting,
   version,
 } from "./runtime.js";
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
 import { fromTables } from "./tables.js";
-import type { RerankTier, SeedTier } from "./tiers.js";
-import { checkOptions, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
+import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
+import { checkOptions, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
 const WB_END = `(?![${PY_WORD_CLASS}])`;
@@ -134,7 +143,13 @@ const str = z.string();
 const optStr = z.string().nullish();
 const optObj = z.record(z.string(), z.any()).nullish();
 const optList = z.array(z.string()).nullish();
-const limit = z.number().int().default(DEFAULT_PAGE_LIMIT);
+const safeInt = () => z.number().int({ abort: true });
+const pageLimit = safeInt().min(1).max(MAX_PAGE_LIMIT);
+const limit = pageLimit.default(DEFAULT_PAGE_LIMIT);
+const hops = safeInt().min(1).max(MAX_DEPTH);
+const fraction = z.number().min(0).max(1);
+const seeds = z.enum(SEED_TIERS).nullish();
+const rerank = z.enum(RERANK_TIERS).nullish();
 export const DUPLICATE_SCAN_PAIRS = 1_000_000;
 const cursor = z.string().nullish();
 const resolver = z.enum(RESOLVER_MODES).nullish();
@@ -238,6 +253,7 @@ function present<A extends Record<string, unknown>, K extends keyof A & string>(
   };
 }
 
+const MIN_TOKEN = 16;
 const READ_ONLY_MESSAGE =
   "run_cypher is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
   "UNWIND, RETURN, SHOW, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
@@ -291,7 +307,7 @@ export const TOOLS: Tool[] = [
       terms: z.array(z.string()).nullish(),
       as_of: optStr,
       known_at: optStr,
-      depth: z.number().int().min(1).default(3),
+      depth: safeInt().min(1).default(3),
     },
     run: (g, a) =>
       g.checkAnswerable(a.question, {
@@ -329,7 +345,7 @@ export const TOOLS: Tool[] = [
       'min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema.',
     input: {
       extend: z.boolean().default(false),
-      min_count: z.number().int().min(1).default(1),
+      min_count: safeInt().min(1).default(1),
       format: z.enum(["selfgraph", "neo4j"]).default("selfgraph"),
     },
     run: async (g, a) => {
@@ -343,7 +359,7 @@ export const TOOLS: Tool[] = [
       "List the namespaces in the store that hold data, each a separate graph, with its entity and current relation " +
       "counts. active is the namespace the other tools read and write; use_namespace switches it.",
     input: {},
-    run: (g) => namespaceListing(g),
+    run: (g) => namespaceListing(g, pinnedNamespace(settings ?? settingsFromEnv())),
   }),
   tool({
     name: "use_namespace",
@@ -493,7 +509,8 @@ export const TOOLS: Tool[] = [
       "directories inside the server's working directory (default: the working directory itself) or, when the " +
       "server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside the working " +
       "directory is read, and the project is never run or built. Unchanged files cost no write. languages limits " +
-      "the run to these language ids. remove_missing retires the files indexed before that this run did not index. " +
+      "the run to these language ids. remove_missing retires the files indexed before that this run did not index, " +
+      "except the ones skipped for their language or grammar. " +
       "Returns counts by status, the files that changed, and the skipped files and notices.",
     input: { ref: z.string().nullish(), paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
     run: async (g, a) => {
@@ -508,13 +525,15 @@ export const TOOLS: Tool[] = [
     name: "sync_folder",
     description:
       "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
-      "is its path relative to directory, and only the files whose text changed are extracted again. directory is " +
-      "inside the server's working directory; nothing outside it is read, and a linked file that leads outside it " +
-      "is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories " +
-      "are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now gone, so " +
-      "relations only they stated are invalidated. resolver and contradiction override the server's for this " +
-      "call. chunking markdown splits each changed file on headings, as insert_text does. Returns each source's " +
-      "status (added, updated, unchanged, removed) with its insert result or source diff, and every warning, with a " +
+      "is its path relative to directory, and only the files whose text or extraction settings changed are extracted " +
+      "again. directory is inside the server's working directory; nothing outside it is read, and a linked file that " +
+      "leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden " +
+      "directories are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now " +
+      "gone, whatever globs matches, so relations only they stated are invalidated; it retires nothing when a " +
+      "subdirectory cannot be read. resolver and contradiction override the server's for " +
+      "this call. chunking markdown splits each changed file on headings, as insert_text does. force extracts every " +
+      "file again. Returns each source's status (added, updated, unchanged, removed) with its insert result or " +
+      "source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
       "is; full_result returns every full record.",
     input: {
@@ -524,6 +543,7 @@ export const TOOLS: Tool[] = [
       resolver,
       contradiction,
       chunking: z.enum(CHUNKINGS).default("tokens"),
+      force: z.boolean().default(false),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
@@ -534,16 +554,15 @@ export const TOOLS: Tool[] = [
         isDirectory = statSync(folder).isDirectory();
       } catch {}
       if (!isDirectory) throw new ValidationError(`${pyRepr(a.directory)} is not a directory`, { field: "directory" });
-      const found = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
+      const scan = scanFolder(folder, (a.globs?.length ? a.globs : SYNC_GLOBS).map(globPattern));
       const options = {
         remove_missing: a.remove_missing,
         resolver: a.resolver,
         contradiction: a.contradiction,
         chunking: a.chunking,
+        force: a.force,
       };
-      const data = toJsonable(
-        surfaced(await syncFiles(g, folder, found.keys(), new Set(found.keys()), options, inside)),
-      );
+      const data = toJsonable(surfaced(await syncFiles(g, folder, scan, new Set(scan.found.keys()), options, inside)));
       for (const source of (data as { sources: JsonList }).sources) {
         if (source.result) source.result = boundedInsert(source.result as Record<string, unknown>, a.full_result);
       }
@@ -561,16 +580,16 @@ export const TOOLS: Tool[] = [
       "as in retrieve.",
     input: {
       entity_id: str,
-      direction: z.string().default(IMPACT_DEFAULTS.direction),
+      direction: z.enum(["in", "out"]).default(IMPACT_DEFAULTS.direction),
       types: optList,
-      max_depth: z.number().int().nullish(),
-      limit: z.number().int().min(1).default(IMPACT_DEFAULTS.limit),
+      max_depth: safeInt().min(1).nullish(),
+      limit: safeInt().min(1).default(IMPACT_DEFAULTS.limit),
       as_of: optStr,
       known_at: optStr,
     },
     run: (g, a) =>
       g.code.impact(a.entity_id, {
-        direction: a.direction as "in" | "out",
+        direction: a.direction,
         types: a.types,
         max_depth: a.max_depth,
         limit: a.limit,
@@ -621,7 +640,7 @@ export const TOOLS: Tool[] = [
       external_id: z.record(z.string(), z.string()).nullish(),
       type: optStr,
       fuzzy: z.boolean().default(false),
-      limit: z.number().int().min(1).default(10),
+      limit: safeInt().min(1).default(10),
     },
     run: (g, a) =>
       g.entities.find(a.name ?? null, { external_id: a.external_id, type: a.type, fuzzy: a.fuzzy, limit: a.limit }),
@@ -660,10 +679,19 @@ export const TOOLS: Tool[] = [
     run: (g, a) => g.entities.unmerge(a.merge_id),
   }),
   tool({
+    name: "retype_entity",
+    description:
+      "Give one entity a new type and the id type:<name part>: its relations move with every version, and its " +
+      "evidence, preferences, and decisions follow. Returns the entity, old_id, and old_type; retype_entity with the " +
+      "new id and old_type undoes it.",
+    input: { id: str, type: str },
+    run: (g, a) => g.entities.retype(a.id, a.type),
+  }),
+  tool({
     name: "update_entity",
     description:
       "Update an entity. aliases/properties/external_ids merge in; remove_aliases/remove_properties drop keys. " +
-      "type can change only its case or spacing (the type is part of the id).",
+      "type can change only its case or spacing (the type is part of the id); use retype_entity for a new type.",
     input: {
       id: str,
       name: optStr,
@@ -799,7 +827,8 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_preference",
     description:
-      "Create a preference; fail if its id exists. Use upsert_facts for idempotent upserts. Stance: preference|disinterest. Omit id to derive one; " +
+      "Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use upsert_facts for idempotent upserts. " +
+      "Stance: preference|disinterest. Omit id to derive one; " +
       "a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d) is when the preference became true.",
     input: {
       subject_entity: str,
@@ -808,7 +837,7 @@ export const TOOLS: Tool[] = [
       stance: Stance.default(DEFAULT_STANCE),
       id: optStr,
       about_entity: optStr,
-      strength: z.number().nullish(),
+      strength: fraction.nullish(),
       properties: optObj,
       event_time: optStr,
     },
@@ -848,7 +877,7 @@ export const TOOLS: Tool[] = [
       "clear: strength, about_entity, event_time.",
     input: {
       id: str,
-      strength: z.number().nullish(),
+      strength: fraction.nullish(),
       properties: optObj,
       remove_properties: optList,
       event_time: optStr,
@@ -989,7 +1018,7 @@ export const TOOLS: Tool[] = [
       until: optStr,
       entity: optStr,
       timeline: z.boolean().default(false),
-      limit: z.number().int().nullish().default(DEFAULT_PAGE_LIMIT),
+      limit: pageLimit.nullish().default(DEFAULT_PAGE_LIMIT),
       cursor,
     },
     run: async (g, a) => {
@@ -1017,35 +1046,35 @@ export const TOOLS: Tool[] = [
     input: {
       query: optStr,
       entity_ids: optList,
-      strategy: optStr,
-      depth: z.number().int().min(0).default(RETRIEVE_DEFAULTS.depth),
-      k: z.number().int().min(1).default(RETRIEVE_DEFAULTS.k),
-      max_nodes: z.number().int().min(1).default(RETRIEVE_DEFAULTS.max_nodes),
-      budget_tokens: z.number().int().min(1).default(RETRIEVE_DEFAULTS.budget_tokens),
+      strategy: z.enum(STRATEGIES).nullish(),
+      depth: safeInt().min(0).default(RETRIEVE_DEFAULTS.depth),
+      k: safeInt().min(1).default(RETRIEVE_DEFAULTS.k),
+      max_nodes: safeInt().min(1).default(RETRIEVE_DEFAULTS.max_nodes),
+      budget_tokens: safeInt().min(1).default(RETRIEVE_DEFAULTS.budget_tokens),
       as_of: optStr,
       known_at: optStr,
-      seeds: optStr,
+      seeds,
       skip_hubs: z.boolean().default(false),
       numbered: z.boolean().default(false),
-      rerank: optStr,
-      context_format: z.string().default("prompt"),
+      rerank,
+      context_format: z.enum(CONTEXT_FORMATS).default("prompt"),
       include_subgraph: z.boolean().default(false),
     },
     run: async (g, a) => {
       const result = await g.retrieve(a.query ?? null, {
         entity_ids: a.entity_ids,
         skip_hubs: a.skip_hubs,
-        strategy: a.strategy as Strategy | null | undefined,
+        strategy: a.strategy,
         depth: a.depth,
         k: a.k,
         max_nodes: a.max_nodes,
         budget_tokens: a.budget_tokens,
         as_of: a.as_of,
         known_at: a.known_at,
-        seeds: a.seeds as SeedTier | null | undefined,
+        seeds: a.seeds,
         numbered: a.numbered ? heldEvidence().length + 1 : false,
-        rerank: a.rerank as RerankTier | null | undefined,
-        context_format: a.context_format as ContextFormat,
+        rerank: a.rerank,
+        context_format: a.context_format,
       });
       heldEvidence().push(...(result.evidence ?? []));
       if (a.include_subgraph) return result;
@@ -1072,20 +1101,20 @@ export const TOOLS: Tool[] = [
     input: {
       query: str,
       types: optList,
-      kinds: optList,
-      k: z.number().int().min(1).default(RETRIEVE_DEFAULTS.k),
-      seeds: optStr,
-      rerank: optStr,
+      kinds: z.array(z.enum(KINDS)).nullish(),
+      k: safeInt().min(1).default(RETRIEVE_DEFAULTS.k),
+      seeds,
+      rerank,
       as_of: optStr,
       known_at: optStr,
     },
     run: (g, a) =>
       g.search(a.query, {
         types: a.types,
-        kinds: a.kinds as SearchKind[] | null | undefined,
+        kinds: a.kinds,
         k: a.k,
-        seeds: a.seeds as SeedTier | null | undefined,
-        rerank: a.rerank as RerankTier | null | undefined,
+        seeds: a.seeds,
+        rerank: a.rerank,
         as_of: a.as_of,
         known_at: a.known_at,
       }),
@@ -1099,17 +1128,17 @@ export const TOOLS: Tool[] = [
       "at a time, as in retrieve.",
     input: {
       entity_id: str,
-      depth: z.number().int().min(1).default(NEIGHBORS_DEFAULTS.depth),
-      direction: z.string().default(NEIGHBORS_DEFAULTS.direction),
+      depth: hops.default(NEIGHBORS_DEFAULTS.depth),
+      direction: z.enum(DIRECTIONS).default(NEIGHBORS_DEFAULTS.direction),
       types: optList,
-      limit: z.number().int().min(1).default(NEIGHBORS_DEFAULTS.limit),
+      limit: safeInt().min(1).default(NEIGHBORS_DEFAULTS.limit),
       as_of: optStr,
       known_at: optStr,
     },
     run: (g, a) =>
       g.neighbors(a.entity_id, {
         depth: a.depth,
-        direction: a.direction as Direction,
+        direction: a.direction,
         types: a.types,
         limit: a.limit,
         as_of: a.as_of,
@@ -1126,8 +1155,8 @@ export const TOOLS: Tool[] = [
     input: {
       from_id: str,
       to_id: str,
-      max_depth: z.number().int().min(1).default(PATH_DEFAULTS.max_depth),
-      direction: z.string().default(PATH_DEFAULTS.direction),
+      max_depth: hops.default(PATH_DEFAULTS.max_depth),
+      direction: z.enum(DIRECTIONS).default(PATH_DEFAULTS.direction),
       types: optList,
       as_of: optStr,
       known_at: optStr,
@@ -1135,7 +1164,7 @@ export const TOOLS: Tool[] = [
     run: (g, a) =>
       g.findPath(a.from_id, a.to_id, {
         max_depth: a.max_depth,
-        direction: a.direction as Direction,
+        direction: a.direction,
         types: a.types,
         as_of: a.as_of,
         known_at: a.known_at,
@@ -1148,7 +1177,7 @@ export const TOOLS: Tool[] = [
       "frequency (sources, plus degree for entities) and store it as relevance, without a new version. Never " +
       "deletes. now (ISO 8601 or relative such as 7d) defaults to the current time. Dry run by default: returns the scores; pass " +
       "dry_run false to write them.",
-    input: { half_life_days: z.number().default(30), now: optStr, dry_run: z.boolean().default(true) },
+    input: { half_life_days: z.number().positive().default(30), now: optStr, dry_run: z.boolean().default(true) },
     run: (g, a) =>
       g.maintenance.decay({ half_life_days: a.half_life_days, now: time(a.now, "now"), dry_run: a.dry_run }),
   }),
@@ -1157,16 +1186,25 @@ export const TOOLS: Tool[] = [
     description:
       "Remove entities and relations below min_relevance (set by maintenance_decay) and/or last touched " +
       "before older_than (ISO 8601 or relative such as 7d); types narrows entities and relation_types relations (given only one, the other " +
-      "kind is not matched). Needs min_relevance or older_than. Certified relations and the entities they connect are " +
+      "kind is not matched). orphaned keeps only entities nothing references. retired_before also drops relation " +
+      "versions retired before that time (retired_versions counts them per relation). A relation, current or " +
+      "retired, last touched at or after older_than keeps both its endpoints; newer preferences and decisions still go " +
+      "with their entities. Needs min_relevance, " +
+      "older_than, orphaned, or retired_before. Certified relations and the entities they connect are " +
       "kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a " +
       "removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like " +
-      "delete_entity.",
+      "delete_entity. With max_delete, an apply whose plan lists more entities and relations than that fails with " +
+      "delete_limit and removes nothing; it does not count cascaded preference versions, decisions, or evidence. Ask the " +
+      "user before raising it.",
     input: {
-      min_relevance: z.number().nullish(),
+      min_relevance: fraction.nullish(),
       older_than: optStr,
       types: optList,
       relation_types: optList,
+      orphaned: z.boolean().default(false),
+      retired_before: optStr,
       include_certified: z.boolean().default(false),
+      max_delete: z.number().int().min(0).nullish(),
       dry_run: z.boolean().default(true),
     },
     run: async (g, a) =>
@@ -1176,7 +1214,10 @@ export const TOOLS: Tool[] = [
           older_than: time(a.older_than, "older_than"),
           types: a.types,
           relation_types: a.relation_types,
+          orphaned: a.orphaned,
+          retired_before: time(a.retired_before, "retired_before"),
           include_certified: a.include_certified,
+          max_delete: a.max_delete,
           dry_run: a.dry_run,
         }),
       ),
@@ -1196,7 +1237,7 @@ export const TOOLS: Tool[] = [
       "Migrate entity properties with action rename, drop, or default. Dry run by default; returns affected entity count and clash ids. Existing target keys win; pass dry_run false to write.",
     input: {
       type: str,
-      action: str,
+      action: z.enum(["default", "drop", "rename"]),
       from_key: optStr,
       to_key: optStr,
       key: optStr,
@@ -1220,9 +1261,13 @@ export const TOOLS: Tool[] = [
       "relation, every version of every relation of type old takes type new and its derived id, with its evidence " +
       "and decision steps. A new id that is already stored is listed in conflicts and fails the apply before " +
       "anything is written. Dry run by default: returns the counts; pass dry_run false to rename.",
-    input: { old: str, new: str, kind: z.string().default("entity"), dry_run: z.boolean().default(true) },
-    run: (g, a) =>
-      g.maintenance.renameType(a.old, a.new, { kind: a.kind as "entity" | "relation", dry_run: a.dry_run }),
+    input: {
+      old: str,
+      new: str,
+      kind: z.enum(["entity", "relation"]).default("entity"),
+      dry_run: z.boolean().default(true),
+    },
+    run: (g, a) => g.maintenance.renameType(a.old, a.new, { kind: a.kind, dry_run: a.dry_run }),
   }),
   tool({
     name: "maintenance_duplicate_entities",
@@ -1237,9 +1282,9 @@ export const TOOLS: Tool[] = [
       "with scan_too_large; pass type to narrow the scan, and ask the user before raising max_comparisons.",
     input: {
       type: optStr,
-      threshold: z.number().default(0.92),
-      limit: z.number().int().min(1).default(100),
-      max_comparisons: z.number().int().min(1).nullable().default(DUPLICATE_SCAN_PAIRS),
+      threshold: z.number().positive().max(1).default(0.92),
+      limit: safeInt().min(1).default(100),
+      max_comparisons: safeInt().min(1).nullable().default(DUPLICATE_SCAN_PAIRS),
     },
     run: (g, a, signal) =>
       g.maintenance.duplicateEntities({
@@ -1412,6 +1457,34 @@ const READ_ONLY = [
   "check_citations",
   "maintenance_duplicate_entities",
 ];
+const CORE = [
+  "check_readiness",
+  "check_answerable",
+  "find_entities",
+  "retrieve",
+  "search",
+  "neighbors",
+  "find_path",
+  "insert_facts",
+  "insert_text",
+  "graph_diff",
+  "list_namespaces",
+  "use_namespace",
+];
+const ADMIN = [
+  "draft_schema_from_tables",
+  "suggest_schema",
+  "certify_relation",
+  "uncertify_relation",
+  "run_cypher",
+  "maintenance_decay",
+  "maintenance_prune",
+  "maintenance_dedupe_relations",
+  "maintenance_rename_type",
+  "maintenance_migrate_attributes",
+  "maintenance_duplicate_entities",
+];
+const ALIASES = ["upsert_text", "upsert_facts"];
 const DESTRUCTIVE = [
   "maintenance_prune",
   "maintenance_dedupe_relations",
@@ -1451,13 +1524,35 @@ function toolAnnotations(name: string): ToolAnnotations {
 }
 
 /**
- * The tools a server registers: every tool, or in read-only mode the reads plus use_namespace.
+ * The index in TOOL_PROFILES of the smallest profile that serves a tool.
+ *
+ * @param name (string): the tool name.
+ * @return (number): 0 for core, 1 for write, 2 for admin, 3 for the aliases only all serves.
+ */
+function profileRank(name: string): number {
+  if (CORE.includes(name)) return 0;
+  if (ALIASES.includes(name)) return 3;
+  return ADMIN.includes(name) ? 2 : 1;
+}
+
+const NAMESPACE_ESCAPES = ["use_namespace", "run_cypher"];
+
+/**
+ * The tools a server registers: the profile's, only its reads plus use_namespace when read-only, and when pinned to its namespace neither use_namespace nor run_cypher, which reads every namespace.
  *
  * @param readOnly (boolean): whether the server is read-only.
+ * @param tools (string): the tool profile: core, write, admin, or all.
+ * @param pinned (boolean): whether the server keeps to its starting namespace.
  * @return (Tool[]): the tools, in TOOLS order.
  */
-export function servedTools(readOnly: boolean): Tool[] {
-  return TOOLS.filter((t) => !readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace");
+export function servedTools(readOnly: boolean, tools = "core", pinned = false): Tool[] {
+  const rank = (TOOL_PROFILES as readonly string[]).indexOf(tools);
+  return TOOLS.filter(
+    (t) =>
+      profileRank(t.name) <= rank &&
+      (!readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace") &&
+      !(pinned && NAMESPACE_ESCAPES.includes(t.name)),
+  );
 }
 
 interface CallToolRequest {
@@ -1535,7 +1630,7 @@ async function respond(
 }
 
 /**
- * Create an MCP server with every tool, or only the reads in read-only mode, requiring @modelcontextprotocol/sdk.
+ * Create an MCP server with the configured profile's tools, only its reads when read-only, requiring @modelcontextprotocol/sdk.
  *
  * @param name (string): the server name.
  * @return (McpServerLike): the server.
@@ -1553,12 +1648,13 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     "the MCP server needs '@modelcontextprotocol/sdk'",
     SelfGraphError,
   );
-  const readOnly = switchSetting((settings ?? settingsFromEnv()).read_only);
+  const current = settings ?? settingsFromEnv();
+  const readOnly = switchSetting(current.read_only);
   const instructions = readOnly ? READ_ONLY_INSTRUCTIONS : INSTRUCTIONS;
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
   const hinted = new Set<string>();
-  const tools = servedTools(readOnly);
+  const tools = servedTools(readOnly, toolsSetting(current.tools), pinnedNamespace(current));
   for (const t of tools) {
     server.registerTool(
       t.name,
@@ -1572,13 +1668,85 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   return server;
 }
 
+export interface MaintenanceOptions {
+  maintenanceEvery?: string | null;
+  maintenancePrune?: string | null;
+}
+
+export interface Schedule {
+  seconds: number;
+  prune: PruneOptions;
+}
+
+/**
+ * Check the background maintenance options, falling back to SELFGRAPH_MAINTENANCE_EVERY and _PRUNE.
+ *
+ * @param checked (GraphSettings): the checked backend settings.
+ * @param options (MaintenanceOptions): the interval between runs and the maintenance_prune arguments as a JSON object; a missing one reads the environment.
+ * @return (Schedule | null): the seconds between runs and the prune arguments, or null for no background maintenance.
+ */
+export function maintenanceSchedule(checked: GraphSettings, options: MaintenanceOptions): Schedule | null {
+  const every = options.maintenanceEvery ?? process.env.SELFGRAPH_MAINTENANCE_EVERY;
+  if (!every) return null;
+  const seconds = parseInterval(every, "maintenance_every");
+  const text = options.maintenancePrune ?? process.env.SELFGRAPH_MAINTENANCE_PRUNE;
+  const prune = text ? parseJson(text, " in maintenance_prune", "maintenance_prune") : {};
+  if (prune === null || typeof prune !== "object" || Array.isArray(prune))
+    throw new ValidationError("maintenance_prune must be a JSON object", {
+      code: "invalid_setting",
+      field: "maintenance_prune",
+    });
+  checkOptions("maintenance_prune", prune, PRUNE_KEYS);
+  if ((prune as PruneOptions).dry_run === false && switchSetting(checked.read_only))
+    throw new ValidationError(
+      "a read-only server cannot apply maintenance; drop dry_run false from maintenance_prune",
+      {
+        code: "invalid_setting",
+        field: "maintenance_prune",
+      },
+    );
+  return { seconds, prune: scheduledPrune(prune as PruneOptions) };
+}
+
+/**
+ * Run maintenance now and then every interval on unref'd timers, printing a line per run, or its failure, on stderr.
+ *
+ * @param plan (Schedule | null): the seconds between runs and the prune arguments, or null for none.
+ * @return (() => Promise<void>): stops the timer and waits for a run in progress.
+ */
+export function startMaintenance(plan: Schedule | null): () => Promise<void> {
+  if (plan === null) return async () => undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<void> = Promise.resolve();
+  let stopped = false;
+  const tick = async () => {
+    let line: string;
+    try {
+      line = await maintain(await graph.get(), plan.prune);
+    } catch (exc) {
+      line = `maintenance failed: ${summarizeError(exc)}`;
+    }
+    process.stderr.write(`selfgraph mcp: ${line}\n`);
+    if (!stopped) timer = setTimeout(() => (running = tick()), plan.seconds * 1000).unref();
+  };
+  timer = setTimeout(() => (running = tick()), 0).unref();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await running;
+  };
+}
+
 /**
  * Configure the backend and serve the tools over stdio until the client disconnects.
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
+ * @param options (MaintenanceOptions): prune in the background now and then every maintenanceEvery, such as 6h, with the maintenance_prune arguments in maintenancePrune; with no criterion, orphans and history retired over 30d ago, planned only. A missing option reads SELFGRAPH_MAINTENANCE_EVERY or SELFGRAPH_MAINTENANCE_PRUNE.
  */
-export async function runStdio(value: GraphSettings | null = null): Promise<void> {
-  await configure(checkSettings(value ?? settingsFromEnv()));
+export async function runStdio(value: GraphSettings | null = null, options: MaintenanceOptions = {}): Promise<void> {
+  const checked = checkSettings(value ?? settingsFromEnv());
+  const plan = maintenanceSchedule(checked, options);
+  await configure(checked);
   const server = await buildServer();
   const { StdioServerTransport } = await loadOptional<{ StdioServerTransport: new () => unknown }>(
     "@modelcontextprotocol/sdk/server/stdio.js",
@@ -1586,7 +1754,9 @@ export async function runStdio(value: GraphSettings | null = null): Promise<void
     SelfGraphError,
   );
   await server.connect(new StdioServerTransport());
+  const stop = startMaintenance(plan);
   await new Promise<void>((resolve) => process.stdin.once("close", resolve));
+  await stop();
   await close();
 }
 
@@ -1628,7 +1798,7 @@ function originHost(value: string): string | undefined {
   }
 }
 
-export interface HttpOptions {
+export interface HttpOptions extends MaintenanceOptions {
   host?: string;
   port?: number | string;
   token?: string | null;
@@ -1661,6 +1831,14 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
       { code: "invalid_setting", field: "token" },
     );
   }
+  const length = token === null ? 0 : [...token].length;
+  if (token !== null && length < MIN_TOKEN && !isLoopback(host)) {
+    throw new ValidationError(
+      `host ${pyRepr(host)} is not a loopback address, so the token must be at least ${MIN_TOKEN} characters, got ` +
+        `${length}; pass a random one, such as the output of openssl rand -hex 32`,
+      { code: "invalid_setting", field: "token" },
+    );
+  }
   return { host, port: n, token };
 }
 
@@ -1689,19 +1867,19 @@ export function httpRefusal(
 }
 
 /**
- * The checked token, or a fresh random one announced once on stderr when none was set.
+ * How requests authenticate, as the startup line ends: with the given token, or with a fresh random one when none was set.
  *
  * @param token (string | null): the token from --token or SELFGRAPH_MCP_TOKEN, or null.
- * @return (string): the bearer token every request must send.
+ * @return ([string, string]): the bearer token every request must send and the line's ending.
  */
-function httpToken(token: string | null): string {
-  if (token !== null) return token;
+function httpToken(token: string | null): [string, string] {
+  if (token !== null) return [token, "every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN"];
   const made = randomBytes(32).toString("base64url");
-  process.stderr.write(
-    `selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ${made}'; ` +
-      "set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n",
-  );
-  return made;
+  return [
+    made,
+    `no token was set, so every request must send 'Authorization: Bearer ${made}'; ` +
+      "set a fixed token with --token or SELFGRAPH_MCP_TOKEN",
+  ];
 }
 
 interface HttpTransport {
@@ -1731,7 +1909,8 @@ interface HttpSession {
  *
  * @param value (GraphSettings | null): the backend settings, or null to read the environment.
  * @param options (HttpOptions): the address to bind, default 127.0.0.1:8765, and the bearer token every request must send;
- *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr.
+ *   with none and no SELFGRAPH_MCP_TOKEN on a loopback host, a random token is made and printed once on stderr;
+ *   maintenanceEvery and maintenancePrune as for runStdio.
  * @param limits (SessionLimits): how long a session may sit idle and how many may be open, as the Python server's mcp package sets them.
  * @return (Promise<{url: string; close(): Promise<void>}>): resolves once listening, with the endpoint and a close function.
  */
@@ -1742,7 +1921,8 @@ export async function runHttp(
 ): Promise<{ url: string; close(): Promise<void> }> {
   const checked = checkSettings(value ?? settingsFromEnv());
   const { host, port, token: given } = httpOptions(options);
-  const token = httpToken(given);
+  const plan = maintenanceSchedule(checked, options);
+  const [token, auth] = httpToken(given);
   const { StreamableHTTPServerTransport } = await loadOptional<{
     StreamableHTTPServerTransport: new (options: {
       sessionIdGenerator: () => string;
@@ -1827,9 +2007,13 @@ export async function runHttp(
     http.listen(port, host, resolve);
   });
   const shown = isIPv6(host) ? `[${host}]` : host;
+  const url = `http://${shown}:${port}/mcp`;
+  process.stderr.write(`selfgraph mcp: serving ${url}; ${auth}\n`);
+  const stop = startMaintenance(plan);
   return {
-    url: `http://${shown}:${port}/mcp`,
+    url,
     close: async () => {
+      await stop();
       await Promise.all([...sessions.values()].map(expire));
       http.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => resolve()));

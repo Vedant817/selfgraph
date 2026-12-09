@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 
-import { type Extractor, type LLMClient, type SyncResult, ValidationError } from "../src/index.js";
+import { type Extractor, type LLMClient, SelfGraph, type SyncResult, ValidationError } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const failing = vi.hoisted(() => ({ op: null as string | null }));
@@ -62,6 +62,34 @@ function countingExtractor(): Extractor & { calls: number } {
     },
   };
   return extractor;
+}
+
+/**
+ * An LLM that counts its calls and reads Ann Lee WORKS_AT Acme Corp from any text.
+ *
+ * @return (LLMClient & { calls: number }): the client.
+ */
+function extractingLlm(): LLMClient & { calls: number } {
+  const llm = {
+    calls: 0,
+    async generate({ output }: { output: unknown }) {
+      llm.calls += 1;
+      const fields = (output as { shape: Record<string, unknown> }).shape;
+      if ("entities" in fields) {
+        const entities = [
+          { type: "Person", name: "Ann Lee", aliases: [] },
+          { type: "Company", name: "Acme Corp", aliases: [] },
+        ];
+        return { entities } as never;
+      }
+      if ("relations" in fields) {
+        const relations = [{ from_name: "Ann Lee", type: "WORKS_AT", to_name: "Acme Corp", properties: {} }];
+        return { relations } as never;
+      }
+      return ("preferences" in fields ? { preferences: [] } : { decisions: [] }) as never;
+    },
+  };
+  return llm;
 }
 
 const statuses = (result: SyncResult) => Object.fromEntries(result.sources.map((s) => [s.source_id, s.status]));
@@ -258,6 +286,82 @@ function suite(spec: StoreSpec): void {
     expect((await g.relations.get(old))!.is_current).toBe(true);
     const again = await g.insert.sync({ "a.md": "ann KNOWS bob", "c.md": "cid LIKES tea" }, { remove_missing: true });
     expect(statuses(again)).toEqual({ "a.md": "unchanged", "c.md": "unchanged", "old.md": "removed" });
+  });
+
+  it("extracts an unchanged text again when the extraction changed", async () => {
+    const g = open({ extraction: "regex" });
+    const sources = { "a.md": "Ann Lee works at Acme Corp." };
+    await g.insert.sync(sources);
+    const llm = extractingLlm();
+    const upgraded = new SelfGraph(g.store, { namespace: g.namespace, llm });
+    const first = await upgraded.insert.sync(sources);
+    expect(statuses(first)).toEqual({ "a.md": "updated" });
+    const calls = llm.calls;
+    expect(calls).toBeGreaterThan(0);
+    const relations = (await upgraded.relations.list()).items;
+    expect(relations.map((r) => [r.from_entity, r.type, r.to_entity])).toEqual([
+      ["person:ann-lee", "WORKS_AT", "company:acme"],
+    ]);
+    expect(statuses(await upgraded.insert.sync(sources))).toEqual({ "a.md": "unchanged" });
+    expect(llm.calls).toBe(calls);
+    const guided = await upgraded.insert.sync(sources, { instructions: { entities: "Only people." } });
+    expect(statuses(guided)).toEqual({ "a.md": "updated" });
+    expect(llm.calls).toBe(2 * calls);
+  });
+
+  it("extracts again with force and retires what the text no longer yields", async () => {
+    const counter = countingExtractor();
+    const g = open({ extractor: counter });
+    const first = await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    const knows = first.sources[0]!.result!.relations[0]!.id;
+    expect(statuses(await g.insert.sync({ "a.md": "ann KNOWS bob" }))).toEqual({ "a.md": "unchanged" });
+    const extract = counter.extract.bind(counter);
+    counter.extract = (document) => extract({ ...document, text: document.text.replace("KNOWS", "LIKES") });
+    const forced = await g.insert.sync({ "a.md": "ann KNOWS bob" }, { force: true });
+    expect(statuses(forced)).toEqual({ "a.md": "updated" });
+    expect(counter.calls).toBe(2);
+    expect(forced.sources[0]!.source_diff!.retired).toEqual([knows]);
+    expect(await g.relations.get(knows)).toBeNull();
+    await expect(g.insert.sync({ "a.md": "ann KNOWS bob" }, { force: "yes" as never })).rejects.toThrow(
+      /^force must be a boolean/,
+    );
+  });
+
+  it("extracts again a re-extraction that failed mid-write", async () => {
+    const g = open({ extraction: "regex" });
+    await g.insert.sync({ "a.md": "ann KNOWS bob" });
+    const custom = new SelfGraph(g.store, { namespace: g.namespace, extractor: countingExtractor() });
+    const sync = () => custom.insert.sync({ "a.md": "ann KNOWS bob" });
+    expect(statuses(await crashDuring(sync, "upsertRelations"))).toEqual({ "a.md": "failed" });
+    expect(statuses(await sync())).toEqual({ "a.md": "updated" });
+  });
+
+  it("extracts again a retry of a failed chunk that failed mid-write", async () => {
+    let failing = true;
+    const llm: LLMClient = {
+      async generate({ user, output }) {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        if (field !== "entities") return { [field as string]: [] } as never;
+        if (failing && user.includes("Bob")) throw new Error("provider 500");
+        return {
+          entities: ["Ann", "Bob"].filter((n) => user.includes(n)).map((name) => ({ type: "Person", name })),
+        } as never;
+      },
+    };
+    const g = open({ llm });
+    const sources = { "notes.md": `${"Ann likes tea. ".repeat(400)}\n\n${"Bob likes coffee. ".repeat(400)}` };
+    expect((await g.insert.sync(sources)).warnings.map((w) => w.code)).toContain("extraction_partial_failure");
+    failing = false;
+    expect(statuses(await crashDuring(() => g.insert.sync(sources), "upsertRelations"))).toEqual({
+      "notes.md": "failed",
+    });
+    const names = async () => (await g.entities.list()).items.map((e) => e.name).sort();
+    expect(await names()).toEqual(spec.transactional ? ["Ann"] : ["Ann", "Bob"]);
+    const retried = await g.insert.sync(sources);
+    expect(statuses(retried)).toEqual({ "notes.md": "updated" });
+    expect(retried.warnings).toEqual([]);
+    expect(await names()).toEqual(["Ann", "Bob"]);
+    expect(statuses(await g.insert.sync(sources))).toEqual({ "notes.md": "unchanged" });
   });
 
   it("rejects bad sources before any write", async () => {

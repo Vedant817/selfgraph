@@ -1,6 +1,7 @@
 import { judgeContradictions } from "../contradiction.js";
 import { NotFoundError } from "../errors.js";
 import { pyStrip } from "../internal/py.js";
+import { now } from "../internal/time.js";
 import type {
   DateTimeInput,
   DeleteResult,
@@ -263,7 +264,7 @@ export class Relations extends Resource {
   async certify(id: string, options: { by: string }): Promise<Relation> {
     checkOptions("relations.certify", options, CERTIFY_KEYS);
     ops.validateOwnId("relation", id);
-    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, options.by, new Date()));
+    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, options.by, now()));
   }
 
   /**
@@ -276,14 +277,14 @@ export class Relations extends Resource {
     ops.validateOwnId("relation", id);
     await this.graph.ensureReady();
     const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
-    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, null, new Date(), contradiction, caps));
+    return this.graph.write((tx, ns) => ops.certifyRelation(tx, ns, id, null, now(), contradiction, caps));
   }
 
   /**
    * Delete a relation, all its versions, and any decision trace that uses it as a step.
    *
    * @param id (string): the relation id.
-   * @return (DeleteResult): counts of what was removed, and relations restored.
+   * @return (DeleteResult): counts of what was removed, and relations restored, with a certified_deleted warning for each certified relation removed.
    */
   async delete(id: string): Promise<DeleteResult> {
     ops.validateOwnId("relation", id);
@@ -297,7 +298,7 @@ export class Relations extends Resource {
    * delete, so a relation that an earlier delete would restore and a later one deletes is not restored.
    *
    * @param ids (readonly string[]): the relation ids.
-   * @return (DeleteResult): counts of what was removed, and relations restored.
+   * @return (DeleteResult): counts of what was removed, and relations restored, with a certified_deleted warning for each certified relation removed.
    */
   async deleteMany(ids: readonly string[]): Promise<DeleteResult> {
     requireList("ids", ids);

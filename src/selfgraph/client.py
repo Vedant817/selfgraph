@@ -25,7 +25,7 @@ from ._execution import _WRITE_WARNINGS, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
-from ._snapshot import check_snapshot, restore_rows, snapshot_rows
+from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import CitationEvidence, check_citations
 from .code import Code
@@ -77,6 +77,8 @@ from .resolution import (
     EntityResolver,
     ResolverMode,
     as_resolver,
+    fold_bridges,
+    merge_bridges,
     merge_warnings,
     plan_resolution,
     require_resolver,
@@ -182,7 +184,9 @@ class _ConnectionOptions(TypedDict, total=False):
     level: tiers.Level | None
     max_tier: tiers.Level | None
     read_only: bool | str | None
+    pin_namespace: bool | str | None
     allow_remote_code: bool | str | None
+    tools: str | None
 
 
 class _GraphOptions(TypedDict, total=False):
@@ -362,11 +366,15 @@ class SelfGraph:
                 seeds = "synonyms"
         self._seeds = self._seed_tier(seeds)
         self._strategy = preset["traversal"]
-        if rerank is None and (reranker is not None or (provider is not None and max_tier == "max")):
+        rerank_default = self._task_default("rerank", preset["rerank"])
+        scores_by_default = (
+            provider is not None and self._rerank_embedder is not None and rerank_default == "embeddings"
+        )
+        if rerank is None and (reranker is not None or scores_by_default):
             self._rerank = "custom"
         else:
             if rerank is None:
-                rerank = self._task_default("rerank", preset["rerank"])
+                rerank = rerank_default
                 if (
                     rerank == "embeddings"
                     and self._rerank_embedder is None
@@ -386,7 +394,6 @@ class SelfGraph:
         self._extractor = extractor
         self._schema = as_schema(schema)
         self._schema_unsaved = self._schema is not None
-        require_schema_for_mode(schema_mode, self._schema)
         self._schema_mode: SchemaMode = schema_mode
         self._ready = False
         self._closed = False
@@ -536,6 +543,7 @@ class SelfGraph:
         await self.store.initialize()
         _warn_unisolated(self.store)
         await self._load_schema()
+        require_schema_for_mode(self._schema_mode, self._schema)
         self._ready = True
 
     async def _load_schema(self) -> None:
@@ -1141,6 +1149,16 @@ class SelfGraph:
             await self._load_schema()
         return written
 
+    @_store_call
+    async def drop_namespace(self) -> dict[str, int]:
+        """Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
+
+        @return (dict[str, int]): the nodes deleted.
+        """
+        dropped = await self._in_tx(lambda tx: drop_rows(tx, self.namespace))
+        self._schema_unsaved = self._schema is not None
+        return dropped
+
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()
         for attempt in range(_MAX_TX_RETRIES):
@@ -1308,6 +1326,7 @@ class SelfGraph:
         placeholders: bool = False,
         restated: bool = False,
         chunking: Chunking = "tokens",
+        fingerprint: str | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1329,6 +1348,7 @@ class SelfGraph:
         @param restated (bool): set by an internal writer that restates the whole source, so replace_source retires
             what it no longer yields even when the text is unchanged.
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
+        @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1372,7 +1392,7 @@ class SelfGraph:
                     resolution = trim_resolution(resolution, resolved)
             max_count = mode == "strict" and conflicts != "off"
             checked = await enforce_schema(tx, ns, resolved, active_schema, mode, max_count=max_count, upsert=True)
-            found: list[InsertWarning] = []
+            found = [] if extracted else _ops.folded_warnings(canonical)
             if mode == "strict" and conflicts == "warn":
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, default_event_time, created_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
@@ -1467,7 +1487,12 @@ class SelfGraph:
                 found.extend(await judgment(created_at))
 
             preferences = await _ops.upsert_preferences(
-                tx, ns, list(resolved.preferences), default_event_time=default_event_time, created_at=created_at
+                tx,
+                ns,
+                list(resolved.preferences),
+                default_event_time=default_event_time,
+                created_at=created_at,
+                warnings=found,
             )
 
             decisions = []
@@ -1521,7 +1546,10 @@ class SelfGraph:
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:
-                await link_version(tx, ns, source_id, source_version)
+                await link_version(tx, ns, source_id, source_version, fingerprint, incomplete)
+            bridged = (
+                [] if resolution is None else await merge_bridges(tx, ns, resolution.bridges, active_schema, source_id)
+            )
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),
@@ -1530,7 +1558,7 @@ class SelfGraph:
                 len(decisions),
                 source_id,
             )
-            return InsertResult(
+            result = InsertResult(
                 source_id=source_id,
                 source_version=source_version,
                 created_at=created_at,
@@ -1553,5 +1581,6 @@ class SelfGraph:
                 tiers=used,
                 source_diff=diff,
             )
+            return fold_bridges(result, bridged)
 
         return await self._in_tx(_apply)

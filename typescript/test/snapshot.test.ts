@@ -1,9 +1,20 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, expect, it } from "vitest";
 
-import { relationId, type SelfGraph, ValidationError } from "../src/index.js";
+import { KuzuStore, relationId, SelfGraph, SQLiteStore, ValidationError } from "../src/index.js";
+import {
+  L_CHUNK,
+  L_ENTITY,
+  L_EVIDENCE,
+  L_MERGE,
+  L_SCHEMA,
+  L_SOURCE,
+  L_SOURCE_VERSION,
+  L_TOMBSTONE,
+  LABELS,
+} from "../src/labels.js";
 import { toJsonable } from "../src/output.js";
 import {
   buildCli,
@@ -16,6 +27,7 @@ import {
   worksAt,
 } from "./helpers.js";
 
+const sqlite = process.getBuiltinModule?.("node:sqlite");
 const ANN_ACME = relationId("person:ann", "WORKS_AT", "company:acme");
 const ANN_GLOBEX = relationId("person:ann", "WORKS_AT", "company:globex");
 const ANN = { type: "Person", name: "Ann" };
@@ -65,6 +77,20 @@ async function view(g: SelfGraph, held: Date): Promise<Record<string, unknown>> 
   };
 }
 
+/**
+ * Count the nodes of each label and the edges of each label pair the store holds for the graph's namespace.
+ *
+ * @param g (SelfGraph): the graph.
+ * @return (Promise<Record<string, number>>): the nonzero counts by label or label pair.
+ */
+async function stored(g: SelfGraph): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const label of LABELS) counts[label] = (await g.store.countNodesByNs(label)).get(g.namespace) ?? 0;
+  for (const a of LABELS)
+    for (const b of LABELS) counts[`${a}->${b}`] = (await g.store.countEdgesByNs(a, b)).get(g.namespace) ?? 0;
+  return Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
+}
+
 function suite(spec: StoreSpec) {
   const open = freshGraphs(spec, "snapshot");
   const employer = () => open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
@@ -112,6 +138,33 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("drops a populated namespace and leaves the others", async () => {
+    const g = employer();
+    const kept = employer();
+    const since = await fill(g);
+    await fill(kept);
+    await g.entities.delete("company:globex");
+    const held = await stored(g);
+    const labels = [L_ENTITY, L_SOURCE, L_SOURCE_VERSION, L_CHUNK, L_EVIDENCE, L_MERGE, L_TOMBSTONE, L_SCHEMA];
+    for (const key of [...labels, `${L_ENTITY}->${L_ENTITY}`]) expect(held).toHaveProperty([key]);
+    expect((await g.diff(since)).entities_deleted).not.toEqual([]);
+    const other = [await kept.exportSnapshot(), await stored(kept)];
+    const rows = await g.exportSnapshot();
+    const nodes = rows.filter((row) => row.kind === "node").length;
+    expect(await g.dropNamespace()).toEqual({ nodes });
+    expect(await stored(g)).toEqual({});
+    expect((await g.exportSnapshot()).slice(1)).toEqual([]);
+    expect((await g.diff(since)).entities_deleted).toEqual([]);
+    expect([await kept.exportSnapshot(), await stored(kept)]).toEqual(other);
+    const listed = (await g.namespaces()).map((n) => n.namespace);
+    expect(listed.filter((ns) => ns === g.namespace || ns === kept.namespace)).toEqual([kept.namespace]);
+    await g.importSnapshot(rows);
+    expect(await g.exportSnapshot()).toEqual(rows);
+    expect(await g.dropNamespace()).toEqual({ nodes });
+    await g.insert.facts({ entities: [ANN, ACME] });
+    expect(await stored(g)).toEqual({ [L_ENTITY]: 2, [L_SCHEMA]: 1 });
+  });
+
   it("rejects an edge whose endpoint is not a node row", async () => {
     const g = employer();
     await g.insert.facts({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme", 2020)] });
@@ -139,6 +192,16 @@ const cli = (ns: string, args: string[]) =>
 
 beforeAll(buildCli);
 
+it("drop-namespace deletes the active namespace", () => {
+  const input = join(dir, "drop.json");
+  writeFileSync(input, JSON.stringify({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme")] }));
+  expect(cli("dropped", ["insert", "facts", input]).code).toBe(0);
+  const lines = (cli("dropped", ["export", "snapshot"]).out as string).trim().split("\n");
+  const nodes = lines.filter((line) => JSON.parse(line).kind === "node").length;
+  expect(cli("dropped", ["drop-namespace", "--yes"]).out).toEqual({ namespace: "dropped", nodes });
+  expect(cli("dropped", ["export", "snapshot"]).out).toEqual({ kind: "snapshot", version: 1, namespace: "dropped" });
+});
+
 it("exports snapshot JSONL that import snapshot restores", () => {
   const input = join(dir, "facts.json");
   writeFileSync(input, JSON.stringify({ entities: [ANN, ACME], relations: [worksAt("person:ann", "company:acme")] }));
@@ -153,4 +216,39 @@ it("exports snapshot JSONL that import snapshot restores", () => {
   expect(cli("copy", ["import", "snapshot", file]).out).toEqual({ file, ...counts });
   const copied = (cli("copy", ["export", "snapshot"]).out as string).trim().split("\n");
   expect(copied.slice(1)).toEqual(lines.slice(1));
+});
+
+it.skipIf(sqlite === undefined)("migrates a Kuzu graph with its history into a new SQLite file", async () => {
+  const kuzu = join(dir, "migrate.kuzu");
+  const target = join(dir, "migrate.sqlite");
+  const options = { schema: SINGLE_EMPLOYER, contradiction: "supersede" as const };
+  const g = new SelfGraph(new KuzuStore(kuzu), { namespace: "team", ...options });
+  const held = await fill(g);
+  const before = await view(g, held);
+  const other = new SelfGraph(new KuzuStore(kuzu), { namespace: "other" });
+  await other.insert.facts({ entities: [ANN, ACME] });
+  await other.close();
+  await g.close();
+  const copied = cli("default", ["migrate", "--from", kuzu, "--to", target]);
+  expect(copied.code).toBe(0);
+  const out = copied.out as { from: string; to: string; namespaces: { namespace: string; edges: number }[] };
+  expect([out.from, out.to]).toEqual([kuzu, target]);
+  expect(out.namespaces.map((n) => [n.namespace, n.edges])).toEqual([
+    ["other", 0],
+    ["team", 4],
+  ]);
+  const back = new SelfGraph(new SQLiteStore(target), { namespace: "team", ...options });
+  expect(await view(back, held)).toEqual(before);
+  await back.close();
+  const again = cli("default", ["migrate", "--from", kuzu, "--to", target]);
+  expect([again.code, again.err.includes(`cannot migrate into '${target}': it already holds data`)]).toEqual([2, true]);
+  expect(again.err).toContain("field: to");
+  const unset = runCli(["--uri", kuzu, "migrate", "--from", kuzu, "--to", join(dir, "again.sqlite")], {
+    env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: kuzu },
+  });
+  expect([unset.code, (unset.out as { to: string }).to]).toEqual([0, join(dir, "again.sqlite")]);
+  const missing = join(dir, "none.kuzu");
+  const gone = cli("default", ["migrate", "--from", missing, "--to", join(dir, "fresh.sqlite")]);
+  expect([gone.code, gone.err.includes(`there is no Kuzu graph at '${missing}'`)]).toEqual([2, true]);
+  expect(existsSync(join(dir, "fresh.sqlite"))).toBe(false);
 });

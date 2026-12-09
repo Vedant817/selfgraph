@@ -5,12 +5,13 @@ only implements a small set of graph primitives, so the same graph runs on any
 backend.
 
 ```python
-from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore
+from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore, SQLiteStore
 
 Neo4jStore("bolt://localhost:7687", auth=("neo4j", "password"))
 CypherStore("bolt://localhost:7687", auth=("user", "password"))
 FalkorDBStore(host="localhost", port=6379)
 KuzuStore("graph.kuzu")
+SQLiteStore("graph.sqlite")
 HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 ```
 
@@ -20,6 +21,7 @@ HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 | `CypherStore` | Any Bolt and openCypher database, Memgraph included. Creates the id uniqueness constraints on `initialize()`. | core |
 | `FalkorDBStore` | FalkorDB over its Redis protocol. | `falkordb` |
 | `KuzuStore` | Embedded Kuzu, in process, no server. | `kuzu` |
+| `SQLiteStore` | Embedded SQLite, in process, no server ([details](#sqlite)). | core |
 | `HydraDBStore` | HydraDB 0.5.0 or newer. | core |
 | `PgHydraDBStore` | Postgres tables that a pg_hydradb graph registers, read-only ([details](#postgres-tables-read-only)). | `postgres` |
 
@@ -42,17 +44,68 @@ GitHub. Its last release is 0.11.3, from 10 October 2025. This has these effects
   `pip install -U selfgraph` without the `[kuzu]` extra. Then run
   `pip install "kuzu>=0.11.3"` (TypeScript: `npm install kuzu@^0.11.3`).
 - SelfGraph still supports `KuzuStore`, and CI still runs the test suites on
-  it. Kuzu is also the default store of `SelfGraph.connect`, `from_env`, the
-  CLI, and the MCP server when you set no store and no URI
-  ([from settings](#from-settings)).
+  it. It is no longer the default store: select it with `store="kuzu"`,
+  `--store kuzu`, or `SELFGRAPH_STORE=kuzu`.
 
 Use Kuzu for tests, demos, and local work. For data that you must keep for a
 long time, use a server store: `Neo4jStore`, `CypherStore` with Memgraph,
 `FalkorDBStore`, or `HydraDBStore`. `PgHydraDBStore` is read-only, so it cannot
 hold a graph that SelfGraph writes.
 
-The embedded default after Kuzu is an open decision. SelfGraph has no
-replacement for Kuzu yet.
+`SQLiteStore` is a maintained embedded store that replaces Kuzu as the
+default ([switching from Kuzu](#switching-from-kuzu)).
+
+## SQLite
+
+`SQLiteStore` keeps the graph in one SQLite file: a `nodes` table and an
+`edges` table that hold each record's JSON, with indexes on namespace, id,
+relation id, and endpoints. It writes the same ids and records as every other
+store.
+
+- It is the default store of `SelfGraph.connect`, `from_env`, the CLI, the MCP
+  server, and `selfgraph install` when you set no store and no URI. Name it with
+  `store="sqlite"`, `--store sqlite`, or `SELFGRAPH_STORE=sqlite`. `uri` is the
+  file path, default one per project as [below](#from-settings). It ignores
+  `auth` and `database`.
+- Both SDKs write the same tables and the same JSON, so either SDK reads a file
+  the other wrote.
+- Download size: none. Python uses the standard library `sqlite3` module and
+  TypeScript uses Node's built-in `node:sqlite`, so it needs no extra or npm
+  package. In TypeScript it needs Node 22.13 or later; an older Node raises
+  [`missing_package`](errors.md#missing_package). Kuzu, by contrast, is about
+  12 MB as a Python wheel and downloads about 185 MB for Node, which unpacks to
+  about 530 MB.
+- Disk size: about 0.8 MB for 1,000 entities and 1,000 relations, where Kuzu
+  takes about 11 MB for the same graph.
+- It runs in write-ahead log mode, so other processes can read the file while
+  one writes. A second writer waits up to 5 seconds for the first, then the
+  write retries and finally raises [`write_conflict`](errors.md#write_conflict)
+  naming the file.
+- `transaction()` is a SQLite transaction, so a failed insert rolls back as one
+  unit. Write groups in one process run one at a time.
+- In Python, a store runs its SQLite calls on one worker thread, so a long write
+  does not block the event loop. TypeScript's `node:sqlite` is synchronous.
+- It has no Cypher engine. `run_cypher` raises
+  [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
+- It expands a leading `~` and creates the file's folder if needed. `:memory:`
+  opens a database that lives only in that store.
+
+## Switching from Kuzu
+
+Earlier releases defaulted to embedded Kuzu at the project's `.kuzu` file. When
+no store is set, that file exists, and the project's `.sqlite` file does not,
+SelfGraph refuses to open with
+[`store_migration_required`](errors.md#store_migration_required) rather than
+start an empty SQLite graph beside your data. Both SDKs do the same. Then either:
+
+- run `selfgraph migrate` once in the project. It copies every namespace of the
+  Kuzu file into the SQLite file through [snapshots](retrieval.md#snapshot-backup-and-restore),
+  history and timestamps included, so `as_of` and `known_at` reads answer as
+  before. `--from` and `--to` name other files. It needs the `kuzu` package,
+  refuses a SQLite file that holds data, renames the copy into place only when
+  every namespace copied, and leaves the Kuzu file for you to delete;
+- or keep Kuzu with `--store kuzu` (`SELFGRAPH_STORE=kuzu`, or
+  `"SELFGRAPH_STORE": "kuzu"` in an MCP entry's `env`).
 
 ## Store options
 
@@ -65,8 +118,8 @@ replacement for Kuzu yet.
 
 Any other shape raises `ValidationError` when the store is built.
 `connection_timeout` and `connection_acquisition_timeout` default to 10 seconds
-(`connectionTimeout` and `connectionAcquisitionTimeout` in TypeScript). Pass your
-own driver settings to change them.
+(`connectionTimeout` and `connectionAcquisitionTimeout` in TypeScript, also in
+seconds). Pass your own driver settings to change them.
 
 **`HydraDBStore`** takes its token bare or in the second slot of a pair.
 See [Run HydraDB locally](quickstart.md#run-hydradb-locally) for the address
@@ -90,6 +143,11 @@ rejects unknown ones. The TypeScript store accepts a
 [fixed option set](typescript.md#differences). It omits `readonly`, a
 cluster-only option that a standalone server rejects.
 
+Connecting to FalkorDB gives up after 10 seconds, whatever the read timeout
+(`socket_timeout`) is. In Python, set `socket_connect_timeout` in seconds to
+change it. In TypeScript, set `socket.connectTimeout` in milliseconds; it bounds
+the whole connect, including the client's own retries.
+
 **`KuzuStore`** needs no server.
 
 - It expands a leading `~` and creates the file's folder if needed.
@@ -109,9 +167,12 @@ cluster-only option that a standalone server rejects.
   process holding many can run out of address space. Pass `max_db_size` (a
   positive integer of bytes), as in `KuzuStore("graph.kuzu", max_db_size=1 << 30)`,
   or close each graph when done.
-- Kuzu allows one process per database. While an MCP server or script holds the
-  file, another process fails with a lock error. Route access through one
-  long-lived process, or use a server backend.
+- Kuzu allows one process to write a database, or several to read it. A store
+  opened without `read_only` on a file another process holds opens it
+  read-only instead, and its writes raise `read_only_store`. That works only
+  while every holder reads: a process holding the file read-write blocks every
+  other open with `store_locked`. Route writes through one long-lived process,
+  or use a server backend.
 
 ## From settings
 
@@ -130,11 +191,22 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 
 | Setting | Rules |
 |---------|-------|
-| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), or `kuzu`. Unset: embedded Kuzu at `~/.selfgraph/default.kuzu` when there is no URI (needs the `kuzu` extra; Kuzu is [archived upstream](#kuzu-is-archived-upstream)), and HydraDB when there is one. |
-| `uri` | Kuzu: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
+| `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), `kuzu`, or `sqlite` (uses `SQLiteStore`). Unset: embedded SQLite at the project's default file (below) when there is no URI, and HydraDB when there is one ([switching from Kuzu](#switching-from-kuzu)). |
+| `uri` | Kuzu and SQLite: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
+
+The default file belongs to the project: the working directory, or the
+nearest folder above it up to the home folder, that holds `.git`, else the
+working directory. It is
+`~/.selfgraph/projects/<folder name>-<first 12 hex digits of the SHA-256 of its
+real path>.sqlite`, the same in both SDKs, so the CLI and an MCP server started in
+one project share a graph and separate projects never do. In the home folder or
+the filesystem root it is `~/.selfgraph/default.sqlite`. With `store="kuzu"` and
+no `uri`, the file is the same with a `.kuzu` extension. With `read_only` set (the
+MCP read-only mode), an existing Kuzu file opens read-only, so it never blocks
+other readers.
 
 A FalkorDB `uri` is `host:port`, or a `redis://`, `rediss://`, `falkor://`, or
 `falkors://` URL such as `redis://user:password@host:port`. `rediss://` and
@@ -228,6 +300,12 @@ Every SelfGraph node carries a kind label: `Entity`, `Profile`, `DecisionTrace`,
 `DecisionStep`, `Source`, `SourceVersion`, `Chunk`, `Evidence`, `EntityMerge`,
 `EntityMergeEntry` (one source or rewrite of a merge record, so a record stays small when a merge repeats),
 `Tombstone` (the record of one entity or relation delete), or `EntityEmbedding` (an entity's stored embedding vector, written only by `seeds="embeddings"`).
+Neo4j, Memgraph, and FalkorDB also keep one `EdgeKey` node per relationship id, holding the
+label and id of its source node in `k.label` and `k.src`; Kuzu keeps the same in table `E`. A
+lookup by relationship id reads that key and expands only the source node, instead of
+scanning every relationship. A relationship written with raw Cypher has no key, so a lookup
+by its id does not find it. The first writable open of a graph stored before edge keys writes
+the missing keys once, then records a marker so later opens skip it.
 The entity type is the `type` property. Neo4j, Memgraph, and FalkorDB also add it
 as a second label. HydraDB adds it only when HydraDB accepts it as a label, that is
 when it uses ASCII letters, digits, `_`, `.`, or `-`.
@@ -319,8 +397,10 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | Wrong token or password on a Bolt store | `authentication failed for <uri>: check the token/password` |
 | Unknown database name | `database '<name>' not found` |
 | Nothing speaks Bolt at the URI | `could not connect to <uri>: ...`, after at most 10 s |
+| No FalkorDB server takes the connection | `failed connecting to FalkorDB at <host>:<port>: ...`, after at most 10 s |
 | `store="neo4j"` or `cypher` pointed at a HydraDB server | the parse error from `initialize`, ending `if this is a HydraDB server use store 'hydradb'` |
 | Another process has the Kuzu database open | the Kuzu lock error, ending `Kuzu allows one process at a time` |
+| A write to a Kuzu database opened read-only | `Kuzu query failed: this Kuzu database is open read-only and refuses writes` (code `read_only_store`) |
 | Kuzu cannot reserve memory for another database | the Kuzu mmap error, ending `pass a smaller max_db_size` |
 | A kuzu package older than 0.11.3 | `KuzuStore needs kuzu 0.11.3 or later, found <version>; pip install "kuzu>=0.11.3"` (code `outdated_package`; TypeScript ends `npm install kuzu@^0.11.3`) |
 | A second `KuzuStore` on an open path with other options | `KuzuStore('<path>') is already open with different options: <option> <open> vs <new>` (`ValidationError`) |
@@ -503,7 +583,9 @@ as `relation:works_at:10`. The entity type and the relation type come from the
 labels, as `Schema.from_tables` names a table (`person` is `Person`, `works_at`
 is `WORKS_AT`); an edge table with a `kind` column uses each row's kind.
 `draft_schema()` returns these types as a schema, with each table as a synonym and
-a mapping. An entity's name is its display column: pass `names={"person":
+a mapping; a table name that another type also uses gets its schema, so `hr.people`
+gives the synonym `hr people`, and a type whose qualified name clashes too gets no
+table synonym. An entity's name is its display column: pass `names={"person":
 "full_name"}`, or the store takes the first text column called `name`,
 `full_name`, `display_name`, `title`, `label`, `login`, or `username`, else the
 first text column. A row whose name is NULL shows its key. A store serves one

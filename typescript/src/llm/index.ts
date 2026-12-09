@@ -236,7 +236,7 @@ async function resolveModel(
   const prefix = `${config.provider}/`;
   const modelId = config.model.startsWith(prefix) ? config.model.slice(prefix.length) : config.model;
   const settings: Record<string, unknown> = { fetch: recordingFetch(record) };
-  if (config.api_key != null) settings.apiKey = config.api_key;
+  if (config.api_key != null) settings.apiKey = config.api_key.getSecretValue();
   else if (provider === "google" || provider === "gemini") {
     const fallback = GOOGLE_KEY_ENV.map((name) => process.env[name]).find(Boolean);
     if (fallback) settings.apiKey = fallback;
@@ -347,6 +347,17 @@ class AISDKClient implements LLMClient {
         throw new SetupError(`LLM setup needs '${name}'; npm install ${packages.join(" ")}`, { cause });
       }
     }
+  }
+
+  /**
+   * The provider and model this client calls, which the extraction fingerprint records.
+   *
+   * @return (string): the provider/model id.
+   */
+  get model_id(): string {
+    if (!("config" in this.source)) return `${this.source.provider}/${this.source.modelId}`;
+    const { provider, model } = this.source.config;
+    return model.toLowerCase().startsWith(`${provider.toLowerCase()}/`) ? model : `${provider}/${model}`;
   }
 
   /**

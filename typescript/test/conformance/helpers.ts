@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { KuzuStore, SelfGraph } from "../../src/index.js";
+import { KuzuStore, SelfGraph, SQLiteStore } from "../../src/index.js";
 import type { Schema } from "../../src/schema.js";
 import { reachable, selectedStores, tempKuzu } from "../helpers.js";
 import { conformanceStore } from "./ts_side.js";
@@ -44,6 +44,7 @@ export function py(
     | "code_jvm"
     | "code_scala_csharp"
     | "pinned_unicode"
+    | "term_folding"
     | "kuzu_statements"
     | "kuzu_cut_update"
     | "kuzu_cut_delete"
@@ -55,7 +56,8 @@ export function py(
     | "pg_store"
     | "kuzu_read_only"
     | "stored_schema"
-    | "token_chunks",
+    | "token_chunks"
+    | "sqlite_files",
   store: string,
   ns: string,
 ): unknown {
@@ -130,3 +132,5 @@ export function bySource(snapshot: unknown): unknown {
 export const specs = PY ? selectedStores() : [];
 export const live = new Map<string, boolean>();
 for (const spec of specs) live.set(spec.name, await reachable(spec));
+if (PY)
+  live.set("sqlite", await reachable({ name: "sqlite", transactional: true, make: () => new SQLiteStore(":memory:") }));

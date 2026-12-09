@@ -7,13 +7,16 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
+from urllib.parse import urlsplit
 
 from ..errors import (
     _DANGLING,
     KEY_SOURCES,
     ExtractionError,
+    SelfGraphError,
     SetupError,
     ValidationError,
+    _connect_failure,
     error_reason,
     mask_uri,
     redact_uri,
@@ -109,8 +112,25 @@ def _causes(exc: BaseException) -> Iterator[BaseException]:
         current = last if isinstance(last, BaseException) else current.__cause__
 
 
+def _address(base_url: str | None) -> str:
+    """The host and port a base_url connects to, such as 127.0.0.1:11434.
+
+    @param base_url (str | None): the LLM base_url.
+    @return (str): the host and port, the host alone when the scheme has no default port, or "" without a host.
+    """
+    try:
+        parts = urlsplit(base_url or "")
+        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme.lower())
+    except ValueError:
+        return ""
+    host = parts.hostname or ""
+    return f"{host}:{port}" if host and port else host
+
+
 def summarize_error(exc: BaseException, base_url: str | None = None) -> str:
     """Summarize an error as ``ErrorType: first line``, unwrapping retries, masking a base_url, and capping the length.
+
+    A refused, reset, or unreachable connection is summarized as its root cause and the base_url's host and port.
 
     @param exc (BaseException): the error.
     @param base_url (str | None): the LLM base_url, whose credentials are masked wherever the provider quotes it.
@@ -120,6 +140,9 @@ def summarize_error(exc: BaseException, base_url: str | None = None) -> str:
     for err in _causes(exc):
         if not getattr(err, "failed_attempts", None):
             break
+    failure = "" if isinstance(err, SelfGraphError) else _connect_failure(err, set())
+    if failure:
+        return f"{failure} {where}" if (where := _address(base_url)) else failure
     line = next((line.strip() for line in _ANSI.sub("", str(err)).splitlines() if line.strip()), "")
     if not line or _DANGLING.search(line):
         line = _ANSI.sub("", error_reason(err))
@@ -267,6 +290,7 @@ class _UnifiedLLMClient:
         self.base_url = config.base_url
         prefixed = config.model.lower().startswith(f"{config.provider.lower()}/")
         self._model = config.model if prefixed else f"{config.provider}/{config.model}"
+        self.model_id = self._model
         family = self._model.split("/", 1)[0].lower()
         mode = instructor.Mode.JSON if family in _JSON_MODE_PROVIDERS else instructor.Mode.TOOLS
         if mode is instructor.Mode.TOOLS and _rejects_forced_tools(self._model):
@@ -289,7 +313,7 @@ class _UnifiedLLMClient:
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
         if self._config.api_key is not None:
-            kwargs["api_key"] = self._config.api_key
+            kwargs["api_key"] = self._config.api_key.get_secret_value()
         if self._config.base_url is not None:
             kwargs["api_base"] = self._config.base_url
         if self._config.timeout is not None:
@@ -339,11 +363,12 @@ class _LibraryEmbedder:
                 code="missing_package",
             ) from exc
         config = self._config
+        key = None if config.api_key is None else config.api_key.get_secret_value()
         prefix = f"{config.provider}/"
         model = config.model if config.model.lower().startswith(prefix.lower()) else f"{prefix}{config.model}"
         try:
             response = await aembedding(
-                model=model, input=texts, api_key=config.api_key, api_base=config.base_url, timeout=config.timeout
+                model=model, input=texts, api_key=key, api_base=config.base_url, timeout=config.timeout
             )
             return [item["embedding"] for item in sorted(response.data, key=lambda item: item["index"])]
         except Exception as exc:  # noqa: BLE001
