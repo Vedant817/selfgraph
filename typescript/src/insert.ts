@@ -133,6 +133,7 @@ const TEXT_KEYS = keysOf<InsertTextOptions>({
 
 export interface SyncOptions {
   remove_missing?: boolean;
+  folder?: string | null;
   instructions?: ExtractionInstructions | null;
   prompts?: ExtractionPrompts | null;
   schema?: Schema | ParsedSchema | null;
@@ -144,6 +145,7 @@ export interface SyncOptions {
 
 const SYNC_KEYS = keysOf<SyncOptions>({
   remove_missing: true,
+  folder: true,
   instructions: true,
   prompts: true,
   schema: true,
@@ -609,12 +611,13 @@ export class Insert {
    *
    * A source whose only current version already has this exact text is unchanged and costs no extraction and no
    * write, unless a chunk of that version failed extraction and marked it incomplete. Any other source goes through
-   * insert.text with replace_source. With remove_missing, every other source in the namespace is retired as
-   * replace_source would retire it (invalidated_at set, nothing deleted). A source that throws is reported as failed
-   * with a source_failed warning, the rest still run, and remove_missing then retires nothing.
+   * insert.text with replace_source. An empty text, or one of only whitespace, retires its source as replace_source
+   * would retire it (invalidated_at set, nothing deleted). With remove_missing, every other source an earlier sync
+   * with the same folder wrote is retired the same way. A source that throws is reported as failed with a
+   * source_failed warning, the rest still run, and remove_missing then retires nothing.
    *
-   * @param sources (Record<string, string | null>): each source id with its full text; null leaves that source as it is.
-   * @param options (SyncOptions): remove_missing, and the extraction, schema, resolver, contradiction, and chunking options of insert.text.
+   * @param sources (Record<string, string | null>): each source id with its full text, empty to retire it; null leaves that source as it is.
+   * @param options (SyncOptions): remove_missing, the folder that scopes it (null is a folder of its own), and the extraction, schema, resolver, contradiction, and chunking options of insert.text.
    * @return (SyncResult): each source's status with its insert result or source diff, and every warning.
    */
   async sync(sources: Record<string, string | null>, options: SyncOptions = {}): Promise<SyncResult> {
@@ -638,13 +641,14 @@ export class Insert {
     if (!isPlainObject(sources)) {
       throw new ValidationError(`sources must be a mapping of source id to text, got ${typeName(sources)}`);
     }
-    const { remove_missing: removeMissing = false, ...textOptions } = options;
+    const { remove_missing: removeMissing = false, folder = null, ...textOptions } = options;
     requireBool("remove_missing", removeMissing);
+    if (folder !== null) requireStr("folder", folder);
     requireChunking(textOptions.chunking ?? "tokens");
     for (const [sourceId, text] of Object.entries(sources)) {
       requireStr("source_id", sourceId);
-      if (text != null && (typeof text !== "string" || isUnstorable(text) || !pyStrip(text))) {
-        throw new ValidationError(`sources[${pyRepr(sourceId)}] must be non-empty text without NUL characters`);
+      if (text != null && (typeof text !== "string" || isUnstorable(text))) {
+        throw new ValidationError(`sources[${pyRepr(sourceId)}] must be text without NUL characters`);
       }
     }
     const synced: SyncedSource[] = [];
@@ -652,6 +656,10 @@ export class Insert {
     for (const sourceId of Object.keys(sources).sort(comparePy)) {
       const text = sources[sourceId];
       if (text == null) continue;
+      if (!pyStrip(text)) {
+        await this.removeSynced(sourceId, synced, warnings);
+        continue;
+      }
       const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
       const [current, stored] = await this.graph.read(async (store, ns) => [
         await ops.currentVersions(store, ns, sourceId),
@@ -685,25 +693,39 @@ export class Insert {
       });
       warnings.push(...result.warnings);
     }
+    const key = folder ?? "";
+    for (const source of synced.filter((s) => s.status !== "removed" && s.status !== "failed")) {
+      await this.graph.write((tx, ns) => ops.markSynced(tx, ns, source.source_id, key));
+    }
     if (removeMissing && !synced.some((s) => s.status === "failed")) {
-      for (const sourceId of await this.graph.read((store, ns) => ops.sourceIds(store, ns))) {
-        if (Object.hasOwn(sources, sourceId)) continue;
-        const at = new Date();
-        const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at));
-        if (removed === null) continue;
-        const [retired, notes] = removed;
-        const sourceDiff = { kept: [], added: [], retired };
-        synced.push({
-          source_id: sourceId,
-          status: "removed",
-          source_version: null,
-          source_diff: sourceDiff,
-          result: null,
-        });
-        warnings.push(...notes.map((w) => ({ ...w, source_id: sourceId })));
+      for (const sourceId of await this.graph.read((store, ns) => ops.sourceIds(store, ns, key))) {
+        if (!Object.hasOwn(sources, sourceId)) await this.removeSynced(sourceId, synced, warnings);
       }
     }
     return { sources: synced.sort((a, b) => comparePy(a.source_id, b.source_id)), warnings };
+  }
+
+  /**
+   * Retire a source as replace_source would, with a removed status and its warnings when a version was current.
+   *
+   * @param sourceId (string): the source id.
+   * @param synced (SyncedSource[]): the sync's statuses, appended to.
+   * @param warnings (InsertWarning[]): the sync's warnings, appended to.
+   */
+  private async removeSynced(sourceId: string, synced: SyncedSource[], warnings: InsertWarning[]): Promise<void> {
+    const at = new Date();
+    const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at));
+    if (removed === null) return;
+    const [retired, notes] = removed;
+    const sourceDiff = { kept: [], added: [], retired };
+    synced.push({
+      source_id: sourceId,
+      status: "removed",
+      source_version: null,
+      source_diff: sourceDiff,
+      result: null,
+    });
+    warnings.push(...notes.map((w) => ({ ...w, source_id: sourceId })));
   }
 
   /**

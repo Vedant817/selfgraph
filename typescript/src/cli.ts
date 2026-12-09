@@ -1888,7 +1888,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       collect,
       [],
     )
-    .option("--remove-missing", "retire every other source in the namespace: relations only it stated are invalidated")
+    .option(
+      "--remove-missing",
+      "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are invalidated",
+    )
     .option(
       "--watch [SECONDS]",
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",

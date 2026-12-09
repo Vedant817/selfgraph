@@ -139,7 +139,7 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   caseless_script:
     "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text.",
   source_skipped:
-    "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out.",
+    "`sync` skipped a file that is not valid UTF-8, holds a NUL character, or cannot be read, and left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out.",
   source_failed:
     "`insert.sync` could not sync a source, so it was left as it is and `remove_missing` retired nothing in that call. The message names the source and the failure. Sync again once the cause is fixed.",
   credential_file_readable:

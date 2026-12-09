@@ -330,7 +330,6 @@ async function sourceText(
   } catch {
     return [null, "it is not valid UTF-8 text"];
   }
-  if (!pyStrip(text)) return [null, "it is empty"];
   if (isUnstorable(text)) return [null, "it holds a NUL character"];
   return [text, null];
 }
@@ -363,7 +362,7 @@ export async function syncFiles(
       skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
     }
   }
-  const result = await graph.insert.sync(sources, options);
+  const result = await graph.insert.sync(sources, { ...options, folder: realPath(folder) });
   result.warnings.unshift(...skipped);
   return result;
 }

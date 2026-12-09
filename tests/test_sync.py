@@ -230,13 +230,46 @@ def test_a_failing_source_is_reported_and_the_rest_still_sync():
         (["a.md"], "^sources must be a mapping of source id to text, got array$"),
         ({1: "x"}, "^source_id must be a string, got number$"),
         ({" ": "x"}, "^source_id cannot be empty$"),
-        ({"a.md": " "}, r"^sources\['a.md'\] must be non-empty text without NUL characters$"),
-        ({"a.md": 3}, r"^sources\['a.md'\] must be non-empty text without NUL characters$"),
+        ({"a.md": "a\x00b"}, r"^sources\['a.md'\] must be text without NUL characters$"),
+        ({"a.md": 3}, r"^sources\['a.md'\] must be text without NUL characters$"),
+        ({}, "^folder cannot be empty$"),
     ],
 )
 def test_sync_rejects_bad_sources_before_any_write(sources, message):
     counter = CountingExtractor()
     g = fresh_graph("sync-bad", extractor=counter)
+    folder = " " if sources == {} else None
     with pytest.raises(ValidationError, match=message):
-        run(g.insert.sync({"z.md": "ann KNOWS bob", **sources} if isinstance(sources, dict) else sources))
+        run(
+            g.insert.sync({"z.md": "ann KNOWS bob", **sources} if isinstance(sources, dict) else sources, folder=folder)
+        )
     assert counter.calls == 0
+
+
+def test_an_empty_text_retires_its_source():
+    g = fresh_graph("sync-empty", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "bob LIKES tea"}))
+    knows, likes = (s.result.relations[0].id for s in first.sources)
+    emptied = run(g.insert.sync({"a.md": " \n", "b.md": "bob LIKES tea", "c.md": ""}))
+    assert statuses(emptied) == {"a.md": "removed", "b.md": "unchanged"}
+    assert emptied.sources[0].source_diff.retired == [knows]
+    assert run(g.relations.get(knows)) is None
+    assert run(g.relations.get(likes)).is_current
+    assert statuses(run(g.insert.sync({"a.md": ""}))) == {}
+
+
+def test_remove_missing_retires_only_the_sources_of_the_same_folder():
+    g = fresh_graph("sync-folders", extractor=CountingExtractor())
+    manual = run(g.insert.text("eve KNOWS fay", source_id="elsewhere/manual.txt")).relations[0].id
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}, folder="/notes"))
+    other = run(g.insert.sync({"b.md": "bob LIKES tea"}, folder="/other")).sources[0].result.relations[0].id
+    plain = run(g.insert.sync({"c.md": "cy LIKES tea"})).sources[0].result.relations[0].id
+    removed = run(g.insert.sync({}, folder="/notes", remove_missing=True))
+    assert statuses(removed) == {"a.md": "removed"}
+    assert all(run(g.relations.get(rid)).is_current for rid in (manual, other, plain))
+    assert statuses(run(g.insert.sync({}, remove_missing=True))) == {"c.md": "removed"}
+    moved = run(g.insert.sync({"b.md": "bob LIKES tea"}, folder="/notes"))
+    assert statuses(moved) == {"b.md": "unchanged"}
+    assert statuses(run(g.insert.sync({}, folder="/other", remove_missing=True))) == {}
+    assert statuses(run(g.insert.sync({}, folder="/notes", remove_missing=True))) == {"b.md": "removed"}
+    assert run(g.relations.get(manual)).is_current

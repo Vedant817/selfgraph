@@ -59,8 +59,7 @@ it("syncs a folder inside the MCP server's working directory", async () => {
       ["b.txt", "added"],
       ["inner.md", "added"],
     ]);
-    expect(first.warnings.slice(0, 2).map((w) => [w.code, w.source_id, w.message])).toEqual([
-      ["source_skipped", "empty.md", "empty.md was skipped: it is empty"],
+    expect(first.warnings.slice(0, 1).map((w) => [w.code, w.source_id, w.message])).toEqual([
       ["source_skipped", "outer.md", "outer.md was skipped: it leads outside the server's working directory"],
     ]);
     const args = { directory: "notes", globs: ["*.md"], remove_missing: true };

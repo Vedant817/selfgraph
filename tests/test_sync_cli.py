@@ -30,14 +30,31 @@ def test_cli_sync_reads_text_files_and_skips_what_is_not_utf8(capsys, caplog, tm
     printed = capsys.readouterr()
     out = json.loads(printed.out)
     assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("a.md", "added"), ("notes/b.txt", "added")]
-    assert [(w["code"], w["source_id"], w["message"]) for w in out["warnings"][:2]] == [
+    assert [(w["code"], w["source_id"], w["message"]) for w in out["warnings"][:1]] == [
         ("source_skipped", "bad.md", "bad.md was skipped: it is not valid UTF-8 text"),
-        ("source_skipped", "empty.md", "empty.md was skipped: it is empty"),
     ]
+    assert "empty.md" not in [w["source_id"] for w in out["warnings"]]
     assert "source_skipped: bad.md was skipped: it is not valid UTF-8 text" in caplog.messages
     (tmp_path / "a.md").unlink()
     out = cli(g, ["sync", str(tmp_path), "--glob", "*.md", "--remove-missing"], capsys)
     assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("a.md", "removed"), ("notes/b.txt", "removed")]
+
+
+def test_cli_sync_retires_an_emptied_file_and_leaves_other_sources(capsys, tmp_path):
+    notes, other = tmp_path / "notes", tmp_path / "other"
+    notes.mkdir()
+    other.mkdir()
+    (notes / "a.md").write_text("Ann Lee works at Acme Corp.", encoding="utf-8")
+    (other / "b.md").write_text("Cy Fox works at Initech.", encoding="utf-8")
+    g = fresh_graph("sync-cli-scope", extraction="regex")
+    cli(g, ["insert", "text", "Bob Ray works at Globex Inc.", "--source-id", "elsewhere/manual.txt"], capsys)
+    cli(g, ["sync", str(notes)], capsys)
+    cli(g, ["sync", str(other)], capsys)
+    (notes / "a.md").write_text("", encoding="utf-8")
+    out = cli(g, ["sync", str(notes), "--remove-missing"], capsys)
+    assert [(s["source_id"], s["status"]) for s in out["sources"]] == [("a.md", "removed")]
+    current = {r.from_entity for r in run(g.relations.list()).items if r.is_current}
+    assert current == {"thing:bob-ray", "thing:cy-fox"}
 
 
 def test_cli_sync_rejects_a_missing_directory_and_a_bad_interval(tmp_path):

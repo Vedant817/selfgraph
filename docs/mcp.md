@@ -497,9 +497,9 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   `status`, and `warnings`. Each source's insert `result` holds ids and counts
   as `insert_text`'s does, unless `full_result` is true
   ([result size](#result-size)).
-- `remove_missing` retires every other source in the namespace, so the tool is
-  marked idempotent and not destructive, like `index_code`: nothing is deleted
-  and syncing a file again adds it back.
+- `remove_missing` retires only the sources an earlier sync of the same
+  directory wrote, so the tool is marked idempotent and not destructive, like
+  `index_code`: nothing is deleted and syncing a file again adds it back.
 
 ## Embedding
 

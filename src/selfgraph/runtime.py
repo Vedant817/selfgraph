@@ -1011,8 +1011,6 @@ def _source_text(folder: Path, path: str, inside: str | None) -> tuple[str | Non
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None, "it is not valid UTF-8 text"
-    if not text.strip():
-        return None, "it is empty"
     if _unstorable(text):
         return None, "it holds a NUL character"
     return text, None
@@ -1045,7 +1043,7 @@ async def sync_files(
         if reason is not None:
             message = f"{path} was skipped: {reason}"
             skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
-    result = await graph.insert.sync(sources, **options)
+    result = await graph.insert.sync(sources, folder=os.path.realpath(folder), **options)
     result.warnings[:0] = skipped
     return result
 

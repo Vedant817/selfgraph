@@ -117,7 +117,7 @@ Each source gets one status:
 | `unchanged` | The source's only current version has exactly this text and is complete. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
 | `added` | The source has no current version. | One `insert.text` with `replace_source`. |
 | `updated` | The source has a current version with other text, or an incomplete one. | One `insert.text` with `replace_source`, which retires what the new text no longer says. |
-| `removed` | `remove_missing` is set, and the mapping does not name a source the namespace holds. | Its relations are retired. Nothing is extracted. |
+| `removed` | The text is empty, or `remove_missing` is set and the mapping does not name a source an earlier sync with the same `folder` wrote. | Its relations are retired. Nothing is extracted. |
 | `failed` | Syncing the source raised, for example when extraction failed. | It is left as it is. |
 
 - Every entry has `source_id`, `status`, and `source_version`. An `added` or
@@ -132,9 +132,13 @@ Each source gets one status:
   and retrieval stops quoting the source's passages. A relation that another
   source, hand-added evidence, or a certification keeps current stays current.
   Syncing the source again adds it back.
-- `remove_missing` looks at every source in the namespace, including those
-  written by `insert.text` or `insert.facts` with a `source_id`. Keep a synced
-  folder in its own namespace when the graph holds other sources.
+- An empty text, or one of only whitespace, retires its source the same way,
+  as a file emptied in place would.
+- Each sync stores its `folder` on the sources it names, and `remove_missing`
+  looks only at the sources an earlier sync with the same `folder` stored.
+  Sources written by `insert.text`, `insert.facts`, or `code.index`, and those of
+  another folder, stay as they are. Leaving `folder` out is a folder of its own.
+  [`selfgraph sync`](cli.md#sync) passes the folder's real path.
 - A `None` (`null` in TypeScript) text leaves its source as it is: it is not
   extracted, and `remove_missing` does not retire it.
 - A version is incomplete when a chunk's extraction call failed, as an
@@ -150,7 +154,7 @@ Each source gets one status:
   still run. When any source failed, `remove_missing` retires nothing in that
   call, so a failure never retires a source by mistake.
 - The mapping is checked before any write. Each key must be a non-empty source
-  id, and each text non-empty, without NUL characters, or `None`.
+  id, and each text a string without NUL characters, or `None`.
 - `sync` also takes `instructions`, `prompts`, `schema`, `schema_mode`,
   `resolver`, and `contradiction`, passed to each `insert.text`.
 
