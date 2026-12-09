@@ -285,7 +285,8 @@ off, as `unmerge` writes them back.
 
 - Both entities must exist (`NotFoundError`) and differ (`ValidationError`).
 - Their types must be compatible as for a resolver merge: the same, or related
-  through the schema's `parent` or aliases (`ValidationError`).
+  through the schema's `parent` or aliases (`ValidationError`). To fix an
+  entity stored under the wrong type, use [`entities.retype`](resources.md#changing-an-entitys-type) first.
 - The survivor cannot be a [placeholder](inserting.md#references-to-entities-not-yet-inserted),
   since writing into it would fill it. A placeholder can be absorbed.
 - A certified relation of the absorbed entity is refused, as `unmerge` refuses one.

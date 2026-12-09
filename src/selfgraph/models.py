@@ -51,6 +51,7 @@ __all__ = [
     "DedupeGroup",
     "DedupeResult",
     "RenameTypeResult",
+    "RetypeResult",
     "MigrateAttributesResult",
     "DuplicateEntityGroup",
     "CypherResult",
@@ -803,6 +804,16 @@ class RenameTypeResult(BaseModel):
     preferences: int = 0
     decisions: int = 0
     conflicts: list[str] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(default_factory=list)
+
+
+class RetypeResult(BaseModel):
+    entity: Entity
+    old_id: str
+    old_type: str
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
     warnings: list[InsertWarning] = Field(default_factory=list)
 
 

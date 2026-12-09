@@ -2756,6 +2756,8 @@ async def choice_errors(graph):
         "entity_inf_property": await error_of(graph.entities.create("Inf", "Person", properties={"d": float("inf")})),
         "facts_unknown_key": await error_of(graph.insert.facts({"entities": [{"nmae": "A", "type": "Person"}]})),
         "entity_retype": await error_of(graph.entities.update("person:jane-doe", type="Company")),
+        "entity_retype_missing": await error_of(graph.entities.retype("person:jane-do", "Company")),
+        "entity_retype_reserved": await error_of(graph.entities.retype("person:jane-doe", "Relation")),
         "rel_create_dangling": await error_of(graph.relations.create("person:jane-doe", "KNOWS", "person:ghost")),
         "list_bad_cursor": await error_of(graph.entities.list(cursor="nope")),
         "store_refused": await error_of(SelfGraph(store=Neo4jStore("bolt://127.0.0.1:1")).entities.list()),

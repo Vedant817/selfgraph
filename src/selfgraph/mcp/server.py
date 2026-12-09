@@ -761,6 +761,14 @@ async def unmerge_entity(merge_id: str) -> dict[str, Any]:
     return to_jsonable(await g.entities.unmerge(merge_id))
 
 
+async def retype_entity(id: str, type: str) -> dict[str, Any]:
+    """Give one entity a new type and the id type:<name part>: its relations move with every version, and its
+    evidence, preferences, and decisions follow. Returns the entity, old_id, and old_type; retype_entity with the
+    new id and old_type undoes it."""
+    g = await _graph_handle()
+    return to_jsonable(await g.entities.retype(id, type))
+
+
 async def update_entity(
     id: str,
     name: str | None = None,
@@ -772,7 +780,7 @@ async def update_entity(
     remove_properties: list[str] | None = None,
 ) -> dict[str, Any]:
     """Update an entity. aliases/properties/external_ids merge in; remove_aliases/remove_properties drop keys.
-    type can change only its case or spacing (the type is part of the id)."""
+    type can change only its case or spacing (the type is part of the id); use retype_entity for a new type."""
     g = await _graph_handle()
     fields = present(
         name=name,
@@ -1406,6 +1414,7 @@ TOOLS = [
     entity_merges,
     merge_entities,
     unmerge_entity,
+    retype_entity,
     update_entity,
     delete_entity,
     create_relation,

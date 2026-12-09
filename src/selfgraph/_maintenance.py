@@ -13,10 +13,13 @@ from ._serde import (
     L_ENTITY,
     L_EVIDENCE,
     L_MERGE,
+    L_MERGE_ENTRY,
     L_PROFILE,
     L_SOURCE,
     L_TRACE,
     R_CONSIDERED,
+    _dumps,
+    _loads,
     aware,
     decode_entity,
     decode_evidence,
@@ -37,6 +40,7 @@ from .models import (
     Preference,
     Relation,
     RenameTypeResult,
+    RetypeResult,
 )
 from .schema import Schema, _relation_index, canonical_entity_type, canonical_relation_type
 
@@ -476,7 +480,7 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
 
     An entity keeps the name part of its id under the new type's prefix. Its relations keep every version, and a
     relation, preference, or decision id derived from it is derived again. Evidence, profiles, decision steps, and the
-    survivor of merge records follow. Nothing is written when a new id is already stored.
+    survivor and rewrites of merge records follow. Nothing is written when a new id is already stored.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -487,6 +491,43 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     """
     key = _ops.entity_type_key(old)
     entities = [e for e in await scan_entities(runner, ns) if _ops.entity_type_key(e.type) == key]
+    return await _retype(runner, ns, entities, _ops._clean_text(old), new, apply)
+
+
+async def retype_entity(runner: Any, ns: str, eid: str, new: str) -> RetypeResult:
+    """Give one entity a new type and id, and move everything that references it to the new id, as a rename does.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eid (str): the entity id.
+    @param new (str): the new type, already validated.
+    @return (RetypeResult): the entity under its new id, its old id and type, and what moved.
+    """
+    eid = _ids.canonical_entity_id(eid)
+    entity = await _ops.get_entity(runner, ns, eid)
+    if entity is None:
+        raise await _ops.missing_entity(runner, ns, eid)
+    moved = await _retype(runner, ns, [entity], entity.type, new, True)
+    nid = f"{_ids.slug(new)}:{eid.split(':', 1)[1]}"
+    return RetypeResult(
+        entity=await _ops.get_entity(runner, ns, nid),
+        old_id=eid,
+        old_type=entity.type,
+        **moved.model_dump(include={"relations", "preferences", "decisions"}),
+    )
+
+
+async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: str, apply: bool) -> RenameTypeResult:
+    """Give some entities a new type and id, and move everything that references them to the new ids.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param entities (list[Entity]): the entities that change type.
+    @param old (str): the type reported as renamed.
+    @param new (str): the new type, already validated.
+    @param apply (bool): write the change; False only plans it.
+    @return (RenameTypeResult): what moves, and the new ids already stored; raises ConflictError on apply when any is.
+    """
     await _ops._lock_nodes(runner, ns, L_ENTITY, [e.id for e in entities] if apply else [])
     renamed = {e.id: f"{_ids.slug(new)}:{e.id.split(':', 1)[1]}" for e in entities}
     for nid in renamed.values():
@@ -520,7 +561,7 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     }
     result = RenameTypeResult(
         dry_run=not apply,
-        old=_ops._clean_text(old),
+        old=old,
         new=new,
         entities=len(entities),
         relations=len(rids),
@@ -565,13 +606,15 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
     for pid in pids:
         await runner.delete_edges(ns, pid)
     await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
+    dids = {}
     for d in await _ops.get_traces(runner, ns, sorted(tids)):
         derived = d.id == _ids.decision_id(d.actor_entity, d.title)
+        dids[d.id] = _ids.decision_id(swap(d.actor_entity), d.title) if derived else d.id
         await _ops._delete_trace_quietly(runner, ns, d.id)
         await _ops.upsert_trace(
             runner,
             ns,
-            tid=_ids.decision_id(swap(d.actor_entity), d.title) if derived else d.id,
+            tid=dids[d.id],
             step_rel_ids=[rids.get(s.relation_id, s.relation_id) for s in d.steps],
             actor_entity=swap(d.actor_entity),
             outcome_entity=swap(d.outcome_entity),
@@ -582,9 +625,58 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
         )
     merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
     await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
+    await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
     await runner.delete_nodes(ns, L_PROFILE, profiles)
     await _ops.delete_entity_nodes(runner, ns, eids)
     return result
+
+
+def _moved_rewrite(rw: dict, ents: Mapping[str, str], ids: Mapping[str, Mapping[str, str]]) -> dict:
+    """A merge rewrite pointed at the new ids of what a retype moved: its object, and what that object references.
+
+    The original keeps its entity ids, which unmerge reads back through the rewritten ones once they are gone.
+
+    @param rw (dict): the rewrite as stored.
+    @param ents (Mapping[str, str]): each entity id that changes to its new id.
+    @param ids (Mapping[str, Mapping[str, str]]): each moved relation, preference, and decision id by kind.
+    @return (dict): the rewrite at its new ids.
+    """
+    rids, own = ids["relation"], ids[rw["kind"]]
+    out = {k: ents.get(v, v) if k.endswith("_entity") else v for k, v in rw["rewritten"].items()}
+    out["id"] = own.get(out.get("id"), out.get("id"))
+    if "alternative_entities" in out:
+        out["alternative_entities"] = [ents.get(a, a) for a in out["alternative_entities"]]
+    original = rw["original"]
+    if "steps" in out:
+        out["steps"] = [rids.get(s, s) for s in out["steps"]]
+        original = {**original, "steps": [rids.get(s, s) for s in original.get("steps", [])]}
+    return {**rw, "id": own.get(rw["id"], rw["id"]), "original": original, "rewritten": out}
+
+
+async def _move_merge_rewrites(
+    runner: Any, ns: str, ents: Mapping[str, str], ids: Mapping[str, Mapping[str, str]]
+) -> None:
+    """Point the rewrites of every live merge at the new ids of what a retype moved, so an unmerge undoes them there.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param ents (Mapping[str, str]): each entity id that changes to its new id.
+    @param ids (Mapping[str, Mapping[str, str]]): each moved relation, preference, and decision id by kind.
+    @return (None): nothing.
+    """
+    wanted = [
+        _ids.merge_entry_id(m["id"], "rewrite", seq)
+        for m in await scan_live_merges(runner, ns)
+        for seq in range(int(m.get("rewrite_entries") or 0))
+    ]
+    rows = []
+    for row in (await _ops._nodes_by_id(runner, ns, L_MERGE_ENTRY, wanted)).values():
+        value = _dumps(_moved_rewrite(_loads(row["value_json"], {}), ents, ids))
+        if value != row["value_json"]:
+            rows.append((row["id"], {**row, "value_json": value}))
+    await _ops._precheck_nodes(runner, ns, L_MERGE_ENTRY, rows)
+    if rows:
+        await runner.upsert_nodes(ns, L_MERGE_ENTRY, rows)
 
 
 async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: bool) -> RenameTypeResult:

@@ -6,6 +6,7 @@ from typing import Any, Literal, TypedDict, overload
 
 from typing_extensions import Unpack
 
+from .. import _maintenance as _m
 from .. import _ops, resolution
 from .. import ids as _ids
 from ..errors import ValidationError
@@ -18,6 +19,7 @@ from ..models import (
     JsonValue,
     MergeRecord,
     Page,
+    RetypeResult,
     UnmergeResult,
     _NoOptions,
     check_options,
@@ -247,6 +249,34 @@ class Entities(Resource):
         await self._c._ensure_ready()
         return await self._c._write(resolution.unmerge, merge_id, self._c._caps())
 
+    async def retype(self, id: str, type: str) -> RetypeResult:
+        """Give one entity a new type and the id type:<name part>, keeping its relations and their history.
+
+        Its relations move with every version; relation, preference, and decision ids derived from it are derived
+        again; its evidence, profile, decision links, and the merge records it survived follow, as
+        maintenance.rename_type moves a whole type. A new id that is already stored raises ConflictError before
+        writing. Retyping the new id back to old_type undoes it. With a schema, an alias becomes its type name, and
+        a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode.
+
+        Args:
+            id: the entity id.
+            type: the new type.
+
+        Returns:
+            the entity under its new id, its old id and type, the relations, preferences, and decisions that moved,
+            and schema warnings.
+        """
+        _ops._require_text("type", type)
+        await self._c._ensure_ready()
+        schema = self._c.schema
+        type = canonical_entity_type(_ops._clean_text(type), schema)
+        _ops._validate_entity_identity(_ids.entity_id(type, type), type, type)
+        declared = schema is None or type in {t.name for t in schema.entities}
+        warnings = self._type_warnings("entity", type, declared, "type")
+        result = await self._c._write(_m.retype_entity, id, type)
+        result.warnings = warnings
+        return result
+
     def iterate(
         self,
         *,
@@ -274,8 +304,8 @@ class Entities(Resource):
         """Update an entity's fields; scalars replace, collections merge.
 
         The type is part of the id, so a type change is limited to case or spacing that
-        keeps the id's type prefix; anything else raises ValidationError. Create a new
-        entity to change its type.
+        keeps the id's type prefix; anything else raises ValidationError. Use retype to
+        change it.
 
         This is a read-modify-write, serialized per entity on the transactional backends
         (Neo4j, Memgraph). The auto-commit backends (HydraDB, Kuzu, FalkorDB) run one

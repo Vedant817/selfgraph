@@ -11,14 +11,12 @@ import type {
   DedupeResult,
   DuplicateEntityGroup,
   Entity,
-  InsertWarning,
   JsonValue,
   MigrateAttributesResult,
   PruneResult,
   Relation,
   RenameTypeResult,
 } from "../models.js";
-import { insertWarning } from "../models.js";
 import * as ops from "../ops.js";
 import { DefaultResolver, duplicateEntities } from "../resolution.js";
 import { canonicalEntityType, canonicalRelationType, relationIndex } from "../schema.js";
@@ -419,7 +417,7 @@ export class Maintenance extends Resource {
     const dryRun = options.dry_run ?? true;
     requireBool("dry_run", dryRun);
     await this.graph.ensureReady();
-    const { schema, schemaMode } = this.graph;
+    const { schema } = this.graph;
     let renamed: string;
     let declared: boolean;
     if (kind === "entity") {
@@ -432,12 +430,7 @@ export class Maintenance extends Resource {
       declared = schema === null || relationIndex(schema).has(renamed);
     }
     const rename = kind === "entity" ? m.renameEntityType : m.renameRelationType;
-    const warnings: InsertWarning[] = [];
-    if (!declared && schemaMode !== "off") {
-      const message = `${kind} type ${pyRepr(renamed)} is not in the schema`;
-      if (schemaMode === "strict") throw new ValidationError(message, { code: "schema_violation", field: "new" });
-      warnings.push(insertWarning(`unknown_${kind}_type`, message));
-    }
+    const warnings = this.typeWarnings(kind, renamed, declared, "new");
     const result = dryRun
       ? await this.graph.read((store, ns) => rename(store, ns, old, renamed, false))
       : await this.graph.write((tx, ns) => rename(tx, ns, old, renamed, true));

@@ -802,7 +802,7 @@ const callResolver = () =>
 function entityCommands(program: Command<[], GlobalOptions>): void {
   const ent = program
     .command("entity")
-    .description("create/get/list/find/evidence/merges/merge/unmerge/update/delete entities");
+    .description("create/get/list/find/evidence/merges/merge/unmerge/retype/update/delete entities");
   ent
     .command("create")
     .description("create an entity; fail if its id exists, except a placeholder is filled")
@@ -876,10 +876,14 @@ function entityCommands(program: Command<[], GlobalOptions>): void {
     .description("reverse a merge by merge id")
     .action((id, _o, cmd) => emit(cmd, (g) => g.entities.unmerge(id)));
   ent
+    .command("retype <id> <type>")
+    .description("give one entity a new type and id, keeping its relations and history")
+    .action((id, type, _o, cmd) => emit(cmd, (g) => g.entities.retype(id, type)));
+  ent
     .command("update <id>")
     .description("change an entity's name, type, aliases, external ids, or properties")
     .option("--name <name>")
-    .option("--type <type>", "change the type's case or spacing only (the type is part of the id)")
+    .option("--type <type>", "change the type's case or spacing only; use entity retype for a new type")
     .option("--alias <alias>", "add an alias (repeatable)", collect, [])
     .option("--external-id <SYSTEM=ID>", "set an external id (repeatable)", collect, [])
     .option("--prop <KEY=VALUE>", `set property (repeatable)${JSON_VALUE}`, collect, [])

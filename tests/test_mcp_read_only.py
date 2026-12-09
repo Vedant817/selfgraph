@@ -40,7 +40,7 @@ def test_cli_read_only_flag_and_bad_variable(capsys, monkeypatch):
 @needs_mcp
 def test_read_only_server_lists_only_reads_and_refuses_writes():
     with mcp_session(prefix="ro"):
-        assert len(run(srv.build_server().list_tools())) == 57
+        assert len(run(srv.build_server().list_tools())) == 58
         assert srv.build_server().instructions == srv.INSTRUCTIONS
     try:
         with mcp_session(prefix="ro", read_only="true"):
@@ -118,6 +118,7 @@ def test_tool_profiles_nest_and_keep_the_aliases_for_all():
     for smaller, larger in (("core", "write"), ("write", "admin"), ("admin", "all")):
         assert set(_names(False, smaller)) < set(_names(False, larger))
     assert "create_entity" in _names(False, "write") and "maintenance_prune" not in _names(False, "write")
+    assert "retype_entity" in _names(False, "write") and "retype_entity" not in _names(False, "core")
     assert {"maintenance_prune", "run_cypher", "certify_relation"} <= set(_names(False, "admin"))
     assert not {"upsert_text", "upsert_facts"} & set(_names(False, "admin"))
 
