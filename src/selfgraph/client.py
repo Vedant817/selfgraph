@@ -42,7 +42,7 @@ from .errors import (
 from .extraction.chunking import Chunking
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
-from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
+from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, source_node_id, type_name
 from .insert import Insert
 from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
 from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_tier
@@ -1372,6 +1372,8 @@ class SelfGraph:
 
         async def _apply(tx: Any) -> InsertResult:
             _ops._require_datetime("event_time", default_event_time)
+            if replace_source and source_id is not None:
+                await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
                 tx, ns, facts, rewrite=lambda o: canonicalize_types(o, active_schema), placeholders=missing

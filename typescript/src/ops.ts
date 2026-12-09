@@ -1206,6 +1206,20 @@ export async function lockNodes(runner: Runner, ns: string, label: string, ids: 
 }
 
 /**
+ * Hold keys until the write commits, so transactional writers that share one run one after the other.
+ *
+ * An auto-commit store already runs one write at a time, so only a transactional store implements lockKeys.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param keys (Iterable<string>): the keys to hold.
+ */
+export async function lockKeys(runner: Runner, ns: string, keys: Iterable<string>): Promise<void> {
+  const wanted = [...new Set(keys)].sort(comparePy);
+  if (runner.lockKeys && wanted.length) await runner.lockKeys(ns, wanted);
+}
+
+/**
  * Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
  *
  * A stored placeholder takes the input's type, name, aliases, external ids, and properties, and loses its mark.
@@ -4972,6 +4986,7 @@ export async function removeSource(
   at: Date,
   known: Date,
 ): Promise<[string[], InsertWarning[]] | null> {
+  await lockKeys(runner, ns, [ids.sourceNodeId(sourceId)]);
   const current = unreplaced(await versionNodes(runner, ns, sourceId));
   if (!current.length) return null;
   const stale = await sourceTargets(runner, ns, sourceId);

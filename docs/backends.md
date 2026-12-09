@@ -230,7 +230,12 @@ before writing anything.
 
 Within one process, one concurrent `create` of an id wins and the rest raise
 `ConflictError`. Every backend keeps exactly one current version per relation or
-preference. For strict multi-writer workloads on FalkorDB or HydraDB, route
+preference. On Neo4j, `replace_source` writes of one source id run one after the
+other, and so do inserts whose new entities share a name, alias, or external id,
+so concurrent writers end as if run in turn. A fuzzy or LLM match between names
+that share no form is not serialized. Memgraph isolates snapshots, so it
+serializes these writes only through a row both update, such as a source written
+before. For strict multi-writer workloads on FalkorDB or HydraDB, route
 writes through one store object in one process, or use Neo4j or Memgraph.
 When a graph on FalkorDB or HydraDB starts, SelfGraph logs this warning once
 per store object:
