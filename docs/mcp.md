@@ -575,7 +575,8 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   as `insert_text`'s does, unless `full_result` is true
   ([result size](#result-size)).
 - `remove_missing` retires only the sources an earlier sync of the same
-  directory wrote, so the tool is marked idempotent and not destructive, like
+  directory wrote for files no longer on disk, whatever `globs` matches, and
+  nothing when a subdirectory could not be read, so the tool is marked idempotent and not destructive, like
   `index_code`: nothing is deleted and syncing a file again adds it back.
 
 ## Embedding

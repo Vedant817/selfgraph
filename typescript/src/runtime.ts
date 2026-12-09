@@ -1,5 +1,15 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  type Dirent,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
@@ -66,7 +76,15 @@ import { databasePath, KuzuStore, openHere } from "./stores/kuzu.js";
 import { PgHydraDBStore } from "./stores/pgHydradb.js";
 import { SQLiteStore } from "./stores/sqlite.js";
 import { clamp, type Level, PRESETS, requireLevel } from "./tiers.js";
-import { checkOptions, isUnstorable, MAX_JSON_DEPTH, requireCleanJson, requireNamespace } from "./validate.js";
+import {
+  checkOptions,
+  hasControl,
+  isBlank,
+  isUnstorable,
+  MAX_JSON_DEPTH,
+  requireCleanJson,
+  requireNamespace,
+} from "./validate.js";
 
 export { version } from "../package.json";
 export { parseTime } from "./validate.js";
@@ -272,33 +290,53 @@ export function globPattern(pattern: string): Glob {
   return new Glob(tokens);
 }
 
+export interface FolderScan {
+  found: Map<string, string>;
+  kept: Set<string>;
+  failed: string[];
+  unreadable: string[];
+}
+
 /**
- * Find the files under a folder whose relative path matches a glob, skipping hidden directories.
+ * Find the files under a folder whose relative path matches a glob, skipping hidden and unreadable directories.
  *
  * @param folder (string): the folder.
  * @param globs (Glob[]): the compiled globs.
- * @return (Map<string, string>): each relative path, with forward slashes, and its mtime and size.
+ * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk; each matched entry that could not be read; and each directory that could not be read.
  */
-export function scanFolder(folder: string, globs: Glob[]): Map<string, string> {
-  const found = new Map<string, string>();
+export function scanFolder(folder: string, globs: Glob[]): FolderScan {
+  const scan: FolderScan = { found: new Map(), kept: new Set(), failed: [], unreadable: [] };
   const pending: Array<[string, string]> = [[folder, ""]];
   while (pending.length) {
     const [directory, prefix] = pending.pop()!;
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      scan.unreadable.push(prefix || "./");
+      continue;
+    }
+    for (const entry of entries) {
       const path = prefix + entry.name;
       const full = join(directory, entry.name);
       if (entry.isDirectory()) {
         if (!entry.name.startsWith(".")) pending.push([full, `${path}/`]);
         continue;
       }
-      if (!globs.some((glob) => glob.test(path))) continue;
-      try {
-        const stat = statSync(full, { bigint: true });
-        if (stat.isFile()) found.set(path, `${stat.mtimeNs}:${stat.size}`);
-      } catch {}
+      let stamp: string | null = null;
+      if (globs.some((glob) => glob.test(path))) {
+        try {
+          const stat = statSync(full, { bigint: true });
+          if (stat.isFile()) stamp = `${stat.mtimeNs}:${stat.size}`;
+        } catch {
+          scan.failed.push(path);
+        }
+      }
+      if (stamp === null) scan.kept.add(path);
+      else scan.found.set(path, stamp);
     }
   }
-  return found;
+  return scan;
 }
 
 /**
@@ -348,34 +386,46 @@ async function sourceText(
 }
 
 /**
- * Sync the changed files of a folder, leaving the others as they are.
+ * Sync the changed files of a folder, leaving the others and every file still on disk as they are.
  *
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
- * @param paths (Iterable<string>): every file found, by relative path.
+ * @param scan (FolderScan): the folder's scan.
  * @param changed (ReadonlySet<string>): the files to read and sync.
- * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync.
+ * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync; remove_missing retires nothing when a directory could not be read.
  * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
- * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+ * @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
  */
 export async function syncFiles(
   graph: SelfGraph,
   folder: string,
-  paths: Iterable<string>,
+  scan: FolderScan,
   changed: ReadonlySet<string>,
   options: SyncOptions,
   inside: string | null = null,
 ): Promise<SyncResult> {
+  const removeMissing = scan.unreadable.length ? { remove_missing: false } : {};
   const sources: Record<string, string | null> = Object.create(null);
-  const skipped: InsertWarning[] = [];
-  for (const path of [...paths].sort(comparePy)) {
+  if (!scan.unreadable.length && options.remove_missing === true) {
+    for (const path of scan.kept) if (!isBlank(path) && !hasControl(path)) sources[path] = null;
+  }
+  const skipped: InsertWarning[] = [
+    ...[...scan.unreadable]
+      .sort(comparePy)
+      .map((path) => insertWarning("source_skipped", `${path} was skipped: it cannot be read`)),
+    ...[...scan.failed].sort(comparePy).map((path) => ({
+      ...insertWarning("source_skipped", `${path} was skipped: it cannot be read`),
+      source_id: path,
+    })),
+  ];
+  for (const path of [...scan.found.keys()].sort(comparePy)) {
     const [text, reason] = changed.has(path) ? await sourceText(folder, path, inside) : [null, null];
     sources[path] = text;
     if (reason !== null) {
       skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
     }
   }
-  const result = await graph.insert.sync(sources, { ...options, folder: realPath(folder) });
+  const result = await graph.insert.sync(sources, { ...options, ...removeMissing, folder: realPath(folder) });
   result.warnings.unshift(...skipped);
   return result;
 }

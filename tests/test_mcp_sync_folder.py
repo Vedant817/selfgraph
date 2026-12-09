@@ -31,6 +31,12 @@ def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, m
         out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))
         assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
             ("a.md", "unchanged"),
+            ("inner.md", "unchanged"),
+        ]
+        (root / "notes" / "b.txt").unlink()
+        out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))
+        assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
+            ("a.md", "unchanged"),
             ("b.txt", "removed"),
             ("inner.md", "unchanged"),
         ]

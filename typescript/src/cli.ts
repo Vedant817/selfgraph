@@ -71,6 +71,7 @@ import {
   checkSettings,
   currentRelation,
   DEFAULT_SETTINGS,
+  type FolderScan,
   type GraphSettings,
   globPattern,
   ignoredSettings,
@@ -601,18 +602,18 @@ const secondsArg = (value: string) => {
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
  * @param o (SyncFlags): the sync command's flags.
- * @param paths (Iterable<string>): every file found, by relative path.
+ * @param scan (FolderScan): the folder's scan.
  * @param changed (ReadonlySet<string>): the files to read and sync.
- * @return (SyncResult): the result, with a source_skipped warning per file that could not be read as text.
+ * @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
  */
 async function syncCliFiles(
   graph: SelfGraph,
   folder: string,
   o: SyncFlags,
-  paths: Iterable<string>,
+  scan: FolderScan,
   changed: ReadonlySet<string>,
 ): Promise<SyncResult> {
-  const result = await syncFiles(graph, folder, paths, changed, {
+  const result = await syncFiles(graph, folder, scan, changed, {
     remove_missing: o.removeMissing === true,
     resolver: (o.resolver as ResolverMode | undefined) ?? null,
     contradiction: o.contradiction as ContradictionMode | undefined,
@@ -649,13 +650,14 @@ export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlag
   const seconds = o.watch === true || o.watch === undefined ? 2 : o.watch;
   let seen: Map<string, string> | null = null;
   for (;;) {
-    let found = scanFolder(folder, globs);
+    const scan = scanFolder(folder, globs);
+    let found = scan.found;
     const changed = new Set([...found].filter(([path, stamp]) => seen?.get(path) !== stamp).map(([path]) => path));
     const gone = seen !== null && o.removeMissing === true && [...seen.keys()].some((path) => !found.has(path));
     if (seen === null || changed.size || gone) {
       let result: SyncResult;
       try {
-        result = await syncCliFiles(graph, folder, o, found.keys(), changed);
+        result = await syncCliFiles(graph, folder, o, scan, changed);
       } catch (exc) {
         log(`sync failed: ${summarizeError(exc)}`);
         await sleep(seconds * 1000);
@@ -666,6 +668,7 @@ export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlag
         if (source.status !== "unchanged") yield changedLine(source.status, source.source_id, source.source_diff);
       }
     }
+    if (seen !== null && scan.unreadable.length) found = new Map([...seen, ...found]);
     seen = found;
     await sleep(seconds * 1000);
   }
@@ -687,8 +690,8 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
   if (o.watch === undefined) {
     const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
     return emit(cmd, (g) => {
-      const found = scanFolder(directory, globs);
-      return syncCliFiles(g, directory, o, found.keys(), new Set(found.keys()));
+      const scan = scanFolder(directory, globs);
+      return syncCliFiles(g, directory, o, scan, new Set(scan.found.keys()));
     });
   }
   const graph = SelfGraph.connect(connectSettings(cmd));
@@ -2016,7 +2019,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option(
       "--remove-missing",
-      "retire the sources of files gone since an earlier sync of DIRECTORY: relations only they stated are invalidated",
+      "retire the sources of files gone since an earlier sync of DIRECTORY, whatever --glob matches: relations only they stated are invalidated",
     )
     .option("--force", "extract every file again, even when its text and extraction settings are unchanged")
     .option(
