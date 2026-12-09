@@ -604,8 +604,8 @@ async def index_code(
     itself) or, when the server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a
     remote root; nothing outside the working directory is read, and the project is never run or built. Unchanged
     files cost no write. languages limits the run to these language ids. remove_missing retires the files indexed
-    before that this run did not index. Returns counts by status, the files that changed, and the skipped files and
-    notices.
+    before that this run did not index, except the ones skipped for their language or grammar. Returns counts by
+    status, the files that changed, and the skipped files and notices.
     """
     allowed = _switch((_settings or settings_from_env()).allow_remote_code, "allow_remote_code")
     roots = code_roots(paths, allow_remote=allowed)

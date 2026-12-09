@@ -1512,7 +1512,10 @@ def build_parser() -> argparse.ArgumentParser:
     ci.add_argument(
         "--keep-missing",
         action="store_true",
-        help="keep the files indexed before that this run did not index, instead of retiring them",
+        help=(
+            "keep every file indexed before that this run did not index, not only the ones skipped for their "
+            "language or grammar"
+        ),
     )
     for key, default in CodeLimits().model_dump().items():
         flag = f"--limit-{key.replace('_', '-')}"

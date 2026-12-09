@@ -41,7 +41,7 @@ namespace.
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
 | `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
-| `remove_missing` | `True` | Retire the files indexed before that this run did not index. See [Incremental runs](#incremental-runs). |
+| `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language or grammar. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
 
 ## Remote repositories
@@ -455,15 +455,18 @@ Run `graph.code.index` again after an edit and only what changed is written:
   it no longer states are retired.
 - A new file is `added`.
 - With `remove_missing` (the default), a file indexed before that this run did
-  not index, because it was deleted, renamed, or is now ignored or skipped, is
+  not index, because it was deleted, renamed, ignored, or skipped as
+  `too_large`, `binary`, `not_utf8`, `unreadable`, or `unparsable`, is
   `removed`: its source is retired like a replaced source with no facts. Its
   entities stay, but no current relation reaches them through it, and `search`
   and `retrieve` no longer seed from one that nothing else still states.
+- A file this run skipped as `not_selected`, `no_grammar`, or `grammar_missing`
+  keeps what an earlier run indexed for it, since its text was not read.
 
 A renamed file shows as `removed` under its old path and `added` under its new
 one. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)
 and `as_of` still show the old code. Pass `remove_missing=False` to index part of
-a codebase, such as one language, without retiring the rest.
+a codebase, such as one folder, without retiring the rest.
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
 a file changes ([CLI](cli.md#code-index)), and `selfgraph code hook install`
@@ -539,7 +542,10 @@ versions above, for example:
 npm install web-tree-sitter@0.25.10 tree-sitter-typescript@0.23.2 tree-sitter-javascript@0.25.0
 ```
 
-A missing grammar package skips its files as `grammar_missing`. Resolving
+A missing grammar package skips its files as `grammar_missing`. When no file is
+parsed because of that, the result also carries a
+[`grammar_missing`](errors.md#grammar_missing) warning with the install command.
+Resolving
 TypeScript and TSX also reads the scope queries the JavaScript grammar package
 ships, so install `tree-sitter-javascript` alongside `tree-sitter-typescript`;
 without it, TypeScript files are still indexed but fewer of their calls resolve.
