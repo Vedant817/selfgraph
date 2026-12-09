@@ -31,6 +31,8 @@ Node 20 or newer, ESM and CommonJS. SQLite, the default embedded store, uses the
 
 Start with `SelfGraph` and a store such as `SQLiteStore`, `HydraDBStore`, or `Neo4jStore`.
 Use `Schema` to define entity and relation types and `Extraction` to describe structured facts.
+Both are zod schemas, not classes: pass a plain object, and validate one with `Schema.parse(value)` or `Extraction.parse(value)` instead of `new`.
+Declare a schema kept in a variable with `satisfies Schema`, as in [Schema](https://github.com/hydra-db/selfgraph/blob/main/docs/schema.md#typescript).
 Resource methods return typed results. Import the other types and helpers as you need them.
 
 No server and no LLM, with `npm install @hydradb/selfgraph` on Node 22.13 or newer:
