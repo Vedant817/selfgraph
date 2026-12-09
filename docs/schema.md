@@ -534,10 +534,28 @@ The options and fields keep their Python names. `schema` is a plain object with
 the shape above, using `from` for the source endpoint. `graph.schema` is the
 parsed graph-level schema, or `null`.
 
-```ts
-import { SelfGraph } from "@hydradb/selfgraph";
+`Schema` and `Extraction` are zod schemas, each with a type of the same name,
+not classes, so `new Schema(...)` throws `TypeError: Schema is not a constructor`.
+`Schema.parse(value)` checks an object and returns it parsed, with defaults
+filled in. It throws zod's `ZodError`; the graph options and inserts raise
+`ValidationError` (`invalid schema: ...`) for the same object.
 
-const graph = new SelfGraph(store, { schema, schema_mode: "warn" });
+Declare a schema kept in a variable with `satisfies Schema`.
+Without it, TypeScript widens a literal such as `type: "integer"` to `string`,
+and the object no longer matches the `schema` option.
+
+```ts
+import { type Schema, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
+
+const schema = {
+  entities: [
+    { name: "Person", aliases: ["user"], properties: [{ name: "age", type: "integer", required: true }] },
+    { name: "Company", aliases: ["org"] },
+  ],
+  relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+} satisfies Schema;
+
+const graph = new SelfGraph(new SQLiteStore("graph.sqlite"), { schema, schema_mode: "warn" });
 await graph.insert.facts(facts, { schema, schema_mode: "strict" });
 await graph.insert.text(text, { schema });
 ```
