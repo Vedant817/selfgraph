@@ -317,6 +317,10 @@ WARNING_HINTS: dict[str, str] = {
         "A write changed a certified relation, so its new revision is not certified. Ask the user to certify "
         "it again if it should be."
     ),
+    "certified_deleted": (
+        "A delete removed a certified relation. Ask the user whether the fact still holds, and create and certify it "
+        "again if it does."
+    ),
     "fact_retired_by_source": (
         "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the "
         "source changed on purpose."

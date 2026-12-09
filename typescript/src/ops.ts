@@ -1894,7 +1894,7 @@ export async function repointSteps(
  * @param ns (string): the namespace.
  * @param given (string): the entity id.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
- * @return (DeleteResult): counts of what was removed and restored.
+ * @return (DeleteResult): counts of what was removed and restored, and a warning per certified relation removed.
  */
 export async function deleteEntity(
   runner: Runner,
@@ -2081,7 +2081,7 @@ async function readAlongside<T, U>(
  * @param given (readonly string[]): the canonical entity ids.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @param cause (Tombstone["cause"]): what the tombstones record as the cause, "delete" or "prune".
- * @return (DeleteResult): counts of what was removed and restored.
+ * @return (DeleteResult): counts of what was removed and restored, and a warning per certified relation removed.
  */
 export async function deleteEntities(
   runner: Runner,
@@ -2090,7 +2090,7 @@ export async function deleteEntities(
   caps?: ReadonlyMap<string, RelationCap> | null,
   cause: Tombstone["cause"] = "delete",
 ): Promise<DeleteResult> {
-  const counts = { ...NO_DELETES, warnings: [] };
+  const counts: DeleteResult = { ...NO_DELETES, warnings: [] };
   const stored = await nodesById(runner, ns, L_ENTITY, dedupList(given));
   const eids = [...stored.keys()];
   if (!eids.length) return counts;
@@ -2156,6 +2156,7 @@ export async function deleteEntities(
   for (const batch of batches(entries.map(idOf))) await runner.deleteNodes(ns, L_MERGE_ENTRY, batch);
   for (const batch of batches(merges)) await runner.deleteNodes(ns, L_MERGE, batch);
   counts.deleted_entities = eids.length;
+  counts.warnings = certifiedDeleted(newest.values());
   const at = now();
   await bury(runner, ns, cause, stored.values(), newest.values(), at);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest.values(), caps, at);
@@ -2217,7 +2218,7 @@ export function addCounts(total: DeleteResult, counts: DeleteResult): void {
  * @param rids (readonly string[]): the relation ids.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @param cause (Tombstone["cause"]): what the tombstones record as the cause, "delete" or "prune".
- * @return (DeleteResult): counts of what was removed and restored.
+ * @return (DeleteResult): counts of what was removed and restored, and a warning per certified relation removed.
  */
 export async function deleteRelations(
   runner: Runner,
@@ -2226,7 +2227,7 @@ export async function deleteRelations(
   caps?: ReadonlyMap<string, RelationCap> | null,
   cause: Tombstone["cause"] = "delete",
 ): Promise<DeleteResult> {
-  const counts = { ...NO_DELETES, warnings: [] };
+  const counts: DeleteResult = { ...NO_DELETES, warnings: [] };
   const versions = await relationVersions(runner, ns, dedupList(rids));
   if (!versions.size) return counts;
   const found = [...versions.keys()];
@@ -2241,6 +2242,7 @@ export async function deleteRelations(
   }
   await deleteNodesWhere(runner, ns, L_EVIDENCE, "target_id", found);
   const newest = [...versions.values()].map((edges) => newestEdge(edges)!);
+  counts.warnings = certifiedDeleted(newest);
   const at = now();
   await bury(runner, ns, cause, [], newest, at);
   counts.restored_relations = await resettleEndpoints(runner, ns, newest, caps, at);
@@ -3776,10 +3778,7 @@ export async function upsertRelations(
             { ...edge.props, ...certifications(prev, createdAt), is_current: false },
           ]);
         }
-        if (prev.is_current && prev.certified_at !== null) {
-          const message = `relation ${rid} was certified, but this write changed it, so its new revision is not`;
-          options.warnings?.push(insertWarning("certified_dropped", message));
-        }
+        if (prev.is_current && prev.certified_at !== null) options.warnings?.push(certifiedDropped(rid));
         const live = prev.is_current || reassert;
         props = encodeRelationProps({
           ns,
@@ -4109,9 +4108,10 @@ export async function updateRelation(
 /**
  * Create a new version of many relations, settling their max_count endpoints again under supersede.
  *
- * The mark belongs to the version: a later revision starts uncertified, and the superseded version keeps its open
- * certification, ended at the update in the same write that retires it. Every relation is read and every change
- * checked before anything is written, and the retired and new versions go out together, a batch per statement.
+ * The mark belongs to the version: a later revision starts uncertified, with a certified_dropped warning on it, and
+ * the superseded version keeps its open certification, ended at the update in the same write that retires it. Every
+ * relation is read and every change checked before anything is written, and the retired and new versions go out
+ * together, a batch per statement.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -4167,6 +4167,7 @@ export async function updateRelations(
   const rows: EdgeWrite[] = [];
   const written: Array<[Relation, Props, Date | null]> = [];
   const results = new Map<string, Relation>();
+  const dropped: string[] = [];
   for (const [at, [rid]] of updates.entries()) {
     const current = currents.get(rid)!;
     const properties = merged[at]!;
@@ -4198,6 +4199,7 @@ export async function updateRelations(
     if (current.is_current) {
       const retired = { ...stored.get(rid)!.props, ...certifications(current, createdAt), is_current: false };
       rows.push([type, from_entity, to_entity, retired]);
+      if (current.certified_at !== null) dropped.push(rid);
     }
     rows.push([type, from_entity, to_entity, version]);
     written.push([current, version, newEventTime]);
@@ -4232,6 +4234,7 @@ export async function updateRelations(
     const newest = await independentReads(runner, ...rids.map((rid) => () => newestRelation(runner, ns, rid)));
     for (const [at, rid] of rids.entries()) results.set(rid, newest[at]!);
   }
+  for (const rid of dropped) results.get(rid)!.warnings.push(certifiedDropped(rid));
   return rids.map((rid) => results.get(rid)!);
 }
 
@@ -4626,6 +4629,33 @@ export async function preferencesAsOf(runner: Runner, ns: string, asOf: AsOf): P
 }
 
 /**
+ * Warn that a write changed a certified relation, so its new revision is not certified.
+ *
+ * @param rid (string): the relation id.
+ * @return (InsertWarning): the certified_dropped warning.
+ */
+function certifiedDropped(rid: string): InsertWarning {
+  return insertWarning(
+    "certified_dropped",
+    `relation ${rid} was certified, but this write changed it, so its new revision is not`,
+  );
+}
+
+/**
+ * Warn about each deleted relation whose current version was certified, in id order.
+ *
+ * @param edges (Iterable<EdgeRow>): the newest edge row of each deleted relation.
+ * @return (InsertWarning[]): one certified_deleted warning per certified relation.
+ */
+function certifiedDeleted(edges: Iterable<EdgeRow>): InsertWarning[] {
+  return [...edges]
+    .filter((e) => e.props.is_current && e.props.certified_at)
+    .map((e) => idOf(e.props))
+    .sort(comparePy)
+    .map((rid) => insertWarning("certified_deleted", `relation ${rid} was certified, but this delete removed it`));
+}
+
+/**
  * Encode a relation version's certifications with the open one ended at a time, and a new one from then by someone.
  *
  * @param rel (Relation): the stored version.
@@ -5013,7 +5043,7 @@ async function supersedeSource(
  * @param ns (string): the namespace.
  * @param rid (string): the relation id.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
- * @return (DeleteResult): counts of what was removed and restored.
+ * @return (DeleteResult): counts of what was removed and restored, and a warning per certified relation removed.
  */
 export async function deleteRelation(
   runner: Runner,

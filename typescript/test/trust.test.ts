@@ -627,6 +627,31 @@ function suite(spec: StoreSpec): void {
     expect((await g.relations.get(rel.id))!.certified_at).toBeNull();
   });
 
+  it("warns when an update or delete removes a certified relation", async () => {
+    const g = await employment({ contradiction: "supersede" });
+    const acme = (await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2020)] })).relations[0]!;
+    await g.relations.certify(acme.id, { by: "hr" });
+    const globex = (await g.insert.facts({ relations: [worksAt("person:ann", "company:globex", 2022)] })).relations[0]!;
+    const updated = await g.relations.updateMany([
+      { id: acme.id, set_properties: { role: "cto" } },
+      { id: globex.id, set_properties: { role: "eng" } },
+    ]);
+    expect(updated.map((rel) => rel.warnings.map((w) => w.code))).toEqual([["certified_dropped"], []]);
+    expect(updated[0]!.is_current).toBe(false);
+    await g.relations.certify(globex.id, { by: "hr" });
+    const deleted = await g.relations.delete(globex.id);
+    expect(deleted.warnings.map((w) => [w.code, w.message])).toEqual([
+      ["certified_deleted", `relation ${globex.id} was certified, but this delete removed it`],
+    ]);
+    expect(deleted.restored_relations).toBe(1);
+    await g.relations.certify(acme.id, { by: "hr" });
+    const changed = await g.relations.update(acme.id, { set_properties: { role: "ceo" } });
+    expect(changed.warnings.map((w) => w.code)).toEqual(["certified_dropped"]);
+    await g.relations.certify(acme.id, { by: "hr" });
+    expect((await g.entities.delete("company:acme")).warnings.map((w) => w.code)).toEqual(["certified_deleted"]);
+    expect((await g.entities.delete("company:globex")).warnings).toEqual([]);
+  });
+
   it("ignores support from a replaced version of another source", async () => {
     const g = open({ extractor: lineExtractor });
     const rid = (await g.insert.text("ann WORKS_AT acme", { source_id: "hr", event_time: utc(2024) })).relations[0]!.id;

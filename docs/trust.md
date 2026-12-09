@@ -163,8 +163,10 @@ replaces the mark. Each mark is kept in the version's `certifications`, as
 [`known_at`](retrieval.md#as-the-graph-knew-it) read shows the mark in force then.
 
 The mark belongs to the version: a change to its properties or event time
-writes a new revision that starts uncertified, and an insert that does so warns
-`certified_dropped`. Under `supersede`, that revision is ranked again at its
+writes a new revision that starts uncertified, and an insert or
+`relations.update` that does so warns `certified_dropped`. Deleting a certified
+relation, directly or with one of its endpoint entities, warns
+`certified_deleted` in the delete result. Under `supersede`, that revision is ranked again at its
 `max_count` endpoints, by an insert or by `relations.update`, so a relation the
 mark had kept current is retired when newer facts fill the endpoint. Restating
 the same fact, or adding evidence, keeps the mark. Only a current relation can

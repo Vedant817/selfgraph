@@ -114,7 +114,8 @@ keeps it when a current relation or an evidence record now references it.
 A [certified](trust.md#certification) relation is kept, and so is each entity it
 connects, since removing the entity would take the relation with it. The plan
 lists the certified relations it kept in `certified`. Pass
-`include_certified=True` to remove them too.
+`include_certified=True` to remove them too; `deleted.warnings` then has a
+`certified_deleted` warning for each certified relation removed.
 
 Removing a merge survivor deletes its [merge records](resolution.md#merge-records-and-unmerge),
 so the merge can no longer be undone. The plan lists those records in

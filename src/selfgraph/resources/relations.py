@@ -264,7 +264,8 @@ class Relations(Resource):
         """Delete a relation, all its versions, and any decision trace that uses it as a step.
 
         @param id (str): the relation id.
-        @return (DeleteResult): counts of relation versions and decisions removed, and relations restored.
+        @return (DeleteResult): counts of relation versions and decisions removed, and relations restored, with a
+            certified_deleted warning for each certified relation removed.
         """
         _ops._validate_own_id("relation", id)
         await self._c._ensure_ready()
@@ -277,7 +278,8 @@ class Relations(Resource):
         every delete, so a relation that an earlier delete would restore and a later one deletes is not restored.
 
         @param ids (list[str]): the relation ids.
-        @return (DeleteResult): counts of relation versions and decisions removed, and relations restored.
+        @return (DeleteResult): counts of relation versions and decisions removed, and relations restored, with a
+            certified_deleted warning for each certified relation removed.
         """
         _ops._require_list("ids", ids)
         for rid in ids:

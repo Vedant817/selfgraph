@@ -193,7 +193,7 @@ async def write_relation_relevance(
 
 
 class PruneBatch(NamedTuple):
-    counts: dict[str, int]
+    counts: dict[str, Any]
     entity_ids: list[str]
     relation_ids: list[str]
     certified: list[str]
@@ -455,15 +455,15 @@ async def prune_relations(
     return PruneBatch(counts, [], doomed, certified, [])
 
 
-def add_counts(total: dict[str, int], counts: dict[str, int]) -> None:
-    """Add one delete's counts into a running total.
+def add_counts(total: dict[str, Any], counts: dict[str, Any]) -> None:
+    """Add one delete's counts and warnings into a running total.
 
-    @param total (dict[str, int]): the running DeleteResult counts.
-    @param counts (dict[str, int]): one delete's counts.
+    @param total (dict[str, Any]): the running DeleteResult counts and warnings.
+    @param counts (dict[str, Any]): one delete's counts and warnings.
     @return (None): nothing; total is updated in place.
     """
     for key, value in counts.items():
-        total[key] = total.get(key, 0) + value
+        total[key] = [*total.get(key, []), *value] if key == "warnings" else total.get(key, 0) + value
 
 
 def fold_properties(survivor: Relation, duplicates: list[Relation]) -> tuple[dict[str, Any], dict[str, list[str]]]:

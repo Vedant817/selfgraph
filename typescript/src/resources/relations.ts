@@ -284,7 +284,7 @@ export class Relations extends Resource {
    * Delete a relation, all its versions, and any decision trace that uses it as a step.
    *
    * @param id (string): the relation id.
-   * @return (DeleteResult): counts of what was removed, and relations restored.
+   * @return (DeleteResult): counts of what was removed, and relations restored, with a certified_deleted warning for each certified relation removed.
    */
   async delete(id: string): Promise<DeleteResult> {
     ops.validateOwnId("relation", id);
@@ -298,7 +298,7 @@ export class Relations extends Resource {
    * delete, so a relation that an earlier delete would restore and a later one deletes is not restored.
    *
    * @param ids (readonly string[]): the relation ids.
-   * @return (DeleteResult): counts of what was removed, and relations restored.
+   * @return (DeleteResult): counts of what was removed, and relations restored, with a certified_deleted warning for each certified relation removed.
    */
   async deleteMany(ids: readonly string[]): Promise<DeleteResult> {
     requireList("ids", ids);
