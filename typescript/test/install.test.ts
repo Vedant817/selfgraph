@@ -1,15 +1,17 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   statSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -40,6 +42,15 @@ const NATIVE_READER = ["darwin", "win32"].includes(process.platform);
 const KUZU_ARGS = [...SERVER_ARGS.slice(0, -2), "-p", "kuzu", "selfgraph", "mcp"];
 const TOML = `[mcp_servers.selfgraph]\ncommand = "npx"\nargs = [${KUZU_ARGS.map((a) => JSON.stringify(a)).join(", ")}]\n`;
 const entry = { command: SERVER_COMMAND, args: KUZU_ARGS };
+
+/**
+ * List every file and folder under a folder, relative to it, with forward slashes.
+ *
+ * @param root (string): the folder.
+ * @return (string[]): the sorted paths.
+ */
+const tree = (root: string): string[] =>
+  (readdirSync(root, { recursive: true }) as string[]).map((p) => p.split(sep).join("/")).sort();
 
 it("installs, repairs, and removes the skill directory", () => {
   const where = dirs();
@@ -645,12 +656,130 @@ describe("selfgraph install", () => {
     install(where, ["claude"]);
     const res = install(where, ["claude", "--remove"]);
     expect(res.out.slice(0, 2)).toEqual([
-      "claude: wrote .mcp.json",
+      "claude: removed .mcp.json",
       "claude: removed .claude/skills/selfgraph/SKILL.md",
     ]);
-    expect(json(join(where.project, ".mcp.json"))).toEqual({ mcpServers: {} });
-    expect(existsSync(join(where.project, ".claude/skills/selfgraph"))).toBe(false);
+    expect(tree(where.project)).toEqual([".claude"]);
   });
+
+  it("deletes files and only the skill folders that --remove leaves empty", () => {
+    const where = dirs();
+    for (const folder of [".claude", ".cursor", ".vscode", ".gemini", ".codex", ".github/workflows"])
+      mkdirSync(join(where.project, folder), { recursive: true });
+    writeFileSync(join(where.project, ".github/workflows/ci.yml"), "on: push\n");
+    mkdirSync(join(where.home, ".codeium/windsurf/memories"), { recursive: true });
+    expect(install(where, []).code).toBe(0);
+    expect(install(where, ["windsurf", "--global"]).code).toBe(0);
+    const folders = [...["references/", "scripts/", ""].map((f) => `selfgraph/${f}`), ""];
+    const before = tree(where.project);
+    const dry = install(where, ["--remove", "--dry-run"]);
+    expect(dry.out.filter((line) => line.endsWith("/"))).toEqual(
+      folders.map((f) => `claude: would remove .claude/skills/${f}`),
+    );
+    expect(tree(where.project)).toEqual(before);
+    const res = install(where, ["--remove"]);
+    expect(res.out.filter((line) => line.endsWith("/"))).toEqual(
+      folders.map((f) => `claude: removed .claude/skills/${f}`),
+    );
+    expect(install(where, ["windsurf", "--global", "--remove"]).code).toBe(0);
+    const kept = [".claude", ".codex", ".cursor", ".cursor/rules", ".gemini", ".github", ".github/workflows"];
+    expect(tree(where.project)).toEqual([...kept, ".github/workflows/ci.yml", ".vscode"]);
+    expect(tree(where.home)).toEqual([".codeium", ".codeium/windsurf", ".codeium/windsurf/memories"]);
+  });
+
+  it("keeps user content on --remove", () => {
+    const where = dirs();
+    writeFileSync(join(where.project, ".mcp.json"), '{"other": 1}\n');
+    mkdirSync(join(where.project, ".codex"));
+    writeFileSync(join(where.project, ".codex/config.toml"), "  \n");
+    install(where, ["claude"]);
+    const mine = ["examples/code.py", "my-notes.md", "references/memory-read-only.md", "typescript/SKILL.md"];
+    for (const rel of mine) {
+      mkdirSync(dirname(join(where.project, ".claude/skills/selfgraph", rel)), { recursive: true });
+      writeFileSync(join(where.project, ".claude/skills/selfgraph", rel), "mine\n");
+    }
+    const res = install(where, ["claude", "--remove"]);
+    expect(res.code).toBe(0);
+    expect(res.out[0]).toBe("claude: wrote .mcp.json");
+    expect(res.out).not.toContain("claude: removed .claude/skills/selfgraph/");
+    expect(json(join(where.project, ".mcp.json"))).toEqual({ other: 1, mcpServers: {} });
+    expect(tree(join(where.project, ".claude/skills/selfgraph")).filter((p) => p.includes("."))).toEqual(mine);
+    expect(install(where, ["codex", "--remove"]).out).toEqual(["codex: unchanged .codex/config.toml"]);
+    expect(readFileSync(join(where.project, ".codex/config.toml"), "utf8")).toBe("  \n");
+  });
+
+  it("keeps symlinks on --remove", () => {
+    const where = dirs();
+    const shared = dirname(where.home);
+    const links = {
+      ".claude/skills": "skills",
+      ".github": "github",
+      ".cursor/mcp.json": "mcp.json",
+      ".codex/config.toml": "t",
+    };
+    for (const [link, name] of Object.entries(links)) {
+      mkdirSync(dirname(join(where.project, link)), { recursive: true });
+      symlinkSync(join(shared, name), join(where.project, link));
+    }
+    mkdirSync(join(shared, "skills"));
+    mkdirSync(join(shared, "github"));
+    mkdirSync(join(where.project, ".vscode"));
+    const agents = ["claude", "vscode", "cursor", "codex"];
+    expect(install(where, agents).code).toBe(0);
+    const res = install(where, [...agents, "--remove"]);
+    expect(res.code).toBe(0);
+    expect(res.out).toEqual(
+      expect.arrayContaining([
+        "cursor: wrote .cursor/mcp.json",
+        "codex: wrote .codex/config.toml",
+        "vscode: removed .github/copilot-instructions.md",
+        "claude: removed .claude/skills/selfgraph/",
+      ]),
+    );
+    expect(res.out).not.toContain("claude: removed .claude/skills/");
+    for (const link of Object.keys(links)) expect(lstatSync(join(where.project, link)).isSymbolicLink()).toBe(true);
+    expect(json(join(shared, "mcp.json"))).toEqual({ mcpServers: {} });
+    expect(readFileSync(join(shared, "t"), "utf8").trim()).toBe("");
+    expect(readdirSync(join(shared, "skills"))).toEqual([]);
+    expect(readdirSync(join(shared, "github"))).toEqual([]);
+  });
+
+  it("leaves a symlinked skill folder alone on --remove", () => {
+    const where = dirs();
+    const shared = join(dirname(where.home), "shared");
+    mkdirSync(shared);
+    mkdirSync(join(where.project, ".claude/skills"), { recursive: true });
+    symlinkSync(shared, join(where.project, ".claude/skills/selfgraph"));
+    expect(install(where, ["claude"]).code).toBe(0);
+    const before = tree(shared);
+    const res = install(where, ["claude", "--remove"]);
+    expect(res.code).toBe(0);
+    expect(res.out[1]).toBe("claude: unchanged .claude/skills/selfgraph/SKILL.md");
+    expect(tree(shared)).toEqual(before);
+    expect(lstatSync(join(where.project, ".claude/skills/selfgraph")).isSymbolicLink()).toBe(true);
+  });
+
+  for (const [agent, rel, head] of [
+    ["gemini", "GEMINI.md", "# my notes\n"],
+    ["cursor", ".cursor/rules/selfgraph.mdc", ""],
+  ] as const) {
+    it(`finds a memory block with CRLF line endings in ${rel}`, () => {
+      const where = dirs();
+      const path = join(where.project, rel);
+      mkdirSync(dirname(path), { recursive: true });
+      if (head) writeFileSync(path, head);
+      expect(install(where, [agent]).code).toBe(0);
+      const crlf = readFileSync(path, "utf8").replaceAll("\n", "\r\n");
+      writeFileSync(path, crlf);
+      expect(install(where, [agent]).out[1]).toBe(`${agent}: unchanged ${rel}`);
+      writeFileSync(path, crlf.replace("selfgraph`", "old`"));
+      expect(install(where, [agent]).out[1]).toBe(`${agent}: wrote ${rel}`);
+      expect(readFileSync(path, "utf8")).toBe(crlf);
+      expect(crlf.split(">>> selfgraph memory").length).toBe(2);
+      expect(install(where, [agent, "--remove"]).code).toBe(0);
+      expect(existsSync(path) ? readFileSync(path, "utf8") : null).toBe(head ? "# my notes\r\n" : null);
+    });
+  }
 
   it("writes nothing on --dry-run", () => {
     const where = dirs();

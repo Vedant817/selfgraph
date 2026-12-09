@@ -1282,7 +1282,14 @@ CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.
 
 
 HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's", "level": ""}
-HOOK_TEXTS = [None, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"]
+HOOK_TEXTS = [
+    None,
+    "",
+    "#!/bin/sh\necho mine",
+    "#!/bin/bash\n\necho one\n",
+    "echo one\r\n",
+    "#!/bin/sh\r\n# >>> selfgraph code hook >>>\r\nold\r\n# <<< selfgraph code hook <<<\r\necho two\r\n",
+]
 
 
 def code_hooks():

@@ -44,10 +44,10 @@ _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 _HOOKS = ("post-commit", "post-merge", "post-checkout")
 _HOOK_START = "# >>> selfgraph code hook >>>"
 _HOOK_END = "# <<< selfgraph code hook <<<"
-_HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\n.*?^{re.escape(_HOOK_END)}\n?", re.M | re.S)
+_HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\r?\n.*?^{re.escape(_HOOK_END)}(?:\r?\n)?", re.M | re.S)
 _NOTES_START = "<!-- >>> selfgraph memory >>> -->"
 _NOTES_END = "<!-- <<< selfgraph memory <<< -->"
-_NOTES_BLOCK = re.compile(rf"^{re.escape(_NOTES_START)}\n.*?^{re.escape(_NOTES_END)}\n?", re.M | re.S)
+_NOTES_BLOCK = re.compile(rf"^{re.escape(_NOTES_START)}\r?\n.*?^{re.escape(_NOTES_END)}(?:\r?\n)?", re.M | re.S)
 _MDC_HEAD = "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n"
 _log = logging.getLogger(__name__)
 
@@ -468,14 +468,15 @@ def _installed_skill(read_only: bool) -> dict[str, str]:
     return {**files, _MEMORY: read_only_memory} if read_only else files
 
 
-def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str) -> str | None:
+def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
     """Merge or remove the selfgraph server in a JSON config, preserving its existing environment.
 
     @param text (str | None): the file's text, or None when it does not exist.
     @param key (str): the object that holds the servers, such as mcpServers.
     @param entry (Mapping[str, Any] | None): the server entry, or None to remove it.
     @param shown (str): the file as shown to the user.
-    @return (str | None): the new text, or the old one when nothing changes.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
     data: Any = {}
     if text and text.strip():
@@ -492,6 +493,8 @@ def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: s
         if not servers or _SERVER not in servers:
             return text
         del servers[_SERVER]
+        if drop and not servers and len(data) == 1:
+            return None
     else:
         previous = (servers or {}).get(_SERVER)
         if previous is None:
@@ -666,13 +669,14 @@ def _toml_layout(lines: list[str], shown: str) -> tuple[list[tuple[int, list[str
     return headers, quiet
 
 
-def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str) -> str | None:
+def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
     """Set or remove the [mcp_servers.selfgraph] table and its subtables, leaving the rest of the file as it is.
 
     @param text (str | None): the file's text, or None when it does not exist.
     @param entry (Mapping[str, Any] | None): the command, args, and optional env, or None to remove the table.
     @param shown (str): the file as shown to the user.
-    @return (str | None): the new text, or the old one when nothing changes.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
+    @return (str | None): the new text, the old one when nothing changes, or None when nothing else is left.
     """
     lines = re.findall(r"[^\n]*\n|[^\n]+$", text or "")
     headers, quiet = _toml_layout(lines, shown)
@@ -739,7 +743,8 @@ def _merge_toml(text: str | None, entry: Mapping[str, Any] | None, shown: str) -
             out.append(block)
         if keep[n]:
             out.append(line)
-    return "".join(out)
+    merged = "".join(out)
+    return None if drop and block is None and not merged.strip() else merged
 
 
 def _read(path: Path, shown: str) -> str | None:
@@ -846,20 +851,21 @@ def plan_install(
             path = roots[scope] / rel
             shown = rel if scope == "project" else f"~/{rel}"
             old = _read(path, shown)
+            drop = not path.is_symlink()
             files = None
             store = None
             if rel == notes:
                 block = None if remove else f"{_NOTES_START}\n{_installed_skill(locked)[_MEMORY]}{_NOTES_END}\n"
-                new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "")
+                new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "", drop)
             elif rel != _SKILL:
                 if entry is not None:
                     entry["args"] = [*args, *_profile_flags(_previous_args(old, agent.key, shown), tools, read_only)]
-                new = _merge(old, agent.key, entry, shown) if agent.key else _merge_toml(old, entry, shown)
+                new = _merge(old, agent.key, entry, shown, drop) if agent.key else _merge_toml(old, entry, shown, drop)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
                     locked = _entry_read_only(new, agent.key)
             elif remove:
-                new = None
+                new = old if path.parent.is_symlink() else None
                 files = {}
             else:
                 files = _installed_skill(locked)
@@ -940,6 +946,25 @@ def _write_private(path: Path, data: bytes) -> bool:
     return readable
 
 
+def _left_empty(folder: Path, gone: set[Path]) -> list[Path]:
+    """List the real folders, from folder down, that removing these files leaves empty, deepest first.
+
+    @param folder (Path): the folder to check.
+    @param gone (set[Path]): the files about to be removed.
+    @return (list[Path]): the folders left empty, deepest first.
+    """
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    found: list[Path] = []
+    paths = sorted(folder.iterdir())
+    empty = bool(paths)
+    for path in paths:
+        below = _left_empty(path, gone)
+        found += below
+        empty = empty and (path in gone or path in below)
+    return [*found, folder] if empty else found
+
+
 def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
     """Write changed files, or print redacted unified diffs for a dry run.
 
@@ -955,22 +980,34 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
         lines.append(f"{c.agent}: {verb} {c.shown}")
         if dry_run and c.changed:
             lines.extend(_diff(c))
-        if dry_run or not c.changed:
+        if c.changed and c.files is not None and c.text is None:
+            gone = {c.path.parent / rel for rel in {**_installed_skill(False), **_installed_skill(True)}}
+            folders = _left_empty(c.path.parent, gone)
+            skills = c.path.parent.parent
+            if c.path.parent in folders and not skills.is_symlink() and [*skills.iterdir()] == [c.path.parent]:
+                folders.append(skills)
+            for path in () if dry_run else gone:
+                path.unlink(missing_ok=True)
+            for folder in folders:
+                try:
+                    if not dry_run:
+                        folder.rmdir()
+                except OSError:
+                    break
+                head = "~/" if c.shown.startswith("~/") else ""
+                name = head + folder.as_posix()[len(c.path.as_posix()) - len(c.shown) + len(head) :]
+                lines.append(f"{c.agent}: {verb} {name}/")
+        if dry_run or not c.changed or (c.files is not None and c.text is None):
             continue
         if c.files is not None:
-            if c.text is None:
-                shutil.rmtree(c.path.parent)
-            else:
-                for rel, text in c.files.items():
-                    target = c.path.parent / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(text, encoding="utf-8")
-                    if rel.startswith("scripts/"):
-                        target.chmod(target.stat().st_mode | 0o111)
+            for rel, text in c.files.items():
+                target = c.path.parent / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+                if rel.startswith("scripts/"):
+                    target.chmod(target.stat().st_mode | 0o111)
         elif c.text is None:
             c.path.unlink()
-            if not any(c.path.parent.iterdir()):
-                c.path.parent.rmdir()
         else:
             c.path.parent.mkdir(parents=True, exist_ok=True)
             if not c.private:
@@ -1014,13 +1051,16 @@ def merge_hook(text: str | None, block: str | None) -> str | None:
     return _merge_block(text, block, _HOOK_BLOCK, "#!/bin/sh\n")
 
 
-def _merge_block(text: str | None, block: str | None, pattern: re.Pattern[str], head: str) -> str | None:
+def _merge_block(
+    text: str | None, block: str | None, pattern: re.Pattern[str], head: str, drop: bool = True
+) -> str | None:
     """Put a marked block into a file, replacing an earlier one, or take it out.
 
     @param text (str | None): the file's text, or None when it does not exist.
     @param block (str | None): the block, or None to remove it.
     @param pattern (re.Pattern[str]): matches the block from its start marker to its end marker.
     @param head (str): what a new file starts with before the block.
+    @param drop (bool): return None instead of the emptied text when nothing else is left.
     @return (str | None): the new text, or None when nothing but the head or a shebang would be left.
     """
     found = pattern.search(text or "")
@@ -1028,9 +1068,11 @@ def _merge_block(text: str | None, block: str | None, pattern: re.Pattern[str], 
         if found is None or text is None:
             return text
         rest = text[: found.start()] + text[found.end() :]
-        left = rest.strip()
-        return None if left in ("", head.strip()) or (left.startswith("#!") and "\n" not in left) else rest
+        left = rest.strip().replace("\r\n", "\n")
+        return None if drop and (left in ("", head.strip()) or (left.startswith("#!") and "\n" not in left)) else rest
     if found is not None and text is not None:
+        if "\r\n" in found.group():
+            block = re.sub(r"\r?\n", "\r\n", block)
         return text[: found.start()] + block + text[found.end() :]
     if text is None or not text.strip():
         return head + block

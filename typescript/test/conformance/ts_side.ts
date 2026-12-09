@@ -1466,7 +1466,14 @@ const CODE_LANGUAGE_NAMES = [
 ];
 
 const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's", level: "" };
-const HOOK_TEXTS = [null, "", "#!/bin/sh\necho mine", "#!/bin/bash\n\necho one\n", "echo one\r\n"];
+const HOOK_TEXTS = [
+  null,
+  "",
+  "#!/bin/sh\necho mine",
+  "#!/bin/bash\n\necho one\n",
+  "echo one\r\n",
+  "#!/bin/sh\r\n# >>> selfgraph code hook >>>\r\nold\r\n# <<< selfgraph code hook <<<\r\necho two\r\n",
+];
 
 /**
  * Render code hook blocks and merge them into and out of hook scripts.

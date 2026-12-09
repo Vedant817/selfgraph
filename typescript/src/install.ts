@@ -4,6 +4,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -14,7 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
@@ -41,10 +42,10 @@ const BARE_KEY = /[A-Za-z0-9_-]+/y;
 const HOOKS = ["post-commit", "post-merge", "post-checkout"];
 const HOOK_START = "# >>> selfgraph code hook >>>";
 const HOOK_END = "# <<< selfgraph code hook <<<";
-const HOOK_BLOCK = /^# >>> selfgraph code hook >>>\n[\s\S]*?^# <<< selfgraph code hook <<<\n?/m;
+const HOOK_BLOCK = /^# >>> selfgraph code hook >>>\r?\n[\s\S]*?^# <<< selfgraph code hook <<<(?:\r?\n)?/m;
 const NOTES_START = "<!-- >>> selfgraph memory >>> -->";
 const NOTES_END = "<!-- <<< selfgraph memory <<< -->";
-const NOTES_BLOCK = /^<!-- >>> selfgraph memory >>> -->\n[\s\S]*?^<!-- <<< selfgraph memory <<< -->\n?/m;
+const NOTES_BLOCK = /^<!-- >>> selfgraph memory >>> -->\r?\n[\s\S]*?^<!-- <<< selfgraph memory <<< -->(?:\r?\n)?/m;
 const MDC_HEAD = "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n";
 
 type Scope = "project" | "user";
@@ -309,9 +310,16 @@ function entryReadOnly(text: string, key: string | null): boolean {
  * @param key (string): the object that holds the servers, such as mcpServers.
  * @param entry (Record<string, unknown> | null): the server entry, or null to remove it.
  * @param shown (string): the file as shown to the user.
- * @return (string | null): the new text, or the old one when nothing changes.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
+ * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
  */
-function merge(text: string | null, key: string, entry: Record<string, unknown> | null, shown: string): string | null {
+function merge(
+  text: string | null,
+  key: string,
+  entry: Record<string, unknown> | null,
+  shown: string,
+  drop = true,
+): string | null {
   let data: Record<string, unknown> = {};
   if (text?.trim()) {
     let parsed: unknown;
@@ -329,6 +337,7 @@ function merge(text: string | null, key: string, entry: Record<string, unknown> 
   if (entry === null) {
     if (!servers || !Object.hasOwn(servers, SERVER)) return text;
     delete servers[SERVER];
+    if (drop && !Object.keys(servers).length && Object.keys(data).length === 1) return null;
   } else {
     const previous = servers?.[SERVER] ?? {};
     if (!isPlainObject(previous) || (previous.env !== undefined && !isPlainObject(previous.env)))
@@ -514,9 +523,10 @@ function tomlLayout(lines: string[], shown: string): [Array<[number, string[]]>,
  * @param text (string | null): the file's text, or null when it does not exist.
  * @param entry (ServerEntry | null): the command, args, and optional env, or null to remove the table.
  * @param shown (string): the file as shown to the user.
- * @return (string | null): the new text, or the old one when nothing changes.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
+ * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
  */
-export function mergeToml(text: string | null, entry: ServerEntry | null, shown: string): string | null {
+export function mergeToml(text: string | null, entry: ServerEntry | null, shown: string, drop = true): string | null {
   const lines = (text ?? "").match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const [headers, quiet] = tomlLayout(lines, shown);
   if (entry?.command === SERVER_COMMAND) {
@@ -590,7 +600,8 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
     if (n === blocks[0]![0] && block !== null) out.push(block);
     if (keep[n]) out.push(line);
   }
-  return out.join("");
+  const merged = out.join("");
+  return drop && block === null && !merged.trim() ? null : merged;
 }
 
 /**
@@ -703,14 +714,15 @@ export function planInstall(
       const path = join(roots[scope], rel);
       const shown = scope === "project" ? rel : `~/${rel}`;
       const old = read(path, shown);
+      const drop = !lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink();
       let text: string | null;
       let files: Record<string, string> | undefined;
       if (rel === notes) {
         const block = options.remove ? null : `${NOTES_START}\n${installedSkill(locked)[MEMORY]}${NOTES_END}\n`;
-        text = mergeBlock(old, block, NOTES_BLOCK, rel.endsWith(".mdc") ? MDC_HEAD : "");
+        text = mergeBlock(old, block, NOTES_BLOCK, rel.endsWith(".mdc") ? MDC_HEAD : "", drop);
       } else if (rel !== SKILL) {
         const write = (value: ServerEntry | null) =>
-          agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
+          agent.key === null ? mergeToml(old, value, shown, drop) : merge(old, agent.key!, value, shown, drop);
         if (entry)
           entry.args = [
             ...options.args,
@@ -724,7 +736,7 @@ export function planInstall(
         if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
         if (entry && text !== null) locked = entryReadOnly(text, agent.key);
       } else if (options.remove) {
-        text = null;
+        text = lstatSync(dirname(path), { throwIfNoEntry: false })?.isSymbolicLink() ? old : null;
         files = {};
       } else {
         files = installedSkill(locked);
@@ -825,6 +837,27 @@ function writePrivate(path: string, text: string): boolean {
 }
 
 /**
+ * List the real folders, from folder down, that removing these files leaves empty, deepest first.
+ *
+ * @param folder (string): the folder to check.
+ * @param gone (Set<string>): the files about to be removed.
+ * @return (string[]): the folders left empty, deepest first.
+ */
+function leftEmpty(folder: string, gone: Set<string>): string[] {
+  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const found: string[] = [];
+  const names = readdirSync(folder).sort();
+  let empty = names.length > 0;
+  for (const name of names) {
+    const path = join(folder, name);
+    const below = leftEmpty(path, gone);
+    found.push(...below);
+    empty &&= gone.has(path) || below.includes(path);
+  }
+  return empty ? [...found, folder] : found;
+}
+
+/**
  * Write changed files, or print redacted unified diffs for a dry run.
  *
  * @param changes (Change[]): the planned changes.
@@ -838,20 +871,40 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
     if (dryRun && c.changed) verb = `would ${c.text === null ? "remove" : "write"}`;
     lines.push(`${c.agent}: ${verb} ${c.shown}`);
     if (dryRun && c.changed) lines.push(...diff(c));
-    if (dryRun || !c.changed) continue;
-    if (c.files !== undefined) {
-      if (c.text === null) rmSync(dirname(c.path), { recursive: true });
-      else
-        for (const [rel, text] of Object.entries(c.files)) {
-          const target = join(dirname(c.path), rel);
-          mkdirSync(dirname(target), { recursive: true });
-          writeFileSync(target, text, "utf8");
-          if (rel.startsWith("scripts/")) chmodSync(target, statSync(target).mode | 0o111);
+    const skillGone = c.changed && c.files !== undefined && c.text === null;
+    if (skillGone) {
+      const written = { ...installedSkill(false), ...installedSkill(true) };
+      const gone = new Set(Object.keys(written).map((rel) => join(dirname(c.path), rel)));
+      const folders = leftEmpty(dirname(c.path), gone);
+      const skills = dirname(dirname(c.path));
+      if (
+        folders.includes(dirname(c.path)) &&
+        !lstatSync(skills).isSymbolicLink() &&
+        readdirSync(skills).join("/") === basename(dirname(c.path))
+      )
+        folders.push(skills);
+      if (!dryRun) for (const path of gone) rmSync(path, { force: true });
+      for (const folder of folders) {
+        try {
+          if (!dryRun) rmdirSync(folder);
+        } catch {
+          break;
         }
-    } else if (c.text === null) {
-      unlinkSync(c.path);
-      if (!readdirSync(dirname(c.path)).length) rmdirSync(dirname(c.path));
-    } else {
+        const head = c.shown.startsWith("~/") ? "~/" : "";
+        const name = head + folder.slice(c.path.length - c.shown.length + head.length).replaceAll("\\", "/");
+        lines.push(`${c.agent}: ${verb} ${name}/`);
+      }
+    }
+    if (dryRun || !c.changed || skillGone) continue;
+    if (c.files !== undefined)
+      for (const [rel, text] of Object.entries(c.files)) {
+        const target = join(dirname(c.path), rel);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, text, "utf8");
+        if (rel.startsWith("scripts/")) chmodSync(target, statSync(target).mode | 0o111);
+      }
+    else if (c.text === null) unlinkSync(c.path);
+    else {
       mkdirSync(dirname(c.path), { recursive: true });
       if (!c.private) writeFileSync(c.path, c.text, "utf8");
       else if (writePrivate(c.path, c.text) && c.secret)
@@ -909,18 +962,27 @@ export function mergeHook(text: string | null, block: string | null): string | n
  * @param block (string | null): the block, or null to remove it.
  * @param pattern (RegExp): matches the block from its start marker to its end marker.
  * @param head (string): what a new file starts with before the block.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
  * @return (string | null): the new text, or null when nothing but the head or a shebang would be left.
  */
-function mergeBlock(text: string | null, block: string | null, pattern: RegExp, head: string): string | null {
+function mergeBlock(
+  text: string | null,
+  block: string | null,
+  pattern: RegExp,
+  head: string,
+  drop = true,
+): string | null {
   const found = pattern.exec(text ?? "");
   if (block === null) {
     if (found === null || text === null) return text;
     const rest = text.slice(0, found.index) + text.slice(found.index + found[0].length);
-    const left = rest.trim();
-    return !left || left === head.trim() || (left.startsWith("#!") && !left.includes("\n")) ? null : rest;
+    const left = rest.trim().replaceAll("\r\n", "\n");
+    return drop && (!left || left === head.trim() || (left.startsWith("#!") && !left.includes("\n"))) ? null : rest;
   }
-  if (found !== null && text !== null)
+  if (found !== null && text !== null) {
+    if (found[0].includes("\r\n")) block = block.replace(/\r?\n/g, "\r\n");
     return text.slice(0, found.index) + block + text.slice(found.index + found[0].length);
+  }
   if (text === null || !text.trim()) return head + block;
   return text + (text.endsWith("\n") ? "" : "\n") + block;
 }

@@ -41,6 +41,8 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   every profile serves; for a read-only entry, the memory block says the server
   cannot save and names no write tool. The block sits between
   `<!-- >>> selfgraph memory >>> -->` markers; the rest of the file is kept as is.
+  The block is found whether its lines end in LF or CRLF, and a CRLF block is
+  rewritten with CRLF, so a checkout with git `autocrlf` gets no second block.
 
   | Agent | Project file | User file (`--global`) |
   |-------|--------------|------------------------|
@@ -67,7 +69,15 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   replaces the profile, and a read-only entry stays read-only until you edit
   its `args` or `--remove` it.
 - `--dry-run` prints what would change. `--remove` deletes the `selfgraph` entry,
-  the skill, and the memory block, and deletes a file that is left empty.
+  the skill, and the memory block. It deletes a config file that held nothing
+  else and an instructions file left empty. A symlinked file is never deleted;
+  the emptied text is written through the link. For the skill it deletes only
+  the files install wrote, leaving a symlinked skill folder alone, then
+  `.claude/skills/selfgraph/` and `.claude/skills/` when they are left
+  empty, and prints a line such as
+  `claude: removed .claude/skills/selfgraph/` for each. Other folders, such as
+  `.cursor/rules/`, `.github/` or Windsurf's `memories/`, are kept even when
+  empty, since the agent or you may have made them.
 
 The Python command writes `selfgraph mcp`, or `python -m selfgraph mcp` with the
 current interpreter when the `selfgraph` on your path belongs to another
