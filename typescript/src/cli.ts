@@ -1383,7 +1383,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--instructions <path>", "extraction instructions JSON file, or inline JSON when it starts with '{'")
     .option("--prompts <path>", "extraction prompt templates JSON file, or inline JSON when it starts with '{'")
     .addOption(
-      new Option("--schema-mode <mode>", "default warn; strict needs --schema")
+      new Option("--schema-mode <mode>", "default warn; strict needs --schema or a stored schema")
         .choices(SCHEMA_MODES)
         .argParser(choiceArg("--schema-mode", SCHEMA_MODES)),
     )

@@ -15,7 +15,7 @@ export const HINTS = {
   embedder_required:
     "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. Do not switch to another tier unless the user asks.",
   schema_required:
-    "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema mode `warn` unless the user asks.",
+    "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the `schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` unless the user asks.",
   schema_violation:
     "The write contains facts that do not match the strict schema. Correct the types, properties, endpoints, or relation counts identified in the message and retry the write. Ask the user before changing the schema or its mode.",
   immutable_identity:

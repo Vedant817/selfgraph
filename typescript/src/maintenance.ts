@@ -43,7 +43,13 @@ import type {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
-import { canonicalEntityType, canonicalRelationType, type ParsedSchema, relationIndex } from "./schema.js";
+import {
+  canonicalEntityType,
+  canonicalRelationType,
+  type ParsedSchema,
+  relationIndex,
+  type SchemaSubject,
+} from "./schema.js";
 import { decodeEntity, decodeEvidence, encodeEntityProps, relevanceProps } from "./serde.js";
 
 const DAY_MS = 86_400_000;
@@ -716,6 +722,7 @@ export async function renameEntityType(
  * @param ns (string): the namespace.
  * @param eid (string): the entity id.
  * @param type (string): the new type, already validated.
+ * @param schemaCheck (ops.SchemaCheck | undefined): checks the entity under its new type against the schema before the write.
  * @return (RetypeResult): the entity under its new id, its old id and type, and what moved.
  */
 export async function retypeEntity(
@@ -723,12 +730,15 @@ export async function retypeEntity(
   ns: string,
   eid: string,
   type: string,
+  schemaCheck?: ops.SchemaCheck,
 ): Promise<RetypeResult> {
   const id = canonicalEntityId(eid);
   const entity = await ops.getEntity(runner, ns, id);
   if (entity === null) throw await ops.missingEntity(runner, ns, id);
-  const moved = await retype(runner, ns, [entity], entity.type, type, true);
   const nid = `${slug(type)}:${id.slice(id.indexOf(":") + 1)}`;
+  const subject = { id: nid, type, name: entity.name, properties: entity.properties };
+  await schemaCheck?.(runner, { entities: [subject], relations: [] });
+  const moved = await retype(runner, ns, [entity], entity.type, type, true);
   return {
     entity: (await ops.getEntity(runner, ns, nid))!,
     old_id: id,
@@ -1110,7 +1120,22 @@ export async function inspect(
   return [counts, lint(entities, relations, preferences, decisions, supported, schema, merged)];
 }
 
-/** Migrate matching properties under entity locks. @param runner (GraphPrimitives): primitives. @param ns (string): namespace. @param type (string): normalized type. @param action (string): operation. @param fromKey (string | null): source. @param toKey (string | null): target. @param key (string | null): key. @param value (JsonValue): default. @param apply (boolean): write. @return (MigrateAttributesResult): actual changes or plan. */
+/**
+ * Rename, drop, or default one property key on every entity of a type, checking the result against the schema.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param type (string): the type key to match, as entityTypeKey gives it.
+ * @param action (string): "rename", "drop", or "default".
+ * @param fromKey (string | null): the key rename moves.
+ * @param toKey (string | null): the key rename moves it to.
+ * @param key (string | null): the key drop removes or default sets.
+ * @param value (JsonValue): the value default sets.
+ * @param apply (boolean): write the change; false only plans it.
+ * @param canonical ((type: string) => string | undefined): maps a stored type to its schema type name, as entities.list does.
+ * @param schemaCheck (ops.SchemaCheck | undefined): checks the changed entities against the schema, counting only new violations.
+ * @return (MigrateAttributesResult): what changes, throwing ConflictError on apply when a rename target is taken.
+ */
 export async function migrateAttributes(
   runner: GraphPrimitives,
   ns: string,
@@ -1121,17 +1146,21 @@ export async function migrateAttributes(
   key: string | null,
   value: JsonValue,
   apply: boolean,
+  canonical?: (type: string) => string,
+  schemaCheck?: ops.SchemaCheck,
 ): Promise<MigrateAttributesResult> {
   const result: MigrateAttributesResult = { dry_run: !apply, entities: 0, conflicts: [] };
   const planned: Array<{ id: string; updates: JsonObject; removes: string[]; row: NodeRow; type: string }> = [];
+  const subjects: SchemaSubject["entities"][number][] = [];
+  const befores: SchemaSubject["entities"][number][] = [];
   for (let entity of await scanEntities(runner, ns)) {
-    if (ops.entityTypeKey(entity.type) !== type) continue;
+    if (ops.entityTypeKey(entity.type, canonical) !== type) continue;
     let stored: Props | undefined;
     if (apply) {
       await runner.lockNode(ns, L_ENTITY, entity.id);
       stored = (await runner.getNode(ns, L_ENTITY, entity.id)) ?? undefined;
       const current = stored && decodeEntity(stored);
-      if (!current || ops.entityTypeKey(current.type) !== type) continue;
+      if (!current || ops.entityTypeKey(current.type, canonical) !== type) continue;
       entity = current;
     }
     const props = entity.properties;
@@ -1153,9 +1182,11 @@ export async function migrateAttributes(
       updates[key!] = value;
     }
     result.entities++;
+    const properties = { ...props, ...updates };
+    for (const k of removes) delete properties[k];
+    subjects.push({ id: entity.id, type: entity.type, name: entity.name, properties });
+    befores.push({ id: entity.id, type: entity.type, name: entity.name, properties: props });
     if (apply) {
-      const properties = { ...props, ...updates };
-      for (const k of removes) delete properties[k];
       const ts = now();
       const encoded = {
         ...encodeEntityProps({ ...entity, ns, properties, updated_at: ts }),
@@ -1165,6 +1196,8 @@ export async function migrateAttributes(
     }
   }
   result.conflicts.sort(comparePy);
+  if (subjects.length)
+    await schemaCheck?.(runner, { entities: subjects, relations: [] }, { entities: befores, relations: [] });
   if (!apply) return result;
   if (result.conflicts.length) throw new ConflictError("Entity", result.conflicts[0]!);
   ops.precheckNodes(

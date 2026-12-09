@@ -50,14 +50,7 @@ import { invalidatedNote } from "./ops.js";
 import type { GraphStore } from "./protocols.js";
 import { requireResolver } from "./resolution.js";
 import type { PruneOptions } from "./resources/maintenance.js";
-import {
-  asSchema,
-  type ParsedSchema,
-  requireContradictionMode,
-  requireSchemaForMode,
-  requireSchemaMode,
-  type Schema,
-} from "./schema.js";
+import { asSchema, type ParsedSchema, requireContradictionMode, requireSchemaMode, type Schema } from "./schema.js";
 import { parseAuth } from "./stores/bolt.js";
 import { CypherStore, Neo4jStore } from "./stores/cypher.js";
 import { FalkorDBStore } from "./stores/falkordb.js";
@@ -1044,7 +1037,6 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
     }
   }
   const schema = asSchema(jsonSetting<Schema | ParsedSchema>(settings.schema, "schema"));
-  requireSchemaForMode(settings.schema_mode, schema);
   const instructions = asInput(
     ExtractionInstructions,
     jsonSetting(settings.instructions, "instructions"),

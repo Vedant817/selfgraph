@@ -66,6 +66,9 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 
 Every setting is validated before any command runs, `version` and `mcp` included.
 A bad setting fails with exit code 2 even when the command needs no graph.
+One check waits for the graph: `--schema-mode strict` with neither `--schema` nor
+a schema stored in the namespace fails with `schema_required` (exit code 2) on the
+first command that opens the graph. `version` and `mcp` still start.
 
 | Bad input | Error |
 |-----------|-------|
@@ -74,7 +77,6 @@ A bad setting fails with exit code 2 even when the command needs no graph.
 | `--namespace` empty, with a control character, or with leading or trailing whitespace | An error. |
 | `--llm-provider` without `--llm-model` | `pass --llm-model` |
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
-| `--schema-mode strict` without a schema | `schema_mode 'strict' needs a schema` |
 | `--schema`, `--instructions`, `--prompts`: missing file, invalid JSON (including `NaN` or `Infinity`), bad schema, or a prompt template without `{text}` | An error before the command runs. The `SELFGRAPH_*` variables are checked the same way. |
 | Unknown store, mode, timeout, concurrency, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_ALLOW_REMOTE_CODE`, or `SELFGRAPH_TOOLS` value | An error. |
 

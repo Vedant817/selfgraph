@@ -21,6 +21,7 @@ import {
   TOOLS,
 } from "../src/mcp.js";
 import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
+import { checkSettings } from "../src/runtime.js";
 import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, tempKuzu, uniqueNs } from "./helpers.js";
 
 const BYPASSES = [
@@ -550,6 +551,16 @@ describe("MCP tools over Kuzu", () => {
     await expect(runStdio({ ...DEFAULT_SETTINGS, store: "kuzu", uri, prompts: "/nonexistent.json" })).rejects.toThrow(
       "cannot read",
     );
+  });
+
+  it("starts a strict server without a schema and fails its first tool call with schema_required", async () => {
+    const settings = { ...DEFAULT_SETTINGS, store: "kuzu", uri, tools: "all", schema_mode: "strict" } as const;
+    checkSettings(settings);
+    await configureServer({ ...settings, namespace: uniqueNs("mcp_strict_none") });
+    expect(await mcpError("list_entities", {})).toMatchObject({
+      error: "schema_mode 'strict' needs a schema",
+      code: "schema_required",
+    });
   });
 
   it("validates arguments with the library messages, binds every parameter, and returns null for a missing get", async () => {

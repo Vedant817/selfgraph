@@ -387,7 +387,6 @@ class SelfGraph:
         self._extractor = extractor
         self._schema = as_schema(schema)
         self._schema_unsaved = self._schema is not None
-        require_schema_for_mode(schema_mode, self._schema)
         self._schema_mode: SchemaMode = schema_mode
         self._ready = False
         self._closed = False
@@ -537,6 +536,7 @@ class SelfGraph:
         await self.store.initialize()
         _warn_unisolated(self.store)
         await self._load_schema()
+        require_schema_for_mode(self._schema_mode, self._schema)
         self._ready = True
 
     async def _load_schema(self) -> None:

@@ -79,7 +79,6 @@ import {
   asSchema,
   type ContradictionMode,
   type ParsedSchema,
-  requireSchemaForMode,
   requireSchemaMode,
   type Schema,
   type SchemaMode,
@@ -306,7 +305,6 @@ export class SelfGraph {
     this.store = store;
     this.namespace = namespace;
     const schema = asSchema(options.schema);
-    requireSchemaForMode(schemaMode, schema);
     this.graph = new GraphAccess(store, namespace, schema, schemaMode, contradiction, {
       llm: judgeLlm,
       llm_tasks: tasks,

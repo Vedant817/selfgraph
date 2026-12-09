@@ -1054,7 +1054,10 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ),
         ("--instructions", {"help": "extraction instructions JSON file, or inline JSON when it starts with '{'"}),
         ("--prompts", {"help": "extraction prompt templates JSON file, or inline JSON when it starts with '{'"}),
-        ("--schema-mode", {"choices": get_args(SchemaMode), "help": "default warn; strict needs --schema"}),
+        (
+            "--schema-mode",
+            {"choices": get_args(SchemaMode), "help": "default warn; strict needs --schema or a stored schema"},
+        ),
         (
             "--resolver",
             {"choices": get_args(ResolverMode), "help": "entity resolution on insert (default: by level)"},

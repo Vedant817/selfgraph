@@ -102,7 +102,8 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "schema_required": (
         "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the "
-        "`schema` option, or `--schema`. Do not switch to schema mode `warn` unless the user asks."
+        "`schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` "
+        "unless the user asks."
     ),
     "schema_violation": (
         "The write contains facts that do not match the strict schema. Correct the types, properties, "

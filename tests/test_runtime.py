@@ -103,8 +103,6 @@ def test_llm_tiers_fail_before_version_and_mcp(monkeypatch, capsys):
     ):
         assert main(args) == 2
         assert message in capsys.readouterr().err
-    assert main(["--schema-mode", "strict", "version"]) == 2
-    assert "schema_mode 'strict' needs a schema" in capsys.readouterr().err
     assert main(["--level", "max", "--max-tier", "light", "version"]) == 0
     capsys.readouterr()
     llm = ["--llm-provider", "openai", "--llm-model", "gpt-4o-mini"]

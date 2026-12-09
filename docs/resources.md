@@ -217,7 +217,10 @@ The result holds the moved `entity`, its `old_id` and `old_type`, and how many
 `old_type` undoes it and restores every id. A new id that is already stored
 raises `ConflictError` before anything is written. With a schema, an alias
 becomes its type name, and an undeclared type gives an `unknown_entity_type`
-warning, or fails in strict mode. The CLI is `selfgraph entity retype ID TYPE`
+warning, or fails in strict mode. The entity is checked against its new type's
+properties as `create` checks it, so a missing required property or a wrong
+property type fails in strict mode. Like `rename_type`, a retype
+[rewrites history](maintenance.md#rename_type). The CLI is `selfgraph entity retype ID TYPE`
 and the MCP tool is `retype_entity`.
 
 ```python

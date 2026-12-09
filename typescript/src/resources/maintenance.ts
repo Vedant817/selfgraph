@@ -484,7 +484,16 @@ export class Maintenance extends Resource {
     return { ...result, warnings };
   }
 
-  /** Migrate entity properties. @param type (string): entity type. @param action (string): rename, drop, default. @param options (MigrateAttributesOptions): keys, literal default, preview. @return (MigrateAttributesResult): count and clashes. */
+  /**
+   * Rename, drop, or default one property key on every entity of a type, as entities.list({ type }) matches it.
+   *
+   * The changed entities are checked against the schema as entities.update checks them, failing in strict mode.
+   *
+   * @param type (string): the entity type, ignoring letter case; with a schema, an alias matches its type.
+   * @param action (string): rename, drop, or default.
+   * @param options (MigrateAttributesOptions): keys, literal default, preview.
+   * @return (MigrateAttributesResult): how many entities change and the rename targets already taken.
+   */
   async migrateAttributes(
     type: string,
     action: string,
@@ -508,14 +517,27 @@ export class Maintenance extends Resource {
       requireJsonMapping("properties", { [key!]: value });
     }
     await this.graph.ensureReady();
-    const normalized = ops.entityTypeKey(type, (t) => canonicalEntityType(t, this.graph.schema));
+    const canonical = (t: string) => canonicalEntityType(t, this.graph.schema);
+    const normalized = ops.entityTypeKey(type, canonical);
     if (this.graph.schema !== null && !this.graph.schema.entities.some((t) => ops.entityTypeKey(t.name) === normalized))
       throw new ValidationError(`entity type ${pyRepr(normalized)} is not in the schema`, {
         code: "schema_violation",
         field: "type",
       });
     const run = (runner: Parameters<typeof m.migrateAttributes>[0], ns: string) =>
-      m.migrateAttributes(runner, ns, normalized, action, from_key, to_key, key, value, !dry_run);
+      m.migrateAttributes(
+        runner,
+        ns,
+        normalized,
+        action,
+        from_key,
+        to_key,
+        key,
+        value,
+        !dry_run,
+        canonical,
+        this.graph.schemaCheck,
+      );
     return dry_run ? this.graph.read(run) : this.graph.write(run);
   }
 }

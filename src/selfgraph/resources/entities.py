@@ -256,7 +256,8 @@ class Entities(Resource):
         again; its evidence, profile, decision links, and the merge records it survived follow, as
         maintenance.rename_type moves a whole type. A new id that is already stored raises ConflictError before
         writing. Retyping the new id back to old_type undoes it. With a schema, an alias becomes its type name, and
-        a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode.
+        a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode; the entity
+        is checked against its new type's properties as entities.create checks it.
 
         Args:
             id: the entity id.
@@ -273,8 +274,9 @@ class Entities(Resource):
         _ops._validate_entity_identity(_ids.entity_id(type, type), type, type)
         declared = schema is None or type in {t.name for t in schema.entities}
         warnings = self._type_warnings("entity", type, declared, "type")
-        result = await self._c._write(_m.retype_entity, id, type)
-        result.warnings = warnings
+        check = self._c._schema_check if schema is not None and declared else None
+        result = await self._c._write(_m.retype_entity, id, type, check)
+        result.warnings = [*warnings, *result.warnings]
         return result
 
     def iterate(

@@ -15,6 +15,7 @@ from helpers import (
     mcp_session,
     preference_update_recorder,
     run,
+    store_settings,
     unique_ns,
 )
 
@@ -22,6 +23,7 @@ import selfgraph
 import selfgraph.mcp.server as srv
 from selfgraph.errors import HINTS, WARNING_HINTS, SelfGraphError, ValidationError
 from selfgraph.models import CypherResult
+from selfgraph.runtime import check_settings
 
 _HAS_MCP = importlib.util.find_spec("mcp") is not None
 needs_mcp = pytest.mark.skipif(not _HAS_MCP, reason="mcp is not installed")
@@ -87,6 +89,14 @@ def test_namespace_tools_through_the_server(server):
     result = run(server.call_tool("use_namespace", {"namespace": target}))
     assert result.structured_content["empty"] is True
     assert run(server.call_tool("list_namespaces", {})).structured_content["active"] == target
+
+
+@needs_mcp
+def test_strict_server_without_a_schema_starts_and_fails_the_first_tool_call():
+    check_settings(store_settings(schema_mode="strict"))
+    with mcp_session(prefix="strict", schema_mode="strict"):
+        failure = tool_failure(srv.build_server(), "list_entities", {})
+    assert (failure["error"], failure["code"]) == ("schema_mode 'strict' needs a schema", "schema_required")
 
 
 def test_tools_build_and_read_graph():

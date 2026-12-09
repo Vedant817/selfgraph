@@ -70,7 +70,7 @@ from .models import (
 )
 from .protocols import GraphStore
 from .resolution import require_resolver
-from .schema import Schema, as_schema, require_contradiction_mode, require_schema_for_mode, require_schema_mode
+from .schema import Schema, as_schema, require_contradiction_mode, require_schema_mode
 from .stores._cypher import parse_auth
 from .tiers import PRESETS, clamp, require_level
 
@@ -819,7 +819,6 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         if clamp("contradiction", settings.contradiction or preset["contradiction"], cap) == "llm":
             raise needs_llm("contradiction 'llm'")
     schema = as_schema(_json_setting(settings.schema, "schema"))
-    require_schema_for_mode(settings.schema_mode, schema)
     instructions = as_input(
         ExtractionInstructions, _json_setting(settings.instructions, "instructions"), "instructions"
     )
