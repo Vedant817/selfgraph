@@ -173,12 +173,19 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
 - **Token.** Every request needs `Authorization: Bearer <token>`, compared in
   constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to `--token`, which
   other users can see in `ps` ([secrets](cli.md#secrets)).
-- **A token is always set.** On a loopback host with neither `--token` nor
-  `SELFGRAPH_MCP_TOKEN`, the server makes a random token at startup and prints
-  it once on stderr:
+- **Startup line.** The server prints one line on stderr with its URL and how
+  requests authenticate:
 
   ```text
-  selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN
+  selfgraph mcp: serving http://127.0.0.1:8765/mcp; every request must send the bearer token from --token or SELFGRAPH_MCP_TOKEN
+  ```
+
+- **A token is always set.** On a loopback host with neither `--token` nor
+  `SELFGRAPH_MCP_TOKEN`, the server makes a random token at startup and the
+  startup line prints it once:
+
+  ```text
+  selfgraph mcp: serving http://127.0.0.1:8765/mcp; no token was set, so every request must send 'Authorization: Bearer <token>'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN
   ```
 
   The token changes on each start, so set a fixed one for a client config you
@@ -188,15 +195,17 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
   stderr.
 - **Non-loopback hosts need a token you set.** A host other than `localhost`, an address
   in `127.0.0.0/8`, or `::1`, such as `0.0.0.0`, fails at startup with
-  `invalid_setting` unless a token is set. Serve it behind TLS, since the token
-  travels in a header.
+  `invalid_setting` unless a token of at least 16 characters is set. Make one
+  with `openssl rand -hex 32`. Serve it behind TLS, since the token travels in a
+  header.
 - **DNS rebinding.** On a loopback host, a request whose `Host` header, or
   `Origin` header when present, does not name a loopback address is refused with
   `403`, so a web page cannot reach the server through a name that resolves to it.
 - **Sessions.** Each MCP session over HTTP sends each error code's hint once, as a
   stdio session does, and keeps its own [citation](#citations) numbering and
-  evidence. All sessions share one graph, so `use_namespace` in one switches the
-  namespace for every client; it clears only its own session's evidence.
+  evidence. All sessions share one store connection, but each keeps its own
+  namespace: `use_namespace` switches only the session that calls it and clears
+  only that session's evidence. A new session starts in the server's namespace.
 - **Session limits.** A session with no request in flight for 30 minutes is
   closed, and at most 10,000 sessions are open at once, the defaults of the
   Python `mcp` package. A request with an expired or unknown session id gets
@@ -240,7 +249,7 @@ definitions it needs. Each profile adds to the one before it.
 - A tool outside the profile is not listed, and calling it fails as an
   [unknown tool](#errors).
 - [Read-only mode](#read-only-mode) applies on top: it serves the profile's
-  read tools plus `use_namespace`.
+  read tools, [pinned](#pinning-the-namespace) to the server's namespace.
 - When embedding, set `tools` in the settings passed to `configure()` before
   `build_server()` (`buildServer()`), which reads it once.
 
@@ -248,7 +257,9 @@ definitions it needs. Each profile adds to the one before it.
 
 `selfgraph mcp --read-only`, or `SELFGRAPH_READ_ONLY=1` in the entry's `env`,
 serves only the tools of the [profile](#tool-profiles) with `readOnlyHint`
-([annotations](#annotations)) plus `use_namespace`. [Tools](#tools) gives the count. An agent can then read the graph but not change it.
+([annotations](#annotations)) and [pins](#pinning-the-namespace) the server to
+its namespace, so it leaves out `run_cypher` too. [Tools](#tools) gives the count. An agent can then
+read the graph but not change it.
 
 - `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on` to turn it on, and `0`,
   `false`, `no`, `off`, or empty to leave it off, in any letter case. Anything
@@ -256,14 +267,16 @@ serves only the tools of the [profile](#tool-profiles) with `readOnlyHint`
 - The upsert, insert, create, update, delete, merge, certify, `index_code`, and writing
   maintenance tools are not listed. Calling one by name fails as an
   [unknown tool](#errors).
-- `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
+- With `--no-pin-namespace`, `run_cypher` and `use_namespace` are served too.
+  `run_cypher` keeps its keyword guard, which is not a sandbox. For a hard
   guarantee, connect as a store user that can only read.
 - When embedding, set `read_only` in the settings passed to `configure()` before
   `build_server()` (`buildServer()`), which reads it once.
 
 ## Tools
 
-Both servers register the same 58 tools with `--tools all`. Read-only mode serves 30 of them.
+Both servers register the same 58 tools with `--tools all`. Read-only mode serves 28 of them.
+With `--no-pin-namespace` it also serves `use_namespace` and `run_cypher`.
 Arguments keep the library's names.
 Optional ones are in brackets.
 
@@ -449,7 +462,8 @@ A keyword guard, not a sandbox, rejects:
 - any `\u` escape, since Neo4j decodes those before parsing (pass such text as a
   parameter).
 
-It is not scoped to the namespace, so filter on the `ns` property. Every `$name`
+It is not scoped to the namespace, so filter on the `ns` property. A
+[pinned](#pinning-the-namespace) server does not serve it. Every `$name`
 the query references must be in `params`, else it fails with
 `missing parameter $name`. Unused params are dropped. Results look as described
 in [Raw Cypher](backends.md#raw-cypher). A query that returns no rows, or that
@@ -477,6 +491,22 @@ graphs without a restart.
   file, which only one process can open at a time.
 - The other tools take no `namespace` argument. Switch first, then call them.
   `run_cypher` still sees every namespace.
+
+### Pinning the namespace
+
+`selfgraph mcp --pin-namespace`, or `SELFGRAPH_PIN_NAMESPACE=1` in the entry's
+`env`, keeps every session in the server's starting namespace, for a server
+shared by a team that should see one graph only.
+
+- `list_namespaces` lists only that namespace.
+- `use_namespace` and `run_cypher`, which reads every namespace, are not served.
+  Calling one fails as an [unknown tool](#errors).
+- [Read-only mode](#read-only-mode) pins by default. `--no-pin-namespace`, or
+  `SELFGRAPH_PIN_NAMESPACE=0`, turns it off.
+- The variable takes the same words as `SELFGRAPH_READ_ONLY`; empty follows
+  read-only mode. Anything else fails at startup with `invalid_setting`.
+- When embedding, set `pin_namespace` in the settings passed to `configure()`
+  before `build_server()` (`buildServer()`), which reads it once.
 
 ## Indexing code
 

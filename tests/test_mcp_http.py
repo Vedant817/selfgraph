@@ -133,7 +133,7 @@ def test_http_server_needs_the_token_a_loopback_host_and_keeps_hints_and_evidenc
 
 @needs_http
 @pytest.mark.parametrize("flags", [[], ["--token", "fixed-token"]])
-def test_http_server_on_loopback_always_needs_a_token_and_logs_refusals(tmp_path, flags):
+def test_http_server_on_loopback_always_needs_a_token_announces_itself_and_logs_refusals(tmp_path, flags):
     port = free_port()
     source = os.path.dirname(os.path.dirname(selfgraph.__file__))
     env = {k: v for k, v in os.environ.items() if k != "SELFGRAPH_MCP_TOKEN"} | {"PYTHONPATH": source}
@@ -147,12 +147,17 @@ def test_http_server_on_loopback_always_needs_a_token_and_logs_refusals(tmp_path
     url = f"http://127.0.0.1:{port}/mcp"
     try:
         token = "fixed-token"
-        if not flags:
-            assert select.select([proc.stderr], [], [], 30)[0], "no token banner on stderr"
-            line = proc.stderr.readline()
+        assert select.select([proc.stderr], [], [], 30)[0], "no startup line on stderr"
+        line = proc.stderr.readline()
+        if flags:
+            assert line == (
+                f"selfgraph mcp: serving {url}; every request must send the bearer token from --token or "
+                "SELFGRAPH_MCP_TOKEN\n"
+            )
+        else:
             found = re.fullmatch(
-                r"selfgraph mcp: no token was set, so every request must send 'Authorization: Bearer ([A-Za-z0-9_-]{43})'; "
-                r"set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n",
+                rf"selfgraph mcp: serving {url}; no token was set, so every request must send "
+                r"'Authorization: Bearer ([A-Za-z0-9_-]{43})'; set a fixed token with --token or SELFGRAPH_MCP_TOKEN\n",
                 line,
             )
             assert found, line
@@ -167,7 +172,21 @@ def test_http_server_on_loopback_always_needs_a_token_and_logs_refusals(tmp_path
         proc.terminate()
         rest = proc.communicate(timeout=10)[1]
     assert "selfgraph mcp: refused a request from 127.0.0.1 with 401: a valid bearer token is required" in rest
-    assert "no token was set" not in rest
+    assert "no token was set" not in rest and "serving" not in rest
+
+
+def test_http_options_refuse_a_short_token_only_off_loopback(monkeypatch):
+    monkeypatch.delenv("SELFGRAPH_MCP_TOKEN", raising=False)
+    with pytest.raises(ValidationError) as caught:
+        srv._http_options("0.0.0.0", 8765, "a")
+    assert (caught.value.code, caught.value.field, str(caught.value).splitlines()[0]) == (
+        "invalid_setting",
+        "token",
+        "host '0.0.0.0' is not a loopback address, so the token must be at least 16 characters, got 1; pass a "
+        "random one, such as the output of openssl rand -hex 32",
+    )
+    assert srv._http_options("127.0.0.1", 8765, "a") == ("127.0.0.1", 8765, "a")
+    assert srv._http_options("0.0.0.0", "8765", "x" * 16) == ("0.0.0.0", 8765, "x" * 16)
 
 
 @pytest.mark.parametrize(

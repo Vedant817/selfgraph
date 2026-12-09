@@ -144,6 +144,7 @@ class GraphSettings:
     level: str | None = None
     max_tier: str | None = None
     read_only: bool | str | None = None
+    pin_namespace: bool | str | None = None
     allow_remote_code: bool | str | None = None
     tools: str | None = None
 
@@ -700,6 +701,19 @@ def _switch(value: bool | str | None, field: str = "read_only") -> bool:
     return _READ_ONLY_WORDS[text]
 
 
+def _pinned_namespace(settings: GraphSettings) -> bool:
+    """Whether the MCP server keeps to its starting namespace: pin_namespace when set, else read_only.
+
+    @param settings (GraphSettings): the settings.
+    @return (bool): True when the server is pinned.
+    """
+    if settings.pin_namespace is None or (
+        isinstance(settings.pin_namespace, str) and not settings.pin_namespace.strip()
+    ):
+        return _switch(settings.read_only)
+    return _switch(settings.pin_namespace, "pin_namespace")
+
+
 def _tool_profile(value: str | None) -> str:
     """Parse the MCP tool profile setting: core, write, admin, or all in any case.
 
@@ -804,6 +818,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
     _llm_timeout(settings.llm_timeout)
     _llm_concurrency(settings.llm_concurrency)
     read_only = _switch(settings.read_only)
+    pin_namespace = _pinned_namespace(settings)
     allow_remote_code = _switch(settings.allow_remote_code, "allow_remote_code")
     tools = _tool_profile(settings.tools)
     tasks = check_llm_tasks(_json_setting(settings.llm_tasks, "llm_tasks"))
@@ -831,6 +846,7 @@ def check_settings(settings: GraphSettings) -> GraphSettings:
         instructions=instructions,
         prompts=prompts,
         read_only=read_only,
+        pin_namespace=pin_namespace,
         allow_remote_code=allow_remote_code,
         tools=tools,
         llm_tasks=tasks,
@@ -890,13 +906,15 @@ def _close_unused(store: GraphStore) -> None:
     closing.join()
 
 
-async def namespace_listing(graph: SelfGraph) -> dict[str, Any]:
+async def namespace_listing(graph: SelfGraph, pinned: bool = False) -> dict[str, Any]:
     """The namespaces of the graph's store with their counts, and the one the graph reads and writes.
 
     @param graph (SelfGraph): the graph.
+    @param pinned (bool): list only the graph's own namespace, hiding the others.
     @return (dict[str, Any]): active, the graph's namespace, and namespaces, the store's non-empty ones.
     """
-    return {"active": graph.namespace, "namespaces": to_jsonable(await graph.namespaces())}
+    held = [n for n in await graph.namespaces() if not pinned or n.namespace == graph.namespace]
+    return {"active": graph.namespace, "namespaces": to_jsonable(held)}
 
 
 async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | None:

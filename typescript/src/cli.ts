@@ -1437,8 +1437,15 @@ export function buildParser(): Command<[], GlobalOptions> {
     )
     .option(
       "--read-only",
-      "serve only the read tools, list_namespaces, and use_namespace (default $SELFGRAPH_READ_ONLY)",
+      "serve only the read tools and list_namespaces, plus use_namespace with --no-pin-namespace (default " +
+        "$SELFGRAPH_READ_ONLY)",
     )
+    .option(
+      "--pin-namespace",
+      "keep every session in --namespace: list only it and drop use_namespace and run_cypher (default " +
+        "$SELFGRAPH_PIN_NAMESPACE, else on with --read-only)",
+    )
+    .option("--no-pin-namespace", "serve use_namespace and run_cypher even with --read-only")
     .option(
       "--allow-remote-code",
       "let index_code fetch remote git URLs as the server user (default $SELFGRAPH_ALLOW_REMOTE_CODE)",

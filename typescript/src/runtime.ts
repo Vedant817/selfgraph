@@ -94,6 +94,7 @@ export interface GraphSettings {
   level: string | null;
   max_tier: string | null;
   read_only: boolean | string | null;
+  pin_namespace: boolean | string | null;
   allow_remote_code: boolean | string | null;
   tools: string | null;
 }
@@ -121,6 +122,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   level: null,
   max_tier: null,
   read_only: null,
+  pin_namespace: null,
   allow_remote_code: null,
   tools: null,
 });
@@ -140,10 +142,15 @@ export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS);
  * The namespaces of the graph's store with their counts, and the one the graph reads and writes.
  *
  * @param graph (SelfGraph): the graph.
+ * @param pinned (boolean): list only the graph's own namespace, hiding the others.
  * @return ({ active: string; namespaces: NamespaceInfo[] }): active, the graph's namespace, and namespaces, the store's non-empty ones.
  */
-export async function namespaceListing(graph: SelfGraph): Promise<{ active: string; namespaces: NamespaceInfo[] }> {
-  return { active: graph.namespace, namespaces: await graph.namespaces() };
+export async function namespaceListing(
+  graph: SelfGraph,
+  pinned = false,
+): Promise<{ active: string; namespaces: NamespaceInfo[] }> {
+  const held = (await graph.namespaces()).filter((n) => !pinned || n.namespace === graph.namespace);
+  return { active: graph.namespace, namespaces: held };
 }
 
 /**
@@ -907,6 +914,21 @@ export function switchSetting(value: boolean | string | null, field = "read_only
   return parsed;
 }
 
+/**
+ * Whether the MCP server keeps to its starting namespace: pin_namespace when set, else read_only.
+ *
+ * @param settings (GraphSettings): the settings.
+ * @return (boolean): true when the server is pinned.
+ */
+export function pinnedNamespace(settings: GraphSettings): boolean {
+  if (
+    settings.pin_namespace == null ||
+    (typeof settings.pin_namespace === "string" && pyStrip(settings.pin_namespace) === "")
+  )
+    return switchSetting(settings.read_only);
+  return switchSetting(settings.pin_namespace, "pin_namespace");
+}
+
 export const TOOL_PROFILES = ["core", "write", "admin", "all"] as const;
 
 /**
@@ -1027,6 +1049,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
   const read_only = switchSetting(settings.read_only);
+  const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
   const tools = toolsSetting(settings.tools);
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));
@@ -1052,5 +1075,15 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   );
   const prompts = asInput(ExtractionPrompts, jsonSetting(settings.prompts, "prompts"), "prompts");
   checkPrompts(prompts);
-  return { ...settings, schema, instructions, prompts, read_only, allow_remote_code, tools, llm_tasks: tasks };
+  return {
+    ...settings,
+    schema,
+    instructions,
+    prompts,
+    read_only,
+    pin_namespace,
+    allow_remote_code,
+    tools,
+    llm_tasks: tasks,
+  };
 }
