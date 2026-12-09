@@ -297,6 +297,52 @@ def test_maintenance_skips_relations_a_contradiction_invalidated():
     assert [r.id for r in run(g.relations.list(include_invalidated=True)).items] == [acme]
 
 
+def test_prune_compacts_retired_history_and_removes_orphans(capsys):
+    g = employment_graph("mt", contradiction="supersede")
+    acme, globex = (
+        run(g.insert.facts({"relations": [works_at(c, year)]})).relations[0].id
+        for c, year in (("acme", 2020), ("globex", 2021))
+    )
+    for v in (1, 2):
+        run(g.relations.update(globex, set_properties={"v": v}))
+    run(g.entities.create("Lonely", "Person"))
+    run(g.entities.create("Liked", "Company"))
+    run(g.preferences.create("person:ann", "tool", "company:liked"))
+    cutoff = _later(0.0005)
+    plan = run(g.maintenance.prune(retired_before=cutoff))
+    assert (plan.entity_ids, plan.relation_ids, plan.retired_versions) == ([], [acme], {globex: 2})
+    assert run(g.maintenance.prune(retired_before=T0)).retired_versions == {}
+    assert run(g.maintenance.prune(retired_before=cutoff, relation_types=["KNOWS"])).relation_ids == []
+    orphans = cli(g, ["maintenance", "prune", "--orphaned"], capsys)
+    assert (orphans["entity_ids"], orphans["relation_ids"]) == (["company:acme", "person:lonely"], [acme])
+    assert run(g.maintenance.prune(orphaned=True, older_than=T0)).entity_ids == []
+    done = run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+    assert (done.relation_ids, done.retired_versions, done.deleted.deleted_relation_versions) == (
+        [acme],
+        {globex: 2},
+        3,
+    )
+    assert [r.id for r in run(g.relations.list(include_invalidated=True)).items] == [globex]
+    assert [(v.revision, v.properties) for v in run(g.relations.versions(globex))] == [(3, {"v": 2})]
+    done = run(g.maintenance.prune(orphaned=True, dry_run=False))
+    assert done.entity_ids == ["company:acme", "person:lonely"]
+    assert run(g.entities.get("company:liked")) is not None
+    with pytest.raises(ValidationError, match="prune needs min_relevance, older_than, orphaned, or retired_before"):
+        run(g.maintenance.prune(types=["Person"]))
+
+
+def test_prune_lists_retired_relations_an_orphaned_endpoint_takes():
+    g = employment_graph("mt", contradiction="supersede")
+    acme = run(g.insert.facts({"relations": [works_at("acme", 2020)]})).relations[0].id
+    run(g.insert.facts({"relations": [works_at("globex", 2021)]}))
+    cutoff = _later(0.0005)
+    plan = run(g.maintenance.prune(retired_before=cutoff, orphaned=True))
+    done = run(g.maintenance.prune(retired_before=cutoff, orphaned=True, dry_run=False))
+    for result in (plan, done):
+        assert (result.entity_ids, result.relation_ids, result.retired_versions) == (["company:acme"], [acme], {})
+    assert done.deleted.deleted_relation_versions == 1
+
+
 def test_sync_cli_and_mcp_expose_maintenance(capsys):
     ns = unique_ns("mtx")
     sg = SyncSelfGraph(make_store(), namespace=ns)

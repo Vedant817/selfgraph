@@ -1174,11 +1174,17 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
       emit(cmd, (g) => g.maintenance.decay({ half_life_days: o.halfLifeDays, now: o.now, dry_run: !o.apply })),
     );
   mt.command("prune")
-    .description("remove low-relevance or old items; prints the plan unless --apply")
+    .description("remove low-relevance, old, or orphaned items and retired history; prints the plan unless --apply")
     .option("--min-relevance <n>", "remove items whose relevance is below this", floatArg("--min-relevance"))
     .option("--older-than <iso>", `remove items last touched before this (${ISO})`, timeArg("older_than"))
     .option("--type <type>", "only consider entities of this type (repeatable)", collect, [])
     .option("--relation-type <type>", "only consider relations of this type (repeatable)", collect, [])
+    .option("--orphaned", "remove only entities nothing references", false)
+    .option(
+      "--retired-before <iso>",
+      `remove relation versions retired before this (${ISO})`,
+      timeArg("retired_before"),
+    )
     .option("--include-certified", "also remove certified relations and the entities they connect", false)
     .option("--apply", "remove what the plan lists", false)
     .action((o, cmd) =>
@@ -1189,6 +1195,8 @@ function maintenanceCommands(program: Command<[], GlobalOptions>): void {
             older_than: o.olderThan,
             types: listOrNull(o.type),
             relation_types: listOrNull(o.relationType),
+            orphaned: o.orphaned,
+            retired_before: o.retiredBefore,
             include_certified: o.includeCertified,
             dry_run: !o.apply,
           }),

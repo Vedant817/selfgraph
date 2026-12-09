@@ -425,6 +425,8 @@ async def _prune(graph, args):
             older_than=args.older_than,
             types=args.type,
             relation_types=args.relation_type,
+            orphaned=args.orphaned,
+            retired_before=args.retired_before,
             include_certified=args.include_certified,
             dry_run=not args.apply,
         )
@@ -1240,11 +1242,17 @@ def build_parser() -> argparse.ArgumentParser:
     md.set_defaults(
         func=lambda g, a: g.maintenance.decay(half_life_days=a.half_life_days, now=a.now, dry_run=not a.apply)
     )
-    mp = mta.add_parser("prune", help="remove low-relevance or old items; prints the plan unless --apply")
+    mp = mta.add_parser(
+        "prune", help="remove low-relevance, old, or orphaned items and retired history; prints the plan unless --apply"
+    )
     mp.add_argument("--min-relevance", type=float, help="remove items whose relevance is below this")
     mp.add_argument("--older-than", type=_time("older_than"), help=f"remove items last touched before this ({_ISO})")
     mp.add_argument("--type", action="append", help="only consider entities of this type (repeatable)")
     mp.add_argument("--relation-type", action="append", help="only consider relations of this type (repeatable)")
+    mp.add_argument("--orphaned", action="store_true", help="remove only entities nothing references")
+    mp.add_argument(
+        "--retired-before", type=_time("retired_before"), help=f"remove relation versions retired before this ({_ISO})"
+    )
     mp.add_argument(
         "--include-certified", action="store_true", help="also remove certified relations and the entities they connect"
     )

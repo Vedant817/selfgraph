@@ -18,6 +18,7 @@ import type {
   RenameTypeResult,
 } from "../models.js";
 import * as ops from "../ops.js";
+import type { EdgeRow } from "../protocols.js";
 import { DefaultResolver, duplicateEntities } from "../resolution.js";
 import { canonicalEntityType, canonicalRelationType, relationIndex } from "../schema.js";
 import {
@@ -44,6 +45,8 @@ export interface PruneOptions {
   older_than?: DateTimeInput | null;
   types?: readonly string[] | null;
   relation_types?: readonly string[] | null;
+  orphaned?: boolean;
+  retired_before?: DateTimeInput | null;
   include_certified?: boolean;
   dry_run?: boolean;
 }
@@ -71,6 +74,8 @@ const PRUNE_KEYS = keysOf<PruneOptions>({
   older_than: true,
   types: true,
   relation_types: true,
+  orphaned: true,
+  retired_before: true,
   include_certified: true,
   dry_run: true,
 });
@@ -173,12 +178,12 @@ export class Maintenance extends Resource {
   }
 
   /**
-   * Remove entities and current relations that are below a relevance or older than a time.
+   * Remove entities and current relations that are below a relevance, older than a time, or orphaned.
    *
-   * Every given criterion must hold. An item never scored by decay has no relevance and never matches min_relevance. types narrows the entities to these entity types and relation_types the relations to these relation types; neither is a criterion on its own. Given only one of them, the other kind is not matched directly, so types alone removes no relation except those of a removed entity, and relation_types alone removes no entity. Removal goes through the normal deletes, so a removed entity takes its relations, evidence, preferences, and decisions with it; those cascaded relations are listed too. Only current relations are matched: a relation a contradiction invalidated stays as history unless its entity is removed, which deletes every version. Removal runs in batches of up to 1000 ids per transaction. A certified relation, and each entity it connects, is kept and listed in certified unless include_certified is set. merge_ids lists the live merge records a removed entity takes with it, whose unmerge is then lost.
+   * Every given criterion among min_relevance, older_than, and orphaned must hold. orphaned matches entities that no current relation, current preference, decision, live merge record, or evidence record references, and no relation directly. retired_before also compacts history on its own: a relation a contradiction retired before that time is deleted with every version, and every other relation loses each older version whose successor was written before it, keeping its newest version. An item never scored by decay has no relevance and never matches min_relevance. types narrows the entities to these entity types and relation_types the relations to these relation types; neither is a criterion on its own. Given only one of them, the other kind is not matched directly, so types alone removes no relation except those of a removed entity, and relation_types alone removes no entity. Removal goes through the normal deletes, so a removed entity takes its relations, evidence, preferences, and decisions with it; those cascaded relations, current or retired, are listed too. Without retired_before only current relations are matched: a relation a contradiction invalidated stays as history unless its entity is removed. Removal runs in batches of up to 1000 ids per transaction. A certified relation, and each entity it connects, is kept and listed in certified unless include_certified is set. merge_ids lists the live merge records a removed entity takes with it, whose unmerge is then lost.
    *
-   * @param options (PruneOptions): min_relevance, older_than (at most one minute ahead), types (entity types, ignoring letter case; with a schema, an alias matches its type), relation_types, include_certified (false by default), and dry_run (true by default).
-   * @return (PruneResult): the entity and relation ids removed, or that would be, the certified relations kept, the merge records lost, and delete counts (no deleted block on a dry run); with min_relevance and nothing scored yet, a note says to run decay first.
+   * @param options (PruneOptions): min_relevance, older_than (at most one minute ahead), types (entity types, ignoring letter case; with a schema, an alias matches its type), relation_types, orphaned, retired_before (at most one minute ahead), include_certified (false by default), and dry_run (true by default).
+   * @return (PruneResult): the entity and relation ids removed, or that would be, the certified relations kept, how many versions each trimmed relation loses, the merge records lost, and delete counts (no deleted block on a dry run); with min_relevance and nothing scored yet, a note says to run decay first.
    */
   async prune(options: PruneOptions = {}): Promise<PruneResult> {
     checkOptions("maintenance.prune", options, PRUNE_KEYS);
@@ -186,16 +191,23 @@ export class Maintenance extends Resource {
     if (minRelevance !== null) m.requireNumber("min_relevance", minRelevance, false, 1);
     const olderThan = parseTime(options.older_than, "older_than");
     if (olderThan !== null) requireNotFuture("older_than", olderThan, "prune removes items older than");
+    const before = parseTime(options.retired_before, "retired_before");
+    if (before !== null) requireNotFuture("retired_before", before, "prune removes versions retired before");
     const types = options.types ?? null;
     const relTypes = options.relation_types ?? null;
     if (types !== null) requireList("types", types);
     if (relTypes !== null) requireList("relation_types", relTypes);
+    const orphaned = options.orphaned ?? false;
+    requireBool("orphaned", orphaned);
     const includeCertified = options.include_certified ?? false;
     requireBool("include_certified", includeCertified);
     const dryRun = options.dry_run ?? true;
     requireBool("dry_run", dryRun);
-    if (minRelevance === null && olderThan === null) {
-      throw new ValidationError("prune needs min_relevance or older_than; types and relation_types only narrow them");
+    const current = minRelevance !== null || olderThan !== null || orphaned;
+    if (!current && before === null) {
+      throw new ValidationError(
+        "prune needs min_relevance, older_than, orphaned, or retired_before; types and relation_types only narrow them",
+      );
     }
     const narrowed = types !== null || relTypes !== null;
     await this.graph.ensureReady();
@@ -211,42 +223,58 @@ export class Maintenance extends Resource {
       kind: string,
       allowed: Set<string> | null,
     ): boolean => {
-      if (allowed !== null && !allowed.has(kind)) return false;
+      if (!current || (allowed !== null && !allowed.has(kind))) return false;
       if (minRelevance !== null && (relevance === null || relevance >= minRelevance)) return false;
       return olderThan === null || m.latest(stamps).getTime() < olderThan.getTime();
     };
 
-    const [relations, entities, merges, ns] = await this.graph.read(
-      async (store, ns) =>
-        [
-          await m.scanRelations(store, ns),
-          await m.scanEntities(store, ns),
-          await m.scanLiveMerges(store, ns),
-          ns,
-        ] as const,
-    );
+    const [relations, entities, merges, used, scanned, ns] = await this.graph.read(async (store, ns) => {
+      const relations = await m.scanRelations(store, ns);
+      return [
+        relations,
+        await m.scanEntities(store, ns),
+        await m.scanLiveMerges(store, ns),
+        orphaned ? await m.referencedEntities(store, ns, relations) : new Set<string>(),
+        before === null ? new Map<string, EdgeRow[]>() : await m.scanHistory(store, ns),
+        ns,
+      ] as const;
+    });
     const entityMatches = (e: Entity) =>
       matches(e.relevance, [e.created_at, e.updated_at], typeKey(e.type), entityTypes);
-    const relationMatches = (r: Relation) => matches(r.relevance, [r.created_at, r.event_time], r.type, relationTypes);
-    const hit = new Set(entities.filter(entityMatches).map((e) => e.id));
+    const relationMatches = (r: Relation) =>
+      !orphaned && matches(r.relevance, [r.created_at, r.event_time], r.type, relationTypes);
+    const hit = new Set(entities.filter((e) => !used.has(e.id) && entityMatches(e)).map((e) => e.id));
     const hitRels = new Set(relations.filter(relationMatches).map((r) => r.id));
     const certifiedRels = includeCertified ? [] : relations.filter((r) => r.certified_at !== null);
     const kept = new Set(certifiedRels.map((r) => r.id));
     const held = new Set(certifiedRels.flatMap((r) => [r.from_entity, r.to_entity]));
     const doomed = [...hit].filter((eid) => !held.has(eid)).sort(comparePy);
     const gone = new Set(doomed);
-    const cascaded = new Set(
-      relations.filter((r) => gone.has(r.from_entity) || gone.has(r.to_entity)).map((r) => r.id),
-    );
+    const cascaded = await this.graph.read((store, n) => m.relationsTouching(store, n, doomed));
     const direct = relations
       .filter((r) => hitRels.has(r.id) && !cascaded.has(r.id) && !kept.has(r.id))
       .map((r) => r.id)
       .sort(comparePy);
-    const relationIds = [...cascaded, ...direct].sort(comparePy);
-    const certified = certifiedRels
-      .filter((r) => hitRels.has(r.id) || hit.has(r.from_entity) || hit.has(r.to_entity))
-      .map((r) => r.id)
-      .sort(comparePy);
+    const skip = new Set([...cascaded, ...direct]);
+    const history = new Map(
+      [...scanned].filter(
+        ([rid, [e]]) =>
+          !skip.has(rid) &&
+          !gone.has(e!.from_id) &&
+          !gone.has(e!.to_id) &&
+          (relationTypes === null || relationTypes.has(e!.type)),
+      ),
+    );
+    const [whole, keptHistory, trimmed]: [string[], string[], Map<string, EdgeRow[]>] =
+      before === null ? [[], [], new Map()] : m.planHistory(history, before, includeCertified);
+    const relationIds = [...new Set([...cascaded, ...direct, ...whole])].sort(comparePy);
+    const certified = [
+      ...certifiedRels
+        .filter((r) => hitRels.has(r.id) || hit.has(r.from_entity) || hit.has(r.to_entity))
+        .map((r) => r.id),
+      ...keptHistory,
+    ].sort(comparePy);
+    const compacted = [...new Set([...whole, ...keptHistory, ...trimmed.keys()])].sort(comparePy);
     const note =
       minRelevance !== null && [...entities, ...relations].every((item) => item.relevance === null) ? UNSCORED : null;
     const plan = {
@@ -257,6 +285,9 @@ export class Maintenance extends Resource {
       merge_ids: merges
         .filter((row) => gone.has(row.survivor_id as string) || gone.has(row.absorbed_id as string))
         .map((row) => row.id as string),
+      retired_versions: Object.fromEntries(
+        [...trimmed].map(([rid, edges]) => [rid, history.get(rid)!.length - edges.length]),
+      ),
     };
     if (dryRun) return { ...plan, note };
     const deleted = { ...ops.NO_DELETES, warnings: [] };
@@ -266,7 +297,7 @@ export class Maintenance extends Resource {
     const keptNow = new Set(certified);
     for (const batch of ops.batches(doomed)) {
       const done = await this.graph.write((tx, n) =>
-        m.pruneEntities(tx, n, batch, entityMatches, includeCertified, this.graph.caps()),
+        m.pruneEntities(tx, n, batch, entityMatches, includeCertified, this.graph.caps(), orphaned),
       );
       ops.addCounts(deleted, done.counts);
       removed.push(...done.entity_ids);
@@ -282,12 +313,23 @@ export class Maintenance extends Resource {
       for (const rid of done.relation_ids) taken.add(rid);
       for (const rid of done.certified) keptNow.add(rid);
     }
+    const retired = new Map<string, number>();
+    for (const batch of ops.batches(compacted)) {
+      const [done, lost] = await this.graph.write((tx, n) =>
+        m.compactHistory(tx, n, batch, before!, includeCertified, this.graph.caps()),
+      );
+      ops.addCounts(deleted, done.counts);
+      for (const rid of done.relation_ids) taken.add(rid);
+      for (const rid of done.certified) keptNow.add(rid);
+      for (const [rid, n] of lost) retired.set(rid, n);
+    }
     const result = {
       dry_run: dryRun,
       entity_ids: removed.sort(comparePy),
       relation_ids: [...taken].sort(comparePy),
       certified: [...keptNow].sort(comparePy),
       merge_ids: [...merged].sort(comparePy),
+      retired_versions: Object.fromEntries([...retired].sort(([a], [b]) => comparePy(a, b))),
     };
     log(
       `pruned ${result.entity_ids.length} entities and ${result.relation_ids.length} relations in namespace '${ns}'`,
