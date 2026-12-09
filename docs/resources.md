@@ -147,9 +147,11 @@ are the steps that still follow the runtime's Unicode data. Relation types and t
 retrieval tokens use the same tables.
 
 **Organization names.** For organization-like types, the name also drops a
-leading `The` and trailing suffixes until one word is left. Other words, such as
-`Labs`, stay (`company:acme-labs`). Other types keep every word
-(`work:the-trial`).
+leading `The` and trailing suffixes until one word is left. A suffix that ends
+the name spelled with a dot after each letter (`S.A.`, `A.G.`, `L.L.C.`) is
+dropped like `SA`, `AG`, and `LLC`. Dotted letters elsewhere stay separate words
+(`A.G. Edwards` is `company:a-g-edwards`), and so do other words, such as `Labs`
+or `U.S.` (`company:acme-labs`, `company:u-s-steel`). Other types keep every word (`work:the-trial`).
 
 | | Values (any case) |
 |---|---|
@@ -158,6 +160,13 @@ leading `The` and trailing suffixes until one word is left. Other words, such as
 
 So `Acme Group` and `Acme Holdings` both become `company:acme` and merge. Pass an
 explicit `id` to keep them apart.
+
+A graph written before dotted suffixes were dropped holds `Repsol S.A.` under
+`company:repsol-s-a`, and keeps that id. `entities.get(entity_id("Company", "Repsol S.A."))`
+now looks for `company:repsol` and finds nothing, while an insert of the same
+name still lands on the old entity by name in every mode but `exact`. To join it
+with `company:repsol`, use `entities.merge("company:repsol", "company:repsol-s-a")`,
+or reinsert the sources into a fresh namespace.
 
 **Explicit ids.** An explicit entity id is canonicalized wherever one is
 accepted. It is split at the first colon, and each part is stripped and has

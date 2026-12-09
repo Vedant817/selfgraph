@@ -299,7 +299,7 @@ would merge one into the other.
 |----------|------|--------------|
 | `external_id` | They share an external id. | 1.0 |
 | `alias` | A name or alias of one equals a name or alias of the other, ignoring case. | 0.95 |
-| `similarity` | Same type, the name similarity reaches `threshold`, and `distinct_names` keeps them together. | the similarity |
+| `similarity` | Same type, the similarity of a name or alias of one and a name or alias of the other reaches `threshold`, and `distinct_names` keeps that pair together. | the similarity |
 
 - Only entities whose types may merge pair: the same type ignoring case, or
   types related through the schema's `parent` or aliases, as in resolution.
@@ -312,8 +312,8 @@ would merge one into the other.
   ignoring case; with a schema, an alias matches its type.
 - `threshold` is in `(0, 1]` and applies only to `similarity`. `limit` is the
   most groups to return, at least 1. `limit` does not reduce the work.
-- `max_comparisons` is the most same-type pairs the similarity pass may
-  compare, at least 1, or `None` (the default) for no bound. When the pass
+- `max_comparisons` is the most same-type name and alias pairs the similarity
+  pass may compare, at least 1, or `None` (the default) for no bound. When the pass
   would compare more, the call fails with
   [`scan_too_large`](errors.md#scan_too_large) before it compares any pair.
   The error names the pair count and the largest type.

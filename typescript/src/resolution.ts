@@ -147,8 +147,8 @@ export function jaroWinkler(a: string, b: string): number {
  * @return (number): the overlap in [0, 1], 0 when either side has no tokens.
  */
 export function tokenJaccard(a: string, b: string): number {
-  const ta = nameTokens(ids.spellSymbols(a));
-  const tb = nameTokens(ids.spellSymbols(b));
+  const ta = surfaceOf(a).words;
+  const tb = surfaceOf(b).words;
   if (!ta.size || !tb.size) return 0;
   let shared = 0;
   for (const t of ta) if (tb.has(t)) shared++;
@@ -165,7 +165,60 @@ const folded = (s: string): string => fold(pyStrip(s));
  * @return (number): the similarity in [0, 1].
  */
 export function nameSimilarity(a: string, b: string): number {
-  return Math.max(jaroWinkler(folded(a), folded(b)), tokenJaccard(a, b));
+  return scored(surfaceOf(a), surfaceOf(b), 0);
+}
+
+interface Surface {
+  folded: string;
+  length: number;
+  counts: Map<string, number>;
+  held: Set<string>;
+  words: Set<string>;
+}
+
+const surfaceCache = new Map<string, Surface>();
+
+/**
+ * The folded form, character counts, and content tokens of a name, cached since similarity compares each often.
+ *
+ * @param name (string): the name or alias.
+ * @return (Surface): the stripped folded form, its length in code points, the count of each of its code points, each code point with its occurrence number, and the casefolded content tokens with + and # spelled out as words.
+ */
+function surfaceOf(name: string): Surface {
+  let hit = surfaceCache.get(name);
+  if (hit === undefined) {
+    const form = folded(name);
+    const counts = new Map<string, number>();
+    const held = new Set<string>();
+    for (const char of form) {
+      const nth = (counts.get(char) ?? 0) + 1;
+      counts.set(char, nth);
+      held.add(`${char}\u0000${nth}`);
+    }
+    hit = { folded: form, length: held.size, counts, held, words: nameTokens(ids.spellSymbols(name)) };
+    if (surfaceCache.size >= FORMS_CACHE_LIMIT) surfaceCache.clear();
+    surfaceCache.set(name, hit);
+  }
+  return hit;
+}
+
+/**
+ * Score two names as nameSimilarity does, skipping Jaro-Winkler when too few characters are shared to reach floor.
+ *
+ * @param a (Surface): the first name's surface (see surfaceOf).
+ * @param b (Surface): the second name's surface.
+ * @param floor (number): the similarity that matters; a pair that cannot reach it may score lower than its similarity.
+ * @return (number): the similarity, exact whenever it reaches the floor.
+ */
+function scored(a: Surface, b: Surface, floor: number): number {
+  let shared = 0;
+  for (const t of a.words) if (b.words.has(t)) shared++;
+  const jaccard = a.words.size && b.words.size ? shared / (a.words.size + b.words.size - shared) : 0;
+  const need = a.folded === b.folded ? 0 : overlapNeeded(a.length, b.length, floor);
+  if (need === null) return jaccard;
+  let common = 0;
+  for (const h of a.held) if (b.held.has(h)) common++;
+  return common < need ? jaccard : Math.max(jaroWinkler(a.folded, b.folded), jaccard);
 }
 
 const NUMBERS = new RegExp(`[${DECIMAL_CLASS}]+[${LETTER_CLASS}]*`, "gu");
@@ -350,6 +403,7 @@ export class DefaultResolver implements EntityResolver {
     const ctype = ops.cleanText(candidate.type);
     const ckey = ops.entityTypeKey(ctype);
     const forms = formsOf(candidate.name, candidate.aliases);
+    const names = [candidate.name, ...candidate.aliases];
     let derived: string | undefined;
     const cid = (): string => {
       derived ??= candidateId(candidate);
@@ -371,8 +425,8 @@ export class DefaultResolver implements EntityResolver {
         return [1, "external_id"];
       }
       if (overlaps(forms, formsOf(ent.name, ent.aliases))) return [ALIAS_CONFIDENCE, "alias"];
-      if (this.fuzzy && ekey === ckey && !distinctNames(candidate.name, ent.name, this.threshold)) {
-        const similarity = nameSimilarity(candidate.name, ent.name);
+      if (this.fuzzy && ekey === ckey) {
+        const similarity = this.similarity(names, [ent.name, ...ent.aliases]);
         if (similarity >= this.threshold) return [similarity, "similarity"];
       }
       return null;
@@ -380,25 +434,54 @@ export class DefaultResolver implements EntityResolver {
   }
 
   /**
+   * Score the closest pair of surface forms that no distinguishing token keeps apart.
+   *
+   * @param names (readonly string[]): the candidate's name and aliases.
+   * @param others (readonly string[]): the existing entity's name and aliases.
+   * @return (number): the highest similarity of a pair that may merge, 0 when none may.
+   */
+  private similarity(names: readonly string[], others: readonly string[]): number {
+    const theirs = others.map((b) => [b, surfaceOf(b)] as const);
+    let best = 0;
+    for (const a of names) {
+      const mine = surfaceOf(a);
+      for (const [b, form] of theirs) {
+        const sim = scored(mine, form, this.threshold);
+        if (sim > best && sim >= this.threshold && !distinctNames(a, b, this.threshold)) best = sim;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Score every entity a signal ties to the candidate: highest confidence first, ties to the smallest id.
+   *
+   * @param candidate (ParsedEntityInput): the candidate entity.
+   * @param existing (readonly Entity[]): the type-compatible entities it may merge into.
+   * @return (Array<[number, string, string]>): the confidence, id, and reason of each match.
+   */
+  matches(candidate: ParsedEntityInput, existing: readonly Entity[]): Array<[number, string, string]> {
+    const score = this.scorer(candidate);
+    const found: Array<[number, string, string]> = [];
+    for (const ent of existing) {
+      const scored = score(ent);
+      if (scored !== null) found.push([scored[0], ent.id, scored[1]]);
+    }
+    return found.sort((a, b) => b[0] - a[0] || comparePy(a[1], b[1]));
+  }
+
+  /**
    * Pick the merge target: highest confidence, ties to the lexicographically smallest id.
    *
-   * Signal 3 (alias) matches any candidate surface form (name or alias) against any target surface form, so a candidate alias equal to two entities' names or aliases ties at the alias confidence and the smallest id wins.
+   * Signal 3 (alias) matches any candidate surface form (name or alias) against any target surface form, so a candidate alias equal to two entities' names or aliases ties at the alias confidence and the smallest id wins. A fuzzy similarity compares every surface form of both sides too.
    *
    * @param candidate (ParsedEntityInput): the candidate entity.
    * @param existing (readonly Entity[]): the type-compatible entities it may merge into.
    * @return (ResolutionDecision): the decision, with target_id null when nothing matches.
    */
   decide(candidate: ParsedEntityInput, existing: readonly Entity[]): ResolutionDecision {
-    let best: [number, string, string] | null = null;
-    const score = this.scorer(candidate);
-    for (const ent of existing) {
-      const scored = score(ent);
-      if (scored === null) continue;
-      if (best === null || scored[0] > best[0] || (scored[0] === best[0] && comparePy(ent.id, best[1]) < 0)) {
-        best = [scored[0], ent.id, scored[1]];
-      }
-    }
-    return best === null ? noMatch() : { target_id: best[1], confidence: best[0], reason: best[2] };
+    const best = this.matches(candidate, existing)[0];
+    return best === undefined ? noMatch() : { target_id: best[1], confidence: best[0], reason: best[2] };
   }
 }
 
@@ -524,7 +607,7 @@ function root(parent: Map<string, string>, eid: string): string {
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
- * @param args ({ type, limit, schema, max_comparisons }): only entities whose type may merge with this cleaned type (null for every type), the most groups to return, the active schema for type compatibility, the most same-type pairs the similarity pass may compare (null for no bound), and a signal that stops the scoring at the next yield (null for none).
+ * @param args ({ type, limit, schema, max_comparisons }): only entities whose type may merge with this cleaned type (null for every type), the most groups to return, the active schema for type compatibility, the most same-type name and alias pairs the similarity pass may compare (null for no bound), and a signal that stops the scoring at the next yield (null for none).
  * @return (DuplicateEntityGroup[]): the groups, highest confidence first, then by id.
  */
 export async function duplicateEntities(
@@ -556,11 +639,15 @@ export async function duplicateEntities(
   }
   if (args.max_comparisons !== null) {
     const typed = [...buckets].filter(([key]) => key.startsWith("type:")).map(([, bucket]) => bucket);
-    const pairs = typed.reduce((sum, bucket) => sum + (bucket.length * (bucket.length - 1)) / 2, 0);
+    const pairs = typed.reduce((sum, bucket) => {
+      const names = bucket.map((ent) => 1 + ent.aliases.length);
+      const total = names.reduce((a, n) => a + n, 0);
+      return sum + (total * total - names.reduce((a, n) => a + n * n, 0)) / 2;
+    }, 0);
     if (pairs > args.max_comparisons) {
       const largest = typed.reduce((most, bucket) => (bucket.length > most.length ? bucket : most));
       throw new ValidationError(
-        `duplicate_entities would compare ${pairs} same-type entity pairs, more than max_comparisons ` +
+        `duplicate_entities would compare ${pairs} same-type name and alias pairs, more than max_comparisons ` +
           `${args.max_comparisons}; the largest type ${pyRepr(largest[0]!.type)} has ${largest.length} entities`,
         { code: "scan_too_large", field: "max_comparisons" },
       );
@@ -800,6 +887,8 @@ export interface Resolution {
   entity_via?: Map<string, Set<string>>;
   /** Each dropped rewrite with the evidence its relation stated, which saveMerges completes with the insert's source evidence. */
   held?: Array<[MergeRewrite, ParsedRelationInput["evidence"]]>;
+  /** Each fuzzy candidate, its target, another entity it also matched, and that match's confidence and reason, for mergeBridges. */
+  bridges?: Array<[string, string, string, number, string]>;
 }
 
 const statementKey = (rel: ParsedRelationInput): string =>
@@ -1039,18 +1128,6 @@ function shortlistFloor(resolver: EntityResolver): number | null {
   return null;
 }
 
-/**
- * Count each code point of a folded name.
- *
- * @param name (string): the name.
- * @return (Map<string, number>): each code point and how often it occurs.
- */
-function charCounts(name: string): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const char of folded(name)) counts.set(char, (counts.get(char) ?? 0) + 1);
-  return counts;
-}
-
 const add = <K, V>(map: Map<K, Set<V>>, key: K, value: V): void => {
   const held = map.get(key);
   if (held === undefined) map.set(key, new Set([value]));
@@ -1069,7 +1146,7 @@ export class Offers {
   private readonly byWord = new Map<string, Set<string>>();
   private readonly byChar = new Map<string, Set<string>>();
   private readonly lengths = new Map<string, Set<number>>();
-  private readonly counts = new Map<string, Map<string, number>>();
+  private readonly counts = new Map<string, [string, Map<string, number>]>();
 
   /**
    * Index the stored and batch entities a candidate may merge into, by type, match key, word, and character.
@@ -1086,25 +1163,29 @@ export class Offers {
    */
   add(ent: Entity, pooled = false): void {
     for (const match of matchKeys(ent.name, ent.aliases, ent.external_ids)) add(this.byKey, match, ent.id);
-    if (this.entities.has(ent.id)) return;
-    const tkey = this.key(ent.type);
-    this.entities.set(ent.id, ent);
-    this.types.set(ent.id, tkey);
-    this.order.set(ent.id, this.order.size);
-    if (pooled) this.pooled.add(ent.id);
-    add(this.byType, tkey, ent.id);
-    for (const word of nameTokens(ids.spellSymbols(ent.name))) add(this.byWord, `${tkey}\u0000${word}`, ent.id);
-    const counts = charCounts(ent.name);
-    this.counts.set(ent.id, counts);
-    const length = [...counts.values()].reduce((a, b) => a + b, 0);
-    add(this.lengths, tkey, length);
-    for (const [char, n] of counts.size ? counts : new Map([["", 1]])) {
-      for (let nth = 1; nth <= n; nth++) add(this.byChar, charKey(tkey, length, char, nth), ent.id);
+    if (!this.entities.has(ent.id)) {
+      this.entities.set(ent.id, ent);
+      this.types.set(ent.id, this.key(ent.type));
+      this.order.set(ent.id, this.order.size);
+      if (pooled) this.pooled.add(ent.id);
+      add(this.byType, this.types.get(ent.id)!, ent.id);
+    }
+    const tkey = this.types.get(ent.id)!;
+    for (const surface of [ent.name, ...ent.aliases]) {
+      const at = `${ent.id}\u0000${surface}`;
+      if (this.counts.has(at)) continue;
+      const { counts, length, words } = surfaceOf(surface);
+      for (const word of words) add(this.byWord, `${tkey}\u0000${word}`, ent.id);
+      this.counts.set(at, [ent.id, counts]);
+      add(this.lengths, tkey, length);
+      for (const [char, n] of counts.size ? counts : new Map([["", 1]])) {
+        for (let nth = 1; nth <= n; nth++) add(this.byChar, charKey(tkey, length, char, nth), at);
+      }
     }
   }
 
   /**
-   * The entities of one type whose name similarity to a name can reach the floor. Token Jaccard needs a shared word, and Jaro-Winkler needs enough shared characters (see overlapNeeded), so an entity with neither is left out.
+   * The entities of one type whose name or an alias can reach the floor in similarity to a name. Token Jaccard needs a shared word, and Jaro-Winkler needs enough shared characters (see overlapNeeded), so an entity with neither is left out.
    *
    * @param name (string): the candidate's name.
    * @param tkey (string): the type key.
@@ -1115,13 +1196,12 @@ export class Offers {
     if (floor > 1) return new Set();
     if (floor <= 0) return new Set(this.byType.get(tkey));
     const out = new Set<string>();
-    for (const word of nameTokens(ids.spellSymbols(name))) {
+    const { counts, length, words } = surfaceOf(name);
+    for (const word of words) {
       for (const eid of this.byWord.get(`${tkey}\u0000${word}`) ?? []) out.add(eid);
     }
-    const counts = charCounts(name);
-    const length = [...counts.values()].reduce((a, b) => a + b, 0);
     if (!length) {
-      for (const eid of this.byChar.get(charKey(tkey, 0, "", 1)) ?? []) out.add(eid);
+      for (const at of this.byChar.get(charKey(tkey, 0, "", 1)) ?? []) out.add(this.counts.get(at)![0]);
       return out;
     }
     const held = [...counts].flatMap(([char, n]) => Array.from({ length: n }, (_, i) => [char, i + 1] as const));
@@ -1134,10 +1214,10 @@ export class Offers {
         .slice(0, length - need + 1);
       const seen = new Set<string>();
       for (const posting of postings) {
-        for (const eid of posting) {
-          if (seen.has(eid)) continue;
-          seen.add(eid);
-          const theirs = this.counts.get(eid)!;
+        for (const at of posting) {
+          if (seen.has(at)) continue;
+          seen.add(at);
+          const [eid, theirs] = this.counts.get(at)!;
           let shared = 0;
           for (const [char, n] of counts) shared += Math.min(n, theirs.get(char) ?? 0);
           if (shared >= need) out.add(eid);
@@ -1171,7 +1251,9 @@ export class Offers {
     if (floor === null) {
       for (const tkey of compatible) for (const eid of this.byType.get(tkey) ?? []) found.add(eid);
     } else {
-      for (const eid of this.similar(ent.name, this.key(ent.type), floor)) found.add(eid);
+      for (const name of [ent.name, ...ent.aliases]) {
+        for (const eid of this.similar(name, this.key(ent.type), floor)) found.add(eid);
+      }
     }
     const eligible = (eid: string): boolean => {
       const e = this.entities.get(eid)!;
@@ -1278,6 +1360,8 @@ export async function planResolution(
   const floor = shortlistFloor(resolver);
 
   const within = resolver.within_batch ?? true;
+  const linking = resolver instanceof DefaultResolver && resolver.fuzzy;
+  const bridges: Array<[string, string, string, number, string]> = [];
   const batch = new Map<string, Entity>();
   const mapping = new Map<string, string>();
   const merges = new Map<string, PendingMerge>();
@@ -1353,6 +1437,13 @@ export async function planResolution(
         { code: "invalid_resolver_decision" },
       );
     }
+    if (linking) {
+      for (const [confidence, other, reason] of resolver.matches(ent, existing)) {
+        if (other !== target.id && key(offers.entities.get(other)!.type) === key(target.type)) {
+          bridges.push([eid, target.id, other, confidence, reason]);
+        }
+      }
+    }
     mapping.set(eid, target.id);
     const merge: PendingMerge = {
       absorbed_id: eid,
@@ -1387,6 +1478,7 @@ export async function planResolution(
     via,
     entity_via: entityVia,
     held,
+    bridges,
   };
 }
 
@@ -1415,6 +1507,7 @@ export function trimResolution(resolution: Resolution, kept: ParsedExtraction): 
   const warnings = resolution.warnings.filter((w) =>
     [...entities].some((eid) => w.message.includes(`join ${eid} to itself`)),
   );
+  const candidates = new Set(merges.map((merge) => merge.absorbed_id));
   return {
     facts: kept,
     merges,
@@ -1422,6 +1515,7 @@ export function trimResolution(resolution: Resolution, kept: ParsedExtraction): 
     via: resolution.via,
     entity_via: resolution.entity_via,
     held: resolution.held,
+    bridges: (resolution.bridges ?? []).filter(([candidate]) => candidates.has(candidate)),
   };
 }
 
@@ -1436,6 +1530,7 @@ export function trimResolution(resolution: Resolution, kept: ParsedExtraction): 
  * @param warnings (InsertWarning[]): receives one merge_self_loop warning per dropped relation.
  * @param via (Map<string, Set<string>>): receives each written relation's statements (see statementsOf).
  * @param held (Array<[MergeRewrite, ParsedRelationInput["evidence"]]>): receives each dropped rewrite with the evidence its relation stated, which saveMerges completes with the insert's source evidence.
+ * @param survivorWins (boolean): a moved relation keeps the properties the target's current relation already has.
  * @return (ParsedExtraction): the facts with rewritten relations, preferences, and decisions.
  */
 async function rewriteRefs(
@@ -1447,6 +1542,7 @@ async function rewriteRefs(
   warnings: InsertWarning[],
   via: Map<string, Set<string>>,
   held: Array<[MergeRewrite, ParsedRelationInput["evidence"]]>,
+  survivorWins = false,
 ): Promise<ParsedExtraction> {
   const m = <T extends string | null>(eid: T): T => (eid === null ? eid : ((mapping.get(eid) ?? eid) as T));
   const note = (rewrite: MergeRewrite, refs: Set<string>): void => {
@@ -1468,9 +1564,11 @@ async function rewriteRefs(
       relations.push(rel);
       continue;
     }
-    const next = { ...rel, from_entity: m(rel.from_entity), to_entity: m(rel.to_entity) };
+    let next = { ...rel, from_entity: m(rel.from_entity), to_entity: m(rel.to_entity) };
     const oldId = ridOf(rel);
     const newId = ridOf(next);
+    const current = survivorWins ? await ops.getRelationCurrent(runner, ns, newId) : null;
+    if (current !== null) next = { ...next, properties: { ...next.properties, ...current.properties } };
     const refs = new Set([rel.from_entity, rel.to_entity]);
     relRefs.set(oldId, refs);
     const existed = keptRids.has(newId) || (await ops.relationExists(runner, ns, newId));
@@ -1838,13 +1936,15 @@ const pick = <T, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> =>
   Object.fromEntries(keys.map((k) => [k, obj[k]])) as Pick<T, K>;
 
 /**
- * Merge one stored entity into another as a resolver merge would, with reason manual, so unmerge reverses it.
+ * Merge one stored entity into another as a resolver merge would, so unmerge reverses it.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param survivorId (string): the entity that keeps its id, name, type, and values.
  * @param absorbedId (string): the entity folded into it.
  * @param schema (ParsedSchema | null): the active schema, for type compatibility.
+ * @param decision ([number, string]): the confidence and reason the merge record keeps.
+ * @param sourceId (string | null): the insert that made the merge, which its record and warnings name.
  * @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
  */
 export async function mergeEntities(
@@ -1853,6 +1953,8 @@ export async function mergeEntities(
   survivorId: string,
   absorbedId: string,
   schema: ParsedSchema | null,
+  decision: [number, string] = [1.0, "manual"],
+  sourceId: string | null = null,
 ): Promise<InsertResult> {
   const pair = [ids.canonicalEntityId(survivorId), ids.canonicalEntityId(absorbedId)] as const;
   [survivorId, absorbedId] = pair;
@@ -1983,7 +2085,7 @@ export async function mergeEntities(
     absorbed_id: absorbedId,
     survivor_id: survivorId,
     candidate,
-    decision: { confidence: 1.0, reason: "manual" },
+    decision: { confidence: decision[0], reason: decision[1] },
     added_aliases: [],
     added_external_ids: [],
     added_properties: [],
@@ -2002,6 +2104,7 @@ export async function mergeEntities(
     resolution.warnings,
     resolution.via!,
     held,
+    true,
   );
   for (const [rw] of held) {
     const rid = ridOf(parseOrThrow(RelationInput, rw.original, "relation"));
@@ -2035,7 +2138,7 @@ export async function mergeEntities(
       }),
     );
   }
-  const merges = await saveMerges(runner, ns, resolution, null, null, [], at);
+  const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
   return {
     source_id: null,
     source_version: null,
@@ -2044,11 +2147,82 @@ export async function mergeEntities(
     relations: ops.uniqueById(relations),
     preferences: ops.uniqueById(preferences),
     decisions,
-    warnings: [...mergeWarnings(merges), ...resolution.warnings],
+    warnings: [...mergeWarnings(merges), ...resolution.warnings.map((w) => ({ ...w, source_id: sourceId }))],
     merges,
     tiers: {},
     source_diff: null,
   };
+}
+
+/**
+ * Merge the entities a fuzzy candidate also matched into its target, so clusters do not depend on insert order. Each bridge merges the group of the other match into the group of the target as it is joined. A pair whose groups' external ids clash, or whose absorbed group has a certified relation, stays apart.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param bridges (ReadonlyArray<[string, string, string, number, string]>): each candidate, its target, another entity it matched, and that match's confidence and reason.
+ * @param schema (ParsedSchema | null): the active schema, for type compatibility.
+ * @param sourceId (string | null): the inserted source, if any.
+ * @return (InsertResult[]): one result per merge made.
+ */
+export async function mergeBridges(
+  runner: Runner,
+  ns: string,
+  bridges: ReadonlyArray<[string, string, string, number, string]>,
+  schema: ParsedSchema | null,
+  sourceId: string | null,
+): Promise<InsertResult[]> {
+  const parent = new Map<string, string>();
+  const results: InsertResult[] = [];
+  for (const [, target, other, confidence, reason] of bridges) {
+    const survivor = root(parent, target);
+    const absorbed = root(parent, other);
+    if (survivor === absorbed) continue;
+    const found = await ops.nodesById(runner, ns, L_ENTITY, [survivor, absorbed]);
+    if (
+      found.size < 2 ||
+      externalIdClash(decodeEntity(found.get(absorbed)!).external_ids, decodeEntity(found.get(survivor)!).external_ids)
+    ) {
+      continue;
+    }
+    try {
+      results.push(await mergeEntities(runner, ns, survivor, absorbed, schema, [confidence, reason], sourceId));
+    } catch (err) {
+      if (!(err instanceof ValidationError) || err.code !== "relation_certified") throw err;
+      continue;
+    }
+    parent.set(absorbed, survivor);
+  }
+  return results;
+}
+
+/**
+ * Fold the merges mergeBridges made into an insert's result, dropping what they moved off each absorbed entity.
+ *
+ * @param result (InsertResult): the insert's result.
+ * @param bridged (readonly InsertResult[]): what mergeBridges returned.
+ * @return (InsertResult): the result with each merge's survivor, moved objects, record, and warnings.
+ */
+export function foldBridges(result: InsertResult, bridged: readonly InsertResult[]): InsertResult {
+  let out = result;
+  for (const res of bridged) {
+    const gone = res.merges[0]!.absorbed_id;
+    out = {
+      ...out,
+      entities: ops.uniqueById([...out.entities.filter((e) => e.id !== gone), ...res.entities]),
+      relations: ops.uniqueById([
+        ...out.relations.filter((r) => r.from_entity !== gone && r.to_entity !== gone),
+        ...res.relations,
+      ]),
+      preferences: ops.uniqueById([
+        ...out.preferences.filter((p) => ![p.subject_entity, p.value_entity, p.about_entity].includes(gone)),
+        ...res.preferences,
+      ]),
+      decisions: ops.uniqueById([...out.decisions, ...res.decisions]),
+      warnings: [...out.warnings, ...res.warnings],
+      merges: [...out.merges, ...res.merges],
+    };
+  }
+  return out;
 }
 
 /**

@@ -1431,7 +1431,9 @@ def build_parser() -> argparse.ArgumentParser:
     mu.add_argument("--threshold", type=float, default=0.92, help="name similarity a pair needs (default 0.92)")
     mu.add_argument("--limit", type=int, default=100, help="most groups to return (default 100)")
     mu.add_argument(
-        "--max-comparisons", type=int, help="fail with scan_too_large past this many same-type pairs (default none)"
+        "--max-comparisons",
+        type=int,
+        help="fail with scan_too_large past this many same-type name and alias pairs (default none)",
     )
     mu.set_defaults(
         func=lambda g, a: g.maintenance.duplicate_entities(

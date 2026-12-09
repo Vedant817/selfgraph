@@ -77,6 +77,8 @@ from .resolution import (
     EntityResolver,
     ResolverMode,
     as_resolver,
+    fold_bridges,
+    merge_bridges,
     merge_warnings,
     plan_resolution,
     require_resolver,
@@ -1540,6 +1542,9 @@ class SelfGraph:
 
             if source_id is not None and source_version is not None:
                 await link_version(tx, ns, source_id, source_version, fingerprint, incomplete)
+            bridged = (
+                [] if resolution is None else await merge_bridges(tx, ns, resolution.bridges, active_schema, source_id)
+            )
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(entities),
@@ -1548,7 +1553,7 @@ class SelfGraph:
                 len(decisions),
                 source_id,
             )
-            return InsertResult(
+            result = InsertResult(
                 source_id=source_id,
                 source_version=source_version,
                 created_at=created_at,
@@ -1571,5 +1576,6 @@ class SelfGraph:
                 tiers=used,
                 source_diff=diff,
             )
+            return fold_bridges(result, bridged)
 
         return await self._in_tx(_apply)
