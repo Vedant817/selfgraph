@@ -78,9 +78,9 @@ store.
 - Disk size: about 0.8 MB for 1,000 entities and 1,000 relations, where Kuzu
   takes about 11 MB for the same graph.
 - It runs in write-ahead log mode, so other processes can read the file while
-  one writes. A second writer waits up to 5 seconds for the first, then the
-  write retries and finally raises [`write_conflict`](errors.md#write_conflict)
-  naming the file.
+  one writes. A second writer waits up to 5 seconds for the first (in
+  TypeScript without blocking the event loop), then the write retries and
+  finally raises [`write_conflict`](errors.md#write_conflict) naming the file.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write

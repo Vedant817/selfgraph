@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
 import { KuzuStore, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
@@ -13,6 +12,7 @@ const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:
 const dir = tempDir("selfgraph-sqlite-");
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -154,14 +154,52 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await store.close();
   });
 
-  it("maps a locked database to a retryable write_conflict", async () => {
+  it("runs two writes started in the same tick without another writer", async () => {
+    const store = new SQLiteStore(join(dir, "same-tick.sqlite"));
+    await store.initialize();
+    const writes = await Promise.allSettled([
+      store.upsertNode("ns", "Entity", "a:1", { id: "a:1", ns: "ns" }),
+      store.deleteEdges("ns", "r:1"),
+    ]);
+    expect(writes.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    expect(await store.getNode("ns", "Entity", "a:1")).toMatchObject({ id: "a:1" });
+    await store.close();
+  });
+
+  it("waits for another writer without blocking the event loop", async () => {
+    const path = join(dir, "busy.sqlite");
+    const store = new SQLiteStore(path);
+    await store.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    const writes = Promise.all([
+      store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }),
+      store.deleteEdges("ns", "r:1"),
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(Date.now() - started).toBeLessThan(1000);
+    holder.exec("COMMIT");
+    holder.close();
+    expect(await writes).toEqual([undefined, 0]);
+    expect(await store.getNode("ns", "Entity", "x:y")).toMatchObject({ id: "x:y" });
+    await store.close();
+  });
+
+  it("raises a retryable write_conflict once the wait for a writer runs out", async () => {
     const path = join(dir, "locked.sqlite");
     const store = new SQLiteStore(path);
     await store.initialize();
-    (store as unknown as { db: DatabaseSync }).db.exec("PRAGMA busy_timeout = 0");
     const holder = new sqlite!.DatabaseSync(path);
     holder.exec("BEGIN IMMEDIATE");
-    const exc = await store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }).catch((e: unknown) => e);
+    vi.useFakeTimers();
+    let exc: unknown;
+    void store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }).catch((e: unknown) => {
+      exc = e;
+    });
+    await vi.advanceTimersByTimeAsync(4900);
+    expect(exc).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(200);
     expect(exc).toBeInstanceOf(TransientError);
     expect(exc).toMatchObject({
       code: "write_conflict",

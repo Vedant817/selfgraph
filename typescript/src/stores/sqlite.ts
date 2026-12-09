@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
 import { pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
+import { sleep } from "../internal/time.js";
 import type { CypherResult, CypherRow } from "../models.js";
 import {
   type CountEdgesOptions,
@@ -36,6 +37,8 @@ const EDGES =
 const NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns";
 const JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id";
 const BATCH = 500;
+const BUSY_MS = 5000;
+const MAX_BACKOFF_MS = 100;
 const NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls";
 const NO_SQLITE = `SQLiteStore needs node:sqlite, built into Node 22.13 and later; upgrade Node to use it, or ${STORE_KUZU_HINT}`;
 
@@ -111,8 +114,9 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     try {
       if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
       this.db = new sqlite.DatabaseSync(this.path);
-      this.db.exec("PRAGMA busy_timeout = 5000");
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
       if (this.path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL");
+      this.db.exec("PRAGMA busy_timeout = 0");
     } catch (exc) {
       throw new StoreError(`could not open SQLite database ${pyRepr(this.path)}`, {
         code: "store_unreachable",
@@ -146,6 +150,26 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Run one SQLite call, retrying a locked database with backoff off the event loop until BUSY_MS runs out.
+   *
+   * @param call (() => T): the call.
+   * @return (Promise<T>): its result, or a write_conflict TransientError once the wait runs out.
+   */
+  private async retry<T>(call: () => T): Promise<T> {
+    const deadline = Date.now() + BUSY_MS;
+    for (let wait = 1; ; wait = Math.min(wait * 2, MAX_BACKOFF_MS)) {
+      try {
+        return this.sqlite(call);
+      } catch (exc) {
+        const left = deadline - Date.now();
+        if (!(exc instanceof TransientError) || left <= 0) throw exc;
+        await sleep(Math.min(wait, left));
+      }
+      this.requireOpen();
+    }
+  }
+
+  /**
    * Run one statement, turning a SQLite failure into a StoreError.
    *
    * @param sql (string): the statement.
@@ -166,6 +190,10 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return this.execute(sql, params) as CypherRow[];
   }
 
+  private read(sql: string, params: readonly unknown[] = []): Promise<CypherRow[]> {
+    return this.retry(() => this.rows(sql, params));
+  }
+
   private write(sql: string, params: readonly unknown[] = []): number {
     return this.execute(sql, params, true) as number;
   }
@@ -183,11 +211,16 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private async atomic<T>(fn: () => Promise<T> | T): Promise<T> {
     this.requireOpen();
     if (this.inTransaction) return fn();
-    this.sqlite(() => this.db.exec("BEGIN IMMEDIATE"));
-    this.inTransaction = true;
+    const began = await this.retry(() => {
+      if (this.inTransaction) return false;
+      this.db.exec("BEGIN IMMEDIATE");
+      this.inTransaction = true;
+      return true;
+    });
+    if (!began) return fn();
     try {
       const out = await fn();
-      if (!this.closed) this.sqlite(() => this.db.exec("COMMIT"));
+      if (!this.closed) await this.retry(() => this.db.exec("COMMIT"));
       return out;
     } catch (exc) {
       if (!this.closed) this.sqlite(() => this.db.exec("ROLLBACK"));
@@ -220,11 +253,11 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   }
 
   async getNode(ns: string, label: string, id: string): Promise<Props | null> {
-    return firstDoc(this.rows(`${NODES} FROM nodes n WHERE ns = ? AND id = ? AND label = ?`, [ns, id, label]));
+    return firstDoc(await this.read(`${NODES} FROM nodes n WHERE ns = ? AND id = ? AND label = ?`, [ns, id, label]));
   }
 
   async nodeExists(ns: string, label: string, id: string): Promise<boolean> {
-    return this.has(ns, label, id);
+    return this.retry(() => this.has(ns, label, id));
   }
 
   async nodesExist(ns: string, label: string, ids: readonly string[]): Promise<Set<string>> {
@@ -233,7 +266,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     for (let i = 0; i < unique.length; i += BATCH) {
       const batch = unique.slice(i, i + BATCH);
       const sql = `SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN (${marks(batch)})`;
-      for (const row of this.rows(sql, [ns, label, ...batch])) found.add(row.id as string);
+      for (const row of await this.read(sql, [ns, label, ...batch])) found.add(row.id as string);
     }
     return found;
   }
@@ -327,11 +360,11 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       params.push(options.id_gt);
     }
     const sql = `${NODES} FROM nodes n WHERE ${where.join(" AND ")} ORDER BY n.id LIMIT ? OFFSET ?`;
-    return docs(this.rows(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0]));
+    return docs(await this.read(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0]));
   }
 
   async countNodesByNs(label: string): Promise<Map<string, number>> {
-    const rows = this.rows("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", [label]);
+    const rows = await this.read("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", [label]);
     return new Map(rows.map((r) => [r.ns as string, Number(r.n)]));
   }
 
@@ -341,7 +374,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
     const current = options.current_only ? " AND r.is_current = 1" : "";
-    const rows = this.rows(
+    const rows = await this.read(
       `SELECT r.ns AS ns, count(*) AS n FROM ${JOIN} WHERE a.label = ? AND b.label = ?${current} GROUP BY r.ns`,
       [fromLabel, toLabel],
     );
@@ -371,7 +404,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const where = ["n.ns = ?", "n.label = ?"];
     const params: unknown[] = [ns, label];
     whereEquals("n", equals, where, params);
-    const ids = this.rows(`SELECT n.id AS id FROM nodes n WHERE ${where.join(" AND ")}`, params).map(
+    const ids = (await this.read(`SELECT n.id AS id FROM nodes n WHERE ${where.join(" AND ")}`, params)).map(
       (r) => r.id as string,
     );
     await this.deleteNodes(ns, label, ids);
@@ -387,20 +420,20 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     toId: string,
     props: Props,
   ): Promise<boolean> {
-    if (!this.has(ns, fromLabel, fromId) || !this.has(ns, toLabel, toId)) return false;
+    if (!(await this.retry(() => this.has(ns, fromLabel, fromId) && this.has(ns, toLabel, toId)))) return false;
     await this.createEdges(ns, fromLabel, toLabel, [[type, fromId, toId, props]]);
     return true;
   }
 
   async getCurrentEdge(ns: string, id: string): Promise<EdgeRow | null> {
     const sql = `${EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? AND r.is_current = 1 LIMIT 1`;
-    const row = this.rows(sql, [ns, id])[0];
+    const row = (await this.read(sql, [ns, id]))[0];
     return row ? edgeRow(row) : null;
   }
 
   async listEdgeVersions(ns: string, id: string): Promise<EdgeRow[]> {
     const sql = `${EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? ORDER BY r.revision, r.seq`;
-    return this.rows(sql, [ns, id]).map(edgeRow);
+    return (await this.read(sql, [ns, id])).map(edgeRow);
   }
 
   async updateCurrentEdge(ns: string, id: string, props: Props): Promise<void> {
@@ -418,11 +451,17 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
         params.push(value);
       }
     }
-    this.write(`UPDATE edges SET ${sets.join(", ")} WHERE ns = ? AND sid = ? AND is_current = 1`, [...params, ns, id]);
+    await this.atomic(() =>
+      this.write(`UPDATE edges SET ${sets.join(", ")} WHERE ns = ? AND sid = ? AND is_current = 1`, [
+        ...params,
+        ns,
+        id,
+      ]),
+    );
   }
 
   async deleteEdges(ns: string, id: string): Promise<number> {
-    return this.write("DELETE FROM edges WHERE ns = ? AND sid = ?", [ns, id]);
+    return this.atomic(() => this.write("DELETE FROM edges WHERE ns = ? AND sid = ?", [ns, id]));
   }
 
   async matchEdges(ns: string, options: MatchEdgesOptions): Promise<EdgeRow[]> {
@@ -454,7 +493,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const sql =
       `${EDGES} FROM ${JOIN} WHERE ${where.join(" AND ")} ` +
       "ORDER BY r.sid, r.revision, r.from_id, r.to_id, r.etype, r.seq LIMIT ? OFFSET ?";
-    return this.rows(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0]).map(edgeRow);
+    return (await this.read(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0])).map(edgeRow);
   }
 
   async childNodes(
@@ -467,10 +506,12 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const sql =
       `${NODES} FROM edges r JOIN nodes n ON n.ns = r.ns AND n.id = r.to_id ` +
       "WHERE r.ns = ? AND r.from_id = ? AND r.etype = ? AND n.label = ?";
-    return docs(this.rows(sql, [ns, parentId, edgeType, childLabel]));
+    return docs(await this.read(sql, [ns, parentId, edgeType, childLabel]));
   }
 
   async deleteEdgesTouchingByType(ns: string, _label: string, id: string, type: string): Promise<void> {
-    this.write("DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", [ns, type, id, id]);
+    await this.atomic(() =>
+      this.write("DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", [ns, type, id, id]),
+    );
   }
 }
