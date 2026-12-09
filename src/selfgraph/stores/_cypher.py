@@ -27,7 +27,7 @@ from ..ids import quote_label, quote_reltype, require_identifier
 from ..models import CypherResult, JsonValue, check_options
 from ..resolution import match_keys
 
-BOLT_CONNECT_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 10.0
 _WRITE_BATCH = 500
 _BOLT_DRIVER_OPTIONS = (
     "auth",
@@ -148,8 +148,8 @@ def bolt_driver(uri: str, auth: Any, *, store: str = "the store", **kwargs: Any)
             f"{mask_uri(uri)!r} is not a Bolt URI; use bolt://host:port", code="invalid_setting", field="uri"
         )
     logging.getLogger("neo4j.io").addFilter(_DECODE_ERROR_LOG_FILTER)
-    kwargs.setdefault("connection_timeout", BOLT_CONNECT_TIMEOUT)
-    kwargs.setdefault("connection_acquisition_timeout", BOLT_CONNECT_TIMEOUT)
+    kwargs.setdefault("connection_timeout", CONNECT_TIMEOUT)
+    kwargs.setdefault("connection_acquisition_timeout", CONNECT_TIMEOUT)
     try:
         return AsyncGraphDatabase.driver(uri, auth=auth, **kwargs)
     except Exception as exc:  # noqa: BLE001

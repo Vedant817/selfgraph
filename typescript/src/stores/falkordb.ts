@@ -8,7 +8,13 @@ import { L_EVIDENCE, LABELS } from "../labels.js";
 import { type CypherResult, checkResultDepth, type JsonValue } from "../models.js";
 import type { GraphStore } from "../protocols.js";
 import { checkOptions, keysOf } from "../validate.js";
-import { autoCommit, CypherPrimitives, graphProperties, WRITE_COUNTER_NAMES } from "./cypherPrimitives.js";
+import {
+  autoCommit,
+  CONNECT_TIMEOUT,
+  CypherPrimitives,
+  graphProperties,
+  WRITE_COUNTER_NAMES,
+} from "./cypherPrimitives.js";
 
 const TRANSIENT_MARKERS = [
   "max pending queries",
@@ -105,8 +111,30 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
       StoreError,
     );
     const Client = (mod.FalkorDB ?? mod.default?.FalkorDB ?? mod.default) as typeof FalkorDB;
-    const socket = { host: this.host, port: this.port, ...((this.clientOptions.socket as object) ?? {}) };
-    const client = await Client.connect({ integers: "bigint", ...this.clientOptions, socket } as FalkorDBOptions);
+    const given = (this.clientOptions.socket ?? {}) as { connectTimeout?: number };
+    const socket = {
+      host: this.host,
+      port: this.port,
+      ...given,
+      connectTimeout: given.connectTimeout || CONNECT_TIMEOUT * 1000,
+    };
+    const connecting = Client.connect({ integers: "bigint", ...this.clientOptions, socket } as FalkorDBOptions);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Timeout connecting to server")), socket.connectTimeout);
+    });
+    let client: FalkorDB;
+    try {
+      client = await Promise.race([connecting, deadline]);
+    } catch (exc) {
+      connecting.then(
+        (late) => late.close().catch(() => undefined),
+        () => undefined,
+      );
+      throw exc;
+    } finally {
+      clearTimeout(timer);
+    }
     return { client, graph: client.selectGraph(this.graphName) };
   });
 

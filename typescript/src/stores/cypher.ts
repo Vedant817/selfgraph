@@ -1,4 +1,4 @@
-import type { Config, Driver, Session, Transaction } from "neo4j-driver";
+import type { Driver, Session, Transaction } from "neo4j-driver";
 
 import { errorMessage, SelfGraphError, StoreError, TransientError } from "../errors.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
@@ -7,6 +7,7 @@ import { LABELS } from "../labels.js";
 import type { CypherResult, JsonValue } from "../models.js";
 import type { GraphPrimitives, GraphStore, Props } from "../protocols.js";
 import {
+  type BoltDriverConfig,
   type BoltStoreOptions,
   boltError,
   errorCode,
@@ -121,7 +122,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
   constructor(uri: string, options: CypherStoreOptions = {}) {
     super();
     const { auth, database, ...config } = options;
-    const withQuietNotifications: Config = {
+    const withQuietNotifications: BoltDriverConfig = {
       notificationFilter: { minimumSeverityLevel: "OFF" },
       ...config,
     };
