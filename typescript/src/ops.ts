@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import { ConflictError, NotFoundError, StoreError, TransientError, ValidationError } from "./errors.js";
+import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, ValidationError } from "./errors.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
 import { dumps, loads } from "./internal/json.js";
@@ -1599,7 +1599,7 @@ export async function updateEntities(
     const old = existing.get(eid)!;
     let type = fields.type !== undefined ? cleanText(fields.type) : old.type;
     if (ids.slug(type) !== ids.slug(old.type)) {
-      throw new ValidationError(`type is part of the id ${pyRepr(eid)}; use entities.retype to change its type`, {
+      throw new ValidationError(`type is part of the id ${pyRepr(eid)}; ${RETYPE_HINT}`, {
         code: "immutable_identity",
         field: "type",
       });

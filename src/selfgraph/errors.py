@@ -568,6 +568,7 @@ TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
 OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
+RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
@@ -644,6 +645,10 @@ _SURFACE_HINTS = (
         for key in ("uri", "llm_provider", "llm_model")
     ),
 )
+_MCP_HINTS = (
+    (DECAY_HINT, "call maintenance_decay with dry_run false first"),
+    (RETYPE_HINT, "call retype_entity to change its type"),
+)
 
 _CONNECT_CODES = {
     errno.ECONNREFUSED: "connection refused",
@@ -659,14 +664,15 @@ _DRIVER_BOILERPLATE = re.compile(
 )
 
 
-def surface_hint(message: str) -> str:
+def surface_hint(message: str, mcp: bool = False) -> str:
     """Reword a library message for the CLI and MCP server, which take the LLM from flags or the environment.
 
     @param message (str): the library message.
+    @param mcp (bool): word the SDK calls that have an MCP tool as that tool, for the MCP server.
     @return (str): the message with the library setting hints (llm=, auth=, store=, uri=, llm_model=, and the like)
         replaced by the flag hints.
     """
-    for library, surface in _SURFACE_HINTS:
+    for library, surface in (*_MCP_HINTS, *_SURFACE_HINTS) if mcp else _SURFACE_HINTS:
         message = message.replace(library, surface)
     return message
 

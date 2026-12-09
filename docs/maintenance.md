@@ -154,8 +154,9 @@ endpoint, and the merge records the removed entities took with them.
 
 With `min_relevance` and nothing scored yet, the plan is empty and its `note`
 says `no items have a relevance score yet; run maintenance.decay(dry_run=False) first`.
-The CLI and MCP word it `run maintenance decay --apply first` and show it only in
-the JSON.
+The CLI words it `run maintenance decay --apply first` and MCP
+`call maintenance_decay with dry_run false first`, and both show it only in the
+JSON.
 
 ## dedupe_relations
 
@@ -208,7 +209,8 @@ introduces count, such as dropping a required property or defaulting a `datetime
 to a number. Strict mode raises `schema_violation` and writes nothing.
 
 - **Rename:** `action="rename", from_key="old", to_key="new"` moves each value
-  unchanged. If both keys exist, both remain and the entity id appears in `conflicts`.
+  unchanged. If both keys exist, the entity id appears in `conflicts`; applying while
+  any conflict remains fails with `already_exists` and writes nothing.
   Source and target keys must differ.
 - **Drop:** `action="drop", key="old"` removes the key wherever present.
 - **Default:** `action="default", key="status", value="active"` fills missing keys.

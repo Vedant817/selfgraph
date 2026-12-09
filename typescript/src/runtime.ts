@@ -426,13 +426,17 @@ export async function syncFiles(
  * Reword an insert, sync, or code index result's warnings, or a prune result's note, for the CLI and MCP server, which take settings from flags or the environment.
  *
  * @param result (InsertResult | SyncResult | CodeIndexResult | PruneResult): the insert, sync, code index, or prune result.
+ * @param mcp (boolean): word the SDK calls that have an MCP tool as that tool, for the MCP server.
  * @return (InsertResult | SyncResult | CodeIndexResult | PruneResult): the same result.
  */
-export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult | PruneResult>(result: T): T {
+export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult | PruneResult>(
+  result: T,
+  mcp = false,
+): T {
   if ("warnings" in result) {
-    for (const warning of result.warnings) warning.message = surfaceHint(warning.message);
+    for (const warning of result.warnings) warning.message = surfaceHint(warning.message, mcp);
   } else if (result.note !== null) {
-    result.note = surfaceHint(result.note);
+    result.note = surfaceHint(result.note, mcp);
   }
   return result;
 }

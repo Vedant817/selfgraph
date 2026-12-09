@@ -395,19 +395,20 @@ def bind_params(query: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
     return {key: value for key, value in given.items() if key in referenced}
 
 
-def surfaced(result: _Hinted) -> _Hinted:
+def surfaced(result: _Hinted, mcp: bool = False) -> _Hinted:
     """Reword an insert, sync, or code index result's warnings, or a prune result's note, for the CLI and MCP server,
     which take settings from flags or the environment.
 
     @param result (InsertResult | SyncResult | CodeIndexResult | PruneResult): the insert, sync, code index, or prune
         result.
+    @param mcp (bool): word the SDK calls that have an MCP tool as that tool, for the MCP server.
     @return (InsertResult | SyncResult | CodeIndexResult | PruneResult): the same result.
     """
     if isinstance(result, (InsertResult, SyncResult, CodeIndexResult)):
         for warning in result.warnings:
-            warning.message = surface_hint(warning.message)
+            warning.message = surface_hint(warning.message, mcp)
     elif result.note is not None:
-        result.note = surface_hint(result.note)
+        result.note = surface_hint(result.note, mcp)
     return result
 
 
