@@ -25,6 +25,7 @@ from ._execution import _WRITE_WARNINGS, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, scan_entities, scan_relations
 from ._serde import L_EVIDENCE, L_TRACE, aware, decode_evidence, now
+from ._snapshot import check_snapshot, restore_rows, snapshot_rows
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
 from .citations import CitationEvidence, check_citations
 from .code import Code
@@ -1091,6 +1092,31 @@ class SelfGraph:
             await _ops._paged(partial(_ops.list_preferences, reader, ns, subject_entity=None, key=None, stance=None)),
             await _ops._paged(partial(_ops.list_traces, reader, ns, actor_entity=None, status=None)),
         )
+
+    @_store_call
+    async def export_snapshot(self) -> list[dict[str, Any]]:
+        """Export every stored row of the namespace, for a backup that import_snapshot restores in full.
+
+        Unlike export_facts, the snapshot keeps retired relation versions, sources with their versions and passages,
+        evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph
+        answers as_of, known_at, and passage search as the original did.
+
+        @return (list[dict[str, Any]]): a header row, then a row per node and per edge, JSON-ready.
+        """
+        return await snapshot_rows(await self._reader(), self.namespace)
+
+    @_store_call
+    async def import_snapshot(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """Restore an export_snapshot into this graph's namespace, which must hold no data.
+
+        Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or
+        validated against the schema. The namespace may differ from the one the snapshot was exported from.
+
+        @param rows (list[dict[str, Any]]): the rows export_snapshot returned.
+        @return (dict[str, int]): the nodes and edges written.
+        """
+        checked = check_snapshot(rows)
+        return await self._in_tx(lambda tx: restore_rows(tx, self.namespace, checked))
 
     async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         await self._ensure_ready()

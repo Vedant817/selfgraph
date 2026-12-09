@@ -278,6 +278,12 @@ class SyncSelfGraph:
     def export_facts(self):
         return self._run(self._async.export_facts())
 
+    def export_snapshot(self):
+        return self._run(self._async.export_snapshot())
+
+    def import_snapshot(self, rows: list[dict[str, Any]]):
+        return self._run(self._async.import_snapshot(rows))
+
     def __enter__(self) -> SyncSelfGraph:
         """Initialize the store and return the graph for use in a with block, closing it when that fails.
 

@@ -3512,6 +3512,7 @@ async def write(graph):
     ]
     out["vault_names"] = await vault_names(graph)
     out["export_facts"] = await export_round_trip(graph)
+    out["snapshot"] = await snapshot_case(graph)
     out["suggest_schema"] = await suggested_schemas(graph)
     try:
         await graph.insert.facts(
@@ -5081,6 +5082,27 @@ async def export_round_trip(graph):
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
     return {"first": first, "second": await back.export_facts()}
+
+
+async def snapshot_case(graph):
+    """List the snapshot rows of the export case's namespace by kind and label or type, and bad snapshots' errors.
+
+    @param graph (SelfGraph): the conformance graph, after export_round_trip filled its export namespace.
+    @return (dict): each row's shape and each error's fields.
+    """
+    rows = await SelfGraph(store=graph.store, namespace=f"{graph.namespace}_export").export_snapshot()
+    empty = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_snapshot")
+    bad = [
+        {},
+        [],
+        [{"kind": "snapshot", "version": True}],
+        [rows[0], {"kind": "node", "label": "Entity", "props": {}}],
+        [rows[0], rows[-1]],
+    ]
+    return {
+        "rows": [[r["kind"], r.get("label", r.get("type")), r.get("from_label"), r.get("to_label")] for r in rows[1:]],
+        "errors": [await error_of(empty.import_snapshot(given)) for given in bad],
+    }
 
 
 async def suggested_schemas(graph):

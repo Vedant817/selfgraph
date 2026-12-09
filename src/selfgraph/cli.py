@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import dataclasses
 import errno
+import json
 import logging
 import math
 import os
@@ -549,6 +550,38 @@ async def _export_facts(graph, args):
     return {"file": args.file, **{key: len(items) for key, items in facts.items()}}
 
 
+async def _export_snapshot(graph, args):
+    """Export every stored row of the namespace as snapshot JSONL, printed or written to the file argument.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with file or None.
+    @return (Any): the JSONL without a file, else the file and the node and edge counts.
+    """
+    rows = await graph.export_snapshot()
+    text = "\n".join(json.dumps(row, sort_keys=True, ensure_ascii=False) for row in rows)
+    if args.file is None:
+        return _Text(text)
+    try:
+        Path(args.file).write_text(f"{text}\n", encoding="utf-8")
+    except OSError as exc:
+        kind = _WRITE_ERRORS.get(exc.errno) or exc.strerror or exc
+        raise ValidationError(f"cannot write the snapshot to {args.file!r}: {kind}", field="file") from exc
+    kinds = [row["kind"] for row in rows]
+    return {"file": args.file, "nodes": kinds.count("node"), "edges": kinds.count("edge")}
+
+
+async def _import_snapshot(graph, args):
+    """Restore snapshot JSONL from the file argument, or stdin for '-', into the empty active namespace.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed command, with file.
+    @return (dict): the file and the node and edge counts.
+    """
+    lines = read_text(args.file).split("\n")
+    rows = [parse_json(line, f" in {args.file!r} line {i}", "file") for i, line in enumerate(lines, 1) if line.strip()]
+    return {"file": args.file, **await graph.import_snapshot(rows)}
+
+
 async def _export_obsidian(graph, args):
     folder = Path(args.directory)
     notes = await graph.export_obsidian()
@@ -1014,6 +1047,15 @@ def build_parser() -> argparse.ArgumentParser:
     ef = ex.add_parser("facts", help="write the namespace's current state as insert facts JSON to FILE, or stdout")
     ef.add_argument("file", nargs="?")
     ef.set_defaults(func=_export_facts)
+    es = ex.add_parser(
+        "snapshot", help="write every stored row of the namespace, history included, as JSONL to FILE, or stdout"
+    )
+    es.add_argument("file", nargs="?")
+    es.set_defaults(func=_export_snapshot)
+    im = sub.add_parser("import", help="restore an export").add_subparsers(dest="target", required=True)
+    ims = im.add_parser("snapshot", help="restore snapshot JSONL from FILE ('-' for stdin) into an empty namespace")
+    ims.add_argument("file")
+    ims.set_defaults(func=_import_snapshot)
 
     query_help = "run one raw Cypher statement; it can write and is not scoped to the namespace"
     q = sub.add_parser(

@@ -570,6 +570,34 @@ await other_graph.insert.facts(facts, placeholders=True)
 Inserting an export into an empty namespace, with the same settings, and
 exporting again gives the same JSON.
 
+## Snapshot backup and restore
+
+```python
+rows = await graph.export_snapshot()  # TypeScript: await graph.exportSnapshot()
+await other_graph.import_snapshot(rows)  # TypeScript: await otherGraph.importSnapshot(rows)
+```
+
+`export_snapshot` reads every stored row of the namespace, and
+`import_snapshot` writes them back, so a restored graph answers `as_of`,
+`known_at`, and passage search the way the original did. Use it for backups and
+for moving a namespace to another store.
+
+- The first row is a header, `{"kind": "snapshot", "version": 1, "namespace": ...}`.
+  Then come a `node` row per stored node, with its `label` and stored `props`,
+  and an `edge` row per stored edge version, with its `type`, `from_label`,
+  `from_id`, `to_label`, `to_id`, and `props`.
+- It keeps what `export_facts` leaves out: retired relation versions, sources,
+  source versions and their passages, evidence, merge records, profiles, and
+  decisions, with every stored timestamp and id.
+- `import_snapshot` writes the rows as stored, in one transaction, without
+  extraction, merging, or schema checks. The namespace must hold no data, and
+  may differ from the one in the header. Every edge row's endpoints must be
+  node rows in the same snapshot, or nothing is written.
+
+`selfgraph export snapshot FILE` writes the rows as JSONL, one row per line, to
+`FILE`, or to stdout without one. `selfgraph import snapshot FILE` restores
+them into the active namespace; `-` reads stdin.
+
 ## Changes between known times
 
 `await graph.diff(since, until=None)` returns `GraphDiff`, one list per kind of

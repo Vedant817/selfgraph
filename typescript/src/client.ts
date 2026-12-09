@@ -86,6 +86,7 @@ import {
   suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
+import { checkSnapshot, restoreRows, type SnapshotRow, snapshotRows } from "./snapshot.js";
 import {
   clamp,
   type ExtractionTier,
@@ -655,6 +656,30 @@ export class SelfGraph {
         await ops.scan((skip, limit) => ops.listTraces(store, ns, { skip, limit })),
       );
     });
+  }
+
+  /**
+   * Export every stored row of the namespace, for a backup that importSnapshot restores in full.
+   *
+   * Unlike exportFacts, the snapshot keeps retired relation versions, sources with their versions and passages, evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph answers as_of, known_at, and passage search as the original did.
+   *
+   * @return (SnapshotRow[]): a header row, then a row per node and per edge, JSON-ready.
+   */
+  async exportSnapshot(): Promise<SnapshotRow[]> {
+    return this.graph.read((store, ns) => snapshotRows(store, ns));
+  }
+
+  /**
+   * Restore an exportSnapshot into this graph's namespace, which must hold no data.
+   *
+   * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from.
+   *
+   * @param rows (SnapshotRow[]): the rows exportSnapshot returned.
+   * @return ({ nodes: number; edges: number }): the nodes and edges written.
+   */
+  async importSnapshot(rows: SnapshotRow[]): Promise<{ nodes: number; edges: number }> {
+    const checked = checkSnapshot(rows);
+    return this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
   }
 
   /**

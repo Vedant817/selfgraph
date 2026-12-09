@@ -4125,6 +4125,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_entity_details = entityDetails;
   out.vault_names = await vaultNames(graph);
   out.export_facts = await exportRoundTrip(graph);
+  out.snapshot = await snapshotCase(graph);
   out.suggest_schema = await suggestedSchemas(graph);
   try {
     await graph.insert.facts(
@@ -5245,6 +5246,30 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
   const first = await g.exportFacts();
   await back.insert.facts(first, { placeholders: true });
   return { first, second: await back.exportFacts() };
+}
+
+/**
+ * List the snapshot rows of the export case's namespace by kind and label or type, and bad snapshots' errors.
+ *
+ * @param graph (SelfGraph): the conformance graph, after exportRoundTrip filled its export namespace.
+ * @return (Promise<Record<string, unknown>>): each row's shape and each error's fields.
+ */
+async function snapshotCase(graph: SelfGraph): Promise<Record<string, unknown>> {
+  const rows = await new SelfGraph(graph.store, { namespace: `${graph.namespace}_export` }).exportSnapshot();
+  const empty = new SelfGraph(graph.store, { namespace: `${graph.namespace}_snapshot` });
+  const bad = [
+    {},
+    [],
+    [{ kind: "snapshot", version: true }],
+    [rows[0], { kind: "node", label: "Entity", props: {} }],
+    [rows[0], rows.at(-1)],
+  ];
+  const errors = [];
+  for (const given of bad) errors.push(await errorOf(() => empty.importSnapshot(given as never)));
+  return {
+    rows: rows.slice(1).map((r) => [r.kind, r.label ?? r.type, r.from_label ?? null, r.to_label ?? null]),
+    errors,
+  };
 }
 
 /**
