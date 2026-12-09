@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable, Mapping
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from decimal import InvalidOperation
 from functools import partial
@@ -654,7 +654,8 @@ class KuzuStore(AutoCommitStore):
                     self._raw = False
                     self._plans.clear()
                     self._plans_conn = self._conn
-                    old.close()
+                    with suppress(Exception):
+                        old.close()
             if scope is not None and not scope[0]:
                 scope[0] = True
                 self._leases += 1

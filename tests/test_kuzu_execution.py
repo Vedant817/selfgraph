@@ -141,3 +141,34 @@ def test_a_reconnect_closes_the_connection_it_replaces():
             await store.close()
 
     asyncio.run(check())
+
+
+def test_a_failed_close_of_the_replaced_connection_does_not_fail_the_query():
+    class _CloseFails:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def close(self):
+            self._conn.close()
+            raise RuntimeError("cannot close")
+
+    async def check():
+        store = KuzuStore(":memory:", max_db_size=1 << 30, buffer_pool_size=64 << 20)
+        try:
+            await store.initialize()
+            await store.run_cypher("RETURN 1 AS n")
+            old = store._conn
+            store._conn = _CloseFails(old)
+            store._statements = 500
+            result = await store.run_cypher("RETURN 1 AS n")
+            assert result.rows == [{"n": 1}]
+            assert store._conn is not old
+            with pytest.raises(RuntimeError, match="closed"):
+                old.execute("RETURN 1")
+        finally:
+            await store.close()
+
+    asyncio.run(check())
