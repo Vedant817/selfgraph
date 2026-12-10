@@ -54,6 +54,42 @@ it("syncs a folder of text files, skipping hidden folders and files that are not
   expect((cli(["sync", folder, "--glob", "**/*.zz", "--remove-missing"]).out as SyncResult).sources).toEqual([]);
 });
 
+it("prints ids and counts unless --full-result, and logs each file it extracts", () => {
+  const folder = join(dir, "bounded");
+  mkdirSync(folder);
+  const names = [..."ABCDEFGHIJKL"].flatMap((a) => [..."aeiou"].map((b) => `${a}${b}n Lee works at Acme Corp.`));
+  writeFileSync(join(folder, "a.md"), names.join("\n"));
+  writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
+  type Diff = { added: string[] };
+  type Result = { counts?: Record<string, unknown>; entities: unknown[]; truncated: boolean; source_diff: Diff };
+  type Source = { status: string; counts?: Record<string, unknown>; source_diff: Diff; result: Result };
+  type Out = { counts?: Record<string, unknown>; truncated: boolean; warnings: unknown[]; sources: Source[] };
+  const progress = (err: string) => err.split("\n").filter((line) => line.startsWith("selfgraph: syncing"));
+  const first = cli(["sync", folder]);
+  let out = first.out as Out;
+  const [big, small] = out.sources;
+  expect(progress(first.err)).toEqual(["selfgraph: syncing a.md (1/2)", "selfgraph: syncing b.md (2/2)"]);
+  expect([big!.result.counts!.entities, big!.result.counts!.relations]).toEqual([61, 60]);
+  expect([big!.result.entities.length, big!.result.truncated, out.truncated]).toEqual([50, true, true]);
+  expect(big!.counts).toEqual({ source_diff: { kept: 0, added: 60, retired: 0 } });
+  expect([big!.source_diff.added.length, big!.result.source_diff.added.length]).toEqual([50, 50]);
+  expect([small!.result.entities, small!.result.truncated]).toEqual([["thing:bob", "thing:carol"], false]);
+  writeFileSync(join(folder, "a.md"), "Ann Lee works at Acme Corp.");
+  const second = cli(["sync", folder]);
+  out = second.out as Out;
+  expect(progress(second.err)).toEqual(["selfgraph: syncing a.md (1/2)"]);
+  expect([out.counts, out.warnings.length, out.sources[1]!.status]).toEqual([{ warnings: 61 }, 50, "unchanged"]);
+  writeFileSync(join(folder, "a.md"), names.join("\n"));
+  out = cli(["sync", folder, "--full-result"]).out as Out;
+  const whole = out.sources[0]!;
+  expect([out.counts, whole.counts, (whole.result.entities[0] as { id: string }).id]).toEqual([
+    undefined,
+    undefined,
+    "thing:aan-lee",
+  ]);
+  expect([whole.result.entities.length, whole.source_diff.added.length, out.warnings.length]).toEqual([61, 60, 2]);
+});
+
 it.skipIf(ROOT_OR_WINDOWS)("skips an unreadable directory and retires nothing", () => {
   const folder = join(dir, "locked-notes");
   mkdirSync(join(folder, "locked"), { recursive: true });

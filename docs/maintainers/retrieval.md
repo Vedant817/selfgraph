@@ -36,7 +36,9 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    proportion to their scores and weighting edges by their sources. The top
    `max_nodes` are kept.
 3. **Assemble.** Passages, relations, preferences, decisions, and entities are
-   written nearest or highest-ranked first. Passages are scored across every
+   written nearest or highest-ranked first. A decision is as near as the
+   nearest of its actor, outcome, alternatives, and step endpoints, ties going
+   to the lower id. Passages are scored across every
    source behind the collected entities: a chunk ranks by BM25 over its text
    and section, ignoring a plain plural ending and splitting code words, then
    by the nearest entity that cites its
@@ -52,13 +54,31 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    ends the context, so a farther line never takes the place of a nearer one.
    When even the first line does not fit, it is cut to the longest prefix that
    fits. The budget trims only the context. The subgraph is bounded by
-   `max_nodes`. Among relations equally close to the query (the same nearer
+   `max_nodes`, which also caps the decisions collected only through an
+   entity. Among relations equally close to the query (the same nearer
    and farther end distance), those of the best-ranked seed come first, then
    certified ones, then the newest.
 
-**Cost.** Seeding scores every entity, with no cap. It reads entities in
-id-ordered pages twice per query, once for the BM25 corpus statistics and once to
-score, and keeps only the best `k` in memory. Cost grows linearly with the graph.
+**Cost.** Seeding scores every entity, with no cap. The first query reads every
+entity once and keeps each one's folded text, token count, and stem counts on the
+graph object (the seed index), so later queries score from memory without reading
+or tokenizing entities. Every write through the SDK stores a new random token in one
+of 16 `WriteGeneration` nodes of the namespace, picked at random so concurrent
+writers rarely touch the same node, in the write's transaction; an auto-commit store
+(SQLite, Kuzu, FalkorDB, HydraDB) also stores one before the write, so a write cut
+off partway still changes the tokens. Each query reads those nodes: a change, from
+this process or another one, rebuilds the index. A namespace with no token (written
+only before this version, or dropped) is not indexed. `drop_namespace` deletes the
+tokens. A write through this graph object, or a raw `run_cypher` call, also
+drops it. The scores, corpus statistics (document count, average length, and
+document frequencies over every entity, or every entity `types` keeps), and
+rounding are the same as a full scan's. An `as_of` read, a store with
+`seed_candidates`, and a namespace of more than 200,000 entities skip the index:
+they read entities in id-ordered pages twice per query, once for the BM25 corpus
+statistics and once to score, and keep only the best `k` in memory. A raw Cypher
+write from another process does not change the token, so a graph that already holds
+the index keeps it until the next SDK write. Scoring from the index still grows
+linearly with the graph, but costs far less than reading and tokenizing it.
 Passages read the chunks of every source behind the collected entities twice,
 a batch of source versions per query, once for corpus statistics and once to
 score. They retain one digest per distinct passage for the statistics and only

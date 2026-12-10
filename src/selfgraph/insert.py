@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
 
 __all__ = ["Insert"]
 
+_log = logging.getLogger("selfgraph")
+
 
 class Insert:
     def __init__(self, client: SelfGraph) -> None:
@@ -58,7 +61,7 @@ class Insert:
         text: str,
         *,
         source_id: str | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         metadata: dict[str, JsonValue] | None = None,
         instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
         prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
@@ -136,7 +139,7 @@ class Insert:
         text: str,
         *,
         source_id: str | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         metadata: dict[str, JsonValue] | None = None,
         instructions: ExtractionInstructions | Mapping[str, Any] | None = None,
         prompts: ExtractionPrompts | Mapping[str, Any] | None = None,
@@ -318,17 +321,16 @@ class Insert:
                 raise ValidationError(f"sources[{source_id!r}] must be text without NUL characters")
         instructions = as_input(ExtractionInstructions, instructions, "instructions")
         prompts = as_input(ExtractionPrompts, prompts, "prompts")
-        extractor = self._c._build_extractor(instructions, prompts, schema=as_schema(schema), chunking=chunking)
+        active = as_schema(schema)
+        extractor = self._c._build_extractor(instructions, prompts, schema=active, chunking=chunking)
         fingerprint = _fingerprint(extractor, self._tier(extractor), chunking)
         ns = self._c.namespace
         synced: list[SyncedSource] = []
         warnings: list[InsertWarning] = []
-        for source_id in sorted(sources):
-            text = sources[source_id]
-            if text is None:
-                continue
+        given = sorted((source_id, text) for source_id, text in sources.items() if text is not None)
+        for position, (source_id, text) in enumerate(given, 1):
             if not text.strip():
-                await self._remove(source_id, synced, warnings)
+                await self._remove(source_id, synced, warnings, active, contradiction)
                 continue
             version = source_version_id(source_id, content_hash(text.encode("utf-8")))
             reader = await self._c._reader()
@@ -339,6 +341,7 @@ class Insert:
             if same and fresh and not force:
                 synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                 continue
+            _log.info("syncing %s (%d/%d)", source_id, position, len(given))
             try:
                 result = await self._text(
                     text,
@@ -375,20 +378,33 @@ class Insert:
         if remove_missing and not any(s.status == "failed" for s in synced):
             for source_id in await _ops.source_ids(await self._c._reader(), ns, key):
                 if source_id not in sources:
-                    await self._remove(source_id, synced, warnings)
+                    await self._remove(source_id, synced, warnings, active, contradiction)
         return SyncResult(sources=sorted(synced, key=lambda s: s.source_id), warnings=warnings)
 
-    async def _remove(self, source_id: str, synced: list[SyncedSource], warnings: list[InsertWarning]) -> None:
+    async def _remove(
+        self,
+        source_id: str,
+        synced: list[SyncedSource],
+        warnings: list[InsertWarning],
+        schema: Schema | None,
+        contradiction: ContradictionMode | None,
+    ) -> None:
         """Retire a source as replace_source would, with a removed status and its warnings when a version was current.
 
         @param source_id (str): the source id.
         @param synced (list[SyncedSource]): the sync's statuses, appended to.
         @param warnings (list[InsertWarning]): the sync's warnings, appended to.
+        @param schema (Schema | None): the per-call schema, or None for the graph's.
+        @param contradiction (ContradictionMode | None): the per-call contradiction mode, or None for the graph's.
         @return (None): nothing.
         """
         at = now()
         ns = self._c.namespace
-        removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at))
+        mode, caps = self._c._contradiction_for(contradiction, schema if schema is not None else self._c._schema)
+        settle = caps if mode in ("supersede", "llm") else None
+        removed = await self._c._in_tx(
+            partial(_ops.remove_source, ns=ns, source_id=source_id, at=at, known=at, caps=settle)
+        )
         if removed is None:
             return
         retired, notes = removed
@@ -401,7 +417,7 @@ class Insert:
         facts: Extraction | Mapping[str, Any],
         *,
         source_id: str | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         schema: Schema | Mapping[str, Any] | None = None,
         schema_mode: SchemaMode | None = None,
         resolver: EntityResolver | ResolverMode | None = None,

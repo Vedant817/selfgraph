@@ -13,14 +13,18 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
+import { ignoreRules } from "./code/files.js";
+import { ignored, type Rule } from "./code/ignore.js";
 import { checkedSource, remoteName } from "./code/remote.js";
 import {
+  ExtractionError,
   MALFORMED_USERINFO_ESCAPE,
   maskUri,
   NotFoundError,
   needsLlm,
   requireEncodedUserinfo,
   STORE_KUZU_HINT,
+  STORE_SQLITE_HINT,
   StoreError,
   settingHint,
   splitScheme,
@@ -184,7 +188,7 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
     throw exc;
   }
   if (latest.invalidated_at === null) return null;
-  throw new NotFoundError("Relation", id, `${invalidatedNote(latest)}; ${hint}`);
+  throw new ValidationError(`${invalidatedNote(latest)}; ${hint}`, { code: "relation_invalidated" });
 }
 
 /**
@@ -241,11 +245,9 @@ export function codeRoots(
  * @return (Record<string, unknown>): the summary.
  */
 export function codeSummary(result: CodeIndexResult): Record<string, unknown> {
-  const counts: Record<string, number> = { added: 0, updated: 0, unchanged: 0, removed: 0 };
-  for (const entry of result.files) counts[entry.status]! += 1;
   return {
     roots: result.roots,
-    counts,
+    counts: result.totals.files,
     changed: result.files
       .filter((f) => f.status !== "unchanged")
       .map((f) => ({ path: f.path, status: f.status, entities: f.entities, relations: f.relations })),
@@ -288,33 +290,49 @@ export interface FolderScan {
   found: Map<string, string>;
   kept: Set<string>;
   failed: string[];
-  unreadable: string[];
+  unreadable: Array<[string, string]>;
 }
 
 /**
- * Find the files under a folder whose relative path matches a glob, skipping hidden and unreadable directories.
+ * Find the files under a folder whose relative path matches a glob, skipping hidden, ignored, and unreadable ones.
  *
  * @param folder (string): the folder.
  * @param globs (Glob[]): the compiled globs.
- * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk; each matched entry that could not be read; and each directory that could not be read.
+ * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk outside the .gitignore and .selfgraphignore rules; each matched entry that could not be read; and each directory skipped because it or an ignore file in it could not be read, with the reason.
  */
 export function scanFolder(folder: string, globs: Glob[]): FolderScan {
   const scan: FolderScan = { found: new Map(), kept: new Set(), failed: [], unreadable: [] };
-  const pending: Array<[string, string]> = [[folder, ""]];
+  const pending: Array<[string, string, Rule[]]> = [[folder, "", []]];
   while (pending.length) {
-    const [directory, prefix] = pending.pop()!;
+    const [directory, prefix, outer] = pending.pop()!;
     let entries: Dirent[];
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
-      scan.unreadable.push(prefix || "./");
+      scan.unreadable.push([prefix || "./", "it cannot be read"]);
       continue;
     }
+    const [found, failed] = ignoreRules(
+      directory,
+      prefix.replace(/\/$/, ""),
+      entries.map((entry) => entry.name),
+    );
+    if (failed.length) {
+      scan.unreadable.push(
+        ...failed.map((name): [string, string] => [
+          prefix || "./",
+          `its ${name} is a link, over 64 KiB, or cannot be read`,
+        ]),
+      );
+      continue;
+    }
+    const rules = [...outer, ...found];
     for (const entry of entries) {
       const path = prefix + entry.name;
       const full = join(directory, entry.name);
+      if (ignored(rules, path, entry.isDirectory())) continue;
       if (entry.isDirectory()) {
-        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`]);
+        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`, rules]);
         continue;
       }
       let stamp: string | null = null;
@@ -405,8 +423,8 @@ export async function syncFiles(
   }
   const skipped: InsertWarning[] = [
     ...[...scan.unreadable]
-      .sort(comparePy)
-      .map((path) => insertWarning("source_skipped", `${path} was skipped: it cannot be read`)),
+      .sort(([a, x], [b, y]) => comparePy(a, b) || comparePy(x, y))
+      .map(([path, reason]) => insertWarning("source_skipped", `${path} was skipped: ${reason}`)),
     ...[...scan.failed].sort(comparePy).map((path) => ({
       ...insertWarning("source_skipped", `${path} was skipped: it cannot be read`),
       source_id: path,
@@ -428,13 +446,17 @@ export async function syncFiles(
  * Reword an insert, sync, or code index result's warnings, or a prune result's note, for the CLI and MCP server, which take settings from flags or the environment.
  *
  * @param result (InsertResult | SyncResult | CodeIndexResult | PruneResult): the insert, sync, code index, or prune result.
+ * @param mcp (boolean): word the SDK calls that have an MCP tool as that tool, for the MCP server.
  * @return (InsertResult | SyncResult | CodeIndexResult | PruneResult): the same result.
  */
-export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult | PruneResult>(result: T): T {
+export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult | PruneResult>(
+  result: T,
+  mcp = false,
+): T {
   if ("warnings" in result) {
-    for (const warning of result.warnings) warning.message = surfaceHint(warning.message);
+    for (const warning of result.warnings) warning.message = surfaceHint(warning.message, mcp);
   } else if (result.note !== null) {
-    result.note = surfaceHint(result.note);
+    result.note = surfaceHint(result.note, mcp);
   }
   return result;
 }
@@ -618,12 +640,10 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   const ns = graph.namespace;
   const entities = await scanEntities(graph.store, ns);
   const relations = await scanRelations(graph.store, ns);
-  const physical = new Set([
-    ...LABELS,
-    ...EDGE_TYPES,
-    ...PREFERENCE_EDGE_TYPES,
-    ...((graph.store as { queryLabels?: readonly string[] }).queryLabels ?? []),
-  ]);
+  const store = graph.store as { queryLabels?: readonly string[]; relationEdge?: string };
+  const edge = store.relationEdge;
+  const advice = `match [r:${edge}] and filter on r.etype`;
+  const physical = new Set([...LABELS, ...EDGE_TYPES, ...PREFERENCE_EDGE_TYPES, ...(store.queryLabels ?? [])]);
   const notes: string[] = [];
   const kinds: Array<[string, string[], string[]]> = [
     ["label", labels, [...new Set(entities.map((e) => e.type))].sort(comparePy)],
@@ -632,9 +652,14 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   for (const [kind, used, stored] of kinds) {
     const listed = stored.slice(0, LISTED_NAMES).join(", ") || "none";
     for (const name of used) {
-      if (!physical.has(name) && !stored.includes(name)) {
-        notes.push(`${kind} ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listed}`);
+      const onEdge = kind !== "label" && !!edge && name !== edge;
+      if (physical.has(name) || stored.includes(name)) {
+        if (onEdge)
+          notes.push(`${kind} ${pyRepr(name)} is not an edge type in this store; ${advice} = ${pyRepr(name)}`);
+        continue;
       }
+      const note = `${kind} ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listed}`;
+      notes.push(onEdge ? `${note}; ${advice}` : note);
     }
   }
   const names = new Set(entities.map((e) => e.name));
@@ -652,7 +677,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
 /**
  * Run a Cypher query and, when it returns no rows or fails, explain likely mistakes.
  *
- * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
+ * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
  *
  * @param graph (SelfGraph): the open graph.
  * @param query (string): the Cypher query.
@@ -850,8 +875,7 @@ function pyRefusesNetloc(rest: string): boolean {
 }
 
 /**
- * Require a server store's address: present, with its user and password encoded, not a Kuzu path, and for FalkorDB a
- * host:port or redis:// style URL.
+ * Require a server store's address: set, with encoded userinfo, not a file path, and for FalkorDB a host:port or URL.
  *
  * @param kind (string): the resolved server store name.
  * @param uri (string | null): the configured URI.
@@ -864,11 +888,20 @@ function requireStoreUri(kind: string, uri: string | null): void {
     );
   }
   requireEncodedUserinfo(uri);
-  if (!splitScheme(uri)[0] && (uri.endsWith(".kuzu") || uri.includes("/") || uri.includes(sep))) {
-    throw new ValidationError(
-      `${pyRepr(maskUri(uri))} is not a URI for the ${pyRepr(kind)} store; this looks like a Kuzu path; ${STORE_KUZU_HINT}`,
-      { code: "invalid_setting", field: "uri" },
-    );
+  if (!splitScheme(uri)[0]) {
+    const kuzu = uri.endsWith(".kuzu");
+    if (
+      kuzu ||
+      uri === ":memory:" ||
+      (kind !== "falkordb" && (uri.endsWith(".sqlite") || uri.endsWith(".db"))) ||
+      uri.includes("/") ||
+      uri.includes(sep)
+    ) {
+      throw new ValidationError(
+        `${pyRepr(maskUri(uri))} is not a URI for the ${pyRepr(kind)} store; this looks like a ${kuzu ? "Kuzu" : "SQLite"} path; ${kuzu ? STORE_KUZU_HINT : STORE_SQLITE_HINT}`,
+        { code: "invalid_setting", field: "uri" },
+      );
+    }
   }
   if (kind === "falkordb") falkorAddress(uri);
 }
@@ -1070,6 +1103,25 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
     timeout: llmTimeout(settings.llm_timeout),
     concurrency: llmConcurrency(settings.llm_concurrency),
   });
+}
+
+/**
+ * Check a graph's LLM config, failing when the key variable that llm_api_key_env names is unset, empty or blank.
+ *
+ * @param settings (GraphSettings): the resolved settings.
+ * @param llm (ParsedLLMConfig | null): the LLM config buildLlm returned.
+ * @return (ParsedLLMConfig | null): the LLM config, or null when no LLM is set.
+ */
+export function keyedLlm(settings: GraphSettings, llm: ParsedLLMConfig | null): ParsedLLMConfig | null {
+  const name = settings.llm_api_key_env;
+  if (llm !== null && name && !pyStrip(process.env[name] ?? "")) {
+    throw new ExtractionError(
+      `no API key for LLM provider ${llm.provider}: ${name}, named by ${settingHint("llm_api_key_env")}, ` +
+        `is unset, empty or blank; set ${name} to the key`,
+      { code: "llm_auth_failed", field: "llm_api_key_env" },
+    );
+  }
+  return llm;
 }
 
 const unknownStore = (settings: GraphSettings) =>

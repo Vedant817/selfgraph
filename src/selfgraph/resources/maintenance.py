@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import Any, Literal
 
@@ -59,7 +59,7 @@ class Maintenance(Resource):
         self,
         *,
         half_life_days: float = 30,
-        now: datetime | str | None = None,
+        now: date | str | None = None,
         dry_run: bool = True,
         **options: Unpack[_NoOptions],
     ) -> DecayResult:
@@ -73,7 +73,7 @@ class Maintenance(Resource):
         the same now writes nothing.
 
         @param half_life_days (float): the days after which recency halves.
-        @param now (datetime | str | None): the reference time, or None for the current time; at most one minute ahead.
+        @param now (date | str | None): the reference time, or None for the current time; at most one minute ahead.
         @param dry_run (bool): compute the scores without writing them; True by default.
         @return (DecayResult): the score per entity and relation id and how many were written.
         """
@@ -121,11 +121,11 @@ class Maintenance(Resource):
         self,
         *,
         min_relevance: float | None = None,
-        older_than: datetime | str | None = None,
+        older_than: date | str | None = None,
         types: list[str] | None = None,
         relation_types: list[str] | None = None,
         orphaned: bool = False,
-        retired_before: datetime | str | None = None,
+        retired_before: date | str | None = None,
         include_certified: bool = False,
         max_delete: int | None = None,
         dry_run: bool = True,
@@ -154,13 +154,13 @@ class Maintenance(Resource):
         preference versions, decisions, or evidence.
 
         @param min_relevance (float | None): remove items whose relevance is below this.
-        @param older_than (datetime | str | None): remove items whose latest timestamp is before this; at most one
+        @param older_than (date | str | None): remove items whose latest timestamp is before this; at most one
             minute ahead.
         @param types (list[str] | None): only consider entities of these types, ignoring letter case; with a
             schema, an alias matches its type.
         @param relation_types (list[str] | None): only consider relations of these types.
         @param orphaned (bool): remove only entities nothing references.
-        @param retired_before (datetime | str | None): remove relation versions retired before this; at most one
+        @param retired_before (date | str | None): remove relation versions retired before this; at most one
             minute ahead.
         @param include_certified (bool): also remove certified relations and the entities they connect.
         @param max_delete (int | None): the most entities and relations an applied prune may remove, at least 0, or
@@ -420,9 +420,9 @@ class Maintenance(Resource):
         A pair is reported when its types are compatible and DefaultResolver(fuzzy=True, threshold=threshold) would
         merge them: a shared external id, a folded name or alias match, or a similar name that distinct_names keeps
         together. A group is a connected set of pairs with the confidence and reason of its strongest pair. The
-        similarity pass compares every pair of entities of the same type, so its time grows with the square of the
-        largest type's size; max_comparisons fails the call with scan_too_large before that pass when it would
-        compare more pairs.
+        similarity pass skips same-type pairs that cannot reach the threshold, but its worst case grows with the
+        square of the largest type's size; max_comparisons fails the call with scan_too_large before that pass when
+        every pair of the same type would be more pairs.
 
         @param type (str | None): only entities of this type and the types it may merge with, ignoring letter case.
         @param threshold (float): the name similarity a similarity pair needs, in (0, 1].

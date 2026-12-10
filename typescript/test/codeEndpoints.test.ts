@@ -40,6 +40,24 @@ const REQUESTED = [
 describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l)))("code endpoints", () => {
   const open = freshGraphs(KUZU_SPEC, "code_endpoints");
 
+  it("registers Express routes on any receiver the file binds to an app or router", async () => {
+    const text =
+      'import express, { Router } from "express";\n' +
+      'const ex = require("express");\n' +
+      "const server = express();\nconst api = express.Router();\nconst admin = Router();\nconst r = ex();\n" +
+      "const db = makeDb();\nfunction h(req, res) {}\n" +
+      'server.get("/a", h);\napi.post("/b", h);\nadmin.delete("/c", h);\nr.patch("/d", h);\n' +
+      'router.put("/e", h);\ndb.get("/f", h);\n';
+    const model = await parseFile({ root: 0, path: "r.ts", source_id: "r.ts", language: "typescript", text });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/a"],
+      ["POST", "/b"],
+      ["DELETE", "/c"],
+      ["PATCH", "/d"],
+      ["PUT", "/e"],
+    ]);
+  });
+
   it("requests the one endpoint a client call with a literal path matches", async () => {
     const g = open();
     await g.code.index(ENDPOINTS);

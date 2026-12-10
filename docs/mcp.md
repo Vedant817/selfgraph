@@ -261,15 +261,17 @@ definitions it needs. Each profile adds to the one before it.
 
 | Profile | Adds |
 |---------|------|
-| `core` (default) | `check_readiness`, `check_answerable`, `find_entities`, `retrieve`, `search`, `neighbors`, `find_path`, `graph_diff`, `insert_text`, `insert_facts`, `list_namespaces`, `use_namespace` |
-| `write` | The typed entity, relation, preference, and decision tools, their evidence and version tools, merges, `get_schema`, `check_citations`, `index_code`, `sync_folder`, and `code_impact` |
+| `core` (default) | `check_readiness`, `check_answerable`, `check_citations`, `find_entities`, `retrieve`, `search`, `neighbors`, `find_path`, `graph_diff`, `insert_text`, `insert_facts`, `list_namespaces`, `use_namespace` |
+| `write` | The typed entity, relation, preference, and decision tools, their evidence and version tools, merges, `get_schema`, `index_code`, `sync_folder`, and `code_impact` |
 | `admin` | `run_cypher`, `certify_relation`, `uncertify_relation`, `draft_schema_from_tables`, `suggest_schema`, and the `maintenance_*` tools |
 | `all` | The aliases `upsert_text` and `upsert_facts` |
 
 - The value is case-insensitive; empty means `core`. Anything else fails at
   startup with `invalid_setting`.
 - A tool outside the profile is not listed, and calling it fails as an
-  [unknown tool](#errors).
+  [unknown tool](#errors). The message names the smallest larger profile that
+  serves it, with `field` `tools`, or for an alias the served tool that does the
+  same. Tool descriptions name only tools the profile serves.
 - [Read-only mode](#read-only-mode) applies on top: it serves the profile's
   read tools, [pinned](#pinning-the-namespace) to the server's namespace.
 - When embedding, set `tools` in the settings passed to `configure()` before
@@ -384,13 +386,18 @@ the most data return a bounded result by default.
   code, then the earliest others, up to 50. `counts` gives the full length of
   each list (`counts.source_diff` for `source_diff`), and `truncated` is true
   when a list was cut. `sync_folder` returns each source's insert result the
-  same way. To read the written records, read the graph (for example
+  same way, cuts each source's `source_diff` to its first 50 ids with their
+  full lengths in the source's `counts.source_diff`, keeps the first warnings
+  as above with their full number in `counts.warnings`, and sets `truncated`
+  when any list was cut. To read the written records, read the graph (for example
   `get_entity` or `graph_diff`), or pass `full_result: true` to get the full
   SDK result without `counts` and `truncated`. A full result for a batch of
   about 2,000 entities is over 2 MB, more than the 1 MiB that the MCP Python
   client accepts over HTTP.
 
-The SDK and the CLI still return the full result.
+The SDK and the CLI still return the full result, except `selfgraph sync`,
+which bounds each insert result as `sync_folder` does unless `--full-result`
+is given.
 
 ### Citations
 
@@ -401,13 +408,15 @@ last number the first returned, so every number names one record.
 `check_citations` checks an answer against all the evidence numbered
 `retrieve` calls returned in the session. Each client session, over stdio or
 [HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
+With no numbered evidence in the session, `check_citations` fails with
+`invalid_argument` and no `field`.
 
 ### Annotations
 
 | Annotation | Tools |
 |------------|-------|
 | `readOnlyHint` | `check_*`, `get_*`, `list_*`, `*_versions`, `entity_evidence`, `relation_evidence`, `entity_merges`, `find_entities`, `maintenance_duplicate_entities`, `draft_schema_from_tables`, `suggest_schema`, `retrieve`, `search`, `neighbors`, `find_path`, `code_impact`, `graph_diff`, `run_cypher` |
-| `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`. |
+| `destructiveHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, and `maintenance_migrate_attributes`, and on `insert_text` and `upsert_text` from the `write` profile up, where `replace_source` can retire facts. |
 | `idempotentHint` | Set on every other tool. True on `delete_*`, `maintenance_prune`, `maintenance_dedupe_relations`, `maintenance_rename_type`, `maintenance_migrate_attributes`, `upsert_facts`, `insert_facts`, `index_code`, `sync_folder`, `certify_relation`, `uncertify_relation`, and `use_namespace`. |
 
 ### Argument rules
@@ -442,7 +451,13 @@ the library:
 - `resolver` overrides `--resolver` ([entity resolution](resolution.md)).
 - `contradiction` overrides `--contradiction`
   ([contradictions](schema.md#contradictions)).
-- `schema` and `schema_mode` override `--schema` and `--schema-mode`.
+- `schema` and `schema_mode` override `--schema` and `--schema-mode`. Below
+  the `admin` [profile](#tool-profiles), `schema_mode` cannot be looser than
+  the server's and `schema` is refused when the server has one; both fail with
+  [`profile_required`](errors.md#profile_required).
+- Below the `admin` profile, a relation in `insert_text` or `insert_facts`
+  `facts` cannot list `certifications`, and `insert_text`'s `replace_source`
+  needs the `write` profile or larger. Both fail with `profile_required`.
 - `insert_text`'s `instructions` and `prompts` override the server's extraction
   settings.
 
@@ -476,11 +491,13 @@ writes.
 ### `run_cypher`
 
 `run_cypher` runs one read statement. It must begin with `MATCH`,
-`OPTIONAL MATCH`, `WITH`, `UNWIND`, `RETURN`, `SHOW`, `EXPLAIN`, or `PROFILE`.
+`OPTIONAL MATCH`, `WITH`, `UNWIND`, `RETURN`, `EXPLAIN`, or `PROFILE`.
 
 A keyword guard, not a sandbox, rejects:
 
 - any write, schema, transaction, or admin clause, including `INSERT`;
+- any `SHOW` statement, since `SHOW TRANSACTIONS`, `SHOW SETTINGS`, and the like
+  return other clients' queries and parameters, users, and server settings;
 - a write keyword used as a bare alias or variable name (backtick-quote it);
 - any `\u` escape, since Neo4j decodes those before parsing (pass such text as a
   parameter).
@@ -553,7 +570,8 @@ model access edges use the same [code conventions](code.md#table-mappings).
   embedding, set `allow_remote_code` in the settings passed to `configure()`.
 - File URLs and local repository URL forms are decoded, resolved and checked
   against the server's working directory before any clone or temporary checkout.
-  Sources outside it, including symbolic links that escape it, fail with
+  Sources outside it, including symbolic links that escape it and a git
+  directory or `.git/commondir` that points outside it, fail with
   `invalid_argument` and `field="roots"`. The check applies to the original source;
   checking the temporary checkout cannot establish containment. HTTP, HTTPS, SSH
   and git network URLs remain exempt from local containment.
@@ -583,6 +601,9 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   working directory, or a server started in the home directory or the
   filesystem root, fails with `invalid_argument`. One that is not a directory
   fails with `invalid_argument` on the `directory` field.
+- Hidden directories and what a `.gitignore` or `.selfgraphignore` file in the
+  folder excludes are skipped, as with the CLI, so gitignored notes never reach
+  the LLM.
 - A linked file inside the folder is followed only when it leads inside the
   working directory. One that leads outside it is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning and is never read.
@@ -594,9 +615,14 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   package (`npm install koffi`). `selfgraph install` includes it in agent setup
   on those platforms. Python uses only its standard library.
 - It returns the sync result the CLI prints: `sources`, each with its
-  `status`, and `warnings`. Each source's insert `result` holds ids and counts
-  as `insert_text`'s does, unless `full_result` is true
-  ([result size](#result-size)).
+  `status`, and `warnings`. Unless `full_result` is true
+  ([result size](#result-size)), each source's insert `result` holds ids and
+  counts as `insert_text`'s does, each source's `source_diff` keeps the first 50
+  ids of each list with the full lengths in `counts.source_diff`, and
+  `warnings` keeps the first of each code and the earliest others up to 50.
+  Every `source_failed` warning is kept, since it is a failed source's only
+  reason. The top-level `counts.warnings` is the number of warnings before the
+  cut, and `truncated` is true when any list was cut.
 - `remove_missing` retires only the sources an earlier sync of the same
   directory wrote for files no longer on disk, whatever `globs` matches, and
   nothing when a subdirectory could not be read, so the tool is marked idempotent and not destructive, like
@@ -668,7 +694,9 @@ code.
 - An unknown tool name fails as the result above, a `ValidationError` with code
   `invalid_argument` (`unknown tool 'list_entitys'`).
 - Hints and the `maintenance_prune` note name the server's flags, as in the CLI
-  ([errors](errors.md#messages)).
+  ([errors](errors.md#messages)), and name a tool where the library names a call
+  that has one: `call retype_entity to change its type`, or
+  `call maintenance_decay with dry_run false first`.
 
 ## Changes between known times
 
@@ -693,5 +721,5 @@ See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 `SELFGRAPH_LLM_API_KEY_ENV` names an environment variable containing the LLM key.
 The MCP runtime resolves it at startup, so a committed server entry can reference a key
-without storing its value. `selfgraph llm enable provider/model --api-key-env MY_KEY`
+without storing its value. An unset, empty or blank variable fails with `llm_auth_failed`, naming it. `selfgraph llm enable provider/model --api-key-env MY_KEY`
 adds this reference while keeping the existing store and URI.

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable
-from datetime import datetime
+from datetime import date
 from typing import Literal, TypedDict
 
 from typing_extensions import Unpack
 
 from .. import _ops
+from ..ids import _canonical_id
 from ..models import DecisionTrace, DeleteResult, Page, Status, _NoOptions, check_options
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
@@ -22,7 +23,7 @@ class _DecisionUpdate(TypedDict, total=False):
     outcome_entity: str | None
     alternative_entities: list[str]
     status: Status
-    event_time: datetime | str | None
+    event_time: date | str | None
 
 
 class Decisions(Resource):
@@ -38,7 +39,7 @@ class Decisions(Resource):
         outcome_entity: str | None = None,
         alternative_entities: Iterable[str] = (),
         status: Status = "completed",
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         **options: Unpack[_NoOptions],
     ) -> DecisionTrace:
         """Create a decision trace; fail if its id exists. Use content.upsert_facts for idempotent upserts.
@@ -53,7 +54,7 @@ class Decisions(Resource):
         @param outcome_entity (str | None): the resulting entity id.
         @param alternative_entities (Iterable[str]): entity ids that were considered and not chosen.
         @param status (Status): the decision status.
-        @param event_time (datetime | str | None): the decision's valid time.
+        @param event_time (date | str | None): the decision's valid time.
         @return (DecisionTrace): the recorded trace.
         """
         check_options(
@@ -105,7 +106,13 @@ class Decisions(Resource):
         """
         check_options("decisions.list", options, ["actor_entity", "status", "cursor", "limit"])
         return await self._page(
-            _ops.list_traces, actor_entity=actor_entity, status=status, cursor=cursor, limit=limit, by_id="decision"
+            _ops.list_traces,
+            actor_entity=actor_entity,
+            status=status,
+            cursor=cursor,
+            limit=limit,
+            by_id="decision",
+            scope=[_canonical_id(actor_entity), status],
         )
 
     def iterate(

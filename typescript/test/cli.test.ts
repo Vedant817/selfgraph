@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, describe, expect, it, vi } from "vitest";
@@ -288,6 +288,28 @@ describe("built CLI against Kuzu", () => {
     expect(readFileSync(join(outside, "secret.md"), "utf8")).toBe("secret");
   });
 
+  it.each(["Ann.md", ".selfgraph-export.json", "dangling"])("refuses an export when %s links out", (planted) => {
+    const ns = ["--namespace", `cli_export_escape_${planted.replace(/\W/g, "_")}`];
+    seed(ns, "Ann");
+    const base = join(dir, `escape-${planted}`);
+    const outside = join(base, "outside.txt");
+    const vault = join(base, "vault");
+    mkdirSync(vault, { recursive: true });
+    writeFileSync(outside, "precious");
+    const name = planted === "dangling" ? "Ann.md" : planted;
+    symlinkSync(planted === "dangling" ? join(base, "missing.md") : outside, join(vault, name));
+
+    const result = cli([...kuzu, ...ns, "export", "obsidian", vault, "--force"]);
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain(
+      `error[invalid_argument]: cannot write the vault to ${pyRepr(vault)}: ${pyRepr(name)} resolves outside it`,
+    );
+    expect(result.err).toContain("field: directory");
+    expect(readFileSync(outside, "utf8")).toBe("precious");
+    expect(existsSync(join(base, "missing.md"))).toBe(false);
+  });
+
   it("keeps proto and nested source metadata keys in diff JSON", async () => {
     const namespace = "cli_diff_proto";
     const text = '{"__proto__":"literal","nested":[{"__proto__":{"kept":true},"sibling":"kept"}]}';
@@ -371,6 +393,9 @@ describe("built CLI against Kuzu", () => {
       [["--instructions", "{nope"], {}, "invalid JSON in the inline instructions"],
       [["--instructions", join(dir, "nofile.json")], {}, "cannot read"],
       [["--uri", "graph.kuzu"], {}, "this looks like a Kuzu path; pass --store kuzu (or SELFGRAPH_STORE=kuzu)"],
+      [["--uri", "./g.sqlite"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
+      [["--uri", "g.db"], {}, "'g.db' is not a URI for the 'hydradb' store; this looks like a SQLite path"],
+      [["--uri", ":memory:"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
       [["--store", "falkordb", "--uri", "bolt://h:6379"], {}, "the 'falkordb' store expects host:port or a redis://"],
     ] as Array<[string[], Record<string, string>, string]>) {
       for (const command of ["version", "mcp"]) {
@@ -824,8 +849,10 @@ describe("built CLI against Kuzu", () => {
     ).items.find((r) => r.invalidated_by !== null);
     expect(acme?.invalidated_by).toBe((made.out as { id: string }).id);
     const res = cli([...g, "relation", "get", acme!.id]);
-    expect(res.code).toBe(1);
-    expect(res.err).toContain(`relation ${acme!.id} was invalidated by ${acme!.invalidated_by} at `);
+    expect(res.code).toBe(2);
+    expect(res.err).toContain(
+      `error[relation_invalidated]: relation ${acme!.id} was invalidated by ${acme!.invalidated_by} at `,
+    );
     expect(res.err).toContain("; use relation versions or relation list --include-invalidated");
     const none = cli([...g, "relation", "versions", "relation:ghost"]);
     expect([none.code, none.err]).toEqual([
@@ -942,8 +969,16 @@ describe("CLI settings", () => {
         port: number;
         graphName: string;
         clientOptions: Record<string, unknown>;
+        password: { getSecretValue(): string } | null;
       };
-      return [store.host, store.port, store.graphName, store.clientOptions];
+      expect(store.clientOptions).not.toHaveProperty("password");
+      const password = store.password?.getSecretValue();
+      return [
+        store.host,
+        store.port,
+        store.graphName,
+        { ...store.clientOptions, ...(password == null ? {} : { password }) },
+      ];
     };
     expect(built({ uri: "db:6390" })).toEqual(["db", 6390, "selfgraph", {}]);
     expect(built({ uri: "db:6390", auth: "u:p w", database: "g1" })).toEqual([
@@ -953,6 +988,7 @@ describe("CLI settings", () => {
       { username: "u", password: "p w" },
     ]);
     expect(built({ uri: "db", auth: "tok" })).toEqual(["db", 6379, "selfgraph", { password: "tok" }]);
+    expect(built({ uri: "cache.db" })).toEqual(["cache.db", 6379, "selfgraph", {}]);
     expect(built({ uri: "redis://u:p%40w@db:6390" })).toEqual([
       "db",
       6390,
@@ -1015,8 +1051,14 @@ describe("CLI settings", () => {
       SelfGraph.connect({ store: "kuzu", uri: join(dir, "warn.kuzu"), database: "x" }).close(),
     );
     expect(warnings).toContain("selfgraph: database is ignored by store kuzu");
-    for (const uri of ["graph.kuzu", join(dir, "db")]) {
-      expect(() => SelfGraph.connect({ uri })).toThrow('this looks like a Kuzu path; pass store: "kuzu"');
+    for (const [uri, engine, store] of [
+      ["graph.kuzu", "Kuzu", "kuzu"],
+      [join(dir, "db"), "SQLite", "sqlite"],
+      ["g.sqlite", "SQLite", "sqlite"],
+      ["g.db", "SQLite", "sqlite"],
+      [":memory:", "SQLite", "sqlite"],
+    ]) {
+      expect(() => SelfGraph.connect({ uri })).toThrow(`this looks like a ${engine} path; pass store: "${store}"`);
     }
   });
 

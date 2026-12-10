@@ -38,6 +38,7 @@ import { callTool, configure, TOOLS } from "../src/mcp.js";
 import { parseOrThrow } from "../src/models.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
+import { queryError } from "../src/stores/bolt.js";
 import { kuzuError } from "../src/stores/kuzu.js";
 import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVersion } from "./helpers.js";
 import { callProviderMessage } from "./llmServer.js";
@@ -247,6 +248,12 @@ describe("error codes", () => {
     Object.assign(busy, {
       connection: new Lazy(async () => ({ graph: { query: () => Promise.reject(new Error("Query timed out")) } })),
     });
+    const dropped = new FalkorDBStore();
+    Object.assign(dropped, {
+      connection: new Lazy(async () => ({
+        graph: { query: () => Promise.reject(new Error("Socket closed unexpectedly")) },
+      })),
+    });
     const strict = { schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" as const };
     const bare = new SelfGraph(g.store, { namespace: uniqueNs("bare"), schema_mode: "strict" });
     const failing = { generate: () => Promise.reject(new Error("boom")) };
@@ -287,6 +294,18 @@ describe("error codes", () => {
       read_only_query: () => TOOLS.find((t) => t.name === "run_cypher")!.run(g, { query: "CREATE (n)" } as never),
       remote_code_disabled: () =>
         TOOLS.find((t) => t.name === "index_code")!.run(g, { paths: ["https://example.test/team/app.git"] } as never),
+      profile_required: async () => {
+        await configure(settingsFromEnv({ tools: "core" }));
+        try {
+          return await TOOLS.find((t) => t.name === "insert_text")!.run(g, {
+            text: "x",
+            source_id: "s",
+            replace_source: true,
+          } as never);
+        } finally {
+          await configure();
+        }
+      },
       cypher_query_limit: () => g.runCypher(`RETURN 1 // ${" ".repeat(65_536)}`),
       cypher_run_limit: () => g.runCypher("UNWIND range(1, 2) AS i RETURN i", null, { max_rows: 1 }),
       scan_too_large: () => g.maintenance.duplicateEntities({ max_comparisons: 1 }),
@@ -345,11 +364,33 @@ describe("error codes", () => {
       write_too_large: () => hydradb.upsertNode("n", "Entity", "x", { id: "x", blob: "x".repeat(3_000_000) }),
       write_conflict: () => mapError(hydradb, "", "transaction conflict"),
       store_busy: () => busy.runCypher("RETURN 1"),
+      connection_lost: () => dropped.runCypher("RETURN 1"),
       internal_error: () => raise(internalError(new Error("boom"))),
     };
     for (const [code, call] of Object.entries(triggers)) codes[code] = await codeOf(call);
     expect(codes).toEqual(Object.fromEntries(Object.keys(HINTS).map((code) => [code, code])));
   }, 60_000);
+
+  it("reports a dropped connection as retryable and a failed connect as unreachable", () => {
+    const uri = "bolt://127.0.0.1:7687";
+    const dropped = [
+      "Failed to read from defunct connection IPv4Address(('127.0.0.1', 7687))",
+      "Failed to connect to server. Caused by: read ECONNRESET",
+      "Connection was closed by server",
+    ];
+    const failed = [
+      "Couldn't connect to 127.0.0.1:7687:\nConnection to 127.0.0.1:7687 closed with incomplete handshake",
+      "Failed to connect to server. Caused by: connect ECONNREFUSED 127.0.0.1:7687",
+    ];
+    const mapped = [...dropped, ...failed].map((message) =>
+      queryError(Object.assign(new Error(message), { code: "ServiceUnavailable" }), uri, null, "Cypher", () => false),
+    );
+    expect(mapped.map((e) => [e.constructor.name, e.code, e.retryable])).toEqual([
+      ...Array(3).fill(["TransientError", "connection_lost", true]),
+      ...Array(2).fill(["StoreError", "store_unreachable", false]),
+    ]);
+    expect(mapped[2]?.message).toBe("lost the connection to bolt://127.0.0.1:7687: Connection was closed by server");
+  });
 
   it("reads a failed connection in plain words", () => {
     const bolt = (cause: string) => new Error(`Failed to connect to server. Caused by: ${cause}`);
@@ -443,6 +484,33 @@ describe("error codes", () => {
     expect(() => checkSettings(settingsFromEnv(overrides, {}))).toThrow(expect.objectContaining({ code, field }));
   });
 });
+it("raises cypher_run_limit when a FalkorDB result reaches the server RESULTSET_SIZE", async () => {
+  const threeRows = (cap: number | Error): FalkorDBStore => {
+    const query = async () => ({ headers: ["x"], data: [{ x: 1 }, { x: 2 }, { x: 3 }] });
+    const configGet = async () => {
+      if (cap instanceof Error) throw cap;
+      return ["RESULTSET_SIZE", cap];
+    };
+    const connection = new Lazy(async () => ({ graph: { query }, client: { configGet } }));
+    return Object.assign(new FalkorDBStore(), { connection });
+  };
+  await expect(threeRows(3).runCypher("RETURN 1", null, { max_rows: 10 })).rejects.toMatchObject({
+    code: "cypher_run_limit",
+    field: undefined,
+    message:
+      "run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of 3 rows, which drops any rows past it",
+  });
+  const under: Array<[number | Error, number | null]> = [
+    [-1, null],
+    [4, null],
+    [new Error("denied"), null],
+    [3, 2],
+  ];
+  for (const [cap, max_rows] of under) {
+    expect((await threeRows(cap).runCypher("RETURN 1", null, { max_rows })).rows).toHaveLength(3);
+  }
+});
+
 it("gives actionable repair guidance for common coded errors", () => {
   for (const [code, hint] of [
     [

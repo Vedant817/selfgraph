@@ -1,3 +1,4 @@
+import random
 import sys
 import unicodedata
 
@@ -200,23 +201,25 @@ def test_combining_marks_follow_one_pinned_table():
 
 def test_format_characters_inside_a_name_do_not_split_it():
     names = ["Ac\u200bme", "Ac\u200dme", "Ac\u00adme", "Ac\u2060me", "Ac\ufeffme", "\ufeffAcme", "Acme\u200f"]
+    names += ["Ac\u180bme", "Acme\u180f"]
     assert [ids.entity_id("Person", name) for name in names] == ["person:acme"] * len(names)
     assert ids.entity_id("Company", "Acme\u200b Inc\u00ad.") == "company:acme"
     assert ids.entity_id("Person", "Jane\u200b Doe") == "person:jane-doe"
 
 
 def test_a_name_made_only_of_format_characters_is_empty():
-    for name in ("\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad"):
+    for name in ("\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad", "\u180b"):
         with pytest.raises(ValidationError, match="entity name cannot be empty"):
             ids.entity_id("Person", name)
 
 
 def test_format_characters_follow_one_pinned_table():
-    assert [ids._FORMAT.match(ch) is not None for ch in "\u00ad\u200b\u2060\ufeff\U000e0001"] == [True] * 5
+    assert [ids._FORMAT.match(ch) is not None for ch in "\u00ad\u180b\u200b\u2060\ufeff\U000e0001"] == [True] * 6
     assert [ids._FORMAT.match(ch) is not None for ch in "a \u0301\ufe0f\u3000"] == [False] * 5
     if unicodedata.unidata_version != "15.0.0":
         pytest.skip("the table is checked against the Unicode 15.0 data of Python 3.12")
     formats = {cp for cp in range(sys.maxunicode + 1) if unicodedata.category(chr(cp)) == "Cf"}
+    formats |= set(range(0x180B, 0x1810))
     assert {cp for cp in range(sys.maxunicode + 1) if ids._FORMAT.match(chr(cp))} == formats
 
 
@@ -241,3 +244,66 @@ def test_entity_type_colons_rejected(bad_type):
         str(caught.value)
         == f"entity type {bad_type!r} cannot contain ':', which separates an entity id's type and name"
     )
+
+
+_ID_ALPHABET = [
+    "a",
+    "B",
+    " ",
+    "-",
+    ":",
+    ".",
+    "+",
+    "#",
+    "\u0130",
+    "\ufb01",
+    "\u00e9",
+    "e\u0301",
+    "\u2122",
+    "\t",
+    "",
+    "1",
+]
+
+
+def _random_text(rng):
+    return "".join(rng.choice(_ID_ALPHABET) for _ in range(rng.randint(0, 8)))
+
+
+def _outcome(fn, *args):
+    try:
+        return fn(*args)
+    except ValidationError as exc:
+        return ("error", exc.code, exc.field, str(exc))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_cached_id_derivations_match_the_uncached_ones_on_random_text(seed):
+    rng = random.Random(seed)
+    for _ in range(50):
+        a, b, c = _random_text(rng), _random_text(rng), _random_text(rng)
+        cases = [
+            (ids.entity_id, (rng.choice(["Company", "Person", a]), b)),
+            (ids._canonical_id, (f"{a}:{b}",)),
+            (ids.normalize_rel_type, (a,)),
+            (ids.relation_id, (f"x:{a}", b, f"y:{c}")),
+        ]
+        for fn, args in cases:
+            expected = _outcome(fn.__wrapped__, *args)
+            assert _outcome(fn, *args) == expected
+            assert _outcome(fn, *args) == expected
+
+
+def test_repeated_entity_ids_canonicalise_each_name_once(monkeypatch):
+    calls = []
+    real = ids._canonical_name
+    monkeypatch.setattr(ids, "_canonical_name", lambda *args: calls.append(args) or real(*args))
+    assert {ids.entity_id("Company", "Repeat Once Holdings") for _ in range(50)} == {"company:repeat-once"}
+    assert len(calls) <= 1
+    assert ids.entity_id(type="Person", name="Kw Ann") == "person:kw-ann"
+    assert ids.relation_id(from_entity="a:x", type="knows", to_entity="b:y") == ids.relation_id("a:x", "KNOWS", "b:y")
+    for bad in (["x"], {"a": 1}, None, 3):
+        with pytest.raises(ValidationError) as caught:
+            ids.entity_id("Person", bad)
+        assert str(caught.value) == f"entity name must be a string, got {ids.type_name(bad)}"
+    assert ids._canonical_id({"a": 1}) == {"a": 1}

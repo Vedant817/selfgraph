@@ -4,12 +4,12 @@ from functools import partial
 from typing import Any
 
 from . import _ops
-from ._serde import L_EDGE_KEY, L_ENTITY, L_SCHEMA, LABELS
+from ._serde import L_EDGE_KEY, L_ENTITY, L_SCHEMA, L_WRITE_GENERATION, LABELS
 from .errors import ValidationError
 from .ids import type_name
 
 SNAPSHOT_VERSION = 1
-_SNAPSHOT_LABELS = tuple(label for label in LABELS if label != L_EDGE_KEY)
+_SNAPSHOT_LABELS = tuple(label for label in LABELS if label not in (L_EDGE_KEY, L_WRITE_GENERATION))
 
 
 def _local(props: dict) -> dict:
@@ -148,6 +148,7 @@ async def drop_rows(runner: Any, ns: str) -> dict[str, int]:
     @param ns (str): the namespace to drop.
     @return (dict[str, int]): the nodes deleted.
     """
+    await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
     deleted = 0
     for label in _SNAPSHOT_LABELS:
         deleted += await runner.delete_nodes_by(ns, label, equals={})

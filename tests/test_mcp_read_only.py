@@ -74,6 +74,7 @@ def test_read_only_server_lists_only_reads_and_refuses_writes():
 
 CORE = [
     "check_answerable",
+    "check_citations",
     "check_readiness",
     "find_entities",
     "find_path",
@@ -142,9 +143,37 @@ def test_default_server_lists_the_core_tools_and_refuses_the_rest():
             server = srv.build_server()
             assert sorted(t.name for t in run(server.list_tools())) == CORE
             result = run(server.call_tool("upsert_facts", {}))
-            assert result.is_error and result.structured_content["error"] == "unknown tool 'upsert_facts'"
+            assert result.is_error and result.structured_content["error"] == (
+                "unknown tool 'upsert_facts'; call insert_facts, which does the same"
+            )
     finally:
         run(srv.configure())
+
+
+def test_descriptions_name_only_served_tools_and_unknown_tools_name_the_profile():
+    every = {fn.__name__ for fn in srv.TOOLS}
+    for profile in ("core", "write", "admin", "all"):
+        served = srv._served_tools(False, profile)
+        names = {fn.__name__ for fn in served}
+        assert [(fn.__name__, w) for fn in served for w in sorted(every - names) if w in fn.__doc__] == []
+    profile_message = "unknown tool {!r}; the {} profile serves it: pass --tools {} (or SELFGRAPH_TOOLS={})"
+    for name, tools, profile in (("get_entity", "core", "write"), ("run_cypher", "write", "admin")):
+        err = srv._unknown_tool(name, False, tools, False)
+        assert (str(err), err.code, err.field) == (
+            profile_message.format(name, profile, profile, profile),
+            "invalid_argument",
+            "tools",
+        )
+    assert str(srv._unknown_tool("upsert_text", False, "admin", False)) == (
+        "unknown tool 'upsert_text'; call insert_text, which does the same"
+    )
+    for name, read_only, pinned in (
+        ("create_entity", True, False),
+        ("run_cypher", False, True),
+        ("nope", False, False),
+    ):
+        err = srv._unknown_tool(name, read_only, "core", pinned)
+        assert (str(err), err.field) == (f"unknown tool {name!r}", None)
 
 
 PIN_MESSAGE = "pin_namespace must be true or false (1, true, yes, on, 0, false, no, off), got"

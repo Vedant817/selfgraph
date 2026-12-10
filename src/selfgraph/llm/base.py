@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TypeVar
 from urllib.parse import urlsplit
 
+from pydantic import SecretStr
+
 from ..errors import (
     _DANGLING,
     KEY_SOURCES,
@@ -94,6 +96,52 @@ def _auto_tool_choice(acompletion: Callable[..., Awaitable[T]]) -> Callable[...,
         return await acompletion(*args, **kwargs)
 
     return call
+
+
+def _with_key(acompletion: Callable[..., Awaitable[T]], key: SecretStr) -> Callable[..., Awaitable[T]]:
+    """Wrap litellm's acompletion so the API key is added per call, outside the kwargs instructor keeps on its errors.
+
+    @param acompletion (Callable[..., Awaitable[T]]): litellm's acompletion function.
+    @param key (SecretStr): the API key.
+    @return (Callable[..., Awaitable[T]]): a function that sends the key with each call.
+    """
+
+    async def call(*args: object, **kwargs: object) -> T:
+        return await acompletion(*args, api_key=key.get_secret_value(), **kwargs)
+
+    return call
+
+
+def _forget_key(exc: BaseException, key: SecretStr | None) -> None:
+    """Mask the API key in the HTTP requests that an error, its retries, cause, and context keep.
+
+    @param exc (BaseException): the raised error.
+    @param key (SecretStr | None): the API key.
+    @return (None): nothing; the requests are changed in place.
+    """
+    secret = None if key is None else key.get_secret_value()
+    if not secret:
+        return
+    seen: set[int] = set()
+    pending: list[object] = [exc]
+    while pending:
+        err = pending.pop()
+        if not isinstance(err, BaseException) or id(err) in seen:
+            continue
+        seen.add(id(err))
+        attempts = getattr(err, "failed_attempts", None) or []
+        pending += [err.__cause__, err.__context__, *(getattr(a, "exception", None) for a in attempts)]
+        held = vars(err)
+        response = getattr(held.get("response"), "__dict__", {})
+        for request in (held.get("request"), held.get("_request"), response.get("_request")):
+            headers = getattr(request, "headers", None)
+            if headers is None:
+                continue
+            for name, value in list(headers.items()):
+                if secret in value:
+                    headers[name] = "***"
+            if secret in str(request.url):
+                request.url = type(request.url)(str(request.url).replace(secret, "***"))
 
 
 def _causes(exc: BaseException) -> Iterator[BaseException]:
@@ -295,6 +343,8 @@ class _UnifiedLLMClient:
         mode = instructor.Mode.JSON if family in _JSON_MODE_PROVIDERS else instructor.Mode.TOOLS
         if mode is instructor.Mode.TOOLS and _rejects_forced_tools(self._model):
             acompletion = _auto_tool_choice(acompletion)
+        if config.api_key is not None:
+            acompletion = _with_key(acompletion, config.api_key)
         self._client = instructor.from_litellm(acompletion, mode=mode)
 
     async def generate(self, *, system: str, user: str, output: type[T]) -> T:
@@ -312,8 +362,6 @@ class _UnifiedLLMClient:
         kwargs = {"max_retries": self._config.max_retries, "num_retries": 0, "drop_params": True}
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
-        if self._config.api_key is not None:
-            kwargs["api_key"] = self._config.api_key.get_secret_value()
         if self._config.base_url is not None:
             kwargs["api_base"] = self._config.base_url
         if self._config.timeout is not None:
@@ -324,6 +372,7 @@ class _UnifiedLLMClient:
                     model=self._model, messages=messages, response_model=output, **kwargs
                 )
             except Exception as exc:
+                _forget_key(exc, self._config.api_key)
                 fatal = _fatal(exc, self._config, self._model)
                 if fatal is not None:
                     raise fatal from exc
@@ -372,6 +421,7 @@ class _LibraryEmbedder:
             )
             return [item["embedding"] for item in sorted(response.data, key=lambda item: item["index"])]
         except Exception as exc:  # noqa: BLE001
+            _forget_key(exc, config.api_key)
             raise _fatal(exc, config, model) or ExtractionError(
                 f"embedding failed: {summarize_error(exc, config.base_url)}"
             ) from None

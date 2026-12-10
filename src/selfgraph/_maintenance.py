@@ -16,6 +16,7 @@ from ._serde import (
     L_MERGE_ENTRY,
     L_PROFILE,
     L_SOURCE,
+    L_SOURCE_VERSION,
     L_TRACE,
     R_CONSIDERED,
     _dumps,
@@ -404,8 +405,8 @@ async def compact_history(
 ) -> tuple[PruneBatch, dict[str, int]]:
     """Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
 
-    A relation deleted whole goes through the normal delete. A trimmed relation is rewritten with only the versions
-    it keeps, each under its own revision.
+    A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so
+    a run cut off part way never touches a version it keeps, and running it again finishes the rest.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -420,15 +421,13 @@ async def compact_history(
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
     versions = await _ops._relation_versions(runner, ns, rids)
     whole, certified, keep = plan_history(versions, before, include_certified)
-    rows = [(e["type"], e["from_id"], e["to_id"], e["props"]) for edges in keep.values() for e in edges]
-    await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     counts = await _ops.delete_relations(runner, ns, whole, caps)
     trimmed: dict[str, int] = {}
     for rid, edges in keep.items():
-        trimmed[rid] = await runner.delete_edges(ns, rid) - len(edges)
+        kept = {_ops._revision(e) for e in edges}
+        doomed = sorted({_ops._revision(e) for e in versions[rid]} - kept)
+        trimmed[rid] = await runner.delete_edges(ns, rid, doomed)
         counts["deleted_relation_versions"] += trimmed[rid]
-    if rows:
-        await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
     return PruneBatch(counts, [], whole, certified, []), trimmed
 
 
@@ -581,7 +580,7 @@ async def merge_relations(
 
 
 async def _move_evidence(runner: Any, ns: str, moved: Mapping[str, str]) -> None:
-    """Move the evidence of entities or relations that changed id onto their new ids, rederiving each evidence id.
+    """Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -616,10 +615,32 @@ def _relation_ids(edges: list[dict], ends: Mapping[str, str], rtype: str | None)
     return moved
 
 
+def _moved_rows(
+    edges: list[dict], ends: Mapping[str, str], rtype: str | None, moved: Mapping[str, str]
+) -> list[tuple[str, str, str, dict]]:
+    """The rows that write every version of some relations onto new endpoints or a new type, under their new ids.
+
+    @param edges (list[dict]): every version of the relations that move.
+    @param ends (Mapping[str, str]): each entity id that changes to its new id.
+    @param rtype (str | None): the new relation type, or None to keep each one's type.
+    @param moved (Mapping[str, str]): each relation id to its new id.
+    @return (list[tuple[str, str, str, dict]]): the rows, as create_edges takes them.
+    """
+    rows = []
+    for e in edges:
+        by = e["props"].get("invalidated_by")
+        props = {**e["props"], "id": moved[e["props"]["id"]], **({"invalidated_by": moved.get(by, by)} if by else {})}
+        rows.append((rtype or e["type"], ends.get(e["from_id"], e["from_id"]), ends.get(e["to_id"], e["to_id"]), props))
+    return rows
+
+
 async def move_relations(
     runner: Any, ns: str, edges: list[dict], ends: Mapping[str, str], rtype: str | None = None
 ) -> dict[str, str]:
-    """Rewrite every version of some relations onto new endpoints or a new type, keeping their history and evidence.
+    """Write every version of some relations onto new endpoints or a new type, keeping their history and evidence.
+
+    The old versions stay for the caller to delete once everything that names them has moved, so a move cut off part
+    way leaves them for the next run to move again.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -629,14 +650,8 @@ async def move_relations(
     @return (dict[str, str]): each moved relation id to its new id.
     """
     moved = _relation_ids(edges, ends, rtype)
-    rows = []
-    for e in edges:
-        by = e["props"].get("invalidated_by")
-        props = {**e["props"], "id": moved[e["props"]["id"]], "invalidated_by": moved.get(by, by)}
-        rows.append((rtype or e["type"], ends.get(e["from_id"], e["from_id"]), ends.get(e["to_id"], e["to_id"]), props))
+    rows = _moved_rows(edges, ends, rtype, moved)
     await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
-    for rid in moved:
-        await runner.delete_edges(ns, rid)
     await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
     await _ops.repoint_retired(runner, ns, edges, moved)
     await _move_evidence(runner, ns, moved)
@@ -648,7 +663,8 @@ async def rename_entity_type(runner: Any, ns: str, old: str, new: str, apply: bo
 
     An entity keeps the name part of its id under the new type's prefix. Its relations keep every version, and a
     relation, preference, or decision id derived from it is derived again. Evidence, profiles, decision steps, and the
-    survivor and rewrites of merge records follow. Nothing is written when a new id is already stored.
+    survivor and rewrites of merge records follow. Nothing is written when a new id is already stored by another
+    entity.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -694,6 +710,10 @@ async def retype_entity(
 async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: str, apply: bool) -> RenameTypeResult:
     """Give some entities a new type and id, and move everything that references them to the new ids.
 
+    Each old entity is first marked with its new id, everything is written at its new id before the old one is deleted,
+    and the old entities go last, so a run cut off part way leaves them for the next run to finish; the new id of a
+    marked entity is that unfinished run, not a conflict.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param entities (list[Entity]): the entities that change type.
@@ -725,14 +745,17 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     )
     prefs = [e for e in every if {e["from_id"], e["to_id"], e["props"].get("about_entity")} & {*profiles, *eids}]
     rids = _relation_ids(edges, moved, None)
+    touching = await _ops._traces_touching_entities(runner, ns, eids)
     tids = {
-        *await _ops._traces_touching_entities(runner, ns, eids),
+        *touching,
         *await _ops._traces_touching_relations(runner, ns, [r for r, n in rids.items() if r != n]),
         *(
             e["from_id"]
             for e in await _ops._edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", eids, type=R_CONSIDERED)
         ),
     }
+    stored = await _ops._nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
+    taken = await _ops._nodes_by_id(runner, ns, L_ENTITY, list(moved.values()))
     result = RenameTypeResult(
         dry_run=not apply,
         old=old,
@@ -741,7 +764,7 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
         relations=len(rids),
         preferences=len({e["props"]["id"] for e in prefs}),
         decisions=len(tids),
-        conflicts=sorted(await _ops._nodes_by_id(runner, ns, L_ENTITY, list(moved.values()))),
+        conflicts=sorted(nid for eid, nid in moved.items() if nid in taken and stored[eid].get("retype_to") != nid),
     )
     if not apply:
         return result
@@ -750,7 +773,6 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     for e in entities:
         if e.id not in moved:
             await runner.remove_node_label(ns, L_ENTITY, e.id, e.type)
-    stored = await _ops._nodes_by_id(runner, ns, L_ENTITY, [e.id for e in entities])
     rows = [
         (
             swap(e.id),
@@ -760,6 +782,7 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
         for e in entities
     ]
     await _ops._precheck_nodes(runner, ns, L_ENTITY, rows)
+    await runner.upsert_nodes(ns, L_ENTITY, [(eid, {**stored[eid], "retype_to": nid}) for eid, nid in moved.items()])
     await runner.upsert_nodes(ns, L_ENTITY, rows, extra_label=new)
     rids = await move_relations(runner, ns, edges, moved)
     await _move_evidence(runner, ns, moved)
@@ -777,14 +800,38 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
         pids[p["id"]] = _ids.preference_id(subject, stance, p["key"], value) if derived else p["id"]
         props = {**p, "id": pids[p["id"]], "subject_entity": subject, "about_entity": swap(p.get("about_entity"))}
         rows.append((e["type"], _ids.profile_id(subject), value, props))
-    for pid in pids:
-        await runner.delete_edges(ns, pid)
     await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows)
+    dids = await _move_traces(runner, ns, tids, swap, rids)
+    merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
+    await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
+    await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
+    for did in sorted(d for d in tids if dids.get(d) != d):
+        await _ops._delete_moved_trace(runner, ns, did, touching.get(did, ()))
+    for eid in eids:
+        for rtype in sorted({e["type"] for e in edges}):
+            await runner.delete_edges_touching_by_type(ns, L_ENTITY, eid, rtype)
+    await _move_traces(runner, ns, await _ops._traces_touching_entities(runner, ns, eids), swap, rids)
+    await runner.delete_nodes(ns, L_PROFILE, profiles)
+    await _ops.delete_entity_nodes(runner, ns, eids)
+    return result
+
+
+async def _move_traces(
+    runner: Any, ns: str, tids: Iterable[str], swap: Callable[[Any], Any], rids: Mapping[str, str]
+) -> dict[str, str]:
+    """Write some decisions at their new ids with their references moved, rereading each step's relation ends.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param tids (Iterable[str]): the decision ids.
+    @param swap (Callable[[Any], Any]): each entity id to its new id.
+    @param rids (Mapping[str, str]): each moved relation id to its new id.
+    @return (dict[str, str]): each decision id to its new id.
+    """
     dids = {}
     for d in await _ops.get_traces(runner, ns, sorted(tids)):
         derived = d.id == _ids.decision_id(d.actor_entity, d.title)
         dids[d.id] = _ids.decision_id(swap(d.actor_entity), d.title) if derived else d.id
-        await _ops._delete_trace_quietly(runner, ns, d.id)
         await _ops.upsert_trace(
             runner,
             ns,
@@ -797,12 +844,7 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
             updated_at=d.updated_at,
             **d.model_dump(include={"title", "summary", "rationale", "status", "event_time"}),
         )
-    merges = await _ops._nodes_where(runner, ns, L_MERGE, "survivor_id", eids)
-    await runner.upsert_nodes(ns, L_MERGE, [(m["id"], {**m, "survivor_id": swap(m["survivor_id"])}) for m in merges])
-    await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
-    await runner.delete_nodes(ns, L_PROFILE, profiles)
-    await _ops.delete_entity_nodes(runner, ns, eids)
-    return result
+    return dids
 
 
 def _moved_rewrite(rw: dict, ents: Mapping[str, str], ids: Mapping[str, Mapping[str, str]]) -> dict:
@@ -856,8 +898,9 @@ async def _move_merge_rewrites(
 async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: bool) -> RenameTypeResult:
     """Give every relation of one type, with every version, a new type, deriving its id again when it was derived.
 
-    Evidence, decision steps, and the relations each one retired follow the new ids. Nothing is written when a new id
-    is already stored.
+    Evidence, decision steps, and the relations each one retired follow the new ids before the old versions are
+    deleted, so a run cut off part way leaves them for the next run to finish. Nothing is written when a new id is
+    already stored by another relation.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -873,7 +916,7 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     rids = _relation_ids(edges, {}, new)
     changed = [rid for rid, nid in rids.items() if rid != nid]
     tids = await _ops._traces_touching_relations(runner, ns, changed)
-    conflicts = sorted({rids[rid] for rid in changed if await _ops.relation_exists(runner, ns, rids[rid])})
+    conflicts = await _taken_relations(runner, ns, _moved_rows(edges, {}, new, rids), {rids[rid] for rid in changed})
     result = RenameTypeResult(
         dry_run=not apply, old=rtype, new=new, relations=len(rids), decisions=len(tids), conflicts=conflicts
     )
@@ -882,7 +925,30 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     if conflicts:
         raise ConflictError("Relation", conflicts[0])
     await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    for source in sorted({e["from_id"] for e in edges}):
+        await runner.delete_edges_touching_by_type(ns, L_ENTITY, source, rtype)
     return result
+
+
+async def _taken_relations(runner: Any, ns: str, rows: list[tuple[str, str, str, dict]], ids: set[str]) -> list[str]:
+    """The ids among some new relation ids that hold a stored version other than the rows a move writes there.
+
+    A version a move already wrote is the move's own unfinished run, not a conflict.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rows (list[tuple[str, str, str, dict]]): the rows the move writes, as create_edges takes them.
+    @param ids (set[str]): the new ids to check.
+    @return (list[str]): the ids taken by another relation, sorted.
+    """
+    planned = [row for row in rows if row[3]["id"] in ids]
+
+    def ours(edge: dict) -> bool:
+        ends = (edge["type"], edge["from_id"], edge["to_id"])
+        return any(ends == row[:3] and _ops._json_equal(edge["props"], row[3]) for row in planned)
+
+    stored = await _ops._relation_versions(runner, ns, sorted(ids))
+    return sorted(rid for rid, versions in stored.items() if not all(map(ours, versions)))
 
 
 def referenced(
@@ -976,7 +1042,8 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     @param ns (str): namespace.
     @param schema (Schema | None): the schema to check types against, or None.
     @return (tuple[dict[str, Any], list[LintIssue]]): the counts of entities, current relations, current
-        preferences, decisions, and sources, entities and current relations by type, and the lint issues.
+        preferences, decisions, and sources with a version not replaced, entities and current relations by type, and the
+        lint issues.
     """
     entities = await scan_entities(runner, ns)
     relations = await scan_relations(runner, ns)
@@ -985,13 +1052,15 @@ async def inspect(runner: Any, ns: str, schema: Schema | None) -> tuple[dict[str
     )
     decisions = await _ops._paged(partial(_ops.list_traces, runner, ns, actor_entity=None, status=None))
     sources = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE, order_by="id"))
+    versions = await _ops._paged(partial(runner.match_nodes, ns, L_SOURCE_VERSION, order_by="id"))
+    live = {row["source_id"] for row in versions if row.get("replaced_by") is None}
     evidence = await _ops._paged(partial(runner.match_nodes, ns, L_EVIDENCE, order_by="id"))
     counts = {
         "entities": len(entities),
         "relations": len(relations),
         "preferences": len(preferences),
         "decisions": len(decisions),
-        "sources": len(sources),
+        "sources": sum(row["source_id"] in live for row in sources),
         "entity_types": _by_type(entities),
         "relation_types": _by_type(relations),
     }

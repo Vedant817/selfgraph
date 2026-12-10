@@ -1,7 +1,7 @@
 const MICROS = new WeakMap<Date, { time: number; micro: number }>();
 
 const ISO_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?)?)?(?:[ \t\n\r\f\v]*(Z|z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?))?$/;
+  /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[Tt ](\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?)?)?(?:[ \t\n\r\f\v]*(Z|z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?))?)?)?$/;
 
 function pad(n: number, width = 2): string {
   return String(n).padStart(width, "0");
@@ -83,9 +83,10 @@ export function jsonIso(d: Date): string {
 /**
  * Parse the ISO 8601 forms SelfGraph reads and writes; offset-less text is UTC.
  *
- * The text is YYYY-MM-DD, then optionally T, t, or a space and HH, HH:MM, or HH:MM:SS with a 1 to 9 digit fraction
- * after '.' or ',', truncated to microseconds. Then optional ASCII whitespace and Z, z, or an offset of +HH, +HHMM,
- * +HH:MM, +HHMMSS, or +HH:MM:SS below 24 hours. Python's parse_time accepts the same grammar.
+ * The text is YYYY or YYYY-MM, read as the start of that year or month, or YYYY-MM-DD, then optionally T, t, or a
+ * space and HH, HH:MM, or HH:MM:SS with a 1 to 9 digit fraction after '.' or ',', truncated to microseconds. Then
+ * optional ASCII whitespace and Z, z, or an offset of +HH, +HHMM, +HH:MM, +HHMMSS, or +HH:MM:SS below 24 hours.
+ * Python's parse_time accepts the same grammar.
  *
  * @param text (string): the ISO text.
  * @return (Date): the date, keeping microseconds beyond milliseconds for exact re-encoding.
@@ -95,8 +96,8 @@ export function parseIso(text: string): Date {
   if (!m) throw new RangeError(`Invalid ISO 8601 string: ${JSON.stringify(text)}`);
   const [, ys, mos, ds, hs, mis, ss, frac, tz] = m;
   const year = Number(ys);
-  const month = Number(mos);
-  const day = Number(ds);
+  const month = mos ? Number(mos) : 1;
+  const day = ds ? Number(ds) : 1;
   const hour = hs ? Number(hs) : 0;
   const minute = mis ? Number(mis) : 0;
   const second = ss ? Number(ss) : 0;

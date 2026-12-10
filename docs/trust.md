@@ -28,7 +28,7 @@ report = await graph.readiness()
 | `ready` | True when the store is reachable and the namespace has at least one entity. |
 | `reachable`, `error` | Whether the store answered, and its error when it did not. An unreachable store is reported, not raised. A store that refuses to read every item (`unsupported_read`) is reported ready and reachable, with that error, no counts, and only the `missing_trgm_index` lint. |
 | `store`, `namespace`, `has_schema` | The store class, the namespace, and whether a schema is set. |
-| `counts` | Entities, current relations, current preferences, decisions, and sources, then `entity_types` and `relation_types`: each type with its count of entities and of current relations, in type order. A placeholder counts under its type. |
+| `counts` | Entities, current relations, current preferences, decisions, and sources that still have a version not replaced or removed, then `entity_types` and `relation_types`: each type with its count of entities and of current relations, in type order. A placeholder counts under its type. |
 | `lint` | Each problem found, as `{code, count, sample}`, with up to five ids in id order (for `missing_trgm_index`, up to five statements). |
 
 | Lint code | Means |
@@ -192,7 +192,10 @@ returns no rows. `warnings` names:
 - each label or relationship type the namespace never stored, with the stored
   ones;
 - each `name` literal no entity has exactly, when one differs only by letter
-  case or spacing.
+  case or spacing;
+- on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
+  `RELATES`), each relationship type used in a pattern, with a note to match that
+  edge type and filter on `r.etype`.
 
 When the backend rejects the query instead (Kuzu does for an unknown label), the
 same notes are appended to the error. The notes read every entity and relation,

@@ -1,3 +1,13 @@
+import { FORMAT_CLASS } from "./marks.js";
+import { IGNORABLE_CLASS, PICTOGRAPHIC_CLASS } from "./unicode.js";
+
+const ESCAPED = new RegExp(
+  `((?:[${PICTOGRAPHIC_CLASS}][\\ufe0f\\u{1f3fb}-\\u{1f3ff}]?\\u200d)+[${PICTOGRAPHIC_CLASS}][\\ufe0e\\ufe0f]?` +
+    `|[${PICTOGRAPHIC_CLASS}][\\ufe0e\\ufe0f]|[0-9#*]\\ufe0f(?=\\u20e3))` +
+    `|[\\x00-\\x08\\x0a-\\x1f\\x7f-\\x9f${FORMAT_CLASS}${IGNORABLE_CLASS}]`,
+  "gu",
+);
+
 /**
  * Contain stored content before admitting it to an LLM prompt's SDK-owned structure.
  *
@@ -6,23 +16,15 @@
  * @return (string): display-safe content with no unlabelled physical lines.
  */
 export function contextPayload(text: string, header: string | null = null): string {
-  const normalized = text.replaceAll("\r\n", "\n");
   const rows: string[] = [""];
-  for (const c of normalized) {
-    const n = c.codePointAt(0)!;
-    if ([10, 13, 11, 12, 28, 29, 30, 133, 8232, 8233].includes(n)) {
-      rows.push("");
-    } else {
-      const control =
-        (n < 32 && n !== 9) ||
-        (n >= 127 && n <= 159) ||
-        [0x061c, 0x200e, 0x200f].includes(n) ||
-        (n >= 0x202a && n <= 0x202e) ||
-        (n >= 0x2066 && n <= 0x2069);
-      rows[rows.length - 1] += control ? `\\u${n.toString(16).padStart(4, "0")}` : c;
-    }
+  for (const c of text.replaceAll("\r\n", "\n")) {
+    if ([10, 13, 11, 12, 28, 29, 30, 133, 8232, 8233].includes(c.codePointAt(0)!)) rows.push("");
+    else rows[rows.length - 1] += c;
   }
-  return header ? rows.map((row) => `${header} | ${row}`).join("\n") : rows.join("\\n");
+  const rendered = rows.map((row) =>
+    row.replace(ESCAPED, (c, emoji?: string) => emoji ?? `\\u${c.codePointAt(0)!.toString(16).padStart(4, "0")}`),
+  );
+  return header ? rendered.map((row) => `${header} | ${row}`).join("\n") : rendered.join("\\n");
 }
 
 /**

@@ -43,7 +43,7 @@ or `--contradiction` on an insert or `relation create`) wins after it.
 
 | Flag | Meaning |
 |------|---------|
-| `--store` | `hydradb`, `neo4j`, `cypher`, `memgraph`, `falkordb`, `postgres` (read-only Postgres tables, see [Backends](backends.md#postgres-tables-read-only)), `kuzu`, or `sqlite` ([SQLite](backends.md#sqlite)). Default: embedded `sqlite` at [one file per project](backends.md#from-settings), or `hydradb` when `--uri` is given. So a Kuzu path needs `--store kuzu --uri graph.kuzu`. |
+| `--store` | `hydradb`, `neo4j`, `cypher`, `memgraph`, `falkordb`, `postgres` (read-only Postgres tables, see [Backends](backends.md#postgres-tables-read-only)), `kuzu`, or `sqlite` ([SQLite](backends.md#sqlite)). Default: embedded `sqlite` at [one file per project](backends.md#from-settings), or `hydradb` when `--uri` is given. So a file path needs its store too: `--store sqlite --uri graph.sqlite` or `--store kuzu --uri graph.kuzu`. |
 | `--uri` | Bolt URI for the Bolt stores. File path for `kuzu` and `sqlite`, default one per project. `host:port` or a `redis://`, `rediss://`, `falkor://`, or `falkors://` URL for `falkordb` ([details](backends.md#from-settings)). A `postgresql://` URI with the login for `postgres`. |
 | `--auth` | `user:password`, or a bare token with user `neo4j`. For `falkordb`, `user:password` or a bare password for the default user; it wins over credentials in the URI. |
 | `--database` | Bolt: database name (default: the server default). FalkorDB: graph name (default `selfgraph`). Postgres: the pg_hydradb graph name, required. |
@@ -75,7 +75,7 @@ first command that opens the graph. `version` and `mcp` still start.
 | Bad input | Error |
 |-----------|-------|
 | `--uri` empty | An error, not the default store. |
-| `--uri` scheme-less and ending in `.kuzu` or containing a path separator, with a store other than `kuzu` (`--uri graph.kuzu version`) | A hint to pass `--store kuzu`. |
+| `--uri` scheme-less and ending in `.kuzu`, `.sqlite`, or `.db`, equal to `:memory:`, or containing a path separator, with a server store (`--uri graph.kuzu version`) | A hint to pass `--store kuzu` for a `.kuzu` path, else `--store sqlite`. |
 | `--namespace` empty, with a control character, or with leading or trailing whitespace | An error. |
 | `--llm-provider` without `--llm-model` | `pass --llm-model` |
 | Unknown LLM provider, or a first-party provider with another provider's prefix (`--llm-provider anthropic --llm-model gemini/x`) | See [errors](errors.md#messages). Python checks the provider only when litellm is installed. |
@@ -256,11 +256,18 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 | `--remove-missing` | | Retire the sources an earlier sync of `DIR` wrote for files now gone, such as a deleted file. A file still on disk keeps its source, even when `--glob` no longer matches it. |
 | `--force` | | Extract every file again, even when its text and extraction settings are unchanged. |
 | `--watch [SECONDS]` | 2 seconds | Keep polling and sync what changed. Put `DIR` before `--watch`, which would otherwise read it as `SECONDS`. |
+| `--full-result` | | Print each insert result in full, every entity and relation record, instead of ids and counts. |
 | `--chunking MODE` | `tokens` | `markdown` splits each changed file on [headings](inserting.md#markdown). |
 | `--resolver`, `--contradiction` | the global flag | Override the global flag for this sync. |
 
 - Hidden directories, whose names start with `.`, are skipped. A link to a file
   is followed, a link to a directory is not.
+- Files and directories that a `.gitignore` or `.selfgraphignore` file in `DIR`
+  or below it excludes are skipped, as in [`code index`](code.md), so a
+  gitignored `private/` or `*.local.md` is never read or sent to the LLM. With
+  `--remove-missing` their earlier sources are retired. An ignore file that
+  cannot be read, such as a link or one over 64 KiB, skips its whole directory
+  with a `source_skipped` warning.
 - Files are read as UTF-8 text; other formats are not parsed. A file that is not
   valid UTF-8, holds a NUL character, or cannot be read is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning, and its source is left
@@ -271,7 +278,13 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 - A file that is empty, or holds only whitespace, retires its source, so the
   relations only it stated are invalidated and it reports `removed`.
 - Without `--watch`, it prints the sync result as JSON and each warning on
-  stderr as `selfgraph: CODE: message`, like the inserts.
+  stderr as `selfgraph: CODE: message`, like the inserts. Each source's insert
+  result is bounded as the MCP tool bounds it ([result size](mcp.md#result-size)):
+  the first 50 ids of each list, the first warnings, `counts`, and `truncated`.
+  `--full-result` prints every record instead, which can be many times the size
+  of the synced text.
+- Before it extracts a file, it prints `selfgraph: syncing notes/a.md (3/12)` on
+  stderr: the file's place among the files it read.
 - With `--watch`, it syncs once, then checks each file's modification time and
   size every `SECONDS` and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
@@ -303,6 +316,9 @@ selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./api ./lib 
 
 Runs [`graph.code.index`](code.md) on one directory or remote git URL, or up to
 eight roots that form one graph, and prints JSON, with each warning on stderr.
+Retirements print one line per file that retired relations, with their count,
+and the JSON `totals` counts files by status, entities, relations, and
+retirements for the run.
 For example, `selfgraph code index https://example.test/team/app.git --ref v1`.
 Remote roots fetch a fresh shallow checkout and clean it up after indexing.
 `--watch` requires local roots; remote roots fail with `invalid_argument`.
@@ -405,8 +421,9 @@ without `=` fails naming the flag (`--prop expects KEY=VALUE`).
 **Time flags** (`--event-time`, `--as-of`, `--known-at`, `--since`, `--until`,
 `--now`, `--older-than`) take ISO 8601 text or a
 [relative time](inserting.md#relative-times) such as `7d`. No offset, or a bare
-date, means UTC. Times in output are UTC with a `Z` suffix. `insert facts
---event-time` is the default for items without their own.
+date, means UTC, and `2021` or `2021-06` is the start of that year or month.
+Times in output are UTC with a `Z` suffix. `insert facts --event-time` is the
+default for items without their own.
 
 **Updates.**
 
@@ -516,7 +533,7 @@ methods (`runCypher`) and options in a trailing object
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
 | `insert.text(..., schema=, schema_mode=, instructions=, prompts=)` | global `--schema`, `--schema-mode`, `--instructions`, `--prompts` | `insert_text` same names, per call |
-| `insert.sync(sources, remove_missing=, folder=, chunking=, force=)` | `sync DIR --remove-missing --chunking --force` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]` (reads the files, `directory` is the folder) |
+| `insert.sync(sources, remove_missing=, folder=, chunking=, force=)` | `sync DIR --remove-missing --chunking --force --full-result` (reads the files, `DIR` is the folder) | `sync_folder` `directory`, `[remove_missing]`, `[chunking]`, `[force]`, `[full_result]` (reads the files, `directory` is the folder) |
 | `insert.text(..., chunking=)` | `insert text --chunking` | `insert_text` `chunking` |
 | `preferences.create(subject_entity, key, value_entity)` | `preference create SUBJECT KEY VALUE` | `create_preference` `subject_entity`, `key`, `value_entity` |
 | `about_entity=` | `preference create --about` | `about_entity` |

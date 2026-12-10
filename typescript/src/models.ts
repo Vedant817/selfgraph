@@ -399,6 +399,14 @@ export interface CodeFile {
   source_diff: SourceDiff | null;
 }
 
+export interface CodeTotals {
+  files: Record<string, number>;
+  skipped: number;
+  entities: number;
+  relations: number;
+  retired: number;
+}
+
 export interface CodeIndexResult {
   roots: string[];
   files: CodeFile[];
@@ -406,6 +414,7 @@ export interface CodeIndexResult {
   notices: CodeNotice[];
   ignored: number;
   warnings: InsertWarning[];
+  totals: CodeTotals;
 }
 
 export interface UnmergeResult {
@@ -573,6 +582,7 @@ export const CertificationInput = z
   })
   .transform((value) => {
     if (value.at === null) throw new ValidationError("certification at must be a datetime or ISO 8601 text");
+    if (value.at.getTime() > Date.now()) throw new ValidationError("certification at must not be in the future");
     return value as typeof value & { at: Date };
   });
 export type CertificationInput = DeepReadonly<z.input<typeof CertificationInput>>;

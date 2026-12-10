@@ -1,12 +1,12 @@
 import { ValidationError } from "./errors.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
-import { L_EDGE_KEY, L_ENTITY, L_SCHEMA, LABELS } from "./labels.js";
+import { L_EDGE_KEY, L_ENTITY, L_SCHEMA, L_WRITE_GENERATION, LABELS } from "./labels.js";
 import * as ops from "./ops.js";
 import type { EdgeWrite, GraphPrimitives, NodeRow, Props } from "./protocols.js";
 import { typeName } from "./validate.js";
 
 export const SNAPSHOT_VERSION = 1;
-const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY);
+const SNAPSHOT_LABELS = LABELS.filter((label) => label !== L_EDGE_KEY && label !== L_WRITE_GENERATION);
 
 export type SnapshotRow = Record<string, unknown>;
 
@@ -166,6 +166,7 @@ export async function restoreRows(
  * @return ({ nodes: number }): the nodes deleted.
  */
 export async function dropRows(runner: GraphPrimitives, ns: string): Promise<{ nodes: number }> {
+  await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
   let nodes = 0;
   for (const label of SNAPSHOT_LABELS) nodes += await runner.deleteNodesBy(ns, label, {});
   return { nodes };

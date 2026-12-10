@@ -78,6 +78,10 @@ print(result.source_diff)  # kept, added, and retired relation ids
   `certified_kept` warning.
 - The older versions are marked replaced, so retrieval stops quoting their
   passages, except when reading `as_of` a time before the replacement.
+- Every entity and relation the older versions supported is recounted, so a
+  source whose new text no longer states a fact stops counting in its
+  `source_count`. Its evidence records stay. Text extracted again unchanged
+  (`force`, or other extraction settings) keeps the counts it had.
 - Each retired relation adds a `fact_retired_by_source` warning. Entities are
   never deleted; one left with no facts shows up in
   [readiness](trust.md#readiness) as `orphan_entity`. When all its evidence is
@@ -87,10 +91,24 @@ print(result.source_diff)  # kept, added, and retired relation ids
   revision, under `contradiction="supersede"` too. There, a relation the new
   text states that a retired relation had displaced at a `max_count` endpoint
   comes back as well, so text that goes from A to B and back to A ends with A
-  current.
+  current. So does one another source still states, or one stated by hand or
+  with no evidence, as after [deleting](schema.md#contradictions) the relation
+  that displaced it. A source that `sync` or the code index removes settles its
+  endpoints the same way.
 
-`replace_source` needs a `source_id`. Preferences carry no evidence, so they are
-not retired.
+- A preference or decision the insert stated records the source version as
+  evidence. One that only older versions stated, and that the new text no
+  longer yields, is retired the same way: a preference stops being current,
+  and a decision is marked `reversed`, whether it was `active` or
+  `completed`. Each adds a `fact_retired_by_source` warning. One with evidence
+  from another current source stays as it is, and one written without a source
+  is never touched. A hand edit, such as `preferences.update` or
+  `decisions.update`, records no evidence, so it does not keep one a source
+  stated. A retired preference the new text states again is current again. A
+  reversed decision the new text states again keeps `reversed` unless it gives
+  a `status`.
+
+`replace_source` needs a `source_id`.
 
 ### Keeping a folder in sync
 
@@ -117,20 +135,25 @@ Each source gets one status:
 | `unchanged` | The source's only current version has exactly this text, is complete, and was extracted with the same extraction settings. Versions are content-addressed, so this takes a hash and two reads. | No extraction and no writes. |
 | `added` | The source has no current version. | One `insert.text` with `replace_source`. |
 | `updated` | The source has a current version with other text, or an incomplete one, or one with this text extracted with other settings, or `force` is set. | One `insert.text` with `replace_source`, which retires what the new text or extraction no longer says. |
-| `removed` | The text is empty, or `remove_missing` is set and the mapping does not name a source an earlier sync with the same `folder` wrote. | Its relations are retired. Nothing is extracted. |
+| `removed` | The text is empty, or `remove_missing` is set and the mapping does not name a source an earlier sync with the same `folder` wrote. | Its relations and preferences are retired and its decisions are marked `reversed`. Nothing is extracted. |
 | `failed` | Syncing the source raised, for example when extraction failed. | It is left as it is. |
 
 - Every entry has `source_id`, `status`, and `source_version`. An `added` or
   `updated` entry also has the `InsertResult` as `result` and its
   `source_diff`. A `removed` entry has a `source_diff` whose `retired` lists the
-  retired relations, and no `source_version`.
+  retired relations only, and no `source_version`.
 - `warnings` collects the warnings of every source, each with its `source_id`.
+- Each source that is extracted logs `syncing SOURCE_ID (N/M)` at INFO on the
+  `selfgraph` logger first, where `M` counts the sources given text.
 - A removed source is retired the way [`replace_source`](#replacing-a-source)
-  retires an old version, as if the new text said nothing: relations only it
-  stated get `invalidated_at` and, as `invalidated_by`, the source's last
-  version id. Nothing is deleted, so `as_of` before the removal still reads them,
-  and retrieval stops quoting the source's passages. A relation that another
-  source, hand-added evidence, or a certification keeps current stays current.
+  retires an old version, as if the new text said nothing: relations and
+  preferences only it stated get `invalidated_at` and, as `invalidated_by`, the
+  source's last version id, and decisions only it stated are marked `reversed`.
+  Nothing is deleted, so `as_of` before the removal still reads them, and
+  retrieval stops quoting the source's passages. A relation that another
+  source, hand-added evidence, or a certification keeps current stays current,
+  as does a preference or decision another current source states. The removed
+  source no longer counts in `source_count` or in readiness `counts["sources"]`.
   Syncing the source again adds it back.
 - An empty text, or one of only whitespace, retires its source the same way,
   as a file emptied in place would.
@@ -197,6 +220,8 @@ config shows `**********`. Read the key in clear with `config.api_key.get_secret
 (`config.api_key.getSecretValue()` on a parsed config in TypeScript).
 A JSON dump holds only the mask, so loading it back fails with `invalid_argument`
 on `api_key`; pass the real key again.
+The key is sent with each provider call and is not kept on any error the call raises,
+including its chained cause.
 
 | `LLMConfig` option | Default | CLI and MCP |
 |--------------------|---------|-------------|
@@ -452,8 +477,10 @@ extracted. For example, pass the following dictionary to `await graph.insert.fac
 A relation can list `certifications`, each `{by, at, until}`, as an
 [export](retrieval.md#export-as-facts) writes them. They are stored only on a
 relation the insert creates, and the last one is the [mark](trust.md#certification)
-in force when it has no `until`. A relation already in the graph keeps its own;
-use `relations.certify` to mark it.
+in force when it has no `until`. An `at` in the future fails with
+`invalid_argument`. A relation already in the graph keeps its own;
+use `relations.certify` to mark it. The MCP server accepts them only from the
+`admin` [tool profile](mcp.md#tool-profiles) up.
 
 Rows of one call that share an id are stored as one, with later properties
 winning, and the result reports a `rows_folded` warning per shared id whose rows
@@ -463,17 +490,18 @@ each row has its own `id`.
 
 `event_time` (CLI `--event-time`) is the default for relations, preferences, and
 decisions that carry none. Time arguments take a datetime, ISO 8601 text, or a
-[relative time](#relative-times) such as `7d`. No offset means UTC.
+[relative time](#relative-times) such as `7d`. No offset means UTC. In Python a
+`datetime.date` is also accepted, as midnight UTC of that day.
 
-Both SDKs read one ISO 8601 grammar on every Python version: `YYYY-MM-DD`,
+Both SDKs read one ISO 8601 grammar on every Python version: `YYYY` or `YYYY-MM`,
+read as midnight UTC at the start of that year or month, or `YYYY-MM-DD`,
 optionally followed by `T`, `t`, or a space and `HH`, `HH:MM`, or `HH:MM:SS` with
 a fraction after `.` or `,`, then `Z` or an offset such as `+05`, `+0530`, or
 `+05:30` below 24 hours. Basic forms such as `20210304`, week dates such as
 `2021-W09-4`, and ordinal dates are rejected.
 
 The `event_time` of each relation, preference, and decision in the facts is read
-the same way, as ISO 8601 only. A bare year such as `"2021"`, a number, or a boolean is rejected,
-not read as Unix seconds. A preference `strength` and an evidence `confidence`
+the same way, as ISO 8601 only. A number or a boolean is rejected, not read as Unix seconds. A preference `strength` and an evidence `confidence`
 must be numbers; text such as `"0.9"` and booleans are rejected. Both SDKs, the
 CLI `insert facts`, and the MCP `insert_facts` tool give the same errors.
 

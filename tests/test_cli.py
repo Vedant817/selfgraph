@@ -174,6 +174,9 @@ def _subcommands(parser):
         (["--instructions", "{nope"], {}, "invalid JSON in the inline instructions"),
         (["--instructions", "/nonexistent/instructions.json"], {}, "cannot read"),
         (["--uri", "graph.kuzu"], {}, "this looks like a Kuzu path; pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
+        (["--uri", "./g.sqlite"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
+        (["--uri", "g.db"], {}, "'g.db' is not a URI for the 'hydradb' store; this looks like a SQLite path"),
+        (["--uri", ":memory:"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
         (["--store", "falkordb", "--uri", "bolt://h:6379"], {}, "the 'falkordb' store expects host:port or a redis://"),
     ],
 )
@@ -505,15 +508,13 @@ def test_null_facts_file_fails_cleanly(capsys, tmp_path):
     assert capsys.readouterr().err == expected
 
 
-def test_facts_file_with_a_bare_year_or_a_text_strength_fails_like_typescript(capsys, tmp_path):
+def test_facts_file_reads_a_text_year_and_rejects_a_text_strength_like_typescript(capsys, tmp_path):
     rel = {"from_entity": "person:ann", "type": "JOINED", "to_entity": "company:acme", "event_time": "2021"}
     pref = {"subject_entity": "person:ann", "key": "k", "value_entity": "company:acme", "strength": "0.9"}
     bad = json_file(tmp_path, "bad.json", {"relations": [rel], "preferences": [pref]})
     assert kuzu_main(tmp_path, "insert", "facts", bad) == 2
     err = capsys.readouterr().err
-    assert "error[invalid_argument]: invalid facts:\n" in err
-    assert '  relations[0].event_time: invalid ISO 8601 string: "2021"\n' in err
-    assert "  preferences[0].strength: expected number\n" in err
+    assert err.startswith("error[invalid_argument]: invalid facts: preferences[0].strength: expected number\n")
 
 
 def test_relation_update_aliases_and_dry_run_plans_omit_deleted(capsys):
@@ -650,6 +651,26 @@ def test_export_obsidian_force_skips_recorded_notes_behind_a_symlinked_folder(ca
 
     assert cli(fresh_graph("export-symlink"), ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 0
     assert (outside / "secret.md").read_text() == "secret"
+
+
+@pytest.mark.parametrize("planted", ["Ann.md", ".selfgraph-export.json", "dangling"])
+def test_export_obsidian_force_refuses_a_note_whose_link_points_outside_the_vault(capsys, tmp_path, planted):
+    g = fresh_graph(f"export-escape-{planted}")
+    run(g.entities.create("Ann", "Person"))
+    outside = tmp_path / "outside.txt"
+    outside.write_text("precious")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    name, target = ("Ann.md", tmp_path / "missing.md") if planted == "dangling" else (planted, outside)
+    (vault / name).symlink_to(target)
+    capsys.readouterr()
+
+    with pytest.raises(SelfGraphError) as raised:
+        cli(g, ["export", "obsidian", str(vault), "--force"], capsys)
+    assert (raised.value.code, raised.value.field) == ("invalid_argument", "directory")
+    assert str(raised.value) == f"cannot write the vault to {str(vault)!r}: {name!r} resolves outside it"
+    assert outside.read_text() == "precious"
+    assert not (tmp_path / "missing.md").exists()
 
 
 def test_a_non_utf8_input_file_reports_a_coded_error(capsys, tmp_path):

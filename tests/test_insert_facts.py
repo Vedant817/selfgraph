@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pytest
 from helpers import KUZU, fresh_graph, new_graph, run, t_entities
 
@@ -317,13 +319,16 @@ def test_matching_preference_ids_still_merge():
         assert len(run(g.preferences.versions(pid))) == versions
 
 
-def test_facts_bare_years_and_string_strengths_are_rejected():
+def test_facts_number_years_and_string_strengths_are_rejected_and_a_text_year_is_its_start():
     g = new_graph()
     t_entities(g, "a", "b")
     joined = {"from_entity": "t:a", "type": "R", "to_entity": "t:b"}
     likes = {"subject_entity": "t:a", "key": "k", "value_entity": "t:b"}
     cases = [
-        ({"relations": [{**joined, "event_time": "2021"}]}, 'relations[0].event_time: invalid ISO 8601 string: "2021"'),
+        (
+            {"relations": [{**joined, "event_time": "2021-13"}]},
+            'relations[0].event_time: invalid ISO 8601 string: "2021-13"',
+        ),
         ({"relations": [{**joined, "event_time": 2021}]}, "relations[0].event_time: invalid input"),
         ({"relations": [{**joined, "event_time": True}]}, "relations[0].event_time: invalid input"),
         (
@@ -351,6 +356,8 @@ def test_facts_bare_years_and_string_strengths_are_rejected():
             run(g.insert.facts(facts))
         assert str(exc.value) == f"invalid facts: {message}"
     assert run(g.relations.list()).items == []
+    year = run(g.insert.facts({"relations": [{**joined, "event_time": "2021"}]})).relations[0]
+    assert year.event_time == datetime(2021, 1, 1, tzinfo=timezone.utc)
     run(g.close())
 
 

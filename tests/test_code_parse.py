@@ -66,3 +66,19 @@ def test_core_package_imports_without_the_grammar_runtime():
     )
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert (out.returncode, out.stdout.strip()) == (0, "False")
+
+
+def test_a_csharp_file_scoped_namespace_qualifies_the_rest_of_the_file_like_a_block_namespace():
+    pytest.importorskip("tree_sitter_c_sharp")
+    scoped = "using System;\nnamespace Acme.Orders;\n\npublic class Order\n{\n    public int Total() { return 1; }\n}\n"
+    block = (
+        "namespace Acme.Orders\n{\n    public class Order\n    {\n        public int Total() { return 1; }\n    }\n}\n"
+    )
+    for text in (scoped, block):
+        out = parse_file(SourceFile(0, "o.cs", "o.cs", "c_sharp", text))
+        assert [(d.kind, d.qualified, d.parent) for d in out.declarations] == [
+            ("namespace", "Acme.Orders", None),
+            ("class", "Acme.Orders.Order", 0),
+            ("method", "Acme.Orders.Order.Total", 1),
+        ]
+        assert out.declarations[0].span.end >= out.declarations[2].span.end

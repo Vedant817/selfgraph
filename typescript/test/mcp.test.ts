@@ -319,6 +319,24 @@ describe("MCP run_cypher guard", () => {
     }
   });
 
+  it("rejects SHOW statements", async () => {
+    for (const query of [
+      "SHOW TRANSACTIONS",
+      "SHOW TRANSACTIONS YIELD currentQuery, parameters RETURN currentQuery, parameters",
+      "SHOW DATABASE SETTINGS",
+      "show users",
+      "SHOW PRIVILEGES",
+      "EXPLAIN SHOW SETTINGS",
+      "RETURN 1; SHOW CONFIG",
+    ]) {
+      expect(isBlockedQuery(query), query).toBe(true);
+      expect(await mcpError("run_cypher", { query })).toMatchObject({ code: "read_only_query" });
+    }
+    for (const query of ["MATCH (n) RETURN n.show AS x", "MATCH (n) RETURN n AS `show`", "RETURN 'SHOW USERS' AS x"]) {
+      expect(isBlockedQuery(query), query).toBe(false);
+    }
+  });
+
   it("rejects INSERT, unicode escapes, bare keyword aliases, and chained admin statements", async () => {
     for (const q of BYPASSES) expect(isBlockedQuery(q), q).toBe(true);
     for (const q of READS) expect(isBlockedQuery(q), q).toBe(false);
@@ -717,7 +735,10 @@ describe("MCP tools over Kuzu", () => {
     });
     const acme = items.find((r) => r.invalidated_by !== null)!;
     const retired = await mcpError("get_relation", { id: acme.id });
-    expect(retired.error_type).toBe("NotFoundError");
+    expect([retired.error_type, (retired as { code?: string }).code]).toEqual([
+      "ValidationError",
+      "relation_invalidated",
+    ]);
     expect(retired.error).toContain(`relation ${acme.id} was invalidated by ${made.id}`);
     for (const name of ["relation_versions", "preference_versions"]) {
       expect((await mcpError(name, { id: `${name.split("_")[0]}:ghost` })).error_type).toBe("NotFoundError");
@@ -849,7 +870,12 @@ describe("MCP tools over Kuzu", () => {
       dry_run: true,
       entity_ids: ["t:a"],
     });
-    expect(await mcpOk("maintenance_prune", { min_relevance: 0.5 })).not.toHaveProperty("deleted");
+    const unscored = await mcpOk("maintenance_prune", { min_relevance: 0.5 });
+    expect(unscored).not.toHaveProperty("deleted");
+    expect(unscored.note).toBe("no items have a relevance score yet; call maintenance_decay with dry_run false first");
+    expect((await mcpError("update_entity", { id: "t:a", type: "Company" })).error).toBe(
+      "type is part of the id 't:a'; call retype_entity to change its type",
+    );
     const plan = await mcpOk("maintenance_dedupe_relations", {});
     expect(plan).toMatchObject({ dry_run: true });
     expect(plan).not.toHaveProperty("deleted");

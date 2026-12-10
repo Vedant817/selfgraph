@@ -39,7 +39,7 @@ namespace.
 |--------|---------|---------|
 | `roots` | | One directory, or up to eight that form one graph. With several, each path starts with its root's directory name, so the roots need different names and must not overlap. |
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
-| `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`. Files of other languages are skipped as `not_selected`. |
+| `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
 | `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language or grammar. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
@@ -61,6 +61,8 @@ On MCP, local repository URLs are resolved and checked against the server's
 working directory before any checkout or fetch. This includes `file://`,
 `file:/absolute/path`, and `file:relative/path` forms. Percent escapes are decoded
 and symbolic links are resolved on the source, so neither can bypass containment.
+The repository's git directory and the common directory its `.git/commondir`
+names must resolve inside the working directory too.
 Every source in the call is checked before the first checkout. An outside source
 raises `invalid_argument` with `field="roots"`. True network URLs and SSH paths
 remain remote. SDK and CLI calls may index file URLs outside their working directory.
@@ -99,7 +101,7 @@ to check. Git output and URLs are omitted from errors.
 | Rust | `rust` | `.rs` | functions (methods inside `impl`, named by its type), structs, unions, enums, traits, type aliases, modules | `use` | calls |
 | C | `c` | `.c` `.h` | function definitions, structs, unions, enums with a body, typedefs | `#include` | calls |
 | C++ | `cpp` | `.cc` `.cpp` `.cxx` `.hpp` `.hh` `.hxx` `.cu` `.cuh` | as C, plus classes, namespaces, and `Type::method` definitions | `#include` | calls |
-| C# | `c_sharp` | `.cs` | classes, records, structs, interfaces, enums, namespaces, methods, constructors | `using` | calls, `new` |
+| C# | `c_sharp` | `.cs` | classes, records, structs, interfaces, enums, namespaces (block and file-scoped), methods, constructors | `using` | calls, `new` |
 | Kotlin | `kotlin` | `.kt` `.kts` | classes, interfaces, objects, type aliases, functions (extension functions are named by receiver type) | `import` | calls |
 | Ruby | `ruby` | `.rb` `.rake` | modules, classes, methods, singleton methods | `require`, `require_relative` | calls |
 | PHP | `php` | `.php` `.phtml` | namespaces, classes, interfaces, traits, enums, functions, methods | `use` | function, method, and static calls, `new` |
@@ -170,9 +172,11 @@ An import that names a file inside the roots links the two files with `IMPORTS`,
 or `REEXPORTS` for a re-export, and `resolution` is `path`. The file is found the
 way the language finds it: Python reads leading dots and packages with their
 `__init__.py`, JavaScript and TypeScript try the usual extensions and `index`
-files. A plain Python import of a standard library module, such as `import json`,
-is looked up only at the top of the roots, never next to the importing file, so
-a sibling `json.py` inside a package does not capture it.
+files. An import that names a declaration rather than a file, such as a Java,
+Kotlin, or PHP class or a Rust function, links to the file that declares it. A
+plain Python import of a standard library module, such as `import json`, is
+looked up only at the top of the roots, never next to the importing file, so a
+sibling `json.py` inside a package does not capture it.
 
 A call is linked to a declaration only when the scopes around it determine the
 target: a plain name such as `helper()` resolves to the nearest declaration of
@@ -277,7 +281,13 @@ A call on another call's result, such as `make().render()` or
 `graph.code.impact` follows `CALLS` and `CONSTRUCTS` from a code entity to a
 fixpoint, past the 4 hops of `neighbors`: with `direction="in"` (the default)
 it lists everything that reaches the entity, which is what a change to it can
-break, and with `"out"` everything it reaches.
+break, and with `"out"` everything it reaches. While it follows `CONSTRUCTS`,
+the walk also takes the `CONTAINS` relation between a class and its
+constructor, so constructing a class reaches what the constructor calls, and
+the callers of a constructor include the code that builds its class. A
+constructor is a method named by the language's `initializers`, such as
+`__init__` or `constructor`, or with `named_initializers` a method named after
+its class, as in Java and C#.
 
 ```python
 callers = await graph.code.impact("function:src/app/models.py:format_name")
@@ -316,7 +326,7 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Language | Routes | Method |
 |----------|--------|--------|
 | Python | `@<router>.get`, `.post`, `.put`, `.patch`, `.delete`, or `.route` on a function, such as `@app.get("/items/{id}")` | the decorator name; `route` reads `methods=[...]` and is `GET` without it |
-| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete` | the method name |
+| JavaScript, TypeScript | `app.get("/p", handler)` and `router.get(...)`, and `post`, `put`, `patch`, `delete`, on `app`, `router`, or any name the file binds to a call of `express`, `express.Router`, or `Router` as imported from `"express"`, such as `const api = express.Router()` | the method name |
 | Java | `@GetMapping`, `@PostMapping`, `@PutMapping`, `@PatchMapping`, `@DeleteMapping`, `@RequestMapping` on a method, after the class's `@RequestMapping` path | the annotation; `@RequestMapping` reads `method = RequestMethod.X` |
 | Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` chained on the call |
 
@@ -431,8 +441,10 @@ or `removed`, see [Incremental runs](#incremental-runs)), `language`, `source_ve
 counts, and `source_diff`. `notices` lists syntax errors, declarations skipped
 because their name holds a control character, unreadable ignore files, and
 nested `go.mod` and `Cargo.toml` files that resolution does not read,
-`ignored` counts the paths the ignore rules excluded, and `skipped` lists
-each file that was not indexed with its `reason`:
+`ignored` counts the paths the ignore rules excluded, `totals` counts the run
+(`files` by status, `skipped`, the `entities` and `relations` the indexed files
+state, and the relations `retired`), and `skipped` lists each file that was not
+indexed with its `reason`:
 
 | Skip reason | Meaning |
 |-------------|---------|
@@ -468,6 +480,11 @@ Run `graph.code.index` again after an edit and only what changed is written:
   and `retrieve` no longer seed from one that nothing else still states.
 - A file this run skipped as `not_selected`, `no_grammar`, or `grammar_missing`
   keeps what an earlier run indexed for it, since its text was not read.
+
+Each file that retired relations adds one `fact_retired_by_source` warning that
+counts them, such as `40 relations were retired: source util/text.py was
+removed`, and its `source_diff.retired` lists their ids. `totals.retired` sums
+them over the run.
 
 A renamed file shows as `removed` under its old path and `added` under its new
 one. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)
@@ -604,7 +621,7 @@ load. The resolver reads these captures:
 | `@local.scope` | A node that opens a scope. |
 | `@local.definition` | A name bound in the innermost scope, with `@local.type` for its declared type, `@local.elems` for the element type of a variadic parameter, and `@local.value` for the expression it holds. `.field` binds an attribute of the enclosing class, `.loop` an element of `@local.value`, `.enter` what a context manager yields. |
 | `@local.bound` | A generic type parameter, with `@local.type` for a trait that bounds it. |
-| `@local.package` | The package or file-scoped namespace a file declares. |
+| `@local.package` | The package a file declares. |
 | `@local.params` | A function's parameter list, with the function as `@local.owner`. |
 | `@import.module` | An import's module, with `@import.prefix` for the path a nested import list sits under, `@import.name` for the member it imports, `@local.definition.import` or `@import.default` for the local name, `@import.star` for a wildcard, `@import.global` for a C# `global using`, and `@import.reexport` on a statement that re-exports. `@import.path` stands for `@import.module` when the path is the node's repeated `path` children. |
 | `@local.base` | A base type of the enclosing class, or of `@local.owner`. The grammars' own `@reference.class`, `@reference.implementation`, and `@reference.interface` captures on nodes that are not calls count too. |
@@ -621,7 +638,9 @@ whether bare names reach fields (`implicit_fields`), whether argument counts
 pick overloads (`overloads`), whether extension functions resolve on receivers
 (`extensions`), whether enclosing namespaces are visible (`enclosing`), whether
 a class and an object of one name share members (`companions`), whether later
-bases win (`linearized`), constructor members (`constructors`), and under `modules` how an import maps to
+bases win (`linearized`), constructor members (`constructors`), the method
+names [impact](#impact) treats as constructors (`initializers`) and whether a
+method named after its class is one (`named_initializers`), and under `modules` how an import maps to
 files: its `separator`, the `suffixes` to try, where to `search`, `relative`
 dots, `directory` packages, `anchors` such as `crate`, a major `version` suffix
 the local name skips, and the project `configs` it reads. Outside `resolve`, a

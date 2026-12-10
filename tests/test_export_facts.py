@@ -112,6 +112,8 @@ def test_inserted_certifications_start_a_new_relation_and_leave_a_stored_one_alo
         run(g.insert.facts({"relations": [{**rel, "certifications": [{"by": " ", "at": "2024-01-01T00:00:00Z"}]}]}))
     with pytest.raises(ValidationError, match="^certification at must be a datetime or ISO 8601 text$"):
         run(g.insert.facts({"relations": [{**rel, "certifications": [{"by": "ann"}]}]}))
+    with pytest.raises(ValidationError, match="^certification at must not be in the future$"):
+        run(g.insert.facts({"relations": [{**rel, "certifications": [{"by": "ann", "at": "2999-01-01T00:00:00Z"}]}]}))
 
 
 def test_cli_exports_to_stdout_or_a_file_that_insert_facts_reads(capsys, tmp_path):

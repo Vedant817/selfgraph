@@ -2,7 +2,16 @@ from __future__ import annotations
 
 import re
 
+from ._marks import FORMAT_CLASS
+from ._unicode import IGNORABLE_CLASS, PICTOGRAPHIC_CLASS, LazyPattern
+
 __all__ = ["context_payload", "quote_fence"]
+
+_ESCAPED = LazyPattern(
+    f"((?:[{PICTOGRAPHIC_CLASS}][\\ufe0f\\U0001f3fb-\\U0001f3ff]?\\u200d)+[{PICTOGRAPHIC_CLASS}][\\ufe0e\\ufe0f]?"
+    f"|[{PICTOGRAPHIC_CLASS}][\\ufe0e\\ufe0f]|[0-9#*]\\ufe0f(?=\\u20e3))"
+    f"|[\\x00-\\x08\\x0a-\\x1f\\x7f-\\x9f{FORMAT_CLASS}{IGNORABLE_CLASS}]"
+)
 
 
 def context_payload(text: str, *, header: str | None = None) -> str:
@@ -13,16 +22,7 @@ def context_payload(text: str, *, header: str | None = None) -> str:
     @return (str): display-safe content with no unlabelled physical lines.
     """
     rendered = [
-        "".join(
-            f"\\u{ord(c):04x}"
-            if (ord(c) < 32 and c != "\t")
-            or 127 <= ord(c) <= 159
-            or ord(c) in (0x061C, 0x200E, 0x200F)
-            or 0x202A <= ord(c) <= 0x202E
-            or 0x2066 <= ord(c) <= 0x2069
-            else c
-            for c in row
-        )
+        _ESCAPED.sub(lambda m: m[1] or f"\\u{ord(m[0]):04x}", row)
         for row in re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", text)
     ]
     return "\n".join(f"{header} | {row}" for row in rendered) if header else "\\n".join(rendered)

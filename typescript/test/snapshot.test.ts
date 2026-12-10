@@ -162,7 +162,9 @@ function suite(spec: StoreSpec) {
     expect(await g.exportSnapshot()).toEqual(rows);
     expect(await g.dropNamespace()).toEqual({ nodes });
     await g.insert.facts({ entities: [ANN, ACME] });
-    expect(await stored(g)).toEqual({ [L_ENTITY]: 2, [L_SCHEMA]: 1 });
+    const { WriteGeneration: tokens, ...after } = await stored(g);
+    expect(tokens).toBeGreaterThanOrEqual(1);
+    expect(after).toEqual({ [L_ENTITY]: 2, [L_SCHEMA]: 1 });
   });
 
   it("rejects an edge whose endpoint is not a node row", async () => {

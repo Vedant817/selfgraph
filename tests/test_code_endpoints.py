@@ -94,3 +94,22 @@ def test_route_evidence_quotes_the_registration_line_and_slices_back_out_of_the_
     assert evidence["quote"] == "@app.route('/café/<name>', methods=('POST',))"
     assert text[evidence["start_offset"] : evidence["end_offset"]] == evidence["quote"]
     assert exposes["properties"] == {"lines": [4]}
+
+
+def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_router():
+    text = (
+        'import express, { Router } from "express";\n'
+        'const ex = require("express");\n'
+        "const server = express();\nconst api = express.Router();\nconst admin = Router();\nconst r = ex();\n"
+        "const db = makeDb();\nfunction h(req, res) {}\n"
+        'server.get("/a", h);\napi.post("/b", h);\nadmin.delete("/c", h);\nr.patch("/d", h);\n'
+        'router.put("/e", h);\ndb.get("/f", h);\n'
+    )
+    model = parse_file(SourceFile(0, "r.ts", "r.ts", "typescript", text))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/a"),
+        ("POST", "/b"),
+        ("DELETE", "/c"),
+        ("PATCH", "/d"),
+        ("PUT", "/e"),
+    ]

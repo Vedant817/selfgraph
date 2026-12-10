@@ -1,10 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
-import { KuzuStore, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
+import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, storeKind } from "../src/runtime.js";
 import { tempDir } from "./helpers.js";
@@ -13,6 +12,7 @@ const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:
 const dir = tempDir("selfgraph-sqlite-");
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -137,6 +137,41 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await again.close();
   });
 
+  it("reads many edge ids at once like one read per id", async () => {
+    let seed = 7;
+    const pick = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const store = new SQLiteStore(":memory:");
+    const g = new SelfGraph(store, { namespace: "ev" });
+    await g.initialize();
+    await g.insert.facts({ entities: Array.from({ length: 5 }, (_, i) => ({ type: "Person", name: `P${i}` })) });
+    for (let round = 0; round < 4; round++) {
+      const relations = Array.from({ length: 6 }, () => ({
+        from_entity: `person:p${pick(5)}`,
+        type: pick(2) ? "KNOWS" : "LIKES",
+        to_entity: `person:p${pick(5)}`,
+        properties: { round: pick(2) ? round : 0 },
+      }));
+      await g.insert.facts({ relations });
+    }
+    const edges = await store.matchEdges("ev", { from_label: "Entity", limit: 10_000 });
+    const ids = [...new Set([...edges.map((e) => e.props.id as string), "relation:missing"])];
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = pick(i + 1);
+      [ids[i], ids[j]] = [ids[j]!, ids[i]!];
+    }
+    const perId = await Promise.all(ids.map((id) => store.listEdgeVersions("ev", id)));
+    expect(perId.some((versions) => versions.length > 1)).toBe(true);
+    expect(await store.edgeVersions("ev", "Entity", "Entity", ids)).toEqual(perId.flat());
+    expect(await store.edgeVersions("ev", null, null, ids)).toEqual(perId.flat());
+    expect(await store.edgeVersions("ev", "Source", "Entity", ids)).toEqual([]);
+    expect(await store.edgeVersions("ev", null, null, [])).toEqual([]);
+    expect(await store.edgeVersions("ev", null, null, Array.from({ length: 257 }, String))).toBeNull();
+    await g.close();
+  });
+
   it("rolls back a failed transaction and refuses Cypher and server URIs", async () => {
     const store = new SQLiteStore(":memory:");
     await store.initialize();
@@ -154,14 +189,52 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await store.close();
   });
 
-  it("maps a locked database to a retryable write_conflict", async () => {
+  it("runs two writes started in the same tick without another writer", async () => {
+    const store = new SQLiteStore(join(dir, "same-tick.sqlite"));
+    await store.initialize();
+    const writes = await Promise.allSettled([
+      store.upsertNode("ns", "Entity", "a:1", { id: "a:1", ns: "ns" }),
+      store.deleteEdges("ns", "r:1"),
+    ]);
+    expect(writes.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    expect(await store.getNode("ns", "Entity", "a:1")).toMatchObject({ id: "a:1" });
+    await store.close();
+  });
+
+  it("waits for another writer without blocking the event loop", async () => {
+    const path = join(dir, "busy.sqlite");
+    const store = new SQLiteStore(path);
+    await store.initialize();
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    const writes = Promise.all([
+      store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }),
+      store.deleteEdges("ns", "r:1"),
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(Date.now() - started).toBeLessThan(1000);
+    holder.exec("COMMIT");
+    holder.close();
+    expect(await writes).toEqual([undefined, 0]);
+    expect(await store.getNode("ns", "Entity", "x:y")).toMatchObject({ id: "x:y" });
+    await store.close();
+  });
+
+  it("raises a retryable write_conflict once the wait for a writer runs out", async () => {
     const path = join(dir, "locked.sqlite");
     const store = new SQLiteStore(path);
     await store.initialize();
-    (store as unknown as { db: DatabaseSync }).db.exec("PRAGMA busy_timeout = 0");
     const holder = new sqlite!.DatabaseSync(path);
     holder.exec("BEGIN IMMEDIATE");
-    const exc = await store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }).catch((e: unknown) => e);
+    vi.useFakeTimers();
+    let exc: unknown;
+    void store.upsertNode("ns", "Entity", "x:y", { id: "x:y", ns: "ns" }).catch((e: unknown) => {
+      exc = e;
+    });
+    await vi.advanceTimersByTimeAsync(4900);
+    expect(exc).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(200);
     expect(exc).toBeInstanceOf(TransientError);
     expect(exc).toMatchObject({
       code: "write_conflict",
@@ -171,6 +244,27 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     holder.exec("ROLLBACK");
     holder.close();
     await store.close();
+  });
+
+  it("names the file in a write_conflict without repeating the wait", async () => {
+    const path = join(dir, "conflict.sqlite");
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.initialize();
+    (store as unknown as { db: { exec(sql: string): void } }).db.exec("PRAGMA busy_timeout = 0");
+    const holder = new sqlite!.DatabaseSync(path);
+    holder.exec("BEGIN IMMEDIATE");
+    const tx = vi.spyOn(store, "transaction");
+    const exc = await g.entities.create("Bob", "Person").catch((e: unknown) => e);
+    expect(tx).toHaveBeenCalledTimes(1);
+    expect(exc).toBeInstanceOf(TransientError);
+    expect(exc).toMatchObject({
+      code: "write_conflict",
+      message: `SQLite database '${path}' is locked by another writer`,
+    });
+    holder.exec("ROLLBACK");
+    holder.close();
+    await g.close();
   });
 
   it("leaves an empty target file empty when a migrate copy fails", async () => {
@@ -211,4 +305,173 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       err.mockRestore();
     }
   });
+
+  it("reads evidence and sources through property indexes", async () => {
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        if (field !== "entities") return { [field as string]: [] } as never;
+        return {
+          entities: [
+            { type: "Company", name: "Acme" },
+            { type: "Person", name: "Ann" },
+          ],
+        } as never;
+      },
+    };
+    const store = new SQLiteStore(":memory:");
+    const g = new SelfGraph(store, { namespace: "sq", llm });
+    await g.initialize();
+    await g.insert.sync({ a: "Ann works at Acme.", b: "Ann joined Acme." });
+    const seen = await recorded(store, async () => {
+      await g.insert.sync({ c: "Ann likes Acme." });
+      await g.insert.sync({ a: "Ann left Acme." });
+    });
+    expectIndexed(store, seen);
+    await g.close();
+  });
+
+  it.skipIf(process.getuid?.() === 0)("reads a read-only file made before the property indexes", async () => {
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const [field] = Object.keys((output as unknown as { shape: object }).shape);
+        if (field !== "entities") return { [field as string]: [] } as never;
+        return {
+          entities: [
+            { type: "Company", name: "Acme" },
+            { type: "Person", name: "Ann" },
+          ],
+        } as never;
+      },
+    };
+    const path = join(dir, "readonly.sqlite");
+    let g = new SelfGraph(new SQLiteStore(path), { namespace: "sq", llm });
+    await g.insert.sync({ a: "Ann works at Acme.", b: "Ann joined Acme." });
+    const target = (await g.store.matchNodes("sq", "Evidence"))[0]?.target_id;
+    const want = await g.store.matchNodes("sq", "Evidence", { equals: { target_id: target } });
+    const entities = (await g.entities.list()).items;
+    await g.close();
+    const conn = new (sqlite as typeof import("node:sqlite")).DatabaseSync(path);
+    conn.exec("DROP INDEX nodes_target_id; DROP INDEX nodes_source_id");
+    conn.close();
+    const raw = new SQLiteStore(path);
+    expect(await raw.matchNodes("sq", "Evidence", { equals: { target_id: target } })).toEqual(want);
+    await raw.close();
+    chmodSync(path, 0o400);
+    try {
+      g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+      expect((await g.entities.list()).items).toEqual(entities);
+      expect(await g.store.matchNodes("sq", "Evidence", { equals: { target_id: target } })).toEqual(want);
+      expect(await g.store.matchNodes("sq", "Evidence", { any_of: { source_id: [want[0]?.source_id] } })).not.toEqual(
+        [],
+      );
+      await g.close();
+    } finally {
+      chmodSync(path, 0o600);
+    }
+  });
+
+  it("filters on indexed properties as a full scan does", async () => {
+    let seed = 7;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    };
+    const choice = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)] as T;
+    const sample = <T>(items: readonly T[], n: number): T[] =>
+      [...items].sort(() => rand() - 0.5).slice(0, Math.min(n, items.length));
+    const store = new SQLiteStore(":memory:");
+    await store.initialize();
+    const pick = ["t1", "t2", "t3", null, 4, "s1", "s2"];
+    const nodes: Record<string, Array<Record<string, unknown>>> = {};
+    for (const label of ["Evidence", "SourceVersion"]) {
+      nodes[label] = [];
+      for (let i = 0; i < 300; i++) {
+        const props: Record<string, unknown> = { id: `${label}${String(i).padStart(3, "0")}`, ns: "sq" };
+        for (const key of ["target_id", "source_id"]) {
+          const value = choice([...pick, "absent"]);
+          if (value !== "absent") props[key] = value;
+        }
+        nodes[label].push(props);
+      }
+      await store.upsertNodes(
+        "sq",
+        label,
+        nodes[label].map((p) => [p.id as string, p]),
+      );
+    }
+    const scan = (label: string, equals: Record<string, unknown>, anyOf: Record<string, unknown[]>) =>
+      (nodes[label] ?? [])
+        .filter(
+          (n) =>
+            Object.entries(equals).every(([k, v]) => n[k] === v) &&
+            Object.entries(anyOf).every(([k, vs]) => k in n && vs.includes(n[k])),
+        )
+        .map((n) => n.id);
+    const values = pick.filter((v) => v !== null);
+    let doomed: unknown[] = [];
+    const seen = await recorded(store, async () => {
+      for (let round = 0; round < 200; round++) {
+        const label = choice(["Evidence", "SourceVersion"]);
+        const keys = sample(["target_id", "source_id"], 1 + Math.floor(rand() * 2));
+        const equals: Record<string, unknown> = rand() < 0.5 ? { [keys[0] as string]: choice(values) } : {};
+        const anyOf = Object.fromEntries(
+          keys.filter((k) => !(k in equals)).map((k) => [k, sample(values, Math.floor(rand() * 4))]),
+        );
+        const limit = choice([2, 5, 1000]);
+        const got: unknown[] = [];
+        let after: string | undefined;
+        for (;;) {
+          const page = await store.matchNodes("sq", label, { equals, any_of: anyOf, limit, id_gt: after });
+          got.push(...page.map((n) => n.id));
+          if (page.length < limit) break;
+          after = page.at(-1)?.id as string;
+        }
+        expect([label, equals, anyOf, got]).toEqual([label, equals, anyOf, scan(label, equals, anyOf)]);
+      }
+      doomed = scan("Evidence", { target_id: "t2" }, {});
+      expect(await store.deleteNodesBy("sq", "Evidence", { target_id: "t2" })).toBe(doomed.length);
+    });
+    expect(await store.matchNodes("sq", "Evidence", { any_of: { id: doomed } })).toEqual([]);
+    expectIndexed(store, seen);
+    await store.close();
+  });
 });
+
+type RawSqlite = {
+  execute: (sql: string, params?: readonly unknown[], write?: boolean) => unknown;
+  db: { prepare: (sql: string) => { all: (...values: unknown[]) => Array<{ detail: string }> } };
+};
+
+async function recorded(store: SQLiteStore, work: () => Promise<void>): Promise<Array<[string, readonly unknown[]]>> {
+  const raw = store as unknown as RawSqlite;
+  const seen: Array<[string, readonly unknown[]]> = [];
+  const execute = raw.execute;
+  raw.execute = function (sql, params = [], write = false) {
+    seen.push([sql, params]);
+    return execute.call(this, sql, params, write);
+  };
+  try {
+    await work();
+  } finally {
+    raw.execute = execute;
+  }
+  return seen;
+}
+
+function expectIndexed(store: SQLiteStore, seen: Array<[string, readonly unknown[]]>): void {
+  const keys = ["$.target_id", "$.source_id"];
+  const parts = (sql: string, params: readonly unknown[]) => [...params, ...sql.split("'")];
+  const keyed = seen.filter(
+    ([sql, params]) => sql.includes("FROM nodes n") && parts(sql, params).some((p) => keys.includes(p as string)),
+  );
+  expect(keys.every((k) => keyed.some(([sql, params]) => parts(sql, params).includes(k)))).toBe(true);
+  for (const [sql, params] of keyed) {
+    const plan = (store as unknown as RawSqlite).db
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map((row) => row.detail)
+      .join(" ");
+    expect([sql, plan]).toEqual([sql, expect.stringMatching(/INDEX nodes_(target|source)_id /)]);
+  }
+}

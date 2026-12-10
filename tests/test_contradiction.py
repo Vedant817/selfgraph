@@ -1,3 +1,4 @@
+import itertools
 import re
 
 import pytest
@@ -14,7 +15,7 @@ from helpers import (
     works_at,
 )
 
-from selfgraph import ConflictError, NotFoundError, ValidationError, ids
+from selfgraph import ConflictError, Extraction, NotFoundError, ValidationError, ids
 from selfgraph.runtime import settings_from_env
 
 SPEC = {
@@ -301,8 +302,9 @@ def test_reads_and_updates_of_a_retired_relation_name_who_retired_it(capsys):
     insert(g, works_at("globex", 2023), contradiction="supersede")
     assert run(g.relations.get(ACME)) is None
     why = f"relation {ACME} was invalidated by {GLOBEX} at 2023-01-01T00:00:00Z; use relation versions"
-    with pytest.raises(NotFoundError, match=re.escape(why)):
+    with pytest.raises(ValidationError, match=re.escape(why)) as retired:
         cli(g, ["relation", "get", ACME], capsys)
+    assert retired.value.code == "relation_invalidated"
     expected = f"relation {ACME} was invalidated by {GLOBEX} at 2023-01-01T00:00:00Z; create it again"
     with pytest.raises(ValidationError, match=re.escape(expected)):
         run(g.relations.update(ACME, set_properties={"x": 1}))
@@ -314,8 +316,9 @@ def test_reads_and_updates_of_a_retired_relation_name_who_retired_it(capsys):
         run(g.preferences.versions("preference:ghost"))
     with mcp_session("contra-get", schema=SPEC, contradiction="supersede") as srv:
         run(srv.insert_facts({"entities": PEOPLE, "relations": [works_at("acme", 2020), works_at("globex", 2023)]}))
-        with pytest.raises(NotFoundError, match=re.escape(f"relation {ACME} was invalidated by {GLOBEX}")):
+        with pytest.raises(ValidationError, match=re.escape(f"relation {ACME} was invalidated by {GLOBEX}")) as mcp:
             run(srv.get_relation(ACME))
+        assert mcp.value.code == "relation_invalidated"
         assert run(srv.get_relation("relation:ghost")) is None
         for versions, ghost in (
             (srv.relation_versions, "relation:ghost"),
@@ -415,6 +418,51 @@ def test_equal_effective_times_are_not_out_of_order():
     first = run(g.relations.create("person:ann", "WORKS_AT", "company:acme"))
     later = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=first.created_at))
     assert later.is_current and run(g.relations.get(ACME)) is None
+
+
+@pytest.mark.parametrize("companies", [("acme", "globex"), ("globex", "acme")], ids=["acme-first", "globex-first"])
+@pytest.mark.parametrize("year", [None, 2024], ids=["undated", "dated"])
+def test_equal_effective_times_follow_input_then_write_order(companies, year):
+    first, last = (ids.relation_id("person:ann", "WORKS_AT", f"company:{c}") for c in companies)
+    g = graph(contradiction="supersede")
+    result = insert(g, *(works_at(c, year) for c in companies))
+    assert [(r.id, r.is_current) for r in result.relations] == [(first, False), (last, True)]
+    insert(g, works_at("initech", 2000))
+    insert(g, *(works_at(c, year) for c in companies))
+    assert [r.id for r in run(g.relations.list()).items] == [last]
+    g = graph(contradiction="supersede")
+    insert(g, works_at(companies[0], 2024))
+    assert insert(g, works_at(companies[1], 2024)).relations[0].is_current
+    insert(g, works_at(companies[0], 2024), works_at(companies[1], 2024))
+    assert [r.id for r in run(g.relations.list()).items] == [last]
+    g = graph(contradiction="supersede")
+    insert(g, *(works_at(c, 2024) for c in (*companies, companies[0])))
+    assert [r.id for r in run(g.relations.list()).items] == [first]
+    g = graph(contradiction="supersede")
+    insert(g, works_at(companies[0], 2024))
+    result = insert(g, works_at(companies[1], 2024), works_at(companies[0], 2024))
+    assert [(w.code, w.message) for w in result.warnings] == [
+        (
+            "contradiction_out_of_order",
+            f"relation {first} has the same effective time as, and was written before, current WORKS_AT relation "
+            f"{last} at from entity person:ann, so {last} stays current",
+        )
+    ]
+
+
+def test_a_noop_write_keeps_retired_equal_time_history():
+    for companies in itertools.permutations(("acme", "globex", "initech")):
+        g = graph(contradiction="supersede")
+        for c in companies:
+            insert(g, works_at(c, 2024))
+        rids = [ids.relation_id("person:ann", "WORKS_AT", f"company:{c}") for c in companies]
+        assert [r.id for r in run(g.relations.list()).items] == rids[-1:]
+        before = {rid: run(g.relations.versions(rid)) for rid in rids}
+        insert(g, works_at(companies[-1], 2024))
+        assert {rid: run(g.relations.versions(rid)) for rid in rids} == before
+        hooli = {"entities": [{"type": "Company", "name": "Hooli"}], "relations": [works_at("hooli", 2000)]}
+        run(g.insert.facts(hooli))
+        assert {rid: run(g.relations.versions(rid)) for rid in rids} == before
 
 
 def test_a_supersede_reinsert_enforces_the_cap_on_existing_duplicates():
@@ -1114,3 +1162,67 @@ def test_replaced_source_brings_back_only_the_displaced_relations_it_states():
     _note(g, "globex", 1)
     _note(g, None, 2)
     assert _current(g) == []
+
+
+class _EmployerLines:
+    async def extract(self, document):
+        """Read one "Ann works at COMPANY since DATE" relation per line.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        relations = []
+        for line in document.text.splitlines():
+            company, since = line.removeprefix("Ann works at ").split(" since ")
+            relations.append(works_at(company.lower(), event_time=since))
+        return Extraction.model_validate({"entities": PEOPLE, "relations": relations})
+
+
+def _employer(company, year):
+    return f"Ann works at {company} since {year}-01-01"
+
+
+def test_removed_source_brings_back_the_relation_another_source_still_states():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    acme = _employer("Acme", 2020)
+    run(g.insert.sync({"acme.md": acme, "globex.md": _employer("Globex", 2022)}, remove_missing=True))
+    assert _current(g) == [GLOBEX]
+    res = run(g.insert.sync({"acme.md": acme}, remove_missing=True))
+    assert [(s.source_id, s.status) for s in res.sources] == [("acme.md", "unchanged"), ("globex.md", "removed")]
+    assert _current(g) == [ACME]
+
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    run(g.insert.sync({"note.md": _employer("Acme", 2020)}, remove_missing=True))
+    run(g.insert.sync({"note.md": _employer("Globex", 2022)}, remove_missing=True))
+    run(g.insert.sync({}, remove_missing=True))
+    assert _current(g) == []
+
+
+def test_source_edit_brings_back_the_relation_another_source_still_states():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede")
+    facts = {"entities": PEOPLE, "relations": [works_at("acme", 2020)]}
+    run(g.insert.text("Ann works at Acme.", source_id="acme", facts=facts))
+    _note(g, "globex", 0)
+    assert _current(g) == [GLOBEX]
+    _note(g, None, 1)
+    assert _current(g) == [ACME]
+
+
+def test_removed_sources_bring_back_the_stated_relation_in_any_order():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    texts = {"a.md": _employer("Acme", 2020), "i.md": _employer("Initech", 2021), "g.md": _employer("Globex", 2022)}
+    run(g.insert.sync(texts, remove_missing=True))
+    run(g.insert.sync({"a.md": texts["a.md"], "g.md": texts["g.md"]}, remove_missing=True))
+    assert _current(g) == [GLOBEX]
+    run(g.insert.sync({"a.md": texts["a.md"]}, remove_missing=True))
+    assert _current(g) == [ACME]
+
+
+def test_removed_source_settles_under_the_call_schema_and_mode():
+    acme = _employer("Acme", 2020)
+    for graph_schema, options, expected in [(None, {"schema": SPEC}, [ACME]), (SPEC, {"contradiction": "warn"}, [])]:
+        g = fresh_graph("contra", schema=graph_schema, contradiction="supersede", extractor=_EmployerLines())
+        run(g.insert.sync({"acme.md": acme, "globex.md": _employer("Globex", 2022)}, schema=SPEC))
+        assert _current(g) == [GLOBEX]
+        run(g.insert.sync({"acme.md": acme}, remove_missing=True, **options))
+        assert _current(g) == expected

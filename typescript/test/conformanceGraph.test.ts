@@ -61,6 +61,9 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
             "language:plus",
             "language:c-plus-plus",
           ]);
+          expect(
+            (snapshot as { canonical_fact_ids: { decision_context: string } }).canonical_fact_ids.decision_context,
+          ).toContain("Decision: Pick employer");
         }
         if (store === "kuzu") {
           for (const snapshot of [pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs]) {

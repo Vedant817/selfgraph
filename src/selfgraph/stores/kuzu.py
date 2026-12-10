@@ -441,6 +441,7 @@ _SCHEME_STORES = {
 
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
+    relation_edge = "R"
     isolates_processes = True
 
     def __init__(self, path: str = "selfgraph_kuzu", **db_kwargs: Any) -> None:
@@ -903,15 +904,12 @@ class KuzuStore(AutoCommitStore):
         """
         found: set[str] = set()
         for batch in _batches(list(dict.fromkeys(ids)), _SEEK_BATCH):
-            params = {"label": label}
-            for i, id in enumerate(batch):
-                params[f"pk{i}"] = _pk(ns, id)
-                params[f"id{i}"] = id
-            query = " UNION ALL ".join(
-                f"MATCH (n:N {{pk:$pk{i}}}) WHERE n.label = $label RETURN $id{i} AS id" for i in range(len(batch))
+            res = await self._run(
+                "MATCH (n:N) WHERE n.pk IN $pks AND n.label = $label RETURN n.pk AS pk",
+                {"pks": [_pk(ns, id) for id in batch], "label": label},
             )
-            res = await self._run(query, params)
-            found.update(row["id"] for row in res.rows)
+            hits = {row["pk"] for row in res.rows}
+            found.update(id for id in batch if _pk(ns, id) in hits)
         return found
 
     async def upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None:
@@ -1005,44 +1003,6 @@ class KuzuStore(AutoCommitStore):
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
         return None
 
-    async def _seek_rows(
-        self,
-        pattern: str,
-        keys: list[str],
-        where: list[str],
-        projection: str,
-        order: list[str],
-        params: dict,
-        skip: int,
-        limit: int,
-    ) -> list[dict]:
-        """Merge bounded primary-key seeks before applying global ordering and pagination."""
-        rows = []
-        keys = list(dict.fromkeys(keys))
-        single = len(keys) == 1
-        anchor = re.search(r"\((\w+):N \{pk:\$seek\}", pattern)[1]
-        where = [clause for clause in where if not clause.startswith(f"{anchor}.pk IN $")]
-        columns = [f"sort{i}" for i in range(len(order))]
-        if not single:
-            projection += ", " + ", ".join(f"{value} AS {column}" for value, column in zip(order, columns, strict=True))
-        for batch in _batches(keys, 32):
-            values = dict(params)
-            parts = []
-            for i, key in enumerate(batch):
-                values[f"seek{i}"] = key
-                parts.append(
-                    f"{pattern.replace('$seek', f'$seek{i}')} WHERE {' AND '.join(where)} RETURN {projection} "
-                    f"ORDER BY {', '.join(order if single else columns)} "
-                    f"SKIP {int(skip) if single else 0} LIMIT {int(limit) if single else int(skip + limit)}"
-                )
-            query = " UNION ALL ".join(parts)
-            used = set(re.findall(r"\$(\w+)", query))
-            rows.extend((await self._run(query, {key: value for key, value in values.items() if key in used})).rows)
-        if single:
-            return rows
-        rows.sort(key=lambda row: tuple((row[column] is None, row[column]) for column in columns))
-        return rows[skip : skip + limit]
-
     async def match_nodes(
         self,
         ns: str,
@@ -1065,20 +1025,11 @@ class KuzuStore(AutoCommitStore):
         ob = "n.id" if order_by == "id" else f"json_extract(n.doc, '{require_identifier(order_by, 'order_by')}')"
         match = "MATCH (n:N)"
         ids = (any_of or {}).get("id")
-        if order_by == "id" and ids and len(ids) <= 32 and len(any_of) == 1:
-            rows = await self._seek_rows(
-                "MATCH (n:N {pk:$seek})",
-                [_pk(ns, id) for id in ids],
-                where,
-                "n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns",
-                ["n.id"],
-                params,
-                skip,
-                limit,
-            )
-            return docs(rows)
         if isinstance((equals or {}).get("id"), str):
             params["seek"] = _pk(ns, equals["id"])
+            match = "MATCH (n:N {pk:$seek})"
+        elif ids and len(set(ids)) == 1:
+            params["seek"] = _pk(ns, ids[0])
             match = "MATCH (n:N {pk:$seek})"
         res = await self._run(
             f"{match} WHERE {' AND '.join(where)} "
@@ -1173,14 +1124,24 @@ class KuzuStore(AutoCommitStore):
         await self._drop_edge_keys(ns, {r["sid"] for r in edges.rows})
 
     async def _drop_edge_keys(self, ns: str, sids: set[str]) -> None:
-        """Delete the edge keys of deleted edges.
+        """Delete the edge keys of deleted edges, keeping each one whose source still has an edge with its id.
 
         @param ns (str): namespace.
         @param sids (set[str]): the deleted edge ids.
         @return (None): nothing.
         """
-        if sids:
-            await self._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", {"pks": [_pk(ns, sid) for sid in sorted(sids)]})
+        if not sids:
+            return
+        rows = [{"pk": _pk(ns, sid), "sid": sid} for sid in sorted(sids)]
+        live = await self._run(
+            "UNWIND $rows AS row MATCH (e:E {pk: row.pk}) WITH row, e.src AS src MATCH (a:N {pk: src})-[r:R]->(:N) "
+            "WHERE r.ns = $ns AND r.sid = row.sid RETURN DISTINCT row.pk AS pk",
+            {"rows": rows, "ns": ns},
+        )
+        kept = {r["pk"] for r in live.rows}
+        doomed = [row["pk"] for row in rows if row["pk"] not in kept]
+        if doomed:
+            await self._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", {"pks": doomed})
 
     async def delete_nodes(self, ns: str, label: str, ids: list[str]) -> None:
         if ids:
@@ -1291,14 +1252,25 @@ class KuzuStore(AutoCommitStore):
         res = await self._run(f"{_BY_SID} RETURN count(*) AS n", params)
         return count_of(res.rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions, which keeps its key.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
         params = await self._by_sid(ns, id)
         if params is None:
             return 0
-        n = count_of((await self._run(f"{_BY_SID} RETURN count(*) AS n", params)).rows)
+        match = _BY_SID if revisions is None else f"{_BY_SID} AND r.revision IN $revs"
+        if revisions is not None:
+            params["revs"] = [int(r) for r in revisions]
+        n = count_of((await self._run(f"{match} RETURN count(*) AS n", params)).rows)
         if n:
-            await self._run(f"{_BY_SID} DELETE r", params)
-        await self._run("MATCH (e:E {pk:$pk}) DELETE e", {"pk": _pk(ns, id)})
+            await self._run(f"{match} DELETE r", params)
+        if revisions is None:
+            await self._run("MATCH (e:E {pk:$pk}) DELETE e", {"pk": _pk(ns, id)})
         return n
 
     async def match_edges(
@@ -1356,25 +1328,12 @@ class KuzuStore(AutoCommitStore):
             match = "MATCH (a:N {pk:$fpk})-[r:R]->(b:N)"
         elif to_id is not None:
             match = "MATCH (a:N)-[r:R]->(b:N {pk:$tpk})"
-        elif (
-            (from_in or to_in)
-            and len(from_in or to_in) <= 32
-            and (from_in is None or to_in is None)
-            and order_by in ("id", "revision")
-        ):
-            outgoing = bool(from_in)
-            pattern = "MATCH (a:N {pk:$seek})-[r:R]->(b:N)" if outgoing else "MATCH (a:N)-[r:R]->(b:N {pk:$seek})"
-            rows = await self._seek_rows(
-                pattern,
-                params["fpks" if outgoing else "tpks"],
-                where,
-                "r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et",
-                [*(["r.sid", "r.revision"] if order_by == "id" else ["r.revision"]), "a.id", "b.id", "r.etype"],
-                params,
-                skip,
-                limit,
-            )
-            return [edge_row(r) for r in rows]
+        elif from_in and to_in is None and len(set(from_in)) == 1:
+            params["seek"] = params["fpks"][0]
+            match = "MATCH (a:N {pk:$seek})-[r:R]->(b:N)"
+        elif to_in and from_in is None and len(set(to_in)) == 1:
+            params["seek"] = params["tpks"][0]
+            match = "MATCH (a:N)-[r:R]->(b:N {pk:$seek})"
         res = await self._run(
             f"{match} WHERE {' AND '.join(where)} "
             f"RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et "

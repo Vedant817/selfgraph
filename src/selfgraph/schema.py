@@ -668,11 +668,13 @@ def _type_ok(value: object, expected: PropertyType) -> bool:
 
 
 def _is_iso_time(text: str) -> bool:
-    """Report whether text is an ISO 8601 date or time in the grammar the time arguments read, with no relative form.
+    """Report whether text is an ISO 8601 date or time with a full date, in the grammar the time arguments read.
 
     @param text (str): the text.
-    @return (bool): True when it parses.
+    @return (bool): True when it parses and is not a bare year or month.
     """
+    if len(text) < 10:
+        return False
     try:
         _ops.parse_time(text, "value", relative=False)
     except ValidationError:

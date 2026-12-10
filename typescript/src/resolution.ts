@@ -21,7 +21,7 @@ import {
   R_CONSIDERED,
 } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
-import { scanLiveMerges } from "./maintenance.js";
+import { moveEvidence, scanLiveMerges } from "./maintenance.js";
 import {
   DEFAULT_STATUS,
   type DecisionTrace,
@@ -602,6 +602,61 @@ function root(parent: Map<string, string>, eid: string): string {
 }
 
 /**
+ * For each entity of one type, the later ones with a name or alias pair that may reach the floor in similarity. A pair can reach it only when its digit runs and suffixes match (see distinctNames) and scored reaches it. Token Jaccard needs a share of the words and Jaro-Winkler a count of the characters (see overlapNeeded); with each name's words and characters ranked rarest first, two names that share that many share one of the first few, so only pairs sharing one of those are scored.
+ *
+ * @param bucket (Entity[]): the entities of one type, in id order.
+ * @param floor (number): the similarity to reach.
+ * @return (Generator<Set<number>>): for each entity in turn, the positions after it with a pair that may reach the floor.
+ */
+function* similarLater(bucket: Entity[], floor: number): Generator<Set<number>> {
+  const forms = bucket.map((ent) =>
+    [ent.name, ...ent.aliases].map((name) => {
+      const [digits, , suffixes] = distinguishers(words(name));
+      return [JSON.stringify([digits, suffixes]), surfaceOf(name)] as const;
+    }),
+  );
+  const lengths = new Set(forms.flatMap((tagged) => tagged.map(([, s]) => s.length)));
+  const rarity = new Map<string, number>();
+  const tokens = (tag: string, s: Surface): string[][] =>
+    [s.words, s.held].map((toks) => [...toks].map((t) => `${tag}\u0001${t}`));
+  for (const tagged of forms) {
+    for (const [tag, s] of tagged) for (const t of tokens(tag, s).flat()) rarity.set(t, (rarity.get(t) ?? 0) + 1);
+  }
+  const postings = new Map<string, number[]>();
+  const prefixes = forms.map((tagged, i) => {
+    const mine = new Set<string>();
+    for (const [tag, s] of floor <= 1 ? tagged : []) {
+      const needs = [...lengths].map((m) => overlapNeeded(s.length, m, floor)).filter((n) => n !== null);
+      const [words, held] = tokens(tag, s) as [string[], string[]];
+      const pairs: Array<[string[], number]> = [
+        [words, Math.max(1, Math.ceil(floor * words.length - SCORE_SLACK))],
+        [held, needs.length ? Math.min(...needs) : 0],
+      ];
+      for (const [toks, need] of pairs) {
+        if (!need) continue;
+        toks.sort((a, b) => rarity.get(a)! - rarity.get(b)! || (a < b ? -1 : a > b ? 1 : 0));
+        for (const t of toks.slice(0, Math.max(0, toks.length - need + 1))) mine.add(t);
+      }
+    }
+    for (const t of mine) {
+      const posting = postings.get(t);
+      if (posting === undefined) postings.set(t, [i]);
+      else posting.push(i);
+    }
+    return mine;
+  });
+  for (const [i, mine] of prefixes.entries()) {
+    const near = new Set<number>();
+    for (const t of mine) for (const j of postings.get(t)!) if (j > i) near.add(j);
+    yield new Set(
+      [...near].filter((j) =>
+        forms[i]!.some(([ta, a]) => forms[j]!.some(([tb, b]) => ta === tb && scored(a, b, floor) >= floor)),
+      ),
+    );
+  }
+}
+
+/**
  * Group the stored entities a fuzzy default resolver would merge, reading every entity in id order. Two entities pair when their types are compatible and the resolver scores one against the other; a group is a connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The pair loop yields to the event loop every SCORE_SLICE_MS, so other calls keep running.
  *
  * @param runner (Runner): the graph runner.
@@ -658,16 +713,29 @@ export async function duplicateEntities(
   const parent = new Map<string, string>();
   const links: Array<[string, string, [number, string]]> = [];
   let slice = Date.now();
+  const breathe = async (): Promise<void> => {
+    await sleep(0);
+    args.signal?.throwIfAborted();
+    slice = Date.now();
+  };
+  const floor = resolver.fuzzy ? resolver.threshold : Number.POSITIVE_INFINITY;
   for (const [key, bucket] of buckets) {
     const typed = key.startsWith("type:");
+    const at = new Map(bucket.map((ent, i) => [ent.id, i]));
+    const similar = typed ? similarLater(bucket, floor) : null;
     for (const [i, a] of bucket.entries()) {
       if (!typed && !compatible.has(a.type)) compatible.set(a.type, compatibleTypes(a.type, args.schema));
-      for (const b of bucket.slice(i + 1)) {
-        if (Date.now() - slice >= SCORE_SLICE_MS) {
-          await sleep(0);
-          args.signal?.throwIfAborted();
-          slice = Date.now();
+      let later = bucket.slice(i + 1);
+      if (similar !== null) {
+        if (Date.now() - slice >= SCORE_SLICE_MS) await breathe();
+        const near = similar.next().value as Set<number>;
+        for (const k of matchKeys(a.name, a.aliases, a.external_ids)) {
+          for (const e of buckets.get(k)!) if ((at.get(e.id) ?? -1) > i) near.add(at.get(e.id)!);
         }
+        later = [...near].sort((x, y) => x - y).map((j) => bucket[j]!);
+      }
+      for (const b of later) {
+        if (Date.now() - slice >= SCORE_SLICE_MS) await breathe();
         if (!typed) {
           const bkey = ops.entityTypeKey(b.type);
           const pair = JSON.stringify([a.id, b.id]);
@@ -1313,6 +1381,11 @@ export async function planResolution(
     const ename = ops.cleanText(ent.name);
     return { ent, eid: ent.id || ids.entityId(etype, ename), etype, ename };
   });
+  await ops.lockKeys(
+    runner,
+    ns,
+    keyed.filter(({ ent }) => !ent.id).flatMap(({ ent }) => [...matchKeys(ent.name, ent.aliases, ent.external_ids)]),
+  );
   const found = await ops.nodesById(runner, ns, L_ENTITY, ops.dedupList(keyed.map((k) => k.eid)));
   const stored = new Set(found.keys());
   keyed.forEach(({ ent, eid }, index) => {
@@ -1531,6 +1604,7 @@ export function trimResolution(resolution: Resolution, kept: ParsedExtraction): 
  * @param via (Map<string, Set<string>>): receives each written relation's statements (see statementsOf).
  * @param held (Array<[MergeRewrite, ParsedRelationInput["evidence"]]>): receives each dropped rewrite with the evidence its relation stated, which saveMerges completes with the insert's source evidence.
  * @param survivorWins (boolean): a moved relation keeps the properties the target's current relation already has.
+ * @param gone (ReadonlySet<string>): the relation, preference, and decision ids the merge deletes, read as not stored.
  * @return (ParsedExtraction): the facts with rewritten relations, preferences, and decisions.
  */
 async function rewriteRefs(
@@ -1543,6 +1617,7 @@ async function rewriteRefs(
   via: Map<string, Set<string>>,
   held: Array<[MergeRewrite, ParsedRelationInput["evidence"]]>,
   survivorWins = false,
+  gone: ReadonlySet<string> = new Set(),
 ): Promise<ParsedExtraction> {
   const m = <T extends string | null>(eid: T): T => (eid === null ? eid : ((mapping.get(eid) ?? eid) as T));
   const note = (rewrite: MergeRewrite, refs: Set<string>): void => {
@@ -1567,11 +1642,11 @@ async function rewriteRefs(
     let next = { ...rel, from_entity: m(rel.from_entity), to_entity: m(rel.to_entity) };
     const oldId = ridOf(rel);
     const newId = ridOf(next);
-    const current = survivorWins ? await ops.getRelationCurrent(runner, ns, newId) : null;
+    const current = survivorWins && !gone.has(newId) ? await ops.getRelationCurrent(runner, ns, newId) : null;
     if (current !== null) next = { ...next, properties: { ...next.properties, ...current.properties } };
     const refs = new Set([rel.from_entity, rel.to_entity]);
     relRefs.set(oldId, refs);
-    const existed = keptRids.has(newId) || (await ops.relationExists(runner, ns, newId));
+    const existed = keptRids.has(newId) || (!gone.has(newId) && (await ops.relationExists(runner, ns, newId)));
     const loop = next.from_entity === next.to_entity && rel.from_entity !== rel.to_entity;
     const rewrite: MergeRewrite = {
       kind: "relation",
@@ -1614,7 +1689,7 @@ async function rewriteRefs(
       about_entity: m(pref.about_entity),
     };
     const newId = pidOf(next);
-    const existed = await ops.preferenceExists(runner, ns, newId);
+    const existed = !gone.has(newId) && (await ops.preferenceExists(runner, ns, newId));
     note(
       {
         kind: "preference",
@@ -1648,7 +1723,7 @@ async function rewriteRefs(
       steps: dec.steps.filter((s) => !dropped.has(s)).map((s) => relMap.get(s) ?? s),
     };
     const newId = tidOf(next);
-    const existed = await runner.nodeExists(ns, L_TRACE, newId);
+    const existed = !gone.has(newId) && (await runner.nodeExists(ns, L_TRACE, newId));
     note(
       {
         kind: "decision",
@@ -2006,11 +2081,12 @@ export async function mergeEntities(
       .filter((e) => PREFERENCE_EDGE_TYPES.includes(e.type))
       .map((e) => [e.props.id as string, ops.preferenceOf(e)]),
   );
-  const tids = new Set((await ops.tracesTouchingEntities(runner, ns, [absorbedId])).keys());
+  const touching = await ops.tracesTouchingEntities(runner, ns, [absorbedId]);
+  const tids = new Set(touching.keys());
   const considered = { from_label: L_TRACE, to_label: L_ENTITY, type: R_CONSIDERED };
   for (const e of await ops.edgesAt(runner, ns, considered, "to_in", [absorbedId])) tids.add(e.from_id);
   const traces = await ops.getTraces(runner, ns, [...tids].sort(comparePy));
-  const moving = new Set(current.map((r) => r.id));
+  const moving = new Set([...current.map((r) => r.id), ...(await finishMoves(runner, ns, survivorId, absorbed))]);
   const facts: ParsedExtraction = {
     entities: [],
     relations: current.map((r) =>
@@ -2065,15 +2141,7 @@ export async function mergeEntities(
   const evidence = new Map<string, Evidence[]>();
   for (const r of current) evidence.set(r.id, await rowsOf(r.id));
   const own = await rowsOf(absorbedId);
-  for (const rid of ops.dedupList(edges.map((e) => e.props.id as string))) {
-    await runner.deleteEdges(ns, rid);
-    await ops.deleteEvidence(runner, ns, rid);
-  }
-  for (const pid of [...prefs.keys()].sort(comparePy)) await runner.deleteEdges(ns, pid);
-  for (const tid of [...tids].sort(comparePy)) await ops.deleteTraceQuietly(runner, ns, tid);
-  await runner.deleteNodes(ns, L_PROFILE, [profile]);
-  await ops.deleteEvidence(runner, ns, absorbedId);
-  await ops.deleteEntityNodes(runner, ns, [absorbedId]);
+  const rids = ops.dedupList(edges.map((e) => e.props.id as string));
 
   const at = now();
   const candidate = parseOrThrow(
@@ -2105,12 +2173,14 @@ export async function mergeEntities(
     resolution.via!,
     held,
     true,
+    new Set([...rids, ...prefs.keys(), ...tids]),
   );
   for (const [rw] of held) {
     const rid = ridOf(parseOrThrow(RelationInput, rw.original, "relation"));
     rw.evidence = evidence.get(rid)!;
     evidence.delete(rid);
   }
+  const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
   const [entity] = await ops.upsertEntities(
     runner,
     ns,
@@ -2121,16 +2191,25 @@ export async function mergeEntities(
     new Map([[survivorId, [ids.entityMergeId(survivorId, absorbedId)]]]),
   );
   const items = [...evidence.values()].map((ev, i) => [rewritten.relations[i]!, ev] as const);
+  const oldPids = [...prefs.keys()].sort(comparePy);
+  const dids = rewritten.decisions.map(tidOf);
+  const olds = [...oldPids, ...traces.map((d) => d.id)];
+  const news = [...rewritten.preferences.map(pidOf), ...dids];
+  const moved = new Map(olds.map((old, i) => [old, news[i]!]));
+  for (const [i, rid] of [...evidence.keys()].entries()) {
+    if (ridOf(items[i]![0]) === rid) await runner.deleteEdges(ns, rid);
+  }
+  for (const pid of oldPids) if (moved.get(pid) === pid) await runner.deleteEdges(ns, pid);
   const relations = await ops.upsertRelations(runner, ns, items, null, at, {
     via: items.map(([rel, ev]) => ev.map(() => statementsOf(resolution, rel))),
   });
   const preferences = await ops.upsertPreferences(runner, ns, rewritten.preferences, null, at, null, false);
   const decisions: DecisionTrace[] = [];
-  for (const d of rewritten.decisions) {
+  for (const [i, d] of rewritten.decisions.entries()) {
     decisions.push(
       await ops.upsertTrace(runner, ns, {
         ...pick(d, ["title", "actor_entity", "summary", "rationale", "outcome_entity", "event_time"]),
-        tid: d.id || ids.decisionId(d.actor_entity, d.title),
+        tid: dids[i]!,
         step_rel_ids: [...d.steps],
         alternative_entities: [...d.alternative_entities],
         status: d.status ?? DEFAULT_STATUS,
@@ -2138,7 +2217,18 @@ export async function mergeEntities(
       }),
     );
   }
-  const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
+  await moveEvidence(runner, ns, moved);
+  for (const tid of [...tids].sort(comparePy))
+    if (moved.get(tid) !== tid) await ops.deleteMovedTrace(runner, ns, tid, touching.get(tid));
+  for (const pid of oldPids) if (moved.get(pid) !== pid) await runner.deleteEdges(ns, pid);
+  const targets = new Set(rewritten.relations.map(ridOf));
+  for (const rid of rids.filter((r) => !targets.has(r))) {
+    await ops.deleteEvidence(runner, ns, rid);
+    await runner.deleteEdges(ns, rid);
+  }
+  await runner.deleteNodes(ns, L_PROFILE, [profile]);
+  await ops.deleteEvidence(runner, ns, absorbedId);
+  await ops.deleteEntityNodes(runner, ns, [absorbedId]);
   return {
     source_id: null,
     source_version: null,
@@ -2152,6 +2242,47 @@ export async function mergeEntities(
     tiers: {},
     source_diff: null,
   };
+}
+
+/**
+ * Write again what a cut-off merge of the same pair deleted to move under the same id, from its record.
+ *
+ * A relation or preference that keeps its id is deleted before it is written on the survivor, since one id holds one pair of ends. The record is written first, so it still names each one; a relation is written again until its evidence carries the merge. A record older than the absorbed entity belongs to an earlier merge, and is left alone.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param survivorId (string): the surviving entity.
+ * @param absorbed (Entity): the absorbed entity.
+ * @return (Set<string>): the ids of the relations the record moves under their own ids.
+ */
+async function finishMoves(runner: Runner, ns: string, survivorId: string, absorbed: Entity): Promise<Set<string>> {
+  const mid = ids.entityMergeId(survivorId, absorbed.id);
+  const stored = [...(await ops.nodesById(runner, ns, L_MERGE, [mid])).values()];
+  const records = (await decodeMerges(runner, ns, stored)).filter((r) => r.reverted_at === null);
+  const kept = new Set<string>();
+  if (!records.length || records[0]!.created_at.getTime() < absorbed.created_at.getTime()) return kept;
+  const via = ops.viaOf([mid]);
+  for (const rw of records[0]!.rewrites) {
+    if (rw.dropped || rw.kind === "decision") continue;
+    if (rw.kind === "preference") {
+      const pref = parseOrThrow(PreferenceInput, rw.original, "preference");
+      if (rw.id === pidOf(pref) && !(await ops.preferenceExists(runner, ns, rw.id))) {
+        const rewritten = parseOrThrow(PreferenceInput, rw.rewritten, "preference");
+        await ops.upsertPreferences(runner, ns, [rewritten], null, now(), null, false);
+      }
+      continue;
+    }
+    if (rw.id !== ridOf(parseOrThrow(RelationInput, rw.original, "relation"))) continue;
+    kept.add(rw.id);
+    const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rw.id]);
+    if ((await ops.relationExists(runner, ns, rw.id)) && rows.every((r) => ops.evidenceVia(r).includes(via))) continue;
+    await runner.deleteEdges(ns, rw.id);
+    const rel = parseOrThrow(RelationInput, rw.rewritten, "relation");
+    await ops.upsertRelations(runner, ns, [[rel, rows.map(decodeEvidence)]], null, now(), {
+      via: [rows.map(() => [via])],
+    });
+  }
+  return kept;
 }
 
 /**
@@ -2408,7 +2539,7 @@ function explained(
 /**
  * Put a relation that existed before the merge back to the version it had, when only the merge wrote after it.
  *
- * The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the place of the newest one, current or retired as it was, only when nothing wrote after them, nothing certified the relation, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have made of the version before, in some order. Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
+ * The versions the merge insert wrote carry its created_at. They are removed, and the version before them takes the place of the newest one, current or retired as it was, only when nothing wrote after them, nothing certified the relation, and the newest one is what the rewrites of every merge of that insert, reverted ones included, would have made of the version before, in some order. A version before them that was already retired stays retired as it was. Otherwise a direct statement or a later write shaped the relation, and it stays as it is.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -2429,18 +2560,14 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
     .flatMap((m) => m.rewrites)
     .filter((r) => r.kind === rw.kind && r.id === rw.id && r.existed && !r.dropped)
     .map((r) => parseOrThrow(RelationInput, r.rewritten, "relation"));
-  if (
-    before.invalidated_at !== null ||
-    before.certifications.length > 0 ||
-    newest.certifications.length > 0 ||
-    !explained(before, stated, newest)
-  ) {
+  if (before.certifications.length > 0 || newest.certifications.length > 0 || !explained(before, stated, newest)) {
     return;
   }
   const kept: EdgeWrite[] = edges.slice(0, first - 1).map((e) => [e.type, e.from_id, e.to_id, e.props]);
   const last = edges[first - 1]!;
   const ended = edges[edges.length - 1]!.props;
-  const ending = Object.fromEntries(ENDING_KEYS.map((key) => [key, ended[key] ?? null]));
+  const ends = before.invalidated_at ? [] : ENDING_KEYS;
+  const ending = Object.fromEntries(ends.map((key) => [key, ended[key] ?? null]));
   kept.push([last.type, last.from_id, last.to_id, { ...last.props, ...ending }]);
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(ns, L_ENTITY, L_ENTITY, kept);
@@ -2873,6 +3000,9 @@ export async function unmerge(
     moved.push([rw, { ...rw, id: trace.id, rewritten: dumpDecision(back), existed, dropped: false }]);
   }
 
+  const left = moved.filter(([rw]) => rw.kind !== "relation" && !rw.existed);
+  const back = left.filter(([rw]) => !handed.has(JSON.stringify([rw.kind, rw.id])));
+  await moveEvidence(runner, ns, new Map(back.map(([rw, to]) => [rw.id, to.id])));
   await ops.resettleEndpoints(runner, ns, gone, caps, at, true);
   if (moved.length) await forwardSiblings(runner, ns, rec.id, moved, deleted, handed, liveMerges, liveEntries);
   const survivor = (await exists(rec.survivor_id))

@@ -33,7 +33,7 @@ def test_adjacent_writes_share_execution():
                 source_id="source",
             )
             assert [entity.id for entity in result.entities] == ["t:c", "t:a", "t:b"]
-            assert len(writes) == 5
+            assert len(writes) == 6
             assert (await graph.entities.get("t:a")).source_count == 1
             rows = await store.match_nodes(
                 "default", "Entity", any_of={"id": ["t:c", "t:a", "t:a", "t:b"]}, skip=1, limit=1

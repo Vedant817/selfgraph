@@ -394,6 +394,7 @@ def mcp_session(prefix: str = "mcp", **over) -> Iterator[Any]:
     import selfgraph.mcp.server as srv
 
     run(srv.close())
+    previous = srv._settings
     over.setdefault("namespace", unique_ns(prefix))
     over.setdefault("tools", "all")
     run(srv.configure(store_settings(**over)))
@@ -401,6 +402,7 @@ def mcp_session(prefix: str = "mcp", **over) -> Iterator[Any]:
         yield srv
     finally:
         run(srv.close())
+        srv._settings = previous
 
 
 class DriverError(Exception):

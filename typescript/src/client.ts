@@ -72,6 +72,7 @@ import {
   checkSettings,
   DEFAULT_SETTINGS,
   type GraphSettings,
+  keyedLlm,
   SETTING_KEYS,
   settingsFromEnv,
 } from "./runtime.js";
@@ -426,7 +427,12 @@ export class SelfGraph {
     const timeout = options.timeout ?? this.cypherLimits[0];
     const max_rows = options.max_rows ?? this.cypherLimits[1];
     checkRunLimits(timeout, max_rows);
-    const result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+    let result: CypherResult;
+    try {
+      result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+    } finally {
+      this.graph.seedIndex.clear();
+    }
     if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
     return result;
   }
@@ -700,7 +706,7 @@ export class SelfGraph {
    * @return ({ nodes: number }): the nodes deleted.
    */
   async dropNamespace(): Promise<{ nodes: number }> {
-    const dropped = await this.graph.write((tx, ns) => dropRows(tx, ns));
+    const dropped = await this.graph.write((tx, ns) => dropRows(tx, ns), false);
     this.graph.schemaUnsaved = this.schema !== null;
     return dropped;
   }
@@ -737,7 +743,7 @@ export function buildGraph(value: GraphSettings, reuse: GraphStore | null = null
   const store = reuse ?? buildStore(settings);
   try {
     return new SelfGraph(store, {
-      llm: buildLlm(settings),
+      llm: keyedLlm(settings, buildLlm(settings)),
       llm_tasks: settings.llm_tasks as LLMTasks,
       instructions: settings.instructions as ExtractionInstructions | null,
       prompts: settings.prompts as ExtractionPrompts | null,

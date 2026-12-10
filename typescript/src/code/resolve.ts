@@ -2818,10 +2818,21 @@ class Resolver {
       const reexports = new Set(model.bindings.filter((b) => b.kind === "reexport").map((b) => b.span.start));
       for (const ref of model.modules) {
         const targets = [...this.filesOf(f, ref.specifier, ref.relative)];
+        const direct = targets.length > 0;
         for (const b of model.bindings) {
           if (b.kind !== "import" || b.span.start < ref.span.start || b.span.start >= ref.span.end) continue;
           const found = this.importOf(f, b);
-          for (const target of found !== null && found[0] === "mod" ? (found[1][2] as File[]) : []) {
+          const named = !direct && found !== null && found[0] === "sym" && (found[1] as Sym).kind !== "namespace";
+          const prop = !direct && found !== null && found[0] === "var";
+          const files =
+            found !== null && found[0] === "mod"
+              ? (found[1][2] as File[])
+              : named
+                ? [(found[1] as Sym).file]
+                : prop
+                  ? [(found[1] as Held)[0]]
+                  : [];
+          for (const target of files) {
             if (!targets.includes(target)) targets.push(target);
           }
         }

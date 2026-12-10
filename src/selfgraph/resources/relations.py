@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping
-from datetime import datetime
+from datetime import date
 from typing import Any
 
 from typing_extensions import Unpack
@@ -9,6 +9,7 @@ from typing_extensions import Unpack
 from .. import _ops
 from .._serde import now
 from ..errors import NotFoundError
+from ..ids import _canonical_id, normalize_rel_type
 from ..models import DeleteResult, Evidence, EvidenceInput, JsonValue, Page, Relation, _NoOptions, check_options
 from ..schema import ContradictionMode, canonical_relation_type
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
@@ -25,7 +26,7 @@ class Relations(Resource):
         *,
         id: str | None = None,
         properties: Mapping[str, JsonValue] | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         evidence: Iterable[EvidenceInput] = (),
         contradiction: ContradictionMode | None = None,
         placeholders: bool = False,
@@ -43,7 +44,7 @@ class Relations(Resource):
         @param to_entity (str): the destination entity id.
         @param id (str | None): an explicit id, else derived from the endpoints and type.
         @param properties (Mapping[str, JsonValue] | None): relation properties.
-        @param event_time (datetime | str | None): when the fact became true.
+        @param event_time (date | str | None): when the fact became true.
         @param evidence (Iterable[EvidenceInput]): evidence records supporting the relation.
         @param contradiction (ContradictionMode | None): how to handle a schema max_count conflict, or None for the
             graph's mode; warnings go to the selfgraph logger.
@@ -102,7 +103,11 @@ class Relations(Resource):
         )
         _ops._require_bool("include_invalidated", include_invalidated)
         await self._c._ensure_ready()
-        rtype = canonical_relation_type(type, self._c.schema) if isinstance(type, str) and type.strip() else type
+        rtype = (
+            normalize_rel_type(canonical_relation_type(type, self._c.schema))
+            if isinstance(type, str) and type.strip()
+            else type
+        )
         return await self._page(
             _ops.list_relations,
             from_entity=from_entity,
@@ -111,6 +116,7 @@ class Relations(Resource):
             cursor=cursor,
             limit=limit,
             by_id="relation",
+            scope=[_canonical_id(from_entity), rtype, _canonical_id(to_entity), include_invalidated],
             include_invalidated=include_invalidated,
         )
 
@@ -152,7 +158,7 @@ class Relations(Resource):
         set_properties: Mapping[str, JsonValue] | None = None,
         remove_properties: Iterable[str] = (),
         clear: Iterable[str] = (),
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         evidence: Iterable[EvidenceInput] | None = None,
         **extra: object,
     ) -> Relation:

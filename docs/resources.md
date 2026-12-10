@@ -104,6 +104,9 @@ still applies. An id without a non-empty prefix and slug is rejected.
 
 A derived entity id slugs both the type and name:
 
+- format characters dropped from the name, such as zero-width spaces, the BOM,
+  and the Mongolian free variation selectors U+180B to U+180F, so `Alice` with
+  an invisible character inside still gets `person:alice`;
 - the type lowercased and stripped, then NFC-normalized, since lowercasing `İ`
   gives `i` and a combining dot that can land out of order;
 - the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,
@@ -286,6 +289,10 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
 - An entity or relation carries `source_count`, the number of distinct sources
   behind it. A write that adds a source sets it from the stored evidence, so
   retrying a write that failed partway counts each source once.
+- Evidence from a [replaced or removed](inserting.md#replacing-a-source) source
+  version stays listed but no longer counts in `source_count`, so a source that
+  is removed, or replaced by text that no longer states the fact, stops
+  counting. A `known_at` read from before the change still counts it.
 - `evidence` returns a `Page` ordered by evidence id and raises `NotFoundError`
   for an unknown id.
 - Evidence passed to `relations.update` adds records. It never replaces them.
@@ -329,7 +336,7 @@ relation.
 |------|--------|
 | `get` | `None` |
 | `versions`, `list(include_invalidated=True)` | Still return it. |
-| CLI `relation get`, MCP `get_relation` | Fail, naming the retiring relation. |
+| CLI `relation get`, MCP `get_relation` | Fail with `relation_invalidated`, naming the retiring relation. |
 
 Creating a retired relation again reasserts it as the next revision, carrying
 nothing over, with a `relation_reasserted` warning on the `selfgraph` logger.
@@ -393,6 +400,8 @@ await graph.decisions.create(
 - In Python every field after `title` is keyword-only.
 - `steps` defaults to `[]`. Each is the id of an existing relation, possibly
   retired. They are kept in order and not checked to form a path.
+- `retrieve` collects a decision with or without steps: through a step relation
+  it keeps, or through its actor, outcome, or an alternative entity it reaches.
 - `status` defaults to `"completed"`.
 - The derived id hashes the actor and title. A second `create` with both equal
   raises `ConflictError`, while `insert.facts` and `insert.text` update the
@@ -419,14 +428,18 @@ follows the cursor for you. Pass `None` as the cursor to start.
 Cursors are opaque:
 
 - For entities, relations, preferences, and decisions, a cursor marks the last id
-  returned (keyset paging in id order). Deleting or adding items while you
-  iterate never skips or repeats one. Offset cursors from earlier releases are no
-  longer accepted.
+  returned (keyset paging in id order) and carries the listing's filters.
+  Deleting or adding items while you iterate never skips or repeats one. Offset
+  cursors from earlier releases are no longer accepted.
 - `evidence` and `merges` page by offset.
 
 An empty or malformed cursor raises `ValidationError: invalid cursor '...'`. So
 does a relation, preference, or decision list cursor whose id has another kind's
-prefix.
+prefix, and a keyset cursor passed with other filters than the listing that
+returned it, such as a `type="Person"` cursor passed to `list(type="Company")`.
+All of these carry the `invalid_cursor` code. Filters that only differ in
+spelling, such as `type="KNOWS"` and `type="knows"` or `person:ann` and
+`Person:Ann`, share a cursor.
 
 List filters are validated like writes: `decisions.list(status="zzz")` and
 `preferences.list(stance="zzz")` raise `ValidationError`.

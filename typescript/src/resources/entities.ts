@@ -97,14 +97,24 @@ export class Entities extends Resource {
     checkOptions("entities.list", options, LIST_KEYS);
     await this.graph.ensureReady();
     const schema = this.graph.schema;
-    return this.pageById("entity", options, (store, ns, window) =>
-      ops.listEntities(store, ns, {
-        type: options.type,
-        name: options.name,
-        ...window,
-        canonical: (type) => canonicalEntityType(type, schema),
-        placeholder: options.placeholder,
-      }),
+    const canonical = (type: string): string => canonicalEntityType(type, schema);
+    const type = typeof options.type === "string" ? ops.entityTypeKey(options.type, canonical) : options.type;
+    return this.pageById(
+      "entity",
+      options,
+      [
+        type ?? null,
+        typeof options.name === "string" ? ops.cleanText(options.name) : (options.name ?? null),
+        options.placeholder ?? null,
+      ],
+      (store, ns, window) =>
+        ops.listEntities(store, ns, {
+          type: options.type,
+          name: options.name,
+          ...window,
+          canonical,
+          placeholder: options.placeholder,
+        }),
     );
   }
 

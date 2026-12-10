@@ -50,10 +50,10 @@ function suite(spec: StoreSpec): void {
     const g = await graph();
     const result = await g.retrieve("Ann Acme engineers", { numbered: true });
     const ceo = result.evidence!.find((r) => r.text.includes("CEO_OF"))!.n;
-    const answer = `Ann is CEO of Acme [${ceo}]. Acme hired 40 engineers.[1]\nIt is in Berlin [1, 9]! Bob runs it [1]. Yes.`;
+    const answer = `Ann is CEO of Acme [${ceo}]. Acme hired 40 engineers.[1]\nIt is in Berlin [1, 9]! Bob runs it [1]. Yes.\nCarol owns Globex [99].`;
     expect(await g.checkCitations(answer, result)).toEqual({
       ok: false,
-      unknown: [9],
+      unknown: [9, 99],
       uncited: ["Yes."],
       unsupported: [
         { sentence: "It is in Berlin [1, 9]!", cited: [1, 9], missing: ["Berlin"] },
@@ -64,7 +64,16 @@ function suite(spec: StoreSpec): void {
     expect(checkCitations(good, result).ok).toBe(true);
     expect(checkCitations(good, JSON.parse(JSON.stringify(result))).ok).toBe(true);
     expect(checkCitations(good, result.evidence).ok).toBe(true);
-    expect(checkCitations(good, await g.retrieve("Ann")).unknown).toEqual([1, ceo]);
+    const plain = await g.retrieve("Ann");
+    for (const unnumbered of [plain, { foo: 1 }, { evidence: null }, []]) {
+      const check = () => checkCitations(good, unnumbered);
+      expect(check).toThrow(
+        expect.objectContaining({
+          message: "evidence holds no numbered records; check against the result of a numbered retrieve",
+          field: "evidence",
+        }),
+      );
+    }
     const bad = () => checkCitations(good, [{ n: "1", text: "x" }]);
     expect(bad).toThrow(ValidationError);
     expect(bad).toThrow("evidence must be a retrieve result");
@@ -122,8 +131,16 @@ it("continues MCP numbering across retrieves and resets it on a namespace switch
   expect("evidence" in ((await callTool("retrieve", { query: "Acme" })).result as object)).toBe(false);
   expect([...first, ...second].map((r) => r.n)).toEqual([...first, ...second].map((_, i) => i + 1));
   const last = second.find((r) => r.text.includes("CEO_OF"))!.n;
-  const checked = async () => (await callTool("check_citations", { answer: `Ann leads Acme [${last}].` })).result;
-  expect(await checked()).toMatchObject({ ok: true });
+  const checked = () => callTool("check_citations", { answer: `Ann leads Acme [${last}].` });
+  expect(await checked()).toMatchObject({ result: { ok: true } });
   await callTool("use_namespace", { namespace: uniqueNs("cite-other") });
-  expect(await checked()).toMatchObject({ unknown: [last] });
+  const failed = await checked();
+  expect(failed).toMatchObject({
+    isError: true,
+    result: {
+      code: "invalid_argument",
+      error: "no numbered retrieve in this session; call retrieve with numbered true first",
+    },
+  });
+  expect("field" in (failed.result as object)).toBe(false);
 });
