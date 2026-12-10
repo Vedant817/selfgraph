@@ -40,7 +40,7 @@ export const SKIPPED_NAMES: ReadonlySet<string> = new Set([
   ".turbo",
   "__pycache__",
 ]);
-export const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
+const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
 const NESTED_CONFIGS: Record<string, string> = { "go.mod": "go", "Cargo.toml": "rust" };
 const GENERATED = /(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$/i;
 const IGNORE_FILE_BYTES = 65_536;

@@ -1381,7 +1381,7 @@ async function collectDecisions(
  * @param asOf (AsOf | null): the point in time read, or null for now.
  * @return (boolean): true when its chunks may be quoted.
  */
-export function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
+function quotable(version: Props | undefined, asOf: ops.AsOf | null): boolean {
   if (version === undefined) return false;
   if (
     asOf !== null &&
@@ -1449,7 +1449,7 @@ async function chunkTexts(
  * @param asOf (ops.AsOf | null): skip source versions that took effect after its valid time or were written after its known time.
  * @return (Map<string, string>): passage texts and their chunk ids, most query-relevant first; a version replaced by a newer one of its source (insert.text with replace_source) by then is skipped.
  */
-export async function collectPassages(
+async function collectPassages(
   store: GraphPrimitives,
   ns: string,
   entities: Entity[],
@@ -1941,7 +1941,7 @@ interface RunOptions {
  * @param numbered (unknown): true to number from 1, false for no numbers, or a whole number to start from.
  * @return (number): the first number, or 0 for no numbering.
  */
-export function firstNumber(numbered: unknown): number {
+function firstNumber(numbered: unknown): number {
   if (typeof numbered === "boolean") return numbered ? 1 : 0;
   requireInt("numbered", numbered);
   if (numbered < 1) throw new ValidationError(`numbered must be >= 1, got ${numbered}`, { field: "numbered" });
@@ -2525,7 +2525,7 @@ export async function listNeighbors(
   );
 }
 
-export const IMPACT_TYPES = ["CALLS", "CONSTRUCTS"] as const;
+const IMPACT_TYPES = ["CALLS", "CONSTRUCTS"] as const;
 
 export const IMPACT_DEFAULTS = { direction: "in", limit: 500 } as const;
 

@@ -33,7 +33,7 @@ function markdownLine(record: ContextRecord): string {
 }
 
 /** Render admitted context. @param format (ContextFormat | ContextRenderer): chosen renderer. @param data (ContextData): subgraph and admitted records. @param prompt (string): cached budgeted prompt text. @return (string): rendered context. */
-export function renderContext(format: ContextFormat | ContextRenderer, data: ContextData, prompt: string): string {
+function renderContext(format: ContextFormat | ContextRenderer, data: ContextData, prompt: string): string {
   switch (format) {
     case "prompt":
       return prompt;

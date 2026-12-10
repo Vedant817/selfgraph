@@ -1348,7 +1348,7 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
  * @param shown (string): the file as shown to the user.
  * @return (string[]): the args, or none when they are not a list of strings; TOML args that do not parse throw.
  */
-export function entryArgs(text: string, key: string | null, shown = ""): string[] {
+function entryArgs(text: string, key: string | null, shown = ""): string[] {
   let args: unknown = null;
   if (key !== null) {
     const data = parseJson(text, "") as Record<string, unknown>;

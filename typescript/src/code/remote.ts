@@ -9,7 +9,7 @@ import { MAX_ROOTS } from "./files.js";
 
 const HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "init.templateDir="];
 const LOW_SPEED = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"];
-export const GIT_TIMEOUT = 300;
+const GIT_TIMEOUT = 300;
 
 class GitTimeout extends Error {}
 
