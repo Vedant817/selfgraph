@@ -3,11 +3,11 @@ from __future__ import annotations
 import re
 
 from ._marks import FORMAT_CLASS
-from ._unicode import IGNORABLE_CLASS, PICTOGRAPHIC_CLASS
+from ._unicode import IGNORABLE_CLASS, PICTOGRAPHIC_CLASS, LazyPattern
 
 __all__ = ["context_payload", "quote_fence"]
 
-_ESCAPED = re.compile(
+_ESCAPED = LazyPattern(
     f"((?:[{PICTOGRAPHIC_CLASS}][\\ufe0f\\U0001f3fb-\\U0001f3ff]?\\u200d)+[{PICTOGRAPHIC_CLASS}][\\ufe0e\\ufe0f]?"
     f"|[{PICTOGRAPHIC_CLASS}][\\ufe0e\\ufe0f]|[0-9#*]\\ufe0f(?=\\u20e3))"
     f"|[\\x00-\\x08\\x0a-\\x1f\\x7f-\\x9f{FORMAT_CLASS}{IGNORABLE_CLASS}]"
