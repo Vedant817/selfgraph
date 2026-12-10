@@ -92,7 +92,8 @@ describe("two KuzuStore instances over one database", () => {
     await g.initialize();
     await g.entities.create("A", "T", { id: "t:a" });
     await g.entities.create("B", "T", { id: "t:b" });
-    const ids = async () => (await s.runCypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows.map((r) => r.id);
+    const ids = async () =>
+      (await s.runCypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows.map((r) => r.id);
     expect(await ids()).toEqual(["t:a", "t:b"]);
     for (const query of ["RETURN 1 AS a; MATCH (n:N) DETACH DELETE n", "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})"]) {
       await expect(s.runCypher(query)).rejects.toThrow(/one statement/);
@@ -100,7 +101,9 @@ describe("two KuzuStore instances over one database", () => {
     }
     expect(await ids()).toEqual(["t:a", "t:b"]);
     expect((await s.runCypher("RETURN 'a; b' AS s")).rows).toEqual([{ s: "a; b" }]);
-    expect((await s.runCypher("MATCH (n:N) RETURN count(*) AS c ; // trailing")).rows).toEqual([{ c: 2 }]);
+    expect((await s.runCypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing")).rows).toEqual(
+      [{ c: 2 }],
+    );
     await g.close();
   });
 

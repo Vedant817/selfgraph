@@ -10,6 +10,7 @@ from selfgraph import _marks, _serde, ids
 from selfgraph._export import obsidian_vault
 from selfgraph._maintenance import lint, relevance_score
 from selfgraph._ops import AsOf, Contradictions, version_as_of
+from selfgraph._payload import context_payload
 from selfgraph.errors import ValidationError
 from selfgraph.extraction import chunking
 from selfgraph.extraction.basic import _regex_extract
@@ -26,7 +27,7 @@ from selfgraph.models import (
     Relation,
 )
 from selfgraph.resolution import DefaultResolver, distinct_names, jaro_winkler, name_similarity, token_jaccard
-from selfgraph.resources._common import encode_cursor
+from selfgraph.resources._common import cursor_json, encode_cursor
 from selfgraph.retrieval import _fold, _format_props, _grep_score, _ppr_rank, _select_seeds, _tokens, answerability
 from selfgraph.runtime import cypher_names
 from selfgraph.schema import Schema, contradiction_caps
@@ -230,6 +231,9 @@ CYPHER = [
     "RETURN 1",
     "  \n RETURN 1",
     "SHOW INDEXES",
+    "SHOW DATABASE SETTINGS",
+    "EXPLAIN SHOW SETTINGS",
+    "MATCH (n) RETURN n.show AS x",
     "EXPLAIN MATCH (n) RETURN n",
     "PROFILE MATCH (n) RETURN n",
     "CREATE (n) RETURN n",
@@ -396,6 +400,16 @@ PINNED = [
     "Ɤama",
     "\U00002c2f\U0000a7c0",
     "ΟΔΥΣΣΕΥΣ Σ",
+]
+CONTEXT_TEXTS = [
+    "A\u2061\u2062\u2063\u2064\u206a\u206fB",
+    "\u00ad\u034f\u115f\u17b4\u180b\u180e\u200d\u3164\uffa0\ufff0\U0001d173\U000e0000\U000e0080\U000e0fff",
+    "\u2764\ufe0f \u2603\ufe0e x\ufe00 \u8fbb\U000e0100",
+    "0\ufe0e1\ufe0f2\ufe0e 3\ufe0f\ufe0f\u20e3 1\ufe0f\u20e3 #\ufe0f\u20e3 *\ufe0e a\ufe0f \u2764\ufe0f\ufe0f \u2764\ufe0e\ufe0e \ufe0f \U0001f600\ufe00",
+    "Ann\U000e0153\U000e0159 Cy\ufe00\ufe01\ufe0d \u2764\ufe0f\u200d\U0001f525\ufe0f\ufe0e",
+    "\U0001f468\u200d\U0001f469\u200d\U0001f467 \u2764\ufe0f\u200d\U0001f525 \U0001f469\U0001f3fd\u200d\U0001f4bb",
+    "a\u200d\U0001f600 \U0001f600\u200d \u200d\u200d \U0001f600\u200d\u2063\U0001f600",
+    "line\r\none\x0btwo\tthree\x00\x9f\u0600\ufff9",
 ]
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 EVIDENCE_KEY = ("source_id", "source_version", "chunk_id", "quote", "start_offset", "end_offset")
@@ -732,7 +746,7 @@ def contradiction_cases():
         results = []
         for rid, rtype, frm, to, effective in admits:
             at = _serde.from_iso(effective)
-            warnings = tracker.admit(rid, rtype, frm, to, (at, 1, at))
+            warnings = tracker.admit(rid, rtype, frm, to, (at, at))
             ended, settled = tracker.settle()
             retired = {old: [by, _serde.to_iso(when)] for old, (by, when) in ended.items()}
             results.append([retired, [[w.code, w.message] for w in [*warnings, *settled]]])
@@ -1256,6 +1270,7 @@ def main():
         "slug": {t: attempt(ids.slug, t) for t in TYPES + NAMES},
         "mark_ranges": _marks.MARK_RANGES,
         "format_ranges": _marks.FORMAT_RANGES,
+        "context_payload": [[t, context_payload(t)] for t in CONTEXT_TEXTS],
         "is_mark": {ch: ids._is_mark(ch) for ch in MARK_CHARS},
         "entity_id": [[t, n, attempt(ids.entity_id, t, n)] for t in TYPES for n in NAMES]
         + [["Person", n, ids.entity_id("Person", n)] for n in PINNED],
@@ -1291,7 +1306,8 @@ def main():
         ],
         "cursors": {str(n): encode_cursor(n) for n in [0, 1, 50, 999, 123456789]},
         "key_cursors": {
-            i: encode_cursor(i) for i in ["person:ada", "company:caf\u00e9 \U0001f680", "relation:a>b?c~d", "x:??>>>"]
+            i: encode_cursor(cursor_json(["caf\u00e9", None, i]))
+            for i in ["person:ada", "company:caf\u00e9 \U0001f680", "relation:a>b?c~d", "x:??>>>"]
         },
         "cypher_blocked": {q: _is_blocked_query(q) for q in CYPHER},
         "cypher_fuzz": cypher_fuzz(),

@@ -59,8 +59,10 @@ default ([switching from Kuzu](#switching-from-kuzu)).
 
 `SQLiteStore` keeps the graph in one SQLite file: a `nodes` table and an
 `edges` table that hold each record's JSON, with indexes on namespace, id,
-relation id, and endpoints. It writes the same ids and records as every other
-store.
+relation id, and endpoints, and on the `target_id` and `source_id` of a record,
+so finding a fact's evidence or a source's versions stays fast as the graph
+grows. Opening a file made before those indexes existed adds them. It writes the
+same ids and records as every other store.
 
 - It is the default store of `SelfGraph.connect`, `from_env`, the CLI, the MCP
   server, and `selfgraph install` when you set no store and no URI. Name it with
@@ -75,16 +77,19 @@ store.
   [`missing_package`](errors.md#missing_package). Kuzu, by contrast, is about
   12 MB as a Python wheel and downloads about 185 MB for Node, which unpacks to
   about 530 MB.
-- Disk size: about 0.8 MB for 1,000 entities and 1,000 relations, where Kuzu
+- Disk size: about 0.9 MB for 1,000 entities and 1,000 relations, where Kuzu
   takes about 11 MB for the same graph.
 - It runs in write-ahead log mode, so other processes can read the file while
-  one writes. A second writer waits up to 5 seconds for the first, then the
-  write retries and finally raises [`write_conflict`](errors.md#write_conflict)
-  naming the file.
+  one writes. A second writer waits up to 5 seconds for the first (in
+  TypeScript without blocking the event loop), then raises
+  [`write_conflict`](errors.md#write_conflict) naming the file. SelfGraph does
+  not retry it, so the whole wait stays about 5 seconds.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
   does not block the event loop. TypeScript's `node:sqlite` is synchronous.
+- An insert reads the stored versions of its relations up to 256 ids per query,
+  like the other writable stores, not one query per relation.
 - It has no Cypher engine. `run_cypher` raises
   [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
 - It expands a leading `~` and creates the file's folder if needed. `:memory:`
@@ -167,6 +172,10 @@ the whole connect, including the client's own retries.
   process holding many can run out of address space. Pass `max_db_size` (a
   positive integer of bytes), as in `KuzuStore("graph.kuzu", max_db_size=1 << 30)`,
   or close each graph when done.
+- A read of the nodes or relations of a list of ids (the neighbors that
+  retrieval expands, for example) is one statement whose text does not depend
+  on how many ids there are, so Kuzu reuses its prepared plan. A list of one id
+  seeks it by primary key.
 - Kuzu allows one process to write a database, or several to read it. A store
   opened without `read_only` on a file another process holds opens it
   read-only instead, and its writes raise `read_only_store`. That works only
@@ -192,7 +201,7 @@ SelfGraph.connect(store="neo4j", uri="bolt://localhost:7687", auth="neo4j:passwo
 | Setting | Rules |
 |---------|-------|
 | `store` | `hydradb`, `neo4j`, `cypher`, `memgraph` (uses `CypherStore`), `falkordb`, `postgres` (uses `PgHydraDBStore`), `kuzu`, or `sqlite` (uses `SQLiteStore`). Unset: embedded SQLite at the project's default file (below) when there is no URI, and HydraDB when there is one ([switching from Kuzu](#switching-from-kuzu)). |
-| `uri` | Kuzu and SQLite: the file path. A path-like URI such as `graph.kuzu` without `store="kuzu"` fails with a hint to pass it. FalkorDB: see below. An empty URI is a `ValidationError`. |
+| `uri` | Kuzu and SQLite: the file path. A path-like URI with a server store fails with a hint: `store="kuzu"` for a `.kuzu` path such as `graph.kuzu`, else `store="sqlite"` (a `.sqlite` or `.db` file, `:memory:`, or any path with a separator). FalkorDB: see below. An empty URI is a `ValidationError`. |
 | `auth` | FalkorDB: `user:password`, or a bare password for the default user. FalkorDB takes no tokens. It wins over credentials in the URI. |
 | `database` | FalkorDB: the graph name, default `selfgraph` (the `graph=` argument of `FalkorDBStore`). The graph is created on first use. Postgres: the pg_hydradb graph name, required. |
 | `namespace` | Unset means `default`. An empty or blank one is a `ValidationError`, as for `SelfGraph(namespace="")`. |
@@ -220,23 +229,30 @@ Inserts are idempotent upserts. Re-running one never duplicates data and
 reconciles a partial earlier write. A multi-item insert validates every reference
 before writing anything.
 
-| | Transactional (Neo4j, Memgraph) | Auto-commit (HydraDB, Kuzu, FalkorDB) |
-|---|---|---|
-| A failed batch | Rolls back as one unit. | Can leave some of its writes in place. HydraDB runs writes that do not depend on each other concurrently, so they need not be the earlier ones. An update cut off between retiring a relation's or preference's current version and writing the next leaves no current version, and the next update or insert of it completes the write. One that finds a write of it still running in the same process, in a task that shares its outer transaction, raises `TransientError` instead. A decision update leaves the steps alone when they are unchanged, and writes new steps before it deletes stale ones, so a cut off update never loses a step. |
-| A failed insert with a `source_id` | Rolls back as one unit. | Retires what the source no longer states and links the new version to its source as its last writes, so a failed insert never leaves its new version as the source's only current one, and `insert.sync` writes the text again in full. |
-| A supersede write cut off by a crash | Rolls back as one unit. | Writes the retirements ahead of the new versions, so a cut off write can leave a `max_count` endpoint with fewer current relations than before, never with more than `max_count`. Run the same insert again to complete it. |
-| Writers in one process | Serialized per subject node. | One write at a time per store object. Kuzu shares one queue across every store object on the same path. FalkorDB and HydraDB do not, so two store objects on one graph behave like separate processes. |
-| Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | Kuzu lets only one process open a database for writing. FalkorDB and HydraDB do not serialize them: concurrent writers can leave more current relations than `max_count` allows, lose alias and `source_count` merges, and collapse concurrent updates to last-writer-wins. Concurrent creates of one id can all report success with one write kept. |
+| | Transactional (Neo4j, Memgraph) | SQLite | Auto-commit (HydraDB, Kuzu, FalkorDB) |
+|---|---|---|---|
+| A failed batch | Rolls back as one unit. | Rolls back as one unit. | Can leave some of its writes in place. HydraDB runs writes that do not depend on each other concurrently, so they need not be the earlier ones. An update cut off between retiring a relation's or preference's current version and writing the next leaves no current version, and the next update or insert of it completes the write. One that finds a write of it still running in the same process, in a task that shares its outer transaction, raises `TransientError` instead. A decision update leaves the steps alone when they are unchanged, and writes new steps before it deletes stale ones, so a cut off update never loses a step. |
+| A failed insert with a `source_id` | Rolls back as one unit. | Rolls back as one unit. | Retires what the source no longer states and links the new version to its source as its last writes, so a failed insert never leaves its new version as the source's only current one, and `insert.sync` writes the text again in full. |
+| A supersede write cut off by a crash | Rolls back as one unit. | Rolls back as one unit. | Writes the retirements ahead of the new versions, so a cut off write can leave a `max_count` endpoint with fewer current relations than before, never with more than `max_count`. Run the same insert again to complete it. |
+| An `entities.merge`, `entities.retype`, or `maintenance.rename_type` cut off part way | Rolls back as one unit. | Rolls back as one unit. | Writes every relation, preference, and decision at its new id before it deletes the old one, and deletes the absorbed or retyped entity last, so a cut off call loses nothing. Run the same call again to finish it: a merge record or new entity that a cut off call already wrote is read as that call, not as a conflict. |
+| Writers in one process | Serialized per subject node. | One write at a time per file, across every store object on it. | One write at a time per store object. Kuzu shares one queue across every store object on the same path, and FalkorDB one lease per graph (next row). HydraDB does not, so two store objects on one graph behave like separate processes. |
+| Writers in separate processes | Each keeps its own version. A loser under heavy contention raises `TransientError` to retry. | One write at a time per file. A write holds the file's write lock from its first read to its commit, so `max_count` and merges hold. A writer that waits too long for the lock raises [`write_conflict`](errors.md#write_conflict), as [SQLite](#sqlite) describes. | Kuzu lets only one process open a database for writing. FalkorDB runs one write at a time per graph: a write holds a lease on the Redis key `selfgraph:write-lock:<graph>` from its first read to its last write, so `max_count` and merges hold and each relation keeps one current version. A writer waits up to 5 seconds per try for the lease and then raises [`write_conflict`](errors.md#write_conflict), which SelfGraph retries. A writer that dies holding the lease frees it after 10 seconds. HydraDB does not serialize them: concurrent writers can leave more current relations than `max_count` allows, lose alias and `source_count` merges, and collapse concurrent updates to last-writer-wins. Concurrent creates of one id can all report success with one write kept. |
 
 Within one process, one concurrent `create` of an id wins and the rest raise
 `ConflictError`. Every backend keeps exactly one current version per relation or
-preference. For strict multi-writer workloads on FalkorDB or HydraDB, route
-writes through one store object in one process, or use Neo4j or Memgraph.
-When a graph on FalkorDB or HydraDB starts, SelfGraph logs this warning once
+preference. On Neo4j, `replace_source` writes of one source id run one after the
+other, and so do inserts whose new entities share a name, alias, or external id,
+so concurrent writers end as if run in turn. A fuzzy or LLM match between names
+that share no form is not serialized. Memgraph isolates snapshots, so it
+serializes these writes only through a row both update, such as a source written
+before. For strict multi-writer workloads on HydraDB, route
+writes through one store object in one process, or use Neo4j, Memgraph, or
+FalkorDB.
+When a graph on HydraDB starts, SelfGraph logs this warning once
 per store object:
 
 ```text
-FalkorDBStore isolates writes only within one store object in one process; writers in other processes or on other store objects for the same graph can exceed max_count and lose merges, so route writes through one store object (docs/backends.md#concurrency)
+HydraDBStore isolates writes only within one store object in one process; writers in other processes or on other store objects for the same graph can exceed max_count and lose merges, so route writes through one store object (docs/backends.md#concurrency)
 ```
 
 Once writes go through one store object, silence it as
@@ -261,6 +277,9 @@ before each write, so a raise leaves that write undone.
 A store whose writes other processes can interleave sets
 `isolates_processes = False` (`isolatesProcesses` in TypeScript), so SelfGraph
 logs the warning above.
+A store that already waits for another writer's lock before raising
+`TransientError` sets `waits_for_writers = True` (`waitsForWriters`), so
+SelfGraph raises that error at once instead of retrying the write.
 
 ## Raw Cypher
 
@@ -334,7 +353,9 @@ when it uses ASCII letters, digits, `_`, `.`, or `-`.
   JSON text, so a string compares against its quoted form (`'"Person"'`).
 - HydraDB runs a narrow openCypher subset. `RETURN` accepts only `alias.property`
   items and `count(*)`, so write `RETURN n.sid`, not `RETURN n`, and `count(*)`,
-  not `count(n)`. Match edges by `RELATES` and `r.etype`, not by relation type.
+  not `count(n)`. Match edges by `RELATES` and `r.etype`, not by relation type. A
+  typed pattern such as `[r:WORKS_AT]` matches nothing, and `selfgraph query` and the
+  MCP `run_cypher` tool say so in a warning.
 - HydraDB also stores `_SgEntityKey` nodes: an index of every entity's folded
   name, aliases, and external ids, which entity resolution looks up instead of
   reading every entity. They are not SelfGraph records, but carry the entity's
@@ -355,7 +376,7 @@ defaults. The cap raises; it never truncates.
 |-------|---------|---------|
 | Kuzu | The connection's query timeout, set for the raw query alone and cleared after it. | Checked before any row is read. |
 | Neo4j, Memgraph | The Bolt transaction timeout of the query's auto-commit transaction. Neo4j checks it periodically, so a query can finish or run a little past a very short timeout. Memgraph applies it only where its server honors the client timeout. | Checked after the rows are read. |
-| FalkorDB | FalkorDB's per-query `TIMEOUT`. The server may apply it to reads only. | Checked after the rows are read. |
+| FalkorDB | FalkorDB's per-query `TIMEOUT`. The server may apply it to reads only. | Checked after the rows are read. A result that reaches the server's `RESULTSET_SIZE`, which drops the rows past it, also raises. |
 | HydraDB | None: the store sends no timeout. | Checked after the rows are read. |
 | A custom store | Whatever its `run_cypher` does with `timeout`. | Checked after the rows are read. |
 
@@ -409,6 +430,8 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | A FalkorDB URL whose user or password has a `%` not followed by two hex digits, or escapes that are not UTF-8 | `the store URI has a malformed percent escape in its user or password; write a literal % as %25 and percent-encode other characters as UTF-8` (`ValidationError`, code `invalid_setting`, field `uri`) |
 
 A URI in these messages, and in the address errors raised before connecting, shows `***` in place of its user and password, as in `redis://***@host:6379`.
+A TypeScript store holds the URI it was given, and a FalkorDB password, as a `SecretStr`,
+which `console.log`, `util.inspect`, and `JSON.stringify` show as `**********`.
 
 More connection messages are in [Errors](errors.md#connections).
 

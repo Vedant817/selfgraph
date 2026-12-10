@@ -1,17 +1,20 @@
 import type { Driver, Session, Transaction } from "neo4j-driver";
 
 import { errorMessage, SelfGraphError, StoreError, TransientError } from "../errors.js";
+import { contentHash } from "../ids.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
+import { utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
-import { LABELS } from "../labels.js";
-import type { CypherResult, JsonValue } from "../models.js";
+import { L_EDGE_KEY, LABELS } from "../labels.js";
+import { type CypherResult, type JsonValue, SecretStr } from "../models.js";
 import type { GraphPrimitives, GraphStore, Props } from "../protocols.js";
 import {
   type BoltDriverConfig,
   type BoltStoreOptions,
   boltError,
+  confirmLost,
   errorCode,
-  openDriver,
+  hiddenDriver,
   queryError,
   recordsToResult,
   syntaxDetail,
@@ -68,9 +71,10 @@ export type CypherStoreOptions = BoltStoreOptions;
 class CypherWriter extends CypherPrimitives {
   protected override readonly nodePageMaps = true;
   protected override readonly countedNodeDelete = true;
+  private readonly keys = new Map<string, Set<string>>();
   constructor(
     private readonly tx: Transaction,
-    private readonly uri: string,
+    private readonly uri: SecretStr,
     private readonly database: string | null,
   ) {
     super();
@@ -95,12 +99,41 @@ class CypherWriter extends CypherPrimitives {
     }
   }
 
+  /**
+   * Hold each key until commit as an EdgeKey row under its uniqueness constraint, so a writer of one waits.
+   *
+   * @param ns (string): the namespace.
+   * @param keys (readonly string[]): the keys to hold.
+   */
+  async lockKeys(ns: string, keys: readonly string[]): Promise<void> {
+    const held = this.keys.get(ns) ?? new Set<string>();
+    const fresh = [...new Set(keys.map((key) => `lock:${contentHash(utf8(key))}`))]
+      .filter((id) => !held.has(id))
+      .sort();
+    const query = `UNWIND $ids AS id MERGE (:${L_EDGE_KEY} {id: id, ns: $ns})`;
+    for (let start = 0; start < fresh.length; start += 256) {
+      await this._run(query, { ns, ids: fresh.slice(start, start + 256) });
+    }
+    for (const id of fresh) held.add(id);
+    this.keys.set(ns, held);
+  }
+
+  /** Delete the rows lockKeys wrote, before the commit, so none is ever stored. */
+  async releaseKeys(): Promise<void> {
+    for (const [ns, held] of this.keys) {
+      await this._run(`MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k`, {
+        ns,
+        ids: [...held].sort(),
+      });
+    }
+  }
+
   protected async _run(query: string, params?: Record<string, unknown> | null): Promise<CypherResult> {
     try {
       return await recordsToResult(this.tx.run(query, toBoltParams(params)));
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
-      throw translateCypherError(exc, this.uri, this.database);
+      throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
     }
   }
 }
@@ -109,7 +142,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
   protected override readonly nodePageMaps = true;
   protected override readonly countedNodeDelete = true;
   protected readonly driver: Driver;
-  protected readonly uri: string;
+  protected readonly uri: SecretStr;
   protected readonly database: string | null;
   private memgraph = false;
 
@@ -126,8 +159,8 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       notificationFilter: { minimumSeverityLevel: "OFF" },
       ...config,
     };
-    this.driver = openDriver(uri, auth, withQuietNotifications);
-    this.uri = uri;
+    this.driver = hiddenDriver(this, uri, auth, withQuietNotifications);
+    this.uri = new SecretStr(uri);
     this.database = database ?? null;
   }
 
@@ -162,7 +195,12 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       ) {
         throw cypherTimeoutError(timeout, exc);
       }
-      throw translateCypherError(exc, this.uri, this.database);
+      throw await confirmLost(
+        translateCypherError(exc, this.uri.getSecretValue(), this.database),
+        this.driver,
+        this.uri.getSecretValue(),
+        this.database,
+      );
     } finally {
       await session.close().catch(() => undefined);
     }
@@ -193,7 +231,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       } catch (exc) {
         if (exc instanceof TransientError || !(exc instanceof StoreError)) throw exc;
         const cause = exc.cause ?? exc;
-        if (boltError(cause, this.uri, this.database) !== null) throw exc;
+        if (boltError(cause, this.uri.getSecretValue(), this.database) !== null) throw exc;
         if (syntaxDetail(cause) === null) throw exc;
       }
     }
@@ -234,12 +272,12 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
           await session.run(query);
           break;
         } catch (exc) {
-          const err = translateCypherError(exc, this.uri, this.database);
+          const err = translateCypherError(exc, this.uri.getSecretValue(), this.database);
           if (err instanceof TransientError && attempt < INIT_ATTEMPTS - 1) {
             await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
             continue;
           }
-          if (err instanceof TransientError || boltError(exc, this.uri, this.database)) throw err;
+          if (err instanceof TransientError || boltError(exc, this.uri.getSecretValue(), this.database)) throw err;
           const lowered = `${errorCode(exc)} ${errorMessage(exc)}`.toLowerCase();
           const hint = lowered.includes("syntax") || lowered.includes("parse error") ? HYDRADB_HINT : "";
           throw new StoreError(`failed creating constraint on ${label}: ${errorMessage(exc)}${hint}`, { cause: exc });
@@ -338,15 +376,22 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       const tx = session.beginTransaction();
       let result: T;
       try {
-        result = await fn(new CypherWriter(tx, this.uri, this.database));
+        const writer = new CypherWriter(tx, this.uri, this.database);
+        result = await fn(writer);
+        await writer.releaseKeys();
       } catch (exc) {
         await tx.rollback().catch(() => undefined);
-        throw exc;
+        throw await confirmLost(exc, this.driver, this.uri.getSecretValue(), this.database);
       }
       try {
         await tx.commit();
       } catch (exc) {
-        throw translateCypherError(exc, this.uri, this.database);
+        throw await confirmLost(
+          translateCypherError(exc, this.uri.getSecretValue(), this.database),
+          this.driver,
+          this.uri.getSecretValue(),
+          this.database,
+        );
       }
       return result;
     } finally {

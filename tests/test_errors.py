@@ -47,6 +47,7 @@ from selfgraph.mcp.server import run_cypher
 from selfgraph.models import as_input
 from selfgraph.resolution import ResolutionDecision
 from selfgraph.runtime import GraphSettings, check_settings, settings_from_env
+from selfgraph.stores._cypher import query_error
 from selfgraph.stores.kuzu import _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 
@@ -103,10 +104,29 @@ class _BusyGraph:
         raise RuntimeError("Query timed out")
 
 
-def _busy_falkordb(monkeypatch):
-    """A FalkorDBStore, over a stand-in client module, whose graph times out every query.
+class _DroppedGraph:
+    async def query(self, query, params):
+        raise ConnectionError("Connection closed by server.")
+
+
+class _RefusedGraph:
+    async def query(self, query, params):
+        raise ConnectionError(
+            "Error 111 connecting to localhost:6379. Connect call failed."
+        ) from ConnectionRefusedError(errno.ECONNREFUSED, "Connect call failed")
+
+
+class _RowsGraph:
+    async def query(self, query, params):
+        return types.SimpleNamespace(header=[[1, "x"]], result_set=[[1], [2], [3]])
+
+
+def _busy_falkordb(monkeypatch, graph=None, resultset_size=-1):
+    """A FalkorDBStore over a stand-in client module whose graph times out every query, unless another is given.
 
     @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param graph (Any): the stand-in graph that answers queries, or None for one that times out.
+    @param resultset_size (Any): what the server reports for RESULTSET_SIZE, or an exception it raises.
     @return (FalkorDBStore): the store.
     """
     module = types.ModuleType("falkordb.asyncio")
@@ -116,8 +136,21 @@ def _busy_falkordb(monkeypatch):
     from selfgraph.stores.falkordb import FalkorDBStore
 
     store = FalkorDBStore()
-    store._graph = _BusyGraph()
+    store._graph = graph or _BusyGraph()
+    store._db = types.SimpleNamespace(config_get=AsyncMock(side_effect=[resultset_size]))
     return store
+
+
+def test_falkordb_run_cypher_raises_at_the_server_resultset_size(monkeypatch):
+    with pytest.raises(StoreError) as caught:
+        run(_busy_falkordb(monkeypatch, _RowsGraph(), 3).run_cypher("RETURN 1", max_rows=10))
+    assert caught.value.code == "cypher_run_limit" and caught.value.field is None
+    assert str(caught.value) == (
+        "run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of 3 rows, which drops any rows past it"
+    )
+    for cap, max_rows in ((-1, None), (4, None), (RuntimeError("denied"), None), (3, 2)):
+        store = _busy_falkordb(monkeypatch, _RowsGraph(), cap)
+        assert len(run(store.run_cypher("RETURN 1", max_rows=max_rows)).rows) == 3
 
 
 def _without_kuzu(monkeypatch, path):
@@ -147,6 +180,18 @@ def _kuzu_left_behind(monkeypatch, home):
         os.makedirs(os.path.dirname(runtime._default_store_path()))
         open(runtime._default_store_path(), "w").close()
         return runtime._build_store(GraphSettings())
+
+
+def _core_profile(monkeypatch, call):
+    """Run an MCP tool call while the server serves the core tool profile.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param call (Callable[[], Any]): the call, returning a coroutine.
+    @return (Any): the call's result.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_server, "_settings", settings_from_env(tools="core"))
+        return run(call())
 
 
 def _old_kuzu(monkeypatch, path):
@@ -364,6 +409,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         ),
         "read_only_query": lambda: run_cypher("CREATE (n)"),
         "remote_code_disabled": lambda: mcp_server.index_code(paths=["https://example.test/team/app.git"]),
+        "profile_required": lambda: _core_profile(
+            monkeypatch, lambda: mcp_server.insert_text("x", source_id="s", replace_source=True)
+        ),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
         "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
@@ -400,6 +448,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "write_too_large": lambda: hydradb.upsert_node("n", "Entity", "x", {"id": "x", "blob": "x" * 3_000_000}),
         "write_conflict": lambda: _raise(hydradb._error(DriverError("", "transaction conflict"))),
         "store_busy": lambda: _busy_falkordb(monkeypatch).run_cypher("RETURN 1"),
+        "connection_lost": lambda: _busy_falkordb(monkeypatch, _DroppedGraph()).run_cypher("RETURN 1"),
         "internal_error": lambda: _raise(internal_error(RuntimeError("boom"))),
     }
     codes |= {code: _code(call) for code, call in triggers.items()}
@@ -417,6 +466,57 @@ def test_the_identity_and_cursor_errors_name_their_argument():
     with pytest.raises(SelfGraphError) as raised:
         run(g.entities.list(cursor="bogus"))
     assert (raised.value.code, raised.value.field) == ("invalid_cursor", "cursor")
+
+
+def test_a_dropped_connection_is_retryable_and_a_failed_connect_is_not(monkeypatch):
+    from neo4j.exceptions import ServiceUnavailable
+
+    uri = "bolt://127.0.0.1:7687"
+    dropped = [
+        ServiceUnavailable("Failed to read from defunct connection IPv4Address(('127.0.0.1', 7687))"),
+        ServiceUnavailable("Failed to connect to server. Caused by: read ECONNRESET"),
+        ServiceUnavailable("Connection was closed by server"),
+    ]
+    failed = [
+        ServiceUnavailable(
+            "Couldn't connect to 127.0.0.1:7687:\nConnection to 127.0.0.1:7687 closed with incomplete handshake"
+        ),
+        ServiceUnavailable("Failed to connect to server. Caused by: connect ECONNREFUSED 127.0.0.1:7687"),
+    ]
+    mapped = [query_error(exc, uri, None, "Cypher", lambda _: False) for exc in dropped + failed]
+    assert [(type(e), e.code, e.retryable) for e in mapped] == [(TransientError, "connection_lost", True)] * 3 + [
+        (StoreError, "store_unreachable", False)
+    ] * 2
+    assert str(mapped[2]) == "lost the connection to bolt://127.0.0.1:7687: Connection was closed by server"
+    with pytest.raises(TransientError) as caught:
+        run(_busy_falkordb(monkeypatch, _DroppedGraph()).run_cypher("RETURN 1"))
+    assert (caught.value.code, str(caught.value)) == (
+        "connection_lost",
+        "lost the connection to FalkorDB at localhost:6379: Connection closed by server",
+    )
+    with pytest.raises(StoreError) as refused:
+        run(_busy_falkordb(monkeypatch, _RefusedGraph()).run_cypher("RETURN 1"))
+    assert (refused.value.code, refused.value.retryable, str(refused.value)) == (
+        "store_unreachable",
+        False,
+        "failed connecting to FalkorDB at localhost:6379: connection refused",
+    )
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        async def check():
+            loop = asyncio.get_running_loop()
+            accepting = loop.run_in_executor(None, lambda: server.accept()[0].close())
+            store = Neo4jStore(f"bolt://127.0.0.1:{server.getsockname()[1]}", auth=("neo4j", "x"))
+            try:
+                with pytest.raises(StoreError) as caught:
+                    await store.run_cypher("RETURN 1")
+            finally:
+                await store.close()
+                await accepting
+            return caught.value
+
+        err = run(check())
+    assert (type(err), err.code, err.retryable) == (StoreError, "store_unreachable", False)
 
 
 def test_a_failed_connection_reads_in_plain_words():

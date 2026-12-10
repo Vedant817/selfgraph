@@ -1,7 +1,9 @@
 # TypeScript
 
 `@hydradb/selfgraph` on npm is a pure TypeScript port of the Python SDK. It needs
-Node 20+ and ships ESM and CommonJS.
+Node 20+ and ships ESM and CommonJS. The examples use top-level `await`, which
+needs an ES module: set `"type": "module"` in `package.json` or name the file
+`.mts`.
 
 Both SDKs derive the same ids, store the same properties in the same encoding,
 and version the same way. Either SDK can read and extend a graph the other wrote.

@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime
+from datetime import date, datetime, timezone
+from functools import cache
 from types import UnionType
 from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, get_args, get_origin
 
@@ -97,6 +98,7 @@ __all__ = [
     "SyncStatus",
     "CodeLimits",
     "CodeFile",
+    "CodeTotals",
     "CodeSkip",
     "CodeNotice",
     "CodeIndexResult",
@@ -247,6 +249,20 @@ def _nested_input(annotation: Any) -> "tuple[type[InputModel] | None, bool]":
     return None, False
 
 
+@cache
+def _input_fields(model: "type[InputModel]") -> "tuple[dict[str, Any], tuple[tuple[str, type[InputModel], bool], ...]]":
+    """Build an input model's accepted keys and its nested input fields once per model class.
+
+    @param model (type[InputModel]): the input model.
+    @return (tuple[dict[str, Any], tuple[tuple[str, type[InputModel], bool], ...]]): each accepted key, alias or
+        name, to its field, in declared order, and the (key, nested model, is list) of each field holding a model.
+    """
+    fields: dict[str, Any] = {field.alias or name: field for name, field in model.model_fields.items()}
+    fields.update(model.model_fields)
+    nested = ((key, *_nested_input(field.annotation)) for key, field in fields.items())
+    return fields, tuple((key, sub, many) for key, sub, many in nested if sub is not None)
+
+
 def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = "") -> ValidationError | None:
     """Walk raw input against an input model and report the first unknown key, depth first in declared order.
 
@@ -258,8 +274,7 @@ def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = 
     """
     if not isinstance(value, Mapping):
         return None
-    fields = {field.alias or name: field for name, field in model.model_fields.items()}
-    fields.update(model.model_fields)
+    fields, nested_fields = _input_fields(model)
     unknown = sorted(str(k) for k in value if k not in fields)
     if unknown:
         where = f"{label}.{path}" if path else label
@@ -268,9 +283,8 @@ def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = 
             code="unknown_key",
             field=f"{path}.{unknown[0]}" if path else unknown[0],
         )
-    for key, field in fields.items():
-        nested, many = _nested_input(field.annotation)
-        if nested is None or key not in value:
+    for key, nested, many in nested_fields:
+        if key not in value:
             continue
         items = value[key] if many else [value[key]]
         if many and not isinstance(items, list | tuple):
@@ -709,6 +723,14 @@ class CodeFile(BaseModel):
     source_diff: SourceDiff | None = None
 
 
+class CodeTotals(BaseModel):
+    files: dict[str, int] = Field(default_factory=dict)
+    skipped: int = 0
+    entities: int = 0
+    relations: int = 0
+    retired: int = 0
+
+
 class CodeIndexResult(BaseModel):
     roots: list[str] = Field(default_factory=list)
     files: list[CodeFile] = Field(default_factory=list)
@@ -716,6 +738,7 @@ class CodeIndexResult(BaseModel):
     notices: list[CodeNotice] = Field(default_factory=list)
     ignored: int = 0
     warnings: list[InsertWarning] = Field(default_factory=list)
+    totals: CodeTotals = Field(default_factory=CodeTotals)
 
 
 class UnmergeResult(BaseModel):
@@ -894,12 +917,12 @@ class EntityInput(InputModel):
 def _facts_time(value: Any) -> Any:
     """Read a facts time as parse_time reads ISO 8601 text, with no relative form and the TypeScript port's errors.
 
-    @param value (Any): a datetime, ISO 8601 text, or None.
+    @param value (Any): a datetime, a date, ISO 8601 text, or None.
     @return (Any): the datetime, or None; raises ValueError for any other type or for text that is not ISO 8601.
     """
     if value is None or isinstance(value, datetime):
         return value
-    if isinstance(value, bool) or not isinstance(value, str):
+    if not isinstance(value, str | date):
         raise ValueError("Invalid input")
     from ._ops import parse_time
 
@@ -976,6 +999,10 @@ class CertificationInput(InputModel):
     def _require_at(self) -> "CertificationInput":
         if self.at is None:
             raise ValidationError("certification at must be a datetime or ISO 8601 text")
+        from ._serde import aware
+
+        if aware(self.at) > datetime.now(timezone.utc):
+            raise ValidationError("certification at must not be in the future")
         return self
 
 

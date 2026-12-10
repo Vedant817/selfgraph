@@ -10,8 +10,9 @@ from typing import Any
 from neo4j import Query
 
 from .._cypher_guard import cypher_timeout_error, timeout_ms
-from .._serde import LABELS
+from .._serde import L_EDGE_KEY, LABELS
 from ..errors import SelfGraphError, StoreError, TransientError
+from ..ids import content_hash
 from ..models import CypherResult, JsonValue
 from ._cypher import CypherPrimitives, bolt_driver, bolt_error, query_error, records_to_result, syntax_detail
 
@@ -78,6 +79,7 @@ class _CypherWriter(CypherPrimitives):
         self._tx = tx
         self._uri = uri
         self._database = database
+        self._keys: dict[str, set[str]] = {}
 
     async def lock_and_get_node(self, ns: str, label: str, id: str) -> dict | None:
         """Acquire a write lock and return the refreshed node properties.
@@ -107,6 +109,29 @@ class _CypherWriter(CypherPrimitives):
                 f"UNWIND $rows AS row WITH row ORDER BY row.ordinal "
                 f"MATCH (n:{label} {{id:row.id, ns:$ns}}) SET n._lock = coalesce(n._lock, 0) + 1",
                 {"ns": ns, "rows": rows},
+            )
+
+    async def lock_keys(self, ns: str, keys: list[str]) -> None:
+        """Hold each key until commit as an EdgeKey row under its uniqueness constraint, so a writer of one waits.
+
+        @param ns (str): namespace.
+        @param keys (list[str]): the keys to hold.
+        @return (None): nothing.
+        """
+        ids = sorted({f"lock:{content_hash(key.encode())}" for key in keys} - self._keys.get(ns, set()))
+        query = f"UNWIND $ids AS id MERGE (:{L_EDGE_KEY} {{id: id, ns: $ns}})"
+        for start in range(0, len(ids), 256):
+            await self._run(query, {"ns": ns, "ids": ids[start : start + 256]})
+        self._keys.setdefault(ns, set()).update(ids)
+
+    async def release_keys(self) -> None:
+        """Delete the rows lock_keys wrote, before the commit, so none is ever stored.
+
+        @return (None): nothing.
+        """
+        for ns, ids in self._keys.items():
+            await self._run(
+                f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k", {"ns": ns, "ids": sorted(ids)}
             )
 
     async def _run(self, query: str, params: Mapping[str, Any] | None = None) -> CypherResult:
@@ -352,7 +377,9 @@ class CypherStore(CypherPrimitives):
             except Exception as exc:  # noqa: BLE001
                 raise _translate_cypher_error(exc, self._uri, self._database) from exc
             try:
-                yield _CypherWriter(tx, self._uri, self._database)
+                writer = _CypherWriter(tx, self._uri, self._database)
+                yield writer
+                await writer.release_keys()
             except BaseException:
                 with suppress(Exception):
                     await tx.rollback()

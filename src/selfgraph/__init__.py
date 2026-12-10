@@ -19,7 +19,7 @@ from .errors import (
     TransientError,
     ValidationError,
 )
-from .extraction import DEFAULT_PROMPTS, LLMExtractor, NERExtractor
+from .extraction import DEFAULT_PROMPTS, LLMExtractor
 from .extraction.extractor import (
     DecisionOut,
     DecisionsOut,
@@ -44,6 +44,7 @@ from .models import (
     CodeLimits,
     CodeNotice,
     CodeSkip,
+    CodeTotals,
     ContextData,
     ContextEvidence,
     ContextLabel,
@@ -116,6 +117,7 @@ from .tiers import Level
 __version__ = "0.3.0"
 
 if TYPE_CHECKING:
+    from .extraction.basic import NERExtractor
     from .stores.cypher import CypherStore, Neo4jStore
     from .stores.falkordb import FalkorDBStore
     from .stores.hydradb import HydraDBStore
@@ -123,6 +125,7 @@ if TYPE_CHECKING:
     from .stores.sqlite import SQLiteStore
 
 _LAZY = {
+    "NERExtractor": ("selfgraph.extraction.basic", "NERExtractor"),
     "CypherStore": ("selfgraph.stores.cypher", "CypherStore"),
     "Neo4jStore": ("selfgraph.stores.cypher", "Neo4jStore"),
     "FalkorDBStore": ("selfgraph.stores.falkordb", "FalkorDBStore"),
@@ -241,6 +244,7 @@ __all__ = [
     "CodeLimits",
     "CodeFile",
     "CodeSkip",
+    "CodeTotals",
     "CodeNotice",
     "CodeIndexResult",
     "ImpactResult",

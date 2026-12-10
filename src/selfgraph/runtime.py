@@ -35,10 +35,14 @@ from ._ops import (
 from ._serde import EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES, json_iso
 from ._unicode import casefold
 from .client import SelfGraph
+from .code._files import ignore_rules
+from .code._ignore import Rule, ignored
 from .code._remote import checked_source, remote_name
 from .errors import (
     MALFORMED_USERINFO_ESCAPE,
     STORE_KUZU_HINT,
+    STORE_SQLITE_HINT,
+    ExtractionError,
     NotFoundError,
     StoreError,
     ValidationError,
@@ -320,6 +324,8 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
     ns = graph.namespace
     entities = await scan_entities(graph.store, ns)
     relations = await scan_relations(graph.store, ns)
+    edge = getattr(graph.store, "relation_edge", None)
+    advice = f"match [r:{edge}] and filter on r.etype"
     physical = {*LABELS, *EDGE_TYPES, *PREFERENCE_EDGE_TYPES, *getattr(graph.store, "query_labels", ())}
     notes = []
     for kind, used, stored in (
@@ -327,11 +333,14 @@ async def _cypher_notes(graph: SelfGraph, query: str) -> list[str]:
         ("relationship type", types, sorted({r.type for r in relations})),
     ):
         listed = ", ".join(stored[:_LISTED_NAMES]) or "none"
-        notes += [
-            f"{kind} {name!r} is not stored in namespace {ns!r}; stored: {listed}"
-            for name in used
-            if name not in physical and name not in stored
-        ]
+        for name in used:
+            on_edge = kind != "label" and edge and name != edge
+            if name in physical or name in stored:
+                if on_edge:
+                    notes.append(f"{kind} {name!r} is not an edge type in this store; {advice} = {name!r}")
+                continue
+            note = f"{kind} {name!r} is not stored in namespace {ns!r}; stored: {listed}"
+            notes.append(f"{note}; {advice}" if on_edge else note)
     names = {e.name for e in entities}
     squashed: dict[str, str] = {}
     for name in sorted(names):
@@ -348,8 +357,9 @@ async def checked_cypher(graph: SelfGraph, query: str, params: Mapping[str, Any]
 
     A note names each label or relationship type the namespace never stored (internal ones and the store's own
     physical names count as stored) and each name literal no entity has exactly while one differs only by letter
-    case or spacing. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The
-    checks read every entity and relation, so they run only then.
+    case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to
+    match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a
+    failed query. The checks read every entity and relation, so they run only then.
 
     @param graph (SelfGraph): the open graph.
     @param query (str): the Cypher query.
@@ -389,19 +399,20 @@ def bind_params(query: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
     return {key: value for key, value in given.items() if key in referenced}
 
 
-def surfaced(result: _Hinted) -> _Hinted:
+def surfaced(result: _Hinted, mcp: bool = False) -> _Hinted:
     """Reword an insert, sync, or code index result's warnings, or a prune result's note, for the CLI and MCP server,
     which take settings from flags or the environment.
 
     @param result (InsertResult | SyncResult | CodeIndexResult | PruneResult): the insert, sync, code index, or prune
         result.
+    @param mcp (bool): word the SDK calls that have an MCP tool as that tool, for the MCP server.
     @return (InsertResult | SyncResult | CodeIndexResult | PruneResult): the same result.
     """
     if isinstance(result, (InsertResult, SyncResult, CodeIndexResult)):
         for warning in result.warnings:
-            warning.message = surface_hint(warning.message)
+            warning.message = surface_hint(warning.message, mcp)
     elif result.note is not None:
-        result.note = surface_hint(result.note)
+        result.note = surface_hint(result.note, mcp)
     return result
 
 
@@ -460,19 +471,26 @@ def ignored_settings(settings: GraphSettings) -> list[str]:
 
 
 def _require_server_uri(kind: str, uri: str) -> None:
-    """Reject a server store URI with an unencoded user or password, or a scheme-less one that is a Kuzu path.
+    """Reject a server store URI with an unencoded user or password, or a scheme-less Kuzu or SQLite path.
 
     @param kind (str): the resolved store name.
     @param uri (str): the configured URI.
     @return (None): nothing; raises ValidationError on a path or on an unencoded user or password.
     """
     require_encoded_userinfo(uri)
-    if not split_scheme(uri)[0] and (uri.endswith(".kuzu") or "/" in uri or os.sep in uri):
-        raise ValidationError(
-            f"{mask_uri(uri)!r} is not a URI for the {kind!r} store; this looks like a Kuzu path; {STORE_KUZU_HINT}",
-            code="invalid_setting",
-            field="uri",
-        )
+    if split_scheme(uri)[0]:
+        return
+    if uri.endswith(".kuzu"):
+        engine, hint = "Kuzu", STORE_KUZU_HINT
+    elif uri == ":memory:" or (kind != "falkordb" and uri.endswith((".sqlite", ".db"))) or "/" in uri or os.sep in uri:
+        engine, hint = "SQLite", STORE_SQLITE_HINT
+    else:
+        return
+    raise ValidationError(
+        f"{mask_uri(uri)!r} is not a URI for the {kind!r} store; this looks like a {engine} path; {hint}",
+        code="invalid_setting",
+        field="uri",
+    )
 
 
 def _falkor_address(uri: str) -> tuple[Any, int | None, bool]:
@@ -835,6 +853,24 @@ def _build_llm(settings: GraphSettings) -> LLMConfig | None:
     )
 
 
+def _keyed_llm(settings: GraphSettings) -> LLMConfig | None:
+    """Build a graph's LLM config, failing when the key variable that llm_api_key_env names is unset, empty or blank.
+
+    @param settings (GraphSettings): the resolved settings.
+    @return (LLMConfig | None): the LLM config, or None when no LLM is set.
+    """
+    llm = _build_llm(settings)
+    name = settings.llm_api_key_env
+    if llm is not None and name and not (os.environ.get(name) or "").strip():
+        raise ExtractionError(
+            f"no API key for LLM provider {llm.provider}: {name}, named by {setting_hint('llm_api_key_env')}, "
+            f"is unset, empty or blank; set {name} to the key",
+            code="llm_auth_failed",
+            field="llm_api_key_env",
+        )
+    return llm
+
+
 def check_settings(settings: GraphSettings) -> GraphSettings:
     """Validate every setting without a store or LLM call, so a bad one fails before any command runs.
 
@@ -927,7 +963,7 @@ def build_graph(settings: GraphSettings, store: GraphStore | None = None) -> Sel
     try:
         return SelfGraph(
             store=store,
-            llm=_build_llm(settings),
+            llm=_keyed_llm(settings),
             llm_tasks=settings.llm_tasks,
             instructions=settings.instructions,
             prompts=settings.prompts,
@@ -994,7 +1030,7 @@ async def current_relation(graph: SelfGraph, rid: str, hint: str) -> Relation | 
         return None
     if latest.invalidated_at is None:
         return None
-    raise NotFoundError("Relation", rid, f"{invalidated_note(latest)}; {hint}")
+    raise ValidationError(f"{invalidated_note(latest)}; {hint}", code="relation_invalidated")
 
 
 def code_roots(paths: list[str] | None, tool: str = "index_code", allow_remote: bool = False) -> list[str]:
@@ -1041,12 +1077,9 @@ def code_summary(result: CodeIndexResult) -> dict[str, Any]:
     @param result (CodeIndexResult): the result.
     @return (dict[str, Any]): the summary.
     """
-    counts = dict.fromkeys(("added", "updated", "unchanged", "removed"), 0)
-    for entry in result.files:
-        counts[entry.status] += 1
     return {
         "roots": result.roots,
-        "counts": counts,
+        "counts": result.totals.files,
         "changed": [
             {"path": f.path, "status": f.status, "entities": f.entities, "relations": f.relations}
             for f in result.files
@@ -1085,41 +1118,54 @@ class FolderScan:
     found: dict[str, tuple[int, int]] = field(default_factory=dict)
     kept: set[str] = field(default_factory=set)
     failed: list[str] = field(default_factory=list)
-    unreadable: list[str] = field(default_factory=list)
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
 
 
 def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
-    """Find the files under a folder whose relative path matches a glob, skipping hidden and unreadable directories.
+    """Find the files under a folder whose relative path matches a glob, skipping hidden, ignored, and unreadable ones.
 
     @param folder (Path): the folder.
     @param globs (list[Glob]): the compiled globs.
     @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other
-        entry still on disk; each matched entry that could not be read; and each directory that could not be read.
+        entry still on disk outside the .gitignore and .selfgraphignore rules; each matched entry that could not be
+        read; and each directory skipped because it or an ignore file in it could not be read, with the reason.
     """
     scan = FolderScan()
-    pending = [(folder, "")]
+    pending: list[tuple[Path, str, list[Rule]]] = [(folder, "", [])]
     while pending:
-        directory, prefix = pending.pop()
+        directory, prefix, rules = pending.pop()
         try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    path = prefix + entry.name
-                    if entry.is_dir(follow_symlinks=False):
-                        if not entry.name.startswith("."):
-                            pending.append((Path(entry.path), f"{path}/"))
-                        continue
-                    info = None
-                    if any(glob.fullmatch(path) for glob in globs):
-                        try:
-                            info = entry.stat()
-                        except OSError:
-                            scan.failed.append(path)
-                    if info is not None and stat.S_ISREG(info.st_mode):
-                        scan.found[path] = (info.st_mtime_ns, info.st_size)
-                    else:
-                        scan.kept.add(path)
+            with os.scandir(directory) as listing:
+                entries = list(listing)
         except OSError:
-            scan.unreadable.append(prefix or "./")
+            scan.unreadable.append((prefix or "./", "it cannot be read"))
+            continue
+        found, failed = ignore_rules(str(directory), prefix.rstrip("/"), {entry.name for entry in entries})
+        if failed:
+            scan.unreadable += [
+                (prefix or "./", f"its {name} is a link, over 64 KiB, or cannot be read") for name in failed
+            ]
+            continue
+        rules = [*rules, *found]
+        for entry in entries:
+            path = prefix + entry.name
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if ignored(rules, path, is_dir):
+                continue
+            if is_dir:
+                if not entry.name.startswith("."):
+                    pending.append((Path(entry.path), f"{path}/", rules))
+                continue
+            info = None
+            if any(glob.fullmatch(path) for glob in globs):
+                try:
+                    info = entry.stat()
+                except OSError:
+                    scan.failed.append(path)
+            if info is not None and stat.S_ISREG(info.st_mode):
+                scan.found[path] = (info.st_mtime_ns, info.st_size)
+            else:
+                scan.kept.add(path)
     return scan
 
 
@@ -1215,8 +1261,8 @@ async def sync_files(
     kept = scan.kept if options.get("remove_missing") is True else ()
     sources: dict[str, str | None] = dict.fromkeys(p for p in kept if not _is_blank(p) and not _has_control(p))
     skipped = [
-        InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read")
-        for path in sorted(scan.unreadable)
+        InsertWarning(code="source_skipped", message=f"{path} was skipped: {reason}")
+        for path, reason in sorted(scan.unreadable)
     ]
     skipped += [
         InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read", source_id=path)

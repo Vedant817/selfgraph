@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 
 import {
   type Extraction,
@@ -12,6 +12,7 @@ import {
   type SelfGraphOptions,
 } from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
+import { passageDocs } from "../src/retrieval.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir } from "./helpers.js";
 
 const SIGNATURE = { signature: "def chargeCard(card)", path: "billing/cards.py" };
@@ -255,6 +256,26 @@ function suite(spec: StoreSpec): void {
     expect(then.hits.flatMap((h) => (h.passage ? [h.passage.text] : []))).toEqual(["Ann paints murals."]);
     expect(then.hits.map((h) => h.id)).not.toContain("style:mural-painting");
     expect((await g.search("murals")).hits.map((h) => h.id)).toContain("style:mural-painting");
+  });
+
+  it("search and retrieve tokenize each passage once", async () => {
+    const g = open();
+    const texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."];
+    for (const [i, text] of texts.entries()) await g.insert.text(text, { source_id: `s${i}` });
+    passageDocs.clear();
+    const first = await g.search("charge card", { kinds: ["passage"] });
+    const cached = new Map(passageDocs);
+    const reads = vi.spyOn(passageDocs, "get");
+    const writes = vi.spyOn(passageDocs, "set");
+    expect(await g.search("charge card", { kinds: ["passage"] })).toEqual(first);
+    expect((await g.retrieve("Ann charges card")).context).toContain("Ann charges every card");
+    const [ann, bob] = texts.map((text) => ids.contentHash(new TextEncoder().encode(`\n${text}`)));
+    const read = (key: string): number => reads.mock.calls.filter(([k]) => k === key).length;
+    expect(read(ann)).toBeGreaterThan(read(bob));
+    expect(writes).not.toHaveBeenCalled();
+    expect(cached.size).toBe(texts.length);
+    expect([...cached].every(([key, doc]) => passageDocs.get(key) === doc)).toBe(true);
+    vi.restoreAllMocks();
   });
 
   it("search validates its arguments", async () => {

@@ -70,6 +70,7 @@ export {
   type CodeLimits,
   type CodeNotice,
   type CodeSkip,
+  type CodeTotals,
   type ContextData,
   type ContextEvidence,
   type ContextLabel,

@@ -15,7 +15,8 @@ import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
-
+import { buildGraph } from "../src/client.js";
+import { settingHint } from "../src/errors.js";
 import {
   AGENTS,
   applyChanges,
@@ -240,6 +241,45 @@ it("resolves a named key at runtime and installs the capability launch packages"
   expect(runs[0]?.[0]).toBe(SERVER_COMMAND);
   expect(runs[0]).toContain("ai");
   expect(llmServerArgs(settings)).toContain("ai");
+});
+
+it("names an unset, empty or blank key reference variable at startup", () => {
+  const message =
+    "no API key for LLM provider openai: MY_KEY, named by {}, is unset, empty or blank; set MY_KEY to the key";
+  const llm = ["--llm-provider", "openai", "--llm-model", "gpt-4o-mini", "--llm-api-key-env", "MY_KEY"];
+  for (const value of [undefined, "", "  "]) {
+    const saved = process.env.MY_KEY;
+    if (value === undefined) delete process.env.MY_KEY;
+    else process.env.MY_KEY = value;
+    try {
+      expect(() =>
+        buildGraph({
+          ...DEFAULT_SETTINGS,
+          store: "kuzu",
+          uri: ":memory:",
+          llm_provider: "openai",
+          llm_model: "gpt-4o-mini",
+          llm_api_key_env: "MY_KEY",
+        }),
+      ).toThrow(
+        expect.objectContaining({
+          code: "llm_auth_failed",
+          field: "llm_api_key_env",
+          message: message.replace("{}", settingHint("llm_api_key_env")),
+        }),
+      );
+    } finally {
+      if (saved === undefined) delete process.env.MY_KEY;
+      else process.env.MY_KEY = saved;
+    }
+    const env = { ...NO_SETTINGS, OPENAI_API_KEY: undefined, MY_KEY: value };
+    const res = runCli(["--store", "kuzu", "--uri", ":memory:", ...llm, "entity", "list"], { env });
+    expect(res.code).toBe(1);
+    expect(res.err).toContain(
+      `error[llm_auth_failed]: ${message.replace("{}", "--llm-api-key-env (or SELFGRAPH_LLM_API_KEY_ENV)")}\n`,
+    );
+    expect(res.err).toContain("field: llm_api_key_env");
+  }
 });
 
 it("reports a missing final newline and preserves capability arguments in a table config", () => {

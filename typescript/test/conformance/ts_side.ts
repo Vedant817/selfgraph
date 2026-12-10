@@ -103,6 +103,7 @@ import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } 
 import { modelShorthand } from "../../src/llm/index.js";
 import {
   boundedInsert,
+  boundedSync,
   callTool,
   compact,
   httpOptions,
@@ -2507,7 +2508,7 @@ export const STATEMENT_QUERIES = [
   "RETURN 1 AS a; MATCH (n:N) DETACH DELETE n",
   "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})",
   "RETURN 'a; b' AS s",
-  "MATCH (n:N) RETURN count(*) AS c ; // trailing",
+  "MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing",
 ];
 
 export const VALUE_QUERIES: Record<string, string[]> = {
@@ -2622,7 +2623,9 @@ export async function kuzuStatements(path: string): Promise<{ outcomes: unknown[
       outcomes.push({ error: exc.message, code: exc.code });
     }
   }
-  const ids = (await store.runCypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows.map((r) => r.id);
+  const ids = (await store.runCypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows.map(
+    (r) => r.id,
+  );
   await graph.close();
   await KuzuStore.closeDatabase(path);
   return { outcomes, ids };
@@ -2908,6 +2911,11 @@ const SYNC_TREE: Record<string, string> = {
   ".hidden/c.md": "Dan met Erin.",
   "d.json": "Dan met Erin.",
   "empty.md": " \n",
+  ".gitignore": "private/\n*.local.md\n",
+  "private/e.md": "Erin met Fay.",
+  "notes/f.local.md": "Fay met Gus.",
+  "notes/.selfgraphignore": "*.txt\n!b.txt\n",
+  "notes/g.txt": "Gus met Hal.",
 };
 
 const TOKEN_CHUNK_TEXTS = [
@@ -3231,8 +3239,8 @@ async function mcpArgumentErrors(): Promise<(object | string)[]> {
 /**
  * Cut and compact insert results the way both MCP servers do before they send them.
  *
- * @return (unknown[]): the sent result for a small result, a long one, a long one with full_result, 53 codes, and a
- *   value with null and empty fields.
+ * @return (unknown[]): the sent result for a small result, a long one, a long one with full_result, 53 codes, a
+ *   value with null and empty fields, and a sync result bounded and in full.
  */
 function mcpInsertReply(): unknown[] {
   const ids = Array.from({ length: 55 }, (_, i) => ({ id: `e${i}` }));
@@ -3251,7 +3259,17 @@ function mcpInsertReply(): unknown[] {
     [{ ...small, warnings: codes, source_diff: null }, false],
   ];
   const sent = cases.map(([data, full]) => compact(boundedInsert(JSON.parse(JSON.stringify(data)), full)));
-  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] })];
+  const removed = { source_id: "b", status: "removed", source_diff: { ...diff, kept: [] }, result: null };
+  const synced = {
+    sources: [
+      { source_id: "a", status: "added", source_diff: diff, result: { ...long, source_diff: diff } },
+      removed,
+      { source_id: "c", status: "unchanged", source_diff: null, result: null },
+    ],
+    warnings,
+  };
+  const sync = [false, true].map((full) => compact(boundedSync(JSON.parse(JSON.stringify(synced)), full)));
+  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] }), ...sync];
 }
 
 const USES_SPEC = {
@@ -3786,6 +3804,7 @@ async function canonicalFactIds(graph: SelfGraph): Promise<Record<string, unknow
     facts: [relation, preference, decision].map((fact) => [fact.id, fact.event_time ? jsonIso(fact.event_time) : null]),
     profile: profile.id,
     actorless: ids.decisionId(null, "Pick employer"),
+    decision_context: (await g.retrieve(null, { entity_ids: [decision.actor_entity ?? ""], depth: 0 })).context,
   };
 }
 
@@ -4423,6 +4442,22 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     v.revision,
     v.invalidated_at ? jsonIso(v.invalidated_at) : null,
   ]);
+  const memorySrc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_replace_memory` });
+  const memoryFacts = {
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "Tool", name: "Stripe" },
+    ],
+    preferences: [{ subject_entity: "person:ann", key: "tool", value_entity: "tool:stripe" }],
+    decisions: [{ title: "Use Stripe", outcome_entity: "tool:stripe", status: "active" as const }],
+  };
+  await memorySrc.insert.text("Ann likes Stripe.", { source_id: "note", facts: memoryFacts });
+  const memoryV2 = await memorySrc.insert.text("Nothing.", { source_id: "note", replace_source: true, facts: {} });
+  out.replace_source_memory = {
+    warnings: memoryV2.warnings.map((w) => [w.code, w.message]).sort(),
+    decisions: (await memorySrc.decisions.list()).items.map((d) => [d.title, d.status]),
+    preferences: (await memorySrc.preferences.list("person:ann")).items.map((p) => p.id),
+  };
   const restatedSupersede: Record<string, unknown> = {};
   for (const [name, schema] of [
     ["plain", undefined],
@@ -5228,6 +5263,7 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
     "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
     "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+    "Oslo hosts 9 schools [40, 41].",
   ];
   return toJsonable({
     numbered: [first, later].map((r) => [r.context, r.evidence]),
@@ -5237,6 +5273,8 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.retrieve("Zoë", { numbered: "1" as never })),
       await errorOf(() => g.checkCitations("x", [{ n: 1 }] as never)),
       await errorOf(() => g.checkCitations(null as never, [])),
+      await errorOf(async () => g.checkCitations("x", await g.retrieve("Zoë"))),
+      await errorOf(() => g.checkCitations("x", { evidence: [] })),
     ],
   });
 }
@@ -5388,6 +5426,22 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
   }));
   await g.insert.facts({ entities: [..."abcdefgx"].map((name) => ({ type: "Function", name })), relations });
   await g.entities.delete("function:x");
+  const java = { language: "java" };
+  await g.insert.facts({
+    entities: [
+      { type: "Function", name: "h" },
+      { type: "Function", name: "k" },
+      { type: "Class", name: "Service", properties: java },
+      { type: "Method", name: "Service.Service", properties: java },
+      { type: "Method", name: "Service.run", properties: java },
+    ],
+    relations: [
+      { id: "relation:hs", from_entity: "function:h", type: "CONSTRUCTS", to_entity: "class:service" },
+      { id: "relation:sc", from_entity: "class:service", type: "CONTAINS", to_entity: "method:service-service" },
+      { id: "relation:sr", from_entity: "class:service", type: "CONTAINS", to_entity: "method:service-run" },
+      { id: "relation:ck", from_entity: "method:service-service", type: "CALLS", to_entity: "function:k" },
+    ],
+  });
   const walk = (result: ImpactResult) => [
     ...result.reached.map((r) => [r.entity.id, r.distance, r.via.id]),
     result.truncated,
@@ -5400,6 +5454,9 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
       walk(await g.code.impact("function:a", { direction: "out", max_depth: 2 })),
       walk(await g.code.impact("function:a", { direction: "out", limit: 3 })),
       walk(await g.code.impact("function:a", { direction: "out", as_of: "2025-01-01" })),
+      walk(await g.code.impact("function:h", { direction: "out" })),
+      walk(await g.code.impact("function:k")),
+      walk(await g.code.impact("method:service-service", { types: ["CALLS"] })),
     ],
     full: await g.code.impact("Function:E", { max_depth: 1 }),
     errors: [

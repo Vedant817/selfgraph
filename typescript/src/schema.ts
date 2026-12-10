@@ -547,7 +547,7 @@ export function propertySpecs(entity: ParsedEntityType, index: Map<string, Parse
 function typeOk(value: unknown, expected: PropertyType): boolean {
   if (value === null || value === undefined || expected === "json") return true;
   if (expected === "datetime") {
-    if (typeof value !== "string") return false;
+    if (typeof value !== "string" || value.length < 10) return false;
     try {
       parseTime(value, "value", null, false);
       return true;

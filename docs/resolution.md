@@ -262,7 +262,8 @@ absorbed id would fold them, so unmerging restores them too.
   retired, so an unmerge never brings back a withdrawn fact. A relation that
   existed before the merge goes back to the revision it had when only the merge
   wrote after it, nothing certified it, and no other live merge or statement
-  backs it. A survivor relation a removed relation retired is current again.
+  backs it, so one the merge made current again goes back retired. A survivor
+  relation a removed relation retired is current again.
   One a contradiction retired comes back current, since the conflict came from
   the merged identity.
 - Refuses, with `ValidationError` and before writing anything, when a relation

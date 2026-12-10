@@ -276,6 +276,7 @@ def test_falkordb_settings_pass_credentials_and_graph():
     assert built(uri="db:6390") == ("db", 6390, "selfgraph", {})
     assert built(uri="db:6390", auth="u:p w", database="g1") == ("db", 6390, "g1", {"username": "u", "password": "p w"})
     assert built(uri="db", auth="tok") == ("db", 6379, "selfgraph", {"password": "tok"})
+    assert built(uri="cache.db") == ("cache.db", 6379, "selfgraph", {})
     assert built(uri="redis://u:p%40w@db:6390") == ("db", 6390, "selfgraph", {"username": "u", "password": "p@w"})
     assert built(uri="redis://u:bad@db:6390", auth="v:ok")[3] == {"username": "v", "password": "ok"}
     assert built(uri="falkor://db:6390") == ("db", 6390, "selfgraph", {})
@@ -606,8 +607,14 @@ def test_kuzu_paths_settings_and_errors(caplog, monkeypatch, tmp_path):
         g = SelfGraph.connect(store="kuzu", uri=str(tmp_path / "w.kuzu"), database="x")
     run(g.close())
     assert "database is ignored by store kuzu" in caplog.text
-    for uri in ("graph.kuzu", str(tmp_path / "db")):
-        with pytest.raises(ValidationError, match='this looks like a Kuzu path; pass store="kuzu"'):
+    for uri, engine, store in (
+        ("graph.kuzu", "Kuzu", "kuzu"),
+        (str(tmp_path / "db"), "SQLite", "sqlite"),
+        ("g.sqlite", "SQLite", "sqlite"),
+        ("g.db", "SQLite", "sqlite"),
+        (":memory:", "SQLite", "sqlite"),
+    ):
+        with pytest.raises(ValidationError, match=f'this looks like a {engine} path; pass store="{store}"'):
             build_graph(GraphSettings(uri=uri))
 
 
@@ -686,7 +693,10 @@ def test_kuzu_rejects_multi_statement_before_running(tmp_path):
     run(g.entities.create("B", "T", id="t:b"))
 
     async def ids():
-        return [r["id"] for r in (await store.run_cypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows]
+        return [
+            r["id"]
+            for r in (await store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows
+        ]
 
     assert run(ids()) == ["t:a", "t:b"]
     for query in ("RETURN 1 AS a; MATCH (n:N) DETACH DELETE n", "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})"):
@@ -695,7 +705,9 @@ def test_kuzu_rejects_multi_statement_before_running(tmp_path):
         assert err.value.code == "query_failed"
     assert run(ids()) == ["t:a", "t:b"]
     assert run(store.run_cypher("RETURN 'a; b' AS s")).rows == [{"s": "a; b"}]
-    assert run(store.run_cypher("MATCH (n:N) RETURN count(*) AS c ; // trailing")).rows == [{"c": 2}]
+    assert run(store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing")).rows == [
+        {"c": 2}
+    ]
     run(g.close())
 
 

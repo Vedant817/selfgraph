@@ -24,7 +24,7 @@ except SelfGraphError as exc:
 | `ExtractionError` | `extraction_failed` | Text extraction fails (a missing or rejected API key, an unknown model, or a call that failed with nothing extracted). |
 | `PromptTemplateError` | `invalid_prompt_template` | An extraction prompt template is malformed. |
 | `StoreError` | `query_failed` | The backend rejects a query, a connection fails, or the graph or store is closed. |
-| `TransientError` | `write_conflict` | A `StoreError` from a concurrent write conflict that still failed after the SDK's retries, or a busy server. Retry it. |
+| `TransientError` | `write_conflict` | A `StoreError` from a concurrent write conflict that still failed after the SDK's retries, a busy server, or a dropped connection. Retry it. |
 
 ## Codes
 
@@ -75,8 +75,8 @@ links, and an [MCP error result](mcp.md#errors) carries them as fields.
 
 An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.
 
-A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1
-to 9999, and the message says so when a time is at fault.
+A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
+`2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.
@@ -156,6 +156,20 @@ before git runs, unless the server was started with
 [the opt-in](mcp.md#indexing-code). `file:` URLs inside the working directory
 are local and stay allowed. The SDK and CLI `code index` are not affected.
 
+#### `profile_required`
+
+This MCP server's tool profile does not allow the argument named by `field`.
+Leave the argument out, or ask the user to restart the server with the
+`--tools` profile the message names or `SELFGRAPH_TOOLS`.
+
+`insert_text` and `insert_facts` (and their `upsert_` aliases) raise it before
+any write. `replace_source` needs the `write` profile or larger. Below the
+`admin` profile, `schema_mode` cannot be looser than the server's (`off` below
+`warn` below `strict`), `schema` is refused when the server has a schema, and
+a relation in `facts` cannot list `certifications`. A stricter `schema_mode`,
+or a `schema` on a server without one, is allowed. The SDK and CLI are not
+affected.
+
 #### `cypher_query_limit`
 
 Shorten the Cypher statement or reduce its delimiter nesting before trying again.
@@ -165,12 +179,12 @@ error identifies which limit the `query` exceeded.
 
 #### `cypher_run_limit`
 
-The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.
+The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.
 
 `run_cypher` runs each query with a timeout of 30 seconds and a cap of
 10,000 rows unless the graph's `cypher_timeout` and `cypher_max_rows`
 options or the call's own `timeout` and `max_rows` set others. The `field` is `timeout` or `max_rows`, naming the limit that stopped
-the query. See [backends](backends.md#raw-cypher-limits) for which stores
+the query, and is unset when a FalkorDB server's `RESULTSET_SIZE` stopped it. See [backends](backends.md#raw-cypher-limits) for which stores
 apply the timeout.
 
 #### `scan_too_large`
@@ -318,10 +332,26 @@ A concurrent write conflicted and the SDK's own retries ran out. Run the same
 call again: ids are deterministic and inserts are upserts, so a retry does not
 duplicate anything.
 
+On SQLite the message names the locked file. The store waits up to 5 seconds
+for the other writer and the SDK does not retry on top of that wait.
+On FalkorDB the message names the graph whose write lease another writer
+holds. The store waits up to 5 seconds per try and the SDK retries, as
+[Concurrency](backends.md#concurrency) describes.
+
 #### `store_busy`
 
 The server timed out or was too busy to take the query. Run the same call again
 after a moment.
+
+#### `connection_lost`
+
+The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an idle connection or the server restarts. Run the same call again; it opens a new connection.
+
+A write that loses its connection is retried by the SDK first, like a
+`write_conflict`, so this code mostly reaches reads and raw Cypher. On a Bolt
+server (Neo4j, Memgraph) the lost transaction was rolled back. FalkorDB and
+HydraDB auto-commit each statement, so a write cut off part-way can be partly
+applied before the retry runs it again.
 
 #### `invalid_stored_data`
 
@@ -449,7 +479,11 @@ Hints name the setting for the surface you use:
 |------------------|----------------------|-------------|
 | `pass store="kuzu"` | `pass store: "kuzu"` | `pass --store kuzu` |
 | `pass llm_model= (or SELFGRAPH_LLM_MODEL)` | `the llm_model option` | `pass --llm-model (or SELFGRAPH_LLM_MODEL)` |
-| `run maintenance.decay(dry_run=False) first` | | `run maintenance decay --apply first` |
+| `run maintenance.decay(dry_run=False) first` | | `run maintenance decay --apply first` (CLI) |
+| | | `call maintenance_decay with dry_run false first` (MCP) |
+| `use entities.retype to change its type` | | `call retype_entity to change its type` (MCP) |
+
+MCP names the tool where the library names a call that has one.
 
 A missing optional package names an install command that works in every shell,
 such as `pip install "selfgraph[falkordb]"`. Times in messages are UTC with a `Z`
@@ -583,8 +617,9 @@ holds, and create and certify it again if it does.
 
 #### `fact_retired_by_source`
 
-A replaced source no longer states a relation, so the relation was retired.
-Nothing to fix if the source changed on purpose.
+A replaced source no longer states a relation, preference, or decision, so it
+was retired, or marked reversed for a decision. Nothing to fix if the source
+changed on purpose.
 
 #### `placeholder_created`
 

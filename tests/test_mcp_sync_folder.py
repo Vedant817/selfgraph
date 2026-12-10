@@ -2,9 +2,12 @@ import os
 import re
 
 import pytest
-from helpers import mcp_session, run
+from helpers import fresh_graph, mcp_session, run
+from test_sync import FailingExtractor
 
 from selfgraph import ValidationError
+from selfgraph.mcp.server import bounded_sync
+from selfgraph.runtime import scan_folder, surfaced, sync_files, sync_glob, to_jsonable
 
 
 def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, monkeypatch):
@@ -60,9 +63,48 @@ def test_mcp_sync_folder_sends_insert_ids_and_counts_unless_full_result(tmp_path
     (tmp_path / "notes" / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     with mcp_session(prefix="mcp-sync-ids") as srv:
-        lean = run(srv.sync_folder("notes"))["sources"][0]["result"]
+        out = run(srv.sync_folder("notes"))
+        lean = out["sources"][0]["result"]
+        assert (out["counts"], out["truncated"], out["sources"][0]["counts"]["source_diff"]["added"]) == (
+            {"warnings": 1},
+            False,
+            1,
+        )
         assert lean["entities"] and all(isinstance(e, str) for e in lean["entities"])
         assert lean["counts"]["entities"] == len(lean["entities"]) and lean["truncated"] is False
         (tmp_path / "notes" / "a.md").write_text("Bob works at Acme.", encoding="utf-8")
-        full = run(srv.sync_folder("notes", full_result=True))["sources"][0]["result"]
+        out = run(srv.sync_folder("notes", full_result=True))
+        full = out["sources"][0]["result"]
         assert full["entities"] and all(isinstance(e, dict) for e in full["entities"]) and "counts" not in full
+        assert "counts" not in out and "counts" not in out["sources"][0]
+
+
+def test_mcp_sync_folder_keeps_every_failed_source_warning(tmp_path):
+    for i in range(55):
+        (tmp_path / f"bad{i}.md").write_bytes(b"\xff\xfe nope")
+    for name in ("y.md", "z.md"):
+        (tmp_path / name).write_text("BOOM", encoding="utf-8")
+    g = fresh_graph("mcp-sync-failed", extractor=FailingExtractor())
+    scan = scan_folder(tmp_path, [sync_glob("**/*.md")])
+    out = bounded_sync(to_jsonable(surfaced(run(sync_files(g, tmp_path, scan, scan.found.keys())))))
+    assert [s["source_id"] for s in out["sources"] if s["status"] == "failed"] == ["y.md", "z.md"]
+    assert [w["source_id"] for w in out["warnings"] if w["code"] == "source_failed"] == ["y.md", "z.md"]
+    assert (out["counts"], len(out["warnings"]), out["truncated"]) == ({"warnings": 57}, 50, True)
+
+
+def test_mcp_sync_folder_skips_what_gitignore_and_selfgraphignore_exclude(tmp_path, monkeypatch):
+    for sub in ("private", "drafts", "linked"):
+        (tmp_path / sub).mkdir()
+    (tmp_path / ".gitignore").write_text("private/\n*.local.md\n", encoding="utf-8")
+    (tmp_path / "drafts" / ".selfgraphignore").write_text("*.md\n!keep.md\n", encoding="utf-8")
+    (tmp_path / "rules").write_text("*.md\n", encoding="utf-8")
+    os.symlink(tmp_path / "rules", tmp_path / "linked" / ".gitignore")
+    for name in ("meeting.md", "private/a.txt", "config.local.md", "drafts/plan.md", "drafts/keep.md", "linked/a.md"):
+        (tmp_path / name).write_text("Alice met Bob at Acme.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    with mcp_session(prefix="mcp-sync-ignore") as srv:
+        out = run(srv.sync_folder("."))
+    assert [s["source_id"] for s in out["sources"]] == ["drafts/keep.md", "meeting.md"]
+    assert (
+        out["warnings"][0]["message"] == "linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read"
+    )

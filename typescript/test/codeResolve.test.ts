@@ -206,6 +206,9 @@ describe.skipIf(!available("rust"))("Rust call resolution", () => {
   it("resolves calls through the crate name, modules, and trait bounds", async () => {
     const g = open();
     await g.code.index(RUST);
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      ["IMPORTS file:src/lib.rs file:src/buf.rs path", "IMPORTS file:tests/parse.rs file:src/parse.rs path"].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
@@ -231,6 +234,13 @@ describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
     await g.code.index(JVM);
     const java = "java/src/main/java/shop";
     const kotlin = "kotlin/src/main/kotlin/app";
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      [
+        `IMPORTS file:${java}/store.java file:${java}/model/element.java path`,
+        `IMPORTS file:${kotlin}/main.kt file:${kotlin}/util/helper.kt path`,
+        `IMPORTS file:${kotlin}/main.kt file:${kotlin}/util/limits.kt path`,
+      ].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         `CONSTRUCTS class:${java}/store.java:store class:${java}/model/element.java:element import`,
@@ -266,17 +276,17 @@ describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
     const scala = "scala/src/main/scala/shop";
     const test = "method:scala/src/test/scala/shop/xmltest.scala:xmltest.run";
     const render = "method:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer.render";
-    const text = "class:csharp/renderers/textrendererbase.cs:textrendererbase";
+    const text = "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase";
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         `EXTENDS class:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer ${text}#2 scope`,
-        `EXTENDS ${text} class:csharp/renderers/rendererbase.cs:rendererbase scope`,
+        `EXTENDS ${text} class:csharp/renderers/rendererbase.cs:shop.renderers.rendererbase scope`,
         `EXTENDS ${text}#2 ${text} scope`,
-        `CALLS ${render} method:csharp/renderers/textrendererbase.cs:textrendererbase.write member`,
-        `CALLS ${render} method:csharp/syntax/document.cs:document.setdata member`,
-        `CALLS ${render} method:csharp/renderers/html/links.cs:links.escape import`,
+        `CALLS ${render} method:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase.write member`,
+        `CALLS ${render} method:csharp/syntax/document.cs:shop.syntax.document.setdata member`,
+        `CALLS ${render} method:csharp/renderers/html/links.cs:shop.renderers.html.links.escape import`,
         `CALLS ${render} method:csharp/helpers/documentextensions.cs:shop.helpers.documentextensions.countlinks import`,
-        `CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render method:csharp/helpers/text/escaper.cs:escaper.escape import`,
+        `CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render method:csharp/helpers/text/escaper.cs:shop.helpers.text.escaper.escape import`,
         `IMPLEMENTS class:${scala}/page.scala:page interface:${scala}/page.scala:fancy scope`,
         `IMPLEMENTS class:${scala}/page.scala:page interface:${scala}/page.scala:plain scope`,
         `CALLS method:${scala}/page.scala:page.show method:${scala}/page.scala:fancy.render member`,
@@ -298,6 +308,12 @@ describe.skipIf(!available("ruby") || !available("php"))("Ruby and PHP call reso
   it("resolves calls through modules, mixins, and namespaces", async () => {
     const g = open();
     await g.code.index(SCRIPTS);
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      [
+        "IMPORTS file:php/src/shop/formatter/lineformatter.php file:php/src/shop/utils.php path",
+        "IMPORTS file:php/tests/shop/lineformattertest.php file:php/src/shop/formatter/lineformatter.php path",
+      ].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         "CALLS method:ruby/lib/shop.rb:shop.helpers.price method:ruby/lib/shop/tax.rb:shop.helpers.tax member",

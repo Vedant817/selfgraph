@@ -4,12 +4,13 @@ import hashlib
 import math
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
-from typing import Any
+from functools import lru_cache, wraps
+from typing import Any, TypeVar, cast
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, casefold, lower, upper
+from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -255,17 +256,18 @@ def _require_no_control(label: str, value: str) -> None:
 
 _WS = re.compile(r"\s+")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MARK = re.compile(f"[{MARK_CLASS}]")
-_FORMAT = re.compile(f"[{FORMAT_CLASS}]")
-_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
-_SYMBOL = re.compile(f"[{SYMBOL_CLASS}]+")
+_MARK = LazyPattern(f"[{MARK_CLASS}]")
+_FORMAT = LazyPattern(f"[{FORMAT_CLASS}]")
+_PUNCT = LazyPattern(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
+_SYMBOL = LazyPattern(f"[{SYMBOL_CLASS}]+")
 _TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
-_NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
-_DOTTED = re.compile(
+_NON_IDENT = LazyPattern(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
+_DOTTED = LazyPattern(
     rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
 )
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
-_LEADING_DOT = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
+_LEADING_DOT = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
 _DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_LETTER = re.compile(r"(?<=[0-9])(?=[A-Z])")
@@ -348,7 +350,10 @@ def _word_runs(text: str) -> list[str]:
     @param text (str): the text to split.
     @return (list[str]): the runs, in order; underscore, whitespace, punctuation, and symbols separate them.
     """
-    return [run for run in _NON_IDENT.sub("_", text).split("_") if run]
+    runs: list[str] = []
+    for part in _ASCII_GAP.split(text):
+        runs.extend([part] if part.isascii() else _NON_IDENT.sub("_", part).split("_"))
+    return [run for run in runs if run]
 
 
 def normalize_text(value: str) -> str:
@@ -445,6 +450,25 @@ def _canonical_name(type: str, name: str) -> str:
     return "-".join(words) if words else _name_slug(name)
 
 
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _memo(fn: _F) -> _F:
+    """Cache a pure id function on plain string arguments, calling it directly for any other argument.
+
+    @param fn (_F): the pure function to cache; a raised error is never cached.
+    @return (_F): the cached function with the same signature.
+    """
+    cached = lru_cache(maxsize=1 << 16)(fn)
+
+    @wraps(fn)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        plain = all(type(arg) is str for arg in (*args, *kwargs.values()))
+        return cached(*args, **kwargs) if plain else fn(*args, **kwargs)
+
+    return cast(_F, call)
+
+
 def _reject_type_colon(type: str) -> None:
     """Reject the id separator in a type. @param type (str): entity type. @return (None): nothing."""
     if ":" in type:
@@ -453,6 +477,7 @@ def _reject_type_colon(type: str) -> None:
         )
 
 
+@_memo
 def entity_id(type: str, name: str) -> str:
     """``<type>:<canonical-name>``, so surface variants of one entity share an id.
 
@@ -467,6 +492,7 @@ def entity_id(type: str, name: str) -> str:
     return f"{slug(type)}:{_canonical_name(type, name)}"
 
 
+@_memo
 def _canonical_id(eid: Any) -> Any:
     """Canonicalise an entity id without validating it; text without a colon, or a non-string, is returned as is.
 
@@ -508,6 +534,7 @@ def canonical_entity_id(eid: str) -> str:
     return eid
 
 
+@_memo
 def normalize_rel_type(type: str) -> str:
     """Canonicalise a relation type to UPPER_SNAKE so case, spacing, camelCase, and digit-letter variants collapse.
 
@@ -522,6 +549,7 @@ def normalize_rel_type(type: str) -> str:
     return normalized
 
 
+@_memo
 def relation_id(from_entity: str, type: str, to_entity: str) -> str:
     """A hash of the canonical entity ids and normalized relationship type.
 

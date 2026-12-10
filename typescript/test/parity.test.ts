@@ -27,6 +27,7 @@ import {
 import { setLogger } from "../src/index.js";
 import { log } from "../src/internal/log.js";
 import { FORMAT_RANGES, MARK_RANGES } from "../src/internal/marks.js";
+import { contextPayload } from "../src/internal/payload.js";
 import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, utf8 } from "../src/internal/py.js";
 import { epochMicros, fromIso, jsonIso, parseIso, pyStrDate, toIso } from "../src/internal/time.js";
 import { lint, relevanceScore } from "../src/maintenance.js";
@@ -130,13 +131,26 @@ describe("ids match Python byte for byte", () => {
 
   it("drops format characters inside a name before deriving its id", () => {
     expect(FORMAT_RANGES).toBe(fx.format_ranges);
-    for (const name of ["Ac\u200bme", "Ac\u200dme", "Ac\u00adme", "Ac\u2060me", "Ac\ufeffme"])
+    for (const name of [
+      "Ac\u200bme",
+      "Ac\u200dme",
+      "Ac\u00adme",
+      "Ac\u2060me",
+      "Ac\ufeffme",
+      "Ac\u180bme",
+      "Acme\u180f",
+    ])
       expect(entityId("Person", name), JSON.stringify(name)).toBe("person:acme");
   });
 
   it("treats a name made only of format characters as empty", () => {
-    for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad"])
+    for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad", "\u180b"])
       expect(() => entityId("Person", name), JSON.stringify(name)).toThrow(/entity name cannot be empty/);
+  });
+
+  it("escapes the same invisible characters in context and keeps the same emoji sequences", () => {
+    for (const [text, rendered] of fx.context_payload)
+      expect(contextPayload(text), JSON.stringify(text)).toBe(rendered);
   });
 
   it("relation types, control and surrogate characters, and quoted labels", () => {
@@ -357,15 +371,24 @@ describe("MCP run_cypher write guard matches Python", () => {
       expect(() => decodeCursor(bad)).toThrow(`invalid cursor ${pyRepr(bad)}`);
     }
     for (const [id, c] of Object.entries(fx.key_cursors as Record<string, string>)) {
-      expect(encodeCursor(id)).toBe(c);
-      expect(decodeKeyCursor(c, "entity")).toBe(id);
+      expect(encodeCursor(JSON.stringify(["café", null, id]))).toBe(c);
+      expect(decodeKeyCursor(c, "entity", ["café", null])).toBe(id);
+      expect(() => decodeKeyCursor(c, "entity", ["cafe", null])).toThrow("was returned for other filters");
     }
-    expect(decodeKeyCursor(encodeCursor("relation:r"), "relation")).toBe("relation:r");
-    expect(decodeKeyCursor(null, "entity")).toBeNull();
-    for (const bad of ["", "AAAA", "garbage", "_w==", "MQ==", encodeCursor("decision:x")]) {
-      expect(() => decodeKeyCursor(bad, "relation")).toThrow(`invalid cursor ${pyRepr(bad)}`);
+    expect(decodeKeyCursor(encodeCursor('["relation:r"]'), "relation", [])).toBe("relation:r");
+    expect(decodeKeyCursor(null, "entity", [])).toBeNull();
+    for (const bad of [
+      "",
+      "AAAA",
+      "garbage",
+      "_w==",
+      "MQ==",
+      encodeCursor("relation:r"),
+      encodeCursor('["decision:x"]'),
+    ]) {
+      expect(() => decodeKeyCursor(bad, "relation", [])).toThrow(`invalid cursor ${pyRepr(bad)}`);
     }
-    expect(() => decodeKeyCursor(5, "entity")).toThrow("cursor must be a string, got number");
+    expect(() => decodeKeyCursor(5, "entity", [])).toThrow("cursor must be a string, got number");
   });
 });
 
@@ -485,7 +508,7 @@ describe("contradiction and as-of rules match Python", () => {
       const tracker = new Contradictions(caps, c.mode, c.existing.map(dates) as unknown as Relation[]);
       const got = c.admits.map(([rid, rtype, from, to, iso]) => {
         const at = parseIso(iso);
-        const warnings = tracker.admit(rid, rtype, from, to, [epochMicros(at)], at);
+        const warnings = tracker.admit(rid, rtype, from, to, [epochMicros(at), epochMicros(at)], at);
         const [ended, settled] = tracker.settle();
         const retired = Object.fromEntries([...ended].map(([old, [by, when]]) => [old, [by, toIso(when)]]));
         return [retired, [...warnings, ...settled].map((w) => [w.code, w.message])];

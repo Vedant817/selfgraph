@@ -282,6 +282,7 @@ export interface AutoCommit {
   readonly lockRefreshesReads: boolean;
   readonly isolatesProcesses: boolean;
   lockNode(ns: string, label: string, id: string): Promise<void>;
+  holdWriters<T>(fn: () => Promise<T>): Promise<T>;
   transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T>;
   writeQueueKey(): object;
 }
@@ -302,6 +303,16 @@ export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & 
     async lockNode(_ns: string, _label: string, _id: string): Promise<void> {}
 
     /**
+     * Keep writers in other processes out for one write; a store with no shared lock lets them in.
+     *
+     * @param fn (() => Promise<T>): the write.
+     * @return (Promise<T>): its result.
+     */
+    holdWriters<T>(fn: () => Promise<T>): Promise<T> {
+      return fn();
+    }
+
+    /**
      * The object whose queue this store's writes join; a store that shares a backend overrides it.
      *
      * @return (object): the key whose write queue this store joins, which is the store itself by default.
@@ -312,8 +323,11 @@ export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & 
 
     async transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
       if (inWrite.getStore()) return fn(this);
-      const key = (this as unknown as AutoCommit).writeQueueKey();
-      const run = (writeQueues.get(key) ?? Promise.resolve()).then(() => inWrite.run(true, () => fn(this)));
+      const store = this as unknown as AutoCommit;
+      const key = store.writeQueueKey();
+      const run = (writeQueues.get(key) ?? Promise.resolve()).then(() =>
+        inWrite.run(true, () => store.holdWriters(() => fn(this))),
+      );
       writeQueues.set(
         key,
         run.catch(() => undefined),
@@ -496,13 +510,30 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
   }
 
   /**
-   * Delete the EdgeKey nodes of deleted edges.
+   * Delete the EdgeKey nodes of deleted edges, keeping each one whose source still has an edge with its id.
    *
    * @param ns (string): namespace.
    * @param ids (readonly unknown[]): the deleted edge ids.
    */
   private async dropEdgeKeys(ns: string, ids: readonly unknown[]): Promise<void> {
-    if (ids.length) await this._run(`MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k`, { ns, ids });
+    if (!ids.length) return;
+    const keys = await this._run(
+      `MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids RETURN k.id AS id, k.label AS label, k.src AS src`,
+      { ns, ids: [...ids] },
+    );
+    const live = new Set<unknown>();
+    for (const label of new Set(keys.rows.map((r) => r.label).filter(Boolean))) {
+      const rows = keys.rows.filter((r) => r.label === label).map((r) => ({ id: r.id, src: r.src }));
+      const res = await this._run(
+        `UNWIND $rows AS row MATCH (a:${quoteLabel(label as string)} {id: row.src, ns: $ns})-[r]->() ` +
+          "WHERE r.id = row.id AND r.ns = $ns RETURN DISTINCT row.id AS id",
+        { rows, ns },
+      );
+      for (const r of res.rows) live.add(r.id);
+    }
+    const doomed = keys.rows.map((r) => r.id).filter((id) => !live.has(id));
+    if (doomed.length)
+      await this._run(`MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k`, { ns, ids: doomed });
   }
 
   /**
@@ -684,10 +715,14 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     await this._run(`MATCH ${pattern} WHERE r.is_current = true SET r += $props`, { ...params, props });
   }
 
-  async deleteEdges(ns: string, id: string): Promise<number> {
+  async deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number> {
     const found = await this.byId(ns, id);
     if (found === null) return 0;
     const [pattern, params] = found;
+    if (revisions !== undefined) {
+      const query = `MATCH ${pattern} WHERE r.revision IN $revs DELETE r RETURN count(r) AS n`;
+      return toCount((await this._run(query, { ...params, revs: revisions.map(Number) })).rows);
+    }
     const res = await this._run(`MATCH ${pattern} DELETE r RETURN count(r) AS n`, params);
     await this._run(`MATCH (k:${L_EDGE_KEY} {id:$id, ns:$ns}) DELETE k`, { id, ns });
     return toCount(res.rows);

@@ -116,7 +116,9 @@ one minute ahead raises `ValidationError`.
 - Every other relation loses each older version whose next version was written
   before the time. Its newest version always stays, so a current relation keeps
   its state, evidence, and certification. `retired_versions` maps each such
-  relation id to the number of versions it loses.
+  relation id to the number of versions it loses. Only the versions it loses are
+  deleted, so a run cut off part way, on any store, never touches a version that
+  stays, and running the same prune again removes the rest.
 - `relations.versions` and `as_of` reads no longer see a removed version.
 
 An applied prune with `orphaned` reads each entity again under its lock and
@@ -154,8 +156,9 @@ endpoint, and the merge records the removed entities took with them.
 
 With `min_relevance` and nothing scored yet, the plan is empty and its `note`
 says `no items have a relevance score yet; run maintenance.decay(dry_run=False) first`.
-The CLI and MCP word it `run maintenance decay --apply first` and show it only in
-the JSON.
+The CLI words it `run maintenance decay --apply first` and MCP
+`call maintenance_decay with dry_run false first`, and both show it only in the
+JSON.
 
 ## dedupe_relations
 
@@ -208,7 +211,8 @@ introduces count, such as dropping a required property or defaulting a `datetime
 to a number. Strict mode raises `schema_violation` and writes nothing.
 
 - **Rename:** `action="rename", from_key="old", to_key="new"` moves each value
-  unchanged. If both keys exist, both remain and the entity id appears in `conflicts`.
+  unchanged. If both keys exist, the entity id appears in `conflicts`; applying while
+  any conflict remains fails with `already_exists` and writes nothing.
   Source and target keys must differ.
 - **Drop:** `action="drop", key="old"` removes the key wherever present.
 - **Default:** `action="default", key="status", value="active"` fills missing keys.
@@ -338,11 +342,15 @@ for group in await graph.maintenance.duplicate_entities():
 
 The finder reads every entity in the namespace once, in id order, and keeps the
 ones it considers in memory. It finds shared external ids and names through an
-index of each entity's keys, and compares every pair of entities of the same
-type for similarity, so that part grows with the square of the largest type's
-size: 1,000 entities of one type are about 500,000 pairs, and 20,000 are about
-200 million. Narrow it with `type` on large graphs, and set `max_comparisons`
-to fail fast instead of running a long scan. The pairs are scored off the event
+index of each entity's keys. For similarity it compares only same-type names
+that share a rare word or enough rare characters to reach `threshold` and have
+the same numbers and suffixes, and it scores only those whose word or character
+overlap can reach it; the groups are the same as when every pair is scored.
+Names drawn from a small alphabet still share many characters, so in the worst
+case that part grows with the square of the largest type's size: 1,000 entities
+of one type are about 500,000 pairs, and 20,000 are about 200 million.
+`max_comparisons` bounds that worst case. Narrow it with `type` on large graphs,
+and set `max_comparisons` to fail fast instead of running a long scan. The pairs are scored off the event
 loop (a daemon thread per call in Python; in TypeScript the loop yields every
 10 ms), so other calls on the same process go on during a scan. A cancelled
 call stops scoring at once: in Python, cancel the task (for example with

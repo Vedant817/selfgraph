@@ -76,6 +76,20 @@ def test_entity_records_carry_aliases_and_properties():
     assert (trimmed.context, trimmed.context_records, trimmed.reason) == ("", [], "no_visible_context")
 
 
+def test_reason_follows_records_in_every_format():
+    graph = fresh_graph("context-format-reason")
+    formats = ("prompt", "compact", "markdown", "json", lambda data: "custom")
+
+    def reasons(query, **options):
+        return [run(graph.retrieve(query, context_format=f, **options)).reason for f in formats]
+
+    assert reasons("who is ann") == ["empty_graph"] * 5
+    run(graph.entities.create("Ann", "Person"))
+    assert reasons("zzz") == ["no_seeds_matched"] * 5
+    assert reasons("who is ann", budget_tokens=1)[:4] == ["no_visible_context"] * 4
+    assert reasons("who is ann") == [None] * 5
+
+
 def test_every_builtin_format_stays_within_the_budget():
     graph = fresh_graph("context-format-budget")
     people = [{"type": "Person", "name": f"Person {i}", "properties": {"title": "engineer"}} for i in range(60)]

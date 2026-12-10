@@ -18,6 +18,7 @@ const COMMON = new Set([
   ..."also both but each he her here his if no not she so then these this those yes".split(" "),
 ]);
 const BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records";
+const NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve";
 
 /**
  * Read numbered evidence from a retrieve result, its JSON, or its evidence list.
@@ -30,7 +31,9 @@ function evidenceTexts(evidence: unknown): Map<number, string> {
   if (records !== null && typeof records === "object" && !Array.isArray(records)) {
     records = (records as { evidence?: unknown }).evidence;
   }
-  records ??= [];
+  if (records == null || (Array.isArray(records) && !records.length)) {
+    throw new ValidationError(NO_EVIDENCE, { field: "evidence" });
+  }
   if (!Array.isArray(records)) throw new ValidationError(BAD_EVIDENCE, { field: "evidence" });
   const texts = new Map<number, string>();
   for (const record of records) {
@@ -86,7 +89,7 @@ function terms(sentence: string): string[] {
  *
  * @param answer (string): the answer, citing context records as [n] or [n, m].
  * @param evidence (RetrievalResult | unknown): the numbered RetrievalResult, its JSON, or its evidence list.
- * @return (CitationReport): ok (false for an answer with no words), the cited numbers not in the evidence, the sentences with no citation, and the cited sentences with numbers or names that none of their cited records hold.
+ * @return (CitationReport): ok (false for an answer with no words), the cited numbers not in the evidence, the sentences with no citation, and the sentences citing a known record with numbers or names that none of their cited records hold.
  */
 export function checkCitations(answer: string, evidence: RetrievalResult | unknown): CitationReport {
   if (typeof answer !== "string") {
@@ -107,6 +110,7 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
       uncited.push(sentence);
       continue;
     }
+    if (cited.every((n) => !texts.has(n))) continue;
     const held = new Set(cited.flatMap((n) => (texts.has(n) ? wordRuns(fold(texts.get(n)!)).map(stem) : [])));
     const missing = terms(sentence).filter((term) => !held.has(stem(fold(term))));
     if (missing.length) unsupported.push({ sentence, cited, missing });

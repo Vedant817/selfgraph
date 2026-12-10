@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from ._marks import char_class
 from ._unicode_data import (
@@ -8,9 +9,11 @@ from ._unicode_data import (
     CASED_RANGES,
     DECIMAL_RANGES,
     FOLD_TABLE,
+    IGNORABLE_RANGES,
     LETTER_RANGES,
     LOWER_TABLE,
     NUMBER_RANGES,
+    PICTOGRAPHIC_RANGES,
     SYMBOL_RANGES,
     UPPER_TABLE,
 )
@@ -20,13 +23,40 @@ ALNUM_CLASS = LETTER_CLASS + char_class(NUMBER_RANGES)
 WORD_CLASS = ALNUM_CLASS + "_"
 DECIMAL_CLASS = char_class(DECIMAL_RANGES)
 SYMBOL_CLASS = char_class(SYMBOL_RANGES)
+IGNORABLE_CLASS = char_class(IGNORABLE_RANGES)
+PICTOGRAPHIC_CLASS = char_class(PICTOGRAPHIC_RANGES)
 
 _CASED_CLASS = char_class(CASED_RANGES)
 _CASE_IGNORABLE_CLASS = char_class(CASE_IGNORABLE_RANGES)
 CASELESS_LETTER = f"(?![{_CASED_CLASS}{_CASE_IGNORABLE_CLASS}])[{LETTER_CLASS}]"
 
-_CASED = re.compile(f"[{_CASED_CLASS}]")
-_CASE_IGNORABLE = re.compile(f"[{_CASE_IGNORABLE_CLASS}]")
+
+class LazyPattern:
+    def __init__(self, source: str) -> None:
+        """Hold a regular expression source that compiles on first use, so importing a module stays cheap.
+
+        @param source (str): the pattern source.
+        """
+        self._source = source
+        self._compiled: re.Pattern[str] | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        """Compile the pattern on first use and keep the named attribute, so later lookups skip this hook.
+
+        @param name (str): the re.Pattern attribute, such as search or sub.
+        @return (Any): that attribute of the compiled pattern.
+        """
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if self._compiled is None:
+            self._compiled = re.compile(self._source)
+        value = getattr(self._compiled, name)
+        setattr(self, name, value)
+        return value
+
+
+_CASED = LazyPattern(f"[{_CASED_CLASS}]")
+_CASE_IGNORABLE = LazyPattern(f"[{_CASE_IGNORABLE_CLASS}]")
 
 
 def _decode(table: str) -> dict[int, str]:

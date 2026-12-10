@@ -28,4 +28,4 @@ def test_write_tool_descriptions_name_semantics():
         assert "upsert" in tools[name].__doc__
     for name in ("create_relation", "create_preference", "create_decision"):
         assert "fail if" in tools[name].__doc__
-        assert "upsert_facts" in tools[name].__doc__
+        assert "insert_facts" in tools[name].__doc__

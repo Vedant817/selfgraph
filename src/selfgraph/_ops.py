@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from typing import Any, NamedTuple, TypeVar, get_args
 
@@ -26,6 +27,7 @@ from ._serde import (
     L_STEP,
     L_TOMBSTONE,
     L_TRACE,
+    L_WRITE_GENERATION,
     LABELS,
     PREFERENCE_EDGE_TYPES,
     R_CONSIDERED,
@@ -58,8 +60,8 @@ from ._serde import (
     preference_stance_of,
     to_iso,
 )
-from ._unicode import ALNUM_CLASS, casefold, lower
-from .errors import ConflictError, NotFoundError, StoreError, TransientError, ValidationError
+from ._unicode import ALNUM_CLASS, LazyPattern, casefold, lower
+from .errors import RETYPE_HINT, ConflictError, NotFoundError, StoreError, TransientError, ValidationError
 from .ids import _has_control, _has_surrogate, type_name
 from .models import (
     DecisionStep,
@@ -83,7 +85,7 @@ from .models import (
 )
 
 _RESERVED_LABELS = frozenset(lower(t) for t in LABELS)
-_ALNUM = re.compile(f"[{ALNUM_CLASS}]")
+_ALNUM = LazyPattern(f"[{ALNUM_CLASS}]")
 _NO_DELETES = {
     "deleted_entities": 0,
     "deleted_relation_versions": 0,
@@ -93,6 +95,7 @@ _NO_DELETES = {
 }
 _ENTITY_UPDATE_FIELDS = ("type", "name", "aliases", "external_ids", "properties", "remove_aliases", "remove_properties")
 _RELATION_UPDATE_FIELDS = ("set_properties", "remove_properties", "clear", "event_time", "evidence")
+_NEVER = datetime.min.replace(tzinfo=timezone.utc)
 _ENDPOINT_HINT = "create the entities first, then reference them by id ('type:name')"
 _DECISION_UPDATE_FIELDS = (
     "title",
@@ -120,6 +123,7 @@ _PAGE = 500
 _BATCH = 1000
 _RELATION_ID_BATCH = 256
 _EXISTS_BATCH = 256
+_WRITE_GENERATION_SLOTS = 16
 
 SchemaCheck = Callable[..., Awaitable[None]]
 
@@ -288,15 +292,18 @@ def parse_interval(value: Any, field: str) -> int:
 
 
 def parse_time(value: Any, field: str, at: datetime | None = None, *, relative: bool = True) -> datetime | None:
-    """Accept a datetime, ISO 8601 text in the grammar of _parse_iso (a Z or an offset is honored, none is UTC), or a
-    relative time: a positive whole number of minutes (m), hours (h), days (d), or weeks (w) before now, such as 7d.
+    """Accept a datetime, a date (midnight UTC), ISO 8601 text in the grammar of _parse_iso (a Z or an offset is
+    honored, none is UTC), or a relative time: a positive whole number of minutes (m), hours (h), days (d), or weeks
+    (w) before now, such as 7d.
 
-    @param value (Any): a datetime, ISO 8601 or relative text, or None.
+    @param value (Any): a datetime, a date, ISO 8601 or relative text, or None.
     @param field (str): the parameter name, for the error.
     @param at (datetime | None): the now a relative time counts back from, or None for the current UTC time.
     @param relative (bool): accept the relative form; False reads ISO 8601 only.
     @return (datetime | None): the datetime, the parsed timezone-aware time, or None.
     """
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     if not isinstance(value, str):
         _require_datetime(field, value)
         return value
@@ -766,6 +773,54 @@ async def _nodes_by_id(runner: Any, ns: str, label: str, ids: list[str]) -> dict
     return found
 
 
+async def _evidence_versions(runner: Any, ns: str, rows: list[dict]) -> dict[str, dict]:
+    """Fetch the stored source versions that some evidence records came from.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rows (list[dict]): evidence records.
+    @return (dict[str, dict]): each stored version by id; hand-added evidence has none.
+    """
+    versions = _dedup_list(row["source_version"] for row in rows if row.get("source_version"))
+    return await _nodes_by_id(runner, ns, L_SOURCE_VERSION, versions)
+
+
+async def _live_sources(runner: Any, ns: str, rows: list[dict]) -> dict[str, set[str]]:
+    """Group the distinct sources of some evidence records by target, leaving out records from replaced versions.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rows (list[dict]): evidence records.
+    @return (dict[str, set[str]]): each target's sources.
+    """
+    versions = await _evidence_versions(runner, ns, rows)
+    out: dict[str, set[str]] = {}
+    for row in rows:
+        if not versions.get(row.get("source_version"), {}).get("replaced_by"):
+            out.setdefault(row["target_id"], set()).add(row["source_id"])
+    return out
+
+
+async def _write_source_counts(runner: Any, ns: str, counts: Mapping[str, int]) -> None:
+    """Store each entity's and current relation's source count where it differs from the stored one.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param counts (Mapping[str, int]): the source count of each entity or relation id.
+    @return (None): nothing.
+    """
+    entities = await _nodes_by_id(runner, ns, L_ENTITY, list(counts))
+    for eid, props in entities.items():
+        if props.get("source_count") != counts[eid]:
+            await runner.upsert_nodes(
+                ns, L_ENTITY, [(eid, {**props, "source_count": counts[eid]})], extra_label=props["type"]
+            )
+    for rid in counts.keys() - entities.keys():
+        edge = await runner.get_current_edge(ns, rid)
+        if edge is not None and _is_relation_type(edge["type"]) and edge["props"].get("source_count") != counts[rid]:
+            await runner.update_current_edge(ns, rid, {"source_count": counts[rid]})
+
+
 DIRECT = ""
 
 
@@ -851,6 +906,7 @@ async def _plan_evidence(
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
     Records are looked up by id first; only a target missing a record is then read for the sources it already has.
+    Evidence from a replaced source version does not count, so a removed source stops counting.
     The count is the distinct sources the target's evidence will hold, not an increment on the stored count, so a
     write retried after one that stopped between the count and the evidence ends on the same number. A target with
     no stored version has no stored evidence, so targets in new_targets skip both lookups.
@@ -874,9 +930,7 @@ async def _plan_evidence(
     known = [evid for evid, (target, *_) in pending.items() if target not in new_targets]
     stored = await _nodes_by_id(runner, ns, L_EVIDENCE, known)
     unstored = _dedup_list(pending[evid][0] for evid in known if evid not in stored)
-    sources_of: dict[str, set[str]] = {}
-    for props in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", unstored):
-        sources_of.setdefault(props["target_id"], set()).add(props["source_id"])
+    sources_of = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", unstored))
     records: list[tuple[str, dict]] = []
     counts: dict[str, int] = {}
     for evid, (target, ev, statements) in pending.items():
@@ -895,6 +949,23 @@ async def _plan_evidence(
             sources.add(ev.source_id)
             counts[target] = len(sources)
     return records, counts
+
+
+async def record_evidence(
+    runner: Any, ns: str, targets: Iterable[str], evidence: list[Evidence], known: datetime
+) -> None:
+    """Record an insert's source-level evidence for the preferences and decisions it stated, so replace_source can
+    retire one that only replaced versions stated.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param targets (Iterable[str]): the preference and decision ids.
+    @param evidence (list[Evidence]): the insert's source-level evidence.
+    @param known (datetime): the write's timestamp.
+    @return (None): nothing.
+    """
+    records, _ = await _plan_evidence(runner, ns, [(t, ev) for t in targets for ev in evidence], new_targets=set())
+    await _write_evidence(runner, ns, records, known)
 
 
 async def _write_evidence(runner: Any, ns: str, records: list[tuple[str, dict]], known: datetime) -> None:
@@ -1364,6 +1435,22 @@ async def _lock_nodes(runner: Any, ns: str, label: str, ids: list[str]) -> None:
             await runner.lock_node(ns, label, id)
 
 
+async def lock_keys(runner: Any, ns: str, keys: Iterable[str]) -> None:
+    """Hold keys until the write commits, so transactional writers that share one run one after the other.
+
+    An auto-commit store already runs one write at a time, so only a transactional store implements lock_keys.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param keys (Iterable[str]): the keys to hold.
+    @return (None): nothing.
+    """
+    lock = getattr(runner, "lock_keys", None)
+    wanted = sorted(set(keys))
+    if callable(lock) and wanted:
+        await lock(ns, wanted)
+
+
 async def upsert_entities(
     runner: Any,
     ns: str,
@@ -1733,7 +1820,7 @@ async def update_entities(
         new_type = _clean_text(fields["type"]) if "type" in fields else old.type
         if _ids.slug(new_type) != _ids.slug(old.type):
             raise ValidationError(
-                f"type is part of the id {eid!r}; use entities.retype to change its type",
+                f"type is part of the id {eid!r}; {RETYPE_HINT}",
                 code="immutable_identity",
                 field="type",
             )
@@ -1906,6 +1993,19 @@ async def _delete_trace_quietly(runner: Any, ns: str, tid: str, found: Collectio
     return existed or bool(found)
 
 
+async def _delete_moved_trace(runner: Any, ns: str, tid: str, found: Collection[str] = ()) -> None:
+    """Delete a decision written again at a new id, its node before its steps, so a cut never leaves it fewer steps.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param tid (str): the old trace id.
+    @param found (Collection[str]): ids of its steps a lookup returned, deleted even when the node is already gone.
+    @return (None): nothing.
+    """
+    steps = await runner.child_nodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP)
+    await _delete_trace_quietly(runner, ns, tid, {*found, *(s["id"] for s in steps)})
+
+
 async def _reads(runner: Any, *reads: Callable[[], Awaitable[Any]]) -> list[Any]:
     """Run independent reads in bounded groups, waiting for the whole group before raising a failure.
 
@@ -1971,14 +2071,16 @@ async def _read_alongside(
 
 
 async def _delete_traces(runner: Any, ns: str, traces: Mapping[str, Collection[str]]) -> int:
-    """Delete decision traces in id order, each with the ids of its steps a lookup found.
+    """Delete decision traces in id order, each with the ids of its steps a lookup found, and their evidence.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param traces (Mapping[str, Collection[str]]): each trace id and its found step ids.
     @return (int): how many traces had a node or a found step removed.
     """
-    return sum([await _delete_trace_quietly(runner, ns, tid, traces[tid]) for tid in sorted(traces)])
+    deleted = sum([await _delete_trace_quietly(runner, ns, tid, traces[tid]) for tid in sorted(traces)])
+    await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(traces))
+    return deleted
 
 
 async def _traces_touching_relations(runner: Any, ns: str, rids: list[str]) -> dict[str, set[str]]:
@@ -2012,6 +2114,22 @@ async def _traces_touching_entities(runner: Any, ns: str, eids: list[str]) -> di
                     found.setdefault(node["id"], set())
                 else:
                     found.setdefault(_ids.trace_of_step(node["id"]), set()).add(node["id"])
+    for edge in await _edges_into(runner, ns, L_STEP, L_ENTITY, "to_in", eids):
+        found.setdefault(_ids.trace_of_step(edge["from_id"]), set()).add(edge["from_id"])
+    return found
+
+
+async def _traces_naming_entities(runner: Any, ns: str, eids: list[str]) -> set[str]:
+    """Find decision traces that name any of some entities as actor, outcome, or considered alternative.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param eids (list[str]): entity ids.
+    @return (set[str]): the trace ids.
+    """
+    found = {e["from_id"] for e in await _edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", eids, type=R_CONSIDERED)}
+    for key in ("actor_entity", "outcome_entity"):
+        found.update(node["id"] for node in await _nodes_where(runner, ns, L_TRACE, key, eids))
     return found
 
 
@@ -2238,6 +2356,8 @@ async def delete_entities(
         await runner.delete_nodes(ns, L_PROFILE, batch)
     for batch in _batches([n["id"] for n in evidence]):
         await runner.delete_nodes(ns, L_EVIDENCE, batch)
+    gone_prefs = [e["props"]["id"] for e in (*authored, *valued) if _is_preference_type(e["type"])]
+    await _delete_nodes_where(runner, ns, L_EVIDENCE, "target_id", _dedup_list(gone_prefs))
     for batch in _batches(eids):
         await delete_entity_nodes(runner, ns, batch)
     for batch in _batches([n["id"] for n in entries]):
@@ -2849,21 +2969,21 @@ class Contradictions:
             if rel.invalidated_by is not None and rel.invalidated_at is not None:
                 self._ended[rel.id] = (rel.invalidated_by, rel.invalidated_at)
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
-                self._past.setdefault(key, {})[rel.id] = self.rank(rel)
+                self._past.setdefault(key, {})[rel.id] = (*self.rank(rel), aware(rel.created_at))
         for rel in current:
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
-                self._seat(key, rel.id, self.rank(rel))
+                self._seat(key, rel.id, (*self.rank(rel), 0))
 
-    def rank(self, version: Relation) -> tuple[datetime]:
-        """Order a relation by effective time, leaving ties to its id, and record when it began.
+    def rank(self, version: Relation) -> tuple[datetime, datetime]:
+        """Order a relation by effective time, then a current version by write time, and record when it began.
 
         @param version (Relation): the relation version.
-        @return (tuple[datetime]): the sort key, newer last.
+        @return (tuple[datetime, datetime]): the sort key, newer last.
         """
         found = [v for v in self._versions.get(version.id, ()) if v.revision < version.revision] + [version]
         self._versions[version.id] = found
         self._starts[version.id] = _run_start(found)
-        return (effective_time(version),)
+        return (effective_time(version), aware(version.created_at) if version.is_current else _NEVER)
 
     def _fact_windows(
         self,
@@ -3051,19 +3171,19 @@ class Contradictions:
                     f"at {side} entity {endpoint} (max_count {limit})",
                 )
             )
-        self._order.setdefault(rid, len(self._order) + 1)
+        order = self._order.setdefault(rid, len(self._order) + 1)
         for key, _ in slots:
-            self._seat(key, rid, rank)
+            self._seat(key, rid, (*rank, order))
         return warnings
 
     def settle(self) -> tuple[dict[str, tuple[str, datetime]], list[InsertWarning]]:
         """Retire the oldest current relations beyond max_count at every endpoint a supersede-mode write touched.
 
-        The current relations at an endpoint, the ones just written included, rank by effective time, then
-        relation id, and all but the newest max_count are retired, except a certified relation,
-        which stays current with a "certified_kept" warning. A retired relation is invalidated by the fact that
-        displaced it in time order, the max_count-th newer fact at the endpoint with retired history counted, at
-        the time it displaced it (see _displaced_at). Each retired relation gets one warning:
+        The current relations at an endpoint, the ones just written included, rank as rank orders them, then by
+        their place in this write, then by relation id, and all but the newest max_count are retired, except a
+        certified relation, which stays current with a "certified_kept" warning. A retired relation is invalidated
+        by the fact that displaced it in time order, the max_count-th newer fact at the endpoint with retired
+        history counted, at the time it displaced it (see _displaced_at). Each retired relation gets one warning:
         "contradiction_out_of_order" when it was written by this write after that fact was current, else
         "relation_superseded".
 
@@ -3071,7 +3191,7 @@ class Contradictions:
             id that invalidated it and when, and the warnings.
         """
         retired: dict[str, tuple[str, datetime]] = {}
-        why: dict[str, tuple[tuple[str, str, str], int, str]] = {}
+        why: dict[str, tuple[tuple[str, str, str], int, str, bool]] = {}
         slots: list[InsertWarning | str] = []
         for key, limit in self._dirty.items():
             group = self._groups.get(key, {})
@@ -3098,7 +3218,8 @@ class Contradictions:
                 if old not in retired or at < retired[old][1]:
                     retired[old] = (by, at)
                     windows[old] = self._fact_windows(old, retired)
-                    why[old] = (key, limit, ranked[limit - 1] if len(ranked) >= limit else by)
+                    keeper = ranked[limit - 1] if len(ranked) >= limit else by
+                    why[old] = (key, limit, keeper, facts[keeper][0] == facts[old][0])
             for rid in self._past.get(key, {}):
                 newer = self._newer(facts, rid)
                 ended = retired.get(rid, self._ended.get(rid))
@@ -3116,14 +3237,16 @@ class Contradictions:
                 warnings.append(slot)
                 continue
             by = retired[slot][0]
-            (canonical, side, endpoint), limit, keeper = why[slot]
+            (canonical, side, endpoint), limit, keeper, tie = why[slot]
             self._drop(slot)
             if self._order.get(by, 0) < self._order.get(slot, 0):
                 warnings.append(
                     InsertWarning(
                         code="contradiction_out_of_order",
-                        message=f"relation {slot} is older than current {canonical} relation {keeper} "
-                        f"at {side} entity {endpoint}, so {keeper} stays current",
+                        message=f"relation {slot} "
+                        + ("has the same effective time as, and was written before," if tie else "is older than")
+                        + f" current {canonical} relation {keeper} at {side} entity {endpoint}, "
+                        f"so {keeper} stays current",
                     )
                 )
             else:
@@ -3250,6 +3373,7 @@ async def _contradiction_check(
     contradiction: str,
     caps: Mapping[str, RelationCap] | None,
     ends: Iterable[tuple[str, str, str]],
+    drop: Collection[str] = (),
 ) -> tuple[Contradictions | None, dict[str, dict]]:
     """Prepare the contradiction check for a write, reading the current relations it can conflict with.
 
@@ -3261,6 +3385,7 @@ async def _contradiction_check(
     @param contradiction (str): "off", "warn", "supersede", or "strict".
     @param caps (Mapping[str, RelationCap] | None): the max_count limits, or None without a schema.
     @param ends (Iterable[tuple[str, str, str]]): (normalized type, source id, destination id) of each write.
+    @param drop (Collection[str]): the ids of retired relations no source states any more, left out of the history.
     @return (tuple[Contradictions | None, dict[str, dict]]): the tracker, or None when off, and each relation's
         newest edge row at the constrained endpoints by id, current or retired, in read order.
     """
@@ -3289,6 +3414,7 @@ async def _contradiction_check(
         if not e["props"]["is_current"]
         and e["props"].get("invalidated_at")
         and not _by_source(e["props"].get("invalidated_by"))
+        and e["props"]["id"] not in drop
     ]
     versions = {rid: [_relation_of(e) for e in edges] for rid, edges in every.items()}
     return Contradictions(caps, contradiction, current, history, versions), found
@@ -3393,12 +3519,14 @@ async def resettle_endpoints(
     at: datetime,
     *,
     in_place: bool = False,
-    only: Collection[str] | None = None,
+    only: Callable[[list[str]], Awaitable[Collection[str]]] | None = None,
+    keep: Collection[str] = (),
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
     A relation that comes back is a new current revision. With in_place the retired version becomes current again
-    under its own revision, and one another relation still retires keeps its revision with the new pointer.
+    under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation
+    only turns away no longer displaces the others, unless keep names it.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -3407,7 +3535,9 @@ async def resettle_endpoints(
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param at (datetime): the write's timestamp, the created_at of each restored revision.
     @param in_place (bool): undo a retirement inside the version list instead of adding a revision, as unmerge does.
-    @param only (Collection[str] | None): the ids that may come back, or None for any.
+    @param only (Callable[[list[str]], Awaitable[Collection[str]]] | None): given the ids that would come back, reads
+        those that may, or None for any.
+    @param keep (Collection[str]): the ids only turns away that a source still states.
     @return (int): how many relations came back.
     """
     caps = caps or {}
@@ -3428,7 +3558,6 @@ async def resettle_endpoints(
         edge
         for edge in found.values()
         if edge["props"]["id"] not in moved_ids
-        and (only is None or edge["props"]["id"] in only)
         and not edge["props"]["is_current"]
         and edge["props"].get("invalidated_at")
         and any(
@@ -3436,13 +3565,18 @@ async def resettle_endpoints(
             for key, _ in _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"])
         )
     ]
+    drop: set[str] = set()
+    if only is not None and stale:
+        allowed = await only([e["props"]["id"] for e in stale])
+        drop = {e["props"]["id"] for e in stale if e["props"]["id"] not in allowed} - set(keep)
+        stale = [e for e in stale if e["props"]["id"] in allowed]
     older = _clear_older_pointers(every, found, {e["props"]["id"] for e in moved}) if in_place else []
     if not stale:
         if older:
             await runner.create_edges(ns, L_ENTITY, L_ENTITY, older)
         return 0
     ends = [(e["type"], e["from_id"], e["to_id"]) for e in stale]
-    tracker, found = await _contradiction_check(runner, ns, "supersede", caps, ends)
+    tracker, found = await _contradiction_check(runner, ns, "supersede", caps, ends, drop)
     for edge in stale:
         rel = _relation_of(edge)
         tracker.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel))
@@ -3488,26 +3622,58 @@ async def resettle_endpoints(
 async def restore_stated(
     runner: Any,
     ns: str,
+    source_id: str,
     retired: Iterable[str],
     written: list[Relation],
     caps: Mapping[str, RelationCap] | None,
     at: datetime,
 ) -> list[Relation]:
-    """Settle again the max_count endpoints of relations a source version retired, bringing back what it reasserts.
+    """Settle again the endpoints of relations a source version retired, restoring what it or another source states.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
+    @param source_id (str): the source id.
     @param retired (Iterable[str]): the ids of the relations the source version retired.
     @param written (list[Relation]): the relations the insert wrote from the source version, in input order.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param at (datetime): the write's timestamp, the created_at of each restored revision.
     @return (list[Relation]): the written relations, each read again when it came back.
     """
-    edges = [await _newest_edge(runner, ns, rid, _is_relation_type) for rid in retired]
-    only = {r.id for r in written if r.invalidated_known_at == at or _reasserts(r, aware(r.event_time or at))}
-    if not await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only):
+    stated = {r.id for r in written if r.invalidated_known_at == at or _reasserts(r, aware(r.event_time or at))}
+
+    async def allowed(ids: list[str]) -> set[str]:
+        return stated | await _stated_elsewhere(runner, ns, source_id, ids)
+
+    if not await _resettle_retired(runner, ns, retired, caps, at, allowed, {r.id for r in written}):
         return written
     return [rel if rel.is_current else await _newest_relation(runner, ns, rel.id) for rel in written]
+
+
+async def _resettle_retired(
+    runner: Any,
+    ns: str,
+    retired: Iterable[str],
+    caps: Mapping[str, RelationCap] | None,
+    at: datetime,
+    only: Callable[[list[str]], Awaitable[Collection[str]]],
+    keep: Collection[str] = (),
+) -> int:
+    """Settle again the max_count endpoints of some retired relations, read by id (see resettle_endpoints).
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param retired (Iterable[str]): the retired relation ids.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
+    @param at (datetime): the write's timestamp, the created_at of each restored revision.
+    @param only (Callable[[list[str]], Awaitable[Collection[str]]]): given the ids that would come back, reads those
+        that may.
+    @param keep (Collection[str]): the ids only turns away that a source still states.
+    @return (int): how many relations came back.
+    """
+    if not caps:
+        return 0
+    edges = [await _newest_edge(runner, ns, rid, _is_relation_type) for rid in retired]
+    return await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only, keep=keep)
 
 
 async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: Mapping[str, str]) -> None:
@@ -3546,14 +3712,14 @@ def _fold_relations(
 
     @param keyed (list[tuple]): each input as (id, type, relation, evidence, statements per evidence record or None).
     @param default_event_time (datetime | None): the event time an input without one is written at.
-    @return (list[tuple]): one entry per distinct id, in first-appearance order.
+    @return (list[tuple]): one entry per distinct id, in last-appearance order.
     """
     folded: dict[str, tuple[str, str, RelationInput, list[Evidence], list[list[str]] | None]] = {}
     for rid, rtype, rel, evidence, statements in keyed:
         if rid not in folded:
             folded[rid] = (rid, rtype, rel, list(evidence), None if statements is None else list(statements))
             continue
-        _, _, first, joined, joined_via = folded[rid]
+        _, _, first, joined, joined_via = folded.pop(rid)
         named = rel.event_time if rel.event_time is not None else default_event_time
         merged = first.model_copy(
             update={
@@ -4355,7 +4521,7 @@ _Sourced = TypeVar("_Sourced", Entity, Relation)
 
 
 async def with_known_sources(runner: Any, ns: str, records: list[_Sourced], known: datetime | None) -> list[_Sourced]:
-    """Count distinct sources whose evidence was recorded by the knowledge cutoff.
+    """Count distinct sources whose evidence was recorded by the knowledge cutoff from a version not replaced by then.
 
     @param runner (Any): graph reader.
     @param ns (str): namespace.
@@ -4365,11 +4531,30 @@ async def with_known_sources(runner: Any, ns: str, records: list[_Sourced], know
     """
     if known is None or not records:
         return records
+    rows = [
+        row
+        for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [r.id for r in records])
+        if _known_by(from_iso(row.get("created_at")), known)
+    ]
+    versions = await _evidence_versions(runner, ns, rows)
     sources: dict[str, set[str]] = {}
-    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [r.id for r in records]):
-        if _known_by(from_iso(row.get("created_at")), known):
+    for row in rows:
+        if not _replaced_by(versions.get(row.get("source_version")), known):
             sources.setdefault(row["target_id"], set()).add(row["source_id"])
     return [r.model_copy(update={"source_count": len(sources.get(r.id, ()))}) for r in records]
+
+
+def _replaced_by(version: dict | None, known: datetime) -> bool:
+    """Report whether a source version stood replaced as the graph knew it at a cutoff.
+
+    @param version (dict | None): the stored source version, or None for hand-added evidence.
+    @param known (datetime): the knowledge cutoff.
+    @return (bool): True when a replacement was written by then and not undone by then.
+    """
+    return version is not None and any(
+        _known_by(from_iso(r["known_at"]), known) and not (r.get("until") and _known_by(from_iso(r["until"]), known))
+        for r in _loads(version.get("replacements_json"), [])
+    )
 
 
 def property_history(
@@ -4693,6 +4878,28 @@ async def store_schema(runner: Any, ns: str, schema: Any) -> None:
     await runner.upsert_node(ns, L_SCHEMA, L_SCHEMA, {"id": L_SCHEMA, "schema_json": _dumps(document)})
 
 
+async def write_generation(runner: Any, ns: str) -> str | None:
+    """Read the tokens the writes to a namespace stored, so a cached read can tell the namespace changed.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @return (str | None): every token node's id and token, or None before the first write.
+    """
+    rows = await runner.match_nodes(ns, L_WRITE_GENERATION)
+    return " ".join(sorted(f"{row.get('id')}={row.get('token')}" for row in rows)) or None
+
+
+async def bump_write_generation(runner: Any, ns: str) -> None:
+    """Store a new random token in a random one of a namespace's token nodes, as part of the write that changed it.
+
+    @param runner (Any): graph runner, inside the write's transaction.
+    @param ns (str): namespace.
+    @return (None): nothing.
+    """
+    slot = f"{L_WRITE_GENERATION}{secrets.randbelow(_WRITE_GENERATION_SLOTS)}"
+    await runner.upsert_node(ns, L_WRITE_GENERATION, slot, {"id": slot, "token": secrets.token_hex(16)})
+
+
 async def replace_source(
     runner: Any,
     ns: str,
@@ -4704,8 +4911,9 @@ async def replace_source(
     restated: bool = False,
 ) -> tuple[list[str], list[InsertWarning]]:
     """Make one version of a source replace its others: mark them replaced_at and replaced_by, so retrieval stops
-    quoting them, and retire the current relations among some candidates whose every evidence record is from one of
-    them, as a newer fact retires one: invalidated_at is set and nothing is deleted. Each version keeps its
+    quoting them, and retire the current relations and preferences among some candidates whose every evidence record
+    is from one of them, as a newer fact retires one: invalidated_at is set and nothing is deleted. Such a decision
+    is marked reversed. Each version keeps its
     replacements, with when each was written and undone, in replacements_json for known_at reads.
 
     A relation with evidence from the given version, or from a version of another source that was not itself
@@ -4731,54 +4939,55 @@ async def replace_source(
 
 
 async def remove_source(
-    runner: Any, ns: str, source_id: str, at: datetime, known: datetime
+    runner: Any,
+    ns: str,
+    source_id: str,
+    at: datetime,
+    known: datetime,
+    caps: Mapping[str, RelationCap] | None = None,
 ) -> tuple[list[str], list[InsertWarning]] | None:
     """Retire a source that is gone, as replace_source retires what a new version no longer states: every current
     version, linked or not, is marked replaced by the newest of them, which each retired relation stores as
-    invalidated_by.
+    invalidated_by. The retired relations' max_count endpoints are then settled again, bringing back a relation they
+    had displaced that another source still states.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the source id.
     @param at (datetime): when the source stopped stating its facts.
     @param known (datetime): the timestamp of the write.
+    @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @return (tuple[list[str], list[InsertWarning]] | None): the retired relation ids and one warning per decision, or
         None when no version of the source is current.
     """
+    await lock_keys(runner, ns, [_ids.source_node_id(source_id)])
     current = _unreplaced(await _version_nodes(runner, ns, source_id))
     if not current:
         return None
     stale = await source_targets(runner, ns, source_id)
-    return await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+    retired, warnings = await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+    await _resettle_retired(runner, ns, retired, caps, known, partial(_stated_elsewhere, runner, ns, source_id))
+    return retired, warnings
 
 
-async def _supersede_source(
-    runner: Any,
-    ns: str,
-    source_id: str,
-    keep: str | None,
-    by: str,
-    stale: Iterable[str],
-    at: datetime,
-    known: datetime,
-    restated: bool = False,
-) -> tuple[list[str], list[InsertWarning]]:
-    """Retire the candidates no current evidence supports, and mark every version of the source but one replaced.
+async def _source_support(
+    runner: Any, ns: str, source_id: str, keep: str | None, ids: Iterable[str], restated: bool = False
+) -> tuple[dict[str, list[dict]], Callable[[dict], bool]]:
+    """Read the evidence of some targets, and tell which records still count once a source keeps only one version.
+
+    Evidence recorded by hand has no stored version and always counts.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the source id.
-    @param keep (str | None): the version that stays current, or None when the source is removed.
-    @param by (str): the version stored as invalidated_by and replaced_by.
-    @param stale (Iterable[str]): the candidate ids.
-    @param at (datetime): the effective time of the retirements and replacements.
-    @param known (datetime): the timestamp of the write.
-    @param restated (bool): evidence from this source no longer supports a candidate, whatever its version.
-    @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
+    @param keep (str | None): the version of the source that stays current, or None when none does.
+    @param ids (Iterable[str]): the target ids.
+    @param restated (bool): evidence from this source no longer counts, whatever its version.
+    @return (tuple[dict[str, list[dict]], Callable[[dict], bool]]): the evidence rows by target id, and whether a row
+        still counts.
     """
-    candidates = sorted(set(stale))
     support: dict[str, list[dict]] = {}
-    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", candidates):
+    for row in await _nodes_where(runner, ns, L_EVIDENCE, "target_id", list(ids)):
         support.setdefault(row["target_id"], []).append(row)
     others = _dedup_list(r["source_version"] for rows in support.values() for r in rows if r["source_id"] != source_id)
     replaced = {
@@ -4792,6 +5001,53 @@ async def _supersede_source(
             return not restated and r["source_version"] == keep
         return r["source_version"] not in replaced
 
+    return support, active
+
+
+async def _stated_elsewhere(runner: Any, ns: str, source_id: str, ids: list[str]) -> set[str]:
+    """Keep the relations no source withdrew besides one: stated by hand, by a current version of another source, or
+    with no evidence at all.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source whose evidence does not count.
+    @param ids (list[str]): the relation ids.
+    @return (set[str]): the ids kept.
+    """
+    support, active = await _source_support(runner, ns, source_id, None, ids)
+    return {rid for rid in ids if not support.get(rid) or any(map(active, support[rid]))}
+
+
+async def _supersede_source(
+    runner: Any,
+    ns: str,
+    source_id: str,
+    keep: str | None,
+    by: str,
+    stale: Iterable[str],
+    at: datetime,
+    known: datetime,
+    restated: bool = False,
+) -> tuple[list[str], list[InsertWarning]]:
+    """Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
+    recount the sources of each candidate unless restated and, when the kept version was replaced before, of each of
+    its targets.
+
+    A relation or preference is retired at the effective time, and a decision is marked reversed.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param keep (str | None): the version that stays current, or None when the source is removed.
+    @param by (str): the version stored as invalidated_by and replaced_by.
+    @param stale (Iterable[str]): the candidate ids.
+    @param at (datetime): the effective time of the retirements and replacements.
+    @param known (datetime): the timestamp of the write.
+    @param restated (bool): evidence from this source no longer supports a candidate, whatever its version.
+    @return (tuple[list[str], list[InsertWarning]]): the retired relation ids, and one warning per decision.
+    """
+    candidates = sorted(set(stale))
+    support, active = await _source_support(runner, ns, source_id, keep, candidates, restated)
     if keep is None:
         reason = f"source {source_id} was removed"
     elif restated:
@@ -4801,10 +5057,24 @@ async def _supersede_source(
     retired: list[str] = []
     retirements: list[tuple[dict, str, datetime]] = []
     warnings: list[InsertWarning] = []
-    for rid in candidates:
-        if any(map(active, support.get(rid, []))):
+    unstated = [rid for rid in candidates if not any(map(active, support.get(rid, [])))]
+    traces = await _nodes_by_id(runner, ns, L_TRACE, unstated)
+    ended = {"invalidated_at": to_iso(at), "invalidated_by": by, "invalidated_known_at": to_iso(known)}
+    for rid in unstated:
+        if rid in traces:
+            if traces[rid]["status"] != "reversed":
+                await runner.upsert_node(
+                    ns, L_TRACE, rid, {**traces[rid], "status": "reversed", "updated_at": to_iso(known)}
+                )
+                message = f"decision {rid} was marked reversed: {reason}"
+                warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
             continue
         edge = await runner.get_current_edge(ns, rid)
+        if edge is not None and _is_preference_type(edge["type"]):
+            await runner.update_current_edge(ns, rid, {"is_current": False, **ended})
+            message = f"preference {rid} was retired: {reason}"
+            warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
+            continue
         if edge is None or not _is_relation_type(edge["type"]):
             continue
         if edge["props"].get("certified_at") is not None:
@@ -4817,7 +5087,8 @@ async def _supersede_source(
     await retire_relations(runner, ns, retirements, known)
     known_at = to_iso(known)
     marks = []
-    for row in await _version_nodes(runner, ns, source_id):
+    rows = await _version_nodes(runner, ns, source_id)
+    for row in rows:
         history = _loads(row.get("replacements_json"), [])
         if row["id"] == keep and row.get("replaced_by") is not None:
             history[-1]["until"] = known_at
@@ -4831,6 +5102,18 @@ async def _supersede_source(
             marks.append((row["id"], {**row, **mark}))
     if marks:
         await runner.upsert_nodes(ns, L_SOURCE_VERSION, marks)
+    counts = (
+        {}
+        if restated
+        else {rid: len({r["source_id"] for r in support.get(rid, []) if active(r)}) for rid in candidates}
+    )
+    if any(row["id"] == keep and row.get("replaced_by") is not None for row in rows):
+        equals = {"source_id": source_id, "source_version": keep}
+        fetch = partial(runner.match_nodes, ns, L_EVIDENCE, equals=equals, order_by="id")
+        restored = sorted({row["target_id"] for row in await _paged(fetch, page=_BATCH)} - counts.keys())
+        live = await _live_sources(runner, ns, await _nodes_where(runner, ns, L_EVIDENCE, "target_id", restored))
+        counts.update((target, len(live.get(target, ()))) for target in restored)
+    await _write_source_counts(runner, ns, counts)
     return retired, warnings
 
 
@@ -5001,8 +5284,8 @@ async def upsert_preference(
 
     A preference an interrupted update left with no current version is written again from its newest version. One an
     opposite stance retired stays retired unless the write changes it or names an event time after its retirement,
-    and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current
-    retires its opposite stance (see _settle_preference).
+    one a replaced source retired is current again, and a reasserted one does not inherit the retired event time.
+    With settle, a preference that becomes current retires its opposite stance (see _settle_preference).
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -5059,7 +5342,12 @@ async def upsert_preference(
     )
     if same and current is not None and to_iso(current.event_time) == to_iso(event_time):
         return current
-    if same and base.invalidated_at is not None and (named is None or aware(named) <= base.invalidated_at):
+    if (
+        same
+        and base.invalidated_at is not None
+        and not _by_source(base.invalidated_by)
+        and (named is None or aware(named) <= base.invalidated_at)
+    ):
         return base
     written = await _write_preference_version(
         runner, ns, profile_id, pref.value_entity, pref.stance, props, retire=current is not None
@@ -5360,6 +5648,7 @@ async def delete_preference(runner: Any, ns: str, pid: str) -> dict[str, int]:
     if not versions:
         raise NotFoundError("Preference", pid, namespace=ns)
     dropped = len(versions) - _authored_versions(versions)
+    await _delete_evidence(runner, ns, pid)
     return {**_NO_DELETES, "deleted_preference_versions": await runner.delete_edges(ns, pid) - dropped}
 
 
@@ -5499,6 +5788,8 @@ async def _step_links_intact(runner: Any, ns: str, trace: DecisionTrace) -> bool
 async def _write_steps(runner: Any, ns: str, tid: str, steps: list[DecisionStep]) -> None:
     """Write the steps of a decision trace, the new step nodes before the stale ones are deleted.
 
+    A linked step keeps its stored ends until its links are rewritten, so a cut-off write still names the old ends.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param tid (str): trace id.
@@ -5507,25 +5798,22 @@ async def _write_steps(runner: Any, ns: str, tid: str, steps: list[DecisionStep]
     """
     keyed = [(_ids.step_id(tid, step.order), step) for step in steps]
     sids = [sid for sid, _ in keyed]
-    await runner.upsert_nodes(
-        ns,
-        L_STEP,
-        [
-            (
-                sid,
-                {
-                    "id": sid,
-                    "ns": ns,
-                    "relation_id": step.relation_id,
-                    "order": step.order,
-                    "from_entity": step.from_entity,
-                    "to_entity": step.to_entity,
-                },
-            )
-            for sid, step in keyed
-        ],
-    )
+    rows = [
+        (
+            sid,
+            {
+                "id": sid,
+                "ns": ns,
+                "relation_id": step.relation_id,
+                "order": step.order,
+                "from_entity": step.from_entity,
+                "to_entity": step.to_entity,
+            },
+        )
+        for sid, step in keyed
+    ]
     linked = {s["id"] for s in await runner.child_nodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP)}
+    await runner.upsert_nodes(ns, L_STEP, [row for row in rows if row[0] not in linked])
     await runner.create_edges(
         ns,
         L_TRACE,
@@ -5545,6 +5833,7 @@ async def _write_steps(runner: Any, ns: str, tid: str, steps: list[DecisionStep]
     await runner.create_edges(
         ns, L_STEP, L_ENTITY, [(kind, sid, end, {"ns": ns}) for sid in stale for kind, end in wanted[sid]]
     )
+    await runner.upsert_nodes(ns, L_STEP, [row for row in rows if row[0] in linked])
 
 
 async def upsert_trace(
@@ -5613,7 +5902,7 @@ async def upsert_trace(
         and existing.outcome_entity == outcome_entity
         and list(existing.alternative_entities) == alternative_entities
         and to_iso(existing.event_time) == to_iso(event_time)
-        and [s.relation_id for s in existing.steps] == [s.relation_id for s in steps]
+        and existing.steps == steps
         and await _trace_links_intact(runner, ns, existing)
     ):
         return existing
@@ -5633,20 +5922,19 @@ async def upsert_trace(
         updated_at=updated_at or created_at,
     )
     await _precheck_nodes(runner, ns, L_TRACE, [(tid, props)])
-    keep_steps = (
-        existing is not None
-        and [s.relation_id for s in existing.steps] == [s.relation_id for s in steps]
-        and await _step_links_intact(runner, ns, existing)
-    )
-    if existing is not None:
+    keep_steps = existing is not None and existing.steps == steps and await _step_links_intact(runner, ns, existing)
+    if existing is None:
+        await runner.upsert_node(ns, L_TRACE, tid, props)
+    else:
         for rtype in (R_MADE_DECISION, R_RESULTED_IN, R_CONSIDERED):
             await runner.delete_edges_touching_by_type(ns, L_TRACE, tid, rtype)
-    await runner.upsert_node(ns, L_TRACE, tid, props)
     if actor_entity is not None:
         await runner.create_edges(ns, L_ENTITY, L_TRACE, [(R_MADE_DECISION, actor_entity, tid, {"ns": ns})])
     outcome = [] if outcome_entity is None else [(R_RESULTED_IN, tid, outcome_entity, {"ns": ns})]
     considered = [(R_CONSIDERED, tid, alt, {"ns": ns}) for alt in alternative_entities]
     await runner.create_edges(ns, L_TRACE, L_ENTITY, [*outcome, *considered])
+    if existing is not None:
+        await runner.upsert_node(ns, L_TRACE, tid, props)
     if not keep_steps:
         await _write_steps(runner, ns, tid, steps)
     return decode_trace(props, steps)
@@ -5786,6 +6074,7 @@ async def delete_trace(runner: Any, ns: str, tid: str) -> dict[str, int]:
     _ids._require_str("decision id", tid)
     if not await _delete_trace_quietly(runner, ns, tid):
         raise NotFoundError("DecisionTrace", tid, namespace=ns)
+    await _delete_evidence(runner, ns, tid)
     return {**_NO_DELETES, "deleted_decisions": 1}
 
 

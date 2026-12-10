@@ -130,8 +130,10 @@ export interface GraphPrimitives {
   lockNode(ns: string, label: string, id: string): Promise<void>;
   lockAndGetNode?(ns: string, label: string, id: string): Promise<Props | null>;
   lockNodes?(ns: string, label: string, ids: readonly string[]): Promise<void>;
+  lockKeys?(ns: string, keys: readonly string[]): Promise<void>;
   readonly lockRefreshesReads?: boolean;
   readonly isolatesProcesses?: boolean;
+  readonly waitsForWriters?: boolean;
   upsertNode(ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions): Promise<void>;
   /**
    * Merge many nodes of one label by id and set their properties, optionally adding a second label to each.
@@ -198,7 +200,8 @@ export interface GraphPrimitives {
   getCurrentEdge(ns: string, id: string): Promise<EdgeRow | null>;
   listEdgeVersions(ns: string, id: string): Promise<EdgeRow[]>;
   updateCurrentEdge(ns: string, id: string, props: Props): Promise<void>;
-  deleteEdges(ns: string, id: string): Promise<number>;
+  /** Delete every version of an edge by id, or only the given revisions, which keeps its key. */
+  deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number>;
   deleteEdgesFrom?(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number>;
   matchEdges(ns: string, options: MatchEdgesOptions): Promise<EdgeRow[]>;
   /**

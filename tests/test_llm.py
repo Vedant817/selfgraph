@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from helpers import run
 
-from selfgraph import LLMConfig, SelfGraph, ValidationError
+from selfgraph import ExtractionError, LLMConfig, SelfGraph, ValidationError
 from selfgraph._ops import _require_text
 from selfgraph.errors import error_reason, surface_hint
 from selfgraph.extraction import chunking
@@ -24,6 +24,7 @@ from selfgraph.llm.base import (
     _require_provider,
     _retry_delay,
     _sends_temperature,
+    build_embedder,
     resolve_llm,
     summarize_error,
 )
@@ -625,6 +626,73 @@ def test_853_rate_limits_and_server_errors_are_retried_for_every_provider(monkey
         server.server_close()
     assert len(hits) == 4
     assert waits == [0.05, 0.05, 0.05]
+
+
+def _holds(value: object, secret: str, seen: set[int]) -> bool:
+    """Report whether a value, its attributes, items, or exception chain holds a secret string.
+
+    @param value (object): the value to search.
+    @param secret (str): the secret.
+    @param seen (set[int]): ids already searched.
+    @return (bool): True when the secret is found.
+    """
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    if isinstance(value, (str, bytes)):
+        return secret in (value if isinstance(value, str) else value.decode("latin-1"))
+    if isinstance(value, dict):
+        return any(_holds(v, secret, seen) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_holds(v, secret, seen) for v in value)
+    if isinstance(value, (int, float, type)) or value is None:
+        return False
+    parts = [*getattr(value, "__dict__", {}).values()]
+    parts += [getattr(value, name, None) for cls in type(value).__mro__ for name in getattr(cls, "__slots__", ())]
+    if isinstance(value, BaseException):
+        parts += [value.__cause__, value.__context__, *value.args]
+    return any(_holds(v, secret, seen) for v in parts)
+
+
+@pytest.mark.parametrize(
+    ("call", "status", "raised"),
+    [("generate", 401, ExtractionError), ("generate", 500, Exception), ("embed", 401, ExtractionError)],
+)
+def test_llm_errors_do_not_hold_the_api_key(call, status, raised):
+    pytest.importorskip("instructor")
+    pytest.importorskip("litellm")
+    secret = "sk-" + "s3cr3t"
+    sent: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            sent.append(self.headers.get("authorization", ""))
+            body = b'{"error":{"message":"nope"}}'
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    config = LLMConfig(provider="openai", model="m", api_key=secret, base_url=base, max_retries=0, timeout=10)
+    try:
+        with pytest.raises(raised) as caught:
+            if call == "generate":
+                run(resolve_llm(config).generate(system="s", user="u", output=_EntityOut))
+            else:
+                run(build_embedder(config).embed(["x"]))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sent == [f"Bearer {secret}"]
+    assert not _holds(caught.value, secret, set())
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])

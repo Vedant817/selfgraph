@@ -232,7 +232,7 @@ result full of `dropped_off_schema` warnings.
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
 | `certified_dropped` | A write, an insert or `relations.update`, changed a certified relation, so its new revision is not certified. |
 | `certified_deleted` | A relation or entity delete removed a certified relation. Returned in the delete result. |
-| `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, so it was retired. |
+| `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, preference, or decision, so it was retired (a decision is marked reversed). |
 | `placeholder_created` | With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored for it. See [References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted). |
 | `rows_folded` | Differing entity or relation rows in one `insert.facts` call share an id, so they were stored as one. |
 
@@ -254,6 +254,15 @@ An empty schema reports nothing.
 - `to.max_count` caps those arriving at one entity.
 - Relation type aliases count toward their canonical type.
 - Conflicts within one insert are resolved in input order.
+- Relations with the same effective time rank by when they were written: a
+  later write wins, and within one insert the later input wins. A repeated
+  relation in one insert counts at its last position. Restating a stored
+  relation unchanged does not write it again, so replays keep the same current
+  relation. Any new revision counts as a later write, a metadata-only
+  `relations.update` included. Input order is not stored, so two relations
+  from one earlier insert that are both still current, under a `max_count`
+  above 1 or a mode other than `supersede`, tie on relation id when a later
+  `supersede` write must retire one of them.
 - Conflicts key on entity ids. `Acme Corp` and `Acme Inc` share `company:acme`.
   A `Manager` `Ann` beside a `Person` `Ann` is a different entity unless a
   resolver merges them.
@@ -276,6 +285,11 @@ Deleting a relation at a `max_count` endpoint
 included, are current afterwards, and a relation that stays retired is re-pointed
 to the one that now displaces it. A retirement by the LLM judge stays as it is
 (see [updating and deleting](resources.md#updating-and-deleting)).
+
+A source that stops stating a relation, through `replace_source`, `sync`, or the
+code index, settles its endpoints the same way. Only a relation still stated
+comes back: by the new text, another source, or hand, or with no evidence (see
+[replacing a source](inserting.md#replacing-a-source)).
 
 Moving a relation to another `event_time` settles its endpoints again the same
 way, under `supersede` and `llm`. That covers `relations.update` with a new
@@ -534,10 +548,28 @@ The options and fields keep their Python names. `schema` is a plain object with
 the shape above, using `from` for the source endpoint. `graph.schema` is the
 parsed graph-level schema, or `null`.
 
-```ts
-import { SelfGraph } from "@hydradb/selfgraph";
+`Schema` and `Extraction` are zod schemas, each with a type of the same name,
+not classes, so `new Schema(...)` throws `TypeError: Schema is not a constructor`.
+`Schema.parse(value)` checks an object and returns it parsed, with defaults
+filled in. It throws zod's `ZodError`; the graph options and inserts raise
+`ValidationError` (`invalid schema: ...`) for the same object.
 
-const graph = new SelfGraph(store, { schema, schema_mode: "warn" });
+Declare a schema kept in a variable with `satisfies Schema`.
+Without it, TypeScript widens a literal such as `type: "integer"` to `string`,
+and the object no longer matches the `schema` option.
+
+```ts
+import { type Schema, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
+
+const schema = {
+  entities: [
+    { name: "Person", aliases: ["user"], properties: [{ name: "age", type: "integer", required: true }] },
+    { name: "Company", aliases: ["org"] },
+  ],
+  relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+} satisfies Schema;
+
+const graph = new SelfGraph(new SQLiteStore("graph.sqlite"), { schema, schema_mode: "warn" });
 await graph.insert.facts(facts, { schema, schema_mode: "strict" });
 await graph.insert.text(text, { schema });
 ```

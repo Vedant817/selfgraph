@@ -69,7 +69,7 @@ import {
   toolsSetting,
   version,
 } from "./runtime.js";
-import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema } from "./schema.js";
+import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema, type SchemaMode } from "./schema.js";
 import { fromTables } from "./tables.js";
 import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
 import { checkOptions, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
@@ -79,7 +79,7 @@ const WB_END = `(?![${PY_WORD_CLASS}])`;
 const WRITE_CLAUSE = new RegExp(
   `${WB_START}(CREATE|INSERT|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|RENAME|TRUNCATE|FOREACH|COPY|LOAD|IMPORT|` +
     `EXPORT|INSTALL|UNINSTALL|ATTACH|USE|CALL|COMMENT|BEGIN|COMMIT|ROLLBACK|CHECKPOINT|GRANT|REVOKE|DENY|` +
-    `TERMINATE)${WB_END}`,
+    `TERMINATE|SHOW)${WB_END}`,
   "iu",
 );
 const UNICODE_ESCAPE = /(?<!\\)(?:\\\\)*\\[uU]/u;
@@ -90,7 +90,7 @@ const WORD_OR_NUMBER = new RegExp(
   "gu",
 );
 const PARAM = new RegExp(`\\$[${PY_WORD_CLASS}]+`, "gu");
-const READ_OPENERS = new RegExp(`^(MATCH|OPTIONAL|WITH|UNWIND|RETURN|SHOW|EXPLAIN|PROFILE)${WB_END}`, "iu");
+const READ_OPENERS = new RegExp(`^(MATCH|OPTIONAL|WITH|UNWIND|RETURN|EXPLAIN|PROFILE)${WB_END}`, "iu");
 const LEADING_BLANK = new RegExp(`^[${PY_WS_CLASS}\\x00]+`, "u");
 
 /**
@@ -158,32 +158,84 @@ const contradiction = z.enum(CONTRADICTION_MODES).nullish();
 const schemaMode = z.enum(SCHEMA_MODES).nullish();
 const evidence = z.array(z.record(z.string(), z.any())).nullish();
 const SCHEMA_ARGS =
-  " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call.";
+  " schema (a SelfGraph schema object) and schema_mode (off, warn, strict) override the server's for this call." +
+  " Below the admin tool profile, schema_mode cannot be looser than the server's, schema is refused when the server" +
+  " has one, and relations in facts cannot list certifications.";
 const INSERT_REPLY =
   " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
   " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
   " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
+/**
+ * Refuse write arguments that would loosen the server's policy under its tool profile.
+ *
+ * @param g (SelfGraph): the graph the write goes to.
+ * @param a (Record<string, unknown>): the tool arguments: facts, schema, schema_mode, and replace_source.
+ * @return (void): nothing; throws profile_required for an argument the profile does not allow.
+ */
+function checkWritePolicy(g: SelfGraph, a: Record<string, unknown>): void {
+  const current = settings ?? settingsFromEnv();
+  const profile = toolsSetting(current.tools);
+  const rank = (TOOL_PROFILES as readonly string[]).indexOf(profile);
+  const refuse = (reason: string, needed: string, field: string) =>
+    new ValidationError(
+      `${reason}, so it needs the ${needed} tool profile or larger; this server serves the ${profile} profile`,
+      { code: "profile_required", field },
+    );
+  if (a.replace_source === true && rank < 1)
+    throw refuse("replace_source can retire facts other writers stated", "write", "replace_source");
+  if (rank >= 2) return;
+  const held = current.schema_mode || "warn";
+  const mode = a.schema_mode as string | null | undefined;
+  if (mode != null && SCHEMA_MODES.indexOf(mode as SchemaMode) < SCHEMA_MODES.indexOf(held as SchemaMode))
+    throw refuse(`schema_mode '${mode}' is looser than the server's '${held}'`, "admin", "schema_mode");
+  if (a.schema != null && g.schema !== null)
+    throw refuse("schema would replace the server's schema", "admin", "schema");
+  const facts = a.facts as Record<string, unknown> | null | undefined;
+  const relations = facts !== null && typeof facts === "object" && !Array.isArray(facts) ? facts.relations : undefined;
+  (Array.isArray(relations) ? relations : []).forEach((relation, index) => {
+    const listed = relation !== null && typeof relation === "object" ? relation.certifications : undefined;
+    if (listed != null && !(Array.isArray(listed) && listed.length === 0))
+      throw refuse(`facts.relations[${index}] lists certifications`, "admin", "facts");
+  });
+}
+
 const INSERT_RECORDS = ["entities", "relations", "preferences", "decisions", "merges"] as const;
 const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
 type JsonList = Record<string, unknown>[];
 
 /**
- * Keep the first warning of each code, then the earliest others, up to one page, in their order.
+ * Keep every warning with code always and the first of each other code, then the earliest others, in order.
  *
  * @param warnings (Record<string, unknown>[]): the insert result's warnings.
- * @return (Record<string, unknown>[]): at most DEFAULT_PAGE_LIMIT warnings, or one per code when there are more codes.
+ * @param always (string | null): the code whose warnings are never cut.
+ * @return (Record<string, unknown>[]): at most DEFAULT_PAGE_LIMIT warnings, or more when the kept ones are more.
  */
-function firstWarnings(warnings: JsonList): JsonList {
+function firstWarnings(warnings: JsonList, always: string | null = null): JsonList {
   const keep = new Set<number>();
   const codes = new Set<unknown>();
   warnings.forEach((warning, index) => {
-    if (!codes.has(warning.code)) {
+    if (!codes.has(warning.code) || warning.code === always) {
       codes.add(warning.code);
       keep.add(index);
     }
   });
   for (let index = 0; index < warnings.length && keep.size < DEFAULT_PAGE_LIMIT; index++) keep.add(index);
   return warnings.filter((_, index) => keep.has(index));
+}
+
+/**
+ * Cut each list of a source diff to one page.
+ *
+ * @param diff (Record<string, string[]>): the source diff as JSON, cut in place.
+ * @return (Record<string, number>): the full length of each list.
+ */
+function cutDiff(diff: Record<string, string[]>): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const key of SOURCE_DIFF_LISTS) {
+    counts[key] = diff[key]!.length;
+    diff[key] = diff[key]!.slice(0, DEFAULT_PAGE_LIMIT);
+  }
+  return counts;
 }
 
 /**
@@ -207,15 +259,40 @@ export function boundedInsert(data: Record<string, unknown>, fullResult = false)
   }
   const diff = data.source_diff as Record<string, string[]> | null;
   if (diff !== null) {
-    const diffCounts: Record<string, number> = {};
-    for (const key of SOURCE_DIFF_LISTS) {
-      diffCounts[key] = diff[key]!.length;
-      truncated ||= diff[key]!.length > DEFAULT_PAGE_LIMIT;
-      diff[key] = diff[key]!.slice(0, DEFAULT_PAGE_LIMIT);
-    }
+    const diffCounts = cutDiff(diff);
     counts.source_diff = diffCounts;
+    truncated ||= Object.values(diffCounts).some((n) => n > DEFAULT_PAGE_LIMIT);
   }
   return { ...data, counts, truncated };
+}
+
+/**
+ * Bound a sync result: each insert result as boundedInsert does, each source diff, and the warnings.
+ *
+ * @param data (Record<string, unknown>): the sync result as JSON.
+ * @param fullResult (boolean): return the result as is.
+ * @return (Record<string, unknown>): the sync result with each source's insert result bounded, the first
+ *   DEFAULT_PAGE_LIMIT ids of each source diff list with counts, every source_failed warning and the first others
+ *   (one per code), the count of every warning, and truncated true when any list was cut.
+ */
+export function boundedSync(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
+  if (fullResult) return data;
+  let truncated = false;
+  for (const source of data.sources as JsonList) {
+    if (source.result) {
+      source.result = boundedInsert(source.result as Record<string, unknown>);
+      truncated ||= (source.result as { truncated: boolean }).truncated;
+    }
+    if (source.source_diff) {
+      const diffCounts = cutDiff(source.source_diff as Record<string, string[]>);
+      source.counts = { source_diff: diffCounts };
+      truncated ||= Object.values(diffCounts).some((n) => n > DEFAULT_PAGE_LIMIT);
+    }
+  }
+  const warnings = data.warnings as JsonList;
+  const kept = firstWarnings(warnings, "source_failed");
+  truncated ||= kept.length < warnings.length;
+  return { ...data, warnings: kept, counts: { warnings: warnings.length }, truncated };
 }
 
 const EVIDENCE_ARG =
@@ -256,10 +333,10 @@ function present<A extends Record<string, unknown>, K extends keyof A & string>(
 const MIN_TOKEN = 16;
 const READ_ONLY_MESSAGE =
   "run_cypher is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
-  "UNWIND, RETURN, SHOW, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
+  "UNWIND, RETURN, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
   "clause (CREATE, INSERT, MERGE, SET, DELETE, DETACH, REMOVE, DROP, ALTER, RENAME, TRUNCATE, FOREACH, " +
   "CALL, LOAD, COPY, IMPORT, EXPORT, INSTALL, UNINSTALL, ATTACH, USE, COMMENT, GRANT, REVOKE, DENY, and " +
-  "transaction or admin commands such as BEGIN, COMMIT, TERMINATE), even as a bare alias or variable " +
+  "transaction or admin commands such as BEGIN, COMMIT, TERMINATE, SHOW), even as a bare alias or variable " +
   "name (backtick-quote it), and no unicode escape (pass such text as a parameter). Use the typed " +
   "resources or insert for writes.";
 
@@ -392,7 +469,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "insert_text",
     description:
-      "Extract and upsert facts from text; insert_text is a compatibility alias of upsert_text. Uses the configured LLM; with none " +
+      "Extract and upsert facts from text. Uses the configured LLM; with none " +
       "configured, extract the entities and relations yourself and pass them as facts, because the built-in LLM-free extractor " +
       "is coarse. With facts, nothing is extracted, the text is still stored as the source for passages, citations, and " +
       "replace_source, and evidence without a source_id cites this one, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
@@ -403,8 +480,9 @@ export const TOOLS: Tool[] = [
       "a schema max_count is handled." +
       SCHEMA_ARGS +
       " instructions and prompts override the extraction instructions and prompt templates for this call." +
-      " replace_source (needs source_id) treats the text as the new content of that source: relations only its" +
-      " older versions stated are retired, and source_diff lists the kept, added, and retired relation ids." +
+      " replace_source (needs source_id and the write tool profile) treats the text as the new content of that" +
+      " source: relations only its older versions stated are retired, and source_diff lists the kept, added, and" +
+      " retired relation ids." +
       " chunking markdown splits the stored text on headings and keeps each chunk's section, which retrieve shows" +
       " above its passages." +
       INSERT_REPLY,
@@ -424,8 +502,9 @@ export const TOOLS: Tool[] = [
       facts: optObj,
       full_result: z.boolean().default(false),
     },
-    run: async (g, a) =>
-      boundedInsert(
+    run: async (g, a) => {
+      checkWritePolicy(g, a);
+      return boundedInsert(
         toJsonable(
           surfaced(
             await g.insert.text(a.text, {
@@ -445,12 +524,13 @@ export const TOOLS: Tool[] = [
           ),
         ) as Record<string, unknown>,
         a.full_result,
-      ),
+      );
+    },
   }),
   tool({
     name: "insert_facts",
     description:
-      "Idempotently upsert ready facts; insert_facts is a compatibility alias of upsert_facts. Every write is an " +
+      "Idempotently upsert ready facts. Every write is an " +
       "idempotent upsert keyed by deterministic id, so re-sending the same facts never duplicates data. " +
       "Entity ids are 'type:name' (e.g. 'person:jane'); omit an id to have it derived. Prefer this over the " +
       "create_* tools for bulk writes and for anything you may retry. References are validated before any " +
@@ -478,8 +558,9 @@ export const TOOLS: Tool[] = [
       placeholders: z.boolean().default(false),
       full_result: z.boolean().default(false),
     },
-    run: async (g, a) =>
-      boundedInsert(
+    run: async (g, a) => {
+      checkWritePolicy(g, a);
+      return boundedInsert(
         toJsonable(
           surfaced(
             await g.insert.facts(a.facts, {
@@ -494,7 +575,8 @@ export const TOOLS: Tool[] = [
           ),
         ) as Record<string, unknown>,
         a.full_result,
-      ),
+      );
+    },
   }),
   tool({
     name: "index_code",
@@ -528,14 +610,15 @@ export const TOOLS: Tool[] = [
       "is its path relative to directory, and only the files whose text or extraction settings changed are extracted " +
       "again. directory is inside the server's working directory; nothing outside it is read, and a linked file that " +
       "leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden " +
-      "directories are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now " +
+      "directories and what .gitignore and .selfgraphignore files exclude are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now " +
       "gone, whatever globs matches, so relations only they stated are invalidated; it retires nothing when a " +
       "subdirectory cannot be read. resolver and contradiction override the server's for " +
       "this call. chunking markdown splits each changed file on headings, as insert_text does. force extracts every " +
       "file again. Returns each source's status (added, updated, unchanged, removed) with its insert result or " +
       "source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
-      "is; full_result returns every full record.",
+      "is, each source diff and the warnings are cut the same way and counted in counts, and truncated is set when " +
+      "any list was cut; full_result returns every full record.",
     input: {
       directory: str,
       globs: optList,
@@ -562,11 +645,8 @@ export const TOOLS: Tool[] = [
         chunking: a.chunking,
         force: a.force,
       };
-      const data = toJsonable(surfaced(await syncFiles(g, folder, scan, new Set(scan.found.keys()), options, inside)));
-      for (const source of (data as { sources: JsonList }).sources) {
-        if (source.result) source.result = boundedInsert(source.result as Record<string, unknown>, a.full_result);
-      }
-      return data;
+      const result = await syncFiles(g, folder, scan, new Set(scan.found.keys()), options, inside);
+      return boundedSync(toJsonable(surfaced(result)) as Record<string, unknown>, a.full_result);
     },
   }),
   tool({
@@ -574,7 +654,8 @@ export const TOOLS: Tool[] = [
     description:
       "Follow CALLS and CONSTRUCTS from a code entity, such as a function id from index_code, transitively and " +
       "beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of a change, and out " +
-      "what it reaches. types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
+      "what it reaches. A constructed class reaches its constructor, and a constructor is reached from its class. " +
+      "types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
       "new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation " +
       "that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time, " +
       "as in retrieve.",
@@ -633,7 +714,7 @@ export const TOOLS: Tool[] = [
     description:
       "Look up the entities a name could mean, by the rules entity resolution merges with: a name or alias match " +
       "ignoring case scores 1, and with fuzzy a similar name scores its similarity. Returns {entity, score, matched} " +
-      "items, best first, then by id. Use it to get an id for get_entity, neighbors, or find_path. Pass external_id " +
+      "items, best first, then by id. Use it to get an id for neighbors or find_path. Pass external_id " +
       "({system: id}, one pair) instead of name to match an external id exactly.",
     input: {
       name: optStr,
@@ -717,7 +798,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_relation",
     description:
-      "Create a relation; fail if its current id exists, except a retired relation is reasserted. Use upsert_facts for idempotent upserts. from_entity and to_entity are existing " +
+      "Create a relation; fail if its current id exists, except a retired relation is reasserted. Use insert_facts for idempotent upserts. from_entity and to_entity are existing " +
       "entity ids ('type:name'); create the entities first. The type normalizes to UPPER_SNAKE, so 'works at' " +
       "and 'WORKS_AT' are the same relation. event_time (ISO 8601 or relative such as 7d) is when the fact became true. Creating a " +
       "relation a contradiction invalidated reasserts it. contradiction (off, warn, supersede, llm) overrides how a " +
@@ -827,7 +908,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_preference",
     description:
-      "Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use upsert_facts for idempotent upserts. " +
+      "Create a preference; fail if its id exists. It retires its opposite stance on the same value. Use insert_facts for idempotent upserts. " +
       "Stance: preference|disinterest. Omit id to derive one; " +
       "a manual id must start with 'preference:'. event_time (ISO 8601 or relative such as 7d) is when the preference became true.",
     input: {
@@ -908,7 +989,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "create_decision",
     description:
-      "Create a decision trace; fail if its id exists. Use upsert_facts for idempotent upserts. steps (optional, default empty) are ids of relations that already exist (relation:..., " +
+      "Create a decision trace; fail if its id exists. Use insert_facts for idempotent upserts. steps (optional, default empty) are ids of relations that already exist (relation:..., " +
       "from create_relation or list_relations), in order; they are the path that led to the outcome. event_time " +
       "(ISO 8601 or relative such as 7d) is when the decision was made.",
     input: {
@@ -1089,7 +1170,12 @@ export const TOOLS: Tool[] = [
       "unknown (cited numbers no retrieve returned), uncited (sentences with no [n]), and unsupported (cited sentences " +
       "with numbers or capitalized names none of their cited records hold, with the missing terms).",
     input: { answer: str },
-    run: async (_g, a) => checkCitations(a.answer, heldEvidence()),
+    run: async (_g, a) => {
+      const held = heldEvidence();
+      if (!held.length)
+        throw new ValidationError("no numbered retrieve in this session; call retrieve with numbered true first");
+      return checkCitations(a.answer, held);
+    },
   }),
   tool({
     name: "search",
@@ -1220,6 +1306,7 @@ export const TOOLS: Tool[] = [
           max_delete: a.max_delete,
           dry_run: a.dry_run,
         }),
+        true,
       ),
   }),
   tool({
@@ -1234,7 +1321,7 @@ export const TOOLS: Tool[] = [
   tool({
     name: "maintenance_migrate_attributes",
     description:
-      "Migrate entity properties with action rename, drop, or default. Dry run by default; returns affected entity count and clash ids. Existing target keys win; pass dry_run false to write.",
+      "Migrate entity properties with action rename, drop, or default. Dry run by default; returns affected entity count and clash ids. Pass dry_run false to write; any clash then fails with already_exists and writes nothing.",
     input: {
       type: str,
       action: z.enum(["default", "drop", "rename"]),
@@ -1359,7 +1446,7 @@ export async function close(): Promise<void> {
  * @return (Record<string, unknown>): the error fields, worded for the server, with the tool name.
  */
 function errorResult(exc: SelfGraphError, tool: string, hinted: Set<string>): Record<string, unknown> {
-  const fields: Record<string, unknown> = { ...exc.toJSON(), error: surfaceHint(exc.message), tool };
+  const fields: Record<string, unknown> = { ...exc.toJSON(), error: surfaceHint(exc.message, true), tool };
   const code = exc.code;
   const seen = hinted.has(code);
   hinted.add(code);
@@ -1396,6 +1483,7 @@ function withWarningHints(result: unknown, hinted: Set<string>): unknown {
  * @param hinted (Set<string>): the codes the session has seen; a new set makes the call its own session.
  * @param tools (readonly Tool[]): the tools a name may resolve to.
  * @param signal (AbortSignal | undefined): aborts when the client cancels the request.
+ * @param refuse ((name: string) => ValidationError): the error for a tool name not in tools.
  * @return ({ result: unknown; isError: boolean }): the JSON-ready result, and whether it is an error.
  */
 export async function callTool(
@@ -1404,10 +1492,11 @@ export async function callTool(
   hinted: Set<string> = new Set(),
   tools: readonly Tool[] = TOOLS,
   signal?: AbortSignal,
+  refuse = (name: string) => new ValidationError(`unknown tool ${pyRepr(name)}`),
 ): Promise<{ result: unknown; isError: boolean }> {
   const t = typeof target === "string" ? tools.find((tool) => tool.name === target) : target;
   try {
-    if (t === undefined) throw new ValidationError(`unknown tool ${pyRepr(target)}`);
+    if (t === undefined) throw refuse(String(target));
     checkOptions(t.name, args, Object.keys(t.input));
     for (const field of ["properties", "set_properties", "external_ids"]) {
       if (field in t.input) rejectProtoKeys(args[field]);
@@ -1460,6 +1549,7 @@ const READ_ONLY = [
 const CORE = [
   "check_readiness",
   "check_answerable",
+  "check_citations",
   "find_entities",
   "retrieve",
   "search",
@@ -1511,14 +1601,16 @@ const IDEMPOTENT = [
  * The MCP behavior hints for a tool: read-only, destructive, and idempotent.
  *
  * @param name (string): the tool name.
+ * @param tools (string): the tool profile, since insert_text can replace a source from the write profile up.
  * @return (ToolAnnotations): readOnlyHint for a read, else destructiveHint and idempotentHint.
  */
-function toolAnnotations(name: string): ToolAnnotations {
+function toolAnnotations(name: string, tools = "core"): ToolAnnotations {
   if (READ_ONLY.includes(name) || /^(get|list)_/.test(name) || name.endsWith("_versions"))
     return { readOnlyHint: true };
   const deletes = name.startsWith("delete_");
+  const replaces = (name === "insert_text" || name === "upsert_text") && tools !== "core";
   return {
-    destructiveHint: deletes || DESTRUCTIVE.includes(name),
+    destructiveHint: deletes || DESTRUCTIVE.includes(name) || replaces,
     idempotentHint: deletes || IDEMPOTENT.includes(name),
   };
 }
@@ -1553,6 +1645,33 @@ export function servedTools(readOnly: boolean, tools = "core", pinned = false): 
       (!readOnly || "readOnlyHint" in toolAnnotations(t.name) || t.name === "use_namespace") &&
       !(pinned && NAMESPACE_ESCAPES.includes(t.name)),
   );
+}
+
+/**
+ * The error for a tool the server does not serve, naming the served tool or larger profile that has it.
+ *
+ * @param name (string): the tool name the client called.
+ * @param readOnly (boolean): whether the server is read-only.
+ * @param tools (string): the server's tool profile.
+ * @param pinned (boolean): whether the server keeps to its starting namespace.
+ * @return (ValidationError): the invalid_argument error.
+ */
+function unknownTool(name: string, readOnly: boolean, tools: string, pinned: boolean): ValidationError {
+  const serves = (profile: string, tool: string) => servedTools(readOnly, profile, pinned).some((t) => t.name === tool);
+  const original = name.replace("upsert_", "insert_");
+  if (ALIASES.includes(name) && serves(tools, original)) {
+    return new ValidationError(`unknown tool ${pyRepr(name)}; call ${original}, which does the same`);
+  }
+  const profiles = TOOL_PROFILES as readonly string[];
+  for (const profile of profiles.slice(profiles.indexOf(tools) + 1)) {
+    if (serves(profile, name)) {
+      return new ValidationError(
+        `unknown tool ${pyRepr(name)}; the ${profile} profile serves it: pass --tools ${profile} (or SELFGRAPH_TOOLS=${profile})`,
+        { field: "tools" },
+      );
+    }
+  }
+  return new ValidationError(`unknown tool ${pyRepr(name)}`);
 }
 
 interface CallToolRequest {
@@ -1606,6 +1725,7 @@ export function compact(value: unknown, keep: readonly string[] = []): unknown {
  * @param hinted (Set<string>): the codes the server's session has seen.
  * @param tools (readonly Tool[]): the tools the server registered.
  * @param signal (AbortSignal | undefined): aborts when the client cancels the request.
+ * @param refuse ((name: string) => ValidationError): the error for a tool name the server does not serve.
  * @return (Promise<object>): the content, structured content, and error flag.
  */
 async function respond(
@@ -1614,11 +1734,12 @@ async function respond(
   hinted: Set<string>,
   tools: readonly Tool[],
   signal?: AbortSignal,
+  refuse?: (name: string) => ValidationError,
 ) {
   if (!serverEvidence.has(hinted)) serverEvidence.set(hinted, []);
   if (!serverGraphs.has(hinted)) serverGraphs.set(hinted, { graph: null });
   const { result, isError } = await graphScope.run(serverGraphs.get(hinted)!, () =>
-    evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal)),
+    evidenceScope.run(serverEvidence.get(hinted)!, () => callTool(target, args, hinted, tools, signal, refuse)),
   );
   const name = typeof target === "string" ? target : target.name;
   const sent = compact(result, isError ? [] : (VERBATIM_FIELDS[name] ?? []));
@@ -1654,16 +1775,23 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
   const hinted = new Set<string>();
-  const tools = servedTools(readOnly, toolsSetting(current.tools), pinnedNamespace(current));
+  const profile = toolsSetting(current.tools);
+  const pinned = pinnedNamespace(current);
+  const tools = servedTools(readOnly, profile, pinned);
+  const refuse = (toolName: string) => unknownTool(toolName, readOnly, profile, pinned);
   for (const t of tools) {
     server.registerTool(
       t.name,
-      { description: t.description, inputSchema: z.looseObject(t.input), annotations: toolAnnotations(t.name) },
+      {
+        description: t.description,
+        inputSchema: z.looseObject(t.input),
+        annotations: toolAnnotations(t.name, profile),
+      },
       (args, extra) => respond(t, args, hinted, tools, extra.signal),
     );
   }
   server.server.setRequestHandler(CallToolRequestSchema, (request: CallToolRequest, extra) =>
-    respond(request.params.name, request.params.arguments ?? {}, hinted, tools, extra.signal),
+    respond(request.params.name, request.params.arguments ?? {}, hinted, tools, extra.signal, refuse),
   );
   return server;
 }

@@ -44,6 +44,7 @@ ErrorCode = Literal[
     "invalid_resolver_decision",
     "read_only_query",
     "remote_code_disabled",
+    "profile_required",
     "cypher_query_limit",
     "cypher_run_limit",
     "scan_too_large",
@@ -75,6 +76,7 @@ ErrorCode = Literal[
     "write_too_large",
     "write_conflict",
     "store_busy",
+    "connection_lost",
     "internal_error",
 ]
 HINTS: dict[ErrorCode, str] = {
@@ -158,11 +160,15 @@ HINTS: dict[ErrorCode, str] = {
         "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory "
         "instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`."
     ),
+    "profile_required": (
+        "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask "
+        "the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`."
+    ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
     "cypher_run_limit": (
-        "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap, so it was "
-        "stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before "
-        "you raise `timeout` or `max_rows`."
+        "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's "
+        "own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it "
+        "again. Ask the user before you raise `timeout` or `max_rows`."
     ),
     "scan_too_large": (
         "The duplicate scan would compare more same-type name and alias pairs than `max_comparisons` allows, so it did "
@@ -275,6 +281,10 @@ HINTS: dict[ErrorCode, str] = {
         "deterministic and inserts are upserts, so a retry does not duplicate anything."
     ),
     "store_busy": "The server timed out or was too busy to take the query. Run the same call again after a moment.",
+    "connection_lost": (
+        "The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an "
+        "idle connection or the server restarts. Run the same call again; it opens a new connection."
+    ),
     "internal_error": (
         "An unexpected error reached the CLI or MCP boundary and was not mapped to a specific code. The message "
         "keeps the original error with any credentials masked. Report it with the message if it persists."
@@ -349,8 +359,8 @@ WARNING_HINTS: dict[str, str] = {
         "again if it does."
     ),
     "fact_retired_by_source": (
-        "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the "
-        "source changed on purpose."
+        "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked "
+        "reversed for a decision. Nothing to fix if the source changed on purpose."
     ),
     "placeholder_created": (
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
@@ -566,8 +576,10 @@ RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
 STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
+STORE_SQLITE_HINT = 'pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
 OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
+RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
@@ -636,13 +648,18 @@ _SURFACE_HINTS = (
     (EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"),
     (TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"),
     (STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
+    (STORE_SQLITE_HINT, "pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
     (OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"),
     (DECAY_HINT, "run maintenance decay --apply first"),
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model")
+        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env")
     ),
+)
+_MCP_HINTS = (
+    (DECAY_HINT, "call maintenance_decay with dry_run false first"),
+    (RETYPE_HINT, "call retype_entity to change its type"),
 )
 
 _CONNECT_CODES = {
@@ -651,6 +668,15 @@ _CONNECT_CODES = {
     errno.EHOSTUNREACH: "host unreachable",
     errno.ETIMEDOUT: "connection timed out",
 }
+_LOST_MARKERS = (
+    "defunct connection",
+    "closed by server",
+    "connection reset",
+    "socket closed unexpectedly",
+    "broken pipe",
+)
+_CONNECT_MARKERS = ("couldn't connect", "failed to connect", "failed to establish", "connecting to")
+_DROPPED_MARKERS = ("read econnreset", "write econnreset", "write epipe")
 _LOOKUP_CODES = {socket.EAI_NONAME: "host not found", socket.EAI_AGAIN: "host lookup failed"}
 _DANGLING = re.compile(r":[\s.]*$")
 _DRIVER_BOILERPLATE = re.compile(
@@ -659,14 +685,15 @@ _DRIVER_BOILERPLATE = re.compile(
 )
 
 
-def surface_hint(message: str) -> str:
+def surface_hint(message: str, mcp: bool = False) -> str:
     """Reword a library message for the CLI and MCP server, which take the LLM from flags or the environment.
 
     @param message (str): the library message.
+    @param mcp (bool): word the SDK calls that have an MCP tool as that tool, for the MCP server.
     @return (str): the message with the library setting hints (llm=, auth=, store=, uri=, llm_model=, and the like)
         replaced by the flag hints.
     """
-    for library, surface in _SURFACE_HINTS:
+    for library, surface in (*_MCP_HINTS, *_SURFACE_HINTS) if mcp else _SURFACE_HINTS:
         message = message.replace(library, surface)
     return message
 
@@ -814,6 +841,18 @@ def connection_reason(exc: BaseException) -> str:
     @return (str): the phrase, or the error's reason.
     """
     return _connect_failure(exc, set()) or error_reason(exc)
+
+
+def connection_lost(exc: BaseException) -> bool:
+    """Report whether a driver error says an open connection dropped, rather than that a connection could not be made.
+
+    @param exc (BaseException): the driver error.
+    @return (bool): True when the server or the network closed a connection that was already open.
+    """
+    lowered = str(exc).lower()
+    if any(k in lowered for k in _DROPPED_MARKERS):
+        return True
+    return any(k in lowered for k in _LOST_MARKERS) and not any(k in lowered for k in _CONNECT_MARKERS)
 
 
 def error_reason(exc: BaseException) -> str:

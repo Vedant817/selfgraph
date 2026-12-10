@@ -1,3 +1,4 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,6 +31,29 @@ const FACTS = {
   })),
 };
 
+const CONSTRUCTED = [
+  [
+    "svc.py",
+    "python",
+    "class Repo:\n    def get(self):\n        return 1\n\n\nclass Service:\n    def __init__(self):\n        self.repo = Repo()\n\n    def run(self):\n        return self.repo.get()\n\n\ndef handler():\n    s = Service()\n    return s.run()\n",
+    "function:svc.py:handler",
+    "method:svc.py:service.__init__",
+    "class:svc.py:service",
+    "class:svc.py:repo",
+  ],
+  [
+    "Svc.java",
+    "java",
+    "class Repo {\n    int get() { return 1; }\n}\n\nclass Service {\n    Repo repo;\n    Service() { this.repo = new Repo(); }\n    int run() { return repo.get(); }\n}\n\nclass Main {\n    static int handler() {\n        Service s = new Service();\n        return s.run();\n    }\n}\n",
+    "method:svc.java:main.handler",
+    "method:svc.java:service.service",
+    "class:svc.java:service",
+    "class:svc.java:repo",
+  ],
+] as const;
+const CTOR_BASE = tempDir("sg-impact-ctor-");
+const GRAMMARS = available("python") && available("java");
+
 const reached = (result: ImpactResult) => result.reached.map((r) => [r.entity.id, r.distance, r.via.id]);
 const ids = (result: ImpactResult) => result.reached.map((r) => r.entity.id);
 
@@ -40,6 +64,24 @@ function suite(spec: StoreSpec): void {
     await g.insert.facts(FACTS);
     return g;
   };
+
+  it.runIf(GRAMMARS)("walks from a constructed class into its constructor", async () => {
+    const walked = (result: ImpactResult) => result.reached.map((r) => [r.entity.id, r.distance, r.via.type]);
+    for (const [path, language, text, handler, ctor, service, repo] of CONSTRUCTED) {
+      const dir = mkdtempSync(join(CTOR_BASE, language));
+      writeFileSync(join(dir, path), text);
+      const g = open();
+      await g.code.index(dir, { languages: [language] });
+      const callees = walked(await g.code.impact(handler, { direction: "out" }));
+      expect(callees).toContainEqual([ctor, 2, "CONTAINS"]);
+      expect(callees).toContainEqual([repo, 3, "CONSTRUCTS"]);
+      expect(walked(await g.code.impact(ctor))).toEqual([
+        [service, 1, "CONTAINS"],
+        [handler, 2, "CONSTRUCTS"],
+      ]);
+      expect((await g.code.impact(ctor, { types: ["CALLS"] })).reached).toEqual([]);
+    }
+  });
 
   it("follows calls past four hops both ways", async () => {
     const g = await graph();

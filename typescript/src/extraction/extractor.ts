@@ -254,7 +254,6 @@ function admitted(warnings: InsertWarning[], kind: string, check: () => void, rt
 export function lenientTime(value: string | null | undefined): Date | null {
   const text = pyStrip(value ?? "");
   if (!text) return null;
-  if (/^\d{4}$/.test(text)) return Number(text) >= 1 ? parseIso(`${text}-01-01`) : null;
   try {
     const parsed = parseIso(text);
     toIso(parsed);

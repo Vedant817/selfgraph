@@ -5,6 +5,7 @@ import { ExtractionError, errorMessage, SelfGraphError, ValidationError } from "
 import { NERExtractor } from "./extraction/basic.js";
 import { LLMExtractor } from "./extraction/extractor.js";
 import * as ids from "./ids.js";
+import { log } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { now } from "./internal/time.js";
 import { insertAttributes, syncAttributes, traced } from "./internal/tracing.js";
@@ -318,6 +319,9 @@ export class Insert {
       contradiction: judged ? "llm" : conflicts,
     };
     return this.graph.write(async (tx, ns) => {
+      if (source.replace_source && source.source_id !== null) {
+        await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
+      }
       const missing: string[] | undefined = placeholders ? [] : undefined;
       const canonical = await ops.validateFacts(tx, ns, facts, (o) => canonicalizeTypes(o, activeSchema), missing);
       const stamped = {
@@ -443,6 +447,9 @@ export class Insert {
         );
       }
 
+      const stated = new Set([...preferences.map((p) => p.id), ...decisions.map((d) => d.id)]);
+      if (baseEvidence.length) await ops.recordEvidence(tx, ns, stated, baseEvidence, createdAt);
+
       const merges =
         resolution === null
           ? []
@@ -458,14 +465,14 @@ export class Insert {
               ns,
               source.source_id,
               sourceVersion,
-              [...prior].filter((id) => !produced.has(id)),
+              [...prior].filter((id) => !produced.has(id) && !stated.has(id)),
               at,
               createdAt,
               source.restated,
             );
         found.push(...notes);
         if (conflicts === "supersede" && caps.size)
-          relations = await ops.restoreStated(tx, ns, retired, relations, caps, createdAt);
+          relations = await ops.restoreStated(tx, ns, source.source_id, retired, relations, caps, createdAt);
         const sorted = (keep: (id: string) => boolean) => [...produced].filter(keep).sort(comparePy);
         diff = { kept: sorted((id) => prior.has(id)), added: sorted((id) => !prior.has(id)), retired };
       }
@@ -705,21 +712,24 @@ export class Insert {
         throw new ValidationError(`sources[${pyRepr(sourceId)}] must be text without NUL characters`);
       }
     }
+    const active = asSchema(textOptions.schema);
     const extractor = this.extractorFor(
       asInput(ExtractionInstructions, textOptions.instructions, "instructions"),
       asInput(ExtractionPrompts, textOptions.prompts, "prompts"),
-      asSchema(textOptions.schema),
+      active,
       null,
       chunking,
     );
     const settings = fingerprint(extractor, this.tierOf(extractor), chunking);
     const synced: SyncedSource[] = [];
     const warnings: InsertWarning[] = [];
-    for (const sourceId of Object.keys(sources).sort(comparePy)) {
-      const text = sources[sourceId];
-      if (text == null) continue;
+    const given = Object.keys(sources)
+      .filter((sourceId) => sources[sourceId] != null)
+      .sort(comparePy);
+    for (const [index, sourceId] of given.entries()) {
+      const text = sources[sourceId]!;
       if (!pyStrip(text)) {
-        await this.removeSynced(sourceId, synced, warnings);
+        await this.removeSynced(sourceId, synced, warnings, active, textOptions.contradiction);
         continue;
       }
       const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
@@ -738,6 +748,7 @@ export class Insert {
         });
         continue;
       }
+      log(`syncing ${sourceId} (${index + 1}/${given.length})`, "info");
       let result: InsertResult;
       try {
         result = await this.tracedText(text, { ...textOptions, source_id: sourceId, replace_source: true }, same);
@@ -762,7 +773,9 @@ export class Insert {
     }
     if (removeMissing && !synced.some((s) => s.status === "failed")) {
       for (const sourceId of await this.graph.read((store, ns) => ops.sourceIds(store, ns, key))) {
-        if (!Object.hasOwn(sources, sourceId)) await this.removeSynced(sourceId, synced, warnings);
+        if (!Object.hasOwn(sources, sourceId)) {
+          await this.removeSynced(sourceId, synced, warnings, active, textOptions.contradiction);
+        }
       }
     }
     return { sources: synced.sort((a, b) => comparePy(a.source_id, b.source_id)), warnings };
@@ -774,10 +787,20 @@ export class Insert {
    * @param sourceId (string): the source id.
    * @param synced (SyncedSource[]): the sync's statuses, appended to.
    * @param warnings (InsertWarning[]): the sync's warnings, appended to.
+   * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
+   * @param contradiction (ContradictionMode | null | undefined): the per-call contradiction mode, or null for the graph's.
    */
-  private async removeSynced(sourceId: string, synced: SyncedSource[], warnings: InsertWarning[]): Promise<void> {
+  private async removeSynced(
+    sourceId: string,
+    synced: SyncedSource[],
+    warnings: InsertWarning[],
+    schema: ParsedSchema | null,
+    contradiction: ContradictionMode | null | undefined,
+  ): Promise<void> {
     const at = now();
-    const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at));
+    const { contradiction: mode, caps } = this.graph.contradictionFor(contradiction, schema ?? this.graph.schema);
+    const settle = mode === "supersede" ? caps : null;
+    const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, sourceId, at, at, settle));
     if (removed === null) return;
     const [retired, notes] = removed;
     const sourceDiff = { kept: [], added: [], retired };

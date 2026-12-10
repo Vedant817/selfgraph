@@ -85,6 +85,86 @@ function suite(spec: StoreSpec): void {
     expect((await g.retrieve(null, { entity_ids: ["person:ann"], known_at: before })).context).not.toContain("Globex");
   });
 
+  it("collects a decision without steps from its actor, outcome, or alternative", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Jane" },
+        { type: "Tool", name: "Postgres" },
+        { type: "Tool", name: "MySQL" },
+        { type: "Tool", name: "Redis" },
+      ],
+    });
+    await g.relations.create("person:jane", "USES", "tool:postgres");
+    const before = await instant();
+    await g.decisions.create("Pick the database", {
+      actor_entity: "person:jane",
+      outcome_entity: "tool:postgres",
+      alternative_entities: ["tool:mysql"],
+      rationale: "best temporal support",
+    });
+    const line =
+      "GRAPH | Decision: Pick the database; outcome Postgres; alternatives MySQL; rationale best temporal support";
+    expect((await g.retrieve("Jane")).context.split("\n")).toContain(line);
+    for (const eid of ["person:jane", "tool:postgres", "tool:mysql"]) {
+      const result = await g.retrieve(null, { entity_ids: [eid], depth: 0 });
+      expect(result.subgraph.decisions.map((d) => d.title)).toEqual(["Pick the database"]);
+      expect(result.context.split("\n")).toContain(line);
+    }
+    expect((await g.retrieve(null, { entity_ids: ["tool:redis"], depth: 0 })).subgraph.decisions).toEqual([]);
+    const early = await g.retrieve(null, { entity_ids: ["person:jane"], as_of: before });
+    expect(early.subgraph.decisions).toEqual([]);
+    const late = await g.retrieve(null, { entity_ids: ["person:jane"], as_of: await instant() });
+    expect(late.subgraph.decisions.map((d) => d.title)).toEqual(["Pick the database"]);
+  });
+
+  it("orders decisions by their nearest entity and caps those reached through entities", async () => {
+    const g = open();
+    const topics = Array.from({ length: 20 }, (_, i) => ({ type: "Topic", name: `T${i}` }));
+    await g.insert.facts({
+      entities: [{ type: "Tool", name: "Postgres" }, { type: "Person", name: "Jane" }, ...topics],
+    });
+    await g.relations.create("tool:postgres", "USED_BY", "person:jane");
+    await g.decisions.create("Choose Postgres over MySQL", { outcome_entity: "tool:postgres" });
+    for (let i = 0; i < 20; i++) {
+      await g.decisions.create(`Unrelated choice ${i}`, { actor_entity: "person:jane", outcome_entity: `topic:t${i}` });
+    }
+    const result = await g.retrieve("Postgres", { budget_tokens: 60 });
+    expect(result.subgraph.decisions[0].title).toBe("Choose Postgres over MySQL");
+    expect(result.context.split("\n")).toContain("GRAPH | Decision: Choose Postgres over MySQL; outcome Postgres");
+    const capped = await g.retrieve("Postgres", { max_nodes: 2 });
+    expect(capped.subgraph.decisions[0].title).toBe("Choose Postgres over MySQL");
+    expect(capped.subgraph.decisions).toHaveLength(2);
+  });
+
+  it("caps decisions after the as_of visibility check", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { type: "Tool", name: "Postgres" },
+        { type: "Person", name: "Jane" },
+        { type: "Topic", name: "X" },
+      ],
+    });
+    await g.relations.create("tool:postgres", "USED_BY", "person:jane");
+    const cut = await instant();
+    await g.insert.facts({ entities: [{ type: "Tool", name: "Late" }] });
+    for (let i = 0; i < 3; i++) {
+      await g.decisions.create(`Near ${i}`, {
+        outcome_entity: "tool:postgres",
+        alternative_entities: ["tool:late"],
+        event_time: cut,
+      });
+    }
+    for (let i = 0; i < 2; i++) {
+      await g.decisions.create(`Far ${i}`, { actor_entity: "person:jane", outcome_entity: "topic:x", event_time: cut });
+    }
+    for (const max_nodes of [2, 50]) {
+      const result = await g.retrieve("Postgres", { as_of: cut, max_nodes });
+      expect(result.subgraph.decisions.map((d) => d.title).sort()).toEqual(["Far 0", "Far 1"]);
+    }
+  });
+
   it("takes a query or entity_ids and rejects a missing id", async () => {
     const g = await graph();
     for (const [call, message] of [

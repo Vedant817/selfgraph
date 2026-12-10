@@ -26,6 +26,7 @@ _COMMON = (
     | frozenset({"these", "this", "those", "yes"})
 )
 _BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records"
+_NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve"
 
 
 class _CitationRecord(TypedDict):
@@ -46,8 +47,8 @@ def _evidence_texts(evidence: object) -> dict[int, str]:
     """
     if isinstance(evidence, RetrievalResult | Mapping):
         evidence = evidence.evidence if isinstance(evidence, RetrievalResult) else evidence.get("evidence")
-    if evidence is None:
-        evidence = []
+    if evidence is None or (isinstance(evidence, list | tuple) and not evidence):
+        raise ValidationError(_NO_EVIDENCE, field="evidence")
     if not isinstance(evidence, list | tuple):
         raise ValidationError(_BAD_EVIDENCE, field="evidence")
     texts: dict[int, str] = {}
@@ -97,7 +98,7 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
 
     Returns:
         ok (False for an answer with no words), the cited numbers not in the evidence, the sentences with no
-        citation, and the cited sentences with numbers or names that none of their cited records hold.
+        citation, and the sentences citing a known record with numbers or names that none of their cited records hold.
     """
     if not isinstance(answer, str):
         raise ValidationError(f"answer must be a string, got {type_name(answer)}", field="answer")
@@ -114,6 +115,8 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
         answered = True
         if not cited:
             uncited.append(sentence)
+            continue
+        if all(n not in texts for n in cited):
             continue
         held = {stem(word) for n in cited if n in texts for word in _word_runs(_fold(texts[n]))}
         missing = [term for term in _terms(sentence) if stem(_fold(term)) not in held]

@@ -30,7 +30,7 @@ from ._serde import (
     from_iso,
     preference_edge_type,
 )
-from ._unicode import WORD_CLASS, casefold
+from ._unicode import WORD_CLASS, LazyPattern, casefold
 from .errors import NotFoundError, ValidationError
 from .extraction.chunking import count_tokens
 from .ids import _word_runs, content_hash, embedding_key, normalize_rel_type, normalize_text, profile_id
@@ -149,16 +149,16 @@ _FILLER = frozenset(
         "your",
     }
 )
-_IRREGULAR = re.compile(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLASS}])")
-_CLITIC = re.compile(
-    rf"(?<=[{WORD_CLASS}])n['’ʼ]t(?![{WORD_CLASS}])|(?<=[{WORD_CLASS}])['’ʼ](?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
+_IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLASS}])")
+_CLITIC = LazyPattern(
+    rf"n(?<=[{WORD_CLASS}]n)['’ʼ]t(?![{WORD_CLASS}])|['’ʼ](?<=[{WORD_CLASS}]['’ʼ])(?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
 _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
     "\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
 )
-_CJK_PART = re.compile(f"([{_CJK}]+)|[^{_CJK}]+")
+_CJK_PART = LazyPattern(f"([{_CJK}]+)|[^{_CJK}]+")
 _YEAR = re.compile("[12][0-9]{3}")
 _ORDINAL = re.compile("[0-9]{1,2}(?:st|nd|rd|th)")
 _SHORT = re.compile("[0-9]{1,2}")
@@ -174,6 +174,7 @@ _MAX_POOL = 5000
 _SEED_PAGE = 5000
 _SEED_DOC_UNITS = 1 << 20
 _SEED_ENTRY_UNITS = 256
+_SEED_INDEX_MAX = 200_000
 _NEIGHBOR_PARTS = 8
 _MAX_PASSAGES = 6
 _PASSAGE_BUDGET_PERCENT = 60
@@ -189,6 +190,8 @@ _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
 _EMBED_CACHE = 50_000
+_PASSAGE_CACHE = 20_000
+_passage_docs: dict[str, tuple[int, dict[str, int]]] = {}
 _RRF_K = 60
 _CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
 KINDS = ("entity", "passage")
@@ -277,6 +280,8 @@ def _grams(run: str) -> list[str]:
     @param run (str): one content run.
     @return (list[str]): the run's tokens, in order.
     """
+    if run.isascii():
+        return [run]
     out: list[str] = []
     for m in _CJK_PART.finditer(run):
         part = m[0]
@@ -484,12 +489,27 @@ def _corpus_stats(
         frequency.
     """
     terms = _stems(query)
+    return _count_stats(terms, ((len(doc), _term_counts(terms, doc)) for doc in docs), stats)
+
+
+def _count_stats(
+    terms: set[str], docs: Iterable[tuple[int, dict[str, int]]], stats: tuple[int, int, dict[str, int]] | None = None
+) -> tuple[int, int, dict[str, int]]:
+    """Accumulate corpus statistics like _corpus_stats from documents already counted by stem.
+
+    @param terms (set[str]): the query stems.
+    @param docs (Iterable[tuple[int, dict[str, int]]]): each document's token count and stem counts.
+    @param stats (tuple[int, int, dict[str, int]] | None): the statistics so far, or None to start.
+    @return (tuple[int, int, dict[str, int]]): the document count, total length, and each query stem's document
+        frequency.
+    """
     n, total, df = stats or (0, 0, dict.fromkeys(terms, 0))
-    for doc in docs:
+    for length, counts in docs:
         n += 1
-        total += len(doc)
-        for token in _term_counts(terms, doc):
-            df[token] += 1
+        total += length
+        for token in terms:
+            if token in counts:
+                df[token] += 1
     return n, total, df
 
 
@@ -534,11 +554,47 @@ def _bm25(terms: set[str], idf: dict[str, float], doc: list[str], avgdl: float) 
     @param avgdl (float): the corpus's average document length.
     @return (float): the score.
     """
-    norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * len(doc) / avgdl)
+    return _bm25_counts(terms, idf, (len(doc), _term_counts(terms, doc)), avgdl)
+
+
+def _bm25_counts(terms: set[str], idf: dict[str, float], doc: tuple[int, dict[str, int]], avgdl: float) -> float:
+    """Score one document by Okapi BM25 like _bm25, from its token count and stem counts in first-occurrence order.
+
+    @param terms (set[str]): the query stems.
+    @param idf (dict[str, float]): each query stem's weight, from _weights.
+    @param doc (tuple[int, dict[str, int]]): the document's token count and stem counts.
+    @param avgdl (float): the corpus's average document length.
+    @return (float): the score.
+    """
+    length, counts = doc
+    norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * length / avgdl)
     score = 0.0
-    for t, f in _term_counts(terms, doc).items():
-        score += idf[t] * f * (_BM25_K1 + 1) / (f + norm)
+    for t, f in counts.items():
+        if t in terms:
+            score += idf[t] * f * (_BM25_K1 + 1) / (f + norm)
     return round(score, _SCORE_DIGITS)
+
+
+def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int]]:
+    """Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+
+    @param section (str): the chunk's section, or "".
+    @param text (str): the chunk's stripped text.
+    @return (tuple[int, dict[str, int]]): the chunk's token count and stem counts in first-occurrence order.
+    """
+    identity = f"{section}\n{text}"
+    key = content_hash(identity.encode())
+    doc = _passage_docs.get(key)
+    if doc is None:
+        tokens = _token_list(_code_words(identity))
+        counts: dict[str, int] = {}
+        for token in map(stem, tokens):
+            counts[token] = counts.get(token, 0) + 1
+        doc = len(tokens), counts
+        if len(_passage_docs) >= _PASSAGE_CACHE:
+            _passage_docs.clear()
+        _passage_docs[key] = doc
+    return doc
 
 
 def _seed_scores(
@@ -633,6 +689,10 @@ async def _scan_seeds(
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
+    entries = None if as_of is not None else await _seed_index(graph, ns)
+    if entries is not None:
+        found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), None)
+        return [(e.model_copy(deep=True), s) for e, s in heapq.nsmallest(k, found, key=_seed_rank)]
     stats = None
     kept: tuple[list[tuple[Entity, tuple[str, list[str]]]], int] | None = ([], 0)
     first: list[Entity] = []
@@ -666,6 +726,77 @@ async def _scan_seeds(
         found = await _live(graph, ns, _seed_scores(page, query_tokens, exact, stats, docs), as_of)
         best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
     return best
+
+
+async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int, dict[str, int], str]] | None:
+    """Read every entity's seeding document once, kept on the graph until the namespace's write token changes.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @return (list | None): each entity with its folded text, token count, stem counts in first-occurrence order, and
+        folded name, in id order, or None for a store that reads seed candidates, a namespace no write
+        token covers, or one over _SEED_INDEX_MAX.
+    """
+    if getattr(graph.store, "seed_candidates", None) is not None:
+        return None
+    token = await _ops.write_generation(graph.store, ns)
+    if token is None:
+        return None
+    held = graph._seed_index.get(ns)
+    if held is not None and held[0] == token:
+        return held[1]
+    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = []
+    async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE):
+        for entity in map(decode_entity, rows):
+            folded, tokens = _entity_doc(entity)
+            counts: dict[str, int] = {}
+            for word in map(stem, tokens):
+                counts[word] = counts.get(word, 0) + 1
+            entries.append((entity, folded, len(tokens), counts, _plain(entity.name)))
+        if len(entries) > _SEED_INDEX_MAX:
+            entries = None
+            break
+    graph._seed_index[ns] = (token, entries)
+    return entries
+
+
+def _index_scores(
+    entries: list[tuple[Entity, str, int, dict[str, int], str]],
+    query_tokens: set[str],
+    exact: set[str],
+    keep: Callable[[Entity], bool] | None,
+) -> list[tuple[Entity, float]]:
+    """Score the indexed entities as _seed_scores does over the corpus of those keep accepts.
+
+    @param entries (list): the namespace's seeding documents, from _seed_index.
+    @param query_tokens (set[str]): the content tokens from the query.
+    @param exact (set[str]): short query tokens that seed an entity whose whole name equals one.
+    @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
+    @return (list[tuple[Entity, float]]): the entities with a positive score, with it.
+    """
+    terms = _stems(query_tokens)
+    n, total, df = 0, 0, dict.fromkeys(terms, 0)
+    hits = []
+    for entry in entries:
+        entity, folded, length, counts, name = entry
+        if keep is not None and not keep(entity):
+            continue
+        n += 1
+        total += length
+        held = [t for t in terms if t in counts]
+        for t in held:
+            df[t] += 1
+        if held or (exact and name in exact) or _grep_score(query_tokens, folded):
+            hits.append(entry)
+    idf, avgdl = _weights((n, total, df))
+    scored = []
+    for entity, folded, length, counts, name in hits:
+        tf = {t: f for t, f in counts.items() if t in terms}
+        bm25 = _bm25_counts(terms, idf, (length, tf), avgdl) if terms else 0.0
+        score = bm25 + _GREP_WEIGHT * (_grep_score(query_tokens, folded) + (bool(exact) and name in exact))
+        if score > 0:
+            scored.append((entity, score / _score_log(math.e + entity.source_count)))
+    return scored
 
 
 async def _live(
@@ -1091,24 +1222,50 @@ def _ppr_rank(
     return {n: i for i, n in enumerate(sorted(nodes, key=lambda n: (-mass[n], n)))}
 
 
-async def _collect_decisions(graph: SelfGraph, ns: str, relation_ids: set[str], as_of: AsOf | None = None):
-    """Return decision traces that reference any of the given relations.
+def _decision_refs(d: DecisionTrace) -> list[str]:
+    """Return the entity ids a decision names: actor, outcome, alternatives, and step endpoints.
+
+    @param d (DecisionTrace): the decision trace.
+    @return (list[str]): the named entity ids.
+    """
+    steps = (eid for step in d.steps for eid in (step.from_entity, step.to_entity))
+    return [r for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities, *steps) if r]
+
+
+async def _collect_decisions(
+    graph: SelfGraph,
+    ns: str,
+    relation_ids: set[str],
+    dist: dict[str, int],
+    as_of: AsOf | None = None,
+) -> tuple[list[DecisionTrace], set[str]]:
+    """Return decision traces that use a collected relation as a step or name a reached entity, nearest first.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to search.
     @param relation_ids (set[str]): the relation ids collected during traversal.
+    @param dist (dict[str, int]): each reached entity's closeness rank, matched as actor, outcome, or alternative.
     @param as_of (AsOf | None): keep only traces effective by its valid time and written by its known time.
-    @return (list[DecisionTrace]): the matching decision traces.
+    @return (tuple[list[DecisionTrace], set[str]]): the matching traces, by nearest named entity then id, and the
+        ids of those reached through a step.
     """
-    if not relation_ids:
-        return []
-    tids = sorted(await _ops._traces_touching_relations(graph.store, ns, sorted(relation_ids)))
-    traces = await _ops.get_traces(graph.store, ns, tids)
-    return [
+    if not relation_ids and not dist:
+        return [], set()
+    stepped, named = await asyncio.gather(
+        _ops._traces_touching_relations(graph.store, ns, sorted(relation_ids)),
+        _ops._traces_naming_entities(graph.store, ns, sorted(dist)),
+    )
+    far = len(dist) + 1
+    traces = sorted(
+        await _ops.get_traces(graph.store, ns, sorted(set(stepped) | named)),
+        key=lambda t: (min((dist.get(r, far) for r in _decision_refs(t)), default=far), t.id),
+    )
+    visible = [
         t
         for t in traces
         if as_of is None or (_ops.effective_time(t) <= as_of.valid and _ops._known_by(t.created_at, as_of.known))
     ]
+    return visible, set(stepped)
 
 
 def _quotable(version: dict | None, as_of: AsOf | None) -> bool:
@@ -1183,7 +1340,7 @@ async def _collect_passages(
     """
     far = len(dist) + 1
     terms = _stems(query_tokens)
-    ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if e.source_count]
+    ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if not e.placeholder]
     ordinal = {e.id: i for i, e in enumerate(ordered)}
     rank = [dist.get(e.id, far) for e in ordered]
     usable: dict[str, bool] = {}
@@ -1224,16 +1381,16 @@ async def _collect_passages(
                 passage = _quoted(section, text)
                 digest = content_hash(passage.encode())
                 if digest not in seen_texts:
-                    docs.append(_token_list(_code_words(f"{section}\n{text}")))
+                    docs.append(_passage_doc(section, text))
                     seen_texts.add(digest)
-        stats = _corpus_stats(query_tokens, docs, stats)
+        stats = _count_stats(terms, docs, stats)
     idf, avgdl = _weights(stats or (0, 0, {}))
     seen_texts.clear()
     best: dict[str, tuple[float, int, str]] = {}
     for batch in _ops._batches(list(sv_dist)):
         for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
             for section, text, cid in texts:
-                score = _bm25(terms, idf, _token_list(_code_words(f"{section}\n{text}")), avgdl)
+                score = _bm25_counts(terms, idf, _passage_doc(section, text), avgdl)
                 passage = _quoted(section, text)
                 key = (-score, sv_dist[sv], cid)
                 if score > 0 and (passage not in best or key < best[passage]):
@@ -1613,9 +1770,9 @@ async def retrieve(
         dist = {n: rank for n, rank in ranks.items() if rank < max_nodes}
         relations = _within(relations, dist)
 
-    _, decisions, preferences = await asyncio.gather(
+    _, (decisions, stepped), preferences = await asyncio.gather(
         _load(graph, ns, known, dist),
-        _collect_decisions(graph, ns, {r.id for r in relations}, as_of),
+        _collect_decisions(graph, ns, {r.id for r in relations}, dist, as_of),
         _collect_preferences(graph, ns, dist, valid),
     )
     entities = [known[eid] for eid in dist if eid in known]
@@ -1623,16 +1780,13 @@ async def retrieve(
         entities = await _ops.entities_as_of(graph.store, ns, entities, as_of)
 
     if as_of is not None and decisions:
-
-        def refs_of(d: DecisionTrace) -> list[str]:
-            steps = (eid for step in d.steps for eid in (step.from_entity, step.to_entity))
-            return [r for r in (d.actor_entity, d.outcome_entity, *d.alternative_entities, *steps) if r]
-
-        refs = {r for d in decisions for r in refs_of(d)}
+        refs = {r for d in decisions for r in _decision_refs(d)}
         await _load(graph, ns, known, sorted(refs))
         found = [known[eid] for eid in sorted(refs) if eid in known]
         visible = await _visible_at(graph, ns, found, as_of, valid)
-        decisions = [d for d in decisions if all(r in visible for r in refs_of(d))]
+        decisions = [d for d in decisions if all(r in visible for r in _decision_refs(d))]
+    capped = stepped.union([d.id for d in decisions if d.id not in stepped][:max_nodes])
+    decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
     passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of)
     if query is not None:
@@ -1683,7 +1837,7 @@ async def retrieve(
         len(passages),
     )
     reason = None
-    if not context:
+    if not records:
         if not seeds_scored:
             reason = await _empty_reason(graph.store, ns, "no_seeds_matched")
         else:
@@ -1702,15 +1856,14 @@ async def retrieve(
     )
 
 
-def _matched(tokens: set[str], folded: str, doc: list[str]) -> list[str]:
+def _matched(tokens: set[str], folded: str, stems: Collection[str]) -> list[str]:
     """List the query tokens a hit holds: by stem among its tokens, or as a substring as the grep boost counts.
 
     @param tokens (set[str]): the query tokens.
     @param folded (str): the hit's folded text, or "" to skip substrings.
-    @param doc (list[str]): the hit's tokens.
+    @param stems (Collection[str]): the stems of the hit's tokens.
     @return (list[str]): the matched tokens, sorted.
     """
-    stems = _stems(doc)
     return sorted(t for t in tokens if stem(t) in stems or _grep_score({t}, folded))
 
 
@@ -1727,24 +1880,24 @@ async def _passage_hits(
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
-    found: dict[str, tuple[str, SearchPassage, list[str]]] = {}
+    found: dict[str, tuple[str, SearchPassage, tuple[int, dict[str, int]]]] = {}
     seen_texts: set[str] = set()
     async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}
         docs = []
         for sv, chunks in (await _chunk_texts(graph, ns, list(versions))).items():
             for section, text, cid in chunks:
-                doc = _token_list(_code_words(f"{section}\n{text}"))
+                doc = _passage_doc(section, text)
                 identity = f"{section}\n{text}"
                 if identity not in seen_texts:
                     docs.append(doc)
                     seen_texts.add(identity)
-                if (text not in found or cid < found[text][0]) and not terms.isdisjoint(_stems(doc)):
+                if (text not in found or cid < found[text][0]) and not terms.isdisjoint(doc[1]):
                     passage = SearchPassage(
                         source_id=versions[sv]["source_id"], source_version=sv, section=section, text=text
                     )
                     found[text] = (cid, passage, doc)
-        stats = _corpus_stats(query_tokens, docs, stats)
+        stats = _count_stats(terms, docs, stats)
     if stats is None:
         return []
     idf, avgdl = _weights(stats)
@@ -1752,8 +1905,8 @@ async def _passage_hits(
         SearchHit(
             kind="passage",
             id=cid,
-            score=_bm25(terms, idf, doc, avgdl),
-            matched=_matched(query_tokens, "", doc),
+            score=_bm25_counts(terms, idf, doc, avgdl),
+            matched=_matched(query_tokens, "", doc[1]),
             passage=p,
         )
         for cid, p, doc in found.values()
@@ -1792,8 +1945,9 @@ async def search(
         keep = None if wanted is None else (lambda e: key(e.type) in wanted)
         scored, tier, tokens = await _seed(graph, ns, query, k, seeds, as_of, valid, keep, code=True)
         for e, score in scored:
+            folded, doc = _entity_doc(e)
             hits.append(
-                SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, *_entity_doc(e)), entity=e)
+                SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, folded, _stems(doc)), entity=e)
             )
     if "passage" in kinds:
         hits += await _passage_hits(graph, ns, _tokens(_code_words(query)), k, as_of)
@@ -1900,6 +2054,7 @@ async def _walk(
     types: frozenset[str] | None,
     limit: int,
     as_of: AsOf | None,
+    bridge: tuple[str, Callable[[Entity, Entity], bool]] | None = None,
 ) -> tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]:
     """Walk breadth first from one entity with one batched adjacency read per hop, keeping the nearest, then by id.
 
@@ -1910,6 +2065,8 @@ async def _walk(
     @param types (frozenset[str] | None): the relation types to follow, or None for every type.
     @param limit (int): the most entities to reach, not counting the start.
     @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @param bridge (tuple[str, Callable[[Entity, Entity], bool]] | None): a relation type also followed between an
+        owner and a member when the check on (owner, member) holds, or None for none.
     @return (tuple[list[Entity], dict[str, int], dict[str, Relation], dict[str, Relation], bool]): the start and the
         entities reached in order, each one's distance, every relation walked by id, the lowest id relation that
         first reached each entity, and whether limit cut the walk.
@@ -1930,6 +2087,22 @@ async def _walk(
             for rel, other, _ in _steps(adjacency[node], node, direction, types):
                 walked[rel.id] = rel
                 if other not in dist and (other not in first or rel.id < first[other].id):
+                    first[other] = rel
+        if bridge is not None:
+            kind, check = bridge
+            linked = [
+                (node, rel, other)
+                for node in level
+                for rel, other, _ in _steps(adjacency[node], node, direction, frozenset((kind,)))
+                if other not in dist
+            ]
+            await _load(graph, ns, known, [other for _, _, other in linked])
+            for node, rel, other in linked:
+                owner, member = (node, other) if direction == "out" else (other, node)
+                if other not in known or not check(known[owner], known[member]):
+                    continue
+                walked[rel.id] = rel
+                if other not in first or rel.id < first[other].id:
                     first[other] = rel
         room = limit - len(dist) + 1
         kept = await _first_stored(graph, ns, known, sorted(first), room + 1)
@@ -1992,6 +2165,7 @@ async def impact(
     max_depth: int | None,
     limit: int,
     as_of: AsOf | None = None,
+    bridge: tuple[str, Callable[[Entity, Entity], bool]] | None = None,
 ) -> ImpactResult:
     """Follow relations of the given types from one entity, one way, until nothing new is reached or max_depth.
 
@@ -2002,11 +2176,13 @@ async def impact(
     @param max_depth (int | None): the most hops, or None for no bound.
     @param limit (int): the most entities to return, not counting the start.
     @param as_of (AsOf | None): the valid time to read the graph at, and the time it knew it by, or None for now.
+    @param bridge (tuple[str, Callable[[Entity, Entity], bool]] | None): a relation type also followed between an
+        owner and a member when the check on (owner, member) holds, or None for none.
     @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached it,
         and whether limit cut the list; raises NotFoundError when the start does not exist.
     """
     start = await _endpoint(graph, graph.namespace, entity_id)
-    entities, dist, _, via, truncated = await _walk(graph, start, max_depth, direction, types, limit, as_of)
+    entities, dist, _, via, truncated = await _walk(graph, start, max_depth, direction, types, limit, as_of, bridge)
     return ImpactResult(
         start=entities[0],
         reached=[ImpactedEntity(entity=e, distance=dist[e.id], via=via[e.id]) for e in entities[1:]],

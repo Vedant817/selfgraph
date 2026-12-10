@@ -1,3 +1,5 @@
+import random
+
 import pytest
 
 import selfgraph
@@ -20,8 +22,9 @@ from selfgraph import (
     RelationType,
     Schema,
     TermMapping,
+    models,
 )
-from selfgraph.models import InputModel
+from selfgraph.models import InputModel, _nested_input, key_hint
 
 _PERSON = {"name": "Person"}
 _RELATION_TYPE = {"type": "KNOWS", "from": {"types": ["Person"], "max_count": 2}}
@@ -66,3 +69,59 @@ def test_input_model_accepts_its_default_dump(mode):
     for model_type, payload in _INPUTS.items():
         model = model_type.model_validate(payload)
         assert model_type.model_validate(model.model_dump(mode=mode)) == model, model_type.__name__
+
+
+def _reference_unknown_key(model, value, label, path=""):
+    if not isinstance(value, dict):
+        return None
+    fields = {field.alias or name: field for name, field in model.model_fields.items()}
+    fields.update(model.model_fields)
+    unknown = sorted(str(k) for k in value if k not in fields)
+    if unknown:
+        where = f"{label}.{path}" if path else label
+        field = f"{path}.{unknown[0]}" if path else unknown[0]
+        return (f"unknown key {unknown[0]!r} in {where}{key_hint(unknown[0], list(fields))}", field)
+    for key, field in fields.items():
+        nested, many = _nested_input(field.annotation)
+        if nested is None or key not in value:
+            continue
+        items = value[key] if many else [value[key]]
+        if many and not isinstance(items, list | tuple):
+            continue
+        for i, item in enumerate(items):
+            at = f"{path}.{key}" if path else key
+            found = _reference_unknown_key(nested, item, label, f"{at}[{i}]" if many else at)
+            if found:
+                return found
+    return None
+
+
+def _sprinkle(rng, value):
+    if isinstance(value, list):
+        return [_sprinkle(rng, item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out = {key: _sprinkle(rng, item) for key, item in value.items()}
+    if rng.random() < 0.3:
+        out[rng.choice(["nmae", "zz", "Type", "evidnce", "from_entity_"])] = 1
+    return out
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_unknown_key_check_matches_the_per_call_walk_and_reads_each_layout_once(seed, monkeypatch):
+    rng = random.Random(seed)
+    layouts = []
+    real = models._nested_input
+    monkeypatch.setattr(models, "_nested_input", lambda annotation: layouts.append(annotation) or real(annotation))
+    payloads = [(model, _sprinkle(rng, payload)) for model, payload in _INPUTS.items() for _ in range(20)]
+    payloads.append((Extraction, {"relations": [_sprinkle(rng, _RELATION) for _ in range(200)]}))
+    for _ in range(2):
+        for model_type, payload in payloads:
+            found = models._unknown_key(model_type, payload, "input")
+            assert (None if found is None else (str(found), found.field)) == _reference_unknown_key(
+                model_type, payload, "input"
+            )
+    seen = len(layouts)
+    for model_type, payload in payloads:
+        models._unknown_key(model_type, payload, "input")
+    assert len(layouts) == seen

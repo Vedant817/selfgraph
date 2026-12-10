@@ -42,9 +42,11 @@ export const HINTS = {
     "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to get a write past the guard.",
   remote_code_disabled:
     "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.",
+  profile_required:
+    "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`.",
   cypher_query_limit: "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
   cypher_run_limit:
-    "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
+    "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
   scan_too_large:
     "The duplicate scan would compare more same-type name and alias pairs than `max_comparisons` allows, so it did not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise `max_comparisons`: the scan time grows with the square of the largest type's size.",
   delete_limit:
@@ -98,6 +100,8 @@ export const HINTS = {
   write_conflict:
     "A concurrent write conflicted and the SDK's own retries ran out. Run the same call again: ids are deterministic and inserts are upserts, so a retry does not duplicate anything.",
   store_busy: "The server timed out or was too busy to take the query. Run the same call again after a moment.",
+  connection_lost:
+    "The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an idle connection or the server restarts. Run the same call again; it opens a new connection.",
   internal_error:
     "An unexpected error reached the CLI or MCP boundary and was not mapped to a specific code. The message keeps the original error with any credentials masked. Report it with the message if it persists.",
 } as const;
@@ -138,7 +142,7 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   certified_deleted:
     "A delete removed a certified relation. Ask the user whether the fact still holds, and create and certify it again if it does.",
   fact_retired_by_source:
-    "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the source changed on purpose.",
+    "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked reversed for a decision. Nothing to fix if the source changed on purpose.",
   placeholder_created:
     "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
   rows_folded:
@@ -355,8 +359,10 @@ export const RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by em
 export const STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph";
 export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set SELFGRAPH_AUTH)";
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
+export const STORE_SQLITE_HINT = 'pass store: "sqlite" (or SELFGRAPH_STORE=sqlite)';
 export const OTHER_ENGINE_HINT = 'pass store: "neo4j" (or store: "memgraph")';
 export const DECAY_HINT = "run maintenance.decay({ dry_run: false }) first";
+export const RETYPE_HINT = "use entities.retype to change its type";
 export const KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)";
 
 /**
@@ -419,12 +425,17 @@ const SURFACE_HINTS: ReadonlyArray<readonly [string, string]> = [
   [EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"],
   [TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"],
   [STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"],
+  [STORE_SQLITE_HINT, "pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
   [OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"],
   [DECAY_HINT, "run maintenance decay --apply first"],
   [KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"],
-  ...["uri", "llm_provider", "llm_model"].map(
+  ...["uri", "llm_provider", "llm_model", "llm_api_key_env"].map(
     (key) => [settingHint(key), `--${key.replaceAll("_", "-")} (or SELFGRAPH_${key.toUpperCase()})`] as const,
   ),
+];
+const MCP_HINTS: ReadonlyArray<readonly [string, string]> = [
+  [DECAY_HINT, "call maintenance_decay with dry_run false first"],
+  [RETYPE_HINT, "call retype_entity to change its type"],
 ];
 const DRIVER_BOILERPLATE =
   /(?:Connection Failed\. )?Please ensure that your database is listening on the correct host and port[^.]*\. Note that the default encryption setting has changed in Neo4j 4\.0\.(?: See the docs for more information\.)?\s*/g;
@@ -433,10 +444,12 @@ const DRIVER_BOILERPLATE =
  * Reword a library message for the CLI and MCP server, which take the LLM from flags or the environment.
  *
  * @param message (string): the library message.
+ * @param mcp (boolean): word the SDK calls that have an MCP tool as that tool, for the MCP server.
  * @return (string): the message with the library setting hints (llm, auth, store, uri, llm_model, and the like) replaced by the flag hints.
  */
-export function surfaceHint(message: string): string {
-  return SURFACE_HINTS.reduce((text, [library, surface]) => text.replaceAll(library, surface), message);
+export function surfaceHint(message: string, mcp = false): string {
+  const hints = mcp ? [...MCP_HINTS, ...SURFACE_HINTS] : SURFACE_HINTS;
+  return hints.reduce((text, [library, surface]) => text.replaceAll(library, surface), message);
 }
 
 /**
@@ -627,6 +640,15 @@ const CONNECT_CODES: Readonly<Record<string, string>> = {
 };
 
 const CAUSED_BY = /Caused by: \w+ (E[A-Z_]+)\b/;
+const LOST_MARKERS = [
+  "defunct connection",
+  "closed by server",
+  "connection reset",
+  "socket closed unexpectedly",
+  "broken pipe",
+];
+const CONNECT_MARKERS = ["couldn't connect", "failed to connect", "failed to establish", "connecting to"];
+const DROPPED_MARKERS = ["read econnreset", "write econnreset", "write epipe"];
 
 type ErrorLinks = {
   code?: unknown;
@@ -685,6 +707,18 @@ export function connectionFailure(exc: unknown): string {
 export function connectionReason(exc: unknown): string {
   const code = connectError(exc)?.code ?? CAUSED_BY.exec(errorMessage(exc))?.[1];
   return CONNECT_CODES[code as string] ?? errorReason(exc);
+}
+
+/**
+ * Report whether a driver error says an open connection dropped, rather than that a connection could not be made.
+ *
+ * @param exc (unknown): the driver error.
+ * @return (boolean): true when the server or the network closed a connection that was already open.
+ */
+export function connectionLost(exc: unknown): boolean {
+  const lowered = errorMessage(exc).toLowerCase();
+  if (DROPPED_MARKERS.some((k) => lowered.includes(k))) return true;
+  return LOST_MARKERS.some((k) => lowered.includes(k)) && !CONNECT_MARKERS.some((k) => lowered.includes(k));
 }
 
 /**

@@ -20,6 +20,7 @@ const TOOLS_MESSAGE = "tools must be one of core, write, admin, all, got";
 const PIN_MESSAGE = "pin_namespace must be true or false (1, true, yes, on, 0, false, no, off), got";
 const CORE = [
   "check_answerable",
+  "check_citations",
   "check_readiness",
   "find_entities",
   "find_path",
@@ -302,9 +303,43 @@ describe("MCP tool profiles", () => {
     try {
       expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(CORE);
       const res = await client.callTool({ name: "upsert_facts", arguments: {} });
-      expect(res.structuredContent).toMatchObject({ error: "unknown tool 'upsert_facts'", code: "invalid_argument" });
+      expect(res.structuredContent).toMatchObject({
+        error: "unknown tool 'upsert_facts'; call insert_facts, which does the same",
+        code: "invalid_argument",
+      });
     } finally {
       await client.close();
+    }
+  });
+
+  it("names only served tools in descriptions and names the profile for an unknown tool", async () => {
+    const every = TOOLS.map((t) => t.name);
+    for (const profile of ["core", "write", "admin", "all"]) {
+      const served = servedTools(false, profile);
+      const names = new Set(served.map((t) => t.name));
+      const named = served.flatMap((t) => every.filter((w) => !names.has(w) && t.description.includes(w)));
+      expect(named).toEqual([]);
+    }
+    for (const [tools, name, profile] of [
+      ["core", "get_entity", "write"],
+      ["write", "run_cypher", "admin"],
+      ["admin", "upsert_text", null],
+    ] as const) {
+      const client = await connect(null, tools);
+      try {
+        const res = await client.callTool({ name, arguments: {} });
+        expect(res.structuredContent).toMatchObject(
+          profile
+            ? {
+                error: `unknown tool '${name}'; the ${profile} profile serves it: pass --tools ${profile} (or SELFGRAPH_TOOLS=${profile})`,
+                code: "invalid_argument",
+                field: "tools",
+              }
+            : { error: "unknown tool 'upsert_text'; call insert_text, which does the same" },
+        );
+      } finally {
+        await client.close();
+      }
     }
   });
 

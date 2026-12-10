@@ -5,7 +5,7 @@ import os
 import stat
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,6 +19,7 @@ from ..models import (
     CodeIndexResult,
     CodeLimits,
     CodeSkip,
+    CodeTotals,
     Extraction,
     ImpactResult,
     InsertWarning,
@@ -30,7 +31,7 @@ from ..retrieval import followed
 from ..retrieval import impact as _impact
 from ._facts import assign_ids, file_facts
 from ._files import check_limits, check_roots, walk
-from ._languages import LANGUAGES, language_for
+from ._languages import LANGUAGES, constructs, language_for
 from ._model import FileModel, ProjectModel, ResolvedEdge, SourceFile
 from ._parse import available, parse_file
 from ._remote import prepared_roots
@@ -45,6 +46,42 @@ PARSE_WORKERS = max(1, min(4, os.cpu_count() or 1))
 IMPACT_TYPES = ("CALLS", "CONSTRUCTS")
 _CONFIG_BYTES = 262_144
 _KEPT_SKIPS = frozenset({"not_selected", "no_grammar", "grammar_missing"})
+
+
+def _retired(path: str, warnings: list[InsertWarning], retired: int, reason: str) -> list[InsertWarning]:
+    """Replace a file's per-relation fact_retired_by_source warnings with one that counts them.
+
+    @param path (str): the file's source id.
+    @param warnings (list[InsertWarning]): the warnings of the file's write or removal.
+    @param retired (int): how many relations the file retired.
+    @param reason (str): why, after the source id, such as "no longer states them".
+    @return (list[InsertWarning]): the other warnings, then the count, if any relation was retired.
+    """
+    kept = [w for w in warnings if w.code != "fact_retired_by_source"]
+    if retired:
+        noun = "1 relation was" if retired == 1 else f"{retired} relations were"
+        message = f"{noun} retired: source {path} {reason}; its source_diff.retired lists them"
+        kept.append(InsertWarning(code="fact_retired_by_source", message=message, source_id=path))
+    return kept
+
+
+def _totals(files: list[CodeFile], skipped: list[CodeSkip]) -> CodeTotals:
+    """Count a code index run: files by status, skipped files, stated entities and relations, and retirements.
+
+    @param files (list[CodeFile]): each file's status.
+    @param skipped (list[CodeSkip]): the skipped files.
+    @return (CodeTotals): the totals.
+    """
+    statuses = dict.fromkeys(("added", "updated", "unchanged", "removed"), 0)
+    for entry in files:
+        statuses[entry.status] += 1
+    return CodeTotals(
+        files=statuses,
+        skipped=len(skipped),
+        entities=sum(f.entities for f in files),
+        relations=sum(f.relations for f in files),
+        retired=sum(len(f.source_diff.retired) for f in files if f.source_diff is not None),
+    )
 
 
 def _strings(name: str, value: Any) -> list[str] | None:
@@ -240,6 +277,7 @@ class Code:
             notices=sorted(notices, key=lambda n: (n.path, n.line or 0)),
             ignored=found.ignored,
             warnings=warnings,
+            totals=_totals(files, skipped),
         )
 
     async def impact(
@@ -250,8 +288,8 @@ class Code:
         types: list[str] | None = None,
         max_depth: int | None = None,
         limit: int = 500,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> ImpactResult:
         """Follow calls from a code entity transitively: what reaches it, or what it reaches, nearest first.
 
@@ -260,8 +298,8 @@ class Code:
         @param types (list[str] | None): the relation types to follow; None follows CALLS and CONSTRUCTS.
         @param max_depth (int | None): the most hops, or None to follow until nothing new is reached.
         @param limit (int): the most entities to return, nearest first, then by id.
-        @param as_of (datetime | str | None): walk the relations valid at this time, or None for the current ones.
-        @param known_at (datetime | str | None): walk only what the graph held at this time; alone, it also sets as_of.
+        @param as_of (date | str | None): walk the relations valid at this time, or None for the current ones.
+        @param known_at (date | str | None): walk only what the graph held at this time; alone, it also sets as_of.
         @return (ImpactResult): the start, each entity reached with its distance and the relation that first reached
             it, and whether limit cut the list; raises NotFoundError when the entity does not exist.
         """
@@ -280,7 +318,14 @@ class Code:
         at = _ops.parse_as_of(as_of, known_at)
         await self._c._ensure_ready()
         return await _impact(
-            self._c, entity_id, direction=direction, types=follow, max_depth=max_depth, limit=limit, as_of=at
+            self._c,
+            entity_id,
+            direction=direction,
+            types=follow,
+            max_depth=max_depth,
+            limit=limit,
+            as_of=at,
+            bridge=("CONTAINS", constructs) if "CONSTRUCTS" in follow else None,
         )
 
     async def _write(self, facts: list[tuple[FileModel, dict[str, Any]]]) -> tuple[list[CodeFile], list[InsertWarning]]:
@@ -335,7 +380,9 @@ class Code:
                     **counts,
                 )
             )
-            warnings.extend(w for w in result.warnings if w.code != "placeholder_created")
+            notes = [w for w in result.warnings if w.code != "placeholder_created"]
+            retired = len(result.source_diff.retired) if result.source_diff is not None else 0
+            warnings.extend(_retired(path, notes, retired, "no longer states them"))
         return files, warnings
 
     async def _remove(self, kept: set[str]) -> tuple[list[CodeFile], list[InsertWarning]]:
@@ -354,10 +401,13 @@ class Code:
             if not isinstance(path, str) or path in kept or "digest" not in entity.properties:
                 continue
             at = now()
-            removed = await self._c._in_tx(partial(_ops.remove_source, ns=ns, source_id=path, at=at, known=at))
+            removed = await self._c._in_tx(
+                partial(_ops.remove_source, ns=ns, source_id=path, at=at, known=at, caps=self._c._caps())
+            )
             if removed is None:
                 continue
             retired, notes = removed
             files.append(CodeFile(path=path, status="removed", source_diff=SourceDiff(retired=retired)))
-            warnings.extend(w.model_copy(update={"source_id": path}) for w in notes)
+            notes = [w.model_copy(update={"source_id": path}) for w in notes]
+            warnings.extend(_retired(path, notes, len(retired), "was removed"))
         return files, warnings

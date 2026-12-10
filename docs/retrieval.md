@@ -10,10 +10,10 @@ print(result.context)
 
 | Field | Holds |
 |-------|-------|
-| `reason` | `None` (`null` in TypeScript) when context is present; otherwise `empty_graph`, `no_seeds_matched`, or `no_visible_context`. |
+| `reason` | `None` (`null` in TypeScript) when any record reached the context, whatever the format; otherwise `empty_graph`, `no_seeds_matched`, or `no_visible_context`. |
 | `query`, `strategy` | The query and strategy used. |
 | `seeds` | The seed entities as `{id, score, entity}`, best first. |
-| `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. |
+| `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. A decision is collected when the walk keeps one of its step relations or reaches its actor, outcome, or an alternative entity, at most `max_nodes` of them through entities alone. Decisions come nearest first, by the closest of their actor, outcome, alternatives, and step endpoints, then by id. |
 | `context` | The rendered source passages and graph records. Defaults to the prompt format. |
 | `context_records` | The ordered, complete context records as `{kind, id, text, labels, n}`. Passage IDs are chunk IDs and `n` is null when unnumbered. |
 | `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
@@ -122,10 +122,22 @@ walked like any entity, and stays in `subgraph` with `placeholder: true`.
 
 Passage line endings are normalized while retaining line layout. Embedded line
 separators in graph records become visible `\n` text so a stored field cannot
-start a new header. Terminal control characters and bidirectional formatting
-controls are displayed as `\uNNNN` escapes, preventing cursor commands or text
-direction overrides from disguising a header in raw CLI output. Tabs and normal
-Unicode text remain readable.
+start a new header. Terminal control characters and every format or default
+ignorable character in the pinned Unicode 15.0 tables, such as bidirectional
+controls, zero-width spaces and joiners, invisible operators (U+2061 to U+2064),
+the BOM, Hangul fillers, and tag characters, are displayed as `\uNNNN` escapes.
+This prevents cursor commands, text direction overrides, or invisible text from
+disguising a header or hiding content in raw CLI output. An emoji presentation
+selector (U+FE0E or U+FE0F) stays raw only right after an emoji, or as U+FE0F in
+a keycap such as 1️⃣ (a digit, `#`, or `*`, then U+FE0F and U+20E3), so ❤️ and
+1️⃣ remain readable; every other variation selector, and any second selector in
+a row, is escaped. A zero-width joiner stays raw between two emoji, so sequences
+such as 👨‍👩‍👧 remain readable. These kept characters can still carry a little
+data: choosing U+FE0E or U+FE0F after each emoji in a run, or a joiner or none
+between each pair, encodes one bit per emoji. A joiner anywhere else is
+escaped, including the joiner and non-joiner inside ordinary Persian and Indic
+words, so `می‌خواهم` shows as `می\u200cخواهم`. Tabs and normal Unicode text
+remain readable. Flag emoji built from tag characters show as escapes.
 
 This rendering applies only to `context`. Stored text, retrieval matching,
 structured `subgraph` values, IDs, and certification state are unchanged. It is
@@ -227,8 +239,10 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 | `ok` | True when the answer has words and the other three lists are empty. |
 | `unknown` | Cited numbers that are not in the evidence, sorted. |
 | `uncited` | Sentences with no `[n]`. |
-| `unsupported` | Cited sentences with a term that none of their cited records hold, as `{sentence, cited, missing}`. |
+| `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing}`. A sentence whose cited numbers are all unknown is left out. |
 
+- Evidence with no numbered records, such as the result of a retrieve without
+  `numbered`, raises a `ValidationError` on `evidence`.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
 - The terms checked are words with a digit and capitalized words other than
@@ -372,14 +386,18 @@ found.hits[0].id  # "function:billing.chargecard"
 
 **Cost.** Entities cost what seeding costs. Passages read every chunk of the
 quotable source versions once, a page of versions at a time, and keep only the
-chunks that share a word with the query.
+chunks that share a word with the query. Each chunk's words are counted once
+per process and kept in memory by its section and text, up to 20,000 chunks, so
+later `search` and `retrieve` calls reuse them instead of splitting every chunk
+again. An edited chunk has new text and is counted afresh.
 
 CLI: `selfgraph search QUERY` ([flags](cli.md#search)). MCP: `search`.
 
 ## As of a point in time
 
-`as_of` reads the graph as it was valid at time T. It takes a datetime, ISO
-8601 text (no offset means UTC; CLI `--as-of`), or a
+`as_of` reads the graph as it was valid at time T. It takes a datetime (or, in
+Python, a `date` as midnight UTC), ISO 8601 text (no offset means UTC, and `2021`
+or `2021-06` is the start of that year or month; CLI `--as-of`), or a
 [relative time](inserting.md#relative-times) such as `7d`. A record's effective time is its
 `event_time` if set, else its `created_at`.
 
@@ -422,7 +440,7 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | Relation and preference versions | Their `created_at` is at or before `known_at`. |
 | A retirement | Its `invalidated_known_at`, when the retirement was written, is at or before `known_at`. A retirement written later is not applied, and the version reads as current. |
 | A certification | The one in force at `known_at`, from the relation's `certifications`; one made later reads as uncertified, and one removed later as still certified. |
-| `source_count` | Counts the sources whose evidence was recorded by `known_at`. |
+| `source_count` | Counts the sources whose evidence was recorded by `known_at`, from a version not [replaced](inserting.md#replacing-a-source) as known then. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
 | Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
 | Passages | Their source version was stored by `known_at`, and a [replacement](inserting.md#replacing-a-source) counts only while it was in force then. A passage reached through an entity also needs the evidence linking it to the entity to be recorded by then. |
@@ -586,7 +604,9 @@ overwriting notes of the same name. It records the notes it wrote in
 `DIR/.selfgraph-export.json`, and the next export removes the recorded notes it
 no longer writes, such as those of deleted or merged entities. Notes it did not
 write are left alone, and so is a recorded note whose folder resolves outside
-`DIR`, such as one behind a symlink. A missing `DIR` is created, even for an
+`DIR`, such as one behind a symlink. It refuses to write at all, with
+`invalid_argument` and `field="directory"`, when a note or the record would
+resolve outside `DIR` through a symlink. A missing `DIR` is created, even for an
 empty namespace.
 
 ## Export as facts
@@ -640,6 +660,9 @@ for moving a namespace to another store.
   node rows in the same snapshot, or nothing is written.
 - Edge keys (`EdgeKey` nodes, Kuzu table `E`) are not exported; `import_snapshot`
   writes them again as it writes the edges.
+- The namespace's write tokens (`WriteGeneration` nodes, which the seed index
+  checks) are not exported either; every write stores a new one, and
+  `drop_namespace` deletes them.
 - The stored schema travels as a `GraphSchema` node row. A namespace that
   stores only its schema counts as empty. When the importing graph has a schema,
   passed or stored, it keeps that one and skips the snapshot's; otherwise it

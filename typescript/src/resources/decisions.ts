@@ -1,3 +1,4 @@
+import { canonicalId } from "../ids.js";
 import {
   type DateTimeInput,
   DEFAULT_STATUS,
@@ -102,12 +103,16 @@ export class Decisions extends Resource {
 
   async list(options: DecisionListOptions = {}): Promise<Page<DecisionTrace>> {
     checkOptions("decisions.list", options, LIST_KEYS);
-    return this.pageById("decision", options, (store, ns, window) =>
-      ops.listTraces(store, ns, {
-        actor_entity: options.actor_entity,
-        status: options.status ?? null,
-        ...window,
-      }),
+    return this.pageById(
+      "decision",
+      options,
+      [canonicalId(options.actor_entity ?? null), options.status ?? null],
+      (store, ns, window) =>
+        ops.listTraces(store, ns, {
+          actor_entity: options.actor_entity,
+          status: options.status ?? null,
+          ...window,
+        }),
     );
   }
 

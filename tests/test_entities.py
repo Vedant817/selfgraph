@@ -344,6 +344,52 @@ def test_every_list_rejects_a_cursor_it_did_not_write():
                 run(list_fn(bad))
 
 
+def test_a_cursor_reused_with_other_filters_is_rejected():
+    g = fresh_graph("cur-filters")
+    for i in range(3):
+        create_entities(g, f"Company:Co{i}", f"Person:P{i}")
+    run(g.relations.create("person:p0", "KNOWS", "person:p1"))
+    run(g.relations.create("person:p1", "KNOWS", "person:p2"))
+    people = run(g.entities.list(limit=1, type="Person"))
+    assert people.next_cursor == encode_cursor('["person",null,null,"person:p0"]')
+    for same in ("Person", "person"):
+        assert [e.id for e in run(g.entities.list(limit=1, type=same, cursor=people.next_cursor)).items] == [
+            "person:p1"
+        ]
+    run(g.relations.create("person:p0", "KNOWS", "person:p2"))
+    for i in (1, 2):
+        run(g.preferences.create("person:p0", "employer", f"company:co{i}"))
+        run(g.decisions.create(f"D{i}", actor_entity="person:p0"))
+    known = run(g.relations.list(limit=1, type="KNOWS"))
+    from_p0 = run(g.relations.list(limit=1, from_entity="person:p0"))
+    prefs = run(g.preferences.list("person:p0", key="employer", stance="preference", limit=1))
+    decided = run(g.decisions.list(actor_entity="person:p0", limit=1))
+    create_entities(g, "Team:P0")
+    named = run(g.entities.list(limit=1, name="P0"))
+    equivalent = (
+        lambda: g.entities.list(limit=1, name=" P0 ", cursor=named.next_cursor),
+        lambda: g.relations.list(limit=1, type="knows", cursor=known.next_cursor),
+        lambda: g.relations.list(limit=1, from_entity=" Person:P0", cursor=from_p0.next_cursor),
+        lambda: g.preferences.list("Person:P0", key="employer", stance="preference", cursor=prefs.next_cursor),
+        lambda: g.decisions.list(actor_entity="Person:P0", cursor=decided.next_cursor),
+    )
+    for call in equivalent:
+        assert len(run(call()).items) == 1
+    mismatched = (
+        lambda: g.entities.list(type="Company", cursor=people.next_cursor),
+        lambda: g.entities.list(type="Person", name="P2", cursor=people.next_cursor),
+        lambda: g.entities.list(cursor=people.next_cursor),
+        lambda: g.relations.list(type="KNOWS", include_invalidated=True, cursor=known.next_cursor),
+        lambda: g.relations.list(from_entity="person:p0", type="KNOWS", cursor=known.next_cursor),
+        lambda: g.preferences.list("person:p0", key="employer", stance="disinterest", cursor=prefs.next_cursor),
+        lambda: g.decisions.list(actor_entity="person:p0", status="reversed", cursor=decided.next_cursor),
+    )
+    for call in mismatched:
+        with pytest.raises(ValidationError, match=r"was returned for other filters; pass the filters of") as exc:
+            run(call())
+        assert (exc.value.code, exc.value.field) == ("invalid_cursor", "cursor")
+
+
 def test_names_that_differ_only_in_vowel_signs_stay_separate():
     g = new_graph()
     ram, reema = entity_id("Person", "राम"), entity_id("Person", "रीमा")

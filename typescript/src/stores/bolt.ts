@@ -18,6 +18,7 @@ import neo4j, {
 } from "neo4j-driver";
 
 import {
+  connectionLost,
   connectionReason,
   errorMessage,
   escapeControls,
@@ -81,22 +82,23 @@ export function errorCode(exc: unknown): string {
 }
 
 /**
- * Classify a Bolt driver error as a login failure, a missing database, or an unreachable server.
+ * Classify a Bolt error as a failed login, a missing database, a dropped connection, or an unreachable server.
  *
  * @param exc (unknown): the driver error.
- * @return ("auth" | "database" | "unreachable" | null): the failure, or null when the error is something else.
+ * @return ("auth" | "database" | "lost" | "unreachable" | null): the failure, or null when the error is something else.
  */
-export function boltFailure(exc: unknown): "auth" | "database" | "unreachable" | null {
+export function boltFailure(exc: unknown): "auth" | "database" | "lost" | "unreachable" | null {
   const name = exc instanceof Error ? exc.name : "";
   const lowered = `${errorCode(exc)} ${name} ${errorMessage(exc)}`.toLowerCase();
   if (AUTH_MARKERS.some((k) => lowered.includes(k))) return "auth";
   if (MISSING_DB_MARKERS.some((k) => lowered.includes(k))) return "database";
+  if (connectionLost(exc)) return "lost";
   if (UNREACHABLE_MARKERS.some((k) => lowered.includes(k))) return "unreachable";
   return null;
 }
 
 /**
- * Map a Bolt login failure, missing database, or unreachable server to a plain StoreError.
+ * Map a failed login, missing database, or unreachable server to a StoreError, and a drop to a TransientError.
  *
  * @param exc (unknown): the driver error.
  * @param uri (string): the Bolt URI, for the message.
@@ -117,13 +119,53 @@ export function boltError(exc: unknown, uri: string, database: string | null): S
       code: "database_not_found",
     });
   }
-  if (failure === "unreachable") {
-    return new StoreError(`could not connect to ${maskUri(uri)}: ${redactUri(connectionReason(exc), uri)}`, {
+  if (failure === "lost") {
+    return new TransientError(`lost the connection to ${maskUri(uri)}: ${redactUri(connectionReason(exc), uri)}`, {
       cause: exc,
-      code: "store_unreachable",
+      code: "connection_lost",
     });
   }
+  if (failure === "unreachable") return unreachableError(exc, uri);
   return null;
+}
+
+/**
+ * The store_unreachable error for a Bolt server that could not be connected to.
+ *
+ * @param exc (unknown): the driver error.
+ * @param uri (string): the Bolt URI, for the message.
+ * @return (StoreError): the error to throw.
+ */
+function unreachableError(exc: unknown, uri: string): StoreError {
+  return new StoreError(`could not connect to ${maskUri(uri)}: ${redactUri(connectionReason(exc), uri)}`, {
+    cause: exc,
+    code: "store_unreachable",
+  });
+}
+
+/**
+ * Keep a connection_lost error only when a new connection opens, since the driver words a failed connect the same way.
+ *
+ * @param err (unknown): the mapped error.
+ * @param driver (Driver): the driver, to open a new connection.
+ * @param uri (string): the Bolt URI, for the message.
+ * @param database (string | null): the database name.
+ * @return (unknown): err, or the error a new connection fails with.
+ */
+export async function confirmLost(
+  err: unknown,
+  driver: Driver,
+  uri: string,
+  database: string | null,
+): Promise<unknown> {
+  if (!(err instanceof TransientError) || err.code !== "connection_lost") return err;
+  try {
+    await driver.getServerInfo(database ? { database } : {});
+    return err;
+  } catch (exc) {
+    const mapped = boltError(exc, uri, database);
+    return mapped === null || mapped instanceof TransientError ? unreachableError(exc, uri) : mapped;
+  }
 }
 
 /**
@@ -183,6 +225,21 @@ export function parseAuth(auth: unknown, defaultUser = "neo4j"): [string, string
   }
   const i = auth.indexOf(":");
   return i < 0 ? [defaultUser, auth] : [auth.slice(0, i), auth.slice(i + 1)];
+}
+
+/**
+ * Open a Bolt driver and keep it off the store's enumerable fields, so JSON and inspect never reach its credentials.
+ *
+ * @param store (object): the store that holds the driver.
+ * @param uri (string): the Bolt URI.
+ * @param auth (BoltAuth): the auth, as openDriver takes it.
+ * @param config (BoltDriverConfig): extra driver config.
+ * @return (Driver): the driver.
+ */
+export function hiddenDriver(store: object, uri: string, auth: BoltAuth, config: BoltDriverConfig): Driver {
+  const driver = openDriver(uri, auth, config);
+  Object.defineProperty(store, "driver", { value: driver, enumerable: false, writable: true, configurable: true });
+  return driver;
 }
 
 /**

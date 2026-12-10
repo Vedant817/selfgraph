@@ -583,6 +583,10 @@ def test_ruby_and_php_calls_resolve_through_modules_mixins_and_namespaces():
     pytest.importorskip("tree_sitter_php")
     g = fresh_graph("code-ruby-php")
     run(g.code.index(str(SCRIPTS)))
+    assert {line for line in resolved(g) if line.startswith("IMPORTS")} == {
+        "IMPORTS file:php/src/shop/formatter/lineformatter.php file:php/src/shop/utils.php path",
+        "IMPORTS file:php/tests/shop/lineformattertest.php file:php/src/shop/formatter/lineformatter.php path",
+    }
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "CALLS method:ruby/lib/shop.rb:shop.helpers.price method:ruby/lib/shop/tax.rb:shop.helpers.tax member",
         "CALLS method:ruby/lib/shop/cart.rb:shop.cart.total method:ruby/lib/shop.rb:shop.helpers.price member",
@@ -629,6 +633,10 @@ def test_rust_calls_resolve_through_the_crate_name_modules_and_trait_bounds():
     pytest.importorskip("tree_sitter_rust")
     g = fresh_graph("code-rust")
     run(g.code.index(str(RUST)))
+    assert {line for line in resolved(g) if line.startswith("IMPORTS")} == {
+        "IMPORTS file:src/lib.rs file:src/buf.rs path",
+        "IMPORTS file:tests/parse.rs file:src/parse.rs path",
+    }
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
         "CALLS method:src/buf.rs:chain.left method:src/buf.rs:buf.remaining member",
@@ -650,6 +658,11 @@ def test_kotlin_calls_resolve_through_extension_functions_and_local_functions():
     run(g.code.index(str(JVM)))
     java = "java/src/main/java/shop"
     kotlin = "kotlin/src/main/kotlin/app"
+    assert {line for line in resolved(g) if line.startswith("IMPORTS")} == {
+        f"IMPORTS file:{java}/store.java file:{java}/model/element.java path",
+        f"IMPORTS file:{kotlin}/main.kt file:{kotlin}/util/helper.kt path",
+        f"IMPORTS file:{kotlin}/main.kt file:{kotlin}/util/limits.kt path",
+    }
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         f"CONSTRUCTS class:{java}/store.java:store class:{java}/model/element.java:element import",
         f"CALLS method:{java}/store.java:store.name method:{java}/model/element.java:element.settings.charset member",
@@ -683,17 +696,17 @@ def test_scala_and_csharp_calls_resolve_through_packages_namespaces_usings_and_t
     render = "method:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer.render"
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "EXTENDS class:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer "
-        "class:csharp/renderers/textrendererbase.cs:textrendererbase#2 scope",
-        "EXTENDS class:csharp/renderers/textrendererbase.cs:textrendererbase "
-        "class:csharp/renderers/rendererbase.cs:rendererbase scope",
-        "EXTENDS class:csharp/renderers/textrendererbase.cs:textrendererbase#2 "
-        "class:csharp/renderers/textrendererbase.cs:textrendererbase scope",
-        f"CALLS {render} method:csharp/renderers/textrendererbase.cs:textrendererbase.write member",
-        f"CALLS {render} method:csharp/syntax/document.cs:document.setdata member",
-        f"CALLS {render} method:csharp/renderers/html/links.cs:links.escape import",
+        "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase#2 scope",
+        "EXTENDS class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase "
+        "class:csharp/renderers/rendererbase.cs:shop.renderers.rendererbase scope",
+        "EXTENDS class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase#2 "
+        "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase scope",
+        f"CALLS {render} method:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase.write member",
+        f"CALLS {render} method:csharp/syntax/document.cs:shop.syntax.document.setdata member",
+        f"CALLS {render} method:csharp/renderers/html/links.cs:shop.renderers.html.links.escape import",
         f"CALLS {render} method:csharp/helpers/documentextensions.cs:shop.helpers.documentextensions.countlinks import",
         "CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render "
-        "method:csharp/helpers/text/escaper.cs:escaper.escape import",
+        "method:csharp/helpers/text/escaper.cs:shop.helpers.text.escaper.escape import",
         f"IMPLEMENTS class:{scala}/page.scala:page interface:{scala}/page.scala:fancy scope",
         f"IMPLEMENTS class:{scala}/page.scala:page interface:{scala}/page.scala:plain scope",
         f"CALLS method:{scala}/page.scala:page.show method:{scala}/page.scala:fancy.render member",

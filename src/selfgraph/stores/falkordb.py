@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import math
-from collections.abc import Mapping
+import secrets
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from .._cypher_guard import cypher_timeout_error, timeout_ms
 from .._serde import L_EVIDENCE, LABELS
-from ..errors import StoreError, TransientError, connection_reason, escape_controls
+from ..errors import StoreError, TransientError, connection_lost, connection_reason, escape_controls
 from ..models import CypherResult, JsonValue, check_options
 from ._cypher import CONNECT_TIMEOUT, WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
 
@@ -22,6 +25,10 @@ _TRANSIENT_MARKERS = (
     "deadlock",
     "try again",
 )
+_WRITE_LEASE_MS = 10_000
+_WRITE_WAIT = 5.0
+_RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
+_RENEW = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0"
 
 
 def _to_json(value: Any) -> Any:
@@ -52,7 +59,30 @@ def _to_json(value: Any) -> Any:
     return iso() if callable(iso) else str(value)
 
 
+def _failure(exc: Exception, where: str) -> StoreError:
+    """The SelfGraph error for a failed FalkorDB command: TransientError when the server was busy or the link dropped.
+
+    @param exc (Exception): the driver error.
+    @param where (str): host:port, for the message.
+    @return (StoreError): the error to raise.
+    """
+    if connection_lost(exc):
+        return TransientError(
+            f"lost the connection to FalkorDB at {where}: {connection_reason(exc)}", code="connection_lost"
+        )
+    lowered = str(exc).lower()
+    if type(exc).__name__ == "ConnectionError" and " connecting to " in lowered:
+        return StoreError(
+            f"failed connecting to FalkorDB at {where}: {connection_reason(exc)}", code="store_unreachable"
+        )
+    if any(k in lowered for k in _TRANSIENT_MARKERS):
+        return TransientError(f"FalkorDB transient error: {exc}", code="store_busy")
+    return StoreError(f"FalkorDB query failed: {escape_controls(str(exc))}")
+
+
 class FalkorDBStore(AutoCommitStore, CypherPrimitives):
+    isolates_processes = True
+
     def __init__(
         self,
         host: str = "localhost",
@@ -111,14 +141,58 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             else:
                 res = await self._graph.query(query, dict(params or {}), timeout=timeout_ms(timeout))
         except Exception as exc:  # noqa: BLE001
-            lowered = str(exc).lower()
-            if any(k in lowered for k in _TRANSIENT_MARKERS):
-                raise TransientError(f"FalkorDB transient error: {exc}", code="store_busy") from exc
-            raise StoreError(f"FalkorDB query failed: {escape_controls(str(exc))}") from exc
+            raise _failure(exc, f"{self._host}:{self._port}") from exc
         columns = [head[-1] for head in (res.header or [])]
         rows = [{col: _to_json(val) for col, val in zip(columns, row, strict=False)} for row in (res.result_set or [])]
         counters = {name: int(getattr(res, name, 0) or 0) for name in WRITE_COUNTERS}
         return CypherResult(columns=columns, rows=rows, counters={k: v for k, v in counters.items() if v})
+
+    async def _redis(self, *args: Any) -> Any:
+        """Send one Redis command on the graph's connection.
+
+        @param args (Any): the command and its arguments.
+        @return (Any): the reply.
+        """
+        self._require_open()
+        self._ensure_connected()
+        try:
+            return await self._db.connection.execute_command(*args)
+        except Exception as exc:  # noqa: BLE001
+            raise _failure(exc, f"{self._host}:{self._port}") from exc
+
+    @asynccontextmanager
+    async def _hold_writers(self) -> AsyncIterator[None]:
+        """Hold a Redis lease on the graph for one write, so writers in other processes or stores wait their turn.
+
+        @return (AsyncIterator[None]): held, and renewed, until the write finishes.
+        """
+        key, token = f"selfgraph:write-lock:{self._graph_name}", secrets.token_hex(16)
+        deadline = asyncio.get_running_loop().time() + _WRITE_WAIT
+        while not await self._redis("SET", key, token, "NX", "PX", _WRITE_LEASE_MS):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TransientError(
+                    f"FalkorDB graph {self._graph_name} is locked by another writer", code="write_conflict"
+                )
+            await asyncio.sleep(0.02)
+        renew = asyncio.create_task(self._renew_lease(key, token))
+        try:
+            yield
+        finally:
+            renew.cancel()
+            with suppress(Exception):
+                await self._db.connection.execute_command("EVAL", _RELEASE, 1, key, token)
+
+    async def _renew_lease(self, key: str, token: str) -> None:
+        """Extend the write lease while this store still holds it.
+
+        @param key (str): the lease key.
+        @param token (str): this write's token.
+        @return (None): nothing; runs until cancelled.
+        """
+        while True:
+            await asyncio.sleep(_WRITE_LEASE_MS / 3000)
+            with suppress(Exception):
+                await self._db.connection.execute_command("EVAL", _RENEW, 1, key, token, _WRITE_LEASE_MS)
 
     async def run_cypher(
         self,
@@ -128,7 +202,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         timeout: float | None = None,
         max_rows: int | None = None,
     ) -> CypherResult:
-        """Run one raw statement with FalkorDB's per-query timeout.
+        """Run one raw statement with FalkorDB's per-query timeout, raising when the server's result cap cut it short.
 
         @param query (str): the statement.
         @param params (Mapping[str, JsonValue] | None): its parameters.
@@ -137,11 +211,30 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         @return (CypherResult): the rows.
         """
         try:
-            return await self._run(query, params, timeout=timeout)
+            result = await self._run(query, params, timeout=timeout)
         except TransientError as exc:
             if timeout is not None and "timed out" in str(exc).lower():
                 raise cypher_timeout_error(timeout) from exc
             raise
+        if result.rows and (max_rows is None or len(result.rows) <= max_rows):
+            cap = await self._resultset_size()
+            if cap is not None and 0 <= cap <= len(result.rows):
+                raise StoreError(
+                    f"run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of {cap} rows, "
+                    "which drops any rows past it",
+                    code="cypher_run_limit",
+                )
+        return result
+
+    async def _resultset_size(self) -> int | None:
+        """Read the server's RESULTSET_SIZE, the most rows FalkorDB returns for one query.
+
+        @return (int | None): the cap, negative when unlimited, or None when the server does not say.
+        """
+        try:
+            return int(await self._db.config_get("RESULTSET_SIZE"))
+        except Exception:  # noqa: BLE001
+            return None
 
     async def initialize(self) -> None:
         """Create the FalkorDB graph key and the id and evidence target indexes, then backfill missing edge keys.

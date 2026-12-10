@@ -16,6 +16,7 @@ from ..errors import (
     StoreError,
     TransientError,
     ValidationError,
+    connection_lost,
     connection_reason,
     escape_controls,
     mask_uri,
@@ -159,23 +160,25 @@ def bolt_driver(uri: str, auth: Any, *, store: str = "the store", **kwargs: Any)
 
 
 def bolt_failure(exc: BaseException) -> str | None:
-    """Classify a Bolt driver error as a login failure, a missing database, or an unreachable server.
+    """Classify a Bolt error as a failed login, a missing database, a dropped connection, or an unreachable server.
 
     @param exc (BaseException): the driver exception.
-    @return (str | None): "auth", "database", or "unreachable", or None when the error is something else.
+    @return (str | None): "auth", "database", "lost", or "unreachable", or None when the error is something else.
     """
     lowered = f"{getattr(exc, 'code', '') or ''} {type(exc).__name__} {exc}".lower()
     if any(k in lowered for k in _AUTH_MARKERS):
         return "auth"
     if any(k in lowered for k in _MISSING_DB_MARKERS):
         return "database"
+    if connection_lost(exc):
+        return "lost"
     if any(k in lowered for k in _UNREACHABLE_MARKERS):
         return "unreachable"
     return None
 
 
 def bolt_error(exc: BaseException, uri: str, database: str | None) -> StoreError | None:
-    """Map a Bolt login failure, missing database, or unreachable server to a plain StoreError.
+    """Map a failed login, missing database, or unreachable server to a StoreError, and a drop to a TransientError.
 
     @param exc (BaseException): the driver exception.
     @param uri (str): the Bolt URI, for the message.
@@ -190,6 +193,10 @@ def bolt_error(exc: BaseException, uri: str, database: str | None) -> StoreError
     if failure == "database":
         return StoreError(
             f"database {database!r} not found" if database else "database not found", code="database_not_found"
+        )
+    if failure == "lost":
+        return TransientError(
+            f"lost the connection to {mask_uri(uri)}: {redact_uri(connection_reason(exc), uri)}", code="connection_lost"
         )
     if failure == "unreachable":
         return StoreError(
@@ -434,9 +441,18 @@ class AutoCommitStore(CypherRunner):
         async with self._write_lock:
             token = _IN_WRITE.set(True)
             try:
-                yield self
+                async with self._hold_writers():
+                    yield self
             finally:
                 _IN_WRITE.reset(token)
+
+    @asynccontextmanager
+    async def _hold_writers(self):
+        """Keep writers in other processes out for one write; a store with no shared lock lets them in.
+
+        @return (AsyncIterator[None]): held until the write finishes.
+        """
+        yield
 
 
 def write_batches(rows: Iterable[tuple[Any, dict]]) -> list[tuple[Any, list[dict]]]:
@@ -727,15 +743,32 @@ class CypherPrimitives(CypherRunner):
         await self._run(f"MERGE (k:{L_EDGE_KEY} {{id:$id, ns:$ns}})", _EDGE_KEYS_DONE)
 
     async def _drop_edge_keys(self, ns: str, ids: list[str]) -> None:
-        """Delete the EdgeKey nodes of deleted edges.
+        """Delete the EdgeKey nodes of deleted edges, keeping each one whose source still has an edge with its id.
 
         @param ns (str): namespace.
         @param ids (list[str]): the deleted edge ids.
         @return (None): nothing.
         """
-        if ids:
+        if not ids:
+            return
+        keys = await self._run(
+            f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids "
+            "RETURN k.id AS id, k.label AS label, k.src AS src",
+            {"ns": ns, "ids": ids},
+        )
+        live: set[str] = set()
+        for label in {r["label"] for r in keys.rows if r["label"]}:
+            rows = [{"id": r["id"], "src": r["src"]} for r in keys.rows if r["label"] == label]
+            res = await self._run(
+                f"UNWIND $rows AS row MATCH (a:{quote_label(label)} {{id: row.src, ns: $ns}})-[r]->() "
+                "WHERE r.id = row.id AND r.ns = $ns RETURN DISTINCT row.id AS id",
+                {"rows": rows, "ns": ns},
+            )
+            live.update(r["id"] for r in res.rows)
+        doomed = [r["id"] for r in keys.rows if r["id"] not in live]
+        if doomed:
             await self._run(
-                f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k", {"ns": ns, "ids": ids}
+                f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k", {"ns": ns, "ids": doomed}
             )
 
     async def _detach_delete(self, ns: str, label: str, where: str, params: dict[str, Any], *, counted: bool) -> int:
@@ -948,17 +981,24 @@ class CypherPrimitives(CypherRunner):
         pattern, params = found
         return count_of((await self._run(f"MATCH {pattern} RETURN count(r) AS n", params)).rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
-        """Delete every version of an edge by id.
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions, which keeps its key.
 
         @param ns (str): namespace.
         @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
         @return (int): the number deleted.
         """
         found = await self._by_id(ns, id)
         if found is None:
             return 0
         pattern, params = found
+        if revisions is not None:
+            res = await self._run(
+                f"MATCH {pattern} WHERE r.revision IN $revs DELETE r RETURN count(r) AS n",
+                {**params, "revs": [int(r) for r in revisions]},
+            )
+            return count_of(res.rows)
         res = await self._run(f"MATCH {pattern} DELETE r RETURN count(r) AS n", params)
         await self._run(f"MATCH (k:{L_EDGE_KEY} {{id:$id, ns:$ns}}) DELETE k", {"id": id, "ns": ns})
         return count_of(res.rows)

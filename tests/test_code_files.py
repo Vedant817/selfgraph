@@ -99,3 +99,10 @@ def test_a_nested_go_mod_or_cargo_toml_the_walk_cannot_use_gives_a_notice(tmp_pa
     )
     assert [n.path for n in scan(tmp_path, {}, languages=["rust"]).notices] == ["rust/Cargo.toml"]
     assert scan(tmp_path, {}, languages=["python"]).notices == []
+
+
+def test_selecting_typescript_also_selects_tsx_files(tmp_path):
+    out = scan(tmp_path, {"a.ts": "", "b.tsx": "", "c.js": ""}, languages={"typescript"})
+    assert [f.path for f in out.files] == ["a.ts", "b.tsx"]
+    assert [(s.path, s.reason) for s in out.skipped] == [("c.js", "not_selected")]
+    assert [f.path for f in scan(tmp_path, {}, languages={"tsx"}).files] == ["b.tsx"]

@@ -115,6 +115,63 @@ def test_entities_of_a_removed_source_no_longer_seed_search_or_retrieve():
     assert {s.id for s in run(g.retrieve("cat tea")).seeds} == {"thing:cat", "thing:tea"}
 
 
+def test_a_removed_or_replaced_source_stops_counting_toward_source_counts():
+    g = fresh_graph("sync-count", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann KNOWS bob"}))
+    rid = first.sources[0].result.relations[0].id
+
+    def counts(**at):
+        found = run(g.retrieve("ann", **at)).subgraph
+        return [r.source_count for r in found.relations], {e.id: e.source_count for e in found.entities}
+
+    def current():
+        return run(g.relations.get(rid)).source_count, run(g.entities.get("thing:ann")).source_count
+
+    then = first.sources[1].result.created_at
+    run(g.insert.sync({"a.md": ""}))
+    assert current() == (1, 1)
+    assert run(g.readiness()).counts["sources"] == 1
+    assert [e.source_id for e in run(g.relations.evidence(rid)).items] == ["b.md", "a.md"]
+    assert counts(known_at=then) == ([2], {"thing:ann": 2, "thing:bob": 2})
+    assert counts() == ([1], {"thing:ann": 1, "thing:bob": 1})
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert current() == (2, 2)
+    assert run(g.readiness()).counts["sources"] == 2
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann LIKES tea"}))
+    assert current() == (1, 2)
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann LIKES tea", "c.md": "ann KNOWS bob"}))
+    assert current() == (2, 3)
+
+
+def test_an_as_of_read_before_a_removal_still_quotes_the_removed_source():
+    g = fresh_graph("sync-count-as-of", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    then = first.sources[0].result.created_at
+    run(g.insert.sync({"a.md": ""}))
+    assert run(g.entities.get("thing:ann")).source_count == 0
+
+    def quoted(**at):
+        return "SOURCE | ann KNOWS bob" in run(g.retrieve(entity_ids=["thing:ann"], **at)).context
+
+    assert (quoted(as_of=then), quoted(known_at=then), quoted()) == (True, True, False)
+
+
+def test_a_source_restated_without_a_fact_keeps_its_count_until_it_is_replaced():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-count-restated", extractor=counter)
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann KNOWS bob"}))
+    rid = first.sources[0].result.relations[0].id
+    extract = counter.extract
+    counter.extract = _yields_likes(extract)
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}, force=True))
+    assert run(g.relations.get(rid)).source_count == 2
+    counter.extract = extract
+    run(g.insert.sync({"c.md": "ann KNOWS bob"}))
+    assert run(g.relations.get(rid)).source_count == 3
+    run(g.insert.sync({"b.md": ""}))
+    assert run(g.relations.get(rid)).source_count == 2
+
+
 async def crash(*args, **kwargs):
     raise RuntimeError("crash mid-write")
 

@@ -46,11 +46,11 @@ def test_check_citations_reports_unknown_uncited_and_unsupported():
     g = _graph()
     result = run(g.retrieve("Ann Acme engineers", numbered=True))
     ceo = next(r.n for r in result.evidence if "CEO_OF" in r.text)
-    answer = f"Ann is CEO of Acme [{ceo}]. Acme hired 40 engineers.[1]\nIt is in Berlin [1, 9]! Bob runs it [1]. Yes."
+    answer = f"Ann is CEO of Acme [{ceo}]. Acme hired 40 engineers.[1]\nIt is in Berlin [1, 9]! Bob runs it [1]. Yes.\nCarol owns Globex [99]."
     report = run(g.check_citations(answer, result))
     assert report.model_dump() == {
         "ok": False,
-        "unknown": [9],
+        "unknown": [9, 99],
         "uncited": ["Yes."],
         "unsupported": [
             {"sentence": "It is in Berlin [1, 9]!", "cited": [1, 9], "missing": ["Berlin"]},
@@ -61,7 +61,11 @@ def test_check_citations_reports_unknown_uncited_and_unsupported():
     assert check_citations(good, result).ok
     assert check_citations(good, json.loads(result.model_dump_json())).ok
     assert check_citations(good, result.evidence).ok
-    assert check_citations(good, run(g.retrieve("Ann"))).unknown == [1, ceo]
+    no_numbers = "evidence holds no numbered records; check against the result of a numbered retrieve"
+    for unnumbered in (run(g.retrieve("Ann")), {"foo": 1}, {"evidence": None}, []):
+        with pytest.raises(ValidationError, match=no_numbers) as err:
+            check_citations(good, unnumbered)
+        assert err.value.field == "evidence"
     with pytest.raises(ValidationError, match="evidence must be a retrieve result") as err:
         check_citations(good, [{"n": "1", "text": "x"}])
     assert err.value.field == "evidence"
@@ -90,7 +94,9 @@ def test_mcp_numbering_continues_across_retrieves_and_resets_on_namespace_switch
         last = next(r["n"] for r in second if "CEO_OF" in r["text"])
         assert run(srv.check_citations(f"Ann leads Acme [{last}]."))["ok"] is True
         run(srv.use_namespace(unique_ns("cite-other")))
-        assert run(srv.check_citations(f"Ann leads Acme [{last}]."))["unknown"] == [last]
+        with pytest.raises(ValidationError, match="no numbered retrieve in this session") as caught:
+            run(srv.check_citations(f"Ann leads Acme [{last}]."))
+        assert caught.value.field is None
 
 
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):

@@ -46,6 +46,7 @@ from .errors import (
 )
 from .extraction.chunking import CHUNKINGS
 from .llm.base import summarize_error
+from .mcp.server import bounded_sync
 from .models import CodeLimits, SourceDiff, Stance, Status, SyncResult, TimelineEvent, did_you_mean, suggest_key
 from .resolution import ResolverMode
 from .resources._common import DEFAULT_PAGE_LIMIT
@@ -81,6 +82,7 @@ from .runtime import (
     surfaced,
     sync_files,
     sync_glob,
+    to_jsonable,
 )
 from .schema import ContradictionMode, Schema, SchemaMode
 from .schema_codegen import generate_schema_types
@@ -90,7 +92,7 @@ from .tiers import LADDERS, LEVELS
 __all__ = ["main", "build_parser"]
 
 _JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text"
-_ISO = "ISO 8601, no offset means UTC, or relative such as 7d"
+_ISO = "ISO 8601 such as 2021, 2021-06, or 2021-06-01T09:00, no offset means UTC, or relative such as 7d"
 _QUERY_EXAMPLES = """examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
     selfgraph query 'MATCH (n:Entity {ns: $ns}) RETURN n.id, n.name LIMIT 5' --param ns=default
@@ -727,6 +729,11 @@ async def _export_obsidian(graph, args):
             )
         folder.mkdir(parents=True, exist_ok=True)
         root = os.path.realpath(folder)
+        for path in [*notes, _VAULT_MANIFEST]:
+            if not _inside(os.path.realpath(folder / path), root):
+                raise ValidationError(
+                    f"cannot write the vault to {str(folder)!r}: {path!r} resolves outside it", field="directory"
+                )
         for path in sorted(_exported_notes(folder) - notes.keys()):
             target = folder / path
             if not _inside(os.path.realpath(target.parent), root):
@@ -847,18 +854,20 @@ async def _watch(graph, args) -> AsyncIterator[str]:
 
 
 async def _sync(graph, args):
-    """Sync a folder once and return the result, or with --watch print a line per change until interrupted.
+    """Sync a folder once and return its bounded result, or with --watch print a line per change until interrupted.
 
     @param graph (SelfGraph): the open graph.
     @param args (argparse.Namespace): the parsed sync command.
-    @return (SyncResult | None): the sync result, or None with --watch.
+    @return (dict[str, Any] | None): the sync result with each insert result cut as the MCP tool cuts it, unless
+        --full-result, or None with --watch.
     """
     folder = Path(args.directory)
     if not folder.is_dir():
         raise ValidationError(f"{args.directory!r} is not a directory", field="directory")
     if args.watch is None:
         scan = scan_folder(folder, [sync_glob(pattern) for pattern in args.glob or SYNC_GLOBS])
-        return await _sync_files(graph, args, folder, scan, scan.found.keys())
+        result = await _sync_files(graph, args, folder, scan, scan.found.keys())
+        return bounded_sync(to_jsonable(result), args.full_result)
     async for line in _watch(graph, args):
         print(line, flush=True)
 
@@ -1073,7 +1082,7 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-provider", {"help": "any litellm provider, e.g. anthropic, openai, ollama"}),
         ("--llm-model", {"help": "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider"}),
         ("--llm-api-key", {}),
-        ("--llm-api-key-env", {"help": "environment variable holding the LLM key"}),
+        ("--llm-api-key-env", {"help": "environment variable holding the LLM key, which must be set"}),
         ("--llm-tasks", {"help": "LLM task settings as inline JSON or a JSON file"}),
         ("--llm-base-url", {}),
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
@@ -1551,6 +1560,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
     )
+    sy.add_argument(
+        "--full-result",
+        action="store_true",
+        help="print each insert result in full instead of the first 50 ids of each list and their counts",
+    )
     _add_chunking(sy)
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync)
@@ -1589,7 +1603,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep polling the directories every SECONDS (default 2) and index again when a file changes",
     )
     ci.set_defaults(func=_code_index)
-    cm = code.add_parser("impact", help="follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    cm = code.add_parser(
+        "impact", help="follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first"
+    )
     cm.add_argument("id")
     cm.add_argument("--out", action="store_true", help="follow what it reaches instead of what reaches it")
     cm.add_argument("--depth", type=int, help="most hops (default: until nothing new is reached)")

@@ -26,11 +26,16 @@ To add the MCP server to an agent such as Claude Code or Cursor, run
 | `ner` | LLM-free extraction with spaCy. | spaCy entity types without an LLM. |
 | `tokenizer` | Token-aware chunking and budgets through tiktoken. | Exact token counts. Without it, counts are estimated. |
 | `falkordb` | The FalkorDB backend. | `--store falkordb`. |
+| `falkordb-fast` | The FalkorDB backend plus the native `hiredis` RESP parser. | Faster `--store falkordb` replies. |
 | `kuzu` | The embedded Kuzu backend. | `--store kuzu`, and `selfgraph migrate` from a Kuzu graph. The default SQLite store needs no extra. |
+| `postgres` | The asyncpg driver. | `PgHydraDBStore` over Postgres tables ([Backends](backends.md#postgres-tables-read-only)). |
 | `mcp` | The MCP server. | `selfgraph mcp`. |
 | `code` | Source code parsing with tree-sitter grammars at pinned versions. | `graph.code.index` ([Code](code.md)). |
 | `otel` | The OpenTelemetry API. | Spans for inserts, retrieval, and LLM calls ([Tracing](tracing.md)). |
-| `all` | Everything above. | All of the above. |
+| `all` | Everything above except `falkordb-fast` and `postgres`. | All of the above except those two. |
+
+`all` leaves out `hiredis` and the Postgres driver, so add those extras by name,
+for example `pip install "selfgraph[all,postgres]"`.
 
 ```bash
 pip install "selfgraph[kuzu]"          # embedded backend, no server
@@ -74,7 +79,8 @@ server's package environment. Rerunning install preserves the capability launch 
 
 For a manual install, `--llm-api-key-env MY_KEY` writes
 `SELFGRAPH_LLM_API_KEY_ENV=MY_KEY` to the entry. At startup, the runtime reads the named
-variable for the key; this reference takes precedence over `--llm-api-key`.
+variable for the key; this reference takes precedence over `--llm-api-key`. When the
+named variable is unset, empty or blank, startup fails with `llm_auth_failed`, naming the variable.
 Raw credentials in project flags raise `credential_in_project` with a specific hint.
 A credential is `--auth`, `--llm-api-key`, a user or password in a URI, or a URI query or
 fragment parameter that has a value and a name that contains `key`, `token`, `secret`,

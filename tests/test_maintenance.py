@@ -6,6 +6,7 @@ import pytest
 from helpers import (
     cli,
     create_entities,
+    cut_store_write,
     employment_graph,
     fresh_graph,
     kuzu_main,
@@ -298,6 +299,42 @@ def test_maintenance_skips_relations_a_contradiction_invalidated():
     assert plan.relation_ids == [globex]
     run(g.maintenance.prune(older_than=_later(0.0005), relation_types=["WORKS_AT"], dry_run=False))
     assert [r.id for r in run(g.relations.list(include_invalidated=True)).items] == [acme]
+
+
+def _history_graph():
+    g = employment_graph("mt", contradiction="supersede")
+    rels = [
+        run(g.insert.facts({"relations": [works_at(c, y)]})).relations[0].id
+        for c, y in (("acme", 2020), ("globex", 2021))
+    ]
+    create_entities(g, "Person:Bo", "Person:Cy")
+    rels += [run(g.relations.create("person:ann", "KNOWS", f"person:{p}")).id for p in ("bo", "cy")]
+    for rid in rels[1:]:
+        for v in (1, 2):
+            run(g.relations.update(rid, set_properties={"v": v}))
+    return g
+
+
+def _history(g):
+    edges = [r for r in run(g.export_snapshot()) if r["kind"] == "edge" and r["type"] in ("KNOWS", "WORKS_AT")]
+    return sorted((e["props"]["id"], e["props"]["revision"], e["props"].get("is_current")) for e in edges)
+
+
+def test_a_history_prune_cut_off_at_any_write_keeps_current_facts_and_a_retry_finishes_it(monkeypatch):
+    g = _history_graph()
+    current = [e for e in _history(g) if e[2]]
+    cutoff = _later(0.0005)
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+    whole = _history(g)
+    assert whole == current
+    for cut in range(len(writes)):
+        g = _history_graph()
+        with cut_store_write(g, monkeypatch, cut), pytest.raises(ConnectionError):
+            run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+        assert [e for e in _history(g) if e[2]] == current, f"cut at write {cut}: {writes[cut]}"
+        run(g.maintenance.prune(retired_before=cutoff, dry_run=False))
+        assert _history(g) == whole, f"cut at write {cut}: {writes[cut]}"
 
 
 def test_prune_compacts_retired_history_and_removes_orphans(capsys):

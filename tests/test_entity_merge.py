@@ -115,6 +115,25 @@ def test_merge_follows_schema_type_compatibility():
     assert run(g.entities.merge("org:acme", ACME_INC)).merges[0].survivor_id == "org:acme"
 
 
+def test_unmerge_retires_a_survivor_relation_the_merge_reasserted():
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [
+            {"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}
+        ],
+    }
+    g = fresh_graph("merge", schema=schema, contradiction="supersede")
+    run(g.insert.facts({"entities": FACTS["entities"][:3]}))
+    run(g.relations.create(ADA, "WORKS_AT", ACME, event_time="2020-01-01", properties={"title": "engineer"}))
+    run(g.relations.create(ADA, "WORKS_AT", ACME_INC, event_time="2023-01-01", properties={"title": "CTO"}))
+    before = _state(g)
+    run(g.entities.merge(ACME, ACME_INC))
+    assert [(r.to_entity, r.properties) for r in run(g.relations.list()).items] == [(ACME, {"title": "CTO"})]
+    run(g.entities.unmerge(run(g.entities.merges(ACME)).items[0].id))
+    assert [(r.to_entity, r.properties) for r in run(g.relations.list()).items] == [(ACME_INC, {"title": "CTO"})]
+    assert _state(g) == before
+
+
 def test_cli_and_mcp_merge_entities(capsys):
     g = _graph()
     out = cli(g, ["entity", "merge", ACME, ACME_INC], capsys)

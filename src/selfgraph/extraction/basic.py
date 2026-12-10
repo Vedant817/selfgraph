@@ -4,7 +4,7 @@ import logging
 import re
 
 from .._marks import MARK_CLASS, UPPERCASE_CLASS
-from .._unicode import CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, lower, upper
+from .._unicode import CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, LazyPattern, lower, upper
 from ..errors import LLM_HINT
 from ..models import EntityInput, Extraction, InsertWarning, ParsedDocument
 from .extractor import _FALLBACK_TYPE, LLMExtractor, _RelOut, _WarningSink
@@ -35,8 +35,8 @@ _ENDS_IN_DOT = _DOT + "\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30"
 _DOT_START = rf"(?<![{WORD_CLASS}{MARK_CLASS}{_ENDS_IN_DOT}])[{_DOT}]"
 _NAME = rf"(?:{_DOT_START})?[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
 _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
-_CAP = re.compile(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
-_CASELESS = re.compile(CASELESS_LETTER)
+_CAP = LazyPattern(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
+_CASELESS = LazyPattern(CASELESS_LETTER)
 _SENT = re.compile(r"(?<=[.!?])\s+")
 _STOPNAMES = frozenset(
     {

@@ -1,8 +1,10 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   statSync,
@@ -10,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, normalize } from "node:path";
+import { basename, dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Command, OptionValues } from "@commander-js/extra-typings";
 import { Command as CommanderCommand, CommanderError, Option as CommanderOption } from "commander";
@@ -41,7 +43,7 @@ import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
 import { summarizeError } from "./llm/index.js";
-import { type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
+import { boundedSync, type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -61,7 +63,7 @@ import {
 } from "./models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges } from "./ops.js";
-import { dumps } from "./output.js";
+import { dumps, toJsonable } from "./output.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
@@ -116,7 +118,7 @@ type Option = import("@commander-js/extra-typings").Option;
 const Option = CommanderOption as typeof import("@commander-js/extra-typings").Option;
 
 const JSON_VALUE = "; KEY=VALUE, VALUE parsed as JSON when valid (so 12345 is a number), else kept as text";
-const ISO = "ISO 8601, no offset means UTC, or relative such as 7d";
+const ISO = "ISO 8601 such as 2021, 2021-06, or 2021-06-01T09:00, no offset means UTC, or relative such as 7d";
 const NO_SCHEMA = "no schema set; pass --schema FILE or SELFGRAPH_SCHEMA";
 const USAGE_CODES: ReadonlySet<string> = new Set([
   "invalid_argument",
@@ -513,6 +515,25 @@ function exportedNotes(directory: string): Set<string> {
 }
 
 /**
+ * Resolve a path through every link it and its folders follow, even when its tail does not exist yet.
+ *
+ * @param path (string): the path to resolve.
+ * @return (string): the real path a write to it would reach.
+ */
+function realTarget(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code !== "ENOENT") throw exc;
+  }
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    return realTarget(resolve(dirname(path), readlinkSync(path)));
+  }
+  const parent = dirname(path);
+  return parent === path ? path : join(realTarget(parent), basename(path));
+}
+
+/**
  * Write the namespace as an Obsidian vault, removing the notes an earlier export wrote that this one does not.
  *
  * @param g (SelfGraph): the open graph.
@@ -532,6 +553,14 @@ async function exportObsidian(g: SelfGraph, directory: string, force: boolean) {
     }
     mkdirSync(directory, { recursive: true });
     const root = realpathSync(directory);
+    for (const path of [...Object.keys(notes), VAULT_MANIFEST]) {
+      if (!inside(realTarget(join(directory, path)), root)) {
+        throw new ValidationError(
+          `cannot write the vault to ${pyRepr(directory)}: ${pyRepr(path)} resolves outside it`,
+          { field: "directory" },
+        );
+      }
+    }
     for (const path of [...exportedNotes(directory)].filter((p) => !Object.hasOwn(notes, p)).sort(comparePy)) {
       const target = join(directory, path);
       try {
@@ -673,6 +702,7 @@ type SyncFlags = {
   removeMissing?: true;
   force?: true;
   watch?: number | true;
+  fullResult?: true;
   resolver?: string;
   contradiction?: string;
   chunking?: Chunking;
@@ -771,7 +801,8 @@ export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlag
 }
 
 /**
- * Run the sync command: once, printing the result, or with --watch until interrupted, printing a line per change.
+ * Run the sync command: once, printing the result with each insert result bounded unless --full-result, or with
+ * --watch until interrupted, printing a line per change.
  *
  * @param cmd (Command): the command being run.
  * @param directory (string): the folder to sync.
@@ -785,9 +816,10 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
   if (!isDirectory) throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directory" });
   if (o.watch === undefined) {
     const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
-    return emit(cmd, (g) => {
+    return emit(cmd, async (g) => {
       const scan = scanFolder(directory, globs);
-      return syncCliFiles(g, directory, o, scan, new Set(scan.found.keys()));
+      const result = await syncCliFiles(g, directory, o, scan, new Set(scan.found.keys()));
+      return boundedSync(toJsonable(result) as Record<string, unknown>, o.fullResult === true);
     });
   }
   const graph = SelfGraph.connect(connectSettings(cmd));
@@ -1476,7 +1508,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
     .option("--llm-api-key <key>")
-    .option("--llm-api-key-env <name>", "environment variable holding the LLM key")
+    .option("--llm-api-key-env <name>", "environment variable holding the LLM key, which must be set")
     .option("--llm-tasks <path>", "LLM task settings as inline JSON or a JSON file")
     .option("--llm-base-url <url>")
     .option("--llm-timeout <seconds>", "seconds to wait for each LLM call (default 120)")
@@ -2158,6 +2190,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
       secondsArg,
     )
+    .option(
+      "--full-result",
+      "print each insert result in full instead of the first 50 ids of each list and their counts",
+    )
     .addOption(chunkingOption())
     .addOption(callResolver())
     .addOption(contradictionOption())
@@ -2189,7 +2225,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action((directories: string[], o: CodeFlags, cmd) => codeCommand(cmd, directories, o));
   codeGroup
     .command("impact <id>")
-    .description("follow CALLS and CONSTRUCTS from a code entity transitively, nearest first")
+    .description("follow CALLS and CONSTRUCTS, into constructors, from a code entity transitively, nearest first")
     .option("--out", "follow what it reaches instead of what reaches it")
     .option("--depth <n>", "most hops (default: until nothing new is reached)", intArg("--depth"))
     .option("--type <type>", "follow this relation type instead (repeatable)", collect, [])

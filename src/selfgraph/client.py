@@ -5,7 +5,7 @@ import logging
 import random
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime
+from datetime import date, datetime
 from functools import partial
 from typing import Any, Literal, TypedDict, overload
 
@@ -42,7 +42,7 @@ from .errors import (
 from .extraction.chunking import Chunking
 from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
-from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, type_name
+from .ids import _require_namespace, canonical_entity_id, decision_id, entity_id, source_node_id, type_name
 from .insert import Insert
 from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
 from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_tier
@@ -218,8 +218,8 @@ class _RetrieveOptions(TypedDict, total=False):
     k: int
     max_nodes: int
     budget_tokens: int
-    as_of: datetime | str | None
-    known_at: datetime | str | None
+    as_of: date | str | None
+    known_at: date | str | None
     seeds: tiers.SeedTier | None
     skip_hubs: bool
     numbered: bool | int
@@ -343,6 +343,7 @@ class SelfGraph:
             reranker.score if reranker is not None else provider.rerank if provider is not None else None
         )
         self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
+        self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -639,7 +640,10 @@ class SelfGraph:
         max_rows = self._cypher_limits[1] if max_rows is None else max_rows
         check_run_limits(timeout, max_rows)
         await self._ensure_ready()
-        result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+        try:
+            result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+        finally:
+            self._seed_index.clear()
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -666,8 +670,8 @@ class SelfGraph:
         k: int = 20,
         max_nodes: int = 200,
         budget_tokens: int = 3000,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
         seeds: tiers.SeedTier | None = None,
         skip_hubs: bool = False,
         numbered: bool | int = False,
@@ -792,8 +796,8 @@ class SelfGraph:
         k: int = 20,
         seeds: tiers.SeedTier | None = None,
         rerank: tiers.RerankTier | None = None,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> SearchResult:
         """Rank the entities and source passages that match a query, without walking the graph or building context.
         See also entities.find for identity lookup, retrieve for context, and check_answerable for coverage rather than
@@ -849,8 +853,8 @@ class SelfGraph:
         question: str,
         *,
         terms: list[str] | None = None,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
         depth: int = 3,
         **options: Unpack[_NoOptions],
     ) -> AnswerabilityReport:
@@ -904,8 +908,8 @@ class SelfGraph:
         direction: Literal["out", "in", "both"] = "both",
         types: list[str] | None = None,
         limit: int = 100,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> NeighborsResult:
         """List the entities within depth hops of one entity, nearest first, with the relations walked to them.
         See also retrieve(entity_ids=) for budgeted context; this walks from a known entity with direction and relation
@@ -946,8 +950,8 @@ class SelfGraph:
         max_depth: int = 4,
         direction: Literal["out", "in", "both"] = "both",
         types: list[str] | None = None,
-        as_of: datetime | str | None = None,
-        known_at: datetime | str | None = None,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
     ) -> PathResult:
         """Find one shortest path between two entities; among equal paths, the lowest ids at each step win.
 
@@ -975,8 +979,8 @@ class SelfGraph:
     @_store_call
     async def diff(
         self,
-        since: datetime | str,
-        until: datetime | str | None = None,
+        since: date | str,
+        until: date | str | None = None,
         *,
         entity: str | None = None,
         cursor: str | None = None,
@@ -984,8 +988,8 @@ class SelfGraph:
     ) -> GraphDiff:
         """List the history stored in the known-time window (since, until], defaulting until to now.
 
-        @param since (datetime | str): exclusive lower bound, naive times read as UTC.
-        @param until (datetime | str | None): inclusive upper bound, or now; with a cursor, the cursor's.
+        @param since (date | str): exclusive lower bound, naive times read as UTC.
+        @param until (date | str | None): inclusive upper bound, or now; with a cursor, the cursor's.
             With a cursor, a relative since or until is read as the cursor's, so every page keeps one window.
         @param entity (str | None): keep only the changes that involve this entity id, or None for all of them.
         @param cursor (str | None): the next_cursor of a previous page of the same window and entity, or None.
@@ -1155,21 +1159,34 @@ class SelfGraph:
 
         @return (dict[str, int]): the nodes deleted.
         """
-        dropped = await self._in_tx(lambda tx: drop_rows(tx, self.namespace))
+        dropped = await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
         self._schema_unsaved = self._schema is not None
         return dropped
 
-    async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
+    async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]], *, bump: bool = True) -> Any:
+        """Run a write in a transaction, retrying a TransientError with jittered exponential backoff.
+
+        @param fn (Callable[[Any], Awaitable[Any]]): the write, given the transaction.
+        @param bump (bool): store a new write token for the namespace, False for a write that deletes it.
+        @return (Any): the write's result.
+        """
         await self._ensure_ready()
+        bump = bump and getattr(self.store, "seed_candidates", None) is None
         for attempt in range(_MAX_TX_RETRIES):
             try:
                 async with self.store.transaction() as tx, _ops.claim_scope():
+                    if bump and getattr(self.store, "lock_refreshes_reads", True) is False:
+                        await _ops.bump_write_generation(tx, self.namespace)
                     if self._schema_unsaved and self._schema is not None:
                         await _ops.store_schema(tx, self.namespace, self._schema)
                     result = await fn(tx)
+                    if bump:
+                        await _ops.bump_write_generation(tx, self.namespace)
                 self._schema_unsaved = False
                 return result
             except TransientError as exc:
+                if getattr(self.store, "waits_for_writers", False):
+                    raise
                 if attempt == _MAX_TX_RETRIES - 1:
                     raise TransientError(
                         f"write contention: could not commit after {_MAX_TX_RETRIES} retries; "
@@ -1178,6 +1195,8 @@ class SelfGraph:
                     ) from exc
                 backoff = min(_TX_RETRY_BASE_DELAY * 2**attempt, _TX_RETRY_MAX_DELAY)
                 await asyncio.sleep(random.uniform(0, backoff))
+            finally:
+                self._seed_index.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.
@@ -1372,6 +1391,8 @@ class SelfGraph:
 
         async def _apply(tx: Any) -> InsertResult:
             _ops._require_datetime("event_time", default_event_time)
+            if replace_source and source_id is not None:
+                await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
                 tx, ns, facts, rewrite=lambda o: canonicalize_types(o, active_schema), placeholders=missing
@@ -1518,6 +1539,10 @@ class SelfGraph:
                     )
                 )
 
+            stated = {*(p.id for p in preferences), *(d.id for d in decisions)}
+            if base_evidence:
+                await _ops.record_evidence(tx, ns, stated, base_evidence, created_at)
+
             merges = []
             if resolution is not None:
                 merges = await save_merges(
@@ -1537,12 +1562,12 @@ class SelfGraph:
                     ([], [])
                     if incomplete
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, prior - produced, at, created_at, restated
+                        tx, ns, source_id, source_version, prior - produced - stated, at, created_at, restated
                     )
                 )
                 found.extend(notes)
                 if conflicts == "supersede" and caps:
-                    relations = await _ops.restore_stated(tx, ns, retired, relations, caps, created_at)
+                    relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
                 diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
             if source_id is not None and source_version is not None:

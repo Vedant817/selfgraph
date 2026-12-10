@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
@@ -54,18 +54,39 @@ export function inside(path: string, base: string): boolean {
 /** Resolve the git directory a fetch from a local repository directory would use. @param source (string): the real path of a local repository directory. @return (string): the real git directory, following a .git gitfile or symlink. */
 function localGitDir(source: string): string {
   const marker = join(source, ".git");
+  let fd: number;
   try {
-    if (!lstatSync(marker).isFile()) return realpathSync(marker);
-  } catch {
+    fd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code === "ELOOP") return realpathSync(marker);
     return source;
   }
-  const line = (readFileSync(marker, "utf8").split(/\r?\n/)[0] ?? "").trim();
-  if (line.startsWith("gitdir:")) {
-    let target = line.slice("gitdir:".length).trim();
+  let text: string;
+  try {
+    if (!fstatSync(fd).isFile()) return realpathSync(marker);
+    text = readFileSync(fd, "utf8").replace(/[\r\n]+$/, "");
+  } finally {
+    closeSync(fd);
+  }
+  if (text.startsWith("gitdir: ")) {
+    let target = text.slice("gitdir: ".length);
     if (!isAbsolute(target)) target = join(source, target);
     return realpathSync(target);
   }
   return realpathSync(marker);
+}
+
+/** Resolve the common directory a git directory shares objects and refs with. @param gitDir (string): the real git directory. @return (string): the real directory its commondir file names, or gitDir when it has none. */
+function commonDir(gitDir: string): string {
+  const marker = join(gitDir, "commondir");
+  let target: string;
+  try {
+    target = readFileSync(marker, "utf8").replace(/[\r\n]+$/, "");
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code === "ENOENT") return gitDir;
+    throw exc;
+  }
+  return realpathSync(resolve(gitDir, target));
 }
 
 /** Resolve local repository URLs before any fetch. @param root (string): a source URL or path. @return (string): a checked canonical URL or the unchanged remote URL or local path. */
@@ -77,7 +98,8 @@ export function checkedSource(root: string): string {
     const source = realpathSync(resolve(decodeURIComponent(match[2]!)));
     const base = realpathSync(process.cwd());
     if (source !== base && !inside(source, base)) throw new Error();
-    if (!inside(localGitDir(source), base)) throw new Error();
+    const gitDir = localGitDir(source);
+    if (!inside(gitDir, base) || !inside(commonDir(gitDir), base)) throw new Error();
     return pathToFileURL(source).href;
   } catch {
     throw new ValidationError("local code repository must resolve inside the working directory", { field: "roots" });

@@ -2212,7 +2212,7 @@ STATEMENT_QUERIES = [
     "RETURN 1 AS a; MATCH (n:N) DETACH DELETE n",
     "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})",
     "RETURN 'a; b' AS s",
-    "MATCH (n:N) RETURN count(*) AS c ; // trailing",
+    "MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing",
 ]
 
 VALUE_QUERIES = {
@@ -2320,6 +2320,11 @@ SYNC_TREE = {
     ".hidden/c.md": "Dan met Erin.",
     "d.json": "Dan met Erin.",
     "empty.md": " \n",
+    ".gitignore": "private/\n*.local.md\n",
+    "private/e.md": "Erin met Fay.",
+    "notes/f.local.md": "Fay met Gus.",
+    "notes/.selfgraphignore": "*.txt\n!b.txt\n",
+    "notes/g.txt": "Gus met Hal.",
 }
 
 
@@ -2414,8 +2419,8 @@ async def mcp_argument_errors():
 def mcp_insert_reply():
     """Cut and compact insert results the way both MCP servers do before they send them.
 
-    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, 53 codes, and
-        a value with null and empty fields.
+    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, 53 codes, a
+        value with null and empty fields, and a sync result bounded and in full.
     """
     ids = [{"id": f"e{i}"} for i in range(55)]
     warnings = [{"code": "a", "message": str(i)} for i in range(55)] + [{"code": "b", "message": "late"}]
@@ -2430,7 +2435,14 @@ def mcp_insert_reply():
         ({**small, "warnings": codes, "source_diff": None}, False),
     ]
     sent = [mcp_server.compact(mcp_server.bounded_insert(json.loads(json.dumps(data)), full)) for data, full in cases]
-    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]})]
+    removed = {"source_id": "b", "status": "removed", "source_diff": {**diff, "kept": []}, "result": None}
+    synced = {
+        "sources": [{"source_id": "a", "status": "added", "source_diff": diff, "result": {**long, "source_diff": diff}}]
+        + [removed, {"source_id": "c", "status": "unchanged", "source_diff": None, "result": None}],
+        "warnings": warnings,
+    }
+    sync = [mcp_server.compact(mcp_server.bounded_sync(json.loads(json.dumps(synced)), full)) for full in (False, True)]
+    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]}), *sync]
 
 
 async def insert_with_facts():
@@ -3181,6 +3193,7 @@ async def canonical_fact_ids(graph):
         "facts": [[fact.id, json_iso(fact.event_time)] for fact in (relation, preference, decision)],
         "profile": profile["id"],
         "actorless": ids.decision_id(None, "Pick employer"),
+        "decision_context": (await g.retrieve(entity_ids=[decision.actor_entity], depth=0)).context,
     }
 
 
@@ -3759,6 +3772,19 @@ async def write(graph):
         [v.revision, _serde.json_iso(v.invalidated_at) if v.invalidated_at else None]
         for v in await stored_src.relations.versions(stored_first.relations[0].id)
     ]
+    memory_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_replace_memory")
+    memory_facts = {
+        "entities": [{"type": "Person", "name": "Ann"}, {"type": "Tool", "name": "Stripe"}],
+        "preferences": [{"subject_entity": "person:ann", "key": "tool", "value_entity": "tool:stripe"}],
+        "decisions": [{"title": "Use Stripe", "outcome_entity": "tool:stripe", "status": "active"}],
+    }
+    await memory_src.insert.text("Ann likes Stripe.", source_id="note", facts=memory_facts)
+    memory_v2 = await memory_src.insert.text("Nothing.", source_id="note", replace_source=True, facts={})
+    out["replace_source_memory"] = {
+        "warnings": sorted([w.code, w.message] for w in memory_v2.warnings),
+        "decisions": [[d.title, d.status] for d in (await memory_src.decisions.list()).items],
+        "preferences": [p.id for p in (await memory_src.preferences.list("person:ann")).items],
+    }
     out["restated_source_supersede"] = {}
     for name, schema in (("plain", None), ("capped", SUPERSEDE_SCHEMA)):
         restating = SelfGraph(
@@ -5131,6 +5157,39 @@ async def code_impact(graph):
     ]
     await g.insert.facts({"entities": [{"type": "Function", "name": n} for n in "abcdefgx"], "relations": relations})
     await g.entities.delete("function:x")
+    java = {"language": "java"}
+    await g.insert.facts(
+        {
+            "entities": [
+                {"type": "Function", "name": "h"},
+                {"type": "Function", "name": "k"},
+                {"type": "Class", "name": "Service", "properties": java},
+                {"type": "Method", "name": "Service.Service", "properties": java},
+                {"type": "Method", "name": "Service.run", "properties": java},
+            ],
+            "relations": [
+                {"id": "relation:hs", "from_entity": "function:h", "type": "CONSTRUCTS", "to_entity": "class:service"},
+                {
+                    "id": "relation:sc",
+                    "from_entity": "class:service",
+                    "type": "CONTAINS",
+                    "to_entity": "method:service-service",
+                },
+                {
+                    "id": "relation:sr",
+                    "from_entity": "class:service",
+                    "type": "CONTAINS",
+                    "to_entity": "method:service-run",
+                },
+                {
+                    "id": "relation:ck",
+                    "from_entity": "method:service-service",
+                    "type": "CALLS",
+                    "to_entity": "function:k",
+                },
+            ],
+        }
+    )
 
     def walk(result):
         return [[r.entity.id, r.distance, r.via.id] for r in result.reached] + [result.truncated]
@@ -5144,6 +5203,9 @@ async def code_impact(graph):
                 walk(await g.code.impact("function:a", direction="out", max_depth=2)),
                 walk(await g.code.impact("function:a", direction="out", limit=3)),
                 walk(await g.code.impact("function:a", direction="out", as_of="2025-01-01")),
+                walk(await g.code.impact("function:h", direction="out")),
+                walk(await g.code.impact("function:k")),
+                walk(await g.code.impact("method:service-service", types=["CALLS"])),
             ],
             "full": await g.code.impact("Function:E", max_depth=1),
             "errors": [
@@ -5278,6 +5340,7 @@ async def citations(graph):
         "Zoë lives in Århus [2]. She moved in 2021 [1]!\r\nShe teaches 3 classes.[1][3]",
         "ZOË left Oslo in 1999 [ 1 , 7 ]? The Rest is unknown. [12]\n- Ok\n[1]",
         "Dr. Zoë, Ph.D. [1] Árhus 2021 [2].",
+        "Oslo hosts 9 schools [40, 41].",
     ]
     return to_jsonable(
         {
@@ -5288,6 +5351,8 @@ async def citations(graph):
                 await error_of(g.retrieve("Zoë", numbered="1")),
                 await error_of(g.check_citations("x", [{"n": 1}])),
                 await error_of(g.check_citations(None, [])),
+                await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
+                await error_of(g.check_citations("x", {"evidence": []})),
             ],
         }
     )
@@ -6458,7 +6523,10 @@ async def main():
                 outcomes.append({"rows": (await store.run_cypher(query)).rows})
             except SelfGraphError as exc:
                 outcomes.append({"error": str(exc), "code": exc.code})
-        ids = [r["id"] for r in (await store.run_cypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows]
+        ids = [
+            r["id"]
+            for r in (await store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows
+        ]
         await graph.close()
         json.dump({"outcomes": outcomes, "ids": ids}, sys.stdout, ensure_ascii=False)
         return

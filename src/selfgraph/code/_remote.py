@@ -81,13 +81,26 @@ def _local_git_dir(source: str) -> str:
     except OSError:
         return source
     if stat.S_ISREG(info.st_mode):
-        line = (Path(marker).read_text(encoding="utf-8", errors="strict").splitlines() or [""])[0].strip()
-        if line.startswith("gitdir:"):
-            target = line[len("gitdir:") :].strip()
+        text = Path(marker).read_text(encoding="utf-8", errors="strict").rstrip("\r\n")
+        if text.startswith("gitdir: "):
+            target = text[len("gitdir: ") :]
             if not os.path.isabs(target):
                 target = os.path.join(source, target)
             return os.path.realpath(target, strict=True)
     return os.path.realpath(marker, strict=True)
+
+
+def _common_dir(git_dir: str) -> str:
+    """Resolve the common directory a git directory shares objects and refs with.
+
+    @param git_dir (str): the real git directory.
+    @return (str): the real directory its commondir file names, or git_dir when it has none.
+    """
+    marker = os.path.join(git_dir, "commondir")
+    if not os.path.lexists(marker):
+        return git_dir
+    target = Path(marker).read_text(encoding="utf-8", errors="strict").rstrip("\r\n")
+    return os.path.realpath(os.path.join(git_dir, target), strict=True)
 
 
 def checked_source(root: str) -> str:
@@ -106,7 +119,8 @@ def checked_source(root: str) -> str:
         base = os.path.realpath(os.getcwd())
         if not url.path or (source != base and not _inside(source, base)):
             raise ValueError()
-        if not _inside(_local_git_dir(source), base):
+        git_dir = _local_git_dir(source)
+        if not _inside(git_dir, base) or not _inside(_common_dir(git_dir), base):
             raise ValueError()
         return Path(source).as_uri()
     except (OSError, ValueError):

@@ -65,6 +65,24 @@ function suite(spec: StoreSpec) {
     return g;
   };
 
+  it("retires a survivor relation the merge reasserted when it unmerges", async () => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+    };
+    const g = open({ schema, contradiction: "supersede" });
+    await g.insert.facts({ entities: ENTITIES.slice(0, 3) });
+    await g.relations.create(ADA, "WORKS_AT", ACME, { event_time: "2020-01-01", properties: { title: "engineer" } });
+    await g.relations.create(ADA, "WORKS_AT", ACME_W, { event_time: "2023-01-01", properties: { title: "CTO" } });
+    const before = await state(g);
+    await g.entities.merge(ACME, ACME_W);
+    const current = async () => (await g.relations.list()).items.map((r) => [r.to_entity, r.properties]);
+    expect(await current()).toEqual([[ACME, { title: "CTO" }]]);
+    await g.entities.unmerge((await g.entities.merges(ACME)).items[0]!.id);
+    expect(await current()).toEqual([[ACME_W, { title: "CTO" }]]);
+    expect(await state(g)).toEqual(before);
+  });
+
   it("moves everything to the survivor and unmerge restores it", async () => {
     const g = await graph();
     const before = (await state(g)) as [unknown, Record<string, unknown[]>];

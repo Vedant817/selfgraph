@@ -27,6 +27,32 @@ export const RESERVED_ID_PREFIXES: ReadonlySet<string> = new Set(ID_PREFIXES);
 
 const tagged = (prefix: (typeof ID_PREFIXES)[number], rest: string): string => `${prefix}:${rest}`;
 
+const ID_CACHE_SIZE = 1 << 16;
+const ENTITY_IDS = new Map<string, string>();
+const CANONICAL_IDS = new Map<string, string>();
+const REL_TYPES = new Map<string, string>();
+const RELATION_IDS = new Map<string, string>();
+
+/**
+ * Derive a pure id once per set of string arguments, deriving it directly for any other argument.
+ *
+ * @param cache (Map<string, string>): the bounded cache for this derivation; a thrown error is never cached.
+ * @param args (readonly unknown[]): the arguments the id derives from.
+ * @param derive (() => string): computes the id.
+ * @return (string): the derived id.
+ */
+function memo(cache: Map<string, string>, args: readonly unknown[], derive: () => string): string {
+  if (!args.every((arg) => typeof arg === "string")) return derive();
+  const key = JSON.stringify(args);
+  let id = cache.get(key);
+  if (id === undefined) {
+    id = derive();
+    if (cache.size >= ID_CACHE_SIZE) cache.delete(cache.keys().next().value!);
+    cache.set(key, id);
+  }
+  return id;
+}
+
 const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
 const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
 const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLASS}]+`, "gu");
@@ -240,11 +266,13 @@ export function rejectTypeColon(type: string): void {
  * @return (string): the derived entity id.
  */
 export function entityId(type: string, name: string): string {
-  requireStr("entity type", type);
-  requireStr("entity name", name);
-  rejectTypeColon(type);
-  const t = normalizeText(type);
-  return `${slug(t)}:${canonicalName(t, name)}`;
+  return memo(ENTITY_IDS, [type, name], () => {
+    requireStr("entity type", type);
+    requireStr("entity name", name);
+    rejectTypeColon(type);
+    const t = normalizeText(type);
+    return `${slug(t)}:${canonicalName(t, name)}`;
+  });
 }
 
 /**
@@ -256,7 +284,7 @@ export function entityId(type: string, name: string): string {
 export function canonicalId<T>(eid: T): T {
   if (typeof eid !== "string" || !eid.includes(":")) return eid;
   const at = eid.indexOf(":");
-  return `${slug(eid.slice(0, at))}:${nameSlug(eid.slice(at + 1))}` as T;
+  return memo(CANONICAL_IDS, [eid], () => `${slug(eid.slice(0, at))}:${nameSlug(eid.slice(at + 1))}`) as T;
 }
 
 /**
@@ -294,15 +322,17 @@ export function canonicalEntityId(eid: unknown): string {
  * @return (string): the canonical relation type.
  */
 export function normalizeRelType(type: string): string {
-  requireStr("relation type", type);
-  const split = pyStrip(normalizeText(type)).replace(CAMEL, "_");
-  const normalized = normalizeText(
-    upper(pyStrip(lower(split).replace(NON_IDENT, "_"), "_")).replace(DIGIT_LETTER, "_"),
-  );
-  if (!normalized) {
-    throw new ValidationError("relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'");
-  }
-  return normalized;
+  return memo(REL_TYPES, [type], () => {
+    requireStr("relation type", type);
+    const split = pyStrip(normalizeText(type)).replace(CAMEL, "_");
+    const normalized = normalizeText(
+      upper(pyStrip(lower(split).replace(NON_IDENT, "_"), "_")).replace(DIGIT_LETTER, "_"),
+    );
+    if (!normalized) {
+      throw new ValidationError("relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'");
+    }
+    return normalized;
+  });
 }
 
 /**
@@ -314,9 +344,11 @@ export function normalizeRelType(type: string): string {
  * @return (string): the derived relation id.
  */
 export function relationId(fromEntity: string, type: string, toEntity: string): string {
-  requireStr("from_entity", fromEntity);
-  requireStr("to_entity", toEntity);
-  return tagged("relation", hashParts(canonicalId(fromEntity), normalizeRelType(type), canonicalId(toEntity)));
+  return memo(RELATION_IDS, [fromEntity, type, toEntity], () => {
+    requireStr("from_entity", fromEntity);
+    requireStr("to_entity", toEntity);
+    return tagged("relation", hashParts(canonicalId(fromEntity), normalizeRelType(type), canonicalId(toEntity)));
+  });
 }
 
 /**
