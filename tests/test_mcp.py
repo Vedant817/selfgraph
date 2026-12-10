@@ -242,6 +242,24 @@ def test_run_cypher_guard_rejects_bypasses():
         assert not srv._is_blocked_query(query), query
 
 
+def test_run_cypher_guard_rejects_show_statements():
+    for query in (
+        "SHOW TRANSACTIONS",
+        "SHOW TRANSACTIONS YIELD currentQuery, parameters RETURN currentQuery, parameters",
+        "SHOW DATABASE SETTINGS",
+        "show users",
+        "SHOW PRIVILEGES",
+        "EXPLAIN SHOW SETTINGS",
+        "RETURN 1; SHOW CONFIG",
+    ):
+        assert srv._is_blocked_query(query), query
+        with pytest.raises(ValidationError, match="read-only") as exc:
+            run(srv.run_cypher(query))
+        assert exc.value.code == "read_only_query"
+    for query in ("MATCH (n) RETURN n.show AS x", "MATCH (n) RETURN n AS `show`", "RETURN 'SHOW USERS' AS x"):
+        assert not srv._is_blocked_query(query), query
+
+
 def test_run_cypher_guard_recognizes_adjacent_keyword_tokens():
     for fragment in ("42SET", ".5SET", "1.SET", "1.5e+2SET", "'text'SET", "/* text */SET", "]SET"):
         assert srv._is_blocked_query(f"RETURN {fragment}"), fragment

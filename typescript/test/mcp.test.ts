@@ -319,6 +319,24 @@ describe("MCP run_cypher guard", () => {
     }
   });
 
+  it("rejects SHOW statements", async () => {
+    for (const query of [
+      "SHOW TRANSACTIONS",
+      "SHOW TRANSACTIONS YIELD currentQuery, parameters RETURN currentQuery, parameters",
+      "SHOW DATABASE SETTINGS",
+      "show users",
+      "SHOW PRIVILEGES",
+      "EXPLAIN SHOW SETTINGS",
+      "RETURN 1; SHOW CONFIG",
+    ]) {
+      expect(isBlockedQuery(query), query).toBe(true);
+      expect(await mcpError("run_cypher", { query })).toMatchObject({ code: "read_only_query" });
+    }
+    for (const query of ["MATCH (n) RETURN n.show AS x", "MATCH (n) RETURN n AS `show`", "RETURN 'SHOW USERS' AS x"]) {
+      expect(isBlockedQuery(query), query).toBe(false);
+    }
+  });
+
   it("rejects INSERT, unicode escapes, bare keyword aliases, and chained admin statements", async () => {
     for (const q of BYPASSES) expect(isBlockedQuery(q), q).toBe(true);
     for (const q of READS) expect(isBlockedQuery(q), q).toBe(false);

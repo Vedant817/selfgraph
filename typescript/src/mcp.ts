@@ -79,7 +79,7 @@ const WB_END = `(?![${PY_WORD_CLASS}])`;
 const WRITE_CLAUSE = new RegExp(
   `${WB_START}(CREATE|INSERT|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|RENAME|TRUNCATE|FOREACH|COPY|LOAD|IMPORT|` +
     `EXPORT|INSTALL|UNINSTALL|ATTACH|USE|CALL|COMMENT|BEGIN|COMMIT|ROLLBACK|CHECKPOINT|GRANT|REVOKE|DENY|` +
-    `TERMINATE)${WB_END}`,
+    `TERMINATE|SHOW)${WB_END}`,
   "iu",
 );
 const UNICODE_ESCAPE = /(?<!\\)(?:\\\\)*\\[uU]/u;
@@ -90,7 +90,7 @@ const WORD_OR_NUMBER = new RegExp(
   "gu",
 );
 const PARAM = new RegExp(`\\$[${PY_WORD_CLASS}]+`, "gu");
-const READ_OPENERS = new RegExp(`^(MATCH|OPTIONAL|WITH|UNWIND|RETURN|SHOW|EXPLAIN|PROFILE)${WB_END}`, "iu");
+const READ_OPENERS = new RegExp(`^(MATCH|OPTIONAL|WITH|UNWIND|RETURN|EXPLAIN|PROFILE)${WB_END}`, "iu");
 const LEADING_BLANK = new RegExp(`^[${PY_WS_CLASS}\\x00]+`, "u");
 
 /**
@@ -333,10 +333,10 @@ function present<A extends Record<string, unknown>, K extends keyof A & string>(
 const MIN_TOKEN = 16;
 const READ_ONLY_MESSAGE =
   "run_cypher is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
-  "UNWIND, RETURN, SHOW, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
+  "UNWIND, RETURN, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
   "clause (CREATE, INSERT, MERGE, SET, DELETE, DETACH, REMOVE, DROP, ALTER, RENAME, TRUNCATE, FOREACH, " +
   "CALL, LOAD, COPY, IMPORT, EXPORT, INSTALL, UNINSTALL, ATTACH, USE, COMMENT, GRANT, REVOKE, DENY, and " +
-  "transaction or admin commands such as BEGIN, COMMIT, TERMINATE), even as a bare alias or variable " +
+  "transaction or admin commands such as BEGIN, COMMIT, TERMINATE, SHOW), even as a bare alias or variable " +
   "name (backtick-quote it), and no unicode escape (pass such text as a parameter). Use the typed " +
   "resources or insert for writes.";
 
