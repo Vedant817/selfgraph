@@ -729,17 +729,17 @@ async def sync_folder(
     full_result: StrictBool = False,
 ) -> dict[str, Any]:
     """Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id is
-    its path relative to directory, and only the files whose text or extraction settings changed are extracted again.
-    directory is inside the server's working directory; nothing outside it is read, and a linked file that leads outside
-    it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden directories and
-    what .gitignore and .selfgraphignore files exclude are skipped). remove_missing retires the sources an earlier sync
-    of directory wrote for files now gone, whatever globs matches, so relations only they stated are invalidated; it
-    retires nothing when a subdirectory cannot be read. resolver and contradiction override the server's for this call.
-    chunking markdown splits each changed file on headings, as insert_text does. force extracts every file again.
-    Returns each source's status (added, updated, unchanged, removed) with its insert result or source diff, and every
-    warning, with a source_skipped warning per file that could not be read as text. Each insert result is cut as
-    insert_text's is, each source diff and the warnings are cut the same way and counted in counts, and truncated is
-    set when any list was cut; full_result returns every full record.
+    the folder's name and its path inside it, such as notes/a.md, and only the files whose text or extraction settings
+    changed are extracted again. directory is inside the server's working directory; nothing outside it is read, and a
+    linked file that leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans
+    directories, hidden directories and what .gitignore and .selfgraphignore files exclude are skipped). remove_missing
+    retires the sources an earlier sync of a folder with that name wrote for files now gone, whatever globs matches, so
+    relations only they stated are invalidated; it retires nothing when a subdirectory cannot be read. resolver and
+    contradiction override the server's for this call. chunking markdown splits each changed file on headings, as
+    insert_text does. force extracts every file again. Returns each source's status (added, updated, unchanged, removed)
+    with its insert result or source diff, and every warning, with a source_skipped warning per file that could not be
+    read as text. Each insert result is cut as insert_text's is, each source diff and the warnings are cut the same way
+    and counted in counts, and truncated is set when any list was cut; full_result returns every full record.
     """
     folder = Path(code_roots([directory], "sync_folder")[0])
     if not folder.is_dir():

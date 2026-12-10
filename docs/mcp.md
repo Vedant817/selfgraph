@@ -627,8 +627,10 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   Every `source_failed` warning is kept, since it is a failed source's only
   reason. The top-level `counts.warnings` is the number of warnings before the
   cut, and `truncated` is true when any list was cut.
-- `remove_missing` retires only the sources an earlier sync of the same
-  directory wrote for files no longer on disk, whatever `globs` matches, and
+- Each file's source id is the directory's name and its path inside it, such
+  as `notes/a.md`, as with the CLI.
+- `remove_missing` retires only the sources an earlier sync of a directory with
+  the same name wrote for files no longer on disk, whatever `globs` matches, and
   nothing when a subdirectory could not be read, so the tool is marked idempotent and not destructive, like
   `index_code`: nothing is deleted and syncing a file again adds it back.
 

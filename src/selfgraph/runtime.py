@@ -1138,13 +1138,11 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
             with os.scandir(directory) as listing:
                 entries = list(listing)
         except OSError:
-            scan.unreadable.append((prefix or "./", "it cannot be read"))
+            scan.unreadable.append((prefix, "it cannot be read"))
             continue
         found, failed = ignore_rules(str(directory), prefix.rstrip("/"), {entry.name for entry in entries})
         if failed:
-            scan.unreadable += [
-                (prefix or "./", f"its {name} is a link, over 64 KiB, or cannot be read") for name in failed
-            ]
+            scan.unreadable += [(prefix, f"its {name} is a link, over 64 KiB, or cannot be read") for name in failed]
             continue
         rules = [*rules, *found]
         for entry in entries:
@@ -1245,10 +1243,10 @@ async def sync_files(
     inside: str | None = None,
     **options: Any,
 ) -> SyncResult:
-    """Sync the changed files of a folder, leaving the others and every file still on disk as they are.
+    """Sync the changed files of a folder as sources named by the folder's name and their relative path.
 
     @param graph (SelfGraph): the open graph.
-    @param folder (Path): the synced folder.
+    @param folder (Path): the synced folder, whose name also scopes remove_missing.
     @param scan (FolderScan): the folder's scan.
     @param changed (Collection[str]): the files to read and sync.
     @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
@@ -1258,23 +1256,28 @@ async def sync_files(
     """
     if scan.unreadable:
         options["remove_missing"] = False
+    real = os.path.realpath(folder)
+    name = os.path.basename(real)
+    prefix = f"{name}/" if name else ""
     kept = scan.kept if options.get("remove_missing") is True else ()
-    sources: dict[str, str | None] = dict.fromkeys(p for p in kept if not _is_blank(p) and not _has_control(p))
+    sources: dict[str, str | None] = dict.fromkeys(prefix + p for p in kept if not _is_blank(p) and not _has_control(p))
     skipped = [
-        InsertWarning(code="source_skipped", message=f"{path} was skipped: {reason}")
+        InsertWarning(code="source_skipped", message=f"{prefix + path or './'} was skipped: {reason}")
         for path, reason in sorted(scan.unreadable)
     ]
     skipped += [
-        InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read", source_id=path)
+        InsertWarning(
+            code="source_skipped", message=f"{prefix}{path} was skipped: it cannot be read", source_id=prefix + path
+        )
         for path in sorted(scan.failed)
     ]
     for path in sorted(scan.found):
         text, reason = _source_text(folder, path, inside) if path in changed else (None, None)
-        sources[path] = text
+        sources[prefix + path] = text
         if reason is not None:
-            message = f"{path} was skipped: {reason}"
-            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=path))
-    result = await graph.insert.sync(sources, folder=os.path.realpath(folder), **options)
+            message = f"{prefix}{path} was skipped: {reason}"
+            skipped.append(InsertWarning(code="source_skipped", message=message, source_id=prefix + path))
+    result = await graph.insert.sync(sources, folder=name or real, **options)
     result.warnings[:0] = skipped
     return result
 

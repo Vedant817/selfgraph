@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -68,8 +68,14 @@ it("keeps every failed source's warning", async () => {
     counts: { warnings: number };
     truncated: boolean;
   };
-  expect(out.sources.filter((s) => s.status === "failed").map((s) => s.source_id)).toEqual(["y.md", "z.md"]);
-  expect(out.warnings.filter((w) => w.code === "source_failed").map((w) => w.source_id)).toEqual(["y.md", "z.md"]);
+  expect(out.sources.filter((s) => s.status === "failed").map((s) => s.source_id)).toEqual([
+    "failed/y.md",
+    "failed/z.md",
+  ]);
+  expect(out.warnings.filter((w) => w.code === "source_failed").map((w) => w.source_id)).toEqual([
+    "failed/y.md",
+    "failed/z.md",
+  ]);
   expect([out.counts, out.warnings.length, out.truncated]).toEqual([{ warnings: 57 }, 50, true]);
 });
 
@@ -88,25 +94,29 @@ it("syncs a folder inside the MCP server's working directory", async () => {
   try {
     const first = (await callTool("sync_folder", { directory: "notes" })).result as Synced;
     expect(first.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["a.md", "added"],
-      ["b.txt", "added"],
-      ["inner.md", "added"],
+      ["notes/a.md", "added"],
+      ["notes/b.txt", "added"],
+      ["notes/inner.md", "added"],
     ]);
     expect(first.warnings.slice(0, 1).map((w) => [w.code, w.source_id, w.message])).toEqual([
-      ["source_skipped", "outer.md", "outer.md was skipped: it leads outside the server's working directory"],
+      [
+        "source_skipped",
+        "notes/outer.md",
+        "notes/outer.md was skipped: it leads outside the server's working directory",
+      ],
     ]);
     const args = { directory: "notes", globs: ["*.md"], remove_missing: true };
     const narrowed = (await callTool("sync_folder", args)).result as Synced;
     expect(narrowed.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["a.md", "unchanged"],
-      ["inner.md", "unchanged"],
+      ["notes/a.md", "unchanged"],
+      ["notes/inner.md", "unchanged"],
     ]);
     rmSync(join(root, "notes", "b.txt"));
     const second = (await callTool("sync_folder", args)).result as Synced;
     expect(second.sources.map((s) => [s.source_id, s.status])).toEqual([
-      ["a.md", "unchanged"],
-      ["b.txt", "removed"],
-      ["inner.md", "unchanged"],
+      ["notes/a.md", "unchanged"],
+      ["notes/b.txt", "removed"],
+      ["notes/inner.md", "unchanged"],
     ]);
     expect([second.sources[1]!.source_diff!.retired.length > 0, second.warnings.at(-1)!.code]).toEqual([
       true,
@@ -150,10 +160,32 @@ it("skips what .gitignore and .selfgraphignore exclude", async () => {
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
   try {
     const out = (await callTool("sync_folder", { directory: "." })).result as Synced;
-    expect(out.sources.map((s) => s.source_id)).toEqual(["drafts/keep.md", "meeting.md"]);
+    expect(out.sources.map((s) => s.source_id)).toEqual(["ignored/drafts/keep.md", "ignored/meeting.md"]);
     expect(out.warnings[0]!.message).toBe(
-      "linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read",
+      "ignored/linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read",
     );
+  } finally {
+    cwd.mockRestore();
+  }
+});
+
+it("retires a file deleted after the project folder moved", async () => {
+  const [before, after] = [join(dir, "proj-a"), join(dir, "proj-b")];
+  mkdirSync(join(before, "notes"), { recursive: true });
+  writeFileSync(join(before, "notes", "a.md"), "Ann Lee works at Acme Corp.");
+  writeFileSync(join(before, "notes", "b.md"), "Bob Ray works at Globex Inc.");
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: uniqueNs("mcp_sync_moved") });
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(before);
+  try {
+    await callTool("sync_folder", { directory: "notes" });
+    renameSync(before, after);
+    rmSync(join(after, "notes", "b.md"));
+    cwd.mockReturnValue(after);
+    const out = (await callTool("sync_folder", { directory: "notes", remove_missing: true })).result as Synced;
+    expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
+      ["notes/a.md", "unchanged"],
+      ["notes/b.md", "removed"],
+    ]);
   } finally {
     cwd.mockRestore();
   }

@@ -24,24 +24,28 @@ def test_mcp_sync_folder_syncs_a_folder_inside_the_working_directory(tmp_path, m
     with mcp_session(prefix="mcp-sync") as srv:
         out = run(srv.sync_folder("notes"))
         assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
-            ("a.md", "added"),
-            ("b.txt", "added"),
-            ("inner.md", "added"),
+            ("notes/a.md", "added"),
+            ("notes/b.txt", "added"),
+            ("notes/inner.md", "added"),
         ]
         assert [(w["code"], w["source_id"], w["message"]) for w in out["warnings"][:1]] == [
-            ("source_skipped", "outer.md", "outer.md was skipped: it leads outside the server's working directory"),
+            (
+                "source_skipped",
+                "notes/outer.md",
+                "notes/outer.md was skipped: it leads outside the server's working directory",
+            ),
         ]
         out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))
         assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
-            ("a.md", "unchanged"),
-            ("inner.md", "unchanged"),
+            ("notes/a.md", "unchanged"),
+            ("notes/inner.md", "unchanged"),
         ]
         (root / "notes" / "b.txt").unlink()
         out = run(srv.sync_folder("notes", globs=["*.md"], remove_missing=True))
         assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
-            ("a.md", "unchanged"),
-            ("b.txt", "removed"),
-            ("inner.md", "unchanged"),
+            ("notes/a.md", "unchanged"),
+            ("notes/b.txt", "removed"),
+            ("notes/inner.md", "unchanged"),
         ]
         assert out["sources"][1]["source_diff"]["retired"] and out["warnings"][-1]["code"] == "fact_retired_by_source"
         for outside in ("..", str(tmp_path), "notes/../.."):
@@ -87,8 +91,9 @@ def test_mcp_sync_folder_keeps_every_failed_source_warning(tmp_path):
     g = fresh_graph("mcp-sync-failed", extractor=FailingExtractor())
     scan = scan_folder(tmp_path, [sync_glob("**/*.md")])
     out = bounded_sync(to_jsonable(surfaced(run(sync_files(g, tmp_path, scan, scan.found.keys())))))
-    assert [s["source_id"] for s in out["sources"] if s["status"] == "failed"] == ["y.md", "z.md"]
-    assert [w["source_id"] for w in out["warnings"] if w["code"] == "source_failed"] == ["y.md", "z.md"]
+    failed = [f"{tmp_path.name}/y.md", f"{tmp_path.name}/z.md"]
+    assert [s["source_id"] for s in out["sources"] if s["status"] == "failed"] == failed
+    assert [w["source_id"] for w in out["warnings"] if w["code"] == "source_failed"] == failed
     assert (out["counts"], len(out["warnings"]), out["truncated"]) == ({"warnings": 57}, 50, True)
 
 
@@ -104,7 +109,28 @@ def test_mcp_sync_folder_skips_what_gitignore_and_selfgraphignore_exclude(tmp_pa
     monkeypatch.chdir(tmp_path)
     with mcp_session(prefix="mcp-sync-ignore") as srv:
         out = run(srv.sync_folder("."))
-    assert [s["source_id"] for s in out["sources"]] == ["drafts/keep.md", "meeting.md"]
+    assert [s["source_id"] for s in out["sources"]] == [
+        f"{tmp_path.name}/drafts/keep.md",
+        f"{tmp_path.name}/meeting.md",
+    ]
     assert (
-        out["warnings"][0]["message"] == "linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read"
+        out["warnings"][0]["message"]
+        == f"{tmp_path.name}/linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read"
     )
+
+
+def test_mcp_sync_folder_retires_a_file_deleted_after_the_project_moved(tmp_path, monkeypatch):
+    (tmp_path / "proj-a" / "notes").mkdir(parents=True)
+    (tmp_path / "proj-a" / "notes" / "a.md").write_text("Ann Lee works at Acme Corp.", encoding="utf-8")
+    (tmp_path / "proj-a" / "notes" / "b.md").write_text("Bob Ray works at Globex Inc.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "proj-a")
+    with mcp_session(prefix="mcp-sync-moved") as srv:
+        run(srv.sync_folder("notes"))
+        (tmp_path / "proj-a").rename(tmp_path / "proj-b")
+        (tmp_path / "proj-b" / "notes" / "b.md").unlink()
+        monkeypatch.chdir(tmp_path / "proj-b")
+        out = run(srv.sync_folder("notes", remove_missing=True))
+    assert [(s["source_id"], s["status"]) for s in out["sources"]] == [
+        ("notes/a.md", "unchanged"),
+        ("notes/b.md", "removed"),
+    ]
