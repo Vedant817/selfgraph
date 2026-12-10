@@ -190,3 +190,65 @@ it("retires a file deleted after the project folder moved", async () => {
     cwd.mockRestore();
   }
 });
+
+/**
+ * Build a repository whose ignore rules sit above its notes folder, with a fake home for git's global files.
+ *
+ * @param name (string): the test directory name.
+ * @return ([string, string]): the fake home and the repository root.
+ */
+function outerRepo(name: string): [string, string] {
+  const home = join(dir, name, "home");
+  const repo = join(dir, name, "repo");
+  mkdirSync(join(home, "xdg", "git"), { recursive: true });
+  mkdirSync(join(repo, ".git", "info"), { recursive: true });
+  mkdirSync(join(repo, "notes", "private"), { recursive: true });
+  for (const file of ["a.md", "db.secret.md", "excluded.md", "plan.draft.md", "private/p.md"]) {
+    writeFileSync(join(repo, "notes", file), "Alice met Bob at Acme.");
+  }
+  writeFileSync(join(repo, ".gitignore"), "notes/private/\n*.secret.md\n");
+  writeFileSync(join(repo, ".git", "info", "exclude"), "notes/excluded.md\n");
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("XDG_CONFIG_HOME", join(home, "xdg"));
+  return [home, repo];
+}
+
+it("applies the repository ignore rules above the synced folder", async () => {
+  const [home, repo] = outerRepo("outer");
+  writeFileSync(join(home, ".gitconfig"), '[user]\n\tname = x\n[core]\n\texcludesFile = "~/global-ignore"\n');
+  writeFileSync(join(home, "global-ignore"), "*.draft.md\n");
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: uniqueNs("mcp_sync_outer") });
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(repo);
+  try {
+    const out = (await callTool("sync_folder", { directory: "notes" })).result as Synced;
+    expect(out.sources.map((s) => s.source_id)).toEqual(["notes/a.md"]);
+  } finally {
+    cwd.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("reads the default global excludes file and skips a folder under an ignored directory", () => {
+  const [home, repo] = outerRepo("outer-default");
+  writeFileSync(join(home, "xdg", "git", "ignore"), "*.draft.md\n");
+  try {
+    expect([...scanFolder(join(repo, "notes"), [globPattern("**/*.md")]).found.keys()].sort()).toEqual(["a.md"]);
+    writeFileSync(join(repo, ".gitignore"), "/notes/\n");
+    expect([...scanFolder(join(repo, "notes", "private"), [globPattern("**/*.md")]).found.keys()]).toEqual([]);
+    expect([...scanFolder(repo, [globPattern("**/*.md")]).found.keys()]).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("treats a dangling global excludes link as absent", () => {
+  const [home, repo] = outerRepo("outer-dangling");
+  symlinkSync(join(dir, "outer-dangling", "nowhere"), join(home, "xdg", "git", "ignore"));
+  try {
+    const scan = scanFolder(join(repo, "notes"), [globPattern("**/*.md")]);
+    expect([...scan.found.keys()].sort()).toEqual(["a.md", "plan.draft.md"]);
+    expect(scan.unreadable).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

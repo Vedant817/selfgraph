@@ -170,9 +170,11 @@ def test_cli_sync_retires_an_emptied_file_and_leaves_other_sources(capsys, tmp_p
 
 
 def test_cli_sync_exits_1_after_printing_when_a_source_failed(capsys, tmp_path, monkeypatch):
-    (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
-    (tmp_path / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
-    (tmp_path / "bad.md").write_bytes(b"Caf\xe9")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    (vault / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
+    (vault / "bad.md").write_bytes(b"Caf\xe9")
     g = fresh_graph("sync-cli-exit", extraction="regex")
     text, down = g.insert._text, []
 
@@ -182,16 +184,16 @@ def test_cli_sync_exits_1_after_printing_when_a_source_failed(capsys, tmp_path, 
         return await text(body, **options)
 
     def sync() -> tuple[int, list[tuple[str, str]]]:
-        code = run(dispatch(g, build_parser().parse_args(["sync", str(tmp_path)])))
+        code = run(dispatch(g, build_parser().parse_args(["sync", str(vault)])))
         return code, [(s["source_id"], s["status"]) for s in json.loads(capsys.readouterr().out)["sources"]]
 
     monkeypatch.setattr(g.insert, "_text", flaky)
-    assert sync() == (0, [("a.md", "added"), ("b.md", "added")])
-    (tmp_path / "a.md").write_text("BOOM", encoding="utf-8")
-    assert sync() == (1, [("a.md", "failed"), ("b.md", "unchanged")])
-    (tmp_path / "b.md").write_text("Bob knows Dan.", encoding="utf-8")
+    assert sync() == (0, [("vault/a.md", "added"), ("vault/b.md", "added")])
+    (vault / "a.md").write_text("BOOM", encoding="utf-8")
+    assert sync() == (1, [("vault/a.md", "failed"), ("vault/b.md", "unchanged")])
+    (vault / "b.md").write_text("Bob knows Dan.", encoding="utf-8")
     down.append(True)
-    assert sync() == (1, [("a.md", "failed"), ("b.md", "failed")])
+    assert sync() == (1, [("vault/a.md", "failed"), ("vault/b.md", "failed")])
 
 
 def test_cli_sync_rejects_a_missing_directory_and_a_bad_interval(tmp_path):

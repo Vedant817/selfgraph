@@ -1,6 +1,17 @@
-import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  type Stats,
+  statSync,
+} from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { basename, join, sep } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { maskUri, ValidationError } from "../errors.js";
 import { comparePy, isPlainObject, pyRepr } from "../internal/py.js";
 import { CODE_LIMITS, type CodeLimits, type CodeNotice, type CodeSkip } from "../models.js";
@@ -161,6 +172,113 @@ export function ignoreRules(directory: string, rel: string, names: Iterable<stri
     }
   }
   return [rules, failed];
+}
+
+/**
+ * Tell whether a path exists, without following a link.
+ *
+ * @param path (string): the path.
+ * @return (boolean): true when an entry, even a dangling link, is there.
+ */
+function lexists(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
+/**
+ * Read a file git reads, following a link, or null when it or its link target does not exist.
+ *
+ * @param path (string): the file path.
+ * @return (string | null): the text; throws when it exists but cannot be read or is over 64 KiB.
+ */
+function gitFile(path: string): string | null {
+  let data: Uint8Array | null;
+  try {
+    data = readBounded(realpathSync(path), IGNORE_FILE_BYTES);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw err;
+  }
+  if (data === null) throw new Error("too large");
+  return LENIENT.decode(data);
+}
+
+/**
+ * Read a repository's global excludes file (core.excludesFile, else git's default) and info/exclude into rules.
+ *
+ * @param root (string): the repository root.
+ * @return (Rule[]): the rules, the global ones first; throws when a file git reads cannot be read.
+ */
+function gitRules(root: string): Rule[] {
+  let gitdir = join(root, ".git");
+  if (!statSync(gitdir, { throwIfNoEntry: false })?.isDirectory()) {
+    gitdir = resolve(
+      root,
+      (gitFile(gitdir) ?? "")
+        .trim()
+        .replace(/^gitdir:/, "")
+        .trim(),
+    );
+  }
+  const common = resolve(gitdir, (gitFile(join(gitdir, "commondir")) ?? ".").trim());
+  const home = homedir();
+  const xdg = process.env.XDG_CONFIG_HOME || join(home, ".config");
+  let excludes = join(xdg, "git", "ignore");
+  for (const config of [join(xdg, "git", "config"), join(home, ".gitconfig"), join(common, "config")]) {
+    let section = "";
+    for (const raw of (gitFile(config) ?? "").split("\n")) {
+      const line = raw.trim();
+      if (line.startsWith("[")) section = line.slice(1, line.indexOf("]")).trim().toLowerCase();
+      const eq = line.indexOf("=");
+      if (section !== "core" || eq < 0 || line.slice(0, eq).trim().toLowerCase() !== "excludesfile") continue;
+      let value = line.slice(eq + 1).trim();
+      value = value.startsWith('"') ? value.slice(1).split('"')[0]! : value.split(/[#;]/)[0]!.trim();
+      value = value.startsWith("~/") ? join(home, value.slice(2)) : value;
+      excludes = value || excludes;
+    }
+  }
+  return [
+    ...parseRules(gitFile(excludes) ?? "", ""),
+    ...parseRules(gitFile(join(common, "info", "exclude")) ?? "", ""),
+  ];
+}
+
+/**
+ * Read the ignore rules git applies to a folder from above it, up to its repository root and git's own files.
+ *
+ * @param folder (string): the folder.
+ * @return ([string, Rule[], boolean, string[]]): the folder's path relative to the repository root ("" outside a repository or at its root); the global excludes, info/exclude, and ancestor ignore file rules with bases relative to that root; whether the folder or a directory above it is ignored; and the ignore files that could not be read.
+ */
+export function outerRules(folder: string): [string, Rule[], boolean, string[]] {
+  const real = realpathSync(folder);
+  let root = real;
+  while (!lexists(join(root, ".git"))) {
+    if (dirname(root) === root) return ["", [], false, []];
+    root = dirname(root);
+  }
+  const lead = real === root ? "" : relative(root, real).split(sep).join("/");
+  const failed: string[] = [];
+  let rules: Rule[];
+  try {
+    rules = gitRules(root);
+  } catch {
+    rules = [];
+    failed.push("a git exclude or config file");
+  }
+  let rel = "";
+  for (const part of lead ? lead.split("/") : []) {
+    const directory = join(root, rel);
+    const [found, bad] = ignoreRules(
+      directory,
+      rel,
+      IGNORE_FILES.filter((name) => lexists(join(directory, name))),
+    );
+    rules.push(...found);
+    failed.push(...bad.map((name) => (rel ? `${rel}/${name}` : name)));
+    rel = rel ? `${rel}/${part}` : part;
+    if (ignored(rules, rel, true)) return [lead, rules, true, failed];
+  }
+  return [lead, rules, false, failed];
 }
 
 export interface WalkOptions {
