@@ -519,8 +519,21 @@ class SQLiteStore(AutoCommitStore):
         sql = f"UPDATE edges SET {', '.join(sets)} WHERE ns = ? AND sid = ? AND is_current = 1"
         await self._write(sql, [*params, ns, id])
 
-    async def delete_edges(self, ns: str, id: str) -> int:
-        return await self._write("DELETE FROM edges WHERE ns = ? AND sid = ?", (ns, id))
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
+        if revisions is None:
+            return await self._write("DELETE FROM edges WHERE ns = ? AND sid = ?", (ns, id))
+        revs = [int(r) for r in revisions]
+        marks = ", ".join("?" * len(revs))
+        return await self._write(
+            f"DELETE FROM edges WHERE ns = ? AND sid = ? AND revision IN ({marks})", (ns, id, *revs)
+        )
 
     async def match_edges(
         self,

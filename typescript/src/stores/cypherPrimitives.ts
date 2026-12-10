@@ -684,10 +684,14 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
     await this._run(`MATCH ${pattern} WHERE r.is_current = true SET r += $props`, { ...params, props });
   }
 
-  async deleteEdges(ns: string, id: string): Promise<number> {
+  async deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number> {
     const found = await this.byId(ns, id);
     if (found === null) return 0;
     const [pattern, params] = found;
+    if (revisions !== undefined) {
+      const query = `MATCH ${pattern} WHERE r.revision IN $revs DELETE r RETURN count(r) AS n`;
+      return toCount((await this._run(query, { ...params, revs: revisions.map(Number) })).rows);
+    }
     const res = await this._run(`MATCH ${pattern} DELETE r RETURN count(r) AS n`, params);
     await this._run(`MATCH (k:${L_EDGE_KEY} {id:$id, ns:$ns}) DELETE k`, { id, ns });
     return toCount(res.rows);

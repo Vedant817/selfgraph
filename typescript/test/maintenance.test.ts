@@ -7,6 +7,7 @@ import {
   ANN_AT_ACME,
   captureLog,
   captureWarnings,
+  countStoreWrites,
   forEachStore,
   freshGraphs,
   SINGLE_EMPLOYER,
@@ -322,6 +323,57 @@ function suite(spec: StoreSpec) {
     expect(plan.relation_ids).toEqual([globex]);
     await g.maintenance.prune({ older_than: later(0.0005), relation_types: ["WORKS_AT"], dry_run: false });
     expect((await g.relations.list({ include_invalidated: true })).items.map((r) => r.id)).toEqual([acme]);
+  });
+
+  it("keeps current facts when a history prune is cut off at any write, and a retry finishes it", async () => {
+    const build = async () => {
+      const g = open({ contradiction: "supersede", schema: SINGLE_EMPLOYER });
+      await g.insert.facts({ entities: ANN_AT_ACME.entities });
+      const ids: string[] = [];
+      for (const [company, year] of [
+        ["acme", 2020],
+        ["globex", 2021],
+      ] as const) {
+        const res = await g.insert.facts({ relations: [worksAt("person:ann", `company:${company}`, year)] });
+        ids.push(res.relations[0]!.id);
+      }
+      for (const name of ["Bo", "Cy"]) {
+        await g.entities.create(name, "Person");
+        ids.push((await g.relations.create("person:ann", "KNOWS", `person:${name.toLowerCase()}`)).id);
+      }
+      for (const rid of ids.slice(1)) for (const v of [1, 2]) await g.relations.update(rid, { set_properties: { v } });
+      return g;
+    };
+    const history = async (g: SelfGraph) =>
+      (await g.exportSnapshot())
+        .filter((r) => r.kind === "edge" && ["KNOWS", "WORKS_AT"].includes(r.type as string))
+        .map((r) => {
+          const p = r.props as { id: string; revision: number; is_current: boolean };
+          return [p.id, p.revision, p.is_current] as const;
+        })
+        .sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1));
+    const cutoff = later(0.0005);
+    const clean = await build();
+    const current = (await history(clean)).filter((e) => e[2]);
+    const writes = await countStoreWrites(clean, null, async () => {
+      await clean.maintenance.prune({ retired_before: cutoff, dry_run: false });
+    });
+    const whole = await history(clean);
+    expect(whole).toEqual(current);
+    for (let cut = 0; cut < writes.length; cut++) {
+      const g = await build();
+      await countStoreWrites(g, cut, async () => {
+        await expect(g.maintenance.prune({ retired_before: cutoff, dry_run: false })).rejects.toThrow(
+          "connection lost",
+        );
+      });
+      expect(
+        (await history(g)).filter((e) => e[2]),
+        `cut at write ${cut}: ${writes[cut]}`,
+      ).toEqual(current);
+      await g.maintenance.prune({ retired_before: cutoff, dry_run: false });
+      expect(await history(g), `cut at write ${cut}: ${writes[cut]}`).toEqual(whole);
+    }
   });
 
   it("compacts history retired before a time and prunes orphaned entities", async () => {

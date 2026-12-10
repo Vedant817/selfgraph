@@ -948,17 +948,24 @@ class CypherPrimitives(CypherRunner):
         pattern, params = found
         return count_of((await self._run(f"MATCH {pattern} RETURN count(r) AS n", params)).rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
-        """Delete every version of an edge by id.
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions, which keeps its key.
 
         @param ns (str): namespace.
         @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
         @return (int): the number deleted.
         """
         found = await self._by_id(ns, id)
         if found is None:
             return 0
         pattern, params = found
+        if revisions is not None:
+            res = await self._run(
+                f"MATCH {pattern} WHERE r.revision IN $revs DELETE r RETURN count(r) AS n",
+                {**params, "revs": [int(r) for r in revisions]},
+            )
+            return count_of(res.rows)
         res = await self._run(f"MATCH {pattern} DELETE r RETURN count(r) AS n", params)
         await self._run(f"MATCH (k:{L_EDGE_KEY} {{id:$id, ns:$ns}}) DELETE k", {"id": id, "ns": ns})
         return count_of(res.rows)

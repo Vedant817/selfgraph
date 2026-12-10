@@ -1259,10 +1259,11 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     await this._run(`${SET_BY_SID} AND r.is_current = true${remove} SET ${assignments.join(", ")}`, params);
   }
 
-  async deleteEdges(ns: string, id: string): Promise<number> {
+  async deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number> {
+    const only = revisions === undefined ? "" : " AND r.revision IN $revs";
     const res = await this._run(
-      `MATCH (a)-[r:${EDGE} {sid: $sid}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} DELETE r RETURN count(r) AS n`,
-      await this.sidSources(ns, id),
+      `MATCH (a)-[r:${EDGE} {sid: $sid}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")}${only} DELETE r RETURN count(r) AS n`,
+      { ...(await this.sidSources(ns, id)), ...(revisions === undefined ? {} : { revs: revisions.map(Number) }) },
     );
     return toCount(res.rows);
   }

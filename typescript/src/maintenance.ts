@@ -566,7 +566,7 @@ export async function scanHistory(runner: GraphPrimitives, ns: string): Promise<
 /**
  * Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
  *
- * A relation deleted whole goes through the normal delete. A trimmed relation is rewritten with only the versions it keeps, each under its own revision.
+ * A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so a run cut off part way never touches a version it keeps, and running it again finishes the rest.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
@@ -587,18 +587,18 @@ export async function compactHistory(
   const found = await ops.relationVersions(runner, ns, rids);
   const sources = new Set([...found.values()].flatMap((edges) => edges.map((e) => e.from_id)));
   await ops.lockNodes(runner, ns, L_ENTITY, [...sources].sort(comparePy));
-  const [whole, certified, keep] = planHistory(await ops.relationVersions(runner, ns, rids), before, includeCertified);
-  const rows: EdgeWrite[] = [...keep.values()].flatMap((edges) =>
-    edges.map((e) => [e.type, e.from_id, e.to_id, e.props] as EdgeWrite),
-  );
-  ops.precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
+  const versions = await ops.relationVersions(runner, ns, rids);
+  const [whole, certified, keep] = planHistory(versions, before, includeCertified);
   const counts = await ops.deleteRelations(runner, ns, whole, caps);
   const trimmed = new Map<string, number>();
   for (const [rid, edges] of keep) {
-    trimmed.set(rid, (await runner.deleteEdges(ns, rid)) - edges.length);
+    const kept = new Set(edges.map(ops.revisionOf));
+    const doomed = [...new Set(versions.get(rid)!.map(ops.revisionOf))]
+      .filter((r) => !kept.has(r))
+      .sort((a, b) => a - b);
+    trimmed.set(rid, await runner.deleteEdges(ns, rid, doomed));
     counts.deleted_relation_versions += trimmed.get(rid)!;
   }
-  if (rows.length) await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
   return [{ counts, entity_ids: [], relation_ids: whole, certified, merge_ids: [] }, trimmed];
 }
 
