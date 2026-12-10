@@ -128,7 +128,7 @@ function suite(spec: StoreSpec) {
   });
 
   it("931: the dotted suffix scan is linear in the dotted run", () => {
-    // A new length on each run, so a retry cannot read the id that the cache kept from a failed run.
+    /** A new length on each run, so a retry cannot read the id that the cache kept from a failed run. */
     const n = 100000 + dottedRuns++;
     const started = performance.now();
     expect(entityId("Company", `${"a.".repeat(n)}!`)).toBe(`company:${Array(n).fill("a").join("-")}`);
