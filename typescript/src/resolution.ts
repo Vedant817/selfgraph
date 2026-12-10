@@ -602,6 +602,61 @@ function root(parent: Map<string, string>, eid: string): string {
 }
 
 /**
+ * For each entity of one type, the later ones with a name or alias pair that may reach the floor in similarity. A pair can reach it only when its digit runs and suffixes match (see distinctNames) and scored reaches it. Token Jaccard needs a share of the words and Jaro-Winkler a count of the characters (see overlapNeeded); with each name's words and characters ranked rarest first, two names that share that many share one of the first few, so only pairs sharing one of those are scored.
+ *
+ * @param bucket (Entity[]): the entities of one type, in id order.
+ * @param floor (number): the similarity to reach.
+ * @return (Generator<Set<number>>): for each entity in turn, the positions after it with a pair that may reach the floor.
+ */
+function* similarLater(bucket: Entity[], floor: number): Generator<Set<number>> {
+  const forms = bucket.map((ent) =>
+    [ent.name, ...ent.aliases].map((name) => {
+      const [digits, , suffixes] = distinguishers(words(name));
+      return [JSON.stringify([digits, suffixes]), surfaceOf(name)] as const;
+    }),
+  );
+  const lengths = new Set(forms.flatMap((tagged) => tagged.map(([, s]) => s.length)));
+  const rarity = new Map<string, number>();
+  const tokens = (tag: string, s: Surface): string[][] =>
+    [s.words, s.held].map((toks) => [...toks].map((t) => `${tag}\u0001${t}`));
+  for (const tagged of forms) {
+    for (const [tag, s] of tagged) for (const t of tokens(tag, s).flat()) rarity.set(t, (rarity.get(t) ?? 0) + 1);
+  }
+  const postings = new Map<string, number[]>();
+  const prefixes = forms.map((tagged, i) => {
+    const mine = new Set<string>();
+    for (const [tag, s] of floor <= 1 ? tagged : []) {
+      const needs = [...lengths].map((m) => overlapNeeded(s.length, m, floor)).filter((n) => n !== null);
+      const [words, held] = tokens(tag, s) as [string[], string[]];
+      const pairs: Array<[string[], number]> = [
+        [words, Math.max(1, Math.ceil(floor * words.length - SCORE_SLACK))],
+        [held, needs.length ? Math.min(...needs) : 0],
+      ];
+      for (const [toks, need] of pairs) {
+        if (!need) continue;
+        toks.sort((a, b) => rarity.get(a)! - rarity.get(b)! || (a < b ? -1 : a > b ? 1 : 0));
+        for (const t of toks.slice(0, Math.max(0, toks.length - need + 1))) mine.add(t);
+      }
+    }
+    for (const t of mine) {
+      const posting = postings.get(t);
+      if (posting === undefined) postings.set(t, [i]);
+      else posting.push(i);
+    }
+    return mine;
+  });
+  for (const [i, mine] of prefixes.entries()) {
+    const near = new Set<number>();
+    for (const t of mine) for (const j of postings.get(t)!) if (j > i) near.add(j);
+    yield new Set(
+      [...near].filter((j) =>
+        forms[i]!.some(([ta, a]) => forms[j]!.some(([tb, b]) => ta === tb && scored(a, b, floor) >= floor)),
+      ),
+    );
+  }
+}
+
+/**
  * Group the stored entities a fuzzy default resolver would merge, reading every entity in id order. Two entities pair when their types are compatible and the resolver scores one against the other; a group is a connected set of pairs and takes the confidence and reason of its strongest pair. Placeholders never pair. The pair loop yields to the event loop every SCORE_SLICE_MS, so other calls keep running.
  *
  * @param runner (Runner): the graph runner.
@@ -658,16 +713,29 @@ export async function duplicateEntities(
   const parent = new Map<string, string>();
   const links: Array<[string, string, [number, string]]> = [];
   let slice = Date.now();
+  const breathe = async (): Promise<void> => {
+    await sleep(0);
+    args.signal?.throwIfAborted();
+    slice = Date.now();
+  };
+  const floor = resolver.fuzzy ? resolver.threshold : Number.POSITIVE_INFINITY;
   for (const [key, bucket] of buckets) {
     const typed = key.startsWith("type:");
+    const at = new Map(bucket.map((ent, i) => [ent.id, i]));
+    const similar = typed ? similarLater(bucket, floor) : null;
     for (const [i, a] of bucket.entries()) {
       if (!typed && !compatible.has(a.type)) compatible.set(a.type, compatibleTypes(a.type, args.schema));
-      for (const b of bucket.slice(i + 1)) {
-        if (Date.now() - slice >= SCORE_SLICE_MS) {
-          await sleep(0);
-          args.signal?.throwIfAborted();
-          slice = Date.now();
+      let later = bucket.slice(i + 1);
+      if (similar !== null) {
+        if (Date.now() - slice >= SCORE_SLICE_MS) await breathe();
+        const near = similar.next().value as Set<number>;
+        for (const k of matchKeys(a.name, a.aliases, a.external_ids)) {
+          for (const e of buckets.get(k)!) if ((at.get(e.id) ?? -1) > i) near.add(at.get(e.id)!);
         }
+        later = [...near].sort((x, y) => x - y).map((j) => bucket[j]!);
+      }
+      for (const b of later) {
+        if (Date.now() - slice >= SCORE_SLICE_MS) await breathe();
         if (!typed) {
           const bkey = ops.entityTypeKey(b.type);
           const pair = JSON.stringify([a.id, b.id]);

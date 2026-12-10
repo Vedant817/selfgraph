@@ -1,18 +1,20 @@
 import asyncio
 import importlib.util
 import os
+import random
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from itertools import islice, permutations
 from pathlib import Path
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run
 
 import selfgraph
-from selfgraph import ValidationError
+from selfgraph import ValidationError, resolution
 from selfgraph.resolution import DefaultResolver
 
 PEOPLE = [
@@ -39,6 +41,39 @@ INITECH = ["company:initech", "company:initech-systems", "company:initrode"]
 ADA = ["person:ada-lovelace", "person:augusta-king"]
 SMITHERS = ["person:jonathan-smithers", "person:jonathon-smithers"]
 NYC = ["place:big-apple", "place:new-york"]
+
+
+ANAGRAMS = [{"type": "Person", "name": "Person " + "".join(p)} for p in islice(permutations("abcdefgh"), 80)]
+WORDS = "Ada ada Lovelace Lovelase Jon John Jonathan Smithers Jr II C++ C# C GPT-4 4o 12 13 A B Acme acme Corp Corp."
+WORDS = [*WORDS.split(), "Café", "Cafe", "Straße", "STRASSE"]
+
+
+def _random_facts(rng):
+    """Draw a graph of names, aliases, and external ids that pair by every signal, typos included.
+
+    @param rng (random.Random): the random source.
+    @return (dict): the facts.
+    """
+
+    def name():
+        words = [rng.choice(WORDS) for _ in range(rng.randint(1, 3))]
+        if rng.random() < 0.3:
+            i = rng.randrange(len(words))
+            at = rng.randrange(len(words[i]) + 1)
+            words[i] = words[i][:at] + rng.choice("aeiotrs") + words[i][at + 1 :]
+        return " ".join(words)
+
+    return {
+        "entities": [
+            {
+                "type": rng.choice(["Person", "person", "Company"]),
+                "name": name(),
+                "aliases": [name() for _ in range(rng.choice([0, 0, 1, 2]))],
+                "external_ids": {"crm": str(rng.randrange(4))} if rng.random() < 0.15 else {},
+            }
+            for _ in range(rng.randint(2, 40))
+        ]
+    }
 
 
 def _graph(**kwargs):
@@ -116,6 +151,29 @@ def test_duplicate_entities_refuses_a_similarity_pass_over_max_comparisons():
     assert run(fresh_graph("dupes_empty").maintenance.duplicate_entities(max_comparisons=1)) == []
 
 
+def test_duplicate_entities_matches_scoring_every_pair_on_random_graphs(monkeypatch):
+    rng = random.Random(965)
+    for i in range(25):
+        g = fresh_graph(f"dupes_random{i}", resolver="exact")
+        run(g.insert.facts(_random_facts(rng)))
+        threshold = rng.choice([0.3, 0.6, 0.8, 0.92, 1.0])
+        blocked = _groups(g, threshold=threshold, limit=1000)
+        with monkeypatch.context() as m:
+            m.setattr(resolution, "_similar_later", lambda b, _: (set(range(j + 1, len(b))) for j in range(len(b))))
+            assert _groups(g, threshold=threshold, limit=1000) == blocked
+
+
+def test_duplicate_entities_scores_only_pairs_that_can_pair(monkeypatch):
+    scored = []
+    score = DefaultResolver.score
+    monkeypatch.setattr(DefaultResolver, "score", lambda self, a, b: scored.append(b.id) or score(self, a, b))
+    g = fresh_graph("dupes_blocked", resolver="exact")
+    numbered = [{"type": "Project", "name": f"Project {i}"} for i in range(200)]
+    run(g.insert.facts({"entities": [*numbered, *PEOPLE]}))
+    assert _groups(g) == [(ADA, "external_id", 1.0), (SMITHERS, "similarity", 0.9765)]
+    assert sorted(scored) == ["person:augusta-king", "person:jonathon-smithers"]
+
+
 def test_duplicate_entities_scores_pairs_off_the_event_loop(monkeypatch):
     threads = set()
     score = DefaultResolver.score
@@ -156,7 +214,7 @@ def _slow_scores(monkeypatch):
 def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkeypatch):
     scored = _slow_scores(monkeypatch)
     g = fresh_graph("dupes_cancel", resolver="exact")
-    run(g.insert.facts({"entities": [{"type": "Person", "name": f"Person {i} Example"} for i in range(80)]}))
+    run(g.insert.facts({"entities": ANAGRAMS}))
 
     async def cancel_then_call():
         with pytest.raises(asyncio.TimeoutError):
@@ -183,7 +241,7 @@ def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkey
 def test_overlapping_duplicate_scans_share_two_scoring_threads(monkeypatch):
     scored = _slow_scores(monkeypatch)
     g = fresh_graph("dupes_slots", resolver="exact")
-    run(g.insert.facts({"entities": [{"type": "Person", "name": f"Person {i} Example"} for i in range(80)]}))
+    run(g.insert.facts({"entities": ANAGRAMS}))
 
     async def overlap():
         scans = [asyncio.create_task(g.maintenance.duplicate_entities()) for _ in range(3)]
@@ -207,6 +265,7 @@ def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
     script = textwrap.dedent(
         """
         import asyncio, sys, time
+        from itertools import islice, permutations
         from selfgraph import KuzuStore, SelfGraph
         from selfgraph.resolution import DefaultResolver
 
@@ -215,7 +274,8 @@ def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
 
         async def main():
             g = SelfGraph(store=KuzuStore(sys.argv[1]), resolver="exact")
-            await g.insert.facts({"entities": [{"type": "Person", "name": f"P {i} X"} for i in range(150)]})
+            names = ["P " + "".join(p) for p in islice(permutations("abcdefgh"), 150)]
+            await g.insert.facts({"entities": [{"type": "Person", "name": n} for n in names]})
             asyncio.get_running_loop().create_task(g.maintenance.duplicate_entities())
             await asyncio.sleep(0.3)
 
