@@ -550,7 +550,7 @@ From the CLI, run `selfgraph neighbors ID` and `selfgraph path FROM TO`, with
 ## Raw Cypher
 
 For queries the typed API does not cover, run Cypher directly. This counts the
-entities in the graph's namespace on Kuzu, the default store, and prints
+entities in the graph's namespace on an in-memory Kuzu store, and prints
 `[{'n': 1}]`:
 
 ```python

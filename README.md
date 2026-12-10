@@ -31,7 +31,7 @@ Then restart the agent. Install adds the MCP server and a short block that tells
 ## Why SelfGraph
 
 - **Text in, graph out.** Extract entities and relations with any LLM, or without one.
-- **Any graph database.** Neo4j, Memgraph, FalkorDB, HydraDB, or embedded Kuzu, behind one API.
+- **Any graph database.** Neo4j, Memgraph, FalkorDB, HydraDB, or embedded SQLite or Kuzu, behind one API.
 - **Facts that change.** Every change is versioned, newer facts retire older ones, and you can read the graph as of any past time, or as it was known then.
 - **An ontology, not just a graph.** Types, synonyms, and definitions ground a question, so the answerability check knows a firm is a `Company`.
 - **Light by default, powerful on request.** One `level` option moves every capability from free and deterministic to LLM-backed.
@@ -43,7 +43,7 @@ Then restart the agent. Install adds the MCP server and a short block that tells
 ## Install
 
 ```bash
-pip install selfgraph            # Neo4j, Memgraph, and HydraDB
+pip install selfgraph             # embedded SQLite (the default), Neo4j, Memgraph, and HydraDB
 pip install "selfgraph[kuzu,llm]" # plus embedded Kuzu and LLM extraction
 ```
 
