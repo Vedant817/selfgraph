@@ -170,6 +170,10 @@ the whole connect, including the client's own retries.
   process holding many can run out of address space. Pass `max_db_size` (a
   positive integer of bytes), as in `KuzuStore("graph.kuzu", max_db_size=1 << 30)`,
   or close each graph when done.
+- A read of the nodes or relations of a list of ids (the neighbors that
+  retrieval expands, for example) is one statement whose text does not depend
+  on how many ids there are, so Kuzu reuses its prepared plan. A list of one id
+  seeks it by primary key.
 - Kuzu allows one process to write a database, or several to read it. A store
   opened without `read_only` on a file another process holds opens it
   read-only instead, and its writes raise `read_only_store`. That works only
