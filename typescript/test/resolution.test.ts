@@ -19,7 +19,7 @@ import {
   ValidationError,
 } from "../src/index.js";
 import { pySplitLines } from "../src/internal/py.js";
-import { nameSimilarity } from "../src/resolution.js";
+import { distinctNames, nameSimilarity } from "../src/resolution.js";
 import { CypherPrimitives } from "../src/stores/cypherPrimitives.js";
 import { surrogateKey } from "../src/stores/hydradb.js";
 import { forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec, storedEntity, worksAt } from "./helpers.js";
@@ -576,6 +576,36 @@ function suite(spec: StoreSpec) {
     const res = await g.insert.facts({ entities: ["C++", "C#", "C"].map((name) => ({ type: "Language", name })) });
     expect(res.merges).toEqual([]);
     expect(await ids(g)).toEqual(["language:c", "language:c-plus-plus", "language:c-sharp"]);
+  });
+
+  it("keeps .NET and NET apart when fuzzy", async () => {
+    expect(nameSimilarity(".NET", "NET")).toBeLessThan(0.92);
+    expect(distinctNames(".NET", "NET")).toBe(true);
+    expect(distinctNames(".NET", "Dot NET")).toBe(false);
+    const g = open({ resolver: "fuzzy" });
+    const res = await g.insert.facts({ entities: [".NET", "NET"].map((name) => ({ type: "Language", name })) });
+    expect(res.merges).toEqual([]);
+    expect(await ids(g)).toEqual(["language:dot-net", "language:net"]);
+  });
+
+  it.each([
+    ["\uff0eNET", "NET"],
+    ["NET", "\uff0eNET"],
+  ])("keeps %s and %s apart when fuzzy", async (...names) => {
+    expect(distinctNames("\uff0eNET", "NET")).toBe(true);
+    expect(distinctNames("\u2026.NET", "NET")).toBe(false);
+    const g = open({ resolver: "fuzzy" });
+    for (const name of names) {
+      const res = await g.insert.facts({ entities: [{ type: "Language", name }] });
+      expect(res.merges).toEqual([]);
+    }
+    expect(await ids(g)).toEqual(["language:dot-net", "language:net"]);
+  });
+
+  it("drops trademark marks like the id rule when fuzzy", () => {
+    expect(distinctNames("Adobe Photoshop \u2122.NET", "Adobe Photoshop NET")).toBe(true);
+    expect(nameSimilarity("Sims\u2122", "Sims")).toBe(1);
+    expect(nameSimilarity("Acme\u2120", "Acme")).toBe(1);
   });
 
   it("merges within one batch only when fuzzy", async () => {

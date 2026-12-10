@@ -30,7 +30,10 @@ _TYPE_MAP = {
     "LANGUAGE": "Language",
 }
 _WORD = rf"[{WORD_CLASS}&.'\-{MARK_CLASS}]"
-_NAME = rf"[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
+_DOT = ".\u2024\ufe52\uff0e"
+_ENDS_IN_DOT = _DOT + "\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30"
+_DOT_START = rf"(?<![{WORD_CLASS}{MARK_CLASS}{_ENDS_IN_DOT}])[{_DOT}]"
+_NAME = rf"(?:{_DOT_START})?[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
 _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
 _CAP = LazyPattern(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
 _CASELESS = LazyPattern(CASELESS_LETTER)
@@ -110,12 +113,12 @@ def _spacy_extract(nlp, text: str):
 
 
 def _clean(name: str) -> str:
-    """Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+    """Collapse the whitespace in a matched name and strip the sentence punctuation after it, keeping a leading dot.
 
     @param name (str): the matched text.
     @return (str): the cleaned name.
     """
-    return " ".join(name.split()).strip(".,;:!?")
+    return " ".join(name.split()).rstrip(".,;:!?")
 
 
 def _regex_extract(text: str):

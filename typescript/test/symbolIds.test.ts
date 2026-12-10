@@ -70,6 +70,78 @@ it("861 keeps symbol runs as words of a derived id", () => {
   expect(canonicalEntityId("Person:Stra\u00dfe")).toBe("person:strasse");
 });
 
+it("keeps a dot that starts a word in derived ids, so .NET and NET stay apart, and other dots as before", () => {
+  expect(
+    [".NET", "NET", ".NET Core", "Microsoft .NET", "(.NET)", ".io", "io", "/.config", ".5", "\u200b.NET"].map((n) =>
+      entityId("Language", n),
+    ),
+  ).toEqual([
+    "language:dot-net",
+    "language:net",
+    "language:dot-net-core",
+    "language:microsoft-dot-net",
+    "language:dot-net",
+    "language:dot-io",
+    "language:io",
+    "language:dot-config",
+    "language:dot-5",
+    "language:dot-net",
+  ]);
+  expect(entityId("Language", ".NET")).toBe(entityId("Language", "Dot NET"));
+  expect(
+    ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "...", "..NET", "...Then"].map((n) =>
+      entityId("Thing", n),
+    ),
+  ).toEqual([
+    "thing:asp-net",
+    "thing:node-js",
+    "thing:v1-2",
+    "thing:1-5",
+    "thing:foo_-net",
+    "thing:net",
+    "thing:net",
+    "thing:.",
+    "thing:...",
+    "thing:net",
+    "thing:then",
+  ]);
+  expect(entityId("Company", "Acme, Inc.")).toBe("company:acme");
+});
+
+it("spells a word-leading dot after NFKC, so full-width dots count and ellipses do not", () => {
+  expect(
+    ["\uff0eNET", "\u2024NET", "\ufe52NET", ".\uff2e\uff25\uff34", "\uff2e\uff25\uff34", "\u2026NET", "\u2025NET"].map(
+      (n) => entityId("Language", n),
+    ),
+  ).toEqual([
+    "language:dot-net",
+    "language:dot-net",
+    "language:dot-net",
+    "language:dot-net",
+    "language:net",
+    "language:net",
+    "language:net",
+  ]);
+  expect(entityId("Thing", "\u33c7.NET")).toBe("thing:co-net");
+  expect(entityId("Thing", "\u{1f600}.NET")).toBe("thing:\u{1f600}-dot-net");
+  expect(entityId("Thing", "STRASSE .NET")).toBe("thing:strasse-dot-net");
+  expect(entityId("Thing", "Stra\u00dfe .NET")).toBe("thing:strasse-dot-net");
+});
+
+it("does not read a word after a leading dot as a legal suffix", () => {
+  expect(
+    [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"].map((n) => entityId("Company", n)),
+  ).toEqual([
+    "company:dot-co",
+    "company:dot-ltd",
+    "company:dot-net",
+    "company:dot-co",
+    "company:acme-dot-co",
+    "company:acme",
+    "company:dot",
+  ]);
+});
+
 it("484 keeps each relation on its own language through insert.facts", async () => {
   const g = graph();
   await g.insert.facts({

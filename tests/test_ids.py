@@ -151,6 +151,77 @@ def test_plus_and_sharp_ids_ignore_spacing_and_case():
     assert ids.entity_id("Service", "Disney+") == ids.entity_id("Service", "Disney Plus")
 
 
+def test_leading_dot_stays_in_derived_ids():
+    names = [".NET", "NET", ".NET Core", "Microsoft .NET", "(.NET)", ".io", "io", "/.config", ".5", "\u200b.NET"]
+    assert [ids.entity_id("Language", name) for name in names] == [
+        "language:dot-net",
+        "language:net",
+        "language:dot-net-core",
+        "language:microsoft-dot-net",
+        "language:dot-net",
+        "language:dot-io",
+        "language:io",
+        "language:dot-config",
+        "language:dot-5",
+        "language:dot-net",
+    ]
+    assert ids.entity_id("Language", ".NET") == ids.entity_id("Language", "Dot NET")
+    kept = ["ASP.NET", "Node.js", "v1.2", "1.5", "foo_.net", ". NET", ".-NET", ".", "...", "..NET", "...Then"]
+    assert [ids.entity_id("Thing", name) for name in kept] == [
+        "thing:asp-net",
+        "thing:node-js",
+        "thing:v1-2",
+        "thing:1-5",
+        "thing:foo_-net",
+        "thing:net",
+        "thing:net",
+        "thing:.",
+        "thing:...",
+        "thing:net",
+        "thing:then",
+    ]
+    assert ids.entity_id("Company", "Acme, Inc.") == "company:acme"
+
+
+def test_leading_dot_rule_runs_after_nfkc():
+    names = [
+        "\uff0eNET",
+        "\u2024NET",
+        "\ufe52NET",
+        ".\uff2e\uff25\uff34",
+        "\uff2e\uff25\uff34",
+        "\u2026NET",
+        "\u2025NET",
+    ]
+    assert [ids.entity_id("Language", name) for name in names] == [
+        "language:dot-net",
+        "language:dot-net",
+        "language:dot-net",
+        "language:dot-net",
+        "language:net",
+        "language:net",
+        "language:net",
+    ]
+    assert ids.entity_id("Thing", "\u33c7.NET") == "thing:co-net"
+    assert ids.entity_id("Thing", "\U0001f600.NET") == "thing:\U0001f600-dot-net"
+    assert (
+        ids.entity_id("Thing", "STRASSE .NET") == ids.entity_id("Thing", "Stra\u00dfe .NET") == "thing:strasse-dot-net"
+    )
+
+
+def test_leading_dot_word_is_not_a_legal_suffix():
+    names = [".Co", ".Ltd", ".NET Inc.", "The .Co", "Acme .Co", "Acme Co", "Dot Co"]
+    assert [ids.entity_id("Company", name) for name in names] == [
+        "company:dot-co",
+        "company:dot-ltd",
+        "company:dot-net",
+        "company:dot-co",
+        "company:acme-dot-co",
+        "company:acme",
+        "company:dot",
+    ]
+
+
 def test_plus_and_sharp_inside_and_around_names():
     assert ids.entity_id("Thing", "A+B") == "thing:a-plus-b"
     assert ids.entity_id("Thing", "a#b") == "thing:a-sharp-b"

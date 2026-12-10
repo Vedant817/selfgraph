@@ -10,7 +10,7 @@ from functools import lru_cache, wraps
 from typing import Any, TypeVar, cast
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
+from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -263,8 +263,12 @@ _SYMBOL = LazyPattern(f"[{SYMBOL_CLASS}]+")
 _TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
 _NON_IDENT = LazyPattern(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
 _ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
-_DOTTED = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}])(?:[a-z]\.)+[a-z]\.?$")
+_DOTTED = LazyPattern(
+    rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
+)
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
+_LEADING_DOT = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
+_DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_LETTER = re.compile(r"(?<=[0-9])(?=[A-Z])")
 _ENTITY_SUFFIXES = frozenset(
@@ -398,11 +402,13 @@ def _is_org_type(type: str) -> bool:
 
 
 def _spell_symbols(text: str) -> str:
-    """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names.
+    """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
 
     @param text (str): the text to spell out.
-    @return (str): the text with each of those symbols replaced by its word, set apart by spaces.
+    @return (str): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word,
+        replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
     """
+    text = _LEADING_DOT.sub(_DOT_WORD, unicodedata.normalize("NFKC", _TRADE_MARKS.sub("", text)))
     for symbol, word in _SYMBOL_WORDS:
         text = text.replace(symbol, word)
     return text
@@ -423,13 +429,19 @@ def _canonical_name(type: str, name: str) -> str:
 
     @param type (str): the entity type, which scopes suffix and article stripping.
     @param name (str): the raw entity name.
-    @return (str): the canonical hyphenated form.
+    @return (str): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it,
+        so suffix stripping keeps .Co as dot-co.
     """
     name = _FORMAT.sub("", name)
     folded = _fold_name(_TRADE_MARKS.sub("", name).strip())
     if _is_org_type(type):
         folded = _DOTTED.sub(_undot_suffix, folded)
-    words = _PUNCT.sub(" ", _SYMBOL.sub(r" \g<0> ", _spell_symbols(folded))).split()
+    words: list[str] = []
+    for i, part in enumerate(_LEADING_DOT.split(folded)):
+        part_words = _PUNCT.sub(" ", _SYMBOL.sub(r" \g<0> ", _spell_symbols(part))).split()
+        if i and part_words:
+            part_words[0] = f"{_DOT_WORD.strip()}-{part_words[0]}"
+        words.extend(part_words)
     if _is_org_type(type):
         if words and words[0] == "the":
             words = words[1:]

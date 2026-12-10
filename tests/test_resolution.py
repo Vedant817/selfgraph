@@ -224,6 +224,33 @@ def test_484_fuzzy_keeps_plus_and_sharp_names_apart():
     assert _ids(g) == ["language:c", "language:c-plus-plus", "language:c-sharp"]
 
 
+def test_fuzzy_keeps_leading_dot_names_apart():
+    assert name_similarity(".NET", "NET") < 0.92
+    assert distinct_names(".NET", "NET")
+    assert not distinct_names(".NET", "Dot NET")
+    g = fresh_graph("res", resolver="fuzzy")
+    res = run(g.insert.facts({"entities": [{"type": "Language", "name": n} for n in (".NET", "NET")]}))
+    assert res.merges == []
+    assert _ids(g) == ["language:dot-net", "language:net"]
+
+
+@pytest.mark.parametrize("names", [("\uff0eNET", "NET"), ("NET", "\uff0eNET")])
+def test_fuzzy_keeps_full_width_leading_dot_names_apart(names):
+    assert distinct_names("\uff0eNET", "NET")
+    assert not distinct_names("\u2026.NET", "NET")
+    g = fresh_graph("res", resolver="fuzzy")
+    for name in names:
+        res = run(g.insert.facts({"entities": [{"type": "Language", "name": name}]}))
+        assert res.merges == []
+    assert _ids(g) == ["language:dot-net", "language:net"]
+
+
+def test_fuzzy_drops_trademark_marks_like_the_id_rule():
+    assert distinct_names("Adobe Photoshop \u2122.NET", "Adobe Photoshop NET")
+    assert name_similarity("Sims\u2122", "Sims") == 1.0
+    assert name_similarity("Acme\u2120", "Acme") == 1.0
+
+
 def test_within_batch_needs_fuzzy():
     batch = {
         "entities": [IBM_SEED, {"type": "Company", "name": "Big Blue", "external_ids": {"ticker": "IBM"}}],

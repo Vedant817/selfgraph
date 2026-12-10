@@ -2,7 +2,7 @@ import UPPERCASE from "@unicode/unicode-15.0.0/Binary_Property/Uppercase/code-po
 import { LLM_HINT } from "../errors.js";
 import { log } from "../internal/log.js";
 import { MARK_CLASS } from "../internal/marks.js";
-import { PY_WS_CLASS, pySplit, pySplitLines, pyStrip } from "../internal/py.js";
+import { PY_WS_CLASS, pySplit, pySplitLines } from "../internal/py.js";
 import { CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, lower, WORD_CLASS } from "../internal/unicode.js";
 import { type InsertWarning, insertWarning, type ParsedDocument, type ParsedExtraction } from "../models.js";
 import type { Extractor } from "../protocols.js";
@@ -10,7 +10,10 @@ import { assembleExtraction, FALLBACK_TYPE, type RawEntity, type RawRelation, Wa
 
 const WORD = `[${WORD_CLASS}${MARK_CLASS}&.'\\-]`;
 const UPPER = `[${UPPERCASE.map((cp) => `\\u{${cp.toString(16)}}`).join("")}]`;
-const NAME = `${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
+const DOT = ".\u2024\ufe52\uff0e";
+const ENDS_IN_DOT = `${DOT}\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30`;
+const DOT_START = `(?<![${WORD_CLASS}${MARK_CLASS}${ENDS_IN_DOT}])[${DOT}]`;
+const NAME = `(?:${DOT_START})?${UPPER}${WORD}*(?:[+#]+(?![${LETTER_CLASS}+#])${WORD}*)?`;
 const NUMBER = `[${DECIMAL_CLASS}]${WORD}*`;
 const CAP = new RegExp(`(${NAME}(?:[${PY_WS_CLASS}]+${NAME})*)(?:[${PY_WS_CLASS}]+${NUMBER})*`, "gu");
 const CASELESS = new RegExp(CASELESS_LETTER, "u");
@@ -21,13 +24,16 @@ const STOPNAMES = new Set(
 );
 
 /**
- * Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+ * Collapse the whitespace in a matched name and strip the sentence punctuation after it, keeping a leading dot.
  *
  * @param name (string): the matched text.
  * @return (string): the cleaned name.
  */
 function clean(name: string): string {
-  return pyStrip(pySplit(name).join(" "), ".,;:!?");
+  const joined = pySplit(name).join(" ");
+  let end = joined.length;
+  while (end > 0 && ".,;:!?".includes(joined[end - 1]!)) end--;
+  return joined.slice(0, end);
 }
 
 /**

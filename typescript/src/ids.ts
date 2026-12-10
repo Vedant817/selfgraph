@@ -5,7 +5,7 @@ import { ValidationError } from "./errors.js";
 import { casefold } from "./internal/casefold.js";
 import { FORMAT_CLASS, MARK_CLASS } from "./internal/marks.js";
 import { cpLen, PY_WS_CLASS, pyCollapseWs, pyRepr, pySplit, pyStrip, utf8 } from "./internal/py.js";
-import { lower, SYMBOL_CLASS, upper, WORD_CLASS } from "./internal/unicode.js";
+import { ALNUM_CLASS, lower, SYMBOL_CLASS, upper, WORD_CLASS } from "./internal/unicode.js";
 import type { Evidence } from "./models.js";
 import { requireStr } from "./validate.js";
 
@@ -59,11 +59,16 @@ const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLA
 const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
 const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
-const DOTTED = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}])(?:[a-z]\\.)+[a-z]\\.?$`, "gu");
+const DOTTED = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])(?<![a-z]\\.)|(?<=[${WORD_CLASS}${MARK_CLASS}][a-z]\\.))(?:[a-z]\\.)+[a-z]\\.?$`,
+  "gu",
+);
 export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
 ];
+const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}.])\\.(?=[${ALNUM_CLASS}])`, "gu");
+export const DOT_WORD = " dot ";
 const CAMEL = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
 const DIGIT_LETTER = /(?<=[0-9])(?=[A-Z])/g;
 const ENTITY_SUFFIXES = new Set([
@@ -195,13 +200,16 @@ export function isOrgType(type: string): boolean {
 }
 
 /**
- * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names.
+ * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
  *
  * @param text (string): the text to spell out.
- * @return (string): the text with each of those symbols replaced by its word, set apart by spaces.
+ * @return (string): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word, replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
  */
 export function spellSymbols(text: string): string {
-  return SYMBOL_WORDS.reduce((out, [symbol, word]) => out.replaceAll(symbol, word), text);
+  return SYMBOL_WORDS.reduce(
+    (out, [symbol, word]) => out.replaceAll(symbol, word),
+    text.replace(TRADE_MARKS, "").normalize("NFKC").replace(LEADING_DOT, DOT_WORD),
+  );
 }
 
 /**
@@ -220,14 +228,19 @@ function undotSuffix(run: string): string {
  *
  * @param type (string): the entity type, which scopes suffix and article stripping.
  * @param rawName (string): the raw entity name.
- * @return (string): the canonical hyphenated form.
+ * @return (string): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it, so suffix stripping keeps .Co as dot-co.
  */
 export function canonicalName(type: string, rawName: string): string {
   const name = rawName.replace(FORMAT, "");
   const org = isOrgType(type);
   let folded = foldName(pyStrip(name.replace(TRADE_MARKS, "")));
   if (org) folded = folded.replace(DOTTED, undotSuffix);
-  let words = pySplit(spellSymbols(folded).replace(SYMBOL, " $& ").replace(PUNCT, " "));
+  let words: string[] = [];
+  folded.split(LEADING_DOT).forEach((part, i) => {
+    const partWords = pySplit(spellSymbols(part).replace(SYMBOL, " $& ").replace(PUNCT, " "));
+    if (i > 0 && partWords.length > 0) partWords[0] = `${DOT_WORD.trim()}-${partWords[0]}`;
+    words.push(...partWords);
+  });
   if (org) {
     if (words.length > 0 && words[0] === "the") words = words.slice(1);
     while (words.length > 1 && ENTITY_SUFFIXES.has(words[words.length - 1]!)) words = words.slice(0, -1);
@@ -246,7 +259,7 @@ export function rejectTypeColon(type: string): void {
 }
 
 /**
- * Derive an entity id "<type>:<canonical-name>", NFKC-normalizing and casefolding the name, dropping punctuation but spelling out + and #, keeping combining marks and symbol runs, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
+ * Derive an entity id "<type>:<canonical-name>", NFKC-normalizing and casefolding the name, dropping punctuation but spelling out + and # and a dot that starts a word, keeping combining marks and symbol runs, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
  *
  * @param type (string): the entity type.
  * @param name (string): the entity name.

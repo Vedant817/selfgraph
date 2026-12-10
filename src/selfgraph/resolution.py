@@ -91,7 +91,7 @@ _GENERATIONAL = frozenset({"jr", "sr", "ii", "iii", "iv"})
 _DUPLICATE_REASONS = ("external_id", "alias", "similarity")
 _DIGITS = LazyPattern(f"[{DECIMAL_CLASS}]+")
 _NUMBERS = LazyPattern(f"[{DECIMAL_CLASS}]+[{LETTER_CLASS}]*")
-_SYMBOL_WORDS = frozenset(word.strip() for _, word in _ids._SYMBOL_WORDS)
+_SYMBOL_WORDS = frozenset({*(word.strip() for _, word in _ids._SYMBOL_WORDS), _ids._DOT_WORD.strip()})
 _SCAN_SLOTS = threading.BoundedSemaphore(2)
 _SCAN_POLL_S = 0.05
 _Surface = tuple[str, Counter[str], frozenset[tuple[str, int]], frozenset[str]]
@@ -162,7 +162,7 @@ def jaro_winkler(a: str, b: str) -> float:
 
 
 def token_jaccard(a: str, b: str) -> float:
-    """Score two texts by the Jaccard overlap of their casefolded content tokens, with + and # spelled out as words.
+    """Score two texts by the Jaccard overlap of their casefolded tokens, with +, #, and word-leading dots as words.
 
     @param a (str): the first text.
     @param b (str): the second text.
@@ -227,7 +227,7 @@ def _distinguishers(words: list[str]) -> tuple[list[str], list[str], list[str]]:
     @param words (list[str]): the name's folded word tokens.
     @return (tuple[list[str], list[str], list[str]]): the sorted digit runs, each with the letters right after it
         (4o, 3rd), the sorted single-letter word tokens, and the sorted generational suffixes (Jr, Sr, II, III, IV)
-        and spelled-out symbols (plus for +, sharp for #).
+        and spelled-out symbols (plus for +, sharp for #, dot for a dot that starts a word).
     """
     digits = [d for w in words for d in _NUMBERS.findall(w)]
     letters = [t for t in words if len(t) == 1 and not _DIGITS.fullmatch(t)]
@@ -256,11 +256,11 @@ def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD) -> boo
 
     Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and
     Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II, III, IV)
-    differ (Bobby Tables Jr and Bobby Tables), when their + and # symbols differ (C, C++, and C#), when both
-    have single-letter words and those differ (Model A and Model B), or when both have several words and a word of
-    the shorter name (of either, at equal length) has no counterpart in the other: no word that starts
-    with it or that it starts with, and none within the threshold by Jaro-Winkler. So Katherine Zorkfuzzy and
-    Katherine Zorkdefault differ, while Jon Smithers and Jonathan Smithers do not.
+    differ (Bobby Tables Jr and Bobby Tables), when their + and # symbols or word-leading dots differ (C, C++, and
+    C#; .NET and NET), when both have single-letter words and those differ (Model A and Model B), or when both have
+    several words and a word of the shorter name (of either, at equal length) has no counterpart in the other: no
+    word that starts with it or that it starts with, and none within the threshold by Jaro-Winkler. So Katherine
+    Zorkfuzzy and Katherine Zorkdefault differ, while Jon Smithers and Jonathan Smithers do not.
 
     @param a (str): the first name.
     @param b (str): the second name.

@@ -114,6 +114,8 @@ A derived entity id slugs both the type and name:
   `İstanbul`) share one form;
 - whitespace runs turned into one hyphen;
 - `+` and `#` spelled out as the words `plus` and `sharp`;
+- a single dot that starts a word, before a letter or a digit, spelled out as
+  the word `dot`;
 - each run of symbols and emoji kept as a word of its own, except the marks
   `©`, `®`, `℠`, and `™`, which are dropped;
 - other punctuation dropped from the name. Combining marks, such as the vowel
@@ -124,8 +126,13 @@ So `Acme`, `ACME`, and `Acme™` share an id, `Straße` and `STRASSE` both becom
 type `Per son` gives `per-son:bob`, and `राम` and `रीमा` stay apart as
 `person:राम` and `person:रीमा`. `C++`, `C#`, and `C` give `language:c-plus-plus`,
 `language:c-sharp`, and `language:c`, and `Disney+` gives `service:disney-plus`,
-so `C++` and `C plus plus` share an id. A name with nothing else left keeps its
-punctuation (`person:!!!`).
+so `C++` and `C plus plus` share an id. `.NET` gives `language:dot-net` and `NET`
+gives `language:net`. A dot inside a word is dropped as before, so `ASP.NET`
+gives `language:asp-net` and `Node.js` gives `language:node-js`. A dot after
+another dot, as in `..NET` or `...Then`, is dropped too. The dot rule runs after
+NFKC, so the full-width `．NET` also gives `language:dot-net`, and `…NET`, which
+NFKC turns into `...NET`, gives `language:net`. A name with nothing else left
+keeps its punctuation (`person:!!!`).
 
 **Migration.** A graph written before names were NFKC-normalized and casefolded
 holds `Straße` under `person:straße` and `Bob 😀` under `person:bob`, and keeps
@@ -139,6 +146,12 @@ A graph written before `+` and `#` were spelled out holds `C++` under
 `language:c`, and keeps that id. `entities.get(entity_id("Language", "C++"))` now
 looks for `language:c-plus-plus` and finds nothing, while an insert still lands on
 the old entity by name in every mode but `exact`.
+
+In the same way, a graph written before a word-leading dot was spelled out holds
+`.NET` under `language:net`, and keeps that id.
+`entities.get(entity_id("Language", ".NET"))` now looks for `language:dot-net`
+and finds nothing, while an insert still lands on the old entity by name in every
+mode but `exact`.
 
 Both SDKs take what counts as a letter, a digit, a symbol, or a combining mark,
 and the lowercase, uppercase, and case-folding mappings, from fixed tables of
