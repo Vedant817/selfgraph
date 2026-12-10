@@ -137,6 +137,41 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     await again.close();
   });
 
+  it("reads many edge ids at once like one read per id", async () => {
+    let seed = 7;
+    const pick = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const store = new SQLiteStore(":memory:");
+    const g = new SelfGraph(store, { namespace: "ev" });
+    await g.initialize();
+    await g.insert.facts({ entities: Array.from({ length: 5 }, (_, i) => ({ type: "Person", name: `P${i}` })) });
+    for (let round = 0; round < 4; round++) {
+      const relations = Array.from({ length: 6 }, () => ({
+        from_entity: `person:p${pick(5)}`,
+        type: pick(2) ? "KNOWS" : "LIKES",
+        to_entity: `person:p${pick(5)}`,
+        properties: { round: pick(2) ? round : 0 },
+      }));
+      await g.insert.facts({ relations });
+    }
+    const edges = await store.matchEdges("ev", { from_label: "Entity", limit: 10_000 });
+    const ids = [...new Set([...edges.map((e) => e.props.id as string), "relation:missing"])];
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = pick(i + 1);
+      [ids[i], ids[j]] = [ids[j]!, ids[i]!];
+    }
+    const perId = await Promise.all(ids.map((id) => store.listEdgeVersions("ev", id)));
+    expect(perId.some((versions) => versions.length > 1)).toBe(true);
+    expect(await store.edgeVersions("ev", "Entity", "Entity", ids)).toEqual(perId.flat());
+    expect(await store.edgeVersions("ev", null, null, ids)).toEqual(perId.flat());
+    expect(await store.edgeVersions("ev", "Source", "Entity", ids)).toEqual([]);
+    expect(await store.edgeVersions("ev", null, null, [])).toEqual([]);
+    expect(await store.edgeVersions("ev", null, null, Array.from({ length: 257 }, String))).toBeNull();
+    await g.close();
+  });
+
   it("rolls back a failed transaction and refuses Cypher and server URIs", async () => {
     const store = new SQLiteStore(":memory:");
     await store.initialize();

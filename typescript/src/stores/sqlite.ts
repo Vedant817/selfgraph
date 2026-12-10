@@ -455,6 +455,40 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return (await this.read(sql, [ns, id])).map(edgeRow);
   }
 
+  /**
+   * Read edge versions for a bounded list of ids in one query.
+   *
+   * @param ns (string): namespace.
+   * @param fromLabel (string | null): source label, or null for any.
+   * @param toLabel (string | null): target label, or null for any.
+   * @param ids (readonly string[]): edge ids.
+   * @return (Promise<EdgeRow[] | null>): rows grouped by requested id in revision order, or null for more than 256 ids.
+   */
+  async edgeVersions(
+    ns: string,
+    fromLabel: string | null,
+    toLabel: string | null,
+    ids: readonly string[],
+  ): Promise<EdgeRow[] | null> {
+    if (ids.length > 256) return null;
+    if (!ids.length) return [];
+    const where = [`r.ns = ? AND r.sid IN (${marks(ids)})`];
+    const params: unknown[] = [ns, ...ids];
+    for (const [clause, label] of [
+      ["a.label = ?", fromLabel],
+      ["b.label = ?", toLabel],
+    ] as const) {
+      if (label !== null) {
+        where.push(clause);
+        params.push(label);
+      }
+    }
+    const sql = `${EDGES} FROM ${JOIN} WHERE ${where.join(" AND ")} ORDER BY r.revision, r.seq`;
+    const order = new Map(ids.map((id, i) => [id, i]));
+    const rows = (await this.read(sql, params)).map(edgeRow);
+    return rows.sort((a, b) => order.get(a.props.id as string)! - order.get(b.props.id as string)!);
+  }
+
   async updateCurrentEdge(ns: string, id: string, props: Props): Promise<void> {
     requireKeys(props);
     const merged = await mergedCurrentEdge(this, ns, id, props);

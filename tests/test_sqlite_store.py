@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 import sqlite3
 import threading
 import time
@@ -187,3 +188,34 @@ def test_sqlite_store_cancelled_while_its_commit_is_queued_still_commits(tmp_pat
     again = SQLiteStore(path)
     assert run(again.get_node("ns", "Entity", "x:y")) is not None
     run(again.close())
+
+
+def test_sqlite_edge_versions_reads_many_ids_like_one_read_per_id():
+    rng = random.Random(7)
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="ev")
+    run(g.initialize())
+    people = [{"type": "Person", "name": f"P{i}"} for i in range(5)]
+    run(g.insert.facts({"entities": people}))
+    for round_ in range(4):
+        rels = [
+            {
+                "from_entity": f"person:p{rng.randrange(5)}",
+                "type": rng.choice(["KNOWS", "LIKES"]),
+                "to_entity": f"person:p{rng.randrange(5)}",
+                "properties": {"round": rng.choice([0, round_])},
+            }
+            for _ in range(6)
+        ]
+        run(g.insert.facts({"relations": rels}))
+    edges = run(store.match_edges("ev", from_label="Entity", limit=10_000))
+    ids = sorted({e["props"]["id"] for e in edges} | {"relation:missing"})
+    rng.shuffle(ids)
+    expected = [edge for rid in ids for edge in run(store.list_edge_versions("ev", rid))]
+    assert any(len(run(store.list_edge_versions("ev", rid))) > 1 for rid in ids)
+    assert run(store.edge_versions("ev", "Entity", "Entity", ids)) == expected
+    assert run(store.edge_versions("ev", None, None, ids)) == expected
+    assert run(store.edge_versions("ev", "Source", "Entity", ids)) == []
+    assert run(store.edge_versions("ev", None, None, [])) == []
+    assert run(store.edge_versions("ev", None, None, [str(i) for i in range(257)])) is None
+    run(g.close())

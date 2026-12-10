@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
+from functools import cache
 from types import UnionType
 from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, get_args, get_origin
 
@@ -248,6 +249,20 @@ def _nested_input(annotation: Any) -> "tuple[type[InputModel] | None, bool]":
     return None, False
 
 
+@cache
+def _input_fields(model: "type[InputModel]") -> "tuple[dict[str, Any], tuple[tuple[str, type[InputModel], bool], ...]]":
+    """Build an input model's accepted keys and its nested input fields once per model class.
+
+    @param model (type[InputModel]): the input model.
+    @return (tuple[dict[str, Any], tuple[tuple[str, type[InputModel], bool], ...]]): each accepted key, alias or
+        name, to its field, in declared order, and the (key, nested model, is list) of each field holding a model.
+    """
+    fields: dict[str, Any] = {field.alias or name: field for name, field in model.model_fields.items()}
+    fields.update(model.model_fields)
+    nested = ((key, *_nested_input(field.annotation)) for key, field in fields.items())
+    return fields, tuple((key, sub, many) for key, sub, many in nested if sub is not None)
+
+
 def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = "") -> ValidationError | None:
     """Walk raw input against an input model and report the first unknown key, depth first in declared order.
 
@@ -259,8 +274,7 @@ def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = 
     """
     if not isinstance(value, Mapping):
         return None
-    fields = {field.alias or name: field for name, field in model.model_fields.items()}
-    fields.update(model.model_fields)
+    fields, nested_fields = _input_fields(model)
     unknown = sorted(str(k) for k in value if k not in fields)
     if unknown:
         where = f"{label}.{path}" if path else label
@@ -269,9 +283,8 @@ def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = 
             code="unknown_key",
             field=f"{path}.{unknown[0]}" if path else unknown[0],
         )
-    for key, field in fields.items():
-        nested, many = _nested_input(field.annotation)
-        if nested is None or key not in value:
+    for key, nested, many in nested_fields:
+        if key not in value:
             continue
         items = value[key] if many else [value[key]]
         if many and not isinstance(items, list | tuple):
