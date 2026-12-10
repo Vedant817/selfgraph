@@ -31,6 +31,11 @@ _SCHEMA = (
 _EDGES = "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et"
 _NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns"
 _JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id"
+_INDEXED = ("source_id", "target_id")
+_PROPERTY_INDEXES = tuple(
+    f"CREATE INDEX IF NOT EXISTS nodes_{key} ON nodes(label, json_extract(doc, '$.{key}'))" for key in _INDEXED
+)
+_READONLY = "attempt to write a readonly database"
 _BATCH = 500
 _NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls"
 
@@ -41,6 +46,10 @@ def _jv(value: Any) -> str:
 
 def _path(key: str, what: str = "property name") -> str:
     return "$." + require_identifier(key, what)
+
+
+def _prop(alias: str, key: str, what: str = "property name") -> str:
+    return f"json_extract({alias}.doc, '{_path(key, what)}')"
 
 
 def _marks(values: list[Any]) -> str:
@@ -65,11 +74,25 @@ def _where_equals(alias: str, equals: dict | None, where: list[str], params: lis
             where.append(f"json_type({alias}.doc, ?) = 'null'")
             params.append(_path(key))
         elif isinstance(value, dict | list):
-            where.append(f"json_extract({alias}.doc, ?) = json(?)")
-            params += [_path(key), _jv(value)]
+            where.append(f"{_prop(alias, key)} = json(?)")
+            params.append(_jv(value))
         else:
-            where.append(f"json_extract({alias}.doc, ?) = ?")
-            params += [_path(key), value]
+            where.append(f"{_prop(alias, key)} = ?")
+            params.append(value)
+
+
+def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | None) -> str:
+    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on.
+
+    @param indexed (frozenset[str]): the keys whose property index exists in the file.
+    @param equals (dict | None): property name to required value.
+    @param any_of (dict | None): property name to accepted values.
+    @return (str): the clause.
+    """
+    filtered = {k for k, v in (equals or {}).items() if v is not None and not isinstance(v, dict | list)}
+    filtered.update(k for k, v in (any_of or {}).items() if v)
+    key = next((k for k in _INDEXED if k in filtered and k in indexed), None)
+    return "nodes n" if key is None else f"nodes n INDEXED BY nodes_{key}"
 
 
 def _connect(path: str) -> sqlite3.Connection:
@@ -96,7 +119,7 @@ def _order(alias: str, column: str, order_by: str) -> str:
     """
     if order_by == "id":
         return f"{alias}.{column}"
-    term = f"json_extract({alias}.doc, '{_path(order_by, 'order_by')}')"
+    term = _prop(alias, order_by, "order_by")
     return f"{term} IS NULL, {term}"
 
 
@@ -128,6 +151,7 @@ class SQLiteStore(AutoCommitStore):
             self._worker.shutdown(wait=False)
             raise StoreError(f"could not open SQLite database {path!r}", code="store_unreachable") from exc
         self.path = path
+        self._indexed: frozenset[str] = frozenset()
 
     async def _off(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run SQLite work on this store's one worker thread, so a long write never blocks the event loop.
@@ -249,9 +273,18 @@ class SQLiteStore(AutoCommitStore):
         raise StoreError(_NO_CYPHER, code="unsupported_read")
 
     def _create_schema(self) -> None:
+        """Create the tables and indexes, skipping the property indexes on a read-only file, and note which exist."""
         with self._atomic():
             for stmt in _SCHEMA:
                 self._execute(stmt)
+            for stmt in _PROPERTY_INDEXES:
+                try:
+                    self._execute(stmt)
+                except StoreError as exc:
+                    if _READONLY not in str(exc):
+                        raise
+        names = {r["name"] for r in self._fetch("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
 
     async def initialize(self) -> None:
         await self._off(self._create_schema)
@@ -384,21 +417,22 @@ class SQLiteStore(AutoCommitStore):
         where = ["n.ns = ?", "n.label = ?"]
         params: list[Any] = [ns, label]
         _where_equals("n", equals, where, params)
-        for key, values in sorted((any_of or {}).items()):
-            values = list(values)
+        any_of = {key: list(values) for key, values in (any_of or {}).items()}
+        for key, values in sorted(any_of.items()):
             if not values:
                 where.append("0")
             elif require_identifier(key) == "id":
                 where.append(f"n.id IN ({_marks(values)})")
                 params += values
             else:
-                where.append(f"json_extract(n.doc, ?) IN ({_marks(values)})")
-                params += [_path(key), *values]
+                where.append(f"{_prop('n', key)} IN ({_marks(values)})")
+                params += values
         if id_gt is not None:
             where.append("n.id > ?")
             params.append(id_gt)
-        sql = f"{_NODES} FROM nodes n WHERE {' AND '.join(where)} ORDER BY {_order('n', 'id', order_by)}, n.id"
-        return docs(await self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)]))
+        sql = f"{_NODES} FROM {_nodes_from(self._indexed, equals, any_of)} WHERE {' AND '.join(where)}"
+        sql += f" ORDER BY {_order('n', 'id', order_by)}, n.id LIMIT ? OFFSET ?"
+        return docs(await self._rows(sql, [*params, int(limit), int(skip)]))
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
@@ -452,7 +486,8 @@ class SQLiteStore(AutoCommitStore):
         where = ["n.ns = ?", "n.label = ?"]
         params: list[Any] = [ns, label]
         _where_equals("n", equals, where, params)
-        ids = [r["id"] for r in await self._rows(f"SELECT n.id AS id FROM nodes n WHERE {' AND '.join(where)}", params)]
+        sql = f"SELECT n.id AS id FROM {_nodes_from(self._indexed, equals, None)} WHERE {' AND '.join(where)}"
+        ids = [r["id"] for r in await self._rows(sql, params)]
         await self.delete_nodes(ns, label, ids)
         return len(ids)
 

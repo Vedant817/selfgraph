@@ -36,6 +36,11 @@ const EDGES =
   "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et";
 const NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns";
 const JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id";
+const INDEXED = ["source_id", "target_id"];
+const PROPERTY_INDEXES = INDEXED.map(
+  (key) => `CREATE INDEX IF NOT EXISTS nodes_${key} ON nodes(label, json_extract(doc, '$.${key}'))`,
+);
+const READONLY = "attempt to write a readonly database";
 const BATCH = 500;
 const BUSY_MS = 5000;
 const MAX_BACKOFF_MS = 100;
@@ -44,6 +49,7 @@ const NO_SQLITE = `SQLiteStore needs node:sqlite, built into Node 22.13 and late
 
 const jv = (value: unknown): string => pyJsonDumps(value, { ensureAscii: false, default: pyStr });
 const path = (key: string): string => `$.${requireIdentifier(key)}`;
+const prop = (alias: string, key: string): string => `json_extract(${alias}.doc, '${path(key)}')`;
 const marks = (values: readonly unknown[]): string => values.map(() => "?").join(", ");
 const flag = (value: unknown): number | null => (value == null ? null : value ? 1 : 0);
 const bind = (value: unknown): SQLInputValue =>
@@ -81,13 +87,36 @@ function whereEquals(alias: string, equals: Props | null | undefined, where: str
       where.push(`json_type(${alias}.doc, ?) = 'null'`);
       params.push(path(key));
     } else if (typeof value === "object") {
-      where.push(`json_extract(${alias}.doc, ?) = json(?)`);
-      params.push(path(key), jv(value));
+      where.push(`${prop(alias, key)} = json(?)`);
+      params.push(jv(value));
     } else {
-      where.push(`json_extract(${alias}.doc, ?) = ?`);
-      params.push(path(key), value);
+      where.push(`${prop(alias, key)} = ?`);
+      params.push(value);
     }
   }
+}
+
+/**
+ * The FROM clause of a node read, pinned to the property index of the first indexed key it filters on.
+ *
+ * @param indexed (ReadonlySet<string>): the keys whose property index exists in the file.
+ * @param equals (Props | null | undefined): property name to required value.
+ * @param anyOf (MatchNodesOptions["any_of"]): property name to accepted values.
+ * @return (string): the clause.
+ */
+function nodesFrom(
+  indexed: ReadonlySet<string>,
+  equals: Props | null | undefined,
+  anyOf?: MatchNodesOptions["any_of"],
+): string {
+  const filtered = new Set(
+    sortedEntries(equals)
+      .filter(([, value]) => value != null && typeof value !== "object")
+      .map(([key]) => key),
+  );
+  for (const [key, values] of Object.entries(anyOf ?? {})) if (values.length) filtered.add(key);
+  const key = INDEXED.find((k) => filtered.has(k) && indexed.has(k));
+  return key === undefined ? "nodes n" : `nodes n INDEXED BY nodes_${key}`;
 }
 
 const WRITE_QUEUES = new Map<string, object>();
@@ -99,6 +128,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   readonly path: string;
   private readonly db: DatabaseSync;
   private inTransaction = false;
+  private indexed: ReadonlySet<string> = new Set();
 
   /**
    * Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
@@ -259,10 +289,22 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return super.transaction(() => this.atomic(() => fn(this)));
   }
 
+  /**
+   * Create the tables and indexes, skipping the property indexes on a read-only file, and note which exist.
+   */
   async initialize(): Promise<void> {
     await this.atomic(() => {
       for (const stmt of SCHEMA) this.write(stmt);
+      for (const stmt of PROPERTY_INDEXES) {
+        try {
+          this.write(stmt);
+        } catch (exc) {
+          if (!(exc instanceof StoreError && exc.message.includes(READONLY))) throw exc;
+        }
+      }
     });
+    const names = new Set(this.rows("SELECT name FROM sqlite_master WHERE type = 'index'").map((r) => r.name));
+    this.indexed = new Set(INDEXED.filter((key) => names.has(`nodes_${key}`)));
   }
 
   async close(): Promise<void> {
@@ -370,15 +412,16 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
         where.push(`n.id IN (${marks(values)})`);
         params.push(...values);
       } else {
-        where.push(`json_extract(n.doc, ?) IN (${marks(values)})`);
-        params.push(path(key), ...values);
+        where.push(`${prop("n", key)} IN (${marks(values)})`);
+        params.push(...values);
       }
     }
     if (options.id_gt != null) {
       where.push("n.id > ?");
       params.push(options.id_gt);
     }
-    const sql = `${NODES} FROM nodes n WHERE ${where.join(" AND ")} ORDER BY n.id LIMIT ? OFFSET ?`;
+    const from = nodesFrom(this.indexed, options.equals, options.any_of);
+    const sql = `${NODES} FROM ${from} WHERE ${where.join(" AND ")} ORDER BY n.id LIMIT ? OFFSET ?`;
     return docs(await this.read(sql, [...params, options.limit ?? DEFAULT_MATCH_LIMIT, options.skip ?? 0]));
   }
 
@@ -423,9 +466,9 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     const where = ["n.ns = ?", "n.label = ?"];
     const params: unknown[] = [ns, label];
     whereEquals("n", equals, where, params);
-    const ids = (await this.read(`SELECT n.id AS id FROM nodes n WHERE ${where.join(" AND ")}`, params)).map(
-      (r) => r.id as string,
-    );
+    const ids = (
+      await this.read(`SELECT n.id AS id FROM ${nodesFrom(this.indexed, equals)} WHERE ${where.join(" AND ")}`, params)
+    ).map((r) => r.id as string);
     await this.deleteNodes(ns, label, ids);
     return ids.length;
   }

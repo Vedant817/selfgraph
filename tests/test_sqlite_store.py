@@ -1,12 +1,15 @@
 import asyncio
 import logging
+import os
 import random
+import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
-from helpers import AB_FACTS, run
+from helpers import AB_FACTS, extracting_llm, run
 
 from selfgraph import SelfGraph, SQLiteStore
 from selfgraph.errors import StoreError, TransientError
@@ -219,3 +222,114 @@ def test_sqlite_edge_versions_reads_many_ids_like_one_read_per_id():
     assert run(store.edge_versions("ev", None, None, [])) == []
     assert run(store.edge_versions("ev", None, None, [str(i) for i in range(257)])) is None
     run(g.close())
+
+
+@contextmanager
+def _recorded(store):
+    seen: list[tuple[str, list]] = []
+    execute = store._execute
+
+    def record(sql, params=()):
+        seen.append((sql, list(params)))
+        return execute(sql, params)
+
+    store._execute = record
+    try:
+        yield seen
+    finally:
+        store._execute = execute
+
+
+def _assert_indexed(store, seen):
+    keys = {"$.target_id", "$.source_id"}
+    keyed = [(sql, params) for sql, params in seen if "FROM nodes n" in sql and keys & {*params, *sql.split("'")}]
+    assert keys <= {part for sql, params in keyed for part in (*params, *sql.split("'"))}
+    for sql, params in keyed:
+        plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+        assert re.search(r"INDEX nodes_(target|source)_id ", plan), (sql, plan)
+
+
+def test_sqlite_store_reads_evidence_and_sources_through_property_indexes():
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="sq", llm=extracting_llm([("Company", "Acme"), ("Person", "Ann")]))
+    run(g.initialize())
+    run(g.insert.sync({"a": "Ann works at Acme.", "b": "Ann joined Acme."}))
+    with _recorded(store) as seen:
+        run(g.insert.sync({"c": "Ann likes Acme."}))
+        run(g.insert.sync({"a": "Ann left Acme."}))
+    _assert_indexed(store, seen)
+    run(g.close())
+
+
+def test_sqlite_store_indexed_filters_match_a_full_scan():
+    rng = random.Random(7)
+    store = SQLiteStore(":memory:")
+    run(store.initialize())
+    pick = ["t1", "t2", "t3", None, 4, "s1", "s2"]
+    nodes = {}
+    for label in ("Evidence", "SourceVersion"):
+        rows = []
+        for i in range(300):
+            props = {"id": f"{label}{i:03d}", "ns": "sq"}
+            for key in ("target_id", "source_id"):
+                value = rng.choice([*pick, "absent"])
+                if value != "absent":
+                    props[key] = value
+            rows.append((props["id"], props))
+        run(store.upsert_nodes("sq", label, rows))
+        nodes[label] = [props for _, props in rows]
+
+    def scan(label, equals, any_of):
+        return [
+            n["id"]
+            for n in nodes[label]
+            if all(n.get(k) == v for k, v in equals.items()) and all(n.get(k) in vs for k, vs in any_of.items())
+        ]
+
+    with _recorded(store) as seen:
+        for _ in range(200):
+            label = rng.choice(["Evidence", "SourceVersion"])
+            keys = rng.sample(["target_id", "source_id"], rng.randint(1, 2))
+            equals = {k: rng.choice([v for v in pick if v is not None]) for k in keys[:1] if rng.random() < 0.5}
+            any_of = {k: rng.sample(pick[:3] + pick[4:], rng.randint(0, 3)) for k in keys if k not in equals}
+            want = scan(label, equals, any_of)
+            limit = rng.choice([2, 5, 1000])
+            got, after = [], None
+            while True:
+                page = run(store.match_nodes("sq", label, equals=equals, any_of=any_of, limit=limit, id_gt=after))
+                got += [n["id"] for n in page]
+                if len(page) < limit:
+                    break
+                after = page[-1]["id"]
+            assert got == want, (label, equals, any_of)
+        doomed = scan("Evidence", {"target_id": "t2"}, {})
+        assert run(store.delete_nodes_by("sq", "Evidence", equals={"target_id": "t2"})) == len(doomed)
+    assert run(store.match_nodes("sq", "Evidence", any_of={"id": doomed})) == []
+    _assert_indexed(store, seen)
+    run(store.close())
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes a read-only file")
+def test_sqlite_store_reads_a_read_only_file_made_before_the_property_indexes(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq", llm=extracting_llm([("Company", "Acme"), ("Person", "Ann")]))
+    run(g.insert.sync({"a": "Ann works at Acme.", "b": "Ann joined Acme."}))
+    target = run(g.store.match_nodes("sq", "Evidence"))[0]["target_id"]
+    want = run(g.store.match_nodes("sq", "Evidence", equals={"target_id": target}))
+    entities = run(g.entities.list()).items
+    run(g.close())
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP INDEX nodes_target_id")
+        conn.execute("DROP INDEX nodes_source_id")
+    raw = SQLiteStore(path)
+    assert run(raw.match_nodes("sq", "Evidence", equals={"target_id": target})) == want
+    run(raw.close())
+    os.chmod(path, 0o400)
+    try:
+        g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+        assert run(g.entities.list()).items == entities
+        assert run(g.store.match_nodes("sq", "Evidence", equals={"target_id": target})) == want
+        assert run(g.store.match_nodes("sq", "Evidence", any_of={"source_id": [want[0]["source_id"]]}))
+        run(g.close())
+    finally:
+        os.chmod(path, 0o600)
