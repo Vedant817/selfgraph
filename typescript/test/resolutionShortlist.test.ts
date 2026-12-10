@@ -156,6 +156,10 @@ it("835 gated shortlist keeps every name the fuzzy resolver may merge", () => {
       expect([query, floor, reached]).toEqual([query, floor, []]);
     }
   }
+  offers.add(storedEntity({ id: "e-gpt4", type: "Person", name: "GPT-4" }), true);
+  offers.add(storedEntity({ id: "e-gpt45", type: "Person", name: "GPT-45" }), true);
+  expect(offers.similar("GPT-4", "person", 0.92, true).has("e-gpt45")).toBe(false);
+  expect(offers.similar("GPT-4", "person", 0.92).has("e-gpt45")).toBe(true);
 });
 
 it("835 gated shortlist keeps numbered peers apart and empty surfaces", () => {
