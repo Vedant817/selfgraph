@@ -743,7 +743,7 @@ def contradiction_cases():
         results = []
         for rid, rtype, frm, to, effective in admits:
             at = _serde.from_iso(effective)
-            warnings = tracker.admit(rid, rtype, frm, to, (at, 1, at))
+            warnings = tracker.admit(rid, rtype, frm, to, (at, at))
             ended, settled = tracker.settle()
             retired = {old: [by, _serde.to_iso(when)] for old, (by, when) in ended.items()}
             results.append([retired, [[w.code, w.message] for w in [*warnings, *settled]]])

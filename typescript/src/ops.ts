@@ -2789,15 +2789,18 @@ const reasserts = (prev: Relation, effective: Date): boolean =>
 const bySource = (by: unknown): boolean => typeof by === "string" && by.startsWith("sv:");
 
 type Slot = readonly [string, string, string];
-type Rank = readonly [number];
+type Rank = readonly number[];
 
 /**
- * Order a relation among others at one endpoint: by effective time, with ties left to the relation id.
+ * Order a relation among others at one endpoint: by effective time, then a current version by when it was written.
  *
  * @param rel (Relation): the relation version.
  * @return (Rank): the sort key, newer last.
  */
-const rankOf = (rel: Relation): Rank => [epochMicros(effectiveTime(rel))];
+const rankOf = (rel: Relation): Rank => [
+  epochMicros(effectiveTime(rel)),
+  rel.is_current ? epochMicros(rel.created_at) : Number.NEGATIVE_INFINITY,
+];
 
 /**
  * When a relation's latest unbroken stretch of validity began; a reassertion after a retirement starts a new one.
@@ -2825,7 +2828,10 @@ function runStart(versions: readonly Relation[]): Date {
  * @return (number): negative, zero, or positive.
  */
 function compareRanked(a: readonly [Rank, string], b: readonly [Rank, string]): number {
-  return a[0][0] - b[0][0] || comparePy(a[1], b[1]);
+  for (let i = 0; i < Math.min(a[0].length, b[0].length); i++) {
+    if (a[0][i] !== b[0][i]) return a[0][i]! < b[0][i]! ? -1 : 1;
+  }
+  return comparePy(a[1], b[1]);
 }
 
 /**
@@ -2903,19 +2909,22 @@ export class Contradictions {
       }
       for (const [slot] of capSlots(this.caps, rel.type, rel.from_entity, rel.to_entity)) {
         const key = JSON.stringify(slot);
-        this.past.set(key, (this.past.get(key) ?? new Map<string, Rank>()).set(rel.id, this.rank(rel)));
+        this.past.set(
+          key,
+          (this.past.get(key) ?? new Map<string, Rank>()).set(rel.id, [...this.rank(rel), epochMicros(rel.created_at)]),
+        );
       }
     }
     for (const rel of current) {
       if (rel.certified_at !== null) this.certified.add(rel.id);
       for (const [slot] of capSlots(this.caps, rel.type, rel.from_entity, rel.to_entity)) {
-        this.seat(slot, rel.id, this.rank(rel), effectiveTime(rel));
+        this.seat(slot, rel.id, [...this.rank(rel), 0], effectiveTime(rel));
       }
     }
   }
 
   /**
-   * Order a relation by effective time, leaving ties to its id, and record when it began.
+   * Order a relation by effective time, then a current version by write time, and record when it began.
    *
    * @param version (Relation): the relation version.
    * @return (Rank): the sort key, newer last.
@@ -3171,25 +3180,25 @@ export class Contradictions {
       );
     }
     if (!this.order.has(rid)) this.order.set(rid, this.order.size + 1);
-    for (const [slot] of slots) this.seat(slot, rid, rank, effective);
+    for (const [slot] of slots) this.seat(slot, rid, [...rank, this.order.get(rid)!], effective);
     return warnings;
   }
 
   /**
    * Retire the oldest current relations beyond max_count at every endpoint a supersede-mode write touched.
    *
-   * The current relations at an endpoint, the ones just written included, rank by effective time, then revision,
-   * then creation time, and all but the newest max_count are retired, except a certified relation, which stays
-   * current with a "certified_kept" warning. A retired relation is invalidated by the fact that displaced it in time
-   * order, the max_count-th newer fact at the endpoint with retired history counted, at the time it displaced it
-   * (see displacedAt). Each retired relation gets one warning: "contradiction_out_of_order" when it was
+   * The current relations at an endpoint, the ones just written included, rank as rank orders them, then by their
+   * place in this write, then by relation id, and all but the newest max_count are retired, except a certified
+   * relation, which stays current with a "certified_kept" warning. A retired relation is invalidated by the fact that
+   * displaced it in time order, the max_count-th newer fact at the endpoint with retired history counted, at the time
+   * it displaced it (see displacedAt). Each retired relation gets one warning: "contradiction_out_of_order" when it was
    * written by this write after that fact was current, else "relation_superseded".
    *
    * @return ([Map<string, [string, Date]>, InsertWarning[]]): each retired relation id with the id that invalidated it and when, and the warnings.
    */
   settle(): [Map<string, [string, Date]>, InsertWarning[]] {
     const retired = new Map<string, [string, Date]>();
-    const why = new Map<string, [string, number, string]>();
+    const why = new Map<string, [string, number, string, boolean]>();
     const slots: Array<InsertWarning | string> = [];
     for (const [key, limit] of this.dirty) {
       const group = this.groups.get(key) ?? new Map<string, Rank>();
@@ -3218,7 +3227,8 @@ export class Contradictions {
         if (!retired.has(old) || epochMicros(at) < epochMicros(retired.get(old)![1])) {
           retired.set(old, [by, at]);
           windows.set(old, this.factWindows(old, retired));
-          why.set(old, [key, limit, ranked.length >= limit ? ranked[limit - 1]! : by]);
+          const keeper = ranked.length >= limit ? ranked[limit - 1]! : by;
+          why.set(old, [key, limit, keeper, facts.get(keeper)![0] === facts.get(old)![0]]);
         }
       }
       for (const rid of this.past.get(key)?.keys() ?? []) {
@@ -3249,15 +3259,15 @@ export class Contradictions {
         continue;
       }
       const [by] = retired.get(slot)!;
-      const [key, limit, keeper] = why.get(slot)!;
+      const [key, limit, keeper, tie] = why.get(slot)!;
       const [canonical, side, endpoint] = JSON.parse(key) as [string, string, string];
       this.drop(slot);
       if ((this.order.get(by) ?? 0) < (this.order.get(slot) ?? 0)) {
         warnings.push(
           insertWarning(
             "contradiction_out_of_order",
-            `relation ${slot} is older than current ${canonical} relation ${keeper} at ${side} entity ${endpoint}, ` +
-              `so ${keeper} stays current`,
+            `relation ${slot} ${tie ? "has the same effective time as, and was written before," : "is older than"} ` +
+              `current ${canonical} relation ${keeper} at ${side} entity ${endpoint}, so ${keeper} stays current`,
           ),
         );
       } else {
@@ -3801,7 +3811,7 @@ interface KeyedRelation {
  *
  * @param keyed (KeyedRelation[]): each input with its id, normalized type, evidence, and statements per record.
  * @param defaultEventTime (Date | null): the event time an input without one is written at.
- * @return (KeyedRelation[]): one entry per distinct id, in first-appearance order.
+ * @return (KeyedRelation[]): one entry per distinct id, in last-appearance order.
  */
 function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date | null): KeyedRelation[] {
   const folded = new Map<string, KeyedRelation>();
@@ -3819,6 +3829,8 @@ function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date |
     };
     first.evidence.push(...evidence);
     if (first.via !== null && via !== null) first.via.push(...via);
+    folded.delete(rid);
+    folded.set(rid, first);
   }
   return [...folded.values()];
 }
