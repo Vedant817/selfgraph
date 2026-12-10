@@ -188,3 +188,25 @@ def test_falkordb_initialize_indexes_every_label_id_and_merges_by_index():
         run(store.close())
         graph.delete()
         client.close()
+
+
+@pytest.mark.skipif(not FALKORDB, reason="FalkorDB graph listing")
+def test_falkordb_read_only_store_refuses_a_missing_graph_and_creates_nothing():
+    from falkordb import FalkorDB
+
+    from selfgraph import FalkorDBStore
+
+    name = unique_ns("sg-ro")
+    store = FalkorDBStore(host=FALKOR_HOST, port=FALKOR_PORT, graph=name, read_only=True)
+    client = FalkorDB(host=FALKOR_HOST, port=FALKOR_PORT)
+    try:
+        with pytest.raises(StoreError) as exc:
+            run(store.initialize())
+        assert (exc.value.code, exc.value.field) == ("database_not_found", "database")
+        assert str(exc.value) == (
+            f"FalkorDB has no graph {name!r}; read-only mode opens an existing store and never creates one"
+        )
+        assert name not in client.list_graphs()
+    finally:
+        run(store.close())
+        client.close()

@@ -172,7 +172,10 @@ def test_the_default_kuzu_file_is_one_per_project_and_opens_read_only_for_a_read
     assert other != expected and Path(other).name.startswith("other-")
     assert default_in(home) == str(home / ".selfgraph" / "default.kuzu")
     monkeypatch.chdir(app / "src")
-    fresh = runtime._build_store(GraphSettings(store="kuzu", read_only=True))
+    with pytest.raises(StoreError) as missing:
+        runtime._build_store(GraphSettings(store="kuzu", read_only=True))
+    assert (missing.value.code, os.path.exists(expected)) == ("database_not_found", False)
+    fresh = runtime._build_store(GraphSettings(store="kuzu"))
     joined = runtime._build_store(GraphSettings(store="kuzu", read_only=True))
     assert (fresh._read_only, joined._read_only, os.path.exists(expected)) == (False, False, True)
     run(joined.close())
@@ -180,3 +183,21 @@ def test_the_default_kuzu_file_is_one_per_project_and_opens_read_only_for_a_read
     store = runtime._build_store(GraphSettings(store="kuzu", read_only="1"))
     assert store._read_only is True
     run(store.close())
+
+
+@pytest.mark.skipif(not KUZU, reason="read_only is Kuzu's")
+def test_read_only_keeps_in_memory_kuzu_writable():
+    assert runtime._build_store(GraphSettings(store="kuzu", uri=":memory:", read_only=True))._read_only is False
+
+
+def test_read_only_masks_a_server_uri_given_to_sqlite():
+    with pytest.raises(StoreError) as wrong:
+        runtime._build_store(GraphSettings(store="sqlite", uri="bolt://user:hunter2@h:1/x", read_only=True))
+    assert wrong.value.code == "invalid_setting" and "hunter2" not in str(wrong.value)
+
+
+def test_read_only_names_a_missing_relative_store_by_its_absolute_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(StoreError) as missing:
+        runtime._build_store(GraphSettings(store="sqlite", uri="typo.sqlite", read_only=True))
+    assert str(missing.value).startswith(f"no store exists at {str(tmp_path / 'typo.sqlite')!r}")

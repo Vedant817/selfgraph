@@ -563,7 +563,7 @@ it("gives actionable repair guidance for common coded errors", () => {
     ],
     [
       "database_not_found",
-      "The database named in the connection settings does not exist on the server. Correct the database name, or ask the user to create that database, then reconnect.",
+      "The database named in the connection settings does not exist: the server has no database of that name, or read-only mode found no store file or graph to open. Correct the database name or path, or ask the user to create that database, then reconnect.",
     ],
     [
       "wrong_engine",

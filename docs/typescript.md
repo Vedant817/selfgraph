@@ -134,7 +134,7 @@ Python:
 - `SQLiteStore` needs Node 22.13 or later ([SQLite](backends.md#sqlite)).
 - Warnings go through `setLogger`, not Python's `logging`
   ([logging](errors.md#warnings-and-logging)).
-- `FalkorDBStore(host, port, options)` accepts only `graph`, `username`,
+- `FalkorDBStore(host, port, options)` accepts only `graph`, `read_only`, `username`,
   `password`, `socket`, `name`, `pingInterval`, `disableClientInfo`,
   `clientInfoTag`, and `retryWritesOnConnectionLoss`. Python passes any FalkorDB
   client keyword through.

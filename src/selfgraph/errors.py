@@ -251,8 +251,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "unsupported_store_version": ("Upgrade HydraDB to at least the version named in the error, then reconnect."),
     "database_not_found": (
-        "The database named in the connection settings does not exist on the server. Correct the database "
-        "name, or ask the user to create that database, then reconnect."
+        "The database named in the connection settings does not exist: the server has no database of that name, "
+        "or read-only mode found no store file or graph to open. Correct the database name or path, or ask the "
+        "user to create that database, then reconnect."
     ),
     "wrong_engine": (
         "The server does not match the configured store backend. Check which engine is running at the "
@@ -602,6 +603,18 @@ def read_only_store(call: str) -> StoreError:
     @return (StoreError): the error, with code read_only_store.
     """
     return StoreError(f"the postgres store is read-only and refuses {call}", code="read_only_store")
+
+
+def missing_store(where: str, field: str) -> StoreError:
+    """The error for a read-only open of a store that does not exist, which read-only mode never creates.
+
+    @param where (str): what is missing, such as "no store exists at '/data/g.kuzu'".
+    @param field (str): the setting that names the store, uri or database.
+    @return (StoreError): the error, with code database_not_found.
+    """
+    return StoreError(
+        f"{where}; read-only mode opens an existing store and never creates one", code="database_not_found", field=field
+    )
 
 
 def unsupported_read(what: str) -> StoreError:

@@ -20,6 +20,7 @@ import {
   ExtractionError,
   MALFORMED_USERINFO_ESCAPE,
   maskUri,
+  missingStore,
   NotFoundError,
   needsLlm,
   requireEncodedUserinfo,
@@ -807,6 +808,7 @@ function falkorStore(uri: string, settings: GraphSettings): GraphStore {
   const [username, password] = falkorCredentials(uri, settings.auth);
   return new FalkorDBStore(host, url.port ? Number(url.port) : 6379, {
     graph: settings.database || "selfgraph",
+    read_only: switchSetting(settings.read_only),
     ...(username ? { username } : {}),
     ...(password ? { password } : {}),
     ...(tls ? { socket: { tls: true } } : {}),
@@ -933,6 +935,18 @@ export function defaultStorePath(kind = "kuzu"): string {
 }
 
 /**
+ * Refuse a read-only open of an embedded store file that does not exist, since opening it would create it.
+ *
+ * @param path (string): the store file as configured.
+ * @param readOnly (boolean): whether the store opens read-only.
+ */
+function requireStoreFile(path: string, readOnly: boolean): void {
+  if (readOnly && path !== "" && path !== ":memory:" && !splitScheme(path)[0] && !existsSync(databasePath(path))) {
+    throw missingStore(`no store exists at ${pyRepr(databasePath(path))}`, "uri");
+  }
+}
+
+/**
  * Construct the store the settings name without connecting; unnamed, a URI means HydraDB and no URI an embedded SQLite file for this project under ~/.selfgraph.
  *
  * @param settings (GraphSettings): the resolved store configuration.
@@ -941,14 +955,17 @@ export function defaultStorePath(kind = "kuzu"): string {
 export function buildStore(settings: GraphSettings): GraphStore {
   const kind = storeKind(settings);
   for (const key of ignoredSettings(settings)) log(`${key} is ignored by store ${kind}`);
+  const readOnly = switchSetting(settings.read_only);
   if (kind === "kuzu") {
     const path = settings.uri || defaultStorePath();
-    return switchSetting(settings.read_only) && existsSync(databasePath(path)) && !openHere(path)
+    requireStoreFile(path, readOnly);
+    return readOnly && path !== ":memory:" && !openHere(path)
       ? new KuzuStore(path, { read_only: true })
       : new KuzuStore(path);
   }
   if (kind === "sqlite") {
     const path = settings.uri || defaultStorePath(kind);
+    requireStoreFile(path, readOnly);
     const kuzu = defaultStorePath();
     if (!settings.store && !existsSync(path) && existsSync(kuzu)) {
       throw new StoreError(

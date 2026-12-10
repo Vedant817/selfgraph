@@ -146,7 +146,10 @@ Batch operations share this cost across records.
 **`FalkorDBStore`** passes extra keyword arguments to the FalkorDB client and
 rejects unknown ones. The TypeScript store accepts a
 [fixed option set](typescript.md#differences). It omits `readonly`, a
-cluster-only option that a standalone server rejects.
+cluster-only option that a standalone server rejects. `read_only=True` (both
+SDKs) opens an existing graph only: `initialize()` writes nothing and fails with
+[`database_not_found`](errors.md#database_not_found) when the graph does not
+exist, and every query runs as `GRAPH.RO_QUERY`, so the server refuses writes.
 
 Connecting to FalkorDB gives up after 10 seconds, whatever the read timeout
 (`socket_timeout`) is. In Python, set `socket_connect_timeout` in seconds to
@@ -215,7 +218,10 @@ one project share a graph and separate projects never do. In the home folder or
 the filesystem root it is `~/.selfgraph/default.sqlite`. With `store="kuzu"` and
 no `uri`, the file is the same with a `.kuzu` extension. With `read_only` set (the
 MCP read-only mode), an existing Kuzu file opens read-only, so it never blocks
-other readers.
+other readers. Read-only mode never creates a store: a Kuzu or SQLite file that
+does not exist, or a FalkorDB graph that does not exist, fails with
+[`database_not_found`](errors.md#database_not_found) instead of being created
+empty.
 
 A FalkorDB `uri` is `host:port`, or a `redis://`, `rediss://`, `falkor://`, or
 `falkors://` URL such as `redis://user:password@host:port`. `rediss://` and

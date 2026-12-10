@@ -7,12 +7,14 @@ import {
   connectionReason,
   errorMessage,
   escapeControls,
+  missingStore,
   StoreError,
   TransientError,
 } from "../errors.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
 import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
+import { pyRepr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_EVIDENCE, LABELS } from "../labels.js";
 import { type CypherResult, checkResultDepth, type JsonValue, SecretStr } from "../models.js";
@@ -77,6 +79,7 @@ export interface FalkorDBSocketOptions {
 
 export interface FalkorDBStoreOptions {
   graph?: string;
+  read_only?: boolean;
   username?: string;
   password?: string;
   socket?: FalkorDBSocketOptions;
@@ -89,6 +92,7 @@ export interface FalkorDBStoreOptions {
 
 const OPTION_KEYS = keysOf<FalkorDBStoreOptions>({
   graph: true,
+  read_only: true,
   username: true,
   password: true,
   socket: true,
@@ -140,6 +144,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   private readonly host: string;
   private readonly port: number;
   private readonly graphName: string;
+  private readonly readOnly: boolean;
   private readonly clientOptions: Record<string, unknown>;
   private readonly password: SecretStr | null;
   private socketError: unknown = null;
@@ -207,10 +212,11 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   constructor(host = "localhost", port = 6379, options: FalkorDBStoreOptions = {}) {
     super();
     checkOptions("FalkorDBStore", options, OPTION_KEYS);
-    const { graph = "selfgraph", password, ...clientOptions } = options;
+    const { graph = "selfgraph", read_only = false, password, ...clientOptions } = options;
     this.host = host;
     this.port = port;
     this.graphName = graph;
+    this.readOnly = read_only;
     this.clientOptions = clientOptions;
     this.password = password == null ? null : new SecretStr(password);
   }
@@ -287,9 +293,10 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     timeout: number | null = null,
   ): Promise<CypherResult> {
     const { client, graph } = await this.connected();
+    const run = this.readOnly ? graph.roQuery.bind(graph) : graph.query.bind(graph);
     let res: GraphReply<Record<string, unknown>>;
     try {
-      res = await graph.query<Record<string, unknown>>(query, {
+      res = await run<Record<string, unknown>>(query, {
         params: (params ?? {}) as QueryParams,
         ...(timeout === null ? {} : { TIMEOUT: timeoutMs(timeout) }),
       });
@@ -363,8 +370,21 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     }
   }
 
-  /** Create the graph key and the id and evidence target indexes, then backfill missing edge keys. */
+  /** Create the graph key and the id and evidence target indexes, then backfill missing edge keys; a read-only store only checks that the graph exists. */
   async initialize(): Promise<void> {
+    if (this.readOnly) {
+      const { client } = await this.connected();
+      let graphs: string[];
+      try {
+        graphs = await client.list();
+      } catch (exc) {
+        throw failure(exc, `${this.host}:${this.port}`);
+      }
+      if (!graphs.includes(this.graphName)) {
+        throw missingStore(`FalkorDB has no graph ${pyRepr(this.graphName)}`, "database");
+      }
+      return;
+    }
     await this._run("CREATE (n:_SgInit) DELETE n");
     for (const [label, prop] of [...LABELS.map((label) => [label, "id"]), [L_EVIDENCE, "target_id"]]) {
       try {
