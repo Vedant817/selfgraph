@@ -2,6 +2,8 @@
 
 SelfGraph needs Python 3.10 or newer. The core gives you the library and the
 `selfgraph` command, and depends only on `pydantic` and the `neo4j` Bolt driver.
+It includes the default embedded SQLite store and the Neo4j, Memgraph, and
+HydraDB stores. Other stores need an extra.
 
 ```bash
 pip install selfgraph
