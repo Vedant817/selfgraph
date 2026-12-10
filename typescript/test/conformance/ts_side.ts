@@ -4410,6 +4410,22 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     v.revision,
     v.invalidated_at ? jsonIso(v.invalidated_at) : null,
   ]);
+  const memorySrc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_replace_memory` });
+  const memoryFacts = {
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "Tool", name: "Stripe" },
+    ],
+    preferences: [{ subject_entity: "person:ann", key: "tool", value_entity: "tool:stripe" }],
+    decisions: [{ title: "Use Stripe", outcome_entity: "tool:stripe", status: "active" as const }],
+  };
+  await memorySrc.insert.text("Ann likes Stripe.", { source_id: "note", facts: memoryFacts });
+  const memoryV2 = await memorySrc.insert.text("Nothing.", { source_id: "note", replace_source: true, facts: {} });
+  out.replace_source_memory = {
+    warnings: memoryV2.warnings.map((w) => [w.code, w.message]).sort(),
+    decisions: (await memorySrc.decisions.list()).items.map((d) => [d.title, d.status]),
+    preferences: (await memorySrc.preferences.list("person:ann")).items.map((p) => p.id),
+  };
   const restatedSupersede: Record<string, unknown> = {};
   for (const [name, schema] of [
     ["plain", undefined],

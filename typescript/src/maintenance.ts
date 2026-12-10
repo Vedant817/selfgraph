@@ -638,13 +638,17 @@ export async function pruneRelations(
 }
 
 /**
- * Move the evidence of entities or relations that changed id onto their new ids, rederiving each evidence id.
+ * Move the evidence of any targets that changed id onto their new ids, rederiving each evidence id.
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param moved (ReadonlyMap<string, string>): each old target id to its new id.
  */
-async function moveEvidence(runner: GraphPrimitives, ns: string, moved: ReadonlyMap<string, string>): Promise<void> {
+export async function moveEvidence(
+  runner: GraphPrimitives,
+  ns: string,
+  moved: ReadonlyMap<string, string>,
+): Promise<void> {
   const changed = [...moved].filter(([k, v]) => k !== v).map(([k]) => k);
   const rows = await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", changed);
   const fresh: NodeRow[] = rows.map((row) => {

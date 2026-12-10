@@ -3760,6 +3760,19 @@ async def write(graph):
         [v.revision, _serde.json_iso(v.invalidated_at) if v.invalidated_at else None]
         for v in await stored_src.relations.versions(stored_first.relations[0].id)
     ]
+    memory_src = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_replace_memory")
+    memory_facts = {
+        "entities": [{"type": "Person", "name": "Ann"}, {"type": "Tool", "name": "Stripe"}],
+        "preferences": [{"subject_entity": "person:ann", "key": "tool", "value_entity": "tool:stripe"}],
+        "decisions": [{"title": "Use Stripe", "outcome_entity": "tool:stripe", "status": "active"}],
+    }
+    await memory_src.insert.text("Ann likes Stripe.", source_id="note", facts=memory_facts)
+    memory_v2 = await memory_src.insert.text("Nothing.", source_id="note", replace_source=True, facts={})
+    out["replace_source_memory"] = {
+        "warnings": sorted([w.code, w.message] for w in memory_v2.warnings),
+        "decisions": [[d.title, d.status] for d in (await memory_src.decisions.list()).items],
+        "preferences": [p.id for p in (await memory_src.preferences.list("person:ann")).items],
+    }
     out["restated_source_supersede"] = {}
     for name, schema in (("plain", None), ("capped", SUPERSEDE_SCHEMA)):
         restating = SelfGraph(

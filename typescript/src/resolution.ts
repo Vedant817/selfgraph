@@ -21,7 +21,7 @@ import {
   R_CONSIDERED,
 } from "./labels.js";
 import { type LLMArg, resolveLlm } from "./llm/index.js";
-import { scanLiveMerges } from "./maintenance.js";
+import { moveEvidence, scanLiveMerges } from "./maintenance.js";
 import {
   DEFAULT_STATUS,
   type DecisionTrace,
@@ -2143,6 +2143,9 @@ export async function mergeEntities(
       }),
     );
   }
+  const olds = [...[...prefs.keys()].sort(comparePy), ...traces.map((d) => d.id)];
+  const news = [...rewritten.preferences.map(pidOf), ...rewritten.decisions.map(tidOf)];
+  await moveEvidence(runner, ns, new Map(olds.map((old, i) => [old, news[i]!])));
   const merges = await saveMerges(runner, ns, resolution, sourceId, null, [], at);
   return {
     source_id: null,
@@ -2874,6 +2877,9 @@ export async function unmerge(
     moved.push([rw, { ...rw, id: trace.id, rewritten: dumpDecision(back), existed, dropped: false }]);
   }
 
+  const left = moved.filter(([rw]) => rw.kind !== "relation" && !rw.existed);
+  const back = left.filter(([rw]) => !handed.has(JSON.stringify([rw.kind, rw.id])));
+  await moveEvidence(runner, ns, new Map(back.map(([rw, to]) => [rw.id, to.id])));
   await ops.resettleEndpoints(runner, ns, gone, caps, at, true);
   if (moved.length) await forwardSiblings(runner, ns, rec.id, moved, deleted, handed, liveMerges, liveEntries);
   const survivor = (await exists(rec.survivor_id))

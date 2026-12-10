@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from . import _ops
 from . import ids as _ids
-from ._maintenance import scan_live_merges
+from ._maintenance import _move_evidence, scan_live_merges
 from ._payload import context_payload
 from ._serde import (
     L_ENTITY,
@@ -1907,6 +1907,11 @@ async def merge_entities(
         )
         for d in rewritten.decisions
     ]
+    pids = [
+        p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in rewritten.preferences
+    ]
+    moved = zip([*sorted(prefs), *(d.id for d in traces)], [*pids, *(d.id for d in decisions)], strict=True)
+    await _move_evidence(runner, ns, dict(moved))
     records = await save_merges(
         runner, ns, resolution, source_id=source_id, source_version=None, evidence=[], created_at=at
     )
@@ -2656,6 +2661,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         decisions.append(trace)
         moved.append((rw, _moved_to(rw, trace.id, _dump(back), existed)))
 
+    left = [(rw, to) for rw, to in moved if rw.kind != "relation" and not rw.existed]
+    await _move_evidence(runner, ns, {rw.id: to.id for rw, to in left if (rw.kind, rw.id) not in handed})
     await _ops.resettle_endpoints(runner, ns, [e for e in gone if e is not None], caps, at, in_place=True)
     if moved:
         await _forward_siblings(runner, ns, rec.id, moved, deleted, handed, live=live_merges, entries=live_entries)

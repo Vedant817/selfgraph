@@ -349,8 +349,8 @@ WARNING_HINTS: dict[str, str] = {
         "again if it does."
     ),
     "fact_retired_by_source": (
-        "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the "
-        "source changed on purpose."
+        "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked "
+        "reversed for a decision. Nothing to fix if the source changed on purpose."
     ),
     "placeholder_created": (
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
