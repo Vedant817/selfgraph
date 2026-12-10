@@ -309,7 +309,7 @@ export function scanFolder(folder: string, globs: Glob[]): FolderScan {
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
-      scan.unreadable.push([prefix || "./", "it cannot be read"]);
+      scan.unreadable.push([prefix, "it cannot be read"]);
       continue;
     }
     const [found, failed] = ignoreRules(
@@ -319,10 +319,7 @@ export function scanFolder(folder: string, globs: Glob[]): FolderScan {
     );
     if (failed.length) {
       scan.unreadable.push(
-        ...failed.map((name): [string, string] => [
-          prefix || "./",
-          `its ${name} is a link, over 64 KiB, or cannot be read`,
-        ]),
+        ...failed.map((name): [string, string] => [prefix, `its ${name} is a link, over 64 KiB, or cannot be read`]),
       );
       continue;
     }
@@ -398,10 +395,10 @@ async function sourceText(
 }
 
 /**
- * Sync the changed files of a folder, leaving the others and every file still on disk as they are.
+ * Sync the changed files of a folder as sources named by the folder's name and their relative path.
  *
  * @param graph (SelfGraph): the open graph.
- * @param folder (string): the synced folder.
+ * @param folder (string): the synced folder, whose name also scopes remove_missing.
  * @param scan (FolderScan): the folder's scan.
  * @param changed (ReadonlySet<string>): the files to read and sync.
  * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync; remove_missing retires nothing when a directory could not be read.
@@ -417,27 +414,33 @@ export async function syncFiles(
   inside: string | null = null,
 ): Promise<SyncResult> {
   const removeMissing = scan.unreadable.length ? { remove_missing: false } : {};
+  const real = realPath(folder);
+  const name = basename(real);
+  const prefix = name ? `${name}/` : "";
   const sources: Record<string, string | null> = Object.create(null);
   if (!scan.unreadable.length && options.remove_missing === true) {
-    for (const path of scan.kept) if (!isBlank(path) && !hasControl(path)) sources[path] = null;
+    for (const path of scan.kept) if (!isBlank(path) && !hasControl(path)) sources[prefix + path] = null;
   }
   const skipped: InsertWarning[] = [
     ...[...scan.unreadable]
       .sort(([a, x], [b, y]) => comparePy(a, b) || comparePy(x, y))
-      .map(([path, reason]) => insertWarning("source_skipped", `${path} was skipped: ${reason}`)),
+      .map(([path, reason]) => insertWarning("source_skipped", `${prefix + path || "./"} was skipped: ${reason}`)),
     ...[...scan.failed].sort(comparePy).map((path) => ({
-      ...insertWarning("source_skipped", `${path} was skipped: it cannot be read`),
-      source_id: path,
+      ...insertWarning("source_skipped", `${prefix}${path} was skipped: it cannot be read`),
+      source_id: prefix + path,
     })),
   ];
   for (const path of [...scan.found.keys()].sort(comparePy)) {
     const [text, reason] = changed.has(path) ? await sourceText(folder, path, inside) : [null, null];
-    sources[path] = text;
+    sources[prefix + path] = text;
     if (reason !== null) {
-      skipped.push({ ...insertWarning("source_skipped", `${path} was skipped: ${reason}`), source_id: path });
+      skipped.push({
+        ...insertWarning("source_skipped", `${prefix}${path} was skipped: ${reason}`),
+        source_id: prefix + path,
+      });
     }
   }
-  const result = await graph.insert.sync(sources, { ...options, ...removeMissing, folder: realPath(folder) });
+  const result = await graph.insert.sync(sources, { ...options, ...removeMissing, folder: name || real });
   result.warnings.unshift(...skipped);
   return result;
 }

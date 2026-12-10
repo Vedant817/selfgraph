@@ -161,7 +161,8 @@ Each source gets one status:
   looks only at the sources an earlier sync with the same `folder` stored.
   Sources written by `insert.text`, `insert.facts`, or `code.index`, and those of
   another folder, stay as they are. Leaving `folder` out is a folder of its own.
-  [`selfgraph sync`](cli.md#sync) passes the folder's real path.
+  [`selfgraph sync`](cli.md#sync) passes the folder's name, which also starts
+  each source id.
 - A `None` (`null` in TypeScript) text leaves its source as it is: it is not
   extracted, and `remove_missing` does not retire it.
 - A version is incomplete when a chunk's extraction call failed, as an

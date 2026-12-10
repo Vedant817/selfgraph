@@ -248,7 +248,9 @@ selfgraph --store kuzu --uri graph.kuzu sync notes --remove-missing --watch 5
 
 Syncs the files under `DIR` with
 [`insert.sync`](inserting.md#keeping-a-folder-in-sync). A file's source id is
-its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
+the name of `DIR`, a slash, and its path inside `DIR` with forward slashes, such
+as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. Two folders that each hold a `README.md` keep two sources, and moving
+`DIR` elsewhere keeps its source ids.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -297,9 +299,13 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 - A `DIR` that is not a directory, or a `SECONDS` that is not a positive number,
   fails with exit code 2.
 
-`--remove-missing` retires only the sources an earlier sync of the same `DIR`
-wrote. Sources written by `insert text`, `insert facts`, `code index`, or a sync
-of another folder stay as they are. The folder is matched by its real path.
+`--remove-missing` retires only the sources an earlier sync of a folder with the
+same name wrote, so it still retires a note deleted after `DIR` was moved.
+Sources written by `insert text`, `insert facts`, `code index`, or a sync of a
+folder with another name stay as they are. Two folders with the same name are one
+folder to the graph, as with [`code index`](code.md) roots: rename one or sync it
+into its own namespace. Renaming `DIR` gives its files new source ids; sync an
+empty folder with the old name with `--remove-missing` to retire the old ones.
 
 The MCP [`sync_folder`](mcp.md#syncing-a-folder) tool runs the same sync without
 `--watch`, on a directory inside the server's working directory.

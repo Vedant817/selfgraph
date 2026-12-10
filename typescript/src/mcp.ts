@@ -607,10 +607,10 @@ export const TOOLS: Tool[] = [
     name: "sync_folder",
     description:
       "Sync a folder of text files into the graph, as the CLI's selfgraph sync does: each file is a source whose id " +
-      "is its path relative to directory, and only the files whose text or extraction settings changed are extracted " +
+      "is the folder's name and its path inside it, such as notes/a.md, and only the files whose text or extraction settings changed are extracted " +
       "again. directory is inside the server's working directory; nothing outside it is read, and a linked file that " +
       "leads outside it is skipped. globs picks the files (default **/*.md and **/*.txt; ** spans directories, hidden " +
-      "directories and what .gitignore and .selfgraphignore files exclude are skipped). remove_missing retires the sources an earlier sync of directory wrote for files now " +
+      "directories and what .gitignore and .selfgraphignore files exclude are skipped). remove_missing retires the sources an earlier sync of a folder with that name wrote for files now " +
       "gone, whatever globs matches, so relations only they stated are invalidated; it retires nothing when a " +
       "subdirectory cannot be read. resolver and contradiction override the server's for " +
       "this call. chunking markdown splits each changed file on headings, as insert_text does. force extracts every " +

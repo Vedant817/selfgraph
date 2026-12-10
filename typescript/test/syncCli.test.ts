@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { beforeAll, expect, it } from "vitest";
@@ -40,17 +40,17 @@ it("syncs a folder of text files, skipping hidden folders and files that are not
   expect(first.code).toBe(0);
   const out = first.out as SyncResult;
   expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
-    ["a.md", "added"],
-    ["deep/b.txt", "added"],
+    ["notes/a.md", "added"],
+    ["notes/deep/b.txt", "added"],
   ]);
   expect(out.warnings.slice(0, 1).map((w) => [w.code, w.source_id, w.message])).toEqual([
-    ["source_skipped", "bad.md", "bad.md was skipped: it is not valid UTF-8 text"],
+    ["source_skipped", "notes/bad.md", "notes/bad.md was skipped: it is not valid UTF-8 text"],
   ]);
-  expect(out.warnings.map((w) => w.source_id)).not.toContain("empty.md");
-  expect(first.err).toContain("selfgraph: source_skipped: bad.md was skipped: it is not valid UTF-8 text\n");
+  expect(out.warnings.map((w) => w.source_id)).not.toContain("notes/empty.md");
+  expect(first.err).toContain("selfgraph: source_skipped: notes/bad.md was skipped: it is not valid UTF-8 text\n");
   rmSync(join(folder, "a.md"));
   const again = cli(["sync", folder, "--glob", "*.md", "--remove-missing"]);
-  expect((again.out as SyncResult).sources.map((s) => [s.source_id, s.status])).toEqual([["a.md", "removed"]]);
+  expect((again.out as SyncResult).sources.map((s) => [s.source_id, s.status])).toEqual([["notes/a.md", "removed"]]);
   expect((cli(["sync", folder, "--glob", "**/*.zz", "--remove-missing"]).out as SyncResult).sources).toEqual([]);
 });
 
@@ -68,7 +68,10 @@ it("prints ids and counts unless --full-result, and logs each file it extracts",
   const first = cli(["sync", folder]);
   let out = first.out as Out;
   const [big, small] = out.sources;
-  expect(progress(first.err)).toEqual(["selfgraph: syncing a.md (1/2)", "selfgraph: syncing b.md (2/2)"]);
+  expect(progress(first.err)).toEqual([
+    "selfgraph: syncing bounded/a.md (1/2)",
+    "selfgraph: syncing bounded/b.md (2/2)",
+  ]);
   expect([big!.result.counts!.entities, big!.result.counts!.relations]).toEqual([61, 60]);
   expect([big!.result.entities.length, big!.result.truncated, out.truncated]).toEqual([50, true, true]);
   expect(big!.counts).toEqual({ source_diff: { kept: 0, added: 60, retired: 0 } });
@@ -77,7 +80,7 @@ it("prints ids and counts unless --full-result, and logs each file it extracts",
   writeFileSync(join(folder, "a.md"), "Ann Lee works at Acme Corp.");
   const second = cli(["sync", folder]);
   out = second.out as Out;
-  expect(progress(second.err)).toEqual(["selfgraph: syncing a.md (1/2)"]);
+  expect(progress(second.err)).toEqual(["selfgraph: syncing bounded/a.md (1/2)"]);
   expect([out.counts, out.warnings.length, out.sources[1]!.status]).toEqual([{ warnings: 61 }, 50, "unchanged"]);
   writeFileSync(join(folder, "a.md"), names.join("\n"));
   out = cli(["sync", folder, "--full-result"]).out as Out;
@@ -106,15 +109,15 @@ it.skipIf(ROOT_OR_WINDOWS)("skips an unreadable directory and retires nothing", 
   } finally {
     chmodSync(join(folder, "locked"), 0o755);
   }
-  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["a.md", "unchanged"]]);
+  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["locked-notes/a.md", "unchanged"]]);
   expect(out.warnings.map((w) => [w.code, w.source_id, w.message])).toEqual([
-    ["source_skipped", null, "locked/ was skipped: it cannot be read"],
+    ["source_skipped", null, "locked-notes/locked/ was skipped: it cannot be read"],
   ]);
   const again = cli([...scoped, "sync", folder, "--remove-missing"]).out as SyncResult;
   expect(again.sources.map((s) => [s.source_id, s.status])).toEqual([
-    ["a.md", "unchanged"],
-    ["b.md", "removed"],
-    ["locked/c.md", "unchanged"],
+    ["locked-notes/a.md", "unchanged"],
+    ["locked-notes/b.md", "removed"],
+    ["locked-notes/locked/c.md", "unchanged"],
   ]);
 });
 
@@ -130,8 +133,8 @@ it.skipIf(process.platform === "win32")("passes over an odd name it does not mat
   rmSync(join(folder, "b.md"));
   const out = cli([...scoped, "sync", folder, "--glob", "*.md", "--remove-missing"]).out as SyncResult;
   expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
-    ["a.md", "unchanged"],
-    ["b.md", "removed"],
+    ["odd-notes/a.md", "unchanged"],
+    ["odd-notes/b.md", "removed"],
   ]);
 });
 
@@ -152,11 +155,11 @@ it.skipIf(ROOT_OR_WINDOWS)("warns on a matched file it cannot stat and keeps it"
     chmodSync(join(folder, "shut"), 0o755);
   }
   expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
-    ["a.md", "unchanged"],
-    ["b.md", "removed"],
+    ["shut-notes/a.md", "unchanged"],
+    ["shut-notes/b.md", "removed"],
   ]);
   expect(out.warnings.filter((w) => w.code === "source_skipped").map((w) => [w.source_id, w.message])).toEqual([
-    ["shut/c.md", "shut/c.md was skipped: it cannot be read"],
+    ["shut-notes/shut/c.md", "shut-notes/shut/c.md was skipped: it cannot be read"],
   ]);
 });
 
@@ -172,7 +175,7 @@ it("retires an emptied file and leaves sources the folder did not sync", () => {
   cli([...scoped, "sync", other]);
   writeFileSync(join(notes, "a.md"), "");
   const out = cli([...scoped, "sync", notes, "--remove-missing"]).out as SyncResult;
-  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["a.md", "removed"]]);
+  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["scoped/a.md", "removed"]]);
   const listed = cli([...scoped, "relation", "list"]).out as { items: Array<{ from_entity: string }> };
   expect(listed.items.map((r) => r.from_entity).sort()).toEqual(["thing:bob-ray", "thing:cy-fox"]);
 });
@@ -206,7 +209,7 @@ it("logs a failed sync while watching and keeps going", async () => {
   const lines = watchFolder(g, folder, { glob: [], watch: 0.01 });
   try {
     const { result, logged } = await captureLog(() => lines.next());
-    expect(result.value).toBe("added a.md (1 added, 0 kept, 0 retired)");
+    expect(result.value).toBe("added watch-fail/a.md (1 added, 0 kept, 0 retired)");
     expect(logged).toContain("warning: sync failed: Error: store hiccup");
   } finally {
     await lines.return(undefined);
@@ -228,13 +231,13 @@ it("retires a file deleted while another failed", async () => {
   const lines = watchFolder(g, folder, { glob: [], watch: 0.01, removeMissing: true });
   try {
     expect([(await lines.next()).value, (await lines.next()).value]).toEqual([
-      "added a.md (1 added, 0 kept, 0 retired)",
-      "added b.md (1 added, 0 kept, 0 retired)",
+      "added watch-gone/a.md (1 added, 0 kept, 0 retired)",
+      "added watch-gone/b.md (1 added, 0 kept, 0 retired)",
     ]);
     rmSync(join(folder, "b.md"));
     writeFileSync(join(folder, "a.md"), "BOOM");
-    expect((await lines.next()).value).toBe("failed a.md");
-    expect((await lines.next()).value).toMatch(/^removed b\.md/);
+    expect((await lines.next()).value).toBe("failed watch-gone/a.md");
+    expect((await lines.next()).value).toMatch(/^removed watch-gone\/b\.md/);
   } finally {
     await lines.return(undefined);
   }
@@ -260,13 +263,13 @@ it.skipIf(ROOT_OR_WINDOWS)("retires a file deleted while its directory was locke
   const lines = watchFolder(g, folder, { glob: [], watch: 0.01, removeMissing: true });
   try {
     expect([(await lines.next()).value, (await lines.next()).value]).toEqual([
-      "added a.md (1 added, 0 kept, 0 retired)",
-      "added locked/c.md (1 added, 0 kept, 0 retired)",
+      "added watch-locked/a.md (1 added, 0 kept, 0 retired)",
+      "added watch-locked/locked/c.md (1 added, 0 kept, 0 retired)",
     ]);
     chmodSync(locked, 0);
     const late = new Promise((resolve) => setTimeout(() => resolve({ value: "timed out" }), 3000));
     const next = (await Promise.race([lines.next(), late])) as { value: string };
-    expect(next.value).toMatch(/^removed locked\/c\.md/);
+    expect(next.value).toMatch(/^removed watch-locked\/locked\/c\.md/);
   } finally {
     chmodSync(locked, 0o755);
     await lines.return(undefined);
@@ -281,12 +284,47 @@ it("watches a folder and syncs a changed file", async () => {
   const lines = watchFolder(open({ extraction: "regex" }), folder, { glob: [], watch: 0.01 });
   try {
     expect([(await lines.next()).value, (await lines.next()).value]).toEqual([
-      "added a.md (1 added, 0 kept, 0 retired)",
-      "added b.md (1 added, 0 kept, 0 retired)",
+      "added watch/a.md (1 added, 0 kept, 0 retired)",
+      "added watch/b.md (1 added, 0 kept, 0 retired)",
     ]);
     writeFileSync(join(folder, "a.md"), "Alice works at Globex.");
-    expect((await lines.next()).value).toBe("updated a.md (1 added, 0 kept, 1 retired)");
+    expect((await lines.next()).value).toBe("updated watch/a.md (1 added, 0 kept, 1 retired)");
   } finally {
     await lines.return(undefined);
   }
+});
+
+it("keeps the same-named files of two folders apart", () => {
+  const ns = ["--namespace", "cli_sync_two"];
+  for (const [folder, text] of [
+    ["team-a", "Ann Lee works at Acme Corp."],
+    ["team-b", "Bob Ray works at Globex Inc."],
+  ] as const) {
+    mkdirSync(join(dir, "two", folder), { recursive: true });
+    writeFileSync(join(dir, "two", folder, "README.md"), text);
+  }
+  cli([...ns, "sync", join(dir, "two", "team-a")]);
+  const b = cli([...ns, "sync", join(dir, "two", "team-b"), "--remove-missing"]).out as SyncResult;
+  expect(b.sources.map((s) => [s.source_id, s.status])).toEqual([["team-b/README.md", "added"]]);
+  const a = cli([...ns, "sync", join(dir, "two", "team-a")]).out as SyncResult;
+  expect(a.sources.map((s) => [s.source_id, s.status])).toEqual([["team-a/README.md", "unchanged"]]);
+  const listed = cli([...ns, "relation", "list"]).out as { items: Array<{ from_entity: string }> };
+  expect(listed.items.map((r) => r.from_entity).sort()).toEqual(["thing:ann-lee", "thing:bob-ray"]);
+});
+
+it("retires a file deleted after its folder moved", () => {
+  const ns = ["--namespace", "cli_sync_moved"];
+  mkdirSync(join(dir, "old", "notes"), { recursive: true });
+  writeFileSync(join(dir, "old", "notes", "a.md"), "Ann Lee works at Acme Corp.");
+  writeFileSync(join(dir, "old", "notes", "b.md"), "Bob Ray works at Globex Inc.");
+  cli([...ns, "sync", join(dir, "old", "notes")]);
+  renameSync(join(dir, "old"), join(dir, "new"));
+  rmSync(join(dir, "new", "notes", "b.md"));
+  const out = cli([...ns, "sync", join(dir, "new", "notes"), "--remove-missing"]).out as SyncResult;
+  expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([
+    ["notes/a.md", "unchanged"],
+    ["notes/b.md", "removed"],
+  ]);
+  const listed = cli([...ns, "relation", "list"]).out as { items: Array<{ from_entity: string }> };
+  expect(listed.items.map((r) => r.from_entity)).toEqual(["thing:ann-lee"]);
 });
