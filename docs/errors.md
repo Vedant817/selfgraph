@@ -24,7 +24,7 @@ except SelfGraphError as exc:
 | `ExtractionError` | `extraction_failed` | Text extraction fails (a missing or rejected API key, an unknown model, or a call that failed with nothing extracted). |
 | `PromptTemplateError` | `invalid_prompt_template` | An extraction prompt template is malformed. |
 | `StoreError` | `query_failed` | The backend rejects a query, a connection fails, or the graph or store is closed. |
-| `TransientError` | `write_conflict` | A `StoreError` from a concurrent write conflict that still failed after the SDK's retries, or a busy server. Retry it. |
+| `TransientError` | `write_conflict` | A `StoreError` from a concurrent write conflict that still failed after the SDK's retries, a busy server, or a dropped connection. Retry it. |
 
 ## Codes
 
@@ -342,6 +342,16 @@ holds. The store waits up to 5 seconds per try and the SDK retries, as
 
 The server timed out or was too busy to take the query. Run the same call again
 after a moment.
+
+#### `connection_lost`
+
+The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an idle connection or the server restarts. Run the same call again; it opens a new connection.
+
+A write that loses its connection is retried by the SDK first, like a
+`write_conflict`, so this code mostly reaches reads and raw Cypher. On a Bolt
+server (Neo4j, Memgraph) the lost transaction was rolled back. FalkorDB and
+HydraDB auto-commit each statement, so a write cut off part-way can be partly
+applied before the retry runs it again.
 
 #### `invalid_stored_data`
 

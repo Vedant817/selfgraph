@@ -2,7 +2,14 @@ import { randomBytes } from "node:crypto";
 
 import type { FalkorDB, FalkorDBOptions, Graph, GraphReply, QueryParams } from "falkordb";
 
-import { connectionReason, errorMessage, escapeControls, StoreError, TransientError } from "../errors.js";
+import {
+  connectionLost,
+  connectionReason,
+  errorMessage,
+  escapeControls,
+  StoreError,
+  TransientError,
+} from "../errors.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
 import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
@@ -35,12 +42,19 @@ const RENEW =
   "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0";
 
 /**
- * The SelfGraph error for a failed FalkorDB command: TransientError when the server was busy.
+ * The SelfGraph error for a failed FalkorDB command: TransientError when the server was busy or the connection dropped.
  *
  * @param exc (unknown): the driver error.
+ * @param where (string): host:port, for the message.
  * @return (StoreError): the error to throw.
  */
-function failure(exc: unknown): StoreError {
+function failure(exc: unknown, where: string): StoreError {
+  if (connectionLost(exc)) {
+    return new TransientError(`lost the connection to FalkorDB at ${where}: ${connectionReason(exc)}`, {
+      cause: exc,
+      code: "connection_lost",
+    });
+  }
   const message = errorMessage(exc);
   if (TRANSIENT_MARKERS.some((k) => message.toLowerCase().includes(k))) {
     return new TransientError(`FalkorDB transient error: ${message}`, { cause: exc, code: "store_busy" });
@@ -128,6 +142,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   private readonly graphName: string;
   private readonly clientOptions: Record<string, unknown>;
   private readonly password: SecretStr | null;
+  private socketError: unknown = null;
   private readonly connection = new Lazy<FalkorConnection>(async () => {
     const mod = await loadOptional<{ FalkorDB?: typeof FalkorDB; default?: { FalkorDB?: typeof FalkorDB } }>(
       "falkordb",
@@ -165,14 +180,20 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     } finally {
       clearTimeout(timer);
     }
+    client.on("error", (exc: unknown) => {
+      this.socketError = exc;
+    });
     return { client, graph: client.selectGraph(this.graphName) };
   });
   private readonly lease = new Lazy<Awaited<FalkorDB["connection"]>>(async () => {
     const redis = (await (await this.connected()).client.connection).duplicate();
+    redis.on("error", (exc: unknown) => {
+      this.socketError = exc;
+    });
     try {
       return await redis.connect();
     } catch (exc) {
-      throw failure(exc);
+      throw failure(exc, `${this.host}:${this.port}`);
     }
   });
 
@@ -226,7 +247,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
       try {
         return await redis.sendCommand(args);
       } catch (exc) {
-        throw failure(exc);
+        throw failure(exc, `${this.host}:${this.port}`);
       }
     };
     const key = `selfgraph:write-lock:${this.graphName}`;
@@ -265,7 +286,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     params?: Record<string, unknown> | null,
     timeout: number | null = null,
   ): Promise<CypherResult> {
-    const { graph } = await this.connected();
+    const { client, graph } = await this.connected();
     let res: GraphReply<Record<string, unknown>>;
     try {
       res = await graph.query<Record<string, unknown>>(query, {
@@ -273,10 +294,17 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
         ...(timeout === null ? {} : { TIMEOUT: timeoutMs(timeout) }),
       });
     } catch (exc) {
+      if (!connectionLost(exc) && this.socketError !== null && !(await client.connection).isReady) {
+        throw new StoreError(
+          `failed connecting to FalkorDB at ${this.host}:${this.port}: ${connectionReason(this.socketError)}`,
+          { cause: this.socketError, code: "store_unreachable" },
+        );
+      }
       if (timeout !== null && errorMessage(exc).toLowerCase().includes("timed out"))
         throw cypherTimeoutError(timeout, exc);
-      throw failure(exc);
+      throw failure(exc, `${this.host}:${this.port}`);
     }
+    this.socketError = null;
     const columns = res.headers ?? [];
     const rows = (res.data ?? []).map((row) => {
       const out: Record<string, JsonValue> = {};

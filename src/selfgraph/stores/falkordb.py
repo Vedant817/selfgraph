@@ -10,7 +10,7 @@ from typing import Any
 
 from .._cypher_guard import cypher_timeout_error, timeout_ms
 from .._serde import L_EVIDENCE, LABELS
-from ..errors import StoreError, TransientError, connection_reason, escape_controls
+from ..errors import StoreError, TransientError, connection_lost, connection_reason, escape_controls
 from ..models import CypherResult, JsonValue, check_options
 from ._cypher import CONNECT_TIMEOUT, WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
 
@@ -59,13 +59,22 @@ def _to_json(value: Any) -> Any:
     return iso() if callable(iso) else str(value)
 
 
-def _failure(exc: Exception) -> StoreError:
-    """The SelfGraph error for a failed FalkorDB command: TransientError when the server was busy.
+def _failure(exc: Exception, where: str) -> StoreError:
+    """The SelfGraph error for a failed FalkorDB command: TransientError when the server was busy or the link dropped.
 
     @param exc (Exception): the driver error.
+    @param where (str): host:port, for the message.
     @return (StoreError): the error to raise.
     """
+    if connection_lost(exc):
+        return TransientError(
+            f"lost the connection to FalkorDB at {where}: {connection_reason(exc)}", code="connection_lost"
+        )
     lowered = str(exc).lower()
+    if type(exc).__name__ == "ConnectionError" and " connecting to " in lowered:
+        return StoreError(
+            f"failed connecting to FalkorDB at {where}: {connection_reason(exc)}", code="store_unreachable"
+        )
     if any(k in lowered for k in _TRANSIENT_MARKERS):
         return TransientError(f"FalkorDB transient error: {exc}", code="store_busy")
     return StoreError(f"FalkorDB query failed: {escape_controls(str(exc))}")
@@ -132,7 +141,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             else:
                 res = await self._graph.query(query, dict(params or {}), timeout=timeout_ms(timeout))
         except Exception as exc:  # noqa: BLE001
-            raise _failure(exc) from exc
+            raise _failure(exc, f"{self._host}:{self._port}") from exc
         columns = [head[-1] for head in (res.header or [])]
         rows = [{col: _to_json(val) for col, val in zip(columns, row, strict=False)} for row in (res.result_set or [])]
         counters = {name: int(getattr(res, name, 0) or 0) for name in WRITE_COUNTERS}
@@ -149,7 +158,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         try:
             return await self._db.connection.execute_command(*args)
         except Exception as exc:  # noqa: BLE001
-            raise _failure(exc) from exc
+            raise _failure(exc, f"{self._host}:{self._port}") from exc
 
     @asynccontextmanager
     async def _hold_writers(self) -> AsyncIterator[None]:

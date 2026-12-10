@@ -100,6 +100,8 @@ export const HINTS = {
   write_conflict:
     "A concurrent write conflicted and the SDK's own retries ran out. Run the same call again: ids are deterministic and inserts are upserts, so a retry does not duplicate anything.",
   store_busy: "The server timed out or was too busy to take the query. Run the same call again after a moment.",
+  connection_lost:
+    "The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an idle connection or the server restarts. Run the same call again; it opens a new connection.",
   internal_error:
     "An unexpected error reached the CLI or MCP boundary and was not mapped to a specific code. The message keeps the original error with any credentials masked. Report it with the message if it persists.",
 } as const;
@@ -638,6 +640,15 @@ const CONNECT_CODES: Readonly<Record<string, string>> = {
 };
 
 const CAUSED_BY = /Caused by: \w+ (E[A-Z_]+)\b/;
+const LOST_MARKERS = [
+  "defunct connection",
+  "closed by server",
+  "connection reset",
+  "socket closed unexpectedly",
+  "broken pipe",
+];
+const CONNECT_MARKERS = ["couldn't connect", "failed to connect", "failed to establish", "connecting to"];
+const DROPPED_MARKERS = ["read econnreset", "write econnreset", "write epipe"];
 
 type ErrorLinks = {
   code?: unknown;
@@ -696,6 +707,18 @@ export function connectionFailure(exc: unknown): string {
 export function connectionReason(exc: unknown): string {
   const code = connectError(exc)?.code ?? CAUSED_BY.exec(errorMessage(exc))?.[1];
   return CONNECT_CODES[code as string] ?? errorReason(exc);
+}
+
+/**
+ * Report whether a driver error says an open connection dropped, rather than that a connection could not be made.
+ *
+ * @param exc (unknown): the driver error.
+ * @return (boolean): true when the server or the network closed a connection that was already open.
+ */
+export function connectionLost(exc: unknown): boolean {
+  const lowered = errorMessage(exc).toLowerCase();
+  if (DROPPED_MARKERS.some((k) => lowered.includes(k))) return true;
+  return LOST_MARKERS.some((k) => lowered.includes(k)) && !CONNECT_MARKERS.some((k) => lowered.includes(k));
 }
 
 /**

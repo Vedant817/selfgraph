@@ -47,6 +47,7 @@ from selfgraph.mcp.server import run_cypher
 from selfgraph.models import as_input
 from selfgraph.resolution import ResolutionDecision
 from selfgraph.runtime import GraphSettings, check_settings, settings_from_env
+from selfgraph.stores._cypher import query_error
 from selfgraph.stores.kuzu import _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 
@@ -101,6 +102,18 @@ class _Resolver:
 class _BusyGraph:
     async def query(self, query, params):
         raise RuntimeError("Query timed out")
+
+
+class _DroppedGraph:
+    async def query(self, query, params):
+        raise ConnectionError("Connection closed by server.")
+
+
+class _RefusedGraph:
+    async def query(self, query, params):
+        raise ConnectionError(
+            "Error 111 connecting to localhost:6379. Connect call failed."
+        ) from ConnectionRefusedError(errno.ECONNREFUSED, "Connect call failed")
 
 
 class _RowsGraph:
@@ -435,6 +448,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "write_too_large": lambda: hydradb.upsert_node("n", "Entity", "x", {"id": "x", "blob": "x" * 3_000_000}),
         "write_conflict": lambda: _raise(hydradb._error(DriverError("", "transaction conflict"))),
         "store_busy": lambda: _busy_falkordb(monkeypatch).run_cypher("RETURN 1"),
+        "connection_lost": lambda: _busy_falkordb(monkeypatch, _DroppedGraph()).run_cypher("RETURN 1"),
         "internal_error": lambda: _raise(internal_error(RuntimeError("boom"))),
     }
     codes |= {code: _code(call) for code, call in triggers.items()}
@@ -452,6 +466,57 @@ def test_the_identity_and_cursor_errors_name_their_argument():
     with pytest.raises(SelfGraphError) as raised:
         run(g.entities.list(cursor="bogus"))
     assert (raised.value.code, raised.value.field) == ("invalid_cursor", "cursor")
+
+
+def test_a_dropped_connection_is_retryable_and_a_failed_connect_is_not(monkeypatch):
+    from neo4j.exceptions import ServiceUnavailable
+
+    uri = "bolt://127.0.0.1:7687"
+    dropped = [
+        ServiceUnavailable("Failed to read from defunct connection IPv4Address(('127.0.0.1', 7687))"),
+        ServiceUnavailable("Failed to connect to server. Caused by: read ECONNRESET"),
+        ServiceUnavailable("Connection was closed by server"),
+    ]
+    failed = [
+        ServiceUnavailable(
+            "Couldn't connect to 127.0.0.1:7687:\nConnection to 127.0.0.1:7687 closed with incomplete handshake"
+        ),
+        ServiceUnavailable("Failed to connect to server. Caused by: connect ECONNREFUSED 127.0.0.1:7687"),
+    ]
+    mapped = [query_error(exc, uri, None, "Cypher", lambda _: False) for exc in dropped + failed]
+    assert [(type(e), e.code, e.retryable) for e in mapped] == [(TransientError, "connection_lost", True)] * 3 + [
+        (StoreError, "store_unreachable", False)
+    ] * 2
+    assert str(mapped[2]) == "lost the connection to bolt://127.0.0.1:7687: Connection was closed by server"
+    with pytest.raises(TransientError) as caught:
+        run(_busy_falkordb(monkeypatch, _DroppedGraph()).run_cypher("RETURN 1"))
+    assert (caught.value.code, str(caught.value)) == (
+        "connection_lost",
+        "lost the connection to FalkorDB at localhost:6379: Connection closed by server",
+    )
+    with pytest.raises(StoreError) as refused:
+        run(_busy_falkordb(monkeypatch, _RefusedGraph()).run_cypher("RETURN 1"))
+    assert (refused.value.code, refused.value.retryable, str(refused.value)) == (
+        "store_unreachable",
+        False,
+        "failed connecting to FalkorDB at localhost:6379: connection refused",
+    )
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        async def check():
+            loop = asyncio.get_running_loop()
+            accepting = loop.run_in_executor(None, lambda: server.accept()[0].close())
+            store = Neo4jStore(f"bolt://127.0.0.1:{server.getsockname()[1]}", auth=("neo4j", "x"))
+            try:
+                with pytest.raises(StoreError) as caught:
+                    await store.run_cypher("RETURN 1")
+            finally:
+                await store.close()
+                await accepting
+            return caught.value
+
+        err = run(check())
+    assert (type(err), err.code, err.retryable) == (StoreError, "store_unreachable", False)
 
 
 def test_a_failed_connection_reads_in_plain_words():
