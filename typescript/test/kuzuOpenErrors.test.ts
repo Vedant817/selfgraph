@@ -124,7 +124,8 @@ describe("kuzu open failures", () => {
       const other = storePath(join(home, "other")).path;
       expect([other === expected, basename(other).startsWith("other-")]).toEqual([false, true]);
       expect(storePath(home).path).toBe(join(home, ".selfgraph", "default.kuzu"));
-      expect(storePath(app, true).options).toEqual({});
+      expect(() => storePath(app, true)).toThrow(expect.objectContaining({ code: "database_not_found" }));
+      expect(existsSync(expected)).toBe(false);
       const fresh = new SelfGraph(new KuzuStore(expected));
       await fresh.initialize();
       expect([existsSync(expected), storePath(app, true).options]).toEqual([true, {}]);
@@ -146,5 +147,31 @@ describe("kuzu open failures", () => {
     const store = new KuzuStore(path);
     await store.initialize();
     await store.close();
+  });
+
+  it("keeps read-only in-memory Kuzu writable and masks a server URI given to SQLite", () => {
+    const memory = buildStore({ ...DEFAULT_SETTINGS, store: "kuzu", uri: ":memory:", read_only: true });
+    expect((memory as unknown as { options: object }).options).toEqual({});
+    let wrong: unknown;
+    try {
+      buildStore({ ...DEFAULT_SETTINGS, store: "sqlite", uri: "bolt://user:hunter2@h:1/x", read_only: true });
+    } catch (exc) {
+      wrong = exc;
+    }
+    expect(wrong).toBeInstanceOf(StoreError);
+    expect((wrong as StoreError).code).toBe("invalid_setting");
+    expect(String((wrong as StoreError).message)).not.toContain("hunter2");
+  });
+
+  it("names a missing relative store by its absolute path", () => {
+    const folder = mkdtempSync(join(root, "relative-"));
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(folder);
+    try {
+      expect(() => buildStore({ ...DEFAULT_SETTINGS, store: "sqlite", uri: "typo.sqlite", read_only: true })).toThrow(
+        `no store exists at '${join(folder, "typo.sqlite")}'`,
+      );
+    } finally {
+      cwd.mockRestore();
+    }
   });
 });

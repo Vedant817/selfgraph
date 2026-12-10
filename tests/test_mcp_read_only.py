@@ -41,6 +41,7 @@ def test_cli_read_only_flag_and_bad_variable(capsys, monkeypatch):
 def test_read_only_server_lists_only_reads_and_refuses_writes():
     with mcp_session(prefix="ro"):
         assert len(run(srv.build_server().list_tools())) == 58
+        assert not run(srv.build_server().call_tool("check_readiness", {})).is_error
         assert srv.build_server().instructions == srv.INSTRUCTIONS
     try:
         with mcp_session(prefix="ro", read_only="true"):
@@ -68,6 +69,25 @@ def test_read_only_server_lists_only_reads_and_refuses_writes():
                 assert result.structured_content["error"] == f"unknown tool {name!r}"
                 assert result.structured_content["code"] == "invalid_argument"
             assert run(server.call_tool("check_readiness", {})).structured_content["reachable"] is True
+    finally:
+        run(srv.configure())
+
+
+@needs_mcp
+@pytest.mark.parametrize("store", ["sqlite", "kuzu"])
+def test_read_only_server_refuses_a_missing_store_and_creates_nothing(tmp_path, store):
+    path = str(tmp_path / f"typo.{store}")
+    try:
+        run(srv.configure(GraphSettings(store=store, uri=path, read_only=True)))
+        result = run(srv.build_server().call_tool("check_readiness", {}))
+        assert result.is_error
+        assert result.structured_content["code"] == "database_not_found"
+        assert result.structured_content["field"] == "uri"
+        assert result.structured_content["error"] == (
+            f"no store exists at {path!r}; read-only mode opens an existing store and never creates one"
+        )
+        assert result.structured_content["hint"].startswith("The database named in the connection settings")
+        assert not (tmp_path / f"typo.{store}").exists()
     finally:
         run(srv.configure())
 

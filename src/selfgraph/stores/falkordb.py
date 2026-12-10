@@ -10,7 +10,14 @@ from typing import Any
 
 from .._cypher_guard import cypher_timeout_error, timeout_ms
 from .._serde import L_EVIDENCE, LABELS
-from ..errors import StoreError, TransientError, connection_lost, connection_reason, escape_controls
+from ..errors import (
+    StoreError,
+    TransientError,
+    connection_lost,
+    connection_reason,
+    escape_controls,
+    missing_store,
+)
 from ..models import CypherResult, JsonValue, check_options
 from ._cypher import CONNECT_TIMEOUT, WRITE_COUNTERS, AutoCommitStore, CypherPrimitives, graph_properties
 
@@ -89,6 +96,7 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         port: int = 6379,
         *,
         graph: str = "selfgraph",
+        read_only: bool = False,
         **client_kwargs: Any,
     ) -> None:
         try:
@@ -101,10 +109,11 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         client_options = [
             p for p in inspect.signature(FalkorDB.__init__).parameters if p not in {"self", "host", "port"}
         ]
-        check_options("FalkorDBStore", client_kwargs, ["graph", *client_options])
+        check_options("FalkorDBStore", client_kwargs, ["graph", "read_only", *client_options])
         client_kwargs.setdefault("socket_connect_timeout", CONNECT_TIMEOUT)
         self._FalkorDB = FalkorDB
         self._host, self._port, self._graph_name, self._client_kwargs = host, port, graph, client_kwargs
+        self._read_only = read_only
         self._db: Any = None
         self._graph: Any = None
 
@@ -135,11 +144,12 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
         """
         self._require_open()
         self._ensure_connected()
+        run = self._graph.ro_query if self._read_only else self._graph.query
         try:
             if timeout is None:
-                res = await self._graph.query(query, dict(params or {}))
+                res = await run(query, dict(params or {}))
             else:
-                res = await self._graph.query(query, dict(params or {}), timeout=timeout_ms(timeout))
+                res = await run(query, dict(params or {}), timeout=timeout_ms(timeout))
         except Exception as exc:  # noqa: BLE001
             raise _failure(exc, f"{self._host}:{self._port}") from exc
         columns = [head[-1] for head in (res.header or [])]
@@ -237,10 +247,21 @@ class FalkorDBStore(AutoCommitStore, CypherPrimitives):
             return None
 
     async def initialize(self) -> None:
-        """Create the FalkorDB graph key and the id and evidence target indexes, then backfill missing edge keys.
+        """Create the FalkorDB graph key and the id and evidence target indexes, then backfill missing edge keys; a
+        read-only store only checks that the graph exists.
 
         @return (None): nothing.
         """
+        if self._read_only:
+            self._require_open()
+            self._ensure_connected()
+            try:
+                graphs = await self._db.list_graphs()
+            except Exception as exc:  # noqa: BLE001
+                raise _failure(exc, f"{self._host}:{self._port}") from exc
+            if self._graph_name not in graphs:
+                raise missing_store(f"FalkorDB has no graph {self._graph_name!r}", "database")
+            return
         await self._run("CREATE (n:_SgInit) DELETE n")
         for label, prop in [*((label, "id") for label in LABELS), (L_EVIDENCE, "target_id")]:
             try:

@@ -1,3 +1,7 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { DEFAULT_SETTINGS, ValidationError } from "../src/index.js";
@@ -15,6 +19,7 @@ import { checkSettings, type GraphSettings, settingsFromEnv } from "../src/runti
 import { buildCli, CLI, cliError, runCli, tempKuzu } from "./helpers.js";
 
 const uri = tempKuzu("selfgraph-mcp-ro-");
+const listed = tempKuzu("selfgraph-mcp-ro-list-");
 const READ_ONLY_MESSAGE = "read_only must be true or false (1, true, yes, on, 0, false, no, off), got";
 const TOOLS_MESSAGE = "tools must be one of core, write, admin, all, got";
 const PIN_MESSAGE = "pin_namespace must be true or false (1, true, yes, on, 0, false, no, off), got";
@@ -97,11 +102,12 @@ describe("read-only MCP server", () => {
   });
 
   it("lists only the reads, refuses writes as unknown tools, and says it is read-only", async () => {
-    const full = await connect(null);
+    const full = await connect(null, "all", { uri: listed });
     expect((await full.listTools()).tools).toHaveLength(58);
     expect(full.getInstructions()).toBe(INSTRUCTIONS);
+    expect((await full.callTool({ name: "check_readiness", arguments: {} })).isError).toBeFalsy();
     await full.close();
-    const client = await connect("true");
+    const client = await connect("true", "all", { uri: listed });
     try {
       const tools = (await client.listTools()).tools;
       const names = new Set(tools.map((t) => t.name));
@@ -130,6 +136,28 @@ describe("read-only MCP server", () => {
       expect(ready.structuredContent).toMatchObject({ reachable: true });
     } finally {
       await client.close();
+    }
+  });
+
+  it.each(["sqlite", "kuzu"])("refuses a missing %s store and creates nothing", async (store) => {
+    const dir = mkdtempSync(join(tmpdir(), "selfgraph-mcp-ro-missing-"));
+    const path = join(dir, `typo.${store}`);
+    const client = await connect("true", "all", { store, uri: path });
+    try {
+      const res = await client.callTool({ name: "check_readiness", arguments: {} });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: `no store exists at '${path}'; read-only mode opens an existing store and never creates one`,
+        code: "database_not_found",
+        field: "uri",
+      });
+      expect((res.structuredContent as { hint: string }).hint).toMatch(
+        /^The database named in the connection settings/,
+      );
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      await client.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

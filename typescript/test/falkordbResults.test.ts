@@ -61,4 +61,22 @@ await forEachStore("Cypher results", (spec) => {
       await client.close();
     }
   });
+
+  it.runIf(spec.name === "falkordb")("refuses a missing graph when read-only and creates nothing", async () => {
+    const name = uniqueNs("sg_ro");
+    const port = Number(process.env.SG_FALKOR_PORT ?? 6380);
+    const store = new FalkorDBStore("localhost", port, { graph: name, read_only: true });
+    const client = await FalkorDB.connect({ socket: { host: "localhost", port } });
+    try {
+      await expect(store.initialize()).rejects.toMatchObject({
+        message: `FalkorDB has no graph '${name}'; read-only mode opens an existing store and never creates one`,
+        code: "database_not_found",
+        field: "database",
+      });
+      expect(await client.list()).not.toContain(name);
+    } finally {
+      await store.close();
+      await client.close();
+    }
+  });
 });

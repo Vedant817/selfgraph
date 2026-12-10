@@ -47,6 +47,7 @@ from .errors import (
     StoreError,
     ValidationError,
     mask_uri,
+    missing_store,
     needs_llm,
     require_encoded_userinfo,
     setting_hint,
@@ -596,6 +597,7 @@ def _falkor_store(uri: str, settings: GraphSettings) -> GraphStore:
         host=parsed.hostname or "localhost",
         port=port or 6379,
         graph=settings.database or "selfgraph",
+        read_only=_switch(settings.read_only),
         **credentials,
     )
 
@@ -620,21 +622,35 @@ def _default_store_path(kind: str = "kuzu") -> str:
     return os.path.join(home, ".selfgraph", "projects", f"{os.path.basename(root)}-{digest}.{kind}")
 
 
+def _require_store_file(path: str, read_only: bool) -> None:
+    """Refuse a read-only open of an embedded store file that does not exist, since opening it would create it.
+
+    @param path (str): the store file, already expanded.
+    @param read_only (bool): whether the store opens read-only.
+    @return (None): nothing; raises StoreError with code database_not_found.
+    """
+    if read_only and path not in ("", ":memory:") and not split_scheme(path)[0] and not os.path.exists(path):
+        raise missing_store(f"no store exists at {os.path.abspath(path)!r}", "uri")
+
+
 def _build_store(settings: GraphSettings) -> GraphStore:
     kind = store_kind(settings)
     for key in ignored_settings(settings):
         _log.warning("%s is ignored by store %s", key, kind)
+    read_only = _switch(settings.read_only)
     if kind == "kuzu":
         from .stores.kuzu import KuzuStore, _open_here
 
         path = os.path.expanduser(settings.uri or _default_store_path())
-        if _switch(settings.read_only) and os.path.exists(path) and not _open_here(path):
+        _require_store_file(path, read_only)
+        if read_only and path != ":memory:" and not _open_here(path):
             return KuzuStore(path, read_only=True)
         return KuzuStore(path)
     if kind == "sqlite":
         from .stores.sqlite import SQLiteStore
 
         path, kuzu = settings.uri or _default_store_path(kind), _default_store_path()
+        _require_store_file(os.path.expanduser(path), read_only)
         if not settings.store and not os.path.exists(path) and os.path.exists(kuzu):
             raise StoreError(
                 f"no store is set, so SelfGraph now uses SQLite at {path!r}, but this project's graph is in the Kuzu "

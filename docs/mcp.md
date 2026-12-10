@@ -305,6 +305,10 @@ read the graph but not change it.
   guarantee, connect as a store user that can only read.
 - When embedding, set `read_only` in the settings passed to `configure()` before
   `build_server()` (`buildServer()`), which reads it once.
+- The server never creates a store. A Kuzu or SQLite path that does
+  not exist, or a FalkorDB graph name that does not exist, makes every tool fail
+  with [`database_not_found`](errors.md#database_not_found) and leaves nothing
+  behind. Create the store with a server that is not read-only first.
 
 ## Tools
 

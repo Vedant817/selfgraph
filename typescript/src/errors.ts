@@ -86,7 +86,7 @@ export const HINTS = {
     "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.",
   unsupported_store_version: "Upgrade HydraDB to at least the version named in the error, then reconnect.",
   database_not_found:
-    "The database named in the connection settings does not exist on the server. Correct the database name, or ask the user to create that database, then reconnect.",
+    "The database named in the connection settings does not exist: the server has no database of that name, or read-only mode found no store file or graph to open. Correct the database name or path, or ask the user to create that database, then reconnect.",
   wrong_engine:
     "The server does not match the configured store backend. Check which engine is running at the configured host and port, then correct the `store` setting or server address before reconnecting.",
   read_only_store:
@@ -375,6 +375,20 @@ export const KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)
  */
 export function readOnlyStore(call: string): StoreError {
   return new StoreError(`the postgres store is read-only and refuses ${call}`, { code: "read_only_store" });
+}
+
+/**
+ * The error for a read-only open of a store that does not exist, which read-only mode never creates.
+ *
+ * @param where (string): what is missing, such as "no store exists at '/data/g.kuzu'".
+ * @param field (string): the setting that names the store, uri or database.
+ * @return (StoreError): the error, with code database_not_found.
+ */
+export function missingStore(where: string, field: string): StoreError {
+  return new StoreError(`${where}; read-only mode opens an existing store and never creates one`, {
+    code: "database_not_found",
+    field,
+  });
 }
 
 /**
