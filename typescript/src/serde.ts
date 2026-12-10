@@ -52,23 +52,60 @@ const str = (v: unknown): string => {
   return v;
 };
 const optStr = (v: unknown): string | null => (v === undefined || v === null ? null : (v as string));
-const optNum = (v: unknown): number | null => {
-  if (v === undefined || v === null) return null;
-  const n = Number(v);
-  if (!Number.isNaN(n)) return n;
-  const text = typeof v === "string" ? v.trim().toLowerCase() : "";
-  if (text === "nan" || text === "+nan" || text === "-nan") return n;
-  throw new Error();
+const INT_TEXT = /^[+-]?\d(?:_?\d)*$/;
+const FLOAT_TEXT = /^[+-]?(?:\d(?:_?\d)*(?:\.\d(?:_?\d)*|\.)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?$/;
+const pyInt = (v: unknown): number => {
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new Error();
+    return n;
+  }
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new Error();
+    return Math.trunc(v);
+  }
+  if (typeof v !== "string") throw new Error();
+  const text = v.trim();
+  if (!INT_TEXT.test(text)) throw new Error();
+  const n = Number(text.replace(/_/g, ""));
+  if (!Number.isFinite(n)) throw new Error();
+  return n;
 };
+const pyFloat = (v: unknown): number => {
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new Error();
+    return n;
+  }
+  if (typeof v === "number") return v;
+  if (typeof v !== "string") throw new Error();
+  const text = v.trim().toLowerCase();
+  if (text === "inf" || text === "infinity" || text === "+inf" || text === "+infinity") return Infinity;
+  if (text === "-inf" || text === "-infinity") return -Infinity;
+  if (text === "nan" || text === "+nan" || text === "-nan") return NaN;
+  if (!FLOAT_TEXT.test(text)) throw new Error();
+  return Number(text.replace(/_/g, ""));
+};
+const pyBool = (v: unknown): boolean => {
+  if (v === undefined || v === null || v === false || v === 0 || v === "") return false;
+  if (typeof v === "number" && Number.isNaN(v)) return true;
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === "object") return Object.keys(v).length > 0;
+  return true;
+};
+const optNum = (v: unknown): number | null => (v === undefined || v === null ? null : pyFloat(v));
 const date = (v: unknown): Date => {
   const value = fromIso(v);
   if (value === null) throw new Error();
   return value;
 };
-const count = (v: unknown): number => {
-  const n = Number(v ?? 0);
-  if (!Number.isInteger(n)) throw new Error();
-  return n;
+const count = (v: unknown): number =>
+  pyInt(v === undefined || v === null || v === false || v === 0 || v === "" ? 0 : v);
+const reqBool = (v: unknown): boolean => {
+  if (v === undefined) throw new Error();
+  return pyBool(v);
 };
 const oneOf = <T extends string>(allowed: readonly T[], v: unknown): T => {
   const text = str(v);
@@ -135,7 +172,7 @@ export function decodeEntity(props: Props): Entity {
       updated_at: date(props.updated_at),
       relevance: optNum(props.relevance),
       relevance_at: fromIso(props.relevance_at),
-      placeholder: Boolean(props.placeholder),
+      placeholder: pyBool(props.placeholder),
     };
   } catch {
     throw storedDataError(props);
@@ -175,14 +212,14 @@ export function decodeRelation(props: Props, edge: { from_entity: string; to_ent
     return {
       warnings: [],
       id: str(props.id),
-      revision: Math.trunc(Number(props.revision)),
+      revision: pyInt(props.revision),
       from_entity: edge.from_entity,
       type: edge.type,
       to_entity: edge.to_entity,
       properties: loads(props.properties_json, {}),
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
-      is_current: Boolean(props.is_current),
+      is_current: reqBool(props.is_current),
       source_count: count(props.source_count),
       invalidated_at: fromIso(props.invalidated_at),
       invalidated_by: optStr(props.invalidated_by),
@@ -241,7 +278,7 @@ export function decodePreference(
     return {
       warnings: [],
       id: str(props.id),
-      revision: Math.trunc(Number(props.revision)),
+      revision: pyInt(props.revision),
       profile_id: edge.profile_id,
       subject_entity: str(props.subject_entity),
       stance: edge.stance,
@@ -252,7 +289,7 @@ export function decodePreference(
       properties: loads(props.properties_json, {}),
       event_time: fromIso(props.event_time),
       created_at: date(props.created_at),
-      is_current: Boolean(props.is_current),
+      is_current: reqBool(props.is_current),
       invalidated_at: fromIso(props.invalidated_at),
       invalidated_by: optStr(props.invalidated_by),
       invalidated_known_at: fromIso(props.invalidated_known_at),
