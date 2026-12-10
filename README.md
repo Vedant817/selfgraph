@@ -44,7 +44,7 @@ Then restart the agent. Install adds the MCP server and a short block that tells
 
 ```bash
 pip install selfgraph             # embedded SQLite (the default), Neo4j, Memgraph, and HydraDB
-pip install "selfgraph[kuzu,llm]" # plus embedded Kuzu and LLM extraction
+pip install "selfgraph[llm]"      # plus LLM extraction
 ```
 
 Every extra, `all` included, is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
