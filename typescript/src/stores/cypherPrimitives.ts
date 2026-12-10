@@ -282,6 +282,7 @@ export interface AutoCommit {
   readonly lockRefreshesReads: boolean;
   readonly isolatesProcesses: boolean;
   lockNode(ns: string, label: string, id: string): Promise<void>;
+  holdWriters<T>(fn: () => Promise<T>): Promise<T>;
   transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T>;
   writeQueueKey(): object;
 }
@@ -302,6 +303,16 @@ export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & 
     async lockNode(_ns: string, _label: string, _id: string): Promise<void> {}
 
     /**
+     * Keep writers in other processes out for one write; a store with no shared lock lets them in.
+     *
+     * @param fn (() => Promise<T>): the write.
+     * @return (Promise<T>): its result.
+     */
+    holdWriters<T>(fn: () => Promise<T>): Promise<T> {
+      return fn();
+    }
+
+    /**
      * The object whose queue this store's writes join; a store that shares a backend overrides it.
      *
      * @return (object): the key whose write queue this store joins, which is the store itself by default.
@@ -312,8 +323,11 @@ export function autoCommit<B extends AbstractConstructor<object>>(Base: B): B & 
 
     async transaction<T>(this: GraphPrimitives, fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
       if (inWrite.getStore()) return fn(this);
-      const key = (this as unknown as AutoCommit).writeQueueKey();
-      const run = (writeQueues.get(key) ?? Promise.resolve()).then(() => inWrite.run(true, () => fn(this)));
+      const store = this as unknown as AutoCommit;
+      const key = store.writeQueueKey();
+      const run = (writeQueues.get(key) ?? Promise.resolve()).then(() =>
+        inWrite.run(true, () => store.holdWriters(() => fn(this))),
+      );
       writeQueues.set(
         key,
         run.catch(() => undefined),
