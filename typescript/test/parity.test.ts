@@ -27,6 +27,7 @@ import {
 import { setLogger } from "../src/index.js";
 import { log } from "../src/internal/log.js";
 import { FORMAT_RANGES, MARK_RANGES } from "../src/internal/marks.js";
+import { contextPayload } from "../src/internal/payload.js";
 import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, utf8 } from "../src/internal/py.js";
 import { epochMicros, fromIso, jsonIso, parseIso, pyStrDate, toIso } from "../src/internal/time.js";
 import { lint, relevanceScore } from "../src/maintenance.js";
@@ -130,13 +131,26 @@ describe("ids match Python byte for byte", () => {
 
   it("drops format characters inside a name before deriving its id", () => {
     expect(FORMAT_RANGES).toBe(fx.format_ranges);
-    for (const name of ["Ac\u200bme", "Ac\u200dme", "Ac\u00adme", "Ac\u2060me", "Ac\ufeffme"])
+    for (const name of [
+      "Ac\u200bme",
+      "Ac\u200dme",
+      "Ac\u00adme",
+      "Ac\u2060me",
+      "Ac\ufeffme",
+      "Ac\u180bme",
+      "Acme\u180f",
+    ])
       expect(entityId("Person", name), JSON.stringify(name)).toBe("person:acme");
   });
 
   it("treats a name made only of format characters as empty", () => {
-    for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad"])
+    for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad", "\u180b"])
       expect(() => entityId("Person", name), JSON.stringify(name)).toThrow(/entity name cannot be empty/);
+  });
+
+  it("escapes the same invisible characters in context and keeps the same emoji sequences", () => {
+    for (const [text, rendered] of fx.context_payload)
+      expect(contextPayload(text), JSON.stringify(text)).toBe(rendered);
   });
 
   it("relation types, control and surrogate characters, and quoted labels", () => {
