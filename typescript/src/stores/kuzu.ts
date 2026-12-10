@@ -947,14 +947,12 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   async nodesExist(ns: string, label: string, ids: readonly string[]): Promise<Set<string>> {
     const found = new Set<string>();
     for (const batch of batches([...new Set(ids)], SEEK_BATCH)) {
-      const params: Record<string, unknown> = { label };
-      const parts = batch.map((id, i) => {
-        params[`pk${i}`] = pk(ns, id);
-        params[`id${i}`] = id;
-        return `MATCH (n:N {pk:$pk${i}}) WHERE n.label = $label RETURN $id${i} AS id`;
+      const res = await this._run("MATCH (n:N) WHERE n.pk IN $pks AND n.label = $label RETURN n.pk AS pk", {
+        pks: batch.map((id) => pk(ns, id)),
+        label,
       });
-      const res = await this._run(parts.join(" UNION ALL "), params);
-      for (const row of res.rows) found.add(row.id as string);
+      const hits = new Set(res.rows.map((row) => row.pk as string));
+      for (const id of batch) if (hits.has(pk(ns, id))) found.add(id);
     }
     return found;
   }
@@ -1052,62 +1050,6 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
 
   async removeNodeLabel(): Promise<void> {}
 
-  /** Merge bounded primary-key seeks before applying global ordering and pagination. */
-  private async seekRows(
-    pattern: string,
-    keys: string[],
-    where: string[],
-    projection: string,
-    order: string[],
-    params: Props,
-    skip: number,
-    limit: number,
-  ): Promise<CypherRow[]> {
-    const rows: CypherRow[] = [];
-    keys = [...new Set(keys)];
-    const single = keys.length === 1;
-    const anchor = /\((\w+):N \{pk:\$seek\}/.exec(pattern)![1];
-    where = where.filter((clause) => !clause.startsWith(`${anchor}.pk IN $`));
-    const columns = order.map((_, i) => `sort${i}`);
-    if (!single) projection += `, ${order.map((value, i) => `${value} AS ${columns[i]}`).join(", ")}`;
-    for (const batch of batches(keys, 32)) {
-      const values = { ...params };
-      const parts = batch.map((key, i) => {
-        values[`seek${i}`] = key;
-        return (
-          `${pattern.replace("$seek", `$seek${i}`)} WHERE ${where.join(" AND ")} RETURN ${projection} ` +
-          `ORDER BY ${(single ? order : columns).join(", ")} SKIP ${single ? intLiteral(skip) : 0} ` +
-          `LIMIT ${intLiteral(single ? limit : skip + limit)}`
-        );
-      });
-      const query = parts.join(" UNION ALL ");
-      const used = new Set([...query.matchAll(/\$(\w+)/g)].map((match) => match[1]));
-      rows.push(
-        ...(await this._run(query, Object.fromEntries(Object.entries(values).filter(([key]) => used.has(key))))).rows,
-      );
-    }
-    if (single) return rows;
-    rows.sort((a, b) => {
-      for (const column of columns) {
-        const x = a[column];
-        const y = b[column];
-        const cmp =
-          x == null
-            ? y == null
-              ? 0
-              : 1
-            : y == null
-              ? -1
-              : typeof x === "string" && typeof y === "string"
-                ? comparePy(x, y)
-                : Number(x) - Number(y);
-        if (cmp) return cmp;
-      }
-      return 0;
-    });
-    return rows.slice(skip, skip + limit);
-  }
-
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
     const { equals, any_of, skip = 0, limit = DEFAULT_MATCH_LIMIT, id_gt } = options;
     if (skip > MAX_SKIP) return [];
@@ -1118,22 +1060,11 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     whereAfter("n.id", id_gt, where, params);
     let match = "MATCH (n:N)";
     const ids = any_of?.id;
-    if (ids?.length && ids.length <= 32 && Object.keys(any_of ?? {}).length === 1) {
-      return docs(
-        await this.seekRows(
-          "MATCH (n:N {pk:$seek})",
-          ids.map((id) => pk(ns, id as string)),
-          where,
-          "n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns",
-          ["n.id"],
-          params,
-          skip,
-          limit,
-        ),
-      );
-    }
     if (typeof equals?.id === "string") {
       params.seek = pk(ns, equals.id);
+      match = "MATCH (n:N {pk:$seek})";
+    } else if (ids?.length && new Set(ids).size === 1) {
+      params.seek = pk(ns, ids[0] as string);
       match = "MATCH (n:N {pk:$seek})";
     }
     const res = await this._run(
@@ -1422,24 +1353,12 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       match = "MATCH (a:N {pk:$fpk})-[r:R]->(b:N)";
     } else if (to_id != null) {
       match = "MATCH (a:N)-[r:R]->(b:N {pk:$tpk})";
-    } else if (
-      (from_in?.length || to_in?.length) &&
-      (from_in?.length || to_in?.length || 0) <= 32 &&
-      (from_in == null || to_in == null)
-    ) {
-      const outgoing = !!from_in?.length;
-      const pattern = outgoing ? "MATCH (a:N {pk:$seek})-[r:R]->(b:N)" : "MATCH (a:N)-[r:R]->(b:N {pk:$seek})";
-      const rows = await this.seekRows(
-        pattern,
-        params[outgoing ? "fpks" : "tpks"] as string[],
-        where,
-        "r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et",
-        ["r.sid", "r.revision", "a.id", "b.id", "r.etype"],
-        params,
-        skip,
-        limit,
-      );
-      return rows.map(edgeRow);
+    } else if (from_in?.length && to_in == null && new Set(from_in).size === 1) {
+      params.seek = (params.fpks as string[])[0];
+      match = "MATCH (a:N {pk:$seek})-[r:R]->(b:N)";
+    } else if (to_in?.length && from_in == null && new Set(to_in).size === 1) {
+      params.seek = (params.tpks as string[])[0];
+      match = "MATCH (a:N)-[r:R]->(b:N {pk:$seek})";
     }
     const res = await this._run(
       `${match} WHERE ${where.join(" AND ")} ` +
