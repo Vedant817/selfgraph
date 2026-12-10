@@ -231,6 +231,7 @@ export interface Provenance {
   restated?: boolean;
   chunking?: Chunking;
   fingerprint?: string | null;
+  held?: Set<string> | null;
 }
 
 export class Insert {
@@ -282,7 +283,7 @@ export class Insert {
    * Validate and write facts, with optional source provenance, in one store transaction.
    *
    * @param facts (ParsedExtraction): the parsed facts.
-   * @param source (Provenance): the source and provenance fields, the warnings to report, and restated, set by an internal writer that restates the whole source so replace_source retires what it no longer yields.
+   * @param source (Provenance): the source and provenance fields, the warnings to report, restated, set by an internal writer that restates the whole source so replace_source retires what it no longer yields, and held, the lowercased names an item dropped from extraction named, whose facts an incomplete version keeps (null keeps every fact of an incomplete version).
    * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
    * @param schemaMode (SchemaMode | null): the per-call schema mode, or null for the graph's.
    * @param resolver (EntityResolver | ResolverMode | null): the per-call entity resolver, or null for the graph's.
@@ -458,18 +459,23 @@ export class Insert {
       if (source.replace_source && source.source_id !== null && sourceVersion !== null) {
         const produced = new Set(relations.map((r) => r.id));
         const at = source.default_event_time ?? createdAt;
-        const [retired, notes] = incomplete
-          ? [[], []]
-          : await ops.replaceSource(
-              tx,
-              ns,
-              source.source_id,
-              sourceVersion,
-              [...prior].filter((id) => !produced.has(id) && !stated.has(id)),
-              at,
-              createdAt,
-              source.restated,
-            );
+        const stale = [...prior].filter((id) => !produced.has(id) && !stated.has(id));
+        const held = source.held ?? null;
+        const kept = incomplete && held !== null ? await ops.heldTargets(tx, ns, stale, held) : new Set<string>();
+        if (kept.size) await ops.recordEvidence(tx, ns, kept, baseEvidence, createdAt);
+        const [retired, notes] =
+          incomplete && held === null
+            ? [[], []]
+            : await ops.replaceSource(
+                tx,
+                ns,
+                source.source_id,
+                sourceVersion,
+                stale.filter((id) => !kept.has(id)),
+                at,
+                createdAt,
+                source.restated,
+              );
         found.push(...notes);
         if (conflicts === "supersede" && caps.size)
           relations = await ops.restoreStated(tx, ns, source.source_id, retired, relations, caps, createdAt);
@@ -653,6 +659,7 @@ export class Insert {
         restated,
         chunking,
         fingerprint: fingerprint(extractor, tier, chunking),
+        held: extractor instanceof LLMExtractor ? extractor.held : null,
       },
       activeSchema,
       options.schema_mode ?? null,

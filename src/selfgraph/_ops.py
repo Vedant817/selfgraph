@@ -4948,6 +4948,33 @@ async def replace_source(
     return await _supersede_source(runner, ns, source_id, version, version, stale, at, known, restated)
 
 
+async def held_targets(runner: Any, ns: str, ids: Iterable[str], names: frozenset[str]) -> set[str]:
+    """List the relations, preferences, and decisions among some ids that touch an entity with one of some names.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param ids (Iterable[str]): the candidate ids.
+    @param names (frozenset[str]): the entity names or aliases to look for, matched by canonical name.
+    @return (set[str]): the candidates with an endpoint, subject, value, actor, or outcome of such a name.
+    """
+    candidates = sorted(set(ids)) if names else []
+    traces = await _nodes_by_id(runner, ns, L_TRACE, candidates)
+    ends: dict[str, set[str]] = {}
+    for rid in candidates:
+        if rid in traces:
+            ends[rid] = {e for e in (traces[rid].get("actor_entity"), traces[rid].get("outcome_entity")) if e}
+        elif (edge := await runner.get_current_edge(ns, rid)) is not None:
+            ends[rid] = {edge["props"].get("subject_entity") or edge["from_id"], edge["to_id"]}
+    rows = await _nodes_by_id(runner, ns, L_ENTITY, sorted({e for held in ends.values() for e in held}))
+    held: dict[str, set[str]] = {}
+    named = set()
+    for eid, row in rows.items():
+        wanted = held.setdefault(row["type"], {_ids._canonical_name(row["type"], n) for n in names})
+        if any(_ids._canonical_name(row["type"], n) in wanted for n in [row["name"], *(row.get("aliases") or [])]):
+            named.add(eid)
+    return {rid for rid, held in ends.items() if held & named}
+
+
 async def remove_source(
     runner: Any,
     ns: str,

@@ -5205,6 +5205,55 @@ export async function replaceSource(
 }
 
 /**
+ * List the relations, preferences, and decisions among some ids that touch an entity with one of some names.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param candidateIds (Iterable<string>): the candidate ids.
+ * @param names (ReadonlySet<string>): the entity names or aliases to look for, matched by canonical name.
+ * @return (Set<string>): the candidates with an endpoint, subject, value, actor, or outcome of such a name.
+ */
+export async function heldTargets(
+  runner: Runner,
+  ns: string,
+  candidateIds: Iterable<string>,
+  names: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const candidates = names.size ? [...new Set(candidateIds)].sort(comparePy) : [];
+  const traces = await nodesById(runner, ns, L_TRACE, candidates);
+  const ends = new Map<string, Set<string>>();
+  for (const rid of candidates) {
+    const trace = traces.get(rid);
+    if (trace !== undefined) {
+      ends.set(rid, new Set([trace.actor_entity, trace.outcome_entity].filter((e): e is string => Boolean(e))));
+      continue;
+    }
+    const edge = await runner.getCurrentEdge(ns, rid);
+    if (edge !== null) ends.set(rid, new Set([(edge.props.subject_entity as string) || edge.from_id, edge.to_id]));
+  }
+  const rows = await nodesById(
+    runner,
+    ns,
+    L_ENTITY,
+    [...new Set([...ends.values()].flatMap((e) => [...e]))].sort(comparePy),
+  );
+  const held = new Map<string, Set<string>>();
+  const named = new Set<string>();
+  for (const [eid, row] of rows) {
+    const type = row.type as string;
+    if (!held.has(type)) held.set(type, new Set([...names].map((n) => ids.canonicalName(type, n))));
+    const wanted = held.get(type)!;
+    if (
+      [row.name as string, ...((row.aliases as string[] | undefined) ?? [])].some((n) =>
+        wanted.has(ids.canonicalName(type, n)),
+      )
+    )
+      named.add(eid);
+  }
+  return new Set([...ends].filter(([, held]) => [...held].some((e) => named.has(e))).map(([rid]) => rid));
+}
+
+/**
  * Retire a source that is gone, as replaceSource retires what a new version no longer states: every current version,
  * linked or not, is marked replaced by the newest of them, which each retired relation stores as invalidated_by.
  *

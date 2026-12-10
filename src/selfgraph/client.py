@@ -1348,6 +1348,7 @@ class SelfGraph:
         restated: bool = False,
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
+        held: frozenset[str] | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1370,6 +1371,8 @@ class SelfGraph:
             what it no longer yields even when the text is unchanged.
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
+        @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
+            incomplete version keeps; None keeps every fact of an incomplete version.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1560,11 +1563,15 @@ class SelfGraph:
             if replace_source and source_id is not None and source_version is not None:
                 produced = {r.id for r in relations}
                 at = aware(default_event_time or created_at)
+                stale = prior - produced - stated
+                kept = await _ops.held_targets(tx, ns, stale, held) if incomplete and held is not None else set()
+                if kept:
+                    await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
                 retired, notes = (
                     ([], [])
-                    if incomplete
+                    if incomplete and held is None
                     else await _ops.replace_source(
-                        tx, ns, source_id, source_version, prior - produced - stated, at, created_at, restated
+                        tx, ns, source_id, source_version, stale - kept, at, created_at, restated
                     )
                 )
                 found.extend(notes)
