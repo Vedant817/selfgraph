@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes, randomInt } from "node:crypto";
 
 import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, ValidationError } from "./errors.js";
 import * as ids from "./ids.js";
@@ -22,6 +23,7 @@ import {
   L_STEP,
   L_TOMBSTONE,
   L_TRACE,
+  L_WRITE_GENERATION,
   LABELS,
   PREFERENCE_EDGE_TYPES,
   preferenceEdgeType,
@@ -451,6 +453,7 @@ export const PAGE = 500;
 const BATCH = 1000;
 const RELATION_ID_BATCH = 256;
 const EXISTS_BATCH = 256;
+const WRITE_GENERATION_SLOTS = 16;
 
 /**
  * Call a skip/limit list function page by page until it runs dry or reaches the cap.
@@ -5092,6 +5095,34 @@ export async function storedSchema(runner: Runner, ns: string): Promise<JsonObje
  */
 export async function storeSchema(runner: Runner, ns: string, schema: ParsedSchema): Promise<void> {
   await runner.upsertNode(ns, L_SCHEMA, L_SCHEMA, { id: L_SCHEMA, schema_json: dumps(schema) });
+}
+
+/**
+ * Read the tokens the writes to a namespace stored, so a cached read can tell the namespace changed.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @return (string | null): every token node's id and token, or null before the first write.
+ */
+export async function writeGeneration(runner: Runner, ns: string): Promise<string | null> {
+  const rows = await runner.matchNodes(ns, L_WRITE_GENERATION);
+  return (
+    rows
+      .map((row) => `${row.id}=${row.token}`)
+      .sort()
+      .join(" ") || null
+  );
+}
+
+/**
+ * Store a new random token in a random one of a namespace's token nodes, as part of the write that changed it.
+ *
+ * @param runner (Runner): graph runner, inside the write's transaction.
+ * @param ns (string): namespace.
+ */
+export async function bumpWriteGeneration(runner: Runner, ns: string): Promise<void> {
+  const slot = `${L_WRITE_GENERATION}${randomInt(WRITE_GENERATION_SLOTS)}`;
+  await runner.upsertNode(ns, L_WRITE_GENERATION, slot, { id: slot, token: randomBytes(16).toString("hex") });
 }
 
 /**

@@ -2508,7 +2508,7 @@ export const STATEMENT_QUERIES = [
   "RETURN 1 AS a; MATCH (n:N) DETACH DELETE n",
   "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})",
   "RETURN 'a; b' AS s",
-  "MATCH (n:N) RETURN count(*) AS c ; // trailing",
+  "MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing",
 ];
 
 export const VALUE_QUERIES: Record<string, string[]> = {
@@ -2623,7 +2623,9 @@ export async function kuzuStatements(path: string): Promise<{ outcomes: unknown[
       outcomes.push({ error: exc.message, code: exc.code });
     }
   }
-  const ids = (await store.runCypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows.map((r) => r.id);
+  const ids = (await store.runCypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows.map(
+    (r) => r.id,
+  );
   await graph.close();
   await KuzuStore.closeDatabase(path);
   return { outcomes, ids };

@@ -59,9 +59,26 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    and farther end distance), those of the best-ranked seed come first, then
    certified ones, then the newest.
 
-**Cost.** Seeding scores every entity, with no cap. It reads entities in
-id-ordered pages twice per query, once for the BM25 corpus statistics and once to
-score, and keeps only the best `k` in memory. Cost grows linearly with the graph.
+**Cost.** Seeding scores every entity, with no cap. The first query reads every
+entity once and keeps each one's folded text, token count, and stem counts on the
+graph object (the seed index), so later queries score from memory without reading
+or tokenizing entities. Every write through the SDK stores a new random token in one
+of 16 `WriteGeneration` nodes of the namespace, picked at random so concurrent
+writers rarely touch the same node, in the write's transaction; an auto-commit store
+(SQLite, Kuzu, FalkorDB, HydraDB) also stores one before the write, so a write cut
+off partway still changes the tokens. Each query reads those nodes: a change, from
+this process or another one, rebuilds the index. A namespace with no token (written
+only before this version, or dropped) is not indexed. `drop_namespace` deletes the
+tokens. A write through this graph object, or a raw `run_cypher` call, also
+drops it. The scores, corpus statistics (document count, average length, and
+document frequencies over every entity, or every entity `types` keeps), and
+rounding are the same as a full scan's. An `as_of` read, a store with
+`seed_candidates`, and a namespace of more than 200,000 entities skip the index:
+they read entities in id-ordered pages twice per query, once for the BM25 corpus
+statistics and once to score, and keep only the best `k` in memory. A raw Cypher
+write from another process does not change the token, so a graph that already holds
+the index keeps it until the next SDK write. Scoring from the index still grows
+linearly with the graph, but costs far less than reading and tokenizing it.
 Passages read the chunks of every source behind the collected entities twice,
 a batch of source versions per query, once for corpus statistics and once to
 score. They retain one digest per distinct passage for the statistics and only

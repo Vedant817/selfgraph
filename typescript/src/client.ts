@@ -427,7 +427,12 @@ export class SelfGraph {
     const timeout = options.timeout ?? this.cypherLimits[0];
     const max_rows = options.max_rows ?? this.cypherLimits[1];
     checkRunLimits(timeout, max_rows);
-    const result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+    let result: CypherResult;
+    try {
+      result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+    } finally {
+      this.graph.seedIndex.clear();
+    }
     if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
     return result;
   }
@@ -701,7 +706,7 @@ export class SelfGraph {
    * @return ({ nodes: number }): the nodes deleted.
    */
   async dropNamespace(): Promise<{ nodes: number }> {
-    const dropped = await this.graph.write((tx, ns) => dropRows(tx, ns));
+    const dropped = await this.graph.write((tx, ns) => dropRows(tx, ns), false);
     this.graph.schemaUnsaved = this.schema !== null;
     return dropped;
   }

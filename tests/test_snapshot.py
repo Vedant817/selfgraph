@@ -154,7 +154,9 @@ def test_drop_namespace_deletes_a_populated_graph_and_leaves_other_namespaces(ca
     assert cli(g, ["drop-namespace", "--yes"], capsys) == {"namespace": g.namespace, "nodes": nodes}
     assert run(_stored(g.store, g.namespace)) == {}
     run(g.insert.facts({"entities": ENTITIES}))
-    assert run(_stored(g.store, g.namespace)) == {L_ENTITY: 2, L_SCHEMA: 1}
+    held = run(_stored(g.store, g.namespace))
+    assert held.pop("WriteGeneration") >= 1
+    assert held == {L_ENTITY: 2, L_SCHEMA: 1}
     from selfgraph.cli import build_parser
 
     with pytest.raises(ValidationError, match="^the following arguments are required: --yes$"):

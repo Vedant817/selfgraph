@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -26,6 +27,7 @@ from ._serde import (
     L_STEP,
     L_TOMBSTONE,
     L_TRACE,
+    L_WRITE_GENERATION,
     LABELS,
     PREFERENCE_EDGE_TYPES,
     R_CONSIDERED,
@@ -121,6 +123,7 @@ _PAGE = 500
 _BATCH = 1000
 _RELATION_ID_BATCH = 256
 _EXISTS_BATCH = 256
+_WRITE_GENERATION_SLOTS = 16
 
 SchemaCheck = Callable[..., Awaitable[None]]
 
@@ -4858,6 +4861,28 @@ async def store_schema(runner: Any, ns: str, schema: Any) -> None:
     """
     document = schema.model_dump(mode="json", by_alias=True)
     await runner.upsert_node(ns, L_SCHEMA, L_SCHEMA, {"id": L_SCHEMA, "schema_json": _dumps(document)})
+
+
+async def write_generation(runner: Any, ns: str) -> str | None:
+    """Read the tokens the writes to a namespace stored, so a cached read can tell the namespace changed.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @return (str | None): every token node's id and token, or None before the first write.
+    """
+    rows = await runner.match_nodes(ns, L_WRITE_GENERATION)
+    return " ".join(sorted(f"{row.get('id')}={row.get('token')}" for row in rows)) or None
+
+
+async def bump_write_generation(runner: Any, ns: str) -> None:
+    """Store a new random token in a random one of a namespace's token nodes, as part of the write that changed it.
+
+    @param runner (Any): graph runner, inside the write's transaction.
+    @param ns (str): namespace.
+    @return (None): nothing.
+    """
+    slot = f"{L_WRITE_GENERATION}{secrets.randbelow(_WRITE_GENERATION_SLOTS)}"
+    await runner.upsert_node(ns, L_WRITE_GENERATION, slot, {"id": slot, "token": secrets.token_hex(16)})
 
 
 async def replace_source(

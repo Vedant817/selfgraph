@@ -343,6 +343,7 @@ class SelfGraph:
             reranker.score if reranker is not None else provider.rerank if provider is not None else None
         )
         self._embeddings: dict[tuple[str, str], tuple[str, list[float]]] = {}
+        self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
             tiers.require_tier("extraction", extraction)
@@ -639,7 +640,10 @@ class SelfGraph:
         max_rows = self._cypher_limits[1] if max_rows is None else max_rows
         check_run_limits(timeout, max_rows)
         await self._ensure_ready()
-        result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+        try:
+            result = await self.store.run_cypher(query, params, timeout=timeout, max_rows=max_rows)
+        finally:
+            self._seed_index.clear()
         if len(result.rows) > max_rows:
             raise cypher_rows_error(max_rows)
         return result
@@ -1155,18 +1159,29 @@ class SelfGraph:
 
         @return (dict[str, int]): the nodes deleted.
         """
-        dropped = await self._in_tx(lambda tx: drop_rows(tx, self.namespace))
+        dropped = await self._in_tx(lambda tx: drop_rows(tx, self.namespace), bump=False)
         self._schema_unsaved = self._schema is not None
         return dropped
 
-    async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
+    async def _in_tx(self, fn: Callable[[Any], Awaitable[Any]], *, bump: bool = True) -> Any:
+        """Run a write in a transaction, retrying a TransientError with jittered exponential backoff.
+
+        @param fn (Callable[[Any], Awaitable[Any]]): the write, given the transaction.
+        @param bump (bool): store a new write token for the namespace, False for a write that deletes it.
+        @return (Any): the write's result.
+        """
         await self._ensure_ready()
+        bump = bump and getattr(self.store, "seed_candidates", None) is None
         for attempt in range(_MAX_TX_RETRIES):
             try:
                 async with self.store.transaction() as tx, _ops.claim_scope():
+                    if bump and getattr(self.store, "lock_refreshes_reads", True) is False:
+                        await _ops.bump_write_generation(tx, self.namespace)
                     if self._schema_unsaved and self._schema is not None:
                         await _ops.store_schema(tx, self.namespace, self._schema)
                     result = await fn(tx)
+                    if bump:
+                        await _ops.bump_write_generation(tx, self.namespace)
                 self._schema_unsaved = False
                 return result
             except TransientError as exc:
@@ -1180,6 +1195,8 @@ class SelfGraph:
                     ) from exc
                 backoff = min(_TX_RETRY_BASE_DELAY * 2**attempt, _TX_RETRY_MAX_DELAY)
                 await asyncio.sleep(random.uniform(0, backoff))
+            finally:
+                self._seed_index.clear()
 
     async def _write(self, op: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:
         """Run an _ops write inside a transaction with the namespace injected.

@@ -13,8 +13,16 @@ import { deepEqual, pyRepr } from "./internal/py.js";
 import { sleep } from "./internal/time.js";
 import { type LLMTasks, taskCap } from "./llm/tasks.js";
 import type { InsertWarning } from "./models.js";
-import { type RelationCap, type SchemaCheck, storedSchema, storeSchema, withClaims } from "./ops.js";
+import {
+  bumpWriteGeneration,
+  type RelationCap,
+  type SchemaCheck,
+  storedSchema,
+  storeSchema,
+  withClaims,
+} from "./ops.js";
 import type { Embedder, GraphPrimitives, GraphStore, LLMClient, Reranker } from "./protocols.js";
+import type { SeedDoc } from "./retrieval.js";
 import {
   asSchema,
   type ContradictionMode,
@@ -122,6 +130,7 @@ export class GraphAccess {
   private readonly ready: Lazy<void>;
   private closed = false;
   schemaUnsaved: boolean;
+  readonly seedIndex = new Map<string, readonly [string | null, SeedDoc[] | null]>();
 
   /**
    * One namespace of a store, initialized on first use, with reads and retried transactional writes.
@@ -281,16 +290,19 @@ export class GraphAccess {
    * Run a write in a transaction, retrying a TransientError with jittered exponential backoff.
    *
    * @param op (GraphOp<T>): the write, given the transaction and the namespace.
+   * @param bump (boolean): store a new write token for the namespace, false for a write that deletes it.
    * @return (T): the write's result.
    */
-  async write<T>(op: GraphOp<T>): Promise<T> {
+  async write<T>(op: GraphOp<T>, bump = true): Promise<T> {
     await this.ensureReady();
+    const bumps = bump && !this.store.seedCandidates;
     for (let attempt = 0; ; attempt++) {
       try {
         const written = await this.store.transaction((tx) =>
           withClaims(() => {
             const found: InsertWarning[] = [];
             return activeWriteWarnings.run(found, async () => {
+              if (bumps && this.store.lockRefreshesReads === false) await bumpWriteGeneration(tx, this.namespace);
               if (this.schemaUnsaved && this.schema !== null) await storeSchema(tx, this.namespace, this.schema);
               const result = await op(tx, this.namespace);
               for (const record of Array.isArray(result) ? result : [result]) {
@@ -313,6 +325,7 @@ export class GraphAccess {
                   record.warnings = warnings;
                 }
               }
+              if (bumps) await bumpWriteGeneration(tx, this.namespace);
               return result;
             });
           }),
@@ -329,6 +342,8 @@ export class GraphAccess {
           );
         }
         await sleep(Math.random() * Math.min(TX_RETRY_BASE_DELAY_MS * 2 ** attempt, TX_RETRY_MAX_DELAY_MS));
+      } finally {
+        this.seedIndex.clear();
       }
     }
   }

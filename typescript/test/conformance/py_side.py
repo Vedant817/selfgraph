@@ -2212,7 +2212,7 @@ STATEMENT_QUERIES = [
     "RETURN 1 AS a; MATCH (n:N) DETACH DELETE n",
     "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})",
     "RETURN 'a; b' AS s",
-    "MATCH (n:N) RETURN count(*) AS c ; // trailing",
+    "MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing",
 ]
 
 VALUE_QUERIES = {
@@ -6523,7 +6523,10 @@ async def main():
                 outcomes.append({"rows": (await store.run_cypher(query)).rows})
             except SelfGraphError as exc:
                 outcomes.append({"error": str(exc), "code": exc.code})
-        ids = [r["id"] for r in (await store.run_cypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows]
+        ids = [
+            r["id"]
+            for r in (await store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows
+        ]
         await graph.close()
         json.dump({"outcomes": outcomes, "ids": ids}, sys.stdout, ensure_ascii=False)
         return
