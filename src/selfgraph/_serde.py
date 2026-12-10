@@ -38,6 +38,7 @@ L_TOMBSTONE = "Tombstone"
 L_EMBEDDING = "EntityEmbedding"
 L_SCHEMA = "GraphSchema"
 L_EDGE_KEY = "EdgeKey"
+L_WRITE_GENERATION = "WriteGeneration"
 ABOUT_DROPPED = "about_dropped"
 
 R_HAS_PROFILE = "HAS_PROFILE"
@@ -67,6 +68,7 @@ LABELS = (
     L_EMBEDDING,
     L_SCHEMA,
     L_EDGE_KEY,
+    L_WRITE_GENERATION,
 )
 EDGE_TYPES = frozenset(
     {

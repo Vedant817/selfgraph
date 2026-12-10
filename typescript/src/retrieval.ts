@@ -136,6 +136,7 @@ const MAX_POOL = 5000;
 const SEED_PAGE = 5000;
 const SEED_DOC_UNITS = 1 << 20;
 const SEED_ENTRY_UNITS = 256;
+const SEED_INDEX_MAX = 200_000;
 const NEIGHBOR_PARTS = 8;
 const MAX_PASSAGES = 6;
 const PASSAGE_BUDGET_PERCENT = 60;
@@ -152,6 +153,7 @@ const EMBED_BATCH = 64;
 const EMBED_CACHE = 50_000;
 const PASSAGE_CACHE = 20_000;
 type CountedDoc = [length: number, counts: Map<string, number>];
+export type SeedDoc = [entity: Entity, folded: string, length: number, counts: Map<string, number>, name: string];
 export const passageDocs = new Map<string, CountedDoc>();
 const RRF_K = 60;
 const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g;
@@ -637,6 +639,7 @@ export function selectSeeds(entities: Entity[], queryTokens: Set<string>, k: num
  * @param asOf (AsOf | null): score only the entities visible at this time, or null for all.
  * @param valid (Preference[] | null): the preference versions valid at asOf.
  * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
+ * @param index (Map | null): the graph's seed index cache by namespace, or null to stream every page.
  * @return (Array<[Entity, number]>): seed entities with their scores, best first.
  */
 async function scanSeeds(
@@ -648,7 +651,18 @@ async function scanSeeds(
   asOf: ops.AsOf | null,
   valid: Preference[] | null,
   keep: ((e: Entity) => boolean) | null = null,
+  index: Map<string, readonly [string | null, SeedDoc[] | null]> | null = null,
 ): Promise<Array<[Entity, number]>> {
+  const entries = asOf !== null || index === null ? null : await seedIndex(store, ns, index);
+  if (entries !== null) {
+    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), null);
+    return bestSeeds(found, k).map(([e, s]) => [
+      Object.fromEntries(
+        Object.entries(e).map(([key, v]) => [key, v instanceof Date ? v : structuredClone(v)]),
+      ) as Entity,
+      s,
+    ]);
+  }
   let stats: CorpusStats | null = null;
   let kept: Kept | null = [[], 0];
   let first: Entity[] = [];
@@ -685,6 +699,87 @@ async function scanSeeds(
     );
   }
   return best;
+}
+
+/**
+ * Read every entity's seeding document once, kept on the graph until the namespace's write token changes.
+ *
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param index (Map): the graph's seed index cache by namespace.
+ * @return (SeedDoc[] | null): each entity with its folded text, token count, stem counts in first-occurrence order, and folded name, in id order, or null for a store that reads seed candidates, a namespace no write token covers, or one over SEED_INDEX_MAX.
+ */
+async function seedIndex(
+  store: GraphPrimitives,
+  ns: string,
+  index: Map<string, readonly [string | null, SeedDoc[] | null]>,
+): Promise<SeedDoc[] | null> {
+  if (store.seedCandidates) return null;
+  const token = await ops.writeGeneration(store, ns);
+  if (token === null) return null;
+  const held = index.get(ns);
+  if (held !== undefined && held[0] === token) return held[1];
+  let entries: SeedDoc[] | null = [];
+  for await (const page of decodedPages(ops.scanNodes(store, ns, L_ENTITY, SEED_PAGE))) {
+    for (const entity of page) {
+      const [folded, words] = entityDoc(entity);
+      const counts = new Map<string, number>();
+      for (const word of words) {
+        const token = stem(word);
+        counts.set(token, (counts.get(token) ?? 0) + 1);
+      }
+      entries.push([entity, folded, words.length, counts, plain(entity.name)]);
+    }
+    if (entries.length > SEED_INDEX_MAX) {
+      entries = null;
+      break;
+    }
+  }
+  index.set(ns, [token, entries]);
+  return entries;
+}
+
+/**
+ * Score the indexed entities as seedScores does over the corpus of those keep accepts.
+ *
+ * @param entries (SeedDoc[]): the namespace's seeding documents, from seedIndex.
+ * @param queryTokens (Set<string>): the content tokens from the query.
+ * @param exact (Set<string>): short query tokens that seed an entity whose whole name equals one.
+ * @param keep (((e: Entity) => boolean) | null): score only the entities it accepts, or null for all.
+ * @return (Array<[Entity, number]>): the entities with a positive score, with it.
+ */
+function indexScores(
+  entries: SeedDoc[],
+  queryTokens: Set<string>,
+  exact: Set<string>,
+  keep: ((e: Entity) => boolean) | null,
+): Array<[Entity, number]> {
+  const terms = stemSet(queryTokens);
+  const stats: CorpusStats = { n: 0, total: 0, df: new Map([...terms].map((t) => [t, 0])) };
+  const hits: SeedDoc[] = [];
+  for (const entry of entries) {
+    const [entity, folded, length, counts, name] = entry;
+    if (keep !== null && !keep(entity)) continue;
+    stats.n += 1;
+    stats.total += length;
+    let held = false;
+    for (const t of terms) {
+      if (counts.has(t)) {
+        stats.df.set(t, (stats.df.get(t) ?? 0) + 1);
+        held = true;
+      }
+    }
+    if (held || exact.has(name) || grepScore(queryTokens, folded) > 0) hits.push(entry);
+  }
+  const [idf, avgdl] = weights(stats);
+  const scored: Array<[Entity, number]> = [];
+  for (const [entity, folded, length, counts, name] of hits) {
+    const tf = new Map([...counts].filter(([t]) => terms.has(t)));
+    const lexical = terms.size ? bm25Counts(terms, idf, [length, tf], avgdl) : 0;
+    const score = lexical + GREP_WEIGHT * (grepScore(queryTokens, folded) + (exact.has(name) ? 1 : 0));
+    if (score > 0) scored.push([entity, score / naturalLog(Math.E + entity.source_count)]);
+  }
+  return scored;
 }
 
 /**
@@ -932,7 +1027,8 @@ async function seed(
     found = expandTokens(found, graph.schema, tokens);
     tier = "synonyms";
   }
-  let scored = found.size || exact.size ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep) : [];
+  let scored =
+    found.size || exact.size ? await scanSeeds(store, ns, found, k, exact, asOf, valid, keep, graph.seedIndex) : [];
   if (seeds === "embeddings" && graph.tiers.embedder !== null) {
     scored = fuse([scored, await embeddingSeeds(graph, store, query, k, asOf, valid, keep)], k);
     tier = "embeddings";

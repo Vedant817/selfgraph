@@ -693,7 +693,10 @@ def test_kuzu_rejects_multi_statement_before_running(tmp_path):
     run(g.entities.create("B", "T", id="t:b"))
 
     async def ids():
-        return [r["id"] for r in (await store.run_cypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows]
+        return [
+            r["id"]
+            for r in (await store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows
+        ]
 
     assert run(ids()) == ["t:a", "t:b"]
     for query in ("RETURN 1 AS a; MATCH (n:N) DETACH DELETE n", "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})"):
@@ -702,7 +705,9 @@ def test_kuzu_rejects_multi_statement_before_running(tmp_path):
         assert err.value.code == "query_failed"
     assert run(ids()) == ["t:a", "t:b"]
     assert run(store.run_cypher("RETURN 'a; b' AS s")).rows == [{"s": "a; b"}]
-    assert run(store.run_cypher("MATCH (n:N) RETURN count(*) AS c ; // trailing")).rows == [{"c": 2}]
+    assert run(store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing")).rows == [
+        {"c": 2}
+    ]
     run(g.close())
 
 

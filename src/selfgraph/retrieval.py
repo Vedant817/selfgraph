@@ -174,6 +174,7 @@ _MAX_POOL = 5000
 _SEED_PAGE = 5000
 _SEED_DOC_UNITS = 1 << 20
 _SEED_ENTRY_UNITS = 256
+_SEED_INDEX_MAX = 200_000
 _NEIGHBOR_PARTS = 8
 _MAX_PASSAGES = 6
 _PASSAGE_BUDGET_PERCENT = 60
@@ -688,6 +689,10 @@ async def _scan_seeds(
     @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
+    entries = None if as_of is not None else await _seed_index(graph, ns)
+    if entries is not None:
+        found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), None)
+        return [(e.model_copy(deep=True), s) for e, s in heapq.nsmallest(k, found, key=_seed_rank)]
     stats = None
     kept: tuple[list[tuple[Entity, tuple[str, list[str]]]], int] | None = ([], 0)
     first: list[Entity] = []
@@ -721,6 +726,77 @@ async def _scan_seeds(
         found = await _live(graph, ns, _seed_scores(page, query_tokens, exact, stats, docs), as_of)
         best = heapq.nsmallest(k, [*best, *found], key=_seed_rank)
     return best
+
+
+async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int, dict[str, int], str]] | None:
+    """Read every entity's seeding document once, kept on the graph until the namespace's write token changes.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @return (list | None): each entity with its folded text, token count, stem counts in first-occurrence order, and
+        folded name, in id order, or None for a store that reads seed candidates, a namespace no write
+        token covers, or one over _SEED_INDEX_MAX.
+    """
+    if getattr(graph.store, "seed_candidates", None) is not None:
+        return None
+    token = await _ops.write_generation(graph.store, ns)
+    if token is None:
+        return None
+    held = graph._seed_index.get(ns)
+    if held is not None and held[0] == token:
+        return held[1]
+    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = []
+    async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE):
+        for entity in map(decode_entity, rows):
+            folded, tokens = _entity_doc(entity)
+            counts: dict[str, int] = {}
+            for word in map(stem, tokens):
+                counts[word] = counts.get(word, 0) + 1
+            entries.append((entity, folded, len(tokens), counts, _plain(entity.name)))
+        if len(entries) > _SEED_INDEX_MAX:
+            entries = None
+            break
+    graph._seed_index[ns] = (token, entries)
+    return entries
+
+
+def _index_scores(
+    entries: list[tuple[Entity, str, int, dict[str, int], str]],
+    query_tokens: set[str],
+    exact: set[str],
+    keep: Callable[[Entity], bool] | None,
+) -> list[tuple[Entity, float]]:
+    """Score the indexed entities as _seed_scores does over the corpus of those keep accepts.
+
+    @param entries (list): the namespace's seeding documents, from _seed_index.
+    @param query_tokens (set[str]): the content tokens from the query.
+    @param exact (set[str]): short query tokens that seed an entity whose whole name equals one.
+    @param keep (Callable[[Entity], bool] | None): score only the entities it accepts, or None for all.
+    @return (list[tuple[Entity, float]]): the entities with a positive score, with it.
+    """
+    terms = _stems(query_tokens)
+    n, total, df = 0, 0, dict.fromkeys(terms, 0)
+    hits = []
+    for entry in entries:
+        entity, folded, length, counts, name = entry
+        if keep is not None and not keep(entity):
+            continue
+        n += 1
+        total += length
+        held = [t for t in terms if t in counts]
+        for t in held:
+            df[t] += 1
+        if held or (exact and name in exact) or _grep_score(query_tokens, folded):
+            hits.append(entry)
+    idf, avgdl = _weights((n, total, df))
+    scored = []
+    for entity, folded, length, counts, name in hits:
+        tf = {t: f for t, f in counts.items() if t in terms}
+        bm25 = _bm25_counts(terms, idf, (length, tf), avgdl) if terms else 0.0
+        score = bm25 + _GREP_WEIGHT * (_grep_score(query_tokens, folded) + (bool(exact) and name in exact))
+        if score > 0:
+            scored.append((entity, score / _score_log(math.e + entity.source_count)))
+    return scored
 
 
 async def _live(
