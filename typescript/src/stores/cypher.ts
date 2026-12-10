@@ -6,14 +6,14 @@ import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cy
 import { utf8 } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
 import { L_EDGE_KEY, LABELS } from "../labels.js";
-import type { CypherResult, JsonValue } from "../models.js";
+import { type CypherResult, type JsonValue, SecretStr } from "../models.js";
 import type { GraphPrimitives, GraphStore, Props } from "../protocols.js";
 import {
   type BoltDriverConfig,
   type BoltStoreOptions,
   boltError,
   errorCode,
-  openDriver,
+  hiddenDriver,
   queryError,
   recordsToResult,
   syntaxDetail,
@@ -73,7 +73,7 @@ class CypherWriter extends CypherPrimitives {
   private readonly keys = new Map<string, Set<string>>();
   constructor(
     private readonly tx: Transaction,
-    private readonly uri: string,
+    private readonly uri: SecretStr,
     private readonly database: string | null,
   ) {
     super();
@@ -132,7 +132,7 @@ class CypherWriter extends CypherPrimitives {
       return await recordsToResult(this.tx.run(query, toBoltParams(params)));
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
-      throw translateCypherError(exc, this.uri, this.database);
+      throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
     }
   }
 }
@@ -141,7 +141,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
   protected override readonly nodePageMaps = true;
   protected override readonly countedNodeDelete = true;
   protected readonly driver: Driver;
-  protected readonly uri: string;
+  protected readonly uri: SecretStr;
   protected readonly database: string | null;
   private memgraph = false;
 
@@ -158,8 +158,8 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       notificationFilter: { minimumSeverityLevel: "OFF" },
       ...config,
     };
-    this.driver = openDriver(uri, auth, withQuietNotifications);
-    this.uri = uri;
+    this.driver = hiddenDriver(this, uri, auth, withQuietNotifications);
+    this.uri = new SecretStr(uri);
     this.database = database ?? null;
   }
 
@@ -194,7 +194,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       ) {
         throw cypherTimeoutError(timeout, exc);
       }
-      throw translateCypherError(exc, this.uri, this.database);
+      throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
     } finally {
       await session.close().catch(() => undefined);
     }
@@ -225,7 +225,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       } catch (exc) {
         if (exc instanceof TransientError || !(exc instanceof StoreError)) throw exc;
         const cause = exc.cause ?? exc;
-        if (boltError(cause, this.uri, this.database) !== null) throw exc;
+        if (boltError(cause, this.uri.getSecretValue(), this.database) !== null) throw exc;
         if (syntaxDetail(cause) === null) throw exc;
       }
     }
@@ -266,12 +266,12 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
           await session.run(query);
           break;
         } catch (exc) {
-          const err = translateCypherError(exc, this.uri, this.database);
+          const err = translateCypherError(exc, this.uri.getSecretValue(), this.database);
           if (err instanceof TransientError && attempt < INIT_ATTEMPTS - 1) {
             await sleep(INIT_BASE_DELAY_MS * 2 ** attempt);
             continue;
           }
-          if (err instanceof TransientError || boltError(exc, this.uri, this.database)) throw err;
+          if (err instanceof TransientError || boltError(exc, this.uri.getSecretValue(), this.database)) throw err;
           const lowered = `${errorCode(exc)} ${errorMessage(exc)}`.toLowerCase();
           const hint = lowered.includes("syntax") || lowered.includes("parse error") ? HYDRADB_HINT : "";
           throw new StoreError(`failed creating constraint on ${label}: ${errorMessage(exc)}${hint}`, { cause: exc });
@@ -380,7 +380,7 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       try {
         await tx.commit();
       } catch (exc) {
-        throw translateCypherError(exc, this.uri, this.database);
+        throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
       }
       return result;
     } finally {

@@ -969,8 +969,16 @@ describe("CLI settings", () => {
         port: number;
         graphName: string;
         clientOptions: Record<string, unknown>;
+        password: { getSecretValue(): string } | null;
       };
-      return [store.host, store.port, store.graphName, store.clientOptions];
+      expect(store.clientOptions).not.toHaveProperty("password");
+      const password = store.password?.getSecretValue();
+      return [
+        store.host,
+        store.port,
+        store.graphName,
+        { ...store.clientOptions, ...(password == null ? {} : { password }) },
+      ];
     };
     expect(built({ uri: "db:6390" })).toEqual(["db", 6390, "selfgraph", {}]);
     expect(built({ uri: "db:6390", auth: "u:p w", database: "g1" })).toEqual([

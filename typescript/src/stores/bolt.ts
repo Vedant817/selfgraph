@@ -186,6 +186,21 @@ export function parseAuth(auth: unknown, defaultUser = "neo4j"): [string, string
 }
 
 /**
+ * Open a Bolt driver and keep it off the store's enumerable fields, so JSON and inspect never reach its credentials.
+ *
+ * @param store (object): the store that holds the driver.
+ * @param uri (string): the Bolt URI.
+ * @param auth (BoltAuth): the auth, as openDriver takes it.
+ * @param config (BoltDriverConfig): extra driver config.
+ * @return (Driver): the driver.
+ */
+export function hiddenDriver(store: object, uri: string, auth: BoltAuth, config: BoltDriverConfig): Driver {
+  const driver = openDriver(uri, auth, config);
+  Object.defineProperty(store, "driver", { value: driver, enumerable: false, writable: true, configurable: true });
+  return driver;
+}
+
+/**
  * Open a Bolt driver with bounded connect timeouts.
  *
  * Throws ValidationError on an unencoded user or password and StoreError on a malformed URI or driver config.

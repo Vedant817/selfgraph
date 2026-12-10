@@ -21,7 +21,7 @@ import { casefold } from "../internal/casefold.js";
 import { loadOptional } from "../internal/optional.js";
 import { comparePy, pyRepr } from "../internal/py.js";
 import { EDGE_TYPES, L_ENTITY } from "../labels.js";
-import type { CypherResult } from "../models.js";
+import { type CypherResult, SecretStr } from "../models.js";
 import type {
   EdgeRow,
   GraphPrimitives,
@@ -305,7 +305,7 @@ function wanted(one: string | null | undefined, many: readonly string[] | null |
 }
 
 export class PgHydraDBStore implements GraphStore {
-  private readonly uri: string;
+  private readonly uri: SecretStr;
   private readonly graph: string;
   private readonly names: Record<string, string>;
   private readonly timeoutMs: number;
@@ -333,7 +333,7 @@ export class PgHydraDBStore implements GraphStore {
   constructor(uri: string, options: PgHydraDBStoreOptions) {
     checkOptions("PgHydraDBStore", options, OPTION_KEYS);
     requireEncodedUserinfo(uri);
-    this.uri = uri;
+    this.uri = new SecretStr(uri);
     this.graph = options.graph;
     this.names = { ...(options.names ?? {}) };
     this.timeoutMs = Math.max(1, Math.trunc((options.statementTimeout ?? 10) * 1000));
@@ -367,7 +367,7 @@ export class PgHydraDBStore implements GraphStore {
     if (this.closed) throw new StoreError(STORE_CLOSED_MESSAGE, { code: "store_closed" });
     const PoolClass = (pg.Pool ?? pg.default?.Pool) as typeof Pool;
     const session = sessionConfig(
-      this.uri,
+      this.uri.getSecretValue(),
       `-c default_transaction_read_only=on -c statement_timeout=${this.timeoutMs}`,
     );
     const config = { ...session, max: this.poolSize, connectionTimeoutMillis: CONNECT_TIMEOUT_MS };
@@ -576,9 +576,8 @@ export class PgHydraDBStore implements GraphStore {
     const reason = this.redact(errorReason(exc));
     if (state === null) {
       const failure = this.redact(connectionReason(exc));
-      return new StoreError(`cannot reach Postgres at ${pyRepr(maskUri(this.uri.split("?")[0]!))}: ${failure}`, {
-        code: "store_unreachable",
-      });
+      const where = maskUri(this.uri.getSecretValue().split("?")[0]!);
+      return new StoreError(`cannot reach Postgres at ${pyRepr(where)}: ${failure}`, { code: "store_unreachable" });
     }
     if (state === "57014") {
       return new TransientError(`Postgres cancelled a query at the statement timeout: ${reason}`, {
@@ -616,8 +615,9 @@ export class PgHydraDBStore implements GraphStore {
    * @return (string): the message with control characters escaped and credentials replaced by ***.
    */
   private redact(text: string): string {
-    let out = redactUri(text, this.uri);
-    for (const [, secret] of this.uri.matchAll(/[?&]password=([^&#]+)/g)) {
+    const uri = this.uri.getSecretValue();
+    let out = redactUri(text, uri);
+    for (const [, secret] of uri.matchAll(/[?&]password=([^&#]+)/g)) {
       out = out.replaceAll(secret!, "***").replaceAll(unquote(secret!), "***");
     }
     return escapeControls(out);

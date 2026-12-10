@@ -220,6 +220,8 @@ config shows `**********`. Read the key in clear with `config.api_key.get_secret
 (`config.api_key.getSecretValue()` on a parsed config in TypeScript).
 A JSON dump holds only the mask, so loading it back fails with `invalid_argument`
 on `api_key`; pass the real key again.
+The key is sent with each provider call and is not kept on any error the call raises,
+including its chained cause.
 
 | `LLMConfig` option | Default | CLI and MCP |
 |--------------------|---------|-------------|
