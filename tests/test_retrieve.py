@@ -803,3 +803,33 @@ def test_relations_of_the_best_seed_come_first_whatever_the_write_order(strategy
         found = run(g.retrieve("where does Wei Lee 123 live", strategy=strategy, budget_tokens=budget))
         assert [s.id for s in found.seeds] == ["person:wei-lee-123", "city:city-123"]
         assert found.context.splitlines()[0] == "GRAPH | Wei Lee 123 -[LIVES_IN]-> Oslo"
+
+
+def test_retrieve_marks_a_reversed_decision_in_every_context_format():
+    g = fresh_graph("reverseddecision")
+    shop = {"type": "Team", "name": "Shop"}
+    pick = {"title": "Payment provider", "actor_entity": "team:shop", "outcome_entity": "tool:stripe"}
+    run(
+        g.insert.text(
+            "We picked Stripe for payments.",
+            source_id="note:payments",
+            facts={"entities": [shop, {"type": "Tool", "name": "Stripe"}], "decisions": [{**pick, "status": "active"}]},
+        )
+    )
+    run(
+        g.insert.text(
+            "We switched to Adyen for payments.",
+            source_id="note:payments",
+            replace_source=True,
+            facts={
+                "entities": [shop, {"type": "Tool", "name": "Adyen"}],
+                "decisions": [{**pick, "title": "Payment provider v2", "outcome_entity": "tool:adyen"}],
+            },
+        )
+    )
+    reversed_line = "Decision: Payment provider; status reversed; outcome Stripe"
+    live_line = "Decision: Payment provider v2; outcome Adyen"
+    for fmt in ("prompt", "compact", "markdown", "json"):
+        res = run(g.retrieve(entity_ids=["team:shop"], context_format=fmt))
+        assert {r.text for r in res.context_records if r.kind == "decision"} == {reversed_line, live_line}
+        assert reversed_line in res.context and live_line in res.context

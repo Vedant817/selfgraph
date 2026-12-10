@@ -165,6 +165,33 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("marks a reversed decision in every context format", async () => {
+    const g = open();
+    const shop = { type: "Team", name: "Shop" };
+    const pick = { title: "Payment provider", actor_entity: "team:shop", outcome_entity: "tool:stripe" };
+    await g.insert.text("We picked Stripe for payments.", {
+      source_id: "note:payments",
+      facts: { entities: [shop, { type: "Tool", name: "Stripe" }], decisions: [{ ...pick, status: "active" }] },
+    });
+    await g.insert.text("We switched to Adyen for payments.", {
+      source_id: "note:payments",
+      replace_source: true,
+      facts: {
+        entities: [shop, { type: "Tool", name: "Adyen" }],
+        decisions: [{ ...pick, title: "Payment provider v2", outcome_entity: "tool:adyen" }],
+      },
+    });
+    const reversedLine = "Decision: Payment provider; status reversed; outcome Stripe";
+    const liveLine = "Decision: Payment provider v2; outcome Adyen";
+    for (const fmt of ["prompt", "compact", "markdown", "json"] as const) {
+      const result = await g.retrieve(null, { entity_ids: ["team:shop"], context_format: fmt });
+      const texts = result.context_records.filter((r) => r.kind === "decision").map((r) => r.text);
+      expect(texts.sort()).toEqual([reversedLine, liveLine].sort());
+      expect(result.context).toContain(reversedLine);
+      expect(result.context).toContain(liveLine);
+    }
+  });
+
   it("takes a query or entity_ids and rejects a missing id", async () => {
     const g = await graph();
     for (const [call, message] of [

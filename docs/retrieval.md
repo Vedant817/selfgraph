@@ -100,7 +100,13 @@ GRAPH | Ann [Person] (aka Annie) {title=CTO}
 
 An entity record names the entity and its type, then its aliases after `aka`
 and its properties in braces, as a relation record shows its properties.
-Each part appears only when present and counts toward `budget_tokens`.
+A decision record reads `Decision: <title>`, then `status reversed` when the
+decision was reversed, its outcome, alternatives, and rationale, separated by
+`; `, as in `GRAPH | Decision: Pick the database; status reversed; outcome MySQL`.
+An `active` or `completed` decision shows no status. A reversed decision stays
+in the context so an agent can see what was dropped, and every format renders
+the same text. Each part appears only when present and counts toward
+`budget_tokens`.
 
 With [`numbered`](#citing-the-context), every header ends with ` #n` before the
 ` | `, as in `SOURCE #1 | ` on each line of the first passage and
