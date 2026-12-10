@@ -31,6 +31,8 @@ async function clusters(g: SelfGraph): Promise<string[][]> {
   return groups.filter((group) => group.length).sort();
 }
 
+let dottedRuns = 0;
+
 function suite(spec: StoreSpec) {
   const open = freshGraphs(spec, "order");
 
@@ -126,8 +128,10 @@ function suite(spec: StoreSpec) {
   });
 
   it("931: the dotted suffix scan is linear in the dotted run", () => {
+    // A new length on each run, so a retry cannot read the id that the cache kept from a failed run.
+    const n = 100000 + dottedRuns++;
     const started = performance.now();
-    expect(entityId("Company", `${"a.".repeat(100000)}!`)).toBe(`company:${Array(100000).fill("a").join("-")}`);
+    expect(entityId("Company", `${"a.".repeat(n)}!`)).toBe(`company:${Array(n).fill("a").join("-")}`);
     expect(performance.now() - started).toBeLessThan(1000);
     for (const [name, eid] of [
       ["Acmeb.S.A.", "company:acmeb"],
