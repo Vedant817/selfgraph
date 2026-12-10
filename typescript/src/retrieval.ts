@@ -150,6 +150,9 @@ const PPR_MAX_ITERATIONS = 50;
 const PPR_TOLERANCE = 1e-6;
 const EMBED_BATCH = 64;
 const EMBED_CACHE = 50_000;
+const PASSAGE_CACHE = 20_000;
+type CountedDoc = [length: number, counts: Map<string, number>];
+export const passageDocs = new Map<string, CountedDoc>();
 const RRF_K = 60;
 const CASE_BREAK = /(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])/g;
 export const KINDS = ["entity", "passage"] as const;
@@ -429,11 +432,26 @@ interface CorpusStats {
  */
 function corpusStats(query: Set<string>, docs: Iterable<string[]>, stats: CorpusStats | null = null): CorpusStats {
   const terms = stemSet(query);
+  function* counted(): Generator<CountedDoc> {
+    for (const doc of docs) yield [doc.length, termCounts(terms, doc)];
+  }
+  return countStats(terms, counted(), stats);
+}
+
+/**
+ * Accumulate corpus statistics like corpusStats from documents already counted by stem.
+ *
+ * @param terms (Set<string>): the query stems.
+ * @param docs (Iterable<CountedDoc>): each document's token count and stem counts.
+ * @param stats (CorpusStats | null): the statistics so far, or null to start.
+ * @return (CorpusStats): the document count, total length, and each query stem's document frequency.
+ */
+function countStats(terms: Set<string>, docs: Iterable<CountedDoc>, stats: CorpusStats | null = null): CorpusStats {
   const out = stats ?? { n: 0, total: 0, df: new Map([...terms].map((t) => [t, 0])) };
-  for (const doc of docs) {
+  for (const [length, counts] of docs) {
     out.n += 1;
-    out.total += doc.length;
-    for (const token of termCounts(terms, doc).keys()) out.df.set(token, (out.df.get(token) ?? 0) + 1);
+    out.total += length;
+    for (const token of terms) if (counts.has(token)) out.df.set(token, (out.df.get(token) ?? 0) + 1);
   }
   return out;
 }
@@ -487,10 +505,49 @@ function roundScore(score: number): number {
  * @return (number): the score.
  */
 function bm25(terms: Set<string>, idf: Map<string, number>, doc: string[], avgdl: number): number {
-  const norm = BM25_K1 * (1 - BM25_B + (BM25_B * doc.length) / avgdl);
+  return bm25Counts(terms, idf, [doc.length, termCounts(terms, doc)], avgdl);
+}
+
+/**
+ * Score one document by Okapi BM25 like bm25, from its token count and stem counts in first-occurrence order.
+ *
+ * @param terms (Set<string>): the query stems.
+ * @param idf (Map<string, number>): each query stem's weight, from weights.
+ * @param doc (CountedDoc): the document's token count and stem counts.
+ * @param avgdl (number): the corpus's average document length.
+ * @return (number): the score.
+ */
+function bm25Counts(terms: Set<string>, idf: Map<string, number>, doc: CountedDoc, avgdl: number): number {
+  const [length, counts] = doc;
+  const norm = BM25_K1 * (1 - BM25_B + (BM25_B * length) / avgdl);
   let score = 0;
-  for (const [t, f] of termCounts(terms, doc)) score += ((idf.get(t) ?? 0) * f * (BM25_K1 + 1)) / (f + norm);
+  for (const [t, f] of counts) if (terms.has(t)) score += ((idf.get(t) ?? 0) * f * (BM25_K1 + 1)) / (f + norm);
   return roundScore(score);
+}
+
+/**
+ * Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+ *
+ * @param section (string): the chunk's section, or "".
+ * @param text (string): the chunk's stripped text.
+ * @return (CountedDoc): the chunk's token count and stem counts in first-occurrence order.
+ */
+function passageDoc(section: string, text: string): CountedDoc {
+  const identity = `${section}\n${text}`;
+  const key = contentHash(new TextEncoder().encode(identity));
+  let doc = passageDocs.get(key);
+  if (doc === undefined) {
+    const words = tokenList(codeWords(identity));
+    const counts = new Map<string, number>();
+    for (const word of words) {
+      const token = stem(word);
+      counts.set(token, (counts.get(token) ?? 0) + 1);
+    }
+    doc = [words.length, counts];
+    if (passageDocs.size >= PASSAGE_CACHE) passageDocs.clear();
+    passageDocs.set(key, doc);
+  }
+  return doc;
 }
 
 /**
@@ -1331,18 +1388,18 @@ export async function collectPassages(
   let stats: CorpusStats | null = null;
   const seenTexts = new Set<string>();
   for (const batch of ops.batches([...svDist.keys()])) {
-    const docs: string[][] = [];
+    const docs: CountedDoc[] = [];
     for (const texts of (await chunkTexts(store, ns, batch)).values()) {
       for (const [section, text] of texts) {
         const passage = quoted(section, text);
         const digest = contentHash(new TextEncoder().encode(passage));
         if (!seenTexts.has(digest)) {
-          docs.push(tokenList(codeWords(`${section}\n${text}`)));
+          docs.push(passageDoc(section, text));
           seenTexts.add(digest);
         }
       }
     }
-    stats = corpusStats(queryTokens, docs, stats);
+    stats = countStats(terms, docs, stats);
   }
   const [idf, avgdl] = weights(stats ?? { n: 0, total: 0, df: new Map() });
   seenTexts.clear();
@@ -1353,7 +1410,7 @@ export async function collectPassages(
   for (const batch of ops.batches([...svDist.keys()])) {
     for (const [sv, texts] of await chunkTexts(store, ns, batch)) {
       for (const [section, text, cid] of texts) {
-        const score = bm25(terms, idf, tokenList(codeWords(`${section}\n${text}`)), avgdl);
+        const score = bm25Counts(terms, idf, passageDoc(section, text), avgdl);
         const passage = quoted(section, text);
         const key: [number, number, string] = [-score, svDist.get(sv)!, cid];
         const prev = best.get(passage);
@@ -1960,11 +2017,10 @@ const SEARCH_KEYS = keysOf<SearchOptions>({
  *
  * @param found (Set<string>): the query tokens.
  * @param folded (string): the hit's folded text, or "" to skip substrings.
- * @param doc (string[]): the hit's tokens.
+ * @param stems (Set<string> | Map<string, number>): the stems of the hit's tokens.
  * @return (string[]): the matched tokens, sorted.
  */
-function matched(found: Set<string>, folded: string, doc: string[]): string[] {
-  const stems = stemSet(doc);
+function matched(found: Set<string>, folded: string, stems: Set<string> | Map<string, number>): string[] {
   return [...found].filter((t) => stems.has(stem(t)) || grepScore(new Set([t]), folded)).sort(comparePy);
 }
 
@@ -1987,33 +2043,33 @@ async function passageHits(
 ): Promise<SearchHit[]> {
   const terms = stemSet(queryTokens);
   let stats: CorpusStats | null = null;
-  const found = new Map<string, [string, SearchPassage, string[]]>();
+  const found = new Map<string, [string, SearchPassage, CountedDoc]>();
   const seenTexts = new Set<string>();
   for await (const page of ops.scanNodes(store, ns, L_SOURCE_VERSION)) {
     const versions = new Map(page.filter((v) => quotable(v, asOf)).map((v) => [v.id as string, v]));
-    const docs: string[][] = [];
+    const docs: CountedDoc[] = [];
     for (const [sv, chunks] of await chunkTexts(store, ns, [...versions.keys()])) {
       for (const [section, text, cid] of chunks) {
-        const doc = tokenList(codeWords(`${section}\n${text}`));
+        const doc = passageDoc(section, text);
         const identity = `${section}\n${text}`;
         if (!seenTexts.has(identity)) {
           docs.push(doc);
           seenTexts.add(identity);
         }
         const kept = found.get(text);
-        if ((!kept || comparePy(cid, kept[0]) < 0) && [...stemSet(doc)].some((t) => terms.has(t))) {
+        if ((!kept || comparePy(cid, kept[0]) < 0) && [...terms].some((t) => doc[1].has(t))) {
           const source = versions.get(sv)!.source_id as string;
           found.set(text, [cid, { source_id: source, source_version: sv, section, text }, doc]);
         }
       }
     }
-    stats = corpusStats(queryTokens, docs, stats);
+    stats = countStats(terms, docs, stats);
   }
   if (stats === null) return [];
   const [idf, avgdl] = weights(stats);
   const hits = [...found.values()].map(([id, passage, doc]): SearchHit => {
-    const score = bm25(terms, idf, doc, avgdl);
-    return { kind: "passage", id, score, matched: matched(queryTokens, "", doc), entity: null, passage };
+    const score = bm25Counts(terms, idf, doc, avgdl);
+    return { kind: "passage", id, score, matched: matched(queryTokens, "", doc[1]), entity: null, passage };
   });
   return hits.sort((a, b) => b.score - a.score || comparePy(a.id, b.id)).slice(0, k);
 }
@@ -2069,7 +2125,8 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
       const [scored, ran, found] = await seed(graph, store, ns, query, k, seeds, asOf, valid, keep, true);
       tier = ran;
       for (const [entity, score] of scored) {
-        const hit = matched(found, ...entityDoc(entity));
+        const [folded, doc] = entityDoc(entity);
+        const hit = matched(found, folded, stemSet(doc));
         hits.push({ kind: "entity", id: entity.id, score, matched: hit, entity, passage: null });
       }
     }

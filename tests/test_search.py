@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from helpers import fresh_graph, json_file, kuzu_main, mcp_session, run
 
-from selfgraph import ValidationError, ids
+from selfgraph import ValidationError, ids, retrieval
 
 SIGNATURE = {"signature": "def chargeCard(card)", "path": "billing/cards.py"}
 CODE = [
@@ -217,3 +217,28 @@ def test_corpus_statistics_count_each_section_identity():
         return [h.score for h in run(g.search(query, kinds=["passage"])).hits]
 
     assert score([(same, "a"), (same, "b")]) != score([(same, "a"), (other, "b")])
+
+
+def test_search_and_retrieve_tokenize_each_passage_once(monkeypatch):
+    g = fresh_graph("search")
+    texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."]
+    for i, text in enumerate(texts):
+        run(g.insert.text(text, source_id=f"s{i}"))
+    retrieval._passage_docs.clear()
+    first = run(g.search("charge card", kinds=["passage"]))
+    cached = dict(retrieval._passage_docs)
+    tokenized, collected = [], []
+    real, collect = retrieval._token_list, retrieval._collect_passages
+
+    async def spy(*args):
+        collected.append(await collect(*args))
+        return collected[-1]
+
+    monkeypatch.setattr(retrieval, "_token_list", lambda text: tokenized.append(text) or real(text))
+    monkeypatch.setattr(retrieval, "_collect_passages", spy)
+    assert run(g.search("charge card", kinds=["passage"])) == first
+    assert "Ann charges every card" in run(g.retrieve("Ann charges card")).context
+    assert [list(c) for c in collected] == [[texts[0]]]
+    assert len(cached) == len(texts)
+    assert all(retrieval._passage_docs[key] is doc for key, doc in cached.items())
+    assert not [t for t in tokenized if any(text in t for text in texts)]

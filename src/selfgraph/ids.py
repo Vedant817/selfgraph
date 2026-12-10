@@ -261,6 +261,7 @@ _PUNCT = LazyPattern(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
 _SYMBOL = LazyPattern(f"[{SYMBOL_CLASS}]+")
 _TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
 _NON_IDENT = LazyPattern(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
 _DOTTED = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}])(?:[a-z]\.)+[a-z]\.?$")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -344,7 +345,10 @@ def _word_runs(text: str) -> list[str]:
     @param text (str): the text to split.
     @return (list[str]): the runs, in order; underscore, whitespace, punctuation, and symbols separate them.
     """
-    return [run for run in _NON_IDENT.sub("_", text).split("_") if run]
+    runs: list[str] = []
+    for part in _ASCII_GAP.split(text):
+        runs.extend([part] if part.isascii() else _NON_IDENT.sub("_", part).split("_"))
+    return [run for run in runs if run]
 
 
 def normalize_text(value: str) -> str:
