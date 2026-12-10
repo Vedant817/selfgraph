@@ -1124,14 +1124,24 @@ class KuzuStore(AutoCommitStore):
         await self._drop_edge_keys(ns, {r["sid"] for r in edges.rows})
 
     async def _drop_edge_keys(self, ns: str, sids: set[str]) -> None:
-        """Delete the edge keys of deleted edges.
+        """Delete the edge keys of deleted edges, keeping each one whose source still has an edge with its id.
 
         @param ns (str): namespace.
         @param sids (set[str]): the deleted edge ids.
         @return (None): nothing.
         """
-        if sids:
-            await self._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", {"pks": [_pk(ns, sid) for sid in sorted(sids)]})
+        if not sids:
+            return
+        rows = [{"pk": _pk(ns, sid), "sid": sid} for sid in sorted(sids)]
+        live = await self._run(
+            "UNWIND $rows AS row MATCH (e:E {pk: row.pk}) WITH row, e.src AS src MATCH (a:N {pk: src})-[r:R]->(:N) "
+            "WHERE r.ns = $ns AND r.sid = row.sid RETURN DISTINCT row.pk AS pk",
+            {"rows": rows, "ns": ns},
+        )
+        kept = {r["pk"] for r in live.rows}
+        doomed = [row["pk"] for row in rows if row["pk"] not in kept]
+        if doomed:
+            await self._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", {"pks": doomed})
 
     async def delete_nodes(self, ns: str, label: str, ids: list[str]) -> None:
         if ids:

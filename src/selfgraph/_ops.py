@@ -1993,6 +1993,19 @@ async def _delete_trace_quietly(runner: Any, ns: str, tid: str, found: Collectio
     return existed or bool(found)
 
 
+async def _delete_moved_trace(runner: Any, ns: str, tid: str, found: Collection[str] = ()) -> None:
+    """Delete a decision written again at a new id, its node before its steps, so a cut never leaves it fewer steps.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param tid (str): the old trace id.
+    @param found (Collection[str]): ids of its steps a lookup returned, deleted even when the node is already gone.
+    @return (None): nothing.
+    """
+    steps = await runner.child_nodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP)
+    await _delete_trace_quietly(runner, ns, tid, {*found, *(s["id"] for s in steps)})
+
+
 async def _reads(runner: Any, *reads: Callable[[], Awaitable[Any]]) -> list[Any]:
     """Run independent reads in bounded groups, waiting for the whole group before raising a failure.
 
@@ -2101,6 +2114,8 @@ async def _traces_touching_entities(runner: Any, ns: str, eids: list[str]) -> di
                     found.setdefault(node["id"], set())
                 else:
                     found.setdefault(_ids.trace_of_step(node["id"]), set()).add(node["id"])
+    for edge in await _edges_into(runner, ns, L_STEP, L_ENTITY, "to_in", eids):
+        found.setdefault(_ids.trace_of_step(edge["from_id"]), set()).add(edge["from_id"])
     return found
 
 
@@ -5773,6 +5788,8 @@ async def _step_links_intact(runner: Any, ns: str, trace: DecisionTrace) -> bool
 async def _write_steps(runner: Any, ns: str, tid: str, steps: list[DecisionStep]) -> None:
     """Write the steps of a decision trace, the new step nodes before the stale ones are deleted.
 
+    A linked step keeps its stored ends until its links are rewritten, so a cut-off write still names the old ends.
+
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param tid (str): trace id.
@@ -5781,25 +5798,22 @@ async def _write_steps(runner: Any, ns: str, tid: str, steps: list[DecisionStep]
     """
     keyed = [(_ids.step_id(tid, step.order), step) for step in steps]
     sids = [sid for sid, _ in keyed]
-    await runner.upsert_nodes(
-        ns,
-        L_STEP,
-        [
-            (
-                sid,
-                {
-                    "id": sid,
-                    "ns": ns,
-                    "relation_id": step.relation_id,
-                    "order": step.order,
-                    "from_entity": step.from_entity,
-                    "to_entity": step.to_entity,
-                },
-            )
-            for sid, step in keyed
-        ],
-    )
+    rows = [
+        (
+            sid,
+            {
+                "id": sid,
+                "ns": ns,
+                "relation_id": step.relation_id,
+                "order": step.order,
+                "from_entity": step.from_entity,
+                "to_entity": step.to_entity,
+            },
+        )
+        for sid, step in keyed
+    ]
     linked = {s["id"] for s in await runner.child_nodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP)}
+    await runner.upsert_nodes(ns, L_STEP, [row for row in rows if row[0] not in linked])
     await runner.create_edges(
         ns,
         L_TRACE,
@@ -5819,6 +5833,7 @@ async def _write_steps(runner: Any, ns: str, tid: str, steps: list[DecisionStep]
     await runner.create_edges(
         ns, L_STEP, L_ENTITY, [(kind, sid, end, {"ns": ns}) for sid in stale for kind, end in wanted[sid]]
     )
+    await runner.upsert_nodes(ns, L_STEP, [row for row in rows if row[0] in linked])
 
 
 async def upsert_trace(
@@ -5887,7 +5902,7 @@ async def upsert_trace(
         and existing.outcome_entity == outcome_entity
         and list(existing.alternative_entities) == alternative_entities
         and to_iso(existing.event_time) == to_iso(event_time)
-        and [s.relation_id for s in existing.steps] == [s.relation_id for s in steps]
+        and existing.steps == steps
         and await _trace_links_intact(runner, ns, existing)
     ):
         return existing
@@ -5907,20 +5922,19 @@ async def upsert_trace(
         updated_at=updated_at or created_at,
     )
     await _precheck_nodes(runner, ns, L_TRACE, [(tid, props)])
-    keep_steps = (
-        existing is not None
-        and [s.relation_id for s in existing.steps] == [s.relation_id for s in steps]
-        and await _step_links_intact(runner, ns, existing)
-    )
-    if existing is not None:
+    keep_steps = existing is not None and existing.steps == steps and await _step_links_intact(runner, ns, existing)
+    if existing is None:
+        await runner.upsert_node(ns, L_TRACE, tid, props)
+    else:
         for rtype in (R_MADE_DECISION, R_RESULTED_IN, R_CONSIDERED):
             await runner.delete_edges_touching_by_type(ns, L_TRACE, tid, rtype)
-    await runner.upsert_node(ns, L_TRACE, tid, props)
     if actor_entity is not None:
         await runner.create_edges(ns, L_ENTITY, L_TRACE, [(R_MADE_DECISION, actor_entity, tid, {"ns": ns})])
     outcome = [] if outcome_entity is None else [(R_RESULTED_IN, tid, outcome_entity, {"ns": ns})]
     considered = [(R_CONSIDERED, tid, alt, {"ns": ns}) for alt in alternative_entities]
     await runner.create_edges(ns, L_TRACE, L_ENTITY, [*outcome, *considered])
+    if existing is not None:
+        await runner.upsert_node(ns, L_TRACE, tid, props)
     if not keep_steps:
         await _write_steps(runner, ns, tid, steps)
     return decode_trace(props, steps)

@@ -1869,6 +1869,25 @@ export async function deleteTraceQuietly(
 }
 
 /**
+ * Delete a decision written again at a new id, its node before its steps, so a cut never leaves it fewer steps.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param tid (string): the old trace id.
+ * @param found (ReadonlySet<string>): ids of its steps a lookup returned, deleted even when the node is already gone.
+ * @return (Promise<void>): nothing.
+ */
+export async function deleteMovedTrace(
+  runner: Runner,
+  ns: string,
+  tid: string,
+  found: ReadonlySet<string> = new Set(),
+): Promise<void> {
+  const steps = await runner.childNodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP);
+  await deleteTraceQuietly(runner, ns, tid, new Set([...found, ...steps.map(idOf)]));
+}
+
+/**
  * Delete decision traces in id order, each with the ids of its steps a lookup found, and their evidence.
  *
  * @param runner (Runner): the graph runner.
@@ -1938,6 +1957,10 @@ export async function tracesTouchingEntities(
         found.set(tid, steps);
       }
     }
+  }
+  for (const edge of await edgesAt(runner, ns, { from_label: L_STEP, to_label: L_ENTITY }, "to_in", eids)) {
+    const tid = ids.traceOfStep(edge.from_id);
+    found.set(tid, (found.get(tid) ?? new Set<string>()).add(edge.from_id));
   }
   return found;
 }
@@ -5964,6 +5987,16 @@ export async function decodeTraces(runner: Runner, ns: string, rows: readonly Pr
 }
 
 /**
+ * The relation and ends one decision step names, to compare a stored step with a resolved one.
+ *
+ * @param s (DecisionStep): the step.
+ * @return (string[]): its relation id and end ids.
+ */
+function stepEnds(s: DecisionStep): string[] {
+  return [s.relation_id, s.from_entity, s.to_entity];
+}
+
+/**
  * Resolve decision step relation ids to their latest versions, so a step can name a retired relation.
  *
  * @param runner (Runner): the graph runner.
@@ -6009,6 +6042,8 @@ async function writeTraceStructure(
 /**
  * Write the steps of a decision trace, the new step nodes before the stale ones are deleted.
  *
+ * A linked step keeps its stored ends until its links are rewritten, so a cut-off write still names the old ends.
+ *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param tid (string): the trace id.
@@ -6018,24 +6053,25 @@ async function writeTraceStructure(
 async function writeSteps(runner: Runner, ns: string, tid: string, steps: DecisionStep[]): Promise<void> {
   const keyed = steps.map((step) => [ids.stepId(tid, step.order), step] as const);
   const sids = keyed.map(([sid]) => sid);
+  const rows = keyed.map(
+    ([sid, step]): NodeRow => [
+      sid,
+      {
+        id: sid,
+        ns,
+        relation_id: step.relation_id,
+        order: step.order,
+        from_entity: step.from_entity,
+        to_entity: step.to_entity,
+      },
+    ],
+  );
+  const linked = new Set((await runner.childNodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP)).map(idOf));
   await runner.upsertNodes(
     ns,
     L_STEP,
-    keyed.map(
-      ([sid, step]): NodeRow => [
-        sid,
-        {
-          id: sid,
-          ns,
-          relation_id: step.relation_id,
-          order: step.order,
-          from_entity: step.from_entity,
-          to_entity: step.to_entity,
-        },
-      ],
-    ),
+    rows.filter(([sid]) => !linked.has(sid)),
   );
-  const linked = new Set((await runner.childNodes(ns, L_TRACE, tid, R_HAS_STEP, L_STEP)).map(idOf));
   await runner.createEdges(
     ns,
     L_TRACE,
@@ -6066,6 +6102,11 @@ async function writeSteps(runner: Runner, ns: string, tid: string, steps: Decisi
         [R_FROM, sid, step.from_entity, { ns }],
         [R_TO, sid, step.to_entity, { ns }],
       ]),
+  );
+  await runner.upsertNodes(
+    ns,
+    L_STEP,
+    rows.filter(([sid]) => linked.has(sid)),
   );
 }
 
@@ -6171,10 +6212,7 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
     existing.outcome_entity === args.outcome_entity &&
     deepEqual(existing.alternative_entities, alternatives) &&
     toIso(existing.event_time) === toIso(args.event_time) &&
-    deepEqual(
-      existing.steps.map((s) => s.relation_id),
-      steps.map((s) => s.relation_id),
-    ) &&
+    deepEqual(existing.steps.map(stepEnds), steps.map(stepEnds)) &&
     (await traceLinksIntact(runner, ns, existing))
   ) {
     return existing;
@@ -6196,19 +6234,17 @@ export async function upsertTrace(runner: Runner, ns: string, given: UpsertTrace
   precheckNodes(runner, ns, L_TRACE, [[tid, props]]);
   const keepSteps =
     existing !== null &&
-    deepEqual(
-      existing.steps.map((s) => s.relation_id),
-      steps.map((s) => s.relation_id),
-    ) &&
+    deepEqual(existing.steps.map(stepEnds), steps.map(stepEnds)) &&
     (await stepLinksIntact(runner, ns, existing));
-  if (existing !== null) await clearTraceStructure(runner, ns, tid);
-  await runner.upsertNode(ns, L_TRACE, tid, props);
+  if (existing === null) await runner.upsertNode(ns, L_TRACE, tid, props);
+  else await clearTraceStructure(runner, ns, tid);
   await writeTraceStructure(runner, ns, {
     tid,
     actor_entity: args.actor_entity,
     outcome_entity: args.outcome_entity,
     alternative_entities: alternatives,
   });
+  if (existing !== null) await runner.upsertNode(ns, L_TRACE, tid, props);
   if (!keepSteps) await writeSteps(runner, ns, tid, steps);
   return decodeTrace(props, steps);
 }
