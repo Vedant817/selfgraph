@@ -144,3 +144,17 @@ it("continues MCP numbering across retrieves and resets it on a namespace switch
   });
   expect("field" in (failed.result as object)).toBe(false);
 });
+
+it("never gives concurrent MCP retrieves in one session the same number", async () => {
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri: tempKuzu("sg-cite-race-"), namespace: uniqueNs("cite") });
+  type Evidence = { evidence: Array<{ n: number; text: string }> };
+  await callTool("insert_facts", { facts: FACTS });
+  const [first, second] = (
+    await Promise.all(["Ann", "Acme"].map((query) => callTool("retrieve", { query, numbered: true })))
+  ).map((r) => (r.result as Evidence).evidence);
+  const numbers = [...first!, ...second!].map((r) => r.n).sort((a, b) => a - b);
+  expect(numbers).toEqual(numbers.map((_, i) => i + 1));
+  const [a, b] = [first!, second!].map((held) => held.find((r) => r.text.includes("CEO_OF"))!.n);
+  const checked = await callTool("check_citations", { answer: `Ann leads Acme [${a}]. Ann runs Acme [${b}].` });
+  expect(checked).toMatchObject({ result: { ok: true } });
+});

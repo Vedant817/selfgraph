@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hmac
 import inspect
@@ -77,10 +78,19 @@ __all__ = ["configure", "close", "build_server", "run_stdio", "run_http", "TOOLS
 _settings: GraphSettings | None = None
 _graph: SelfGraph | None = None
 _opening: asyncio.Future[SelfGraph] | None = None
-_evidence: list[ContextEvidence] = []
+
+
+class _Evidence(list[ContextEvidence]):
+    def __init__(self) -> None:
+        """A session's numbered evidence, with the lock that keeps its numbered retrieves one at a time."""
+        super().__init__()
+        self.lock = asyncio.Lock()
+
+
+_evidence = _Evidence()
 _session_hints: ContextVar[set[str]] = ContextVar("selfgraph_session_hints")
-_session_evidence: ContextVar[list[ContextEvidence]] = ContextVar("selfgraph_session_evidence")
-_client_evidence: WeakKeyDictionary[Any, list[ContextEvidence]] = WeakKeyDictionary()
+_session_evidence: ContextVar[_Evidence] = ContextVar("selfgraph_session_evidence")
+_client_evidence: WeakKeyDictionary[Any, _Evidence] = WeakKeyDictionary()
 _client_graphs: WeakKeyDictionary[Any, list[SelfGraph | None]] = WeakKeyDictionary()
 _session_graph: ContextVar[list[SelfGraph | None] | None] = ContextVar("selfgraph_session_graph", default=None)
 
@@ -274,9 +284,9 @@ async def configure(settings: GraphSettings | None = None) -> None:
     @param settings (GraphSettings | None): the backend settings, or None to read the environment.
     @return (None): nothing.
     """
-    global _settings
+    global _settings, _evidence
     _settings = settings or settings_from_env()
-    _evidence.clear()
+    _evidence = _Evidence()
     _client_evidence.clear()
     _client_graphs.clear()
     await close()
@@ -1256,23 +1266,25 @@ async def retrieve(
     include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens),
     each seed's entity, and context_records."""
     g = await _graph_handle()
-    result = await g.retrieve(
-        query,
-        entity_ids=entity_ids,
-        strategy=strategy,
-        depth=depth,
-        k=k,
-        max_nodes=max_nodes,
-        budget_tokens=budget_tokens,
-        as_of=as_of,
-        known_at=known_at,
-        seeds=seeds,
-        skip_hubs=skip_hubs,
-        numbered=len(_session_evidence.get(_evidence)) + 1 if numbered else False,
-        rerank=rerank,
-        context_format=context_format,
-    )
-    _session_evidence.get(_evidence).extend(result.evidence or ())
+    held = _session_evidence.get(_evidence)
+    async with held.lock if numbered else contextlib.nullcontext():
+        result = await g.retrieve(
+            query,
+            entity_ids=entity_ids,
+            strategy=strategy,
+            depth=depth,
+            k=k,
+            max_nodes=max_nodes,
+            budget_tokens=budget_tokens,
+            as_of=as_of,
+            known_at=known_at,
+            seeds=seeds,
+            skip_hubs=skip_hubs,
+            numbered=len(held) + 1 if numbered else False,
+            rerank=rerank,
+            context_format=context_format,
+        )
+        held.extend(result.evidence or ())
     data = to_jsonable(result)
     if not include_subgraph:
         del data["subgraph"], data["context_records"]
@@ -1822,7 +1834,7 @@ def _check_tool_name(server: Any, hinted: set[str], refuse: Callable[[str], Vali
         client = getattr(session, "_connection", session)
         scope = _session_hints.set(hinted if client is None else sessions.setdefault(client, set()))
         selected = _session_graph.set(None if client is None else _client_graphs.setdefault(client, [None]))
-        held = _session_evidence.set(_evidence if client is None else _client_evidence.setdefault(client, []))
+        held = _session_evidence.set(_evidence if client is None else _client_evidence.setdefault(client, _Evidence()))
         try:
             if server._tool_manager.get_tool(name) is None:
                 return _error_result(refuse(name), name, hinted)

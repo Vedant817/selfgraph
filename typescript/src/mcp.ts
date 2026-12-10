@@ -1142,22 +1142,27 @@ export const TOOLS: Tool[] = [
       include_subgraph: z.boolean().default(false),
     },
     run: async (g, a) => {
-      const result = await g.retrieve(a.query ?? null, {
-        entity_ids: a.entity_ids,
-        skip_hubs: a.skip_hubs,
-        strategy: a.strategy,
-        depth: a.depth,
-        k: a.k,
-        max_nodes: a.max_nodes,
-        budget_tokens: a.budget_tokens,
-        as_of: a.as_of,
-        known_at: a.known_at,
-        seeds: a.seeds,
-        numbered: a.numbered ? heldEvidence().length + 1 : false,
-        rerank: a.rerank,
-        context_format: a.context_format,
-      });
-      heldEvidence().push(...(result.evidence ?? []));
+      const held = heldEvidence();
+      const fetch = async () => {
+        const result = await g.retrieve(a.query ?? null, {
+          entity_ids: a.entity_ids,
+          skip_hubs: a.skip_hubs,
+          strategy: a.strategy,
+          depth: a.depth,
+          k: a.k,
+          max_nodes: a.max_nodes,
+          budget_tokens: a.budget_tokens,
+          as_of: a.as_of,
+          known_at: a.known_at,
+          seeds: a.seeds,
+          numbered: a.numbered ? held.length + 1 : false,
+          rerank: a.rerank,
+          context_format: a.context_format,
+        });
+        held.push(...(result.evidence ?? []));
+        return result;
+      };
+      const result = await (a.numbered ? inEvidenceTurn(held, fetch) : fetch());
       if (a.include_subgraph) return result;
       const { subgraph: _subgraph, context_records: _records, ...rest } = result;
       return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })) };
@@ -1406,6 +1411,23 @@ const graphScope = new AsyncLocalStorage<{ graph: SelfGraph | null }>();
  */
 function heldEvidence(): ContextEvidence[] {
   return evidenceScope.getStore() ?? sessionEvidence;
+}
+const evidenceTurns = new WeakMap<ContextEvidence[], Promise<unknown>>();
+
+/**
+ * Run a numbered retrieve after the session's earlier ones settle, so concurrent calls never share a number.
+ *
+ * @param held (ContextEvidence[]): the session's evidence.
+ * @param run (() => Promise<T>): the retrieve that numbers from held and appends to it.
+ * @return (Promise<T>): the retrieve's result.
+ */
+function inEvidenceTurn<T>(held: ContextEvidence[], run: () => Promise<T>): Promise<T> {
+  const turn = (evidenceTurns.get(held) ?? Promise.resolve()).then(run, run);
+  evidenceTurns.set(
+    held,
+    turn.catch(() => undefined),
+  );
+  return turn;
 }
 const graph = new Lazy(async () => {
   if (settings === null) settings = settingsFromEnv();

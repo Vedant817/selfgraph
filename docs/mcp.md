@@ -413,7 +413,9 @@ is given.
 `retrieve` with `numbered: true` numbers the context records and lists them in
 `evidence` ([citing the context](retrieval.md#citing-the-context)). Within one
 server session the numbers continue: a second numbered `retrieve` starts after the
-last number the first returned, so every number names one record.
+last number the first returned, so every number names one record. Numbered
+`retrieve` calls a client sends in parallel run one at a time, so they still
+get distinct numbers.
 `check_citations` checks an answer against all the evidence numbered
 `retrieve` calls returned in the session. Each client session, over stdio or
 [HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
