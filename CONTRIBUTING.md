@@ -49,9 +49,12 @@ Most review rounds are spent on mechanical misses. Catch them yourself first.
 
 1. Run the precheck: `python scripts/precheck.py --base origin/main` (or `make precheck`).
    It is stdlib only and runs on embedded Kuzu. It flags tests that already pass on
-   main, banned comments, em dashes, BOMs, a half-updated conformance pair, a PR over
-   1,000 changed lines, and a branch that no longer merges. The CI job
-   `review-precheck` runs the same script.
+   main, banned comments, em dashes, BOMs, a bare `SelfGraphError` with no code or a
+   `code=` that `ErrorCode` lacks, a new core dependency in `pyproject.toml` or
+   `typescript/package.json`, a half-updated conformance pair, a PR over 1,000
+   changed lines, and a branch that no longer merges. A maintainer can allow a new
+   core dependency with the `deps-ok` label. The CI job `review-precheck` runs the
+   same script.
 2. Run the probes for the area you changed: `make probes`, or one at a time under
    `scripts/probes/`. Each runs on Kuzu with no network. Use `parity_table.py` for a
    Python or TypeScript change, `plan_apply.py` for maintenance or the contradiction
