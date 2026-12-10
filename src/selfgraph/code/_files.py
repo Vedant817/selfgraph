@@ -15,7 +15,16 @@ from ._ignore import Rule, ignored, parse_rules
 from ._languages import DATA, language_for
 from ._model import SourceFile
 
-__all__ = ["MAX_ROOTS", "SKIPPED_NAMES", "IGNORE_FILES", "Walk", "check_roots", "check_limits", "walk"]
+__all__ = [
+    "MAX_ROOTS",
+    "SKIPPED_NAMES",
+    "IGNORE_FILES",
+    "Walk",
+    "check_roots",
+    "check_limits",
+    "ignore_rules",
+    "walk",
+]
 
 MAX_ROOTS = 8
 SKIPPED_NAMES = frozenset(
@@ -137,6 +146,29 @@ def _read(path: str, limit: int) -> bytes | None:
         os.close(fd)
 
 
+def ignore_rules(directory: str, rel: str, names: Collection[str]) -> tuple[list[Rule], list[str]]:
+    """Read the .gitignore and .selfgraphignore files a directory holds into rules, naming each one that cannot be read.
+
+    @param directory (str): the directory path.
+    @param rel (str): the directory's path relative to the root, "" for the root.
+    @param names (Collection[str]): the names in the directory.
+    @return (tuple[list[Rule], list[str]]): the rules in file order, and the ignore files that could not be read.
+    """
+    rules: list[Rule] = []
+    failed: list[str] = []
+    for name in IGNORE_FILES:
+        if name not in names:
+            continue
+        try:
+            data = _read(os.path.join(directory, name), _IGNORE_FILE_BYTES)
+            if data is None:
+                raise OSError("too large")
+            rules += parse_rules(data.decode("utf-8", "replace"), rel)
+        except OSError:
+            failed.append(name)
+    return rules, failed
+
+
 def _skip(out: Walk, path: str, reason: str, message: str) -> None:
     """Record a file that is not indexed.
 
@@ -187,24 +219,16 @@ def walk(
                 CodeNotice(path=prefix + rel, code="unreadable_directory", message="the directory cannot be read")
             )
             return
-        local = list(rules)
-        for name in IGNORE_FILES:
-            if name not in names:
-                continue
-            path = os.path.join(directory, name)
-            try:
-                data = _read(path, _IGNORE_FILE_BYTES)
-                if data is None:
-                    raise OSError("too large")
-                local[len(local) - len(extra) :] = [*parse_rules(data.decode("utf-8", "replace"), rel), *extra]
-            except OSError:
-                out.notices.append(
-                    CodeNotice(
-                        path=prefix + (rel + "/" if rel else "") + name,
-                        code="unreadable_ignore_file",
-                        message="the ignore file cannot be read; its rules are not applied",
-                    )
+        found, failed = ignore_rules(directory, rel, names)
+        local = [*rules[: len(rules) - len(extra)], *found, *extra]
+        for name in failed:
+            out.notices.append(
+                CodeNotice(
+                    path=prefix + (rel + "/" if rel else "") + name,
+                    code="unreadable_ignore_file",
+                    message="the ignore file cannot be read; its rules are not applied",
                 )
+            )
         for name in names:
             out.entries += 1
             if out.entries > limits.entries:

@@ -13,6 +13,8 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
+import { ignoreRules } from "./code/files.js";
+import { ignored, type Rule } from "./code/ignore.js";
 import { checkedSource, remoteName } from "./code/remote.js";
 import {
   ExtractionError,
@@ -288,33 +290,49 @@ export interface FolderScan {
   found: Map<string, string>;
   kept: Set<string>;
   failed: string[];
-  unreadable: string[];
+  unreadable: Array<[string, string]>;
 }
 
 /**
- * Find the files under a folder whose relative path matches a glob, skipping hidden and unreadable directories.
+ * Find the files under a folder whose relative path matches a glob, skipping hidden, ignored, and unreadable ones.
  *
  * @param folder (string): the folder.
  * @param globs (Glob[]): the compiled globs.
- * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk; each matched entry that could not be read; and each directory that could not be read.
+ * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk outside the .gitignore and .selfgraphignore rules; each matched entry that could not be read; and each directory skipped because it or an ignore file in it could not be read, with the reason.
  */
 export function scanFolder(folder: string, globs: Glob[]): FolderScan {
   const scan: FolderScan = { found: new Map(), kept: new Set(), failed: [], unreadable: [] };
-  const pending: Array<[string, string]> = [[folder, ""]];
+  const pending: Array<[string, string, Rule[]]> = [[folder, "", []]];
   while (pending.length) {
-    const [directory, prefix] = pending.pop()!;
+    const [directory, prefix, outer] = pending.pop()!;
     let entries: Dirent[];
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
-      scan.unreadable.push(prefix || "./");
+      scan.unreadable.push([prefix || "./", "it cannot be read"]);
       continue;
     }
+    const [found, failed] = ignoreRules(
+      directory,
+      prefix.replace(/\/$/, ""),
+      entries.map((entry) => entry.name),
+    );
+    if (failed.length) {
+      scan.unreadable.push(
+        ...failed.map((name): [string, string] => [
+          prefix || "./",
+          `its ${name} is a link, over 64 KiB, or cannot be read`,
+        ]),
+      );
+      continue;
+    }
+    const rules = [...outer, ...found];
     for (const entry of entries) {
       const path = prefix + entry.name;
       const full = join(directory, entry.name);
+      if (ignored(rules, path, entry.isDirectory())) continue;
       if (entry.isDirectory()) {
-        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`]);
+        if (!entry.name.startsWith(".")) pending.push([full, `${path}/`, rules]);
         continue;
       }
       let stamp: string | null = null;
@@ -405,8 +423,8 @@ export async function syncFiles(
   }
   const skipped: InsertWarning[] = [
     ...[...scan.unreadable]
-      .sort(comparePy)
-      .map((path) => insertWarning("source_skipped", `${path} was skipped: it cannot be read`)),
+      .sort(([a, x], [b, y]) => comparePy(a, b) || comparePy(x, y))
+      .map(([path, reason]) => insertWarning("source_skipped", `${path} was skipped: ${reason}`)),
     ...[...scan.failed].sort(comparePy).map((path) => ({
       ...insertWarning("source_skipped", `${path} was skipped: it cannot be read`),
       source_id: path,

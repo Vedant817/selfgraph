@@ -90,3 +90,21 @@ def test_mcp_sync_folder_keeps_every_failed_source_warning(tmp_path):
     assert [s["source_id"] for s in out["sources"] if s["status"] == "failed"] == ["y.md", "z.md"]
     assert [w["source_id"] for w in out["warnings"] if w["code"] == "source_failed"] == ["y.md", "z.md"]
     assert (out["counts"], len(out["warnings"]), out["truncated"]) == ({"warnings": 57}, 50, True)
+
+
+def test_mcp_sync_folder_skips_what_gitignore_and_selfgraphignore_exclude(tmp_path, monkeypatch):
+    for sub in ("private", "drafts", "linked"):
+        (tmp_path / sub).mkdir()
+    (tmp_path / ".gitignore").write_text("private/\n*.local.md\n", encoding="utf-8")
+    (tmp_path / "drafts" / ".selfgraphignore").write_text("*.md\n!keep.md\n", encoding="utf-8")
+    (tmp_path / "rules").write_text("*.md\n", encoding="utf-8")
+    os.symlink(tmp_path / "rules", tmp_path / "linked" / ".gitignore")
+    for name in ("meeting.md", "private/a.txt", "config.local.md", "drafts/plan.md", "drafts/keep.md", "linked/a.md"):
+        (tmp_path / name).write_text("Alice met Bob at Acme.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    with mcp_session(prefix="mcp-sync-ignore") as srv:
+        out = run(srv.sync_folder("."))
+    assert [s["source_id"] for s in out["sources"]] == ["drafts/keep.md", "meeting.md"]
+    assert (
+        out["warnings"][0]["message"] == "linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read"
+    )

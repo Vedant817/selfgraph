@@ -262,6 +262,12 @@ its path relative to `DIR` with forward slashes, such as `meetings/jan.md`.
 
 - Hidden directories, whose names start with `.`, are skipped. A link to a file
   is followed, a link to a directory is not.
+- Files and directories that a `.gitignore` or `.selfgraphignore` file in `DIR`
+  or below it excludes are skipped, as in [`code index`](code.md), so a
+  gitignored `private/` or `*.local.md` is never read or sent to the LLM. With
+  `--remove-missing` their earlier sources are retired. An ignore file that
+  cannot be read, such as a link or one over 64 KiB, skips its whole directory
+  with a `source_skipped` warning.
 - Files are read as UTF-8 text; other formats are not parsed. A file that is not
   valid UTF-8, holds a NUL character, or cannot be read is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning, and its source is left

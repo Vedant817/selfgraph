@@ -1,5 +1,5 @@
-import { constants, type Stats } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { closeSync, constants, fstatSync, openSync, readSync, type Stats } from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import { maskUri, ValidationError } from "../errors.js";
 import { comparePy, isPlainObject, pyRepr } from "../internal/py.js";
@@ -117,25 +117,50 @@ export function limitsOf(value: unknown): CodeLimits {
  *
  * @param path (string): the file path.
  * @param limit (number): the most bytes to read.
- * @return (Promise<Uint8Array | null>): the content, or null when the file holds more than limit bytes.
+ * @return (Uint8Array | null): the content, or null when the file holds more than limit bytes.
  */
-async function readBounded(path: string, limit: number): Promise<Uint8Array | null> {
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+function readBounded(path: string, limit: number): Uint8Array | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const info = await handle.stat();
+    const info = fstatSync(fd);
     if (!info.isFile()) throw new Error("not a regular file");
     if (info.size > limit) return null;
     const buffer = Buffer.alloc(limit + 1);
     let size = 0;
     while (size <= limit) {
-      const { bytesRead } = await handle.read(buffer, size, limit + 1 - size, size);
+      const bytesRead = readSync(fd, buffer, size, limit + 1 - size, null);
       if (!bytesRead) break;
       size += bytesRead;
     }
     return size > limit ? null : buffer.subarray(0, size);
   } finally {
-    await handle.close();
+    closeSync(fd);
   }
+}
+
+/**
+ * Read the .gitignore and .selfgraphignore files a directory holds into rules, naming each one that cannot be read.
+ *
+ * @param directory (string): the directory path.
+ * @param rel (string): the directory's path relative to the root, "" for the root.
+ * @param names (Iterable<string>): the names in the directory.
+ * @return ([Rule[], string[]]): the rules in file order, and the ignore files that could not be read.
+ */
+export function ignoreRules(directory: string, rel: string, names: Iterable<string>): [Rule[], string[]] {
+  const present = new Set(names);
+  const rules: Rule[] = [];
+  const failed: string[] = [];
+  for (const name of IGNORE_FILES) {
+    if (!present.has(name)) continue;
+    try {
+      const data = readBounded(join(directory, name), IGNORE_FILE_BYTES);
+      if (data === null) throw new Error("too large");
+      rules.push(...parseRules(LENIENT.decode(data), rel));
+    } catch {
+      failed.push(name);
+    }
+  }
+  return [rules, failed];
 }
 
 export interface WalkOptions {
@@ -168,17 +193,11 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       notice(prefix + rel, "unreadable_directory", "the directory cannot be read");
       return;
     }
-    const local = [...rules];
-    for (const name of IGNORE_FILES) {
-      if (!names.includes(name)) continue;
-      try {
-        const data = await readBounded(join(directory, name), IGNORE_FILE_BYTES);
-        if (data === null) throw new Error("too large");
-        local.splice(local.length - extra.length, extra.length, ...parseRules(LENIENT.decode(data), rel), ...extra);
-      } catch {
-        const path = prefix + (rel ? `${rel}/` : "") + name;
-        notice(path, "unreadable_ignore_file", "the ignore file cannot be read; its rules are not applied");
-      }
+    const [found, failed] = ignoreRules(directory, rel, names);
+    const local = [...rules.slice(0, rules.length - extra.length), ...found, ...extra];
+    for (const name of failed) {
+      const path = prefix + (rel ? `${rel}/` : "") + name;
+      notice(path, "unreadable_ignore_file", "the ignore file cannot be read; its rules are not applied");
     }
     for (const name of names) {
       out.entries++;
@@ -249,7 +268,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       }
       let data: Uint8Array | null;
       try {
-        data = await readBounded(path, limits.file_bytes);
+        data = readBounded(path, limits.file_bytes);
       } catch {
         skip(sourceId, "unreadable", "the file cannot be read");
         continue;

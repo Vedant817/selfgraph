@@ -128,3 +128,33 @@ it("syncs a folder inside the MCP server's working directory", async () => {
     cwd.mockRestore();
   }
 });
+
+it("skips what .gitignore and .selfgraphignore exclude", async () => {
+  const root = join(dir, "ignored");
+  for (const sub of ["private", "drafts", "linked"]) mkdirSync(join(root, sub), { recursive: true });
+  writeFileSync(join(root, ".gitignore"), "private/\n*.local.md\n");
+  writeFileSync(join(root, "drafts", ".selfgraphignore"), "*.md\n!keep.md\n");
+  writeFileSync(join(root, "rules"), "*.md\n");
+  symlinkSync(join(root, "rules"), join(root, "linked", ".gitignore"));
+  for (const name of [
+    "meeting.md",
+    "private/a.txt",
+    "config.local.md",
+    "drafts/plan.md",
+    "drafts/keep.md",
+    "linked/a.md",
+  ]) {
+    writeFileSync(join(root, name), "Alice met Bob at Acme.");
+  }
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: uniqueNs("mcp_sync_ignore") });
+  const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+  try {
+    const out = (await callTool("sync_folder", { directory: "." })).result as Synced;
+    expect(out.sources.map((s) => s.source_id)).toEqual(["drafts/keep.md", "meeting.md"]);
+    expect(out.warnings[0]!.message).toBe(
+      "linked/ was skipped: its .gitignore is a link, over 64 KiB, or cannot be read",
+    );
+  } finally {
+    cwd.mockRestore();
+  }
+});
