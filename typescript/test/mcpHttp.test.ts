@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ValidationError } from "../src/errors.js";
 import { DEFAULT_SETTINGS } from "../src/index.js";
-import { httpOptions, runHttp } from "../src/mcp.js";
+import { type HttpOptions, httpOptions, httpRefusal, runHttp } from "../src/mcp.js";
 import { CLI, tempKuzu } from "./helpers.js";
 
 const FACTS = {
@@ -281,6 +281,46 @@ describe("MCP over HTTP", () => {
       port: 8765,
       token: "x".repeat(16),
     });
+  });
+
+  it.each(["fake-token-0123456789\r", "fake-token-0123456789 ", "\tfake-token-0123456789", "fake\x7ftoken"])(
+    "refuses a token no client can send: %j",
+    (token) => {
+      vi.stubEnv("SELFGRAPH_MCP_TOKEN", "");
+      const refused = (options: HttpOptions) => {
+        try {
+          return httpOptions(options);
+        } catch (exc) {
+          return exc;
+        }
+      };
+      const error = refused({ host: "127.0.0.1", token });
+      expect(error).toBeInstanceOf(ValidationError);
+      expect(error).toMatchObject({
+        code: "invalid_setting",
+        field: "token",
+        message:
+          "the token has leading or trailing whitespace or a control character, which no HTTP client can send; " +
+          "remove it, such as a \\r left by a file saved with Windows line endings",
+      });
+      vi.stubEnv("SELFGRAPH_MCP_TOKEN", token);
+      expect(refused({ host: "127.0.0.1" })).toBeInstanceOf(ValidationError);
+      expect(httpOptions({ host: "127.0.0.1", token: "fake token" })).toEqual({
+        host: "127.0.0.1",
+        port: 8765,
+        token: "fake token",
+      });
+    },
+  );
+
+  it("takes the bearer scheme in any case", () => {
+    for (const sent of ["Bearer fake-token", "bearer fake-token", "BEARER fake-token"])
+      expect(httpRefusal({ authorization: sent }, false, "fake-token")).toBeNull();
+    for (const sent of ["Bearer other", "Basic fake-token", "bearerfake-token", "Bearer  fake-token"])
+      expect(httpRefusal({ authorization: sent }, false, "fake-token")).toEqual([
+        401,
+        "a valid bearer token is required",
+      ]);
   });
 
   it.each(["SIGINT", "SIGTERM"] as const)("keeps the CLI server up until %s, then closes it", async (signal) => {

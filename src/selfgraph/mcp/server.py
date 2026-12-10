@@ -32,7 +32,7 @@ from ..citations import check_citations as _check_citations
 from ..client import SelfGraph
 from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
 from ..extraction.chunking import Chunking
-from ..ids import MAX_SAFE_INTEGER, _require_namespace, type_name
+from ..ids import MAX_SAFE_INTEGER, _has_control, _require_namespace, type_name
 from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
@@ -1993,6 +1993,13 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
         raise ValidationError(
             f"port must be an integer from 1 to 65535, got {port!r}", code="invalid_setting", field="port"
         )
+    if token is not None and (token != token.strip() or _has_control(token)):
+        raise ValidationError(
+            "the token has leading or trailing whitespace or a control character, which no HTTP client can send; "
+            "remove it, such as a \\r left by a file saved with Windows line endings",
+            code="invalid_setting",
+            field="token",
+        )
     if token is None and not _is_loopback(host):
         raise ValidationError(
             f"host {host!r} is not a loopback address, so the server needs a token; pass --token "
@@ -2022,7 +2029,7 @@ def _http_refusal(headers: dict[str, str], loopback: bool, token: str | None) ->
         return 403, "the Host header must name a loopback address"
     if loopback and "origin" in headers and not _is_loopback(urlsplit(headers["origin"]).hostname):
         return 403, "the Origin header must name a loopback address"
-    sent = headers.get("authorization", "").encode("latin-1")
+    sent = re.sub(r"^bearer ", "Bearer ", headers.get("authorization", ""), flags=re.IGNORECASE).encode("latin-1")
     if token is not None and not hmac.compare_digest(sent, f"Bearer {token}".encode()):
         return 401, "a valid bearer token is required"
     return None

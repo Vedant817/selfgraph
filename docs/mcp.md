@@ -193,8 +193,12 @@ The command serves until it gets SIGINT or SIGTERM, then closes the graph and
 exits with status 130 (SIGINT) or 143 (SIGTERM).
 
 - **Token.** Every request needs `Authorization: Bearer <token>`, compared in
-  constant time, else `401`. Prefer `SELFGRAPH_MCP_TOKEN` to `--token`, which
-  other users can see in `ps` ([secrets](cli.md#secrets)).
+  constant time, else `401`. The scheme may be in any case (`bearer` works).
+  Prefer `SELFGRAPH_MCP_TOKEN` to `--token`, which other users can see in `ps`
+  ([secrets](cli.md#secrets)). A token with leading or trailing whitespace or a
+  control character, such as a `\r` from a file with Windows line endings,
+  fails at startup with `invalid_setting` on `token`, since no HTTP client can
+  send it.
 - **Startup line.** The server prints one line on stderr with its URL and how
   requests authenticate:
 

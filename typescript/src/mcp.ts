@@ -72,7 +72,7 @@ import {
 import { CONTRADICTION_MODES, SCHEMA_MODES, type Schema, type SchemaMode } from "./schema.js";
 import { fromTables } from "./tables.js";
 import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
-import { checkOptions, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
+import { checkOptions, hasControl, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
 const WB_END = `(?![${PY_WORD_CLASS}])`;
@@ -1952,6 +1952,13 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
       field: "port",
     });
   }
+  if (token !== null && (token !== pyStrip(token) || hasControl(token))) {
+    throw new ValidationError(
+      "the token has leading or trailing whitespace or a control character, which no HTTP client can send; " +
+        "remove it, such as a \\r left by a file saved with Windows line endings",
+      { code: "invalid_setting", field: "token" },
+    );
+  }
   if (token === null && !isLoopback(host)) {
     throw new ValidationError(
       `host ${pyRepr(host)} is not a loopback address, so the server needs a token; pass --token ` +
@@ -1988,7 +1995,7 @@ export function httpRefusal(
   if (loopback && headers.origin !== undefined && !isLoopback(originHost(headers.origin)))
     return [403, "the Origin header must name a loopback address"];
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
-  const sent = digest(Buffer.from(headers.authorization ?? "", "latin1"));
+  const sent = digest(Buffer.from((headers.authorization ?? "").replace(/^bearer /i, "Bearer "), "latin1"));
   if (token !== null && !timingSafeEqual(sent, digest(Buffer.from(`Bearer ${token}`))))
     return [401, "a valid bearer token is required"];
   return null;

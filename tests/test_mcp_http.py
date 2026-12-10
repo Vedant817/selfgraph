@@ -190,6 +190,35 @@ def test_http_options_refuse_a_short_token_only_off_loopback(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "token", ["fake-token-0123456789\r", "fake-token-0123456789 ", "\tfake-token-0123456789", "fake\x7ftoken"]
+)
+def test_http_options_refuse_a_token_no_client_can_send(monkeypatch, token):
+    monkeypatch.delenv("SELFGRAPH_MCP_TOKEN", raising=False)
+    with pytest.raises(ValidationError) as caught:
+        srv._http_options("127.0.0.1", 8765, token)
+    assert (caught.value.code, caught.value.field, str(caught.value).splitlines()[0]) == (
+        "invalid_setting",
+        "token",
+        "the token has leading or trailing whitespace or a control character, which no HTTP client can send; "
+        "remove it, such as a \\r left by a file saved with Windows line endings",
+    )
+    monkeypatch.setenv("SELFGRAPH_MCP_TOKEN", token)
+    with pytest.raises(ValidationError):
+        srv._http_options("127.0.0.1", 8765, None)
+    assert srv._http_options("127.0.0.1", 8765, "fake token") == ("127.0.0.1", 8765, "fake token")
+
+
+def test_http_refusal_takes_the_bearer_scheme_in_any_case():
+    for sent in ("Bearer fake-token", "bearer fake-token", "BEARER fake-token"):
+        assert srv._http_refusal({"authorization": sent}, False, "fake-token") is None
+    for sent in ("Bearer other", "Basic fake-token", "bearerfake-token", "Bearer  fake-token"):
+        assert srv._http_refusal({"authorization": sent}, False, "fake-token") == (
+            401,
+            "a valid bearer token is required",
+        )
+
+
+@pytest.mark.parametrize(
     ("options", "field", "message"),
     [
         (
