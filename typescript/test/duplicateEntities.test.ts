@@ -2,8 +2,16 @@ import { join } from "node:path";
 
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
-import { DEFAULT_SETTINGS, type DuplicateEntitiesOptions, type SelfGraph, ValidationError } from "../src/index.js";
+import {
+  DEFAULT_SETTINGS,
+  type DuplicateEntitiesOptions,
+  type EntityInput,
+  type SelfGraph,
+  ValidationError,
+} from "../src/index.js";
+import { comparePy } from "../src/internal/py.js";
 import { buildServer, callTool, close, configure } from "../src/mcp.js";
+import { entityTypeKey } from "../src/ops.js";
 import { DefaultResolver } from "../src/resolution.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir, tempKuzu } from "./helpers.js";
 
@@ -31,6 +39,101 @@ const INITECH = ["company:initech", "company:initech-systems", "company:initrode
 const ADA = ["person:ada-lovelace", "person:augusta-king"];
 const SMITHERS = ["person:jonathan-smithers", "person:jonathon-smithers"];
 const NYC = ["place:big-apple", "place:new-york"];
+
+const ANAGRAMS = permutations("abcdefgh", 80).map((p) => ({ type: "Person", name: `Person ${p}` }));
+const WORDS =
+  "Ada ada Lovelace Lovelase Jon John Jonathan Smithers Jr II C++ C# C GPT-4 4o 12 13 A B Acme acme Corp Corp. Café Cafe Straße STRASSE".split(
+    " ",
+  );
+
+/**
+ * The first permutations of a word's letters, in lexicographic order.
+ *
+ * @param word (string): the letters.
+ * @param count (number): how many to return.
+ * @return (string[]): the permutations.
+ */
+function permutations(word: string, count: number): string[] {
+  const out: string[] = [];
+  const walk = (prefix: string, rest: string): void => {
+    if (out.length >= count) return;
+    if (!rest) out.push(prefix);
+    for (const [i, c] of [...rest].entries()) walk(prefix + c, rest.slice(0, i) + rest.slice(i + 1));
+  };
+  walk("", word);
+  return out;
+}
+
+/**
+ * Draw a graph of names, aliases, and external ids that pair by every signal, typos included.
+ *
+ * @param seed (number): the random seed.
+ * @return ({ entities: EntityInput[] }): the facts.
+ */
+function randomFacts(seed: number): { entities: EntityInput[] } {
+  let state = seed;
+  const rand = (n: number): number => {
+    state = (state * 1103515245 + 12345) % 2147483648;
+    return Math.floor((state / 2147483648) * n);
+  };
+  const name = (): string => {
+    const words = Array.from({ length: 1 + rand(3) }, () => WORDS[rand(WORDS.length)]!);
+    if (rand(10) < 3) {
+      const i = rand(words.length);
+      const at = rand(words[i]!.length + 1);
+      words[i] = words[i]!.slice(0, at) + "aeiotrs"[rand(7)] + words[i]!.slice(at + 1);
+    }
+    return words.join(" ");
+  };
+  return {
+    entities: Array.from({ length: 2 + rand(39) }, () => ({
+      type: ["Person", "person", "Company"][rand(3)]!,
+      name: name(),
+      aliases: Array.from({ length: [0, 0, 1, 2][rand(4)]! }, name),
+      external_ids: rand(100) < 15 ? { crm: String(rand(4)) } : ({} as Record<string, string>),
+    })),
+  };
+}
+
+/**
+ * Group a graph's entities by scoring every same-type pair, as the finder did before it skipped any pair.
+ *
+ * @param g (SelfGraph): the graph.
+ * @param threshold (number): the similarity threshold.
+ * @return (Promise<unknown[]>): the groups, as groups() lists them.
+ */
+async function everyPair(g: SelfGraph, threshold: number): Promise<unknown[]> {
+  const ents = (await g.entities.list({ limit: 1000 })).items;
+  const resolver = new DefaultResolver({ fuzzy: true, threshold });
+  const parent = new Map<string, string>();
+  const root = (id: string): string => (parent.get(id) === undefined ? id : root(parent.get(id)!));
+  const links: Array<[string, [number, string]]> = [];
+  for (const [i, a] of ents.entries()) {
+    for (const b of ents.slice(i + 1)) {
+      const hit = entityTypeKey(a.type) === entityTypeKey(b.type) ? resolver.score(a, b) : null;
+      if (hit === null) continue;
+      links.push([a.id, hit]);
+      const [ra, rb] = [root(a.id), root(b.id)].sort(comparePy) as [string, string];
+      if (ra !== rb) parent.set(rb, ra);
+    }
+  }
+  const rank = (hit: [number, string]): [number, number] => [
+    hit[0],
+    -["external_id", "alias", "similarity"].indexOf(hit[1]),
+  ];
+  const best = new Map<string, [number, string]>();
+  for (const [id, hit] of links) {
+    const held = best.get(root(id));
+    const [x, y] = [rank(hit), held && rank(held)];
+    if (y === undefined || x[0] > y[0] || (x[0] === y[0] && x[1] > y[1])) best.set(root(id), hit);
+  }
+  const found = [...best].map(([top, hit]) => {
+    const ids = ents.map((e) => e.id).filter((id) => root(id) === top && (id === top || parent.has(id)));
+    return { entities: ids.sort(comparePy), reason: hit[1], confidence: hit[0] };
+  });
+  found.sort((a, b) => b.confidence - a.confidence || comparePy(a.entities[0]!, b.entities[0]!));
+  return found.map((d) => [d.entities, d.reason, Math.round(d.confidence * 1e4) / 1e4]);
+}
 
 /**
  * List the duplicate groups as [entities, reason, confidence] with the confidence to four decimals.
@@ -85,9 +188,39 @@ function suite(spec: StoreSpec) {
     }
   });
 
+  it("matches scoring every pair on random graphs", async () => {
+    for (let seed = 1; seed <= 25; seed++) {
+      const g = open({ resolver: "exact" });
+      await g.insert.facts(randomFacts(seed));
+      const threshold = [0.3, 0.6, 0.8, 0.92, 1][seed % 5]!;
+      expect(await groups(g, { threshold, limit: 1000 })).toEqual(await everyPair(g, threshold));
+    }
+  });
+
+  it("scores only the pairs that can pair", async () => {
+    const g = open({ resolver: "exact" });
+    const numbered = Array.from({ length: 200 }, (_, i) => ({ type: "Project", name: `Project ${i}` }));
+    await g.insert.facts({ entities: [...numbered, ...PEOPLE] });
+    const scored: string[] = [];
+    const score = DefaultResolver.prototype.score;
+    const spy = vi.spyOn(DefaultResolver.prototype, "score").mockImplementation(function (this: DefaultResolver, a, b) {
+      scored.push(b.id);
+      return score.call(this, a, b);
+    });
+    try {
+      expect(await groups(g)).toEqual([
+        [ADA, "external_id", 1],
+        [SMITHERS, "similarity", 0.9765],
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(scored.sort()).toEqual(["person:augusta-king", "person:jonathon-smithers"]);
+  });
+
   it("yields to the event loop while it scores pairs", async () => {
     const g = open({ resolver: "exact" });
-    await g.insert.facts({ entities: Array.from({ length: 30 }, (_, i) => ({ type: "Person", name: `Person ${i}` })) });
+    await g.insert.facts({ entities: ANAGRAMS.slice(0, 30) });
     const score = DefaultResolver.prototype.score;
     const slow = vi.spyOn(DefaultResolver.prototype, "score").mockImplementation(function (
       this: DefaultResolver,
@@ -101,7 +234,7 @@ function suite(spec: StoreSpec) {
     let ticks = 0;
     const timer = setInterval(() => ticks++, 0);
     try {
-      expect(await g.maintenance.duplicateEntities()).toEqual([]);
+      await g.maintenance.duplicateEntities();
     } finally {
       clearInterval(timer);
       slow.mockRestore();
@@ -111,7 +244,7 @@ function suite(spec: StoreSpec) {
 
   it("stops a scan when its signal aborts, and the next call does not wait", async () => {
     const g = open({ resolver: "exact" });
-    await g.insert.facts({ entities: Array.from({ length: 80 }, (_, i) => ({ type: "Person", name: `Person ${i}` })) });
+    await g.insert.facts({ entities: ANAGRAMS.slice(0, 80) });
     const score = DefaultResolver.prototype.score;
     let scored = 0;
     const slow = vi.spyOn(DefaultResolver.prototype, "score").mockImplementation(function (
@@ -139,6 +272,20 @@ function suite(spec: StoreSpec) {
     } finally {
       slow.mockRestore();
     }
+  });
+
+  it("stops a scan when its signal aborts while no pair can pair", async () => {
+    const g = open({ resolver: "exact" });
+    const syllables = ["ka", "ki", "ta", "to", "na", "ra"];
+    const name = (i: number): string =>
+      syllables.map((_, k) => syllables[Math.floor((i * 7919) / 6 ** k) % 6]).join("");
+    await g.insert.facts({ entities: Array.from({ length: 600 }, (_, i) => ({ type: "Person", name: name(i) })) });
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 1);
+    const err = await g.maintenance
+      .duplicateEntities({ threshold: 0.99, signal: abort.signal })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: "AbortError" });
   });
 
   it("follows schema type compatibility and feeds entities.merge", async () => {

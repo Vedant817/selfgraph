@@ -5,7 +5,7 @@ import contextlib
 import math
 import threading
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache, partial
@@ -648,6 +648,49 @@ async def _off_loop(work: Callable[[threading.Event], list[DuplicateEntityGroup]
         stop.set()
 
 
+def _similar_later(bucket: list[Entity], floor: float) -> Iterator[set[int]]:
+    """For each entity of one type, the later ones with a name or alias pair that may reach the floor in similarity.
+
+    A pair can reach it only when its digit runs and suffixes match (see distinct_names) and _scored reaches it. Token
+    Jaccard needs a share of the words and Jaro-Winkler a count of the characters (see _overlap_needed); with each
+    name's words and characters ranked rarest first, two names that share that many share one of the first few, so
+    only pairs sharing one of those are scored.
+
+    @param bucket (list[Entity]): the entities of one type, in id order.
+    @param floor (float): the similarity to reach.
+    @return (Iterator[set[int]]): for each entity in turn, the positions after it with a pair that may reach the floor.
+    """
+    forms = []
+    for ent in bucket:
+        tagged = []
+        for name in (ent.name, *ent.aliases):
+            digits, _, suffixes = _distinguishers(_words(name))
+            tagged.append(((tuple(digits), tuple(suffixes)), _surface(name)))
+        forms.append(tagged)
+    lengths = {len(s[0]) for tagged in forms for _, s in tagged}
+    rarity = Counter((tag, tok) for tagged in forms for tag, s in tagged for tok in (*s[2], *s[3]))
+    postings: dict[Any, list[int]] = {}
+    prefixes: list[set[Any]] = []
+    for i, tagged in enumerate(forms):
+        mine: set[Any] = set()
+        for tag, (folded, _, held, words) in tagged if floor <= 1 else ():
+            needs = (_overlap_needed(len(folded), m, floor) for m in lengths)
+            shared = min((n for n in needs if n is not None), default=0)
+            for toks, need in ((words, max(1, math.ceil(floor * len(words) - _SCORE_SLACK))), (held, shared)):
+                if need:
+                    mine.update(sorted(((tag, t) for t in toks), key=lambda t: (rarity[t], t))[: len(toks) - need + 1])
+        for tok in mine:
+            postings.setdefault(tok, []).append(i)
+        prefixes.append(mine)
+    for i, mine in enumerate(prefixes):
+        near = {j for tok in mine for j in postings[tok] if j > i}
+        yield {
+            j
+            for j in near
+            if any(ta == tb and _scored(a, b, floor) >= floor for ta, a in forms[i] for tb, b in forms[j])
+        }
+
+
 def _duplicate_groups(
     buckets: dict[str, list[Entity]],
     resolver: DefaultResolver,
@@ -656,6 +699,9 @@ def _duplicate_groups(
     stop: threading.Event,
 ) -> list[DuplicateEntityGroup]:
     """Score the pairs in each bucket and join the pairs that score into groups, until stop is set.
+
+    A same-type pair is scored only when the two share a match key or may reach the similarity threshold (see
+    _similar_later), the only pairs the resolver can score.
 
     @param buckets (dict[str, list[Entity]]): the entities under each type key and match key, in id order.
     @param resolver (DefaultResolver): the fuzzy resolver that scores each pair.
@@ -668,12 +714,21 @@ def _duplicate_groups(
     seen: set[tuple[str, str]] = set()
     parent: dict[str, str] = {}
     links: list[tuple[str, str, tuple[float, str]]] = []
+    floor = resolver.threshold if resolver.fuzzy else math.inf
     for key, bucket in buckets.items():
         typed = key.startswith("type:")
+        at = {ent.id: i for i, ent in enumerate(bucket)}
+        similar = _similar_later(bucket, floor) if typed else None
         for i, a in enumerate(bucket):
             if not typed and a.type not in compatible:
                 compatible[a.type] = compatible_types(a.type, schema)
-            for b in bucket[i + 1 :]:
+            later = bucket[i + 1 :]
+            if similar is not None:
+                if stop.is_set():
+                    return []
+                keyed = {at.get(e.id, -1) for k in match_keys(a.name, a.aliases, a.external_ids) for e in buckets[k]}
+                later = [bucket[j] for j in sorted(next(similar) | {j for j in keyed if j > i})]
+            for b in later:
                 if not typed:
                     bkey = _ops.entity_type_key(b.type)
                     if bkey == _ops.entity_type_key(a.type) or bkey not in compatible[a.type] or (a.id, b.id) in seen:

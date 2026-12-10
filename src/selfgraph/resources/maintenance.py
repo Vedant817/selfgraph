@@ -420,9 +420,9 @@ class Maintenance(Resource):
         A pair is reported when its types are compatible and DefaultResolver(fuzzy=True, threshold=threshold) would
         merge them: a shared external id, a folded name or alias match, or a similar name that distinct_names keeps
         together. A group is a connected set of pairs with the confidence and reason of its strongest pair. The
-        similarity pass compares every pair of entities of the same type, so its time grows with the square of the
-        largest type's size; max_comparisons fails the call with scan_too_large before that pass when it would
-        compare more pairs.
+        similarity pass skips same-type pairs that cannot reach the threshold, but its worst case grows with the
+        square of the largest type's size; max_comparisons fails the call with scan_too_large before that pass when
+        every pair of the same type would be more pairs.
 
         @param type (str | None): only entities of this type and the types it may merge with, ignoring letter case.
         @param threshold (float): the name similarity a similarity pair needs, in (0, 1].
