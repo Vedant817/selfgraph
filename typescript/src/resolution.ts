@@ -864,7 +864,7 @@ export function requireResolver(value: unknown): void {
  * @param llm (LLMClient | null): the graph's LLM, needed for "llm".
  * @return (EntityResolver | null): the resolver, or null for "exact".
  */
-export function asResolver(value: EntityResolver | ResolverMode, llm: LLMClient | null): EntityResolver | null {
+function asResolver(value: EntityResolver | ResolverMode, llm: LLMClient | null): EntityResolver | null {
   requireResolver(value);
   if (value === "exact") return null;
   if (value === "default") return new DefaultResolver();

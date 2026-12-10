@@ -481,7 +481,7 @@ export function splitScheme(uri: string): [string, string] {
 
 const AT_SIGNS = ["@", "\uff20", "\ufe6b"];
 
-export const UNENCODED_USERINFO =
+const UNENCODED_USERINFO =
   "the store URI has an unencoded character in its user or password; " +
   "percent-encode it (/ as %2F, ? as %3F, # as %23, @ as %40, [ as %5B, ] as %5D)";
 export const MALFORMED_USERINFO_ESCAPE =

@@ -471,7 +471,7 @@ export function surfaced<T extends InsertResult | SyncResult | CodeIndexResult |
   return result;
 }
 
-export const SCHEDULED_PRUNE: Readonly<PruneOptions> = Object.freeze({ orphaned: true, retired_before: "30d" });
+const SCHEDULED_PRUNE: Readonly<PruneOptions> = Object.freeze({ orphaned: true, retired_before: "30d" });
 const PRUNE_CRITERIA = ["min_relevance", "older_than", "orphaned", "retired_before"] as const;
 
 /**

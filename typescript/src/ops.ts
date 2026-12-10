@@ -4,6 +4,7 @@ import { randomBytes, randomInt } from "node:crypto";
 import { ConflictError, NotFoundError, RETYPE_HINT, StoreError, TransientError, ValidationError } from "./errors.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
+import { warnSchema } from "./internal/execution.js";
 import { dumps, loads } from "./internal/json.js";
 import { comparePy, deepEqual, isPlainObject, pyRepr, pyStrip, utf8 } from "./internal/py.js";
 import { epochMicros, fromIso, jsonIso, now, toIso } from "./internal/time.js";
@@ -69,7 +70,7 @@ import type {
   NodeRow,
   Props,
 } from "./protocols.js";
-import { type ParsedSchema, type SchemaSubject, warnSchema } from "./schema.js";
+import type { ParsedSchema, SchemaSubject } from "./schema.js";
 import {
   ABOUT_DROPPED,
   decodeEntity,
@@ -608,7 +609,7 @@ export async function nodesWhere(
  * @param page (number): the rows to read per call.
  * @return (AsyncGenerator<T[]>): each non-empty page, in id order.
  */
-export async function* keyset<T extends { id?: unknown }>(
+async function* keyset<T extends { id?: unknown }>(
   fetch: (after: string | null, limit: number) => Promise<T[]>,
   page = PAGE,
 ): AsyncGenerator<T[]> {
@@ -906,7 +907,7 @@ export const precheckEdges = (
  * @param eid (string): the canonical entity id the placeholder stands in for.
  * @return ([string, string]): the id's type prefix and its name part with hyphens read as spaces, or the name part as is when that leaves nothing; throws ValidationError when no entity can have the id.
  */
-export function placeholderIdentity(eid: string): [string, string] {
+function placeholderIdentity(eid: string): [string, string] {
   const colon = eid.indexOf(":");
   const prefix = colon < 0 ? eid : eid.slice(0, colon);
   const rest = colon < 0 ? "" : eid.slice(colon + 1);
@@ -1774,7 +1775,7 @@ export function splitUpdates(updates: unknown): Array<[unknown, Record<string, u
  * @param given (readonly string[]): the ids in the batch.
  * @return (void): nothing; throws ValidationError naming the first repeated id.
  */
-export function requireDistinct(kind: string, given: readonly string[]): void {
+function requireDistinct(kind: string, given: readonly string[]): void {
   const seen = new Set<string>();
   for (const oid of given) {
     if (seen.has(oid)) {
@@ -4784,7 +4785,7 @@ function replacedBy(version: Props | undefined, known: Date): boolean {
  * @param known (Date | null): knowledge cutoff, or null to keep the stored counts.
  * @return (Promise<T[]>): records with the source counts visible at the cutoff.
  */
-export async function withKnownSources<T extends Entity | Relation>(
+async function withKnownSources<T extends Entity | Relation>(
   runner: Runner,
   ns: string,
   records: T[],
