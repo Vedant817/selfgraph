@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -63,6 +63,7 @@ class EntityOut(BaseModel):
     type: str
     name: str
     aliases: list[str] | None = None
+    _evidence: EvidenceInput | None = PrivateAttr(default=None)
 
 
 class EntitiesOut(BaseModel):
@@ -120,6 +121,7 @@ class PreferenceOut(BaseModel):
     value_entity: str = Field(validation_alias=AliasChoices("value_entity", "value_name"))
     about_entity: str | None = Field(default=None, validation_alias=AliasChoices("about_entity", "about_name"))
     strength: float | None = None
+    _evidence: EvidenceInput | None = PrivateAttr(default=None)
 
     @property
     def subject_name(self) -> str:
@@ -243,9 +245,18 @@ def _is_noise_name(name: str) -> bool:
     text = name.strip()
     if not text:
         return True
-    if len(text.split()) > 6:
+    if _is_long_name(text):
         return True
     return _LETTER.search(text) is None
+
+
+def _is_long_name(name: str) -> bool:
+    """Report whether a name has more than six words, too many for an entity name.
+
+    @param name (str): the candidate entity name.
+    @return (bool): True when the name is too long to become an entity.
+    """
+    return len(name.split()) > 6
 
 
 def _dropped(warnings: list[InsertWarning], kind: str, exc: ValidationError, rtype: str | None = None) -> None:
@@ -434,12 +445,12 @@ class LLMExtractor(_WarningSink):
             raise
         for chunk in chunks:
             cid = chunk_id(chunk)
-            for kind, _schema, sink in kinds:
+            for _kind, _schema, sink in kinds:
                 outcome = next(outcomes)
                 if isinstance(outcome, InsertWarning):
                     self._warnings.append(outcome)
                     continue
-                if cid is not None and kind in ("relations", "decisions"):
+                if cid is not None:
                     outcome = [item.model_copy() for item in outcome]
                     for item in outcome:
                         item._evidence = EvidenceInput(source_id=self._source_id, chunk_id=cid)
@@ -487,6 +498,43 @@ class LLMExtractor(_WarningSink):
         canonical: dict[bool, tuple[str, dict[str, list[EntityInput]]]] = {}
         rejected: set[str] = set()
         journal: list[tuple[str, EntityInput]] = []
+
+        def tagged(items: list) -> Iterator[Any]:
+            """Yield each item, then tie the warnings it caused to the chunk it came from.
+
+            @param items (list): the extracted items, each with the evidence of its chunk when known.
+            @return (Iterator[Any]): the items in order.
+            """
+            for item in items:
+                start = len(sink)
+                yield item
+                evidence = getattr(item, "_evidence", None)
+                if evidence is None:
+                    continue
+                for at in range(start, len(sink)):
+                    if sink[at].chunk_id is None:
+                        sink[at] = sink[at].model_copy(
+                            update={"source_id": evidence.source_id, "chunk_id": evidence.chunk_id}
+                        )
+
+        def noise(name: str) -> bool:
+            """Report whether a name is noise, warning once for a name dropped only for being too long.
+
+            @param name (str): the extracted name.
+            @return (bool): True when the name should not become an entity.
+            """
+            if not _is_noise_name(name):
+                return False
+            key = _norm(name)
+            if _is_long_name(name) and key not in rejected:
+                rejected.add(key)
+                sink.append(
+                    InsertWarning(
+                        code="extraction_partial_failure",
+                        message=f"dropped an extracted entity: name {name.strip()!r} has more than 6 words",
+                    )
+                )
+            return True
 
         def admit(ent: EntityInput) -> bool:
             try:
@@ -537,8 +585,8 @@ class LLMExtractor(_WarningSink):
             _ids._require_str("entity name", name)
             return [e for type_, names in canonical.values() for e in names.get(_ids._canonical_name(type_, name), [])]
 
-        for ent in raw_entities:
-            if not admit(ent) or _is_noise_name(ent.name):
+        for ent in tagged(raw_entities):
+            if not admit(ent) or noise(ent.name):
                 continue
             key = _ids.entity_id(ent.type, ent.name)
             clean_aliases = []
@@ -581,7 +629,7 @@ class LLMExtractor(_WarningSink):
                 return None
             ent = matches[0] if matches else None
             if ent is None:
-                if _is_noise_name(name) or key in rejected:
+                if key in rejected or noise(name):
                     return None
                 ent = EntityInput(type=_FALLBACK_TYPE, name=name.strip())
                 if not admit(ent):
@@ -622,7 +670,7 @@ class LLMExtractor(_WarningSink):
             return rid
 
         promoted: list[PreferenceOut] = []
-        for rel in raw_relations:
+        for rel in tagged(raw_relations):
             from_id = resolve(rel.from_name, endpoint_types(rel.type, "from"))
             to_id = resolve(rel.to_name, endpoint_types(rel.type, "to"))
             if from_id and to_id:
@@ -631,9 +679,9 @@ class LLMExtractor(_WarningSink):
                     value = registry.get(to_id)
                     if stance is not None and value is not None and value.type != _FALLBACK_TYPE:
                         key = lower(canonical_entity_type(value.type, schema))
-                        promoted.append(
-                            PreferenceOut(subject_name=rel.from_name, stance=stance, key=key, value_name=rel.to_name)
-                        )
+                        pref = PreferenceOut(subject_name=rel.from_name, stance=stance, key=key, value_name=rel.to_name)
+                        pref._evidence = rel._evidence
+                        promoted.append(pref)
                         continue
                     add_relation(
                         from_id, rel.type, to_id, rel.properties, _lenient_event_time(rel.event_time), rel._evidence
@@ -643,7 +691,7 @@ class LLMExtractor(_WarningSink):
 
         preferences: dict[str, PreferenceInput] = {}
         stated: set[tuple[str, str, str]] = set()
-        for index, pref in enumerate([*raw_preferences, *promoted]):
+        for index, pref in enumerate(tagged([*raw_preferences, *promoted])):
             mark = len(journal)
             subject_id = resolve(pref.subject_name)
             value_id = resolve(pref.value_name)
@@ -671,7 +719,7 @@ class LLMExtractor(_WarningSink):
                 )
 
         decisions: dict[str, DecisionTraceInput] = {}
-        for dec in raw_decisions:
+        for dec in tagged(raw_decisions):
             mark = len(journal)
             actor_id = resolve(dec.actor_name)
             try:

@@ -164,10 +164,11 @@ Each source gets one status:
   [`selfgraph sync`](cli.md#sync) passes the folder's real path.
 - A `None` (`null` in TypeScript) text leaves its source as it is: it is not
   extracted, and `remove_missing` does not retire it.
-- A version is incomplete when a chunk's extraction call failed, as an
-  `extraction_partial_failure` warning with a `chunk_id` reports. The next sync
+- A version is incomplete when a chunk's extraction call failed or an item
+  extracted from it was dropped, as an `extraction_partial_failure` warning with
+  a `chunk_id` reports. An incomplete version retires nothing. The next sync
   extracts the whole text again, so the failed chunks are retried, and a run
-  with no failed chunk marks the version complete.
+  with no failed chunk or dropped item marks the version complete.
 - Sources run one at a time in source id order, each in its own transaction. If
   a sync stops partway, run it again: the sources it finished are unchanged, and
   a source whose write failed is written again in full, since its new version is
@@ -265,7 +266,8 @@ client or graph is constructed, before any extraction call. In TypeScript,
 | Missing or rejected API key, denied access, or unknown model | `ExtractionError` on the first failed call. |
 | Every call fails and nothing was extracted | `ExtractionError`. No source is recorded. |
 | Some calls fail | The rest is inserted. Each failure becomes an `extraction_partial_failure` warning with an `ErrorType: message` summary, the `source_id`, and the `chunk_id`. |
-| An extracted item cannot be stored, such as a preference strength above 1 | The item is dropped with an `extraction_partial_failure` warning. A dropped decision or preference stores nothing it named: no steps, and no entities made only for it. |
+| An extracted item cannot be stored, such as a preference strength above 1 | The item is dropped with an `extraction_partial_failure` warning carrying the `source_id` and the `chunk_id` it came from. A dropped decision or preference stores nothing it named: no steps, and no entities made only for it. |
+| An extracted name has more than six words, or is given two entity types in one document | An entity with a long name is dropped, and so is every relation, preference, or decision that names it or the twice-typed name, with an `extraction_partial_failure` warning. A name without a letter, such as `42`, is dropped without one. |
 | A relation or decision step uses a reserved type | The item is dropped with one `dropped_reserved_relation` warning. |
 
 The reserved types are SelfGraph's own edges: `AVOIDS`, `CONSIDERED`, `FROM`,
