@@ -474,6 +474,58 @@ function suite(spec: StoreSpec): void {
     });
     expect((await g.relations.get(manual))!.is_current).toBe(true);
   });
+
+  const longName = "University of Texas MD Anderson Cancer Center";
+  it.each([
+    [
+      [
+        ["Person", "Ann"],
+        ["Company", "Acme"],
+        ["Organization", "Acme"],
+      ],
+      "Acme",
+      "unresolved extracted entity reference 'Acme': multiple entity types match",
+    ],
+    [
+      [
+        ["Person", "Ann"],
+        ["Organization", longName],
+      ],
+      longName,
+      `dropped an extracted entity: name '${longName}' has more than 6 words`,
+    ],
+  ])(
+    "keeps the source facts and extracts again after a dropped extracted relation",
+    async (entities, target, message) => {
+      let reply = {
+        entities: [
+          ["Person", "Ann"],
+          ["Company", "Acme"],
+        ],
+        target: "Acme",
+      };
+      const llm: LLMClient = {
+        async generate({ output }) {
+          const [field] = Object.keys((output as unknown as { shape: object }).shape);
+          if (field === "entities")
+            return { entities: reply.entities.map(([type, name]) => ({ type, name })) } as never;
+          if (field === "relations")
+            return { relations: [{ from_entity: "Ann", type: "WORKS_AT", to_entity: reply.target }] } as never;
+          return { [field as string]: [] } as never;
+        },
+      };
+      const g = open({ llm });
+      const works = (await g.insert.sync({ "notes.md": "Ann works at Acme." })).sources[0]!.result!.relations[0]!.id;
+      reply = { entities, target };
+      const sources = { "notes.md": "Ann works at Acme. More about where Ann works." };
+      const edited = await g.insert.sync(sources);
+      expect(edited.warnings.map((w) => [w.code, w.message])).toEqual([["extraction_partial_failure", message]]);
+      expect(edited.warnings[0]!.chunk_id).not.toBeNull();
+      expect(edited.sources[0]!.source_diff!.retired).toEqual([]);
+      expect((await g.relations.list()).items.map((r) => r.id)).toEqual([works]);
+      expect(statuses(await g.insert.sync(sources))).toEqual({ "notes.md": "updated" });
+    },
+  );
 }
 
 await forEachStore("sync", suite);

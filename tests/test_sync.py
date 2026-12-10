@@ -409,3 +409,36 @@ def test_remove_missing_retires_only_the_sources_of_the_same_folder():
     assert statuses(run(g.insert.sync({}, folder="/other", remove_missing=True))) == {}
     assert statuses(run(g.insert.sync({}, folder="/notes", remove_missing=True))) == {"b.md": "removed"}
     assert run(g.relations.get(manual)).is_current
+
+
+LONG_NAME = "University of Texas MD Anderson Cancer Center"
+
+
+@pytest.mark.parametrize(
+    ("entities", "target", "message"),
+    [
+        (
+            [("Person", "Ann"), ("Company", "Acme"), ("Organization", "Acme")],
+            "Acme",
+            "unresolved extracted entity reference 'Acme': multiple entity types match",
+        ),
+        (
+            [("Person", "Ann"), ("Organization", LONG_NAME)],
+            LONG_NAME,
+            f"dropped an extracted entity: name {LONG_NAME!r} has more than 6 words",
+        ),
+    ],
+)
+def test_a_dropped_extracted_relation_keeps_the_source_facts_and_is_extracted_again(entities, target, message):
+    llm = extracting_llm([("Person", "Ann"), ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme")])
+    g = fresh_graph("sync-dropped", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Ann works at Acme."}))
+    works = first.sources[0].result.relations[0].id
+    llm.responses = extracting_llm(entities, [("Ann", "WORKS_AT", target)]).responses
+    sources = {"notes.md": "Ann works at Acme. More about where Ann works."}
+    edited = run(g.insert.sync(sources))
+    assert [(w.code, w.message) for w in edited.warnings] == [("extraction_partial_failure", message)]
+    assert edited.warnings[0].chunk_id is not None
+    assert edited.sources[0].source_diff.retired == []
+    assert [r.id for r in run(g.relations.list()).items] == [works]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "updated"}
