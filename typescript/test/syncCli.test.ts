@@ -1,10 +1,10 @@
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 
-import { watchFolder } from "../src/cli.js";
-import type { SyncResult } from "../src/index.js";
+import { main, watchFolder } from "../src/cli.js";
+import { SelfGraph, type SyncResult } from "../src/index.js";
 import { globPattern } from "../src/runtime.js";
 import { buildCli, captureLog, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir } from "./helpers.js";
 
@@ -175,6 +175,68 @@ it("retires an emptied file and leaves sources the folder did not sync", () => {
   expect(out.sources.map((s) => [s.source_id, s.status])).toEqual([["a.md", "removed"]]);
   const listed = cli([...scoped, "relation", "list"]).out as { items: Array<{ from_entity: string }> };
   expect(listed.items.map((r) => r.from_entity).sort()).toEqual(["thing:bob-ray", "thing:cy-fox"]);
+});
+
+it("exits 1 after printing when a source failed", async () => {
+  const folder = join(dir, "exit");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.md"), "Alice works at Acme.");
+  writeFileSync(join(folder, "b.md"), "Bob knows Carol.");
+  writeFileSync(join(folder, "bad.md"), Buffer.from([0x43, 0x61, 0x66, 0xe9]));
+  let down = false;
+  const connect = SelfGraph.connect.bind(SelfGraph);
+  const spy = vi.spyOn(SelfGraph, "connect").mockImplementation((settings) => {
+    const g = connect(settings);
+    const insert = g.insert as unknown as { tracedText(body: string, options: object, restated: boolean): unknown };
+    const text = insert.tracedText.bind(insert);
+    insert.tracedText = async (body, options, restated) => {
+      if (down || body.includes("BOOM")) throw new Error("provider 500");
+      return text(body, options, restated);
+    };
+    return g;
+  });
+  const printed: string[] = [];
+  const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown, done?: unknown) => {
+    printed.push(String(chunk));
+    if (typeof done === "function") done();
+    return true;
+  });
+  const sync = async () => {
+    printed.length = 0;
+    const args = ["--store", "kuzu", "--uri", join(dir, "exit.kuzu"), "sync", folder];
+    const code = await main(args);
+    const out = JSON.parse(printed.join("")) as SyncResult;
+    return [code, out.sources.map((s) => [s.source_id, s.status])];
+  };
+  try {
+    expect(await sync()).toEqual([
+      0,
+      [
+        ["a.md", "added"],
+        ["b.md", "added"],
+      ],
+    ]);
+    writeFileSync(join(folder, "a.md"), "BOOM");
+    expect(await sync()).toEqual([
+      1,
+      [
+        ["a.md", "failed"],
+        ["b.md", "unchanged"],
+      ],
+    ]);
+    writeFileSync(join(folder, "b.md"), "Bob knows Dan.");
+    down = true;
+    expect(await sync()).toEqual([
+      1,
+      [
+        ["a.md", "failed"],
+        ["b.md", "failed"],
+      ],
+    ]);
+  } finally {
+    write.mockRestore();
+    spy.mockRestore();
+  }
 });
 
 it("rejects a missing directory and a bad interval", () => {
