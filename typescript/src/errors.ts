@@ -168,7 +168,9 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   credential_file_readable:
     "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
 };
-const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md`;
+/** Only a dev build is unreleased; a release candidate links to its own tag, as in Python. */
+const DOCS_REF = version.includes("-dev") ? "main" : `ts-v${version}`;
+const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/${DOCS_REF}/docs/errors.md`;
 let agentGuide: string | undefined;
 
 /**

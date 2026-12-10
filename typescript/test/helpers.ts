@@ -490,7 +490,7 @@ export function runCli(
 export function errorLinks(code: ErrorCode): { hint: string; docs: string; agent_guide: string } {
   return {
     hint: HINTS[code],
-    docs: `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md#${code}`,
+    docs: `https://github.com/hydra-db/selfgraph/blob/${version.includes("-dev") ? "main" : `ts-v${version}`}/docs/errors.md#${code}`,
     agent_guide: `${new SelfGraphError().agentGuide.split("#")[0]}#${code}`,
   };
 }

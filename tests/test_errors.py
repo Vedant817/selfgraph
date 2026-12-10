@@ -551,6 +551,16 @@ def test_an_error_carries_its_code_hint_retryability_and_both_docs_links():
     assert f"#### `{section}`" in pathlib.Path(guide).read_text(encoding="utf-8")
 
 
+def test_docs_link_uses_the_release_tag_and_main_for_a_dev_build(monkeypatch):
+    import selfgraph
+
+    base = "https://github.com/hydra-db/selfgraph/blob/{}/docs/errors.md#not_found"
+    monkeypatch.setattr(selfgraph, "__version__", "0.3.0")
+    assert NotFoundError("Entity", "person:nobody").docs == base.format("v0.3.0")
+    monkeypatch.setattr(selfgraph, "__version__", "0.3.1.dev0")
+    assert NotFoundError("Entity", "person:nobody").docs == base.format("main")
+
+
 def test_a_missing_entity_names_the_namespace_and_the_closest_id_of_its_type():
     ns = unique_ns("missing")
     g = new_graph(namespace=ns)
