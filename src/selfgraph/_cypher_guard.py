@@ -160,7 +160,7 @@ def cypher_rows_error(max_rows: int) -> StoreError:
     @return (StoreError): the error to raise.
     """
     return StoreError(
-        f"run_cypher stopped the query at its max_rows cap of {max_rows} rows",
+        f"run_cypher stopped the query at its max_rows cap of {int(max_rows)} rows",
         code="cypher_run_limit",
         field="max_rows",
     )
