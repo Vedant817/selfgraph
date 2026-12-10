@@ -601,6 +601,9 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   working directory, or a server started in the home directory or the
   filesystem root, fails with `invalid_argument`. One that is not a directory
   fails with `invalid_argument` on the `directory` field.
+- Hidden directories and what a `.gitignore` or `.selfgraphignore` file in the
+  folder excludes are skipped, as with the CLI, so gitignored notes never reach
+  the LLM.
 - A linked file inside the folder is followed only when it leads inside the
   working directory. One that leads outside it is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning and is never read.

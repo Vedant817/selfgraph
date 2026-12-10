@@ -35,6 +35,8 @@ from ._ops import (
 from ._serde import EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES, json_iso
 from ._unicode import casefold
 from .client import SelfGraph
+from .code._files import ignore_rules
+from .code._ignore import Rule, ignored
 from .code._remote import checked_source, remote_name
 from .errors import (
     MALFORMED_USERINFO_ESCAPE,
@@ -1116,41 +1118,54 @@ class FolderScan:
     found: dict[str, tuple[int, int]] = field(default_factory=dict)
     kept: set[str] = field(default_factory=set)
     failed: list[str] = field(default_factory=list)
-    unreadable: list[str] = field(default_factory=list)
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
 
 
 def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
-    """Find the files under a folder whose relative path matches a glob, skipping hidden and unreadable directories.
+    """Find the files under a folder whose relative path matches a glob, skipping hidden, ignored, and unreadable ones.
 
     @param folder (Path): the folder.
     @param globs (list[Glob]): the compiled globs.
     @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other
-        entry still on disk; each matched entry that could not be read; and each directory that could not be read.
+        entry still on disk outside the .gitignore and .selfgraphignore rules; each matched entry that could not be
+        read; and each directory skipped because it or an ignore file in it could not be read, with the reason.
     """
     scan = FolderScan()
-    pending = [(folder, "")]
+    pending: list[tuple[Path, str, list[Rule]]] = [(folder, "", [])]
     while pending:
-        directory, prefix = pending.pop()
+        directory, prefix, rules = pending.pop()
         try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    path = prefix + entry.name
-                    if entry.is_dir(follow_symlinks=False):
-                        if not entry.name.startswith("."):
-                            pending.append((Path(entry.path), f"{path}/"))
-                        continue
-                    info = None
-                    if any(glob.fullmatch(path) for glob in globs):
-                        try:
-                            info = entry.stat()
-                        except OSError:
-                            scan.failed.append(path)
-                    if info is not None and stat.S_ISREG(info.st_mode):
-                        scan.found[path] = (info.st_mtime_ns, info.st_size)
-                    else:
-                        scan.kept.add(path)
+            with os.scandir(directory) as listing:
+                entries = list(listing)
         except OSError:
-            scan.unreadable.append(prefix or "./")
+            scan.unreadable.append((prefix or "./", "it cannot be read"))
+            continue
+        found, failed = ignore_rules(str(directory), prefix.rstrip("/"), {entry.name for entry in entries})
+        if failed:
+            scan.unreadable += [
+                (prefix or "./", f"its {name} is a link, over 64 KiB, or cannot be read") for name in failed
+            ]
+            continue
+        rules = [*rules, *found]
+        for entry in entries:
+            path = prefix + entry.name
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if ignored(rules, path, is_dir):
+                continue
+            if is_dir:
+                if not entry.name.startswith("."):
+                    pending.append((Path(entry.path), f"{path}/", rules))
+                continue
+            info = None
+            if any(glob.fullmatch(path) for glob in globs):
+                try:
+                    info = entry.stat()
+                except OSError:
+                    scan.failed.append(path)
+            if info is not None and stat.S_ISREG(info.st_mode):
+                scan.found[path] = (info.st_mtime_ns, info.st_size)
+            else:
+                scan.kept.add(path)
     return scan
 
 
@@ -1246,8 +1261,8 @@ async def sync_files(
     kept = scan.kept if options.get("remove_missing") is True else ()
     sources: dict[str, str | None] = dict.fromkeys(p for p in kept if not _is_blank(p) and not _has_control(p))
     skipped = [
-        InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read")
-        for path in sorted(scan.unreadable)
+        InsertWarning(code="source_skipped", message=f"{path} was skipped: {reason}")
+        for path, reason in sorted(scan.unreadable)
     ]
     skipped += [
         InsertWarning(code="source_skipped", message=f"{path} was skipped: it cannot be read", source_id=path)

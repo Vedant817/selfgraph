@@ -2909,6 +2909,11 @@ const SYNC_TREE: Record<string, string> = {
   ".hidden/c.md": "Dan met Erin.",
   "d.json": "Dan met Erin.",
   "empty.md": " \n",
+  ".gitignore": "private/\n*.local.md\n",
+  "private/e.md": "Erin met Fay.",
+  "notes/f.local.md": "Fay met Gus.",
+  "notes/.selfgraphignore": "*.txt\n!b.txt\n",
+  "notes/g.txt": "Gus met Hal.",
 };
 
 const TOKEN_CHUNK_TEXTS = [
