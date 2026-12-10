@@ -475,8 +475,10 @@ extracted. For example, pass the following dictionary to `await graph.insert.fac
 A relation can list `certifications`, each `{by, at, until}`, as an
 [export](retrieval.md#export-as-facts) writes them. They are stored only on a
 relation the insert creates, and the last one is the [mark](trust.md#certification)
-in force when it has no `until`. A relation already in the graph keeps its own;
-use `relations.certify` to mark it.
+in force when it has no `until`. An `at` in the future fails with
+`invalid_argument`. A relation already in the graph keeps its own;
+use `relations.certify` to mark it. The MCP server accepts them only from the
+`admin` [tool profile](mcp.md#tool-profiles) up.
 
 Rows of one call that share an id are stored as one, with later properties
 winning, and the result reports a `rows_folded` warning per shared id whose rows

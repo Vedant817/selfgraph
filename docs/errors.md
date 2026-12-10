@@ -156,6 +156,20 @@ before git runs, unless the server was started with
 [the opt-in](mcp.md#indexing-code). `file:` URLs inside the working directory
 are local and stay allowed. The SDK and CLI `code index` are not affected.
 
+#### `profile_required`
+
+This MCP server's tool profile does not allow the argument named by `field`.
+Leave the argument out, or ask the user to restart the server with the
+`--tools` profile the message names or `SELFGRAPH_TOOLS`.
+
+`insert_text` and `insert_facts` (and their `upsert_` aliases) raise it before
+any write. `replace_source` needs the `write` profile or larger. Below the
+`admin` profile, `schema_mode` cannot be looser than the server's (`off` below
+`warn` below `strict`), `schema` is refused when the server has a schema, and
+a relation in `facts` cannot list `certifications`. A stricter `schema_mode`,
+or a `schema` on a server without one, is allowed. The SDK and CLI are not
+affected.
+
 #### `cypher_query_limit`
 
 Shorten the Cypher statement or reduce its delimiter nesting before trying again.

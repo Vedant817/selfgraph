@@ -1,0 +1,112 @@
+import importlib.util
+
+import pytest
+from helpers import mcp_session, run
+
+import selfgraph.mcp.server as srv
+
+needs_mcp = pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
+
+SCHEMA = {"entities": [{"name": "Person"}, {"name": "Company"}], "relations": [{"type": "WORKS_AT"}]}
+ROGUE = {"entities": [{"id": "weapon:x", "name": "X", "type": "Weapon"}]}
+PEOPLE = [
+    {"id": "person:ann", "name": "Ann", "type": "Person"},
+    {"id": "company:acme", "name": "Acme", "type": "Company"},
+]
+WORKS_AT = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+SIGNED = {"by": "security-team", "at": "2024-01-01T00:00:00Z"}
+CERTIFIED = {"entities": PEOPLE, "relations": [{**WORKS_AT, "certifications": [SIGNED]}]}
+REPLACE = {"text": "x", "source_id": "doc2", "replace_source": True, "facts": {"entities": []}}
+NEEDS = ", so it needs the {} tool profile or larger; this server serves the {} profile"
+
+
+def _call(server, name, args):
+    """Call a tool and return whether it failed and its structured content.
+
+    @param server (Any): the MCP server.
+    @param name (str): the tool name.
+    @param args (dict): the arguments.
+    @return (tuple[bool, dict]): the error flag and the structured content.
+    """
+    result = run(server.call_tool(name, args))
+    return result.is_error, result.structured_content
+
+
+def _destructive(server):
+    """The destructiveHint of each served write tool.
+
+    @param server (Any): the MCP server.
+    @return (dict[str, bool]): the hint by tool name.
+    """
+    return {t.name: t.annotations.model_dump(by_alias=True)["destructiveHint"] for t in run(server.list_tools())}
+
+
+@needs_mcp
+def test_core_profile_refuses_arguments_that_loosen_the_server_policy():
+    refused = [
+        (
+            "insert_facts",
+            {"facts": ROGUE, "schema_mode": "off"},
+            "schema_mode",
+            "schema_mode 'off' is looser than the server's 'strict'",
+        ),
+        (
+            "insert_facts",
+            {"facts": ROGUE, "schema": {"entities": [{"name": "Weapon"}]}},
+            "schema",
+            "schema would replace the server's schema",
+        ),
+        (
+            "insert_facts",
+            {"facts": CERTIFIED, "event_time": "garbage"},
+            "facts",
+            "facts.relations[0] lists certifications",
+        ),
+        (
+            "insert_text",
+            {"text": "Ann works at Acme.", "facts": CERTIFIED},
+            "facts",
+            "facts.relations[0] lists certifications",
+        ),
+        ("insert_text", REPLACE, "replace_source", "replace_source can retire facts other writers stated"),
+    ]
+    try:
+        with mcp_session(prefix="policy", tools=None, schema=SCHEMA, schema_mode="strict"):
+            server = srv.build_server()
+            for name, args, field, reason in refused:
+                needed = "write" if field == "replace_source" else "admin"
+                is_error, body = _call(server, name, args)
+                assert is_error and (body["code"], body["field"]) == ("profile_required", field)
+                assert body["error"] == reason + NEEDS.format(needed, "core")
+            assert _call(server, "insert_facts", {"facts": {"entities": PEOPLE}, "schema_mode": "strict"})[0] is False
+            graph = run(srv._graph_handle())
+            assert run(graph.entities.get("weapon:x")) is None and run(graph.relations.list()).items == []
+            assert _destructive(server)["insert_text"] is False
+    finally:
+        run(srv.configure())
+
+
+@needs_mcp
+def test_larger_profiles_allow_what_they_cover_and_future_certifications_fail():
+    try:
+        with mcp_session(prefix="policy", tools="write", schema=SCHEMA, schema_mode="strict"):
+            server = srv.build_server()
+            assert _destructive(server)["insert_text"] is True
+            assert _call(server, "insert_text", REPLACE)[0] is False
+            is_error, body = _call(server, "insert_facts", {"facts": CERTIFIED})
+            assert is_error and body["error"] == "facts.relations[0] lists certifications" + NEEDS.format(
+                "admin", "write"
+            )
+        with mcp_session(prefix="policy", tools="admin", schema=SCHEMA, schema_mode="strict"):
+            server = srv.build_server()
+            assert _call(server, "insert_facts", {"facts": ROGUE, "schema_mode": "off"})[0] is False
+            assert _call(server, "insert_facts", {"facts": CERTIFIED})[0] is False
+            future = {
+                **CERTIFIED,
+                "relations": [{**WORKS_AT, "certifications": [{**SIGNED, "at": "2999-01-01T00:00:00Z"}]}],
+            }
+            is_error, body = _call(server, "insert_facts", {"facts": future})
+            assert is_error and body["code"] == "invalid_argument"
+            assert "certification at must not be in the future" in body["error"]
+    finally:
+        run(srv.configure())

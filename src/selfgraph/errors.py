@@ -44,6 +44,7 @@ ErrorCode = Literal[
     "invalid_resolver_decision",
     "read_only_query",
     "remote_code_disabled",
+    "profile_required",
     "cypher_query_limit",
     "cypher_run_limit",
     "scan_too_large",
@@ -157,6 +158,10 @@ HINTS: dict[ErrorCode, str] = {
     "remote_code_disabled": (
         "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory "
         "instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`."
+    ),
+    "profile_required": (
+        "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask "
+        "the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`."
     ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
     "cypher_run_limit": (

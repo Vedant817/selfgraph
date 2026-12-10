@@ -287,6 +287,18 @@ describe("error codes", () => {
       read_only_query: () => TOOLS.find((t) => t.name === "run_cypher")!.run(g, { query: "CREATE (n)" } as never),
       remote_code_disabled: () =>
         TOOLS.find((t) => t.name === "index_code")!.run(g, { paths: ["https://example.test/team/app.git"] } as never),
+      profile_required: async () => {
+        await configure(settingsFromEnv({ tools: "core" }));
+        try {
+          return await TOOLS.find((t) => t.name === "insert_text")!.run(g, {
+            text: "x",
+            source_id: "s",
+            replace_source: true,
+          } as never);
+        } finally {
+          await configure();
+        }
+      },
       cypher_query_limit: () => g.runCypher(`RETURN 1 // ${" ".repeat(65_536)}`),
       cypher_run_limit: () => g.runCypher("UNWIND range(1, 2) AS i RETURN i", null, { max_rows: 1 }),
       scan_too_large: () => g.maintenance.duplicateEntities({ max_comparisons: 1 }),

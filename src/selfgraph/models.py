@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable, Iterable, Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from types import UnionType
 from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, get_args, get_origin
 
@@ -986,6 +986,10 @@ class CertificationInput(InputModel):
     def _require_at(self) -> "CertificationInput":
         if self.at is None:
             raise ValidationError("certification at must be a datetime or ISO 8601 text")
+        from ._serde import aware
+
+        if aware(self.at) > datetime.now(timezone.utc):
+            raise ValidationError("certification at must not be in the future")
         return self
 
 
