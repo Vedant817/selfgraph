@@ -42,14 +42,14 @@ async function warnings(store: FakeStore | GraphStore): Promise<string[]> {
 }
 
 describe("process isolation warning", () => {
-  it("marks only Kuzu among the server and Kuzu auto-commit stores as isolating processes", () => {
+  it("marks only HydraDB among the server and Kuzu auto-commit stores as not isolating processes", () => {
     const stores = [
       new FalkorDBStore("localhost", 1, { graph: "unused" }),
       new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] }),
       new KuzuStore(":memory:"),
     ];
     closing.push(...stores);
-    expect(stores.map((s) => s.isolatesProcesses)).toEqual([false, false, true]);
+    expect(stores.map((s) => s.isolatesProcesses)).toEqual([true, false, true]);
   });
 
   it("warns once at startup only for a store that does not isolate processes", async () => {

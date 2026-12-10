@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import type { Entity, EntityResolver, ResolutionDecision, SelfGraph } from "../src/index.js";
-import { DefaultResolver } from "../src/index.js";
+import type { Entity, EntityResolver, ResolutionDecision } from "../src/index.js";
+import { DefaultResolver, SelfGraph } from "../src/index.js";
 import type { ParsedEntityInput } from "../src/models.js";
 import { forEachStore, freshGraphs } from "./helpers.js";
 
@@ -65,5 +65,38 @@ await forEachStore("concurrent writers", (spec) => {
       g.insert.facts({ entities: [{ type: "Company", name: "NWH", properties: { hq: "Oslo" } }] }, { resolver: b }),
     ]);
     expect((await g.entities.list()).items.map((e) => e.name)).toHaveLength(1);
+  });
+
+  it.runIf(spec.name === "falkordb")("makes a write on another store object wait for the running one", async () => {
+    const first = fresh();
+    const second = new SelfGraph(spec.make(), { namespace: first.namespace });
+    try {
+      await first.initialize();
+      await second.initialize();
+      let held!: () => void;
+      let release!: () => void;
+      const holding = new Promise<void>((r) => {
+        held = r;
+      });
+      const released = new Promise<void>((r) => {
+        release = r;
+      });
+      const holder = first.store.transaction(async () => {
+        held();
+        await released;
+      });
+      await holding;
+      let done = false;
+      const writer = second.insert.facts(onCall("Ann")).then(() => {
+        done = true;
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      const waited = !done;
+      release();
+      await Promise.all([holder, writer]);
+      expect(waited).toBe(true);
+    } finally {
+      await second.close();
+    }
   });
 });

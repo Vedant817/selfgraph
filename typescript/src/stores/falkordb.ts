@@ -1,9 +1,12 @@
+import { randomBytes } from "node:crypto";
+
 import type { FalkorDB, FalkorDBOptions, Graph, GraphReply, QueryParams } from "falkordb";
 
 import { connectionReason, errorMessage, escapeControls, StoreError, TransientError } from "../errors.js";
 import { type CypherLimits, cypherTimeoutError, timeoutMs } from "../internal/cypherGuard.js";
 import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
+import { sleep } from "../internal/time.js";
 import { L_EVIDENCE, LABELS } from "../labels.js";
 import { type CypherResult, checkResultDepth, type JsonValue } from "../models.js";
 import type { GraphStore } from "../protocols.js";
@@ -25,6 +28,25 @@ const TRANSIENT_MARKERS = [
   "deadlock",
   "try again",
 ];
+const WRITE_LEASE_MS = 10_000;
+const WRITE_WAIT_MS = 5_000;
+const RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0";
+const RENEW =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0";
+
+/**
+ * The SelfGraph error for a failed FalkorDB command: TransientError when the server was busy.
+ *
+ * @param exc (unknown): the driver error.
+ * @return (StoreError): the error to throw.
+ */
+function failure(exc: unknown): StoreError {
+  const message = errorMessage(exc);
+  if (TRANSIENT_MARKERS.some((k) => message.toLowerCase().includes(k))) {
+    return new TransientError(`FalkorDB transient error: ${message}`, { cause: exc, code: "store_busy" });
+  }
+  return new StoreError(`FalkorDB query failed: ${escapeControls(message)}`, { cause: exc });
+}
 
 interface FalkorConnection {
   client: FalkorDB;
@@ -100,6 +122,7 @@ function toJson(value: unknown): unknown {
 }
 
 export class FalkorDBStore extends autoCommit(CypherPrimitives) implements GraphStore {
+  override readonly isolatesProcesses = true;
   private readonly host: string;
   private readonly port: number;
   private readonly graphName: string;
@@ -137,6 +160,14 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     }
     return { client, graph: client.selectGraph(this.graphName) };
   });
+  private readonly lease = new Lazy<Awaited<FalkorDB["connection"]>>(async () => {
+    const redis = (await (await this.connected()).client.connection).duplicate();
+    try {
+      return await redis.connect();
+    } catch (exc) {
+      throw failure(exc);
+    }
+  });
 
   /**
    * A store for FalkorDB over its Redis protocol, auto-committing with no multi-statement transactions.
@@ -156,6 +187,64 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   }
 
   /**
+   * The open connection, connecting on first use.
+   *
+   * @return (FalkorConnection): the client and its graph.
+   */
+  private async connected(): Promise<FalkorConnection> {
+    this.requireOpen();
+    try {
+      return await this.connection.get();
+    } catch (exc) {
+      if (exc instanceof StoreError) throw exc;
+      const reason = connectionReason(exc).replace(/^Failed to connect to FalkorDB: /, "");
+      throw new StoreError(`failed connecting to FalkorDB at ${this.host}:${this.port}: ${reason}`, {
+        cause: exc,
+        code: "store_unreachable",
+      });
+    }
+  }
+
+  /**
+   * Hold a Redis lease on the graph for one write, so writers in other processes or store objects wait their turn.
+   *
+   * @param fn (() => Promise<T>): the write.
+   * @return (Promise<T>): its result, once the lease is released.
+   */
+  override async holdWriters<T>(fn: () => Promise<T>): Promise<T> {
+    this.requireOpen();
+    const redis = await this.lease.get();
+    const send = async (args: string[]): Promise<unknown> => {
+      try {
+        return await redis.sendCommand(args);
+      } catch (exc) {
+        throw failure(exc);
+      }
+    };
+    const key = `selfgraph:write-lock:${this.graphName}`;
+    const token = randomBytes(16).toString("hex");
+    const deadline = Date.now() + WRITE_WAIT_MS;
+    while ((await send(["SET", key, token, "NX", "PX", String(WRITE_LEASE_MS)])) === null) {
+      if (Date.now() >= deadline) {
+        throw new TransientError(`FalkorDB graph ${this.graphName} is locked by another writer`, {
+          code: "write_conflict",
+        });
+      }
+      await sleep(20);
+    }
+    const renew = setInterval(() => {
+      send(["EVAL", RENEW, "1", key, token, String(WRITE_LEASE_MS)]).catch(() => undefined);
+    }, WRITE_LEASE_MS / 3);
+    renew.unref();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(renew);
+      await send(["EVAL", RELEASE, "1", key, token]).catch(() => undefined);
+    }
+  }
+
+  /**
    * Run one statement, with FalkorDB's per-query timeout when one is given.
    *
    * @param query (string): the statement.
@@ -168,18 +257,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
     params?: Record<string, unknown> | null,
     timeout: number | null = null,
   ): Promise<CypherResult> {
-    this.requireOpen();
-    let graph: Graph;
-    try {
-      graph = (await this.connection.get()).graph;
-    } catch (exc) {
-      if (exc instanceof StoreError) throw exc;
-      const reason = connectionReason(exc).replace(/^Failed to connect to FalkorDB: /, "");
-      throw new StoreError(`failed connecting to FalkorDB at ${this.host}:${this.port}: ${reason}`, {
-        cause: exc,
-        code: "store_unreachable",
-      });
-    }
+    const { graph } = await this.connected();
     let res: GraphReply<Record<string, unknown>>;
     try {
       res = await graph.query<Record<string, unknown>>(query, {
@@ -187,12 +265,9 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
         ...(timeout === null ? {} : { TIMEOUT: timeoutMs(timeout) }),
       });
     } catch (exc) {
-      const message = errorMessage(exc);
-      if (timeout !== null && message.toLowerCase().includes("timed out")) throw cypherTimeoutError(timeout, exc);
-      if (TRANSIENT_MARKERS.some((k) => message.toLowerCase().includes(k))) {
-        throw new TransientError(`FalkorDB transient error: ${message}`, { cause: exc, code: "store_busy" });
-      }
-      throw new StoreError(`FalkorDB query failed: ${escapeControls(message)}`, { cause: exc });
+      if (timeout !== null && errorMessage(exc).toLowerCase().includes("timed out"))
+        throw cypherTimeoutError(timeout, exc);
+      throw failure(exc);
     }
     const columns = res.headers ?? [];
     const rows = (res.data ?? []).map((row) => {
@@ -272,6 +347,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
 
   async close(): Promise<void> {
     this.closed = true;
+    await this.lease.release((redis) => redis.close());
     await this.connection.release((connection) => connection.client.close());
   }
 }

@@ -4,7 +4,7 @@ import asyncio
 from contextlib import suppress
 
 import pytest
-from helpers import AUTO_COMMIT, CYPHER, SQLITE, fresh_graph, run
+from helpers import AUTO_COMMIT, CYPHER, FALKORDB, SQLITE, fresh_graph, new_graph, run
 
 from selfgraph.resolution import DefaultResolver
 
@@ -91,3 +91,28 @@ def test_concurrent_alias_and_name_resolve_into_one_entity():
     run(race())
     names = sorted(e.name for e in run(g.entities.list()).items)
     assert len(names) == 1, f"one company resolved into {names}"
+
+
+@pytest.mark.skipif(not FALKORDB, reason="the FalkorDB write lease is shared by every store object on a graph")
+def test_a_write_on_another_store_object_waits_for_the_running_one():
+    first = fresh_graph("store-wait")
+    second = new_graph(namespace=first.namespace)
+
+    async def race() -> bool:
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def hold() -> None:
+            async with first.store.transaction():
+                held.set()
+                await release.wait()
+
+        holder = asyncio.create_task(hold())
+        await held.wait()
+        writer = asyncio.create_task(second.insert.facts(_on_call("Ann")))
+        await asyncio.sleep(0.3)
+        waited = not writer.done()
+        release.set()
+        await asyncio.gather(holder, writer)
+        return waited
+
+    assert run(race()), "a write on a second store object ran while the first held the graph"

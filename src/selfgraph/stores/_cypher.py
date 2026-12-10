@@ -434,9 +434,18 @@ class AutoCommitStore(CypherRunner):
         async with self._write_lock:
             token = _IN_WRITE.set(True)
             try:
-                yield self
+                async with self._hold_writers():
+                    yield self
             finally:
                 _IN_WRITE.reset(token)
+
+    @asynccontextmanager
+    async def _hold_writers(self):
+        """Keep writers in other processes out for one write; a store with no shared lock lets them in.
+
+        @return (AsyncIterator[None]): held until the write finishes.
+        """
+        yield
 
 
 def write_batches(rows: Iterable[tuple[Any, dict]]) -> list[tuple[Any, list[dict]]]:

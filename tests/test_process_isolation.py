@@ -38,8 +38,8 @@ def _warnings(caplog, store: _Store) -> list[str]:
     return [r.getMessage() for r in caplog.records]
 
 
-def test_only_kuzu_and_sqlite_isolate_processes_among_auto_commit_stores():
-    assert FalkorDBStore.isolates_processes is False
+def test_only_hydradb_among_auto_commit_stores_does_not_isolate_processes():
+    assert FalkorDBStore.isolates_processes is True
     assert HydraDBStore.isolates_processes is False
     assert KuzuStore.isolates_processes is True
     assert SQLiteStore.isolates_processes is True
