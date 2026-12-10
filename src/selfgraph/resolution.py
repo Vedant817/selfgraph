@@ -1254,6 +1254,9 @@ class _Offers:
                     if other_counts is None:
                         continue
                     other = other_counts.total()
+                    if not other and not counts.total():
+                        out.add(eid)
+                        break
                     need = _overlap_needed(counts.total(), other, floor) if other else None
                     if need is not None and _overlap_reaches(counts, other_counts, need):
                         out.add(eid)
