@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import SYMBOL_CLASS, WORD_CLASS, casefold, lower, upper
+from ._unicode import SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -255,13 +255,13 @@ def _require_no_control(label: str, value: str) -> None:
 
 _WS = re.compile(r"\s+")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MARK = re.compile(f"[{MARK_CLASS}]")
-_FORMAT = re.compile(f"[{FORMAT_CLASS}]")
-_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
-_SYMBOL = re.compile(f"[{SYMBOL_CLASS}]+")
+_MARK = LazyPattern(f"[{MARK_CLASS}]")
+_FORMAT = LazyPattern(f"[{FORMAT_CLASS}]")
+_PUNCT = LazyPattern(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
+_SYMBOL = LazyPattern(f"[{SYMBOL_CLASS}]+")
 _TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
-_NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
-_DOTTED = re.compile(rf"(?<![{WORD_CLASS}{MARK_CLASS}])(?:[a-z]\.)+[a-z]\.?$")
+_NON_IDENT = LazyPattern(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_DOTTED = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}])(?:[a-z]\.)+[a-z]\.?$")
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_LETTER = re.compile(r"(?<=[0-9])(?=[A-Z])")

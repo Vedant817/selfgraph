@@ -30,7 +30,7 @@ from ._serde import (
     from_iso,
     preference_edge_type,
 )
-from ._unicode import WORD_CLASS, casefold
+from ._unicode import WORD_CLASS, LazyPattern, casefold
 from .errors import NotFoundError, ValidationError
 from .extraction.chunking import count_tokens
 from .ids import _word_runs, content_hash, embedding_key, normalize_rel_type, normalize_text, profile_id
@@ -149,8 +149,8 @@ _FILLER = frozenset(
         "your",
     }
 )
-_IRREGULAR = re.compile(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLASS}])")
-_CLITIC = re.compile(
+_IRREGULAR = LazyPattern(rf"(?<![{WORD_CLASS}])(?:won|can)['’ʼ]t(?![{WORD_CLASS}])")
+_CLITIC = LazyPattern(
     rf"(?<=[{WORD_CLASS}])n['’ʼ]t(?![{WORD_CLASS}])|(?<=[{WORD_CLASS}])['’ʼ](?:s|ll|re|ve|d|m)(?![{WORD_CLASS}])"
 )
 _ACCENT = re.compile("([a-z\u00df-\u024f\u1e00-\u1eff])[\u0300-\u036f]+")
@@ -158,7 +158,7 @@ _CJK = (
     "\u1100-\u11ff\u3005\u3007\u3021-\u3029\u3038-\u303b\u3041-\u30ff\u3131-\u318e\u31f0-\u31ff"
     "\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
 )
-_CJK_PART = re.compile(f"([{_CJK}]+)|[^{_CJK}]+")
+_CJK_PART = LazyPattern(f"([{_CJK}]+)|[^{_CJK}]+")
 _YEAR = re.compile("[12][0-9]{3}")
 _ORDINAL = re.compile("[0-9]{1,2}(?:st|nd|rd|th)")
 _SHORT = re.compile("[0-9]{1,2}")
