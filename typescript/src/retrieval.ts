@@ -134,6 +134,7 @@ const DAY_NAME = new RegExp(
 const PAGE = 500;
 const MAX_POOL = 5000;
 const SEED_PAGE = 5000;
+const LIVE_SLACK = 16;
 const SEED_DOC_UNITS = 1 << 20;
 const SEED_ENTRY_UNITS = 256;
 const SEED_INDEX_MAX = 200_000;
@@ -655,8 +656,8 @@ async function scanSeeds(
 ): Promise<Array<[Entity, number]>> {
   const entries = asOf !== null || index === null ? null : await seedIndex(store, ns, index);
   if (entries !== null) {
-    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), null);
-    return bestSeeds(found, k).map(([e, s]) => [
+    const found = await live(store, ns, indexScores(entries, queryTokens, exact, keep), null, k);
+    return found.map(([e, s]) => [
       Object.fromEntries(
         Object.entries(e).map(([key, v]) => [key, v instanceof Date ? v : structuredClone(v)]),
       ) as Entity,
@@ -694,7 +695,7 @@ async function scanSeeds(
   let best: Array<[Entity, number]> = [];
   for await (const [page, docs] of scored()) {
     best = bestSeeds(
-      [...best, ...(await live(store, ns, seedScores(page, queryTokens, exact, stats!, docs), asOf))],
+      [...best, ...(await live(store, ns, seedScores(page, queryTokens, exact, stats!, docs), asOf, k))],
       k,
     );
   }
@@ -783,27 +784,35 @@ function indexScores(
 }
 
 /**
- * Drop the scored entities that their removed sources retired, unless the read is at a point in time.
+ * Keep the best k scored entities, judging retirement by removed sources only until k survive, unless at asOf.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param scored (Array<[Entity, number]>): entities with their scores.
  * @param asOf (AsOf | null): the time of the read, or null for now.
- * @return (Array<[Entity, number]>): the pairs whose entity is not retired, in order.
+ * @param k (number): the maximum number of entities to keep.
+ * @return (Array<[Entity, number]>): up to k pairs whose entity is not retired, best first.
  */
-async function live(
+export async function live(
   store: GraphPrimitives,
   ns: string,
   scored: Array<[Entity, number]>,
   asOf: ops.AsOf | null,
+  k: number,
 ): Promise<Array<[Entity, number]>> {
-  if (asOf !== null || !scored.length) return scored;
-  const retired = await ops.retiredEntities(
-    store,
-    ns,
-    scored.map(([e]) => e.id),
-  );
-  return scored.filter(([e]) => !retired.has(e.id));
+  const ranked = bestSeeds(scored, scored.length);
+  if (asOf !== null) return ranked.slice(0, k);
+  const kept: Array<[Entity, number]> = [];
+  for (let start = 0, size = k + LIVE_SLACK; kept.length < k && start < ranked.length; start += size, size *= 2) {
+    const window = ranked.slice(start, start + size);
+    const retired = await ops.retiredEntities(
+      store,
+      ns,
+      window.map(([e]) => e.id),
+    );
+    kept.push(...window.filter(([e]) => !retired.has(e.id)));
+  }
+  return kept.slice(0, k);
 }
 
 /**
@@ -966,7 +975,7 @@ async function embeddingSeeds(
     await ops.storeEmbeddings(store, ns, new Map(stale.map((eid) => [eid, [keys.get(eid)!, found.get(eid)!]])));
     if (cache.size + missing.size > EMBED_CACHE) cache.clear();
     for (const [eid, key] of missing) cache.set(cacheKey(eid), [key, found.get(eid)!]);
-    best = bestSeeds([...best, ...(await live(store, ns, scored, asOf))], k);
+    best = bestSeeds([...best, ...(await live(store, ns, scored, asOf, k))], k);
   }
   return best;
 }
