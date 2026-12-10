@@ -86,6 +86,8 @@ store.
   unit. Write groups in one process run one at a time.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
   does not block the event loop. TypeScript's `node:sqlite` is synchronous.
+- An insert reads the stored versions of its relations up to 256 ids per query,
+  like the other writable stores, not one query per relation.
 - It has no Cypher engine. `run_cypher` raises
   [`unsupported_read`](errors.md#unsupported_read); read through the typed calls.
 - It expands a leading `~` and creates the file's folder if needed. `:memory:`

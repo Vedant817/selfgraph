@@ -1,3 +1,4 @@
+import random
 import sys
 import unicodedata
 
@@ -243,3 +244,66 @@ def test_entity_type_colons_rejected(bad_type):
         str(caught.value)
         == f"entity type {bad_type!r} cannot contain ':', which separates an entity id's type and name"
     )
+
+
+_ID_ALPHABET = [
+    "a",
+    "B",
+    " ",
+    "-",
+    ":",
+    ".",
+    "+",
+    "#",
+    "\u0130",
+    "\ufb01",
+    "\u00e9",
+    "e\u0301",
+    "\u2122",
+    "\t",
+    "",
+    "1",
+]
+
+
+def _random_text(rng):
+    return "".join(rng.choice(_ID_ALPHABET) for _ in range(rng.randint(0, 8)))
+
+
+def _outcome(fn, *args):
+    try:
+        return fn(*args)
+    except ValidationError as exc:
+        return ("error", exc.code, exc.field, str(exc))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_cached_id_derivations_match_the_uncached_ones_on_random_text(seed):
+    rng = random.Random(seed)
+    for _ in range(50):
+        a, b, c = _random_text(rng), _random_text(rng), _random_text(rng)
+        cases = [
+            (ids.entity_id, (rng.choice(["Company", "Person", a]), b)),
+            (ids._canonical_id, (f"{a}:{b}",)),
+            (ids.normalize_rel_type, (a,)),
+            (ids.relation_id, (f"x:{a}", b, f"y:{c}")),
+        ]
+        for fn, args in cases:
+            expected = _outcome(fn.__wrapped__, *args)
+            assert _outcome(fn, *args) == expected
+            assert _outcome(fn, *args) == expected
+
+
+def test_repeated_entity_ids_canonicalise_each_name_once(monkeypatch):
+    calls = []
+    real = ids._canonical_name
+    monkeypatch.setattr(ids, "_canonical_name", lambda *args: calls.append(args) or real(*args))
+    assert {ids.entity_id("Company", "Repeat Once Holdings") for _ in range(50)} == {"company:repeat-once"}
+    assert len(calls) <= 1
+    assert ids.entity_id(type="Person", name="Kw Ann") == "person:kw-ann"
+    assert ids.relation_id(from_entity="a:x", type="knows", to_entity="b:y") == ids.relation_id("a:x", "KNOWS", "b:y")
+    for bad in (["x"], {"a": 1}, None, 3):
+        with pytest.raises(ValidationError) as caught:
+            ids.entity_id("Person", bad)
+        assert str(caught.value) == f"entity name must be a string, got {ids.type_name(bad)}"
+    assert ids._canonical_id({"a": 1}) == {"a": 1}

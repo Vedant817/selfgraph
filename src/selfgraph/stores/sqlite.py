@@ -499,6 +499,30 @@ class SQLiteStore(AutoCommitStore):
         )
         return [edge_row(r) for r in rows]
 
+    async def edge_versions(
+        self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]
+    ) -> list[dict] | None:
+        """Read edge versions for a bounded list of ids in one query.
+
+        @param ns (str): namespace.
+        @param from_label (str | None): source label, or None for any.
+        @param to_label (str | None): target label, or None for any.
+        @param ids (list[str]): edge ids.
+        @return (list[dict] | None): rows grouped by requested id in revision order, or None for more than 256 ids.
+        """
+        if len(ids) > 256:
+            return None
+        if not ids:
+            return []
+        where, params = [f"r.ns = ? AND r.sid IN ({_marks(ids)})"], [ns, *ids]
+        for clause, label in (("a.label = ?", from_label), ("b.label = ?", to_label)):
+            if label is not None:
+                where.append(clause)
+                params.append(label)
+        rows = await self._rows(f"{_EDGES} FROM {_JOIN} WHERE {' AND '.join(where)} ORDER BY r.revision, r.seq", params)
+        order = {rid: i for i, rid in enumerate(ids)}
+        return sorted((edge_row(r) for r in rows), key=lambda row: order[row["props"]["id"]])
+
     async def update_current_edge(self, ns: str, id: str, props: dict) -> None:
         """Merge properties into the current version of an edge.
 
