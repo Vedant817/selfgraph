@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { peerDependencies } from "../package.json";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
 import { isPlainObject, pyRepr } from "./internal/py.js";
@@ -28,6 +29,7 @@ import {
   parseJson,
   storeKind,
   switchSetting,
+  toolsSetting,
   version,
 } from "./runtime.js";
 
@@ -35,6 +37,7 @@ const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
 const MEMORY = "references/memory.md";
 const READ_ONLY_MEMORY = "references/memory-read-only.md";
+const WRITE_MEMORY = "references/memory-write.md";
 const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
 const TOML_TABLE = "mcp_servers.selfgraph";
@@ -98,13 +101,15 @@ export const HYDRADB_INSTALL_WARNING =
   "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server.";
 export const SERVER_COMMAND = "npx";
 const PACKAGE_SPEC = `${PACKAGE}@${version}`;
+const MCP_PACKAGE = "@modelcontextprotocol/sdk";
+const MCP_SPEC = `${MCP_PACKAGE}@${peerDependencies[MCP_PACKAGE].match(/\d+/)![0]}`;
 const PLATFORM_PACKAGES = ["darwin", "win32"].includes(process.platform) ? ["koffi"] : [];
 export const SERVER_ARGS = [
   "-y",
   "-p",
   PACKAGE_SPEC,
   "-p",
-  "@modelcontextprotocol/sdk",
+  MCP_SPEC,
   ...PLATFORM_PACKAGES.flatMap((name) => ["-p", name]),
   "selfgraph",
   "mcp",
@@ -220,17 +225,20 @@ function skillFiles(): Record<string, string> {
 /**
  * The TypeScript skill files install writes, with the memory reference that matches the server.
  *
- * @param readOnly (boolean): whether the server is read-only, so the memory reference names no write tool.
+ * @param memory (string): the reference whose tools and arguments the server serves, written as references/memory.md.
  * @return (Record<string, string>): relative paths and text.
  */
-function installedSkill(readOnly: boolean): Record<string, string> {
+function installedSkill(memory: string = MEMORY): Record<string, string> {
   const all = skillFiles();
   const files = Object.fromEntries(
     Object.entries(all).filter(
-      ([rel]) => !rel.startsWith("typescript/") && !rel.startsWith("examples/") && rel !== READ_ONLY_MEMORY,
+      ([rel]) =>
+        !rel.startsWith("typescript/") &&
+        !rel.startsWith("examples/") &&
+        ![READ_ONLY_MEMORY, WRITE_MEMORY].includes(rel),
     ),
   );
-  return { ...files, "SKILL.md": all["typescript/SKILL.md"]!, ...(readOnly && { [MEMORY]: all[READ_ONLY_MEMORY]! }) };
+  return { ...files, "SKILL.md": all["typescript/SKILL.md"]!, [MEMORY]: all[memory]! };
 }
 
 /**
@@ -299,6 +307,29 @@ function entryReadOnly(text: string, key: string | null): boolean {
     return switchSetting(entryEnv(text, key).SELFGRAPH_READ_ONLY ?? null);
   } catch (exc) {
     if (exc instanceof ValidationError) return true;
+    throw exc;
+  }
+}
+
+/**
+ * Pick the memory reference whose tools and arguments an entry's server serves: --tools in its args over its env.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (string): the read-only reference, the core one, or the one for the write profile and larger.
+ */
+function entryMemory(text: string, key: string | null): string {
+  if (entryReadOnly(text, key)) return READ_ONLY_MEMORY;
+  let tools: string | null = entryEnv(text, key).SELFGRAPH_TOOLS ?? null;
+  const args = entryArgs(text, key);
+  for (const [i, arg] of args.entries()) {
+    const [name, value] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg];
+    if (name === "--tools") tools = value ?? args[i + 1] ?? "";
+  }
+  try {
+    return toolsSetting(tools) === "core" ? MEMORY : WRITE_MEMORY;
+  } catch (exc) {
+    if (exc instanceof ValidationError) return MEMORY;
     throw exc;
   }
 }
@@ -709,7 +740,7 @@ export function planInstall(
           }),
         };
     const notes = agent.notes?.[scope];
-    let locked = false;
+    let memory = MEMORY;
     for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : []), ...(notes ? [notes] : [])]) {
       const path = join(roots[scope], rel);
       const shown = scope === "project" ? rel : `~/${rel}`;
@@ -718,7 +749,7 @@ export function planInstall(
       let text: string | null;
       let files: Record<string, string> | undefined;
       if (rel === notes) {
-        const block = options.remove ? null : `${NOTES_START}\n${installedSkill(locked)[MEMORY]}${NOTES_END}\n`;
+        const block = options.remove ? null : `${NOTES_START}\n${installedSkill(memory)[MEMORY]}${NOTES_END}\n`;
         text = mergeBlock(old, block, NOTES_BLOCK, rel.endsWith(".mdc") ? MDC_HEAD : "", drop);
       } else if (rel !== SKILL) {
         const write = (value: ServerEntry | null) =>
@@ -734,12 +765,12 @@ export function planInstall(
             ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
             : null;
         if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
-        if (entry && text !== null) locked = entryReadOnly(text, agent.key);
+        if (entry && text !== null) memory = entryMemory(text, agent.key);
       } else if (options.remove) {
         text = lstatSync(dirname(path), { throwIfNoEntry: false })?.isSymbolicLink() ? old : null;
         files = {};
       } else {
-        files = installedSkill(locked);
+        files = installedSkill(memory);
         text = files["SKILL.md"]!;
       }
       const isPrivate = scope === "user" && rel === agent.files[scope];
@@ -873,8 +904,7 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
     if (dryRun && c.changed) lines.push(...diff(c));
     const skillGone = c.changed && c.files !== undefined && c.text === null;
     if (skillGone) {
-      const written = { ...installedSkill(false), ...installedSkill(true) };
-      const gone = new Set(Object.keys(written).map((rel) => join(dirname(c.path), rel)));
+      const gone = new Set(Object.keys(installedSkill()).map((rel) => join(dirname(c.path), rel)));
       const folders = leftEmpty(dirname(c.path), gone);
       const skills = dirname(dirname(c.path));
       if (
@@ -1154,7 +1184,8 @@ function keepArgs(previous: unknown, next: string[]): string[] {
   if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
   const wanted = packagesOf(next).filter(isStorePackage);
   const names = wanted.map(packageName);
-  const store = (spec: string) => (!isStorePackage(spec) || names.includes(packageName(spec))) && spec !== PACKAGE;
+  const store = (spec: string) =>
+    (!isStorePackage(spec) || names.includes(packageName(spec))) && spec !== PACKAGE && spec !== MCP_PACKAGE;
   const defaults = packagesOf(SERVER_ARGS);
   if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
     return withPackages(previous, [...defaults, ...wanted], store);

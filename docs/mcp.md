@@ -37,9 +37,13 @@ selfgraph --store kuzu --uri ./graph.kuzu install --global
   The TypeScript command writes the TypeScript version of the skill.
 - For the other agents, it adds a memory block to the agent's instructions file:
   when to call `retrieve`, what to save with `insert_text`, and how to keep one
-  namespace per project. The skill and the memory block name only tools that
-  every profile serves; for a read-only entry, the memory block says the server
-  cannot save and names no write tool. The block sits between
+  namespace per project. The skill's `references/memory.md` and the memory block
+  name only tools and arguments the entry's server serves. With the core
+  profile they tell the agent to save a changed fact as a correction, since
+  retiring the old one with `replace_source` needs `--tools write` or larger;
+  with those profiles they name `replace_source`. For a read-only entry they say the server cannot save, and name
+  no write tool and no `use_namespace`, which a read-only server leaves out
+  unless started with `--no-pin-namespace`. The block sits between
   `<!-- >>> selfgraph memory >>> -->` markers; the rest of the file is kept as is.
   The block is found whether its lines end in LF or CRLF, and a CRLF block is
   rewritten with CRLF, so a checkout with git `autocrlf` gets no second block.
@@ -88,9 +92,10 @@ the `npx` command below, and adds the package the store needs: `-p kuzu` for
 embedded Kuzu, `-p falkordb`, or `-p pg`. Run again over an
 existing `npx` entry, it keeps its arguments and adds whichever of
 `@hydradb/selfgraph`, `@modelcontextprotocol/sdk`, and the store package they
-lack. It pins `@hydradb/selfgraph` to the version that runs the install, and
-replaces an unversioned `@hydradb/selfgraph` with that pin; a version already
-in the entry is kept. Restart or reload the agent afterwards.
+lack. It pins `@hydradb/selfgraph` to the version that runs the install and
+`@modelcontextprotocol/sdk` to the major version it supports, such as
+`@modelcontextprotocol/sdk@1`, and replaces an unversioned spec of either with
+that pin; a version already in the entry is kept. Restart or reload the agent afterwards.
 
 ## Client config
 
@@ -115,7 +120,7 @@ launches it from its config:
 ```
 
 For TypeScript, use `"command": "npx"` with
-`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"]`.
+`"args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk@1", "selfgraph", "mcp"]`.
 Neo4j, Memgraph, HydraDB, and SQLite, the default store on Node 22.13 or later,
 need no extra package. For embedded Kuzu add `-p kuzu`, for FalkorDB
 `-p falkordb`, and for Postgres `-p pg`. The first start with `kuzu` downloads
