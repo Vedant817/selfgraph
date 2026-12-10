@@ -21,7 +21,7 @@ except SelfGraphError as exc:
 | `NotFoundError` | `not_found` | A required record does not exist. |
 | `ConflictError` | `already_exists` | A write conflicts with the current state, such as `create` with an existing id. |
 | `SetupError` | `missing_package` | An LLM dependency is missing when constructing the client or graph. |
-| `ExtractionError` | `extraction_failed` | Text extraction fails (a missing or rejected API key, an unknown model, or a call that failed with nothing extracted). |
+| `ExtractionError` | `extraction_failed` | Text extraction or the LLM contradiction judge fails (a missing or rejected API key, an unknown model, a call that failed with nothing extracted, or a failed judge call). |
 | `PromptTemplateError` | `invalid_prompt_template` | An extraction prompt template is malformed. |
 | `StoreError` | `query_failed` | The backend rejects a query, a connection fails, or the graph or store is closed. |
 | `TransientError` | `write_conflict` | A `StoreError` from a concurrent write conflict that still failed after the SDK's retries, a busy server, or a dropped connection. Retry it. |
