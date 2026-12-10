@@ -45,6 +45,8 @@ _HOOKS = ("post-commit", "post-merge", "post-checkout")
 _HOOK_START = "# >>> selfgraph code hook >>>"
 _HOOK_END = "# <<< selfgraph code hook <<<"
 _HOOK_BLOCK = re.compile(rf"^{re.escape(_HOOK_START)}\r?\n.*?^{re.escape(_HOOK_END)}(?:\r?\n)?", re.M | re.S)
+_SH_SHELLS = frozenset({"sh", "bash", "dash", "ash", "ksh", "zsh"})
+_HOOK_EXEC = re.compile(r"^[ \t]*exec[ \t]+(?![0-9]*[<>&])\S", re.M)
 _NOTES_START = "<!-- >>> selfgraph memory >>> -->"
 _NOTES_END = "<!-- <<< selfgraph memory <<< -->"
 _NOTES_BLOCK = re.compile(rf"^{re.escape(_NOTES_START)}\r?\n.*?^{re.escape(_NOTES_END)}(?:\r?\n)?", re.M | re.S)
@@ -1099,6 +1101,48 @@ def _git_hooks() -> tuple[str, str]:
     return prefix.rstrip("/"), hooks
 
 
+def _hook_shell(text: str) -> str:
+    """Name the program a hook script's shebang runs, or sh when it has none.
+
+    @param text (str): the hook's text.
+    @return (str): the program's base name.
+    """
+    first = text.split("\n", 1)[0].strip()
+    words = first[2:].split() if first.startswith("#!") else []
+    if words and os.path.basename(words[0]) == "env":
+        words = [w for w in words[1:] if not w.startswith("-") and "=" not in w]
+    return os.path.basename(words[0]) if words else "sh"
+
+
+def _check_hook(path: Path, shown: str, text: str | None) -> None:
+    """Refuse to change a hook that is a symlink, or to add the block to one it cannot run in.
+
+    @param path (Path): the hook.
+    @param shown (str): the hook as shown to the user.
+    @param text (str | None): the hook's text, or None when it does not exist.
+    @return (None): nothing.
+    """
+    if path.is_symlink():
+        raise ValidationError(
+            f"{shown} is a symlink and code hook install never writes through one; add the selfgraph "
+            "lines to the script it points to by hand, or replace the link with a file"
+        )
+    if not text or not text.strip() or _HOOK_BLOCK.search(text):
+        return
+    shell = _hook_shell(text)
+    if shell not in _SH_SHELLS:
+        raise ValidationError(
+            f"{shown} runs with {shell}, not sh, so the selfgraph lines would break it; "
+            "call selfgraph code index from it by hand"
+        )
+    lines = [line.strip() for line in text.split("\n") if line.strip() and not line.strip().startswith("#")]
+    if _HOOK_EXEC.search(text) or (lines and re.match(r"exit\b", lines[-1])):
+        raise ValidationError(
+            f"{shown} can stop at exec or exit, so lines added at its end would never run; "
+            "call selfgraph code index from it by hand before that line"
+        )
+
+
 def plan_hooks(
     directories: Sequence[str], *, remove: bool, command: Sequence[str], settings: Mapping[str, str]
 ) -> list[Change]:
@@ -1128,6 +1172,8 @@ def plan_hooks(
         shown = f"{hooks}/{name}"
         old = _read(Path(shown), shown)
         new = merge_hook(old, block)
+        if new != old:
+            _check_hook(Path(shown), shown, old)
         if old is not None or new is not None:
             changes.append(Change(name, Path(shown), shown, new, new != old))
     return changes
