@@ -53,6 +53,7 @@ IGNORE_FILES = (".gitignore", ".selfgraphignore")
 _NESTED_CONFIGS = {"go.mod": "go", "Cargo.toml": "rust"}
 _GENERATED = re.compile(r"(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$", re.IGNORECASE)
 _IGNORE_FILE_BYTES = 65_536
+_GIT_CONFIG_BYTES = 4 << 20
 _LIMIT_KEYS = tuple(CodeLimits.model_fields)
 
 
@@ -170,14 +171,15 @@ def ignore_rules(directory: str, rel: str, names: Collection[str]) -> tuple[list
     return rules, failed
 
 
-def _git_file(path: str) -> str | None:
+def _git_file(path: str, limit: int = _IGNORE_FILE_BYTES) -> str | None:
     """Read a file git reads, following a link, or None when it or its link target does not exist.
 
     @param path (str): the file path.
-    @return (str | None): the text; raises OSError when it exists but cannot be read or is over 64 KiB.
+    @param limit (int): the most bytes to read, 64 KiB unless given.
+    @return (str | None): the text; raises OSError when it exists but cannot be read or is over the limit.
     """
     try:
-        data = _read(os.path.realpath(path), _IGNORE_FILE_BYTES)
+        data = _read(os.path.realpath(path), limit)
     except (FileNotFoundError, NotADirectoryError):
         return None
     if data is None:
@@ -201,7 +203,7 @@ def _git_rules(root: str) -> list[Rule]:
     configs = (os.path.join(xdg, "git", "config"), os.path.join(home, ".gitconfig"), os.path.join(common, "config"))
     for config in configs:
         section = ""
-        for raw in (_git_file(config) or "").split("\n"):
+        for raw in (_git_file(config, _GIT_CONFIG_BYTES) or "").split("\n"):
             line = raw.strip()
             if line.startswith("["):
                 section = line[1 : line.find("]")].strip().lower()

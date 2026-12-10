@@ -1144,11 +1144,14 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
     @param globs (list[Glob]): the compiled globs.
     @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other
         entry still on disk outside the ignore rules git applies; each matched entry that could not be read; and each
-        directory skipped because it or an ignore file that applies to it could not be read, with the reason.
+        directory skipped because it is ignored from above or it or an ignore file that applies to it could not be
+        read, with the reason.
     """
     scan = FolderScan()
     lead, outer, excluded, unread = outer_rules(str(folder))
     scan.unreadable += [("", f"{name} above it is a link, over 64 KiB, or cannot be read") for name in unread]
+    if excluded and not unread:
+        scan.unreadable.append(("", "an ignore rule above it excludes it"))
     if excluded or unread:
         return scan
     at = lead + "/" if lead else ""
@@ -1272,8 +1275,8 @@ async def sync_files(
     @param changed (Collection[str]): the files to read and sync.
     @param inside (str | None): the real directory a linked file must lead into, or None to follow any link.
     @param options (Any): remove_missing, resolver, contradiction, chunking, and force for insert.sync; remove_missing
-        retires nothing when a directory could not be read.
-    @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
+        retires nothing when a directory was skipped.
+    @return (SyncResult): the result, with a source_skipped warning per directory or file that was skipped.
     """
     if scan.unreadable:
         options["remove_missing"] = False
