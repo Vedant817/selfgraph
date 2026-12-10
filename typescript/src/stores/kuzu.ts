@@ -1386,13 +1386,21 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Delete the edge keys of deleted edges.
+   * Delete the edge keys of deleted edges, keeping each one whose source still has an edge with its id.
    *
    * @param ns (string): namespace.
    * @param sids (readonly string[]): the deleted edge ids.
    */
   private async dropEdgeKeys(ns: string, sids: readonly string[]): Promise<void> {
-    const pks = [...new Set(sids)].sort(comparePy).map((sid) => pk(ns, sid));
+    const rows = [...new Set(sids)].sort(comparePy).map((sid) => ({ pk: pk(ns, sid), sid }));
+    if (!rows.length) return;
+    const live = await this._run(
+      "UNWIND $rows AS row MATCH (e:E {pk: row.pk}) WITH row, e.src AS src MATCH (a:N {pk: src})-[r:R]->(:N) " +
+        "WHERE r.ns = $ns AND r.sid = row.sid RETURN DISTINCT row.pk AS pk",
+      { rows, ns },
+    );
+    const kept = new Set(live.rows.map((r) => r.pk));
+    const pks = rows.map((r) => r.pk).filter((key) => !kept.has(key));
     if (pks.length) await this._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", { pks });
   }
 

@@ -743,15 +743,32 @@ class CypherPrimitives(CypherRunner):
         await self._run(f"MERGE (k:{L_EDGE_KEY} {{id:$id, ns:$ns}})", _EDGE_KEYS_DONE)
 
     async def _drop_edge_keys(self, ns: str, ids: list[str]) -> None:
-        """Delete the EdgeKey nodes of deleted edges.
+        """Delete the EdgeKey nodes of deleted edges, keeping each one whose source still has an edge with its id.
 
         @param ns (str): namespace.
         @param ids (list[str]): the deleted edge ids.
         @return (None): nothing.
         """
-        if ids:
+        if not ids:
+            return
+        keys = await self._run(
+            f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids "
+            "RETURN k.id AS id, k.label AS label, k.src AS src",
+            {"ns": ns, "ids": ids},
+        )
+        live: set[str] = set()
+        for label in {r["label"] for r in keys.rows if r["label"]}:
+            rows = [{"id": r["id"], "src": r["src"]} for r in keys.rows if r["label"] == label]
+            res = await self._run(
+                f"UNWIND $rows AS row MATCH (a:{quote_label(label)} {{id: row.src, ns: $ns}})-[r]->() "
+                "WHERE r.id = row.id AND r.ns = $ns RETURN DISTINCT row.id AS id",
+                {"rows": rows, "ns": ns},
+            )
+            live.update(r["id"] for r in res.rows)
+        doomed = [r["id"] for r in keys.rows if r["id"] not in live]
+        if doomed:
             await self._run(
-                f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k", {"ns": ns, "ids": ids}
+                f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k", {"ns": ns, "ids": doomed}
             )
 
     async def _detach_delete(self, ns: str, label: str, where: str, params: dict[str, Any], *, counted: bool) -> int:

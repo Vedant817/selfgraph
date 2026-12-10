@@ -5,7 +5,7 @@ import contextlib
 import math
 import threading
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache, partial
@@ -1454,6 +1454,7 @@ async def _rewrite_refs(
     via: dict[str, dict[str, None]],
     held: list[tuple[MergeRewrite, list[EvidenceInput]]],
     survivor_wins: bool = False,
+    gone: Collection[str] = (),
 ) -> Extraction:
     """Point every reference to a merged candidate at its target and record each rewrite on the merges it involves.
 
@@ -1470,6 +1471,7 @@ async def _rewrite_refs(
     @param held (list[tuple[MergeRewrite, list[EvidenceInput]]]): receives each dropped rewrite with the evidence its
         relation stated, which save_merges completes with the insert's source evidence.
     @param survivor_wins (bool): a moved relation keeps the properties the target's current relation already has.
+    @param gone (Collection[str]): the relation, preference, and decision ids the merge deletes, read as not stored.
     @return (Extraction): the facts with rewritten relations, preferences, and decisions.
     """
 
@@ -1493,12 +1495,12 @@ async def _rewrite_refs(
             continue
         new = rel.model_copy(update={"from_entity": m(rel.from_entity), "to_entity": m(rel.to_entity)})
         old_id, new_id = _rid_of(rel), _rid_of(new)
-        current = await _ops.get_relation_current(runner, ns, new_id) if survivor_wins else None
+        current = await _ops.get_relation_current(runner, ns, new_id) if survivor_wins and new_id not in gone else None
         if current is not None:
             new = new.model_copy(update={"properties": {**new.properties, **current.properties}})
         refs = {rel.from_entity, rel.to_entity}
         rel_refs[old_id] = refs
-        existed = new_id in kept_rids or await _ops.relation_exists(runner, ns, new_id)
+        existed = new_id in kept_rids or (new_id not in gone and await _ops.relation_exists(runner, ns, new_id))
         original, rewritten = _dump(rel, exclude=_UNRECORDED), _dump(new, exclude=_UNRECORDED)
         loop = new.from_entity == new.to_entity and rel.from_entity != rel.to_entity
         rewrite = MergeRewrite(
@@ -1535,7 +1537,7 @@ async def _rewrite_refs(
             }
         )
         new_id = new.id or _ids.preference_id(new.subject_entity, new.stance, new.key, new.value_entity)
-        existed = await _ops.preference_exists(runner, ns, new_id)
+        existed = new_id not in gone and await _ops.preference_exists(runner, ns, new_id)
         note(
             MergeRewrite(kind="preference", id=new_id, original=_dump(pref), rewritten=_dump(new), existed=existed),
             refs,
@@ -1559,7 +1561,7 @@ async def _rewrite_refs(
             }
         )
         new_id = new.id or _ids.decision_id(new.actor_entity, new.title)
-        existed = await runner.node_exists(ns, L_TRACE, new_id)
+        existed = new_id not in gone and await runner.node_exists(ns, L_TRACE, new_id)
         note(MergeRewrite(kind="decision", id=new_id, original=_dump(dec), rewritten=_dump(new), existed=existed), refs)
         decisions.append(new)
     return facts.model_copy(update={"relations": relations, "preferences": preferences, "decisions": decisions})
@@ -1867,11 +1869,12 @@ async def merge_entities(
         *await _ops._preferences_about(runner, ns, {absorbed_id}),
     ]
     prefs = {e["props"]["id"]: _ops._preference_of(e) for e in pref_edges if e["type"] in PREFERENCE_EDGE_TYPES}
-    tids = set(await _ops._traces_touching_entities(runner, ns, [absorbed_id]))
+    touching = await _ops._traces_touching_entities(runner, ns, [absorbed_id])
+    tids = set(touching)
     considered = await _ops._edges_into(runner, ns, L_TRACE, L_ENTITY, "to_in", [absorbed_id], type=R_CONSIDERED)
     tids |= {e["from_id"] for e in considered}
     traces = await _ops.get_traces(runner, ns, sorted(tids))
-    moving = {r.id for r in current}
+    moving = {r.id for r in current} | await _finish_moves(runner, ns, survivor_id, absorbed)
     facts = Extraction(
         relations=[
             RelationInput(
@@ -1902,16 +1905,7 @@ async def merge_entities(
     )
     evidence = {r.id: [decode_evidence(row) for row in await _evidence_rows(runner, ns, r.id)] for r in current}
     own = [decode_evidence(row) for row in await _evidence_rows(runner, ns, absorbed_id)]
-    for rid in _ops._dedup_list(e["props"]["id"] for e in edges):
-        await runner.delete_edges(ns, rid)
-        await _ops._delete_evidence(runner, ns, rid)
-    for pid in sorted(prefs):
-        await runner.delete_edges(ns, pid)
-    for tid in sorted(tids):
-        await _ops._delete_trace_quietly(runner, ns, tid)
-    await runner.delete_nodes(ns, L_PROFILE, [profile])
-    await _ops._delete_evidence(runner, ns, absorbed_id)
-    await _ops.delete_entity_nodes(runner, ns, [absorbed_id])
+    rids = _ops._dedup_list(e["props"]["id"] for e in edges)
 
     at = now()
     candidate = EntityInput(**absorbed.model_dump(include={"type", "name", "aliases", "external_ids", "properties"}))
@@ -1925,10 +1919,22 @@ async def merge_entities(
     resolution, held = Resolution(facts, [merge]), []
     mapping = {absorbed_id: survivor_id}
     rewritten = await _rewrite_refs(
-        runner, ns, facts, mapping, {absorbed_id: merge}, resolution.warnings, resolution.via, held, True
+        runner,
+        ns,
+        facts,
+        mapping,
+        {absorbed_id: merge},
+        resolution.warnings,
+        resolution.via,
+        held,
+        True,
+        {*rids, *prefs, *tids},
     )
     for rw, _ in held:
         rw.evidence = evidence.pop(_rid_of(RelationInput.model_validate(rw.original)))
+    records = await save_merges(
+        runner, ns, resolution, source_id=source_id, source_version=None, evidence=[], created_at=at
+    )
     [entity] = await _ops.upsert_entities(
         runner,
         ns,
@@ -1938,6 +1944,16 @@ async def merge_entities(
         via={survivor_id: [_ids.entity_merge_id(survivor_id, absorbed_id)]},
     )
     items = [(rel, evidence[rid]) for rid, rel in zip(evidence, rewritten.relations, strict=True)]
+    pids = [
+        p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in rewritten.preferences
+    ]
+    dids = [d.id or _ids.decision_id(d.actor_entity, d.title) for d in rewritten.decisions]
+    moved = dict(zip([*sorted(prefs), *(d.id for d in traces)], [*pids, *dids], strict=True))
+    for rid in (rid for rid, (rel, _) in zip(evidence, items, strict=True) if _rid_of(rel) == rid):
+        await runner.delete_edges(ns, rid)
+    for pid in sorted(prefs):
+        if moved[pid] == pid:
+            await runner.delete_edges(ns, pid)
     relations = await _ops.upsert_relations(
         runner,
         ns,
@@ -1953,23 +1969,28 @@ async def merge_entities(
         await _ops.upsert_trace(
             runner,
             ns,
-            tid=d.id or _ids.decision_id(d.actor_entity, d.title),
+            tid=tid,
             step_rel_ids=list(d.steps),
             status=d.status or "completed",
             created_at=at,
             **d.model_dump(include={"title", "actor_entity", "summary", "rationale", "outcome_entity", "event_time"}),
             alternative_entities=list(d.alternative_entities),
         )
-        for d in rewritten.decisions
+        for tid, d in zip(dids, rewritten.decisions, strict=True)
     ]
-    pids = [
-        p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in rewritten.preferences
-    ]
-    moved = zip([*sorted(prefs), *(d.id for d in traces)], [*pids, *(d.id for d in decisions)], strict=True)
-    await _move_evidence(runner, ns, dict(moved))
-    records = await save_merges(
-        runner, ns, resolution, source_id=source_id, source_version=None, evidence=[], created_at=at
-    )
+    await _move_evidence(runner, ns, moved)
+    for tid in sorted(tids):
+        if moved.get(tid) != tid:
+            await _ops._delete_moved_trace(runner, ns, tid, touching.get(tid, ()))
+    for pid in sorted(prefs):
+        if moved[pid] != pid:
+            await runner.delete_edges(ns, pid)
+    for rid in (rid for rid in rids if rid not in {_rid_of(rel) for rel in rewritten.relations}):
+        await _ops._delete_evidence(runner, ns, rid)
+        await runner.delete_edges(ns, rid)
+    await runner.delete_nodes(ns, L_PROFILE, [profile])
+    await _ops._delete_evidence(runner, ns, absorbed_id)
+    await _ops.delete_entity_nodes(runner, ns, [absorbed_id])
     return InsertResult(
         created_at=at,
         entities=[entity],
@@ -1982,6 +2003,60 @@ async def merge_entities(
         ],
         merges=records,
     )
+
+
+async def _finish_moves(runner: Any, ns: str, survivor_id: str, absorbed: Entity) -> set[str]:
+    """Write again what a cut-off merge of the same pair deleted to move under the same id, from its record.
+
+    A relation or preference that keeps its id is deleted before it is written on the survivor, since one id holds one
+    pair of ends. The record is written first, so it still names each one; a relation is written again until its
+    evidence carries the merge. A record older than the absorbed entity belongs to an earlier merge, and is left alone.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param survivor_id (str): the surviving entity.
+    @param absorbed (Entity): the absorbed entity.
+    @return (set[str]): the ids of the relations the record moves under their own ids.
+    """
+    mid = _ids.entity_merge_id(survivor_id, absorbed.id)
+    stored = list((await _ops._nodes_by_id(runner, ns, L_MERGE, [mid])).values())
+    records = [r for r in await decode_merges(runner, ns, stored) if r.reverted_at is None]
+    if not records or records[0].created_at < absorbed.created_at:
+        return set()
+    via = _ops.via_of([mid])
+    kept = set()
+    for rw in records[0].rewrites:
+        if rw.dropped or rw.kind == "decision":
+            continue
+        if rw.kind == "preference":
+            pref = PreferenceInput.model_validate(rw.original)
+            pid = pref.id or _ids.preference_id(pref.subject_entity, pref.stance, pref.key, pref.value_entity)
+            if rw.id == pid and not await _ops.preference_exists(runner, ns, rw.id):
+                await _ops.upsert_preferences(
+                    runner,
+                    ns,
+                    [PreferenceInput.model_validate(rw.rewritten)],
+                    default_event_time=None,
+                    created_at=now(),
+                    settle=False,
+                )
+            continue
+        if rw.id != _rid_of(RelationInput.model_validate(rw.original)):
+            continue
+        kept.add(rw.id)
+        rows = await _evidence_rows(runner, ns, rw.id)
+        if await _ops.relation_exists(runner, ns, rw.id) and all(via in _ops.evidence_via(r) for r in rows):
+            continue
+        await runner.delete_edges(ns, rw.id)
+        await _ops.upsert_relations(
+            runner,
+            ns,
+            [(RelationInput.model_validate(rw.rewritten), [decode_evidence(r) for r in rows])],
+            default_event_time=None,
+            created_at=now(),
+            via=[[[via]] * len(rows)],
+        )
+    return kept
 
 
 async def merge_bridges(

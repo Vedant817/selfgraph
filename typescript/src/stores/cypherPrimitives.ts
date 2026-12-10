@@ -510,13 +510,30 @@ export abstract class CypherPrimitives extends CypherRunner implements GraphPrim
   }
 
   /**
-   * Delete the EdgeKey nodes of deleted edges.
+   * Delete the EdgeKey nodes of deleted edges, keeping each one whose source still has an edge with its id.
    *
    * @param ns (string): namespace.
    * @param ids (readonly unknown[]): the deleted edge ids.
    */
   private async dropEdgeKeys(ns: string, ids: readonly unknown[]): Promise<void> {
-    if (ids.length) await this._run(`MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k`, { ns, ids });
+    if (!ids.length) return;
+    const keys = await this._run(
+      `MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids RETURN k.id AS id, k.label AS label, k.src AS src`,
+      { ns, ids: [...ids] },
+    );
+    const live = new Set<unknown>();
+    for (const label of new Set(keys.rows.map((r) => r.label).filter(Boolean))) {
+      const rows = keys.rows.filter((r) => r.label === label).map((r) => ({ id: r.id, src: r.src }));
+      const res = await this._run(
+        `UNWIND $rows AS row MATCH (a:${quoteLabel(label as string)} {id: row.src, ns: $ns})-[r]->() ` +
+          "WHERE r.id = row.id AND r.ns = $ns RETURN DISTINCT row.id AS id",
+        { rows, ns },
+      );
+      for (const r of res.rows) live.add(r.id);
+    }
+    const doomed = keys.rows.map((r) => r.id).filter((id) => !live.has(id));
+    if (doomed.length)
+      await this._run(`MATCH (k:${L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k`, { ns, ids: doomed });
   }
 
   /**
