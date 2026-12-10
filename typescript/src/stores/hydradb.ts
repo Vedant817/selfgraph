@@ -27,6 +27,7 @@ import { hasSurrogate } from "../validate.js";
 import {
   type BoltStoreOptions,
   boltFailure,
+  confirmLost,
   errorCode,
   hiddenDriver,
   queryError,
@@ -603,7 +604,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       });
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
-      throw this.error(exc);
+      throw await confirmLost(this.error(exc), this.driver, this.uri.getSecretValue(), this.database);
     }
   }
 
@@ -651,7 +652,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       });
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
-      throw this.error(exc);
+      throw await confirmLost(this.error(exc), this.driver, this.uri.getSecretValue(), this.database);
     }
     const version = typeof agent === "string" ? SERVER_VERSION.exec(agent) : null;
     if (version === null) return;

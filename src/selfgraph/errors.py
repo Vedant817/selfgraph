@@ -76,6 +76,7 @@ ErrorCode = Literal[
     "write_too_large",
     "write_conflict",
     "store_busy",
+    "connection_lost",
     "internal_error",
 ]
 HINTS: dict[ErrorCode, str] = {
@@ -280,6 +281,10 @@ HINTS: dict[ErrorCode, str] = {
         "deterministic and inserts are upserts, so a retry does not duplicate anything."
     ),
     "store_busy": "The server timed out or was too busy to take the query. Run the same call again after a moment.",
+    "connection_lost": (
+        "The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an "
+        "idle connection or the server restarts. Run the same call again; it opens a new connection."
+    ),
     "internal_error": (
         "An unexpected error reached the CLI or MCP boundary and was not mapped to a specific code. The message "
         "keeps the original error with any credentials masked. Report it with the message if it persists."
@@ -663,6 +668,15 @@ _CONNECT_CODES = {
     errno.EHOSTUNREACH: "host unreachable",
     errno.ETIMEDOUT: "connection timed out",
 }
+_LOST_MARKERS = (
+    "defunct connection",
+    "closed by server",
+    "connection reset",
+    "socket closed unexpectedly",
+    "broken pipe",
+)
+_CONNECT_MARKERS = ("couldn't connect", "failed to connect", "failed to establish", "connecting to")
+_DROPPED_MARKERS = ("read econnreset", "write econnreset", "write epipe")
 _LOOKUP_CODES = {socket.EAI_NONAME: "host not found", socket.EAI_AGAIN: "host lookup failed"}
 _DANGLING = re.compile(r":[\s.]*$")
 _DRIVER_BOILERPLATE = re.compile(
@@ -827,6 +841,18 @@ def connection_reason(exc: BaseException) -> str:
     @return (str): the phrase, or the error's reason.
     """
     return _connect_failure(exc, set()) or error_reason(exc)
+
+
+def connection_lost(exc: BaseException) -> bool:
+    """Report whether a driver error says an open connection dropped, rather than that a connection could not be made.
+
+    @param exc (BaseException): the driver error.
+    @return (bool): True when the server or the network closed a connection that was already open.
+    """
+    lowered = str(exc).lower()
+    if any(k in lowered for k in _DROPPED_MARKERS):
+        return True
+    return any(k in lowered for k in _LOST_MARKERS) and not any(k in lowered for k in _CONNECT_MARKERS)
 
 
 def error_reason(exc: BaseException) -> str:

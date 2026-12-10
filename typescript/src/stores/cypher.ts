@@ -12,6 +12,7 @@ import {
   type BoltDriverConfig,
   type BoltStoreOptions,
   boltError,
+  confirmLost,
   errorCode,
   hiddenDriver,
   queryError,
@@ -194,7 +195,12 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
       ) {
         throw cypherTimeoutError(timeout, exc);
       }
-      throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
+      throw await confirmLost(
+        translateCypherError(exc, this.uri.getSecretValue(), this.database),
+        this.driver,
+        this.uri.getSecretValue(),
+        this.database,
+      );
     } finally {
       await session.close().catch(() => undefined);
     }
@@ -375,12 +381,17 @@ export class CypherStore extends CypherPrimitives implements GraphStore {
         await writer.releaseKeys();
       } catch (exc) {
         await tx.rollback().catch(() => undefined);
-        throw exc;
+        throw await confirmLost(exc, this.driver, this.uri.getSecretValue(), this.database);
       }
       try {
         await tx.commit();
       } catch (exc) {
-        throw translateCypherError(exc, this.uri.getSecretValue(), this.database);
+        throw await confirmLost(
+          translateCypherError(exc, this.uri.getSecretValue(), this.database),
+          this.driver,
+          this.uri.getSecretValue(),
+          this.database,
+        );
       }
       return result;
     } finally {

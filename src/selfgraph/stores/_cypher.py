@@ -16,6 +16,7 @@ from ..errors import (
     StoreError,
     TransientError,
     ValidationError,
+    connection_lost,
     connection_reason,
     escape_controls,
     mask_uri,
@@ -159,23 +160,25 @@ def bolt_driver(uri: str, auth: Any, *, store: str = "the store", **kwargs: Any)
 
 
 def bolt_failure(exc: BaseException) -> str | None:
-    """Classify a Bolt driver error as a login failure, a missing database, or an unreachable server.
+    """Classify a Bolt error as a failed login, a missing database, a dropped connection, or an unreachable server.
 
     @param exc (BaseException): the driver exception.
-    @return (str | None): "auth", "database", or "unreachable", or None when the error is something else.
+    @return (str | None): "auth", "database", "lost", or "unreachable", or None when the error is something else.
     """
     lowered = f"{getattr(exc, 'code', '') or ''} {type(exc).__name__} {exc}".lower()
     if any(k in lowered for k in _AUTH_MARKERS):
         return "auth"
     if any(k in lowered for k in _MISSING_DB_MARKERS):
         return "database"
+    if connection_lost(exc):
+        return "lost"
     if any(k in lowered for k in _UNREACHABLE_MARKERS):
         return "unreachable"
     return None
 
 
 def bolt_error(exc: BaseException, uri: str, database: str | None) -> StoreError | None:
-    """Map a Bolt login failure, missing database, or unreachable server to a plain StoreError.
+    """Map a failed login, missing database, or unreachable server to a StoreError, and a drop to a TransientError.
 
     @param exc (BaseException): the driver exception.
     @param uri (str): the Bolt URI, for the message.
@@ -190,6 +193,10 @@ def bolt_error(exc: BaseException, uri: str, database: str | None) -> StoreError
     if failure == "database":
         return StoreError(
             f"database {database!r} not found" if database else "database not found", code="database_not_found"
+        )
+    if failure == "lost":
+        return TransientError(
+            f"lost the connection to {mask_uri(uri)}: {redact_uri(connection_reason(exc), uri)}", code="connection_lost"
         )
     if failure == "unreachable":
         return StoreError(

@@ -38,6 +38,7 @@ import { callTool, configure, TOOLS } from "../src/mcp.js";
 import { parseOrThrow } from "../src/models.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
+import { queryError } from "../src/stores/bolt.js";
 import { kuzuError } from "../src/stores/kuzu.js";
 import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVersion } from "./helpers.js";
 import { callProviderMessage } from "./llmServer.js";
@@ -247,6 +248,12 @@ describe("error codes", () => {
     Object.assign(busy, {
       connection: new Lazy(async () => ({ graph: { query: () => Promise.reject(new Error("Query timed out")) } })),
     });
+    const dropped = new FalkorDBStore();
+    Object.assign(dropped, {
+      connection: new Lazy(async () => ({
+        graph: { query: () => Promise.reject(new Error("Socket closed unexpectedly")) },
+      })),
+    });
     const strict = { schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" as const };
     const bare = new SelfGraph(g.store, { namespace: uniqueNs("bare"), schema_mode: "strict" });
     const failing = { generate: () => Promise.reject(new Error("boom")) };
@@ -357,11 +364,33 @@ describe("error codes", () => {
       write_too_large: () => hydradb.upsertNode("n", "Entity", "x", { id: "x", blob: "x".repeat(3_000_000) }),
       write_conflict: () => mapError(hydradb, "", "transaction conflict"),
       store_busy: () => busy.runCypher("RETURN 1"),
+      connection_lost: () => dropped.runCypher("RETURN 1"),
       internal_error: () => raise(internalError(new Error("boom"))),
     };
     for (const [code, call] of Object.entries(triggers)) codes[code] = await codeOf(call);
     expect(codes).toEqual(Object.fromEntries(Object.keys(HINTS).map((code) => [code, code])));
   }, 60_000);
+
+  it("reports a dropped connection as retryable and a failed connect as unreachable", () => {
+    const uri = "bolt://127.0.0.1:7687";
+    const dropped = [
+      "Failed to read from defunct connection IPv4Address(('127.0.0.1', 7687))",
+      "Failed to connect to server. Caused by: read ECONNRESET",
+      "Connection was closed by server",
+    ];
+    const failed = [
+      "Couldn't connect to 127.0.0.1:7687:\nConnection to 127.0.0.1:7687 closed with incomplete handshake",
+      "Failed to connect to server. Caused by: connect ECONNREFUSED 127.0.0.1:7687",
+    ];
+    const mapped = [...dropped, ...failed].map((message) =>
+      queryError(Object.assign(new Error(message), { code: "ServiceUnavailable" }), uri, null, "Cypher", () => false),
+    );
+    expect(mapped.map((e) => [e.constructor.name, e.code, e.retryable])).toEqual([
+      ...Array(3).fill(["TransientError", "connection_lost", true]),
+      ...Array(2).fill(["StoreError", "store_unreachable", false]),
+    ]);
+    expect(mapped[2]?.message).toBe("lost the connection to bolt://127.0.0.1:7687: Connection was closed by server");
+  });
 
   it("reads a failed connection in plain words", () => {
     const bolt = (cause: string) => new Error(`Failed to connect to server. Caused by: ${cause}`);
