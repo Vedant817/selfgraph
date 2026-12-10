@@ -3607,7 +3607,7 @@ export async function retireRelations(
 /**
  * Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
  *
- * A relation that comes back is a new current revision. With inPlace the retired version becomes current again under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation only turns away no longer displaces the others, unless keep names it.
+ * A relation that comes back is a new current revision. With inPlace the retired version becomes current again under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation only turns away no longer displaces the others, unless keep names it. With kept, the moved relations stay as retired versions, so one that comes back starts no earlier than the latest end of a moved relation at its slot.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -3617,6 +3617,7 @@ export async function retireRelations(
  * @param inPlace (boolean): undo a retirement inside the version list instead of adding a revision, as unmerge does.
  * @param only (((ids: string[]) => Promise<ReadonlySet<string>>) | null): given the ids that would come back, reads those that may, or null for any.
  * @param keep (ReadonlySet<string>): the ids only turns away that a source still states.
+ * @param kept (boolean): the moved relations were retired, not deleted.
  * @return (number): how many relations came back.
  */
 export async function resettleEndpoints(
@@ -3628,6 +3629,7 @@ export async function resettleEndpoints(
   inPlace = false,
   only: ((ids: string[]) => Promise<ReadonlySet<string>>) | null = null,
   keep: ReadonlySet<string> = new Set(),
+  kept = false,
 ): Promise<number> {
   const limits = caps ?? new Map<string, RelationCap>();
   const slotsOf = (edge: EdgeRow) => capSlots(limits, edge.type, edge.from_id, edge.to_id);
@@ -3690,10 +3692,23 @@ export async function resettleEndpoints(
     tracker!.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker!.rank(rel), effectiveTime(rel));
   }
   const [ended] = tracker!.settle();
+  const until = new Map<string, Date>();
+  for (const edge of kept ? moved : []) {
+    if (!edge.props.invalidated_at) continue;
+    const end = fromIso(edge.props.invalidated_at as string)!;
+    for (const [slot] of slotsOf(edge)) {
+      const key = JSON.stringify(slot);
+      const prev = until.get(key);
+      if (prev === undefined || end > prev) until.set(key, end);
+    }
+  }
   const rows: EdgeWrite[] = [];
   for (const edge of stale) {
     if (ended.has(idOf(edge.props))) continue;
     const rel = relationOf(edge);
+    const start = slotsOf(edge)
+      .map(([slot]) => until.get(JSON.stringify(slot)))
+      .reduce<Date>((a, b) => (b !== undefined && b > a ? b : a), effectiveTime(rel));
     const props = inPlace
       ? { ...edge.props, is_current: true, invalidated_at: null, invalidated_by: null, invalidated_known_at: null }
       : encodeRelationProps({
@@ -3701,7 +3716,7 @@ export async function resettleEndpoints(
           id: rel.id,
           revision: rel.revision + 1,
           properties: rel.properties,
-          event_time: effectiveTime(rel),
+          event_time: start,
           created_at: at,
           is_current: true,
           source_count: rel.source_count,
@@ -3780,7 +3795,7 @@ async function resettleRetired(
   const edges = [];
   for (const rid of retired) edges.push(newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType)));
   const live = edges.filter((edge): edge is EdgeRow => edge !== null);
-  return resettleEndpoints(runner, ns, live, caps, at, false, only, keep);
+  return resettleEndpoints(runner, ns, live, caps, at, false, only, keep, true);
 }
 
 /**
@@ -5273,11 +5288,101 @@ async function statedElsewhere(runner: Runner, ns: string, sourceId: string, ids
 }
 
 /**
+ * Keep the preferences and decisions written before any source stated them, which withdrawing a source keeps.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param ids (readonly string[]): the candidate ids.
+ * @param support (ReadonlyMap<string, Props[]>): the evidence rows by target id.
+ * @return (Set<string>): the ids first written by hand.
+ */
+async function writtenByHand(
+  runner: Runner,
+  ns: string,
+  ids: readonly string[],
+  support: ReadonlyMap<string, Props[]>,
+): Promise<Set<string>> {
+  const traces = await nodesById(runner, ns, L_TRACE, ids);
+  const hand = new Set<string>();
+  for (const tid of ids) {
+    const trace = traces.get(tid);
+    if (trace === undefined && !tid.startsWith("preference:")) continue;
+    const made = (
+      trace !== undefined
+        ? [trace.created_at as string]
+        : (await typedEdgeVersions(runner, ns, tid, isPreferenceType)).map((e) => e.props.created_at as string)
+    ).map((t) => fromIso(t)!.getTime());
+    const stated = (support.get(tid) ?? [])
+      .filter((r) => r.created_at)
+      .map((r) => fromIso(r.created_at as string)!.getTime());
+    if (made.length && (!stated.length || Math.min(...made) < Math.min(...stated))) hand.add(tid);
+  }
+  return hand;
+}
+
+/**
+ * Bring back the opposite stances some source-retired preferences had superseded that are still stated.
+ *
+ * One comes back as a new current revision that starts when the preference that superseded it was retired.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param retired (readonly EdgeRow[]): the edge rows of the preferences the source retired, read before.
+ * @param support ((ids: string[]) => Promise<[Map<string, Props[]>, (r: Props) => boolean]>): given ids, reads their evidence rows and whether a row still counts.
+ * @param at (Date): when the preferences were retired.
+ * @param known (Date): the timestamp of the write.
+ */
+async function restoreStances(
+  runner: Runner,
+  ns: string,
+  retired: readonly EdgeRow[],
+  support: (ids: string[]) => Promise<[Map<string, Props[]>, (r: Props) => boolean]>,
+  at: Date,
+  known: Date,
+): Promise<void> {
+  const gone = new Set(retired.map((edge) => idOf(edge.props)));
+  const found = new Map<string, EdgeRow>();
+  const keys = dedupList(retired.map((e) => JSON.stringify([e.props.subject_entity, e.props.key])));
+  for (const key of keys) {
+    const [subject_entity, k] = JSON.parse(key) as [string, string];
+    const equals = { subject_entity, key: k };
+    for (const edge of await allEdges(runner, ns, { from_label: L_PROFILE, to_label: null, equals })) {
+      if (isPreferenceType(edge.type)) keepNewest(found, edge);
+    }
+  }
+  const stale = [...found.values()].filter((e) => !e.props.is_current && gone.has(e.props.invalidated_by as string));
+  if (!stale.length) return;
+  const ids = stale.map((edge) => idOf(edge.props));
+  const [rows, active] = await support(ids);
+  const hand = await writtenByHand(runner, ns, ids, rows);
+  const restored: EdgeWrite[] = [];
+  for (const edge of stale) {
+    const pid = idOf(edge.props);
+    if (!hand.has(pid) && !(rows.get(pid) ?? []).some(active)) continue;
+    const start = effectiveTime(preferenceOf(edge));
+    const props = {
+      ...edge.props,
+      revision: revisionOf(edge) + 1,
+      event_time: toIso(start > at ? start : at),
+      created_at: toIso(known),
+      is_current: true,
+      invalidated_at: null,
+      invalidated_by: null,
+      invalidated_known_at: null,
+    };
+    restored.push([edge.type, edge.from_id, edge.to_id, props]);
+  }
+  precheckEdges(runner, ns, L_PROFILE, L_ENTITY, restored);
+  if (restored.length) await runner.createEdges(ns, L_PROFILE, L_ENTITY, restored);
+}
+
+/**
  * Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
  * recount the sources of each candidate unless restated and, when the kept version was replaced before, of each of
  * its targets.
  *
- * A relation or preference is retired at the effective time, and a decision is marked reversed.
+ * A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
+ * decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -5312,8 +5417,11 @@ async function supersedeSource(
   const retired: string[] = [];
   const retirements: Array<readonly [EdgeRow, string, Date]> = [];
   const warnings: InsertWarning[] = [];
-  const unstated = candidates.filter((rid) => !(support.get(rid) ?? []).some(active));
+  const sourceless = candidates.filter((rid) => !(support.get(rid) ?? []).some(active));
+  const hand = await writtenByHand(runner, ns, sourceless, support);
+  const unstated = sourceless.filter((rid) => !hand.has(rid));
   const traces = await nodesById(runner, ns, L_TRACE, unstated);
+  const stances: EdgeRow[] = [];
   const ended = { invalidated_at: toIso(at), invalidated_by: by, invalidated_known_at: toIso(known) };
   for (const rid of unstated) {
     const trace = traces.get(rid);
@@ -5328,6 +5436,7 @@ async function supersedeSource(
     if (edge !== null && isPreferenceType(edge.type)) {
       await runner.updateCurrentEdge(ns, rid, { is_current: false, ...ended });
       warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
+      stances.push(edge);
       continue;
     }
     if (edge === null || !isRelationType(edge.type)) continue;
@@ -5341,6 +5450,14 @@ async function supersedeSource(
     warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
   }
   await retireRelations(runner, ns, retirements, known);
+  await restoreStances(
+    runner,
+    ns,
+    stances,
+    (ids) => sourceSupport(runner, ns, sourceId, keep, ids, restated),
+    at,
+    known,
+  );
   const knownAt = toIso(known);
   const marks: NodeRow[] = [];
   const rows = await versionNodes(runner, ns, sourceId);

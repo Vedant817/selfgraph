@@ -1226,3 +1226,46 @@ def test_removed_source_settles_under_the_call_schema_and_mode():
         assert _current(g) == [GLOBEX]
         run(g.insert.sync({"acme.md": acme}, remove_missing=True, **options))
         assert _current(g) == expected
+
+
+def test_removed_source_restores_the_displaced_relation_after_the_removed_one_ends():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    acme = _employer("Acme", 2020)
+    run(g.insert.sync({"acme.md": acme, "globex.md": _employer("Globex", 2022)}, remove_missing=True))
+    run(g.insert.sync({"acme.md": acme}, remove_missing=True))
+    assert _current(g) == [ACME]
+    employers = run(g.neighbors("person:ann", types=["WORKS_AT"], direction="out", as_of=utc(2023, 6)))
+    assert [n.entity.id for n in employers.neighbors] == ["company:globex"]
+    [ended] = run(g.relations.versions(GLOBEX))
+    assert run(g.relations.get(ACME)).event_time == ended.invalidated_at
+
+
+@pytest.mark.parametrize(
+    ("years", "removals", "employers"),
+    [
+        (
+            {"Globex": 2015, "Acme": 2021, "Initech": 2023},
+            [["Acme", "Initech"]],
+            {utc(2022, 6): "acme", None: "globex"},
+        ),
+        (
+            {"Acme": 2017, "Globex": 2019, "Initech": 2020},
+            [["Globex"], ["Initech"]],
+            {utc(2019, 6): "globex", utc(2021, 6): "initech", None: "acme"},
+        ),
+    ],
+    ids=["together", "one_by_one"],
+)
+def test_removed_sources_restore_the_displaced_relation_after_every_removed_one_ends(years, removals, employers):
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
+    files = {}
+    for company, year in years.items():
+        files[f"{company.lower()}.md"] = _employer(company, year)
+        run(g.insert.sync(dict(files)))
+    for gone in removals:
+        for company in gone:
+            del files[f"{company.lower()}.md"]
+        run(g.insert.sync(dict(files), remove_missing=True))
+    for when, company in employers.items():
+        found = run(g.neighbors("person:ann", types=["WORKS_AT"], direction="out", as_of=when))
+        assert [n.entity.id for n in found.neighbors] == [f"company:{company}"]

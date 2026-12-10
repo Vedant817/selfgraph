@@ -3521,12 +3521,14 @@ async def resettle_endpoints(
     in_place: bool = False,
     only: Callable[[list[str]], Awaitable[Collection[str]]] | None = None,
     keep: Collection[str] = (),
+    kept: bool = False,
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
     A relation that comes back is a new current revision. With in_place the retired version becomes current again
     under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation
-    only turns away no longer displaces the others, unless keep names it.
+    only turns away no longer displaces the others, unless keep names it. With kept, the moved relations stay as
+    retired versions, so one that comes back starts no earlier than the latest end of a moved relation at its slot.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -3538,6 +3540,7 @@ async def resettle_endpoints(
     @param only (Callable[[list[str]], Awaitable[Collection[str]]] | None): given the ids that would come back, reads
         those that may, or None for any.
     @param keep (Collection[str]): the ids only turns away that a source still states.
+    @param kept (bool): the moved relations were retired, not deleted.
     @return (int): how many relations came back.
     """
     caps = caps or {}
@@ -3581,6 +3584,12 @@ async def resettle_endpoints(
         rel = _relation_of(edge)
         tracker.admit(rel.id, rel.type, rel.from_entity, rel.to_entity, tracker.rank(rel))
     ended, _ = tracker.settle()
+    until: dict[tuple[str, str, str], datetime] = {}
+    for edge in moved if kept else ():
+        if edge["props"].get("invalidated_at"):
+            end = aware(from_iso(edge["props"]["invalidated_at"]))
+            for key, _ in _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"]):
+                until[key] = max(until.get(key, end), end)
     rows = []
     for edge in stale:
         if edge["props"]["id"] in ended:
@@ -3595,12 +3604,13 @@ async def resettle_endpoints(
                 "invalidated_known_at": None,
             }
         else:
+            slots = _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"])
             props = encode_relation_props(
                 ns=ns,
                 id=rel.id,
                 revision=rel.revision + 1,
                 properties=rel.properties,
-                event_time=effective_time(rel),
+                event_time=max(effective_time(rel), *(until.get(k, _NEVER) for k, _ in slots)),
                 created_at=at,
                 is_current=True,
                 source_count=rel.source_count,
@@ -3673,7 +3683,7 @@ async def _resettle_retired(
     if not caps:
         return 0
     edges = [await _newest_edge(runner, ns, rid, _is_relation_type) for rid in retired]
-    return await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only, keep=keep)
+    return await resettle_endpoints(runner, ns, [e for e in edges if e], caps, at, only=only, keep=keep, kept=True)
 
 
 async def repoint_retired(runner: Any, ns: str, deleted: Iterable[dict], moved: Mapping[str, str]) -> None:
@@ -5018,6 +5028,88 @@ async def _stated_elsewhere(runner: Any, ns: str, source_id: str, ids: list[str]
     return {rid for rid in ids if not support.get(rid) or any(map(active, support[rid]))}
 
 
+async def _written_by_hand(runner: Any, ns: str, ids: list[str], support: Mapping[str, list[dict]]) -> set[str]:
+    """Keep the preferences and decisions written before any source stated them, which withdrawing a source keeps.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param ids (list[str]): the candidate ids.
+    @param support (Mapping[str, list[dict]]): the evidence rows by target id.
+    @return (set[str]): the ids first written by hand.
+    """
+    traces = await _nodes_by_id(runner, ns, L_TRACE, ids)
+    hand = set()
+    for tid in ids:
+        if tid in traces:
+            made = [traces[tid]["created_at"]]
+        elif tid.startswith("preference:"):
+            made = [e["props"]["created_at"] for e in await _typed_edge_versions(runner, ns, tid, _is_preference_type)]
+        else:
+            continue
+        stated = [from_iso(r["created_at"]) for r in support.get(tid, []) if r.get("created_at")]
+        if made and (not stated or min(map(from_iso, made)) < min(stated)):
+            hand.add(tid)
+    return hand
+
+
+async def _restore_stances(
+    runner: Any,
+    ns: str,
+    retired: list[dict],
+    support: Callable[[list[str]], Awaitable[tuple[dict[str, list[dict]], Callable[[dict], bool]]]],
+    at: datetime,
+    known: datetime,
+) -> None:
+    """Bring back the opposite stances some source-retired preferences had superseded that are still stated.
+
+    One comes back as a new current revision that starts when the preference that superseded it was retired.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param retired (list[dict]): the edge rows of the preferences the source retired, read before.
+    @param support (Callable): given ids, reads their evidence rows and whether a row still counts.
+    @param at (datetime): when the preferences were retired.
+    @param known (datetime): the timestamp of the write.
+    @return (None): nothing.
+    """
+    gone = {edge["props"]["id"] for edge in retired}
+    found: dict[str, dict] = {}
+    for key in _dedup_list((e["props"]["subject_entity"], e["props"]["key"]) for e in retired):
+        equals = {"subject_entity": key[0], "key": key[1]}
+        fetch = partial(runner.match_edges, ns, from_label=L_PROFILE, to_label=None, equals=equals, order_by="id")
+        for edge in await _paged(fetch):
+            if _is_preference_type(edge["type"]):
+                _keep_newest(found, edge)
+    stale = [e for e in found.values() if not e["props"]["is_current"] and e["props"].get("invalidated_by") in gone]
+    if not stale:
+        return
+    ids = [edge["props"]["id"] for edge in stale]
+    rows, active = await support(ids)
+    hand = await _written_by_hand(runner, ns, ids, rows)
+    restored = [
+        (
+            edge["type"],
+            edge["from_id"],
+            edge["to_id"],
+            {
+                **edge["props"],
+                "revision": _revision(edge) + 1,
+                "event_time": to_iso(max(effective_time(_preference_of(edge)), at)),
+                "created_at": to_iso(known),
+                "is_current": True,
+                "invalidated_at": None,
+                "invalidated_by": None,
+                "invalidated_known_at": None,
+            },
+        )
+        for edge in stale
+        if edge["props"]["id"] in hand or any(map(active, rows.get(edge["props"]["id"], [])))
+    ]
+    await _precheck_edges(runner, ns, L_PROFILE, L_ENTITY, restored)
+    if restored:
+        await runner.create_edges(ns, L_PROFILE, L_ENTITY, restored)
+
+
 async def _supersede_source(
     runner: Any,
     ns: str,
@@ -5033,7 +5125,8 @@ async def _supersede_source(
     recount the sources of each candidate unless restated and, when the kept version was replaced before, of each of
     its targets.
 
-    A relation or preference is retired at the effective time, and a decision is marked reversed.
+    A relation or preference is retired at the effective time, and a decision is marked reversed. A preference or
+    decision written by hand stays, and a preference a retired opposite stance superseded comes back when still stated.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -5058,7 +5151,10 @@ async def _supersede_source(
     retirements: list[tuple[dict, str, datetime]] = []
     warnings: list[InsertWarning] = []
     unstated = [rid for rid in candidates if not any(map(active, support.get(rid, [])))]
+    hand = await _written_by_hand(runner, ns, unstated, support)
+    unstated = [rid for rid in unstated if rid not in hand]
     traces = await _nodes_by_id(runner, ns, L_TRACE, unstated)
+    stances: list[dict] = []
     ended = {"invalidated_at": to_iso(at), "invalidated_by": by, "invalidated_known_at": to_iso(known)}
     for rid in unstated:
         if rid in traces:
@@ -5074,6 +5170,7 @@ async def _supersede_source(
             await runner.update_current_edge(ns, rid, {"is_current": False, **ended})
             message = f"preference {rid} was retired: {reason}"
             warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
+            stances.append(edge)
             continue
         if edge is None or not _is_relation_type(edge["type"]):
             continue
@@ -5085,6 +5182,9 @@ async def _supersede_source(
         retired.append(rid)
         warnings.append(InsertWarning(code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}"))
     await retire_relations(runner, ns, retirements, known)
+    await _restore_stances(
+        runner, ns, stances, partial(_source_support, runner, ns, source_id, keep, restated=restated), at, known
+    )
     known_at = to_iso(known)
     marks = []
     rows = await _version_nodes(runner, ns, source_id)

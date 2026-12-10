@@ -1699,6 +1699,58 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("a removed source restores the displaced relation after the removed one ends", async () => {
+    const g = open({ contradiction: "supersede", schema: SPEC, extractor: employerLines });
+    const acme = employer("Acme", 2020);
+    await g.insert.sync({ "acme.md": acme, "globex.md": employer("Globex", 2022) }, { remove_missing: true });
+    await g.insert.sync({ "acme.md": acme }, { remove_missing: true });
+    expect(await currentIds(g)).toEqual([ACME]);
+    const employers = await g.neighbors("person:ann", { types: ["WORKS_AT"], direction: "out", as_of: "2023-06-01" });
+    expect(employers.neighbors.map((n) => n.entity.id)).toEqual(["company:globex"]);
+    const [ended] = await g.relations.versions(GLOBEX);
+    expect((await g.relations.get(ACME))!.event_time).toEqual(ended!.invalidated_at);
+  });
+
+  it.each([
+    {
+      name: "together",
+      years: { Globex: 2015, Acme: 2021, Initech: 2023 },
+      removals: [["Acme", "Initech"]],
+      employers: [
+        ["2022-06-01", "acme"],
+        [undefined, "globex"],
+      ],
+    },
+    {
+      name: "one by one",
+      years: { Acme: 2017, Globex: 2019, Initech: 2020 },
+      removals: [["Globex"], ["Initech"]],
+      employers: [
+        ["2019-06-01", "globex"],
+        ["2021-06-01", "initech"],
+        [undefined, "acme"],
+      ],
+    },
+  ])(
+    "removed sources restore the displaced relation after every removed one ends ($name)",
+    async ({ years, removals, employers }) => {
+      const g = open({ contradiction: "supersede", schema: SPEC, extractor: employerLines });
+      const files: Record<string, string> = {};
+      for (const [company, year] of Object.entries(years)) {
+        files[`${company.toLowerCase()}.md`] = employer(company, year);
+        await g.insert.sync({ ...files });
+      }
+      for (const gone of removals) {
+        for (const company of gone) delete files[`${company.toLowerCase()}.md`];
+        await g.insert.sync({ ...files }, { remove_missing: true });
+      }
+      for (const [asOf, company] of employers) {
+        const found = await g.neighbors("person:ann", { types: ["WORKS_AT"], direction: "out", as_of: asOf });
+        expect(found.neighbors.map((n) => n.entity.id)).toEqual([`company:${company}`]);
+      }
+    },
+  );
+
   it("a source edit brings back the relation another source still states", async () => {
     const g = open({ contradiction: "supersede", schema: SPEC });
     await g.insert.text("Ann works at Acme.", {

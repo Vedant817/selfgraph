@@ -374,7 +374,9 @@ changed mind is a new preference. When a preference is created or upserted:
   value is retired, with a `preference_superseded` warning. `get` and `list`
   stop returning it, `versions` still does, and `update` fails with
   `preference_invalidated`. Creating it again reasserts it as its next revision
-  and retires the other stance in turn.
+  and retires the other stance in turn. When a source edit or removal retires
+  the other stance, it comes back on its own if a current source or a hand
+  write still states it (see [replacing a source](inserting.md#replacing-a-source)).
 - Current preferences with the same stance and key but another value stay
   current, and the new one carries a `preference_value_changed` warning naming
   them. Delete the older one if the new value replaces it.

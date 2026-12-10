@@ -198,3 +198,32 @@ def test_cli_and_mcp_take_facts_with_the_text(tmp_path, capsys):
         result = run(server.insert_text(TEXT, source_id="doc1", facts=FACTS))
         [relation_id] = result["relations"]
         assert run(server.get_relation(relation_id))["type"] == "LEADS"
+
+
+def test_a_source_that_drops_a_hand_written_preference_or_decision_leaves_it_current():
+    g = fresh_graph("replace-memory-hand")
+    run(g.entities.create("Ann Lee", "Person"))
+    run(g.entities.create("Mocks", "Practice"))
+    pref = run(g.preferences.create("person:ann-lee", "practice", "practice:mocks", stance="disinterest"))
+    dec = run(g.decisions.create("Use Stripe", status="active"))
+    stated = {**MEMORY, "decisions": [{"title": "Use Stripe", "status": "active"}]}
+    run(g.insert.text("Ann avoids mocks. Use Stripe.", source_id="note", facts=stated))
+    second = run(g.insert.text("Use Adyen.", source_id="note", replace_source=True, facts=ADYEN))
+    assert second.warnings == []
+    assert run(g.preferences.get(pref.id)).is_current
+    assert run(g.decisions.get(dec.id)).status == "active"
+
+
+@pytest.mark.parametrize("removed", [True, False])
+def test_withdrawing_the_opposite_stance_brings_back_the_preference_another_source_states(removed):
+    g = fresh_graph(f"replace-memory-stance-{removed}")
+    avoids = MEMORY["preferences"][0]
+    likes = {"entities": MEMORY["entities"], "preferences": [{**avoids, "stance": "preference"}]}
+    [pref] = run(g.insert.text("Ann likes mocks.", source_id="likes", facts=likes)).preferences
+    run(g.insert.text("Ann avoids mocks.", source_id="avoids", facts={**MEMORY, "decisions": []}))
+    assert run(g.preferences.get(pref.id)) is None
+    if removed:
+        run(g.insert.sync({"avoids": ""}))
+    else:
+        run(g.insert.text("Use Adyen.", source_id="avoids", replace_source=True, facts=ADYEN))
+    assert [(p.id, p.stance) for p in run(g.preferences.list("person:ann-lee")).items] == [(pref.id, "preference")]
