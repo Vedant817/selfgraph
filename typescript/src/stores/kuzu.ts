@@ -1363,12 +1363,14 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     await this._run(`${BY_SID} AND r.is_current = true SET ${assignments.join(", ")}`, params);
   }
 
-  async deleteEdges(ns: string, id: string): Promise<number> {
+  async deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number> {
     const params = await this.bySid(ns, id);
     if (params === null) return 0;
-    const n = toCount((await this._run(`${BY_SID} RETURN count(*) AS n`, params)).rows);
-    if (n) await this._run(`${BY_SID} DELETE r`, params);
-    await this._run("MATCH (e:E {pk:$pk}) DELETE e", { pk: pk(ns, id) });
+    const match = revisions === undefined ? BY_SID : `${BY_SID} AND r.revision IN CAST($revs AS INT64[])`;
+    if (revisions !== undefined) params.revs = revisions.map(Number);
+    const n = toCount((await this._run(`${match} RETURN count(*) AS n`, params)).rows);
+    if (n) await this._run(`${match} DELETE r`, params);
+    if (revisions === undefined) await this._run("MATCH (e:E {pk:$pk}) DELETE e", { pk: pk(ns, id) });
     return n;
   }
 

@@ -1004,11 +1004,23 @@ class HydraDBStore(AutoCommitStore):
         res = await self._run(f"{_READ_BY_SID} RETURN count(*) AS n", await self._sid_sources(ns, id))
         return count_of(res.rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
+        params = await self._sid_sources(ns, id)
+        only = ""
+        if revisions is not None:
+            only = " AND r.revision IN $revs"
+            params = {**params, "revs": [int(r) for r in revisions]}
         res = await self._run(
-            f"MATCH (a)-[r:{_EDGE} {{sid: $sid}}]->() WHERE a.id IN $sources AND {_same('r', 'ns', 'ns')} "
+            f"MATCH (a)-[r:{_EDGE} {{sid: $sid}}]->() WHERE a.id IN $sources AND {_same('r', 'ns', 'ns')}{only} "
             "DELETE r RETURN count(r) AS n",
-            await self._sid_sources(ns, id),
+            params,
         )
         return count_of(res.rows)
 

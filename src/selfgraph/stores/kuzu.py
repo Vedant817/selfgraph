@@ -1292,14 +1292,25 @@ class KuzuStore(AutoCommitStore):
         res = await self._run(f"{_BY_SID} RETURN count(*) AS n", params)
         return count_of(res.rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions, which keeps its key.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
         params = await self._by_sid(ns, id)
         if params is None:
             return 0
-        n = count_of((await self._run(f"{_BY_SID} RETURN count(*) AS n", params)).rows)
+        match = _BY_SID if revisions is None else f"{_BY_SID} AND r.revision IN $revs"
+        if revisions is not None:
+            params["revs"] = [int(r) for r in revisions]
+        n = count_of((await self._run(f"{match} RETURN count(*) AS n", params)).rows)
         if n:
-            await self._run(f"{_BY_SID} DELETE r", params)
-        await self._run("MATCH (e:E {pk:$pk}) DELETE e", {"pk": _pk(ns, id)})
+            await self._run(f"{match} DELETE r", params)
+        if revisions is None:
+            await self._run("MATCH (e:E {pk:$pk}) DELETE e", {"pk": _pk(ns, id)})
         return n
 
     async def match_edges(

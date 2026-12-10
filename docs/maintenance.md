@@ -116,7 +116,9 @@ one minute ahead raises `ValidationError`.
 - Every other relation loses each older version whose next version was written
   before the time. Its newest version always stays, so a current relation keeps
   its state, evidence, and certification. `retired_versions` maps each such
-  relation id to the number of versions it loses.
+  relation id to the number of versions it loses. Only the versions it loses are
+  deleted, so a run cut off part way, on any store, never touches a version that
+  stays, and running the same prune again removes the rest.
 - `relations.versions` and `as_of` reads no longer see a removed version.
 
 An applied prune with `orphaned` reads each entity again under its lock and

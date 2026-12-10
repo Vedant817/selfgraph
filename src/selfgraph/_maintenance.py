@@ -405,8 +405,8 @@ async def compact_history(
 ) -> tuple[PruneBatch, dict[str, int]]:
     """Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
 
-    A relation deleted whole goes through the normal delete. A trimmed relation is rewritten with only the versions
-    it keeps, each under its own revision.
+    A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so
+    a run cut off part way never touches a version it keeps, and running it again finishes the rest.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -421,15 +421,13 @@ async def compact_history(
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
     versions = await _ops._relation_versions(runner, ns, rids)
     whole, certified, keep = plan_history(versions, before, include_certified)
-    rows = [(e["type"], e["from_id"], e["to_id"], e["props"]) for edges in keep.values() for e in edges]
-    await _ops._precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     counts = await _ops.delete_relations(runner, ns, whole, caps)
     trimmed: dict[str, int] = {}
     for rid, edges in keep.items():
-        trimmed[rid] = await runner.delete_edges(ns, rid) - len(edges)
+        kept = {_ops._revision(e) for e in edges}
+        doomed = sorted({_ops._revision(e) for e in versions[rid]} - kept)
+        trimmed[rid] = await runner.delete_edges(ns, rid, doomed)
         counts["deleted_relation_versions"] += trimmed[rid]
-    if rows:
-        await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
     return PruneBatch(counts, [], whole, certified, []), trimmed
 
 

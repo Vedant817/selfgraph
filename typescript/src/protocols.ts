@@ -200,7 +200,8 @@ export interface GraphPrimitives {
   getCurrentEdge(ns: string, id: string): Promise<EdgeRow | null>;
   listEdgeVersions(ns: string, id: string): Promise<EdgeRow[]>;
   updateCurrentEdge(ns: string, id: string, props: Props): Promise<void>;
-  deleteEdges(ns: string, id: string): Promise<number>;
+  /** Delete every version of an edge by id, or only the given revisions, which keeps its key. */
+  deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number>;
   deleteEdgesFrom?(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number>;
   matchEdges(ns: string, options: MatchEdgesOptions): Promise<EdgeRow[]>;
   /**
