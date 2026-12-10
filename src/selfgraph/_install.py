@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError, mask_uri
-from .runtime import GraphSettings, _switch, parse_json, store_kind
+from .runtime import GraphSettings, _switch, _tool_profile, parse_json, store_kind
 
 __all__ = [
     "AGENTS",
@@ -38,6 +38,7 @@ _SERVER = "selfgraph"
 _SKILL = ".claude/skills/selfgraph/SKILL.md"
 _MEMORY = "references/memory.md"
 _READ_ONLY_MEMORY = "references/memory-read-only.md"
+_WRITE_MEMORY = "references/memory-write.md"
 _SECRETS = ("auth", "llm_api_key")
 _TOML_TABLE = ("mcp_servers", _SERVER)
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
@@ -363,6 +364,27 @@ def _entry_read_only(text: str, key: str | None) -> bool:
         return True
 
 
+def _entry_memory(text: str, key: str | None) -> str:
+    """Pick the memory reference whose tools and arguments an entry's server serves: --tools in its args over its env.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (str): the read-only reference, the core one, or the one for the write profile and larger.
+    """
+    if _entry_read_only(text, key):
+        return _READ_ONLY_MEMORY
+    tools = _entry_env(text, key).get("SELFGRAPH_TOOLS")
+    args = _entry_args(text, key)
+    for i, arg in enumerate(args):
+        name, sep, value = arg.partition("=")
+        if name == "--tools":
+            tools = value if sep else (args[i + 1] if i + 1 < len(args) else "")
+    try:
+        return _MEMORY if _tool_profile(tools) == "core" else _WRITE_MEMORY
+    except ValidationError:
+        return _MEMORY
+
+
 def server_command() -> tuple[str, list[str]]:
     """The command an agent runs to start this install's MCP server.
 
@@ -457,15 +479,17 @@ def _skill_files() -> dict[str, str]:
     raise ValidationError("skill directory is missing from this install; reinstall selfgraph")
 
 
-def _installed_skill(read_only: bool) -> dict[str, str]:
+def _installed_skill(memory: str = _MEMORY) -> dict[str, str]:
     """The Python skill files install writes, with the memory reference that matches the server.
 
-    @param read_only (bool): whether the server is read-only, so the memory reference names no write tool.
+    @param memory (str): the reference whose tools and arguments the server serves, written as references/memory.md.
     @return (dict[str, str]): relative paths and text.
     """
     files = {rel: text for rel, text in _skill_files().items() if not rel.startswith("typescript/")}
-    read_only_memory = files.pop(_READ_ONLY_MEMORY)
-    return {**files, _MEMORY: read_only_memory} if read_only else files
+    chosen = files[memory]
+    for rel in (_READ_ONLY_MEMORY, _WRITE_MEMORY):
+        del files[rel]
+    return {**files, _MEMORY: chosen}
 
 
 def _merge(text: str | None, key: str, entry: Mapping[str, Any] | None, shown: str, drop: bool = True) -> str | None:
@@ -846,7 +870,7 @@ def plan_install(
             if settings:
                 entry["env"] = {f"SELFGRAPH_{key.upper()}": value for key, value in settings.items()}
         notes = agent.notes.get(scope)
-        locked = False
+        memory = _MEMORY
         for rel in [agent.files[scope], *([_SKILL] if name == "claude" else []), *([notes] if notes else [])]:
             path = roots[scope] / rel
             shown = rel if scope == "project" else f"~/{rel}"
@@ -855,7 +879,7 @@ def plan_install(
             files = None
             store = None
             if rel == notes:
-                block = None if remove else f"{_NOTES_START}\n{_installed_skill(locked)[_MEMORY]}{_NOTES_END}\n"
+                block = None if remove else f"{_NOTES_START}\n{_installed_skill(memory)[_MEMORY]}{_NOTES_END}\n"
                 new = _merge_block(old, block, _NOTES_BLOCK, _MDC_HEAD if rel.endswith(".mdc") else "", drop)
             elif rel != _SKILL:
                 if entry is not None:
@@ -863,12 +887,12 @@ def plan_install(
                 new = _merge(old, agent.key, entry, shown, drop) if agent.key else _merge_toml(old, entry, shown, drop)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
-                    locked = _entry_read_only(new, agent.key)
+                    memory = _entry_memory(new, agent.key)
             elif remove:
                 new = old if path.parent.is_symlink() else None
                 files = {}
             else:
-                files = _installed_skill(locked)
+                files = _installed_skill(memory)
                 new = files["SKILL.md"]
             if old is not None or new is not None:
                 changed = new != old or any(
@@ -981,7 +1005,7 @@ def apply_changes(changes: Sequence[Change], *, dry_run: bool) -> list[str]:
         if dry_run and c.changed:
             lines.extend(_diff(c))
         if c.changed and c.files is not None and c.text is None:
-            gone = {c.path.parent / rel for rel in {**_installed_skill(False), **_installed_skill(True)}}
+            gone = {c.path.parent / rel for rel in _installed_skill()}
             folders = _left_empty(c.path.parent, gone)
             skills = c.path.parent.parent
             if c.path.parent in folders and not skills.is_symlink() and [*skills.iterdir()] == [c.path.parent]:

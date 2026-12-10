@@ -439,11 +439,13 @@ describe("selfgraph install", () => {
   it("takes and keeps --tools and --read-only, and pins its own version over an unversioned package", () => {
     const where = dirs();
     const path = join(where.project, ".mcp.json");
-    const args = ["-y", "-p", "@hydradb/selfgraph", "selfgraph", "mcp", "--read-only", "--tools", "write"];
+    const sdk = ["-p", "@modelcontextprotocol/sdk"];
+    const args = ["-y", "-p", "@hydradb/selfgraph", ...sdk, "selfgraph", "mcp", "--read-only", "--tools", "write"];
     const entry = { command: "npx", args, timeout: 90, env: { V: "x" } };
     writeFileSync(path, JSON.stringify({ mcpServers: { selfgraph: entry } }));
     const server = () => JSON.parse(readFileSync(path, "utf8")).mcpServers.selfgraph;
     expect(SERVER_ARGS).toContain(`@hydradb/selfgraph@${version}`);
+    expect(SERVER_ARGS).toContain("@modelcontextprotocol/sdk@1");
     expect(install(where, ["claude"]).code).toBe(0);
     expect(server()).toEqual({ ...entry, type: "stdio", args: [...SERVER_ARGS, "--tools", "write", "--read-only"] });
     const memory = join(where.project, ".claude/skills/selfgraph/references/memory.md");

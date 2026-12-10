@@ -1402,6 +1402,25 @@ def code_hooks():
                 tools=tools,
             )
             install["profile"].append([changes[0].text, changes[1].text])
+        writable = Path(temp) / "writable"
+        (writable / ".codex").mkdir(parents=True)
+        (writable / ".codex/config.toml").write_text(
+            "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = ['mcp']\n"
+            "[mcp_servers.selfgraph.env]\nSELFGRAPH_TOOLS = 'Write'\n"
+        )
+        for tools in (None, "core"):
+            changes = plan_install(
+                ["codex"],
+                user=False,
+                remove=False,
+                command="selfgraph",
+                args=["mcp"],
+                settings={},
+                cwd=writable,
+                home=writable,
+                tools=tools,
+            )
+            install["profile"].append([changes[0].text, changes[1].text])
         existing_config = {
             "mcpServers": {
                 "selfgraph": {

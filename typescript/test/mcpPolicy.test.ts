@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { DEFAULT_SETTINGS } from "../src/index.js";
-import { buildServer, close, configure } from "../src/mcp.js";
-import { tempKuzu } from "./helpers.js";
+import { planInstall } from "../src/install.js";
+import { buildServer, close, configure, TOOLS } from "../src/mcp.js";
+import { tempDir, tempKuzu } from "./helpers.js";
 
 const uri = tempKuzu("selfgraph-mcp-policy-");
+const project = tempDir("selfgraph-mcp-memory-");
 const SCHEMA = { entities: [{ name: "Person" }, { name: "Company" }], relations: [{ type: "WORKS_AT" }] };
 const ROGUE = { entities: [{ id: "weapon:x", name: "X", type: "Weapon" }] };
 const PEOPLE = [
@@ -25,11 +27,13 @@ afterAll(close);
  * Connect an in-memory MCP client to a strict-schema server with the given tool profile, in a fresh namespace.
  *
  * @param tools (string | null): the tools setting.
- * @return (Promise<{ call: (name: string, args: Record<string, unknown>) => Promise<[boolean, Record<string, unknown>]>; destructive: () => Promise<Record<string, unknown>>; close: () => Promise<void> }>): the client helpers.
+ * @param readOnly (boolean): whether the server is read-only.
+ * @return (Promise<{ call: (name: string, args: Record<string, unknown>) => Promise<[boolean, Record<string, unknown>]>; destructive: () => Promise<Record<string, unknown>>; tools: () => Promise<Record<string, unknown>[]>; close: () => Promise<void> }>): the client helpers.
  */
-async function connect(tools: string | null) {
+async function connect(tools: string | null, readOnly = false) {
   const namespace = `policy-${randomUUID().slice(0, 12)}`;
-  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace, tools, schema: SCHEMA, schema_mode: "strict" });
+  const settings = { store: "kuzu", uri, namespace, tools, read_only: readOnly, schema: SCHEMA, schema_mode: "strict" };
+  await configure({ ...DEFAULT_SETTINGS, ...settings });
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const server = await buildServer();
@@ -44,6 +48,7 @@ async function connect(tools: string | null) {
     },
     destructive: async () =>
       Object.fromEntries((await client.listTools()).tools.map((t) => [t.name, t.annotations?.destructiveHint])),
+    tools: async () => (await client.listTools()).tools,
     close: () => client.close(),
   };
 }
@@ -115,6 +120,53 @@ describe("MCP write policy", () => {
       expect(body.error).toContain("certification at must not be in the future");
     } finally {
       await admin.close();
+    }
+  });
+
+  it("install memory names only tools and arguments the installed server serves", async () => {
+    const every = new Set(TOOLS.map((t) => t.name));
+    const calls: Record<string, Record<string, unknown>> = {
+      insert_text: { text: "Ann prefers MySQL.", source_id: "note:db", facts: { entities: [] } },
+    };
+    const configs: [string | null, boolean][] = [
+      [null, false],
+      ["write", false],
+      ["admin", false],
+      [null, true],
+      ["write", true],
+    ];
+    for (const [tools, readOnly] of configs) {
+      const changes = planInstall(["codex"], {
+        user: false,
+        remove: false,
+        command: "selfgraph",
+        args: ["mcp"],
+        settings: {},
+        cwd: project,
+        home: project,
+        tools,
+        readOnly,
+      });
+      const memory = changes.find((c) => c.shown === "AGENTS.md")!.text!;
+      expect(memory.includes("`replace_source: true`"), memory).toBe(tools !== null && !readOnly);
+      const client = await connect(tools ?? "core", readOnly);
+      try {
+        const served = new Map((await client.tools()).map((t) => [t.name as string, t]));
+        for (const bullet of memory.split("\n- ")) {
+          const named = [...bullet.matchAll(/`([^`]+)`/g)].map((m) => m[1]!);
+          const toolsNamed = named.filter((name) => every.has(name));
+          for (const tool of toolsNamed) expect(served.has(tool), `${tools} ${readOnly} ${bullet}`).toBe(true);
+          for (const [arg, value] of named.filter((n) => /^\w+: .+$/.test(n)).map((n) => n.split(": ", 2))) {
+            const tool = toolsNamed[0]!;
+            const schema = served.get(tool)!.inputSchema as { properties: Record<string, unknown> };
+            expect(Object.keys(schema.properties), bullet).toContain(arg);
+            const [isError, body] = await client.call(tool, { ...calls[tool], [arg!]: JSON.parse(value!) });
+            expect(isError, JSON.stringify(body)).toBe(false);
+          }
+        }
+      } finally {
+        await client.close();
+      }
     }
   });
 });

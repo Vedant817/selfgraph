@@ -1611,6 +1611,26 @@ export function codeHooks(): {
       });
       install.profile.push([changes[0]!.text, changes[1]!.text]);
     }
+    const writable = join(temp, "writable");
+    mkdirSync(join(writable, ".codex"), { recursive: true });
+    writeFileSync(
+      join(writable, ".codex/config.toml"),
+      "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = ['mcp']\n" +
+        "[mcp_servers.selfgraph.env]\nSELFGRAPH_TOOLS = 'Write'\n",
+    );
+    for (const tools of [null, "core"]) {
+      const changes = planInstall(["codex"], {
+        user: false,
+        remove: false,
+        command: "selfgraph",
+        args: ["mcp"],
+        settings: {},
+        cwd: writable,
+        home: writable,
+        tools,
+      });
+      install.profile.push([changes[0]!.text, changes[1]!.text]);
+    }
     const existingConfig = {
       mcpServers: {
         selfgraph: {
