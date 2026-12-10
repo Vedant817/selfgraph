@@ -43,7 +43,7 @@ import { log, setLogger } from "./internal/log.js";
 import { comparePy, isPlainObject, pyJsonDumps, pyRepr } from "./internal/py.js";
 import { sleep, toIso } from "./internal/time.js";
 import { summarizeError } from "./llm/index.js";
-import { type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
+import { boundedSync, type MaintenanceOptions, runHttp, runStdio } from "./mcp.js";
 import {
   CODE_LIMITS,
   type CodeIndexResult,
@@ -63,7 +63,7 @@ import {
 } from "./models.js";
 import { fromNeo4jOntology, toNeo4jOntology } from "./neo4jSchema.js";
 import { DECISION_CLEARABLE, missingEntity, PREFERENCE_CLEARABLE, requireChanges } from "./ops.js";
-import { dumps } from "./output.js";
+import { dumps, toJsonable } from "./output.js";
 import { RESOLVER_MODES, type ResolverMode } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
@@ -702,6 +702,7 @@ type SyncFlags = {
   removeMissing?: true;
   force?: true;
   watch?: number | true;
+  fullResult?: true;
   resolver?: string;
   contradiction?: string;
   chunking?: Chunking;
@@ -800,7 +801,8 @@ export async function* watchFolder(graph: SelfGraph, folder: string, o: SyncFlag
 }
 
 /**
- * Run the sync command: once, printing the result, or with --watch until interrupted, printing a line per change.
+ * Run the sync command: once, printing the result with each insert result bounded unless --full-result, or with
+ * --watch until interrupted, printing a line per change.
  *
  * @param cmd (Command): the command being run.
  * @param directory (string): the folder to sync.
@@ -814,9 +816,10 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
   if (!isDirectory) throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directory" });
   if (o.watch === undefined) {
     const globs = (o.glob.length ? o.glob : SYNC_GLOBS).map(globPattern);
-    return emit(cmd, (g) => {
+    return emit(cmd, async (g) => {
       const scan = scanFolder(directory, globs);
-      return syncCliFiles(g, directory, o, scan, new Set(scan.found.keys()));
+      const result = await syncCliFiles(g, directory, o, scan, new Set(scan.found.keys()));
+      return boundedSync(toJsonable(result) as Record<string, unknown>, o.fullResult === true);
     });
   }
   const graph = SelfGraph.connect(connectSettings(cmd));
@@ -2186,6 +2189,10 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--watch [SECONDS]",
       "keep polling DIRECTORY every SECONDS (default 2) and sync what changed, until interrupted",
       secondsArg,
+    )
+    .option(
+      "--full-result",
+      "print each insert result in full instead of the first 50 ids of each list and their counts",
     )
     .addOption(chunkingOption())
     .addOption(callResolver())

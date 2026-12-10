@@ -386,13 +386,18 @@ the most data return a bounded result by default.
   code, then the earliest others, up to 50. `counts` gives the full length of
   each list (`counts.source_diff` for `source_diff`), and `truncated` is true
   when a list was cut. `sync_folder` returns each source's insert result the
-  same way. To read the written records, read the graph (for example
+  same way, cuts each source's `source_diff` to its first 50 ids with their
+  full lengths in the source's `counts.source_diff`, keeps the first warnings
+  as above with their full number in `counts.warnings`, and sets `truncated`
+  when any list was cut. To read the written records, read the graph (for example
   `get_entity` or `graph_diff`), or pass `full_result: true` to get the full
   SDK result without `counts` and `truncated`. A full result for a batch of
   about 2,000 entities is over 2 MB, more than the 1 MiB that the MCP Python
   client accepts over HTTP.
 
-The SDK and the CLI still return the full result.
+The SDK and the CLI still return the full result, except `selfgraph sync`,
+which bounds each insert result as `sync_folder` does unless `--full-result`
+is given.
 
 ### Citations
 
@@ -599,9 +604,14 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   package (`npm install koffi`). `selfgraph install` includes it in agent setup
   on those platforms. Python uses only its standard library.
 - It returns the sync result the CLI prints: `sources`, each with its
-  `status`, and `warnings`. Each source's insert `result` holds ids and counts
-  as `insert_text`'s does, unless `full_result` is true
-  ([result size](#result-size)).
+  `status`, and `warnings`. Unless `full_result` is true
+  ([result size](#result-size)), each source's insert `result` holds ids and
+  counts as `insert_text`'s does, each source's `source_diff` keeps the first 50
+  ids of each list with the full lengths in `counts.source_diff`, and
+  `warnings` keeps the first of each code and the earliest others up to 50.
+  Every `source_failed` warning is kept, since it is a failed source's only
+  reason. The top-level `counts.warnings` is the number of warnings before the
+  cut, and `truncated` is true when any list was cut.
 - `remove_missing` retires only the sources an earlier sync of the same
   directory wrote for files no longer on disk, whatever `globs` matches, and
   nothing when a subdirectory could not be read, so the tool is marked idempotent and not destructive, like

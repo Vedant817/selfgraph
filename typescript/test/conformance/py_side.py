@@ -2414,8 +2414,8 @@ async def mcp_argument_errors():
 def mcp_insert_reply():
     """Cut and compact insert results the way both MCP servers do before they send them.
 
-    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, 53 codes, and
-        a value with null and empty fields.
+    @return (list[dict]): the sent result for a small result, a long one, a long one with full_result, 53 codes, a
+        value with null and empty fields, and a sync result bounded and in full.
     """
     ids = [{"id": f"e{i}"} for i in range(55)]
     warnings = [{"code": "a", "message": str(i)} for i in range(55)] + [{"code": "b", "message": "late"}]
@@ -2430,7 +2430,14 @@ def mcp_insert_reply():
         ({**small, "warnings": codes, "source_diff": None}, False),
     ]
     sent = [mcp_server.compact(mcp_server.bounded_insert(json.loads(json.dumps(data)), full)) for data, full in cases]
-    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]})]
+    removed = {"source_id": "b", "status": "removed", "source_diff": {**diff, "kept": []}, "result": None}
+    synced = {
+        "sources": [{"source_id": "a", "status": "added", "source_diff": diff, "result": {**long, "source_diff": diff}}]
+        + [removed, {"source_id": "c", "status": "unchanged", "source_diff": None, "result": None}],
+        "warnings": warnings,
+    }
+    sync = [mcp_server.compact(mcp_server.bounded_sync(json.loads(json.dumps(synced)), full)) for full in (False, True)]
+    return [*sent, mcp_server.compact({"a": None, "b": [], "c": {"d": {}}, "e": [None, {}, 0, False, ""]}), *sync]
 
 
 async def insert_with_facts():

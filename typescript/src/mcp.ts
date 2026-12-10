@@ -168,22 +168,38 @@ const SOURCE_DIFF_LISTS = ["kept", "added", "retired"] as const;
 type JsonList = Record<string, unknown>[];
 
 /**
- * Keep the first warning of each code, then the earliest others, up to one page, in their order.
+ * Keep every warning with code always and the first of each other code, then the earliest others, in order.
  *
  * @param warnings (Record<string, unknown>[]): the insert result's warnings.
- * @return (Record<string, unknown>[]): at most DEFAULT_PAGE_LIMIT warnings, or one per code when there are more codes.
+ * @param always (string | null): the code whose warnings are never cut.
+ * @return (Record<string, unknown>[]): at most DEFAULT_PAGE_LIMIT warnings, or more when the kept ones are more.
  */
-function firstWarnings(warnings: JsonList): JsonList {
+function firstWarnings(warnings: JsonList, always: string | null = null): JsonList {
   const keep = new Set<number>();
   const codes = new Set<unknown>();
   warnings.forEach((warning, index) => {
-    if (!codes.has(warning.code)) {
+    if (!codes.has(warning.code) || warning.code === always) {
       codes.add(warning.code);
       keep.add(index);
     }
   });
   for (let index = 0; index < warnings.length && keep.size < DEFAULT_PAGE_LIMIT; index++) keep.add(index);
   return warnings.filter((_, index) => keep.has(index));
+}
+
+/**
+ * Cut each list of a source diff to one page.
+ *
+ * @param diff (Record<string, string[]>): the source diff as JSON, cut in place.
+ * @return (Record<string, number>): the full length of each list.
+ */
+function cutDiff(diff: Record<string, string[]>): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const key of SOURCE_DIFF_LISTS) {
+    counts[key] = diff[key]!.length;
+    diff[key] = diff[key]!.slice(0, DEFAULT_PAGE_LIMIT);
+  }
+  return counts;
 }
 
 /**
@@ -207,15 +223,40 @@ export function boundedInsert(data: Record<string, unknown>, fullResult = false)
   }
   const diff = data.source_diff as Record<string, string[]> | null;
   if (diff !== null) {
-    const diffCounts: Record<string, number> = {};
-    for (const key of SOURCE_DIFF_LISTS) {
-      diffCounts[key] = diff[key]!.length;
-      truncated ||= diff[key]!.length > DEFAULT_PAGE_LIMIT;
-      diff[key] = diff[key]!.slice(0, DEFAULT_PAGE_LIMIT);
-    }
+    const diffCounts = cutDiff(diff);
     counts.source_diff = diffCounts;
+    truncated ||= Object.values(diffCounts).some((n) => n > DEFAULT_PAGE_LIMIT);
   }
   return { ...data, counts, truncated };
+}
+
+/**
+ * Bound a sync result: each insert result as boundedInsert does, each source diff, and the warnings.
+ *
+ * @param data (Record<string, unknown>): the sync result as JSON.
+ * @param fullResult (boolean): return the result as is.
+ * @return (Record<string, unknown>): the sync result with each source's insert result bounded, the first
+ *   DEFAULT_PAGE_LIMIT ids of each source diff list with counts, every source_failed warning and the first others
+ *   (one per code), the count of every warning, and truncated true when any list was cut.
+ */
+export function boundedSync(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
+  if (fullResult) return data;
+  let truncated = false;
+  for (const source of data.sources as JsonList) {
+    if (source.result) {
+      source.result = boundedInsert(source.result as Record<string, unknown>);
+      truncated ||= (source.result as { truncated: boolean }).truncated;
+    }
+    if (source.source_diff) {
+      const diffCounts = cutDiff(source.source_diff as Record<string, string[]>);
+      source.counts = { source_diff: diffCounts };
+      truncated ||= Object.values(diffCounts).some((n) => n > DEFAULT_PAGE_LIMIT);
+    }
+  }
+  const warnings = data.warnings as JsonList;
+  const kept = firstWarnings(warnings, "source_failed");
+  truncated ||= kept.length < warnings.length;
+  return { ...data, warnings: kept, counts: { warnings: warnings.length }, truncated };
 }
 
 const EVIDENCE_ARG =
@@ -535,7 +576,8 @@ export const TOOLS: Tool[] = [
       "file again. Returns each source's status (added, updated, unchanged, removed) with its insert result or " +
       "source diff, and every warning, with a " +
       "source_skipped warning per file that could not be read as text. Each insert result is cut as insert_text's " +
-      "is; full_result returns every full record.",
+      "is, each source diff and the warnings are cut the same way and counted in counts, and truncated is set when " +
+      "any list was cut; full_result returns every full record.",
     input: {
       directory: str,
       globs: optList,
@@ -562,11 +604,8 @@ export const TOOLS: Tool[] = [
         chunking: a.chunking,
         force: a.force,
       };
-      const data = toJsonable(surfaced(await syncFiles(g, folder, scan, new Set(scan.found.keys()), options, inside)));
-      for (const source of (data as { sources: JsonList }).sources) {
-        if (source.result) source.result = boundedInsert(source.result as Record<string, unknown>, a.full_result);
-      }
-      return data;
+      const result = await syncFiles(g, folder, scan, new Set(scan.found.keys()), options, inside);
+      return boundedSync(toJsonable(surfaced(result)) as Record<string, unknown>, a.full_result);
     },
   }),
   tool({

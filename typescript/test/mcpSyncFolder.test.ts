@@ -4,12 +4,14 @@ import { join } from "node:path";
 
 import { afterAll, expect, it, vi } from "vitest";
 
-import { callTool, close, configure } from "../src/mcp.js";
-import { DEFAULT_SETTINGS } from "../src/runtime.js";
-import { tempDir, tempKuzu, uniqueNs } from "./helpers.js";
+import { boundedSync, callTool, close, configure } from "../src/mcp.js";
+import { toJsonable } from "../src/output.js";
+import { DEFAULT_SETTINGS, globPattern, scanFolder, surfaced, syncFiles } from "../src/runtime.js";
+import { freshGraphs, KUZU_SPEC, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
 const dir = realpathSync(tempDir("sg-mcp-sync-"));
 const uri = tempKuzu("sg-mcp-sync-");
+const open = freshGraphs(KUZU_SPEC, "mcp_sync_failed");
 afterAll(close);
 
 type Synced = {
@@ -24,20 +26,51 @@ it("sends each synced insert result as ids and counts unless full_result", async
   await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: uniqueNs("mcp_sync_ids") });
   const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
   type Reply = {
-    sources: Array<{ result: { entities: unknown[]; counts?: { entities: number }; truncated?: boolean } }>;
+    counts?: { warnings: number };
+    truncated?: boolean;
+    sources: Array<{
+      counts?: { source_diff: { added: number } };
+      result: { entities: unknown[]; counts?: { entities: number }; truncated?: boolean };
+    }>;
   };
   try {
-    const lean = ((await callTool("sync_folder", { directory: "notes" })).result as Reply).sources[0]!.result;
+    const out = (await callTool("sync_folder", { directory: "notes" })).result as Reply;
+    expect([out.counts, out.truncated, out.sources[0]!.counts!.source_diff.added]).toEqual([{ warnings: 1 }, false, 1]);
+    const lean = out.sources[0]!.result;
     expect(lean.entities.length > 0 && lean.entities.every((e) => typeof e === "string")).toBe(true);
     expect([lean.counts!.entities, lean.truncated]).toEqual([lean.entities.length, false]);
     writeFileSync(join(root, "notes", "a.md"), "Bob works at Acme.");
     const args = { directory: "notes", full_result: true };
-    const full = ((await callTool("sync_folder", args)).result as Reply).sources[0]!.result;
+    const whole = (await callTool("sync_folder", args)).result as Reply;
+    const full = whole.sources[0]!.result;
     expect(full.entities.length > 0 && full.entities.every((e) => typeof e === "object")).toBe(true);
-    expect("counts" in full).toBe(false);
+    expect(["counts" in full, "counts" in whole, "counts" in whole.sources[0]!]).toEqual([false, false, false]);
   } finally {
     cwd.mockRestore();
   }
+});
+
+it("keeps every failed source's warning", async () => {
+  const folder = join(dir, "failed");
+  mkdirSync(folder);
+  for (let i = 0; i < 55; i++) writeFileSync(join(folder, `bad${i}.md`), Buffer.from([0xff, 0xfe]));
+  for (const name of ["y.md", "z.md"]) writeFileSync(join(folder, name), "BOOM");
+  const g = open({
+    extractor: {
+      extract: async () => {
+        throw new Error("provider 500");
+      },
+    },
+  });
+  const scan = scanFolder(folder, [globPattern("**/*.md")]);
+  const result = await syncFiles(g, folder, scan, new Set(scan.found.keys()), {});
+  const out = boundedSync(toJsonable(surfaced(result)) as Record<string, unknown>) as Synced & {
+    counts: { warnings: number };
+    truncated: boolean;
+  };
+  expect(out.sources.filter((s) => s.status === "failed").map((s) => s.source_id)).toEqual(["y.md", "z.md"]);
+  expect(out.warnings.filter((w) => w.code === "source_failed").map((w) => w.source_id)).toEqual(["y.md", "z.md"]);
+  expect([out.counts, out.warnings.length, out.truncated]).toEqual([{ warnings: 57 }, 50, true]);
 });
 
 it("syncs a folder inside the MCP server's working directory", async () => {

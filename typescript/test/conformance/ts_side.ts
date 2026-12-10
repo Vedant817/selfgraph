@@ -103,6 +103,7 @@ import { ALNUM_CLASS, DECIMAL_CLASS, LETTER_CLASS, lower, SYMBOL_CLASS, upper } 
 import { modelShorthand } from "../../src/llm/index.js";
 import {
   boundedInsert,
+  boundedSync,
   callTool,
   compact,
   httpOptions,
@@ -3231,8 +3232,8 @@ async function mcpArgumentErrors(): Promise<(object | string)[]> {
 /**
  * Cut and compact insert results the way both MCP servers do before they send them.
  *
- * @return (unknown[]): the sent result for a small result, a long one, a long one with full_result, 53 codes, and a
- *   value with null and empty fields.
+ * @return (unknown[]): the sent result for a small result, a long one, a long one with full_result, 53 codes, a
+ *   value with null and empty fields, and a sync result bounded and in full.
  */
 function mcpInsertReply(): unknown[] {
   const ids = Array.from({ length: 55 }, (_, i) => ({ id: `e${i}` }));
@@ -3251,7 +3252,17 @@ function mcpInsertReply(): unknown[] {
     [{ ...small, warnings: codes, source_diff: null }, false],
   ];
   const sent = cases.map(([data, full]) => compact(boundedInsert(JSON.parse(JSON.stringify(data)), full)));
-  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] })];
+  const removed = { source_id: "b", status: "removed", source_diff: { ...diff, kept: [] }, result: null };
+  const synced = {
+    sources: [
+      { source_id: "a", status: "added", source_diff: diff, result: { ...long, source_diff: diff } },
+      removed,
+      { source_id: "c", status: "unchanged", source_diff: null, result: null },
+    ],
+    warnings,
+  };
+  const sync = [false, true].map((full) => compact(boundedSync(JSON.parse(JSON.stringify(synced)), full)));
+  return [...sent, compact({ a: null, b: [], c: { d: {} }, e: [null, {}, 0, false, ""] }), ...sync];
 }
 
 const USES_SPEC = {
