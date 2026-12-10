@@ -819,7 +819,8 @@ async function syncCommand(cmd: { optsWithGlobals(): GlobalOptions }, directory:
     return emit(cmd, async (g) => {
       const scan = scanFolder(directory, globs);
       const result = await syncCliFiles(g, directory, o, scan, new Set(scan.found.keys()));
-      return boundedSync(toJsonable(result) as Record<string, unknown>, o.fullResult === true);
+      const passed = result.sources.every((source) => source.status !== "failed");
+      return boundedSync(toJsonable(checked(result, passed)) as Record<string, unknown>, o.fullResult === true);
     });
   }
   const graph = SelfGraph.connect(connectSettings(cmd));
@@ -2173,7 +2174,9 @@ export function buildParser(): Command<[], GlobalOptions> {
 
   program
     .command("sync <directory>")
-    .description("sync a folder of text files into the graph, extracting only the files that changed")
+    .description(
+      "sync a folder of text files into the graph, extracting only the files that changed; exits 1 when a source failed",
+    )
     .option(
       "--glob <PATTERN>",
       "files to sync, relative to DIRECTORY (repeatable; default **/*.md and **/*.txt)",

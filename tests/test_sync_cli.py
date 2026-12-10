@@ -146,6 +146,31 @@ def test_cli_sync_retires_an_emptied_file_and_leaves_other_sources(capsys, tmp_p
     assert current == {"thing:bob-ray", "thing:cy-fox"}
 
 
+def test_cli_sync_exits_1_after_printing_when_a_source_failed(capsys, tmp_path, monkeypatch):
+    (tmp_path / "a.md").write_text("Alice works at Acme.", encoding="utf-8")
+    (tmp_path / "b.md").write_text("Bob knows Carol.", encoding="utf-8")
+    (tmp_path / "bad.md").write_bytes(b"Caf\xe9")
+    g = fresh_graph("sync-cli-exit", extraction="regex")
+    text, down = g.insert._text, []
+
+    async def flaky(body, **options):
+        if "BOOM" in body or down:
+            raise RuntimeError("provider 500")
+        return await text(body, **options)
+
+    def sync() -> tuple[int, list[tuple[str, str]]]:
+        code = run(dispatch(g, build_parser().parse_args(["sync", str(tmp_path)])))
+        return code, [(s["source_id"], s["status"]) for s in json.loads(capsys.readouterr().out)["sources"]]
+
+    monkeypatch.setattr(g.insert, "_text", flaky)
+    assert sync() == (0, [("a.md", "added"), ("b.md", "added")])
+    (tmp_path / "a.md").write_text("BOOM", encoding="utf-8")
+    assert sync() == (1, [("a.md", "failed"), ("b.md", "unchanged")])
+    (tmp_path / "b.md").write_text("Bob knows Dan.", encoding="utf-8")
+    down.append(True)
+    assert sync() == (1, [("a.md", "failed"), ("b.md", "failed")])
+
+
 def test_cli_sync_rejects_a_missing_directory_and_a_bad_interval(tmp_path):
     g = fresh_graph("sync-cli-bad", extraction="regex")
     with pytest.raises(ValidationError, match="is not a directory$") as missing:

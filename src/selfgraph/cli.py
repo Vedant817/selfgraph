@@ -12,6 +12,7 @@ import os
 import re
 import sys
 from collections.abc import AsyncIterator, Callable, Collection, Iterator
+from operator import attrgetter
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
@@ -872,6 +873,15 @@ async def _sync(graph, args):
         print(line, flush=True)
 
 
+def _synced(result: dict[str, Any] | None) -> bool:
+    """Whether a printed sync result has no failed source.
+
+    @param result (dict[str, Any] | None): the bounded sync result, or None after --watch.
+    @return (bool): False when a source failed.
+    """
+    return result is None or all(source["status"] != "failed" for source in result["sources"])
+
+
 def _code_options(args) -> dict[str, Any]:
     """The graph.code.index options a parsed code index command asks for.
 
@@ -1218,7 +1228,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "readiness",
         help="check the store is reachable and the namespace holds data, with counts and lint; exits 1 when not ready",
-    ).set_defaults(func=lambda g, a: g.readiness(), passed="ready")
+    ).set_defaults(func=lambda g, a: g.readiness(), passed=attrgetter("ready"))
     sub.add_parser(
         "namespaces", help="list the store's namespaces that hold data, with counts, and the active one"
     ).set_defaults(func=lambda g, a: namespace_listing(g))
@@ -1319,7 +1329,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cc.add_argument("answer", metavar="ANSWER_FILE", help="the answer text file, or - for stdin")
     cc.add_argument("--evidence", required=True, metavar="FILE", help="the JSON that retrieve --numbered printed")
-    cc.set_defaults(func=_check_citations, passed="ok")
+    cc.set_defaults(func=_check_citations, passed=attrgetter("ok"))
 
     se = sub.add_parser("search", help="rank the entities and passages matching a query; unquoted words join")
     se.add_argument("query", nargs="+")
@@ -1530,7 +1540,9 @@ def build_parser() -> argparse.ArgumentParser:
     io.set_defaults(func=insert_facts)
 
     sy = sub.add_parser(
-        "sync", help="sync a folder of text files into the graph, extracting only the files that changed"
+        "sync",
+        help="sync a folder of text files into the graph, extracting only the files that changed; exits 1 when a "
+        "source failed",
     )
     sy.add_argument("directory")
     sy.add_argument(
@@ -1567,7 +1579,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_chunking(sy)
     _add_call_overrides(sy)
-    sy.set_defaults(func=_sync)
+    sy.set_defaults(func=_sync, passed=_synced)
 
     code = sub.add_parser("code", help="index source code into the graph, or follow its calls").add_subparsers(
         dest="action", required=True
@@ -1954,7 +1966,7 @@ async def dispatch(graph, args: argparse.Namespace) -> int:
     result = await args.func(graph, args)
     print(result if isinstance(result, _Text) else dumps(result), flush=True)
     passed = getattr(args, "passed", None)
-    return 1 if passed is not None and getattr(result, passed) is False else 0
+    return 1 if passed is not None and not passed(result) else 0
 
 
 class _StderrHandler(logging.Handler):
