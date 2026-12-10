@@ -427,6 +427,8 @@ Store failures raise `StoreError`. Common setup mistakes get a plain message:
 | A FalkorDB URL whose user or password has a `%` not followed by two hex digits, or escapes that are not UTF-8 | `the store URI has a malformed percent escape in its user or password; write a literal % as %25 and percent-encode other characters as UTF-8` (`ValidationError`, code `invalid_setting`, field `uri`) |
 
 A URI in these messages, and in the address errors raised before connecting, shows `***` in place of its user and password, as in `redis://***@host:6379`.
+A TypeScript store holds the URI it was given, and a FalkorDB password, as a `SecretStr`,
+which `console.log`, `util.inspect`, and `JSON.stringify` show as `**********`.
 
 More connection messages are in [Errors](errors.md#connections).
 

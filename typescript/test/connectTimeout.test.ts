@@ -1,7 +1,8 @@
 import { createServer, type Server, type Socket } from "node:net";
+import { inspect } from "node:util";
 import neo4j from "neo4j-driver";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FalkorDBStore, Neo4jStore, SelfGraph, StoreError } from "../src/index.js";
+import { FalkorDBStore, HydraDBStore, Neo4jStore, PgHydraDBStore, SelfGraph, StoreError } from "../src/index.js";
 
 const falkor = vi.hoisted(() => ({
   options: [] as Record<string, unknown>[],
@@ -49,6 +50,44 @@ describe("connect timeouts", () => {
       await new Neo4jStore("bolt://127.0.0.1:1", options).close();
       const config = driver.mock.lastCall?.[2];
       expect([config?.connectionTimeout, config?.connectionAcquisitionTimeout]).toEqual(timeouts);
+    }
+  });
+
+  it("keeps store passwords out of inspect and JSON and still hands them to the driver", async () => {
+    const driver = vi.spyOn(neo4j, "driver");
+    const stores = [
+      new Neo4jStore("bolt://neo4j:hunter2@127.0.0.1:1"),
+      new HydraDBStore("bolt://neo4j:hunter2@127.0.0.1:1"),
+      new PgHydraDBStore("postgresql://me:hunter2@127.0.0.1:1/db", { graph: "g" }),
+      new FalkorDBStore("127.0.0.1", 1, { username: "me", password: "hunter2" }),
+    ];
+    for (const store of stores) {
+      const graph = new SelfGraph(store);
+      for (const shown of [inspect(store), inspect(graph, { depth: 4 }), JSON.stringify(store)]) {
+        expect(shown).not.toContain("hunter2");
+      }
+      expect(inspect(store)).toContain("SecretStr('**********')");
+    }
+    expect(driver.mock.calls.map((call) => call[0])).toEqual([
+      "bolt://neo4j:hunter2@127.0.0.1:1",
+      "bolt://neo4j:hunter2@127.0.0.1:1",
+    ]);
+    const exc = await stores[3]!.runCypher("RETURN 1").catch((e: unknown) => e);
+    expect((exc as StoreError).code).toBe("store_unreachable");
+    expect(falkor.options.at(-1)).toMatchObject({ username: "me", password: "hunter2" });
+    await Promise.all(stores.map((store) => store.close()));
+  });
+
+  it("keeps a Bolt auth password out of inspect and JSON after the driver has tried to connect", async () => {
+    for (const store of [
+      new Neo4jStore("bolt://127.0.0.1:1", { auth: ["neo4j", "hunter2"] }),
+      new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "hunter2"] }),
+    ]) {
+      await store.runCypher("RETURN 1").catch(() => undefined);
+      for (const shown of [inspect(store, { depth: Infinity }), JSON.stringify(store)]) {
+        expect(shown).not.toContain("hunter2");
+      }
+      await store.close();
     }
   });
 

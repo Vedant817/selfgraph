@@ -6,7 +6,7 @@ import type { Driver, Session } from "neo4j-driver";
 import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT } from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr, utf8 } from "../internal/py.js";
 import { L_ENTITY, L_EVIDENCE, L_MERGE } from "../labels.js";
-import type { CypherResult } from "../models.js";
+import { type CypherResult, SecretStr } from "../models.js";
 import { batches } from "../ops.js";
 import {
   type CountEdgesOptions,
@@ -28,7 +28,7 @@ import {
   type BoltStoreOptions,
   boltFailure,
   errorCode,
-  openDriver,
+  hiddenDriver,
   queryError,
   recordsToResult,
   toBoltParams,
@@ -410,7 +410,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   readonly queryLabels: readonly string[] = [EDGE];
   readonly relationEdge = EDGE;
   private readonly driver: Driver;
-  private readonly uri: string;
+  private readonly uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
   private queued: QueuedWrite[] = [];
@@ -429,8 +429,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
     const { auth, database, ...config } = options;
-    this.driver = openDriver(uri, auth, config);
-    this.uri = uri;
+    this.driver = hiddenDriver(this, uri, auth, config);
+    this.uri = new SecretStr(uri);
     this.database = database || "default";
     this.hasAuth = Boolean(auth);
   }
@@ -619,7 +619,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const failure = boltFailure(exc);
     if (failure === "auth" && !this.hasAuth)
       return new StoreError(`HydraDB needs a token: ${TOKEN_HINT}`, { cause: exc, code: "store_auth_failed" });
-    const err = queryError(exc, this.uri, this.database, "HydraDB", (lowered) =>
+    const err = queryError(exc, this.uri.getSecretValue(), this.database, "HydraDB", (lowered) =>
       TRANSIENT_MARKERS.some((k) => lowered.includes(k)),
     );
     const lowered = `${errorCode(exc)} ${errorMessage(exc)}`.toLowerCase();

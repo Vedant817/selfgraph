@@ -8,7 +8,7 @@ import { Lazy } from "../internal/lazy.js";
 import { loadOptional } from "../internal/optional.js";
 import { sleep } from "../internal/time.js";
 import { L_EVIDENCE, LABELS } from "../labels.js";
-import { type CypherResult, checkResultDepth, type JsonValue } from "../models.js";
+import { type CypherResult, checkResultDepth, type JsonValue, SecretStr } from "../models.js";
 import type { GraphStore } from "../protocols.js";
 import { checkOptions, keysOf } from "../validate.js";
 import {
@@ -127,6 +127,7 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   private readonly port: number;
   private readonly graphName: string;
   private readonly clientOptions: Record<string, unknown>;
+  private readonly password: SecretStr | null;
   private readonly connection = new Lazy<FalkorConnection>(async () => {
     const mod = await loadOptional<{ FalkorDB?: typeof FalkorDB; default?: { FalkorDB?: typeof FalkorDB } }>(
       "falkordb",
@@ -141,7 +142,13 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
       ...given,
       connectTimeout: given.connectTimeout || CONNECT_TIMEOUT * 1000,
     };
-    const connecting = Client.connect({ integers: "bigint", ...this.clientOptions, socket } as FalkorDBOptions);
+    const password = this.password?.getSecretValue();
+    const connecting = Client.connect({
+      integers: "bigint",
+      ...this.clientOptions,
+      ...(password == null ? {} : { password }),
+      socket,
+    } as FalkorDBOptions);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("Timeout connecting to server")), socket.connectTimeout);
@@ -179,11 +186,12 @@ export class FalkorDBStore extends autoCommit(CypherPrimitives) implements Graph
   constructor(host = "localhost", port = 6379, options: FalkorDBStoreOptions = {}) {
     super();
     checkOptions("FalkorDBStore", options, OPTION_KEYS);
-    const { graph = "selfgraph", ...clientOptions } = options;
+    const { graph = "selfgraph", password, ...clientOptions } = options;
     this.host = host;
     this.port = port;
     this.graphName = graph;
     this.clientOptions = clientOptions;
+    this.password = password == null ? null : new SecretStr(password);
   }
 
   /**
