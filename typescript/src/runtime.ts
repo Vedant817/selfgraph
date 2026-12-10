@@ -299,7 +299,7 @@ export interface FolderScan {
  *
  * @param folder (string): the folder.
  * @param globs (Glob[]): the compiled globs.
- * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk outside the ignore rules git applies; each matched entry that could not be read; and each directory skipped because it or an ignore file that applies to it could not be read, with the reason.
+ * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk outside the ignore rules git applies; each matched entry that could not be read; and each directory skipped because it is ignored from above or it or an ignore file that applies to it could not be read, with the reason.
  */
 export function scanFolder(folder: string, globs: Glob[]): FolderScan {
   const scan: FolderScan = { found: new Map(), kept: new Set(), failed: [], unreadable: [] };
@@ -307,6 +307,7 @@ export function scanFolder(folder: string, globs: Glob[]): FolderScan {
   scan.unreadable.push(
     ...unread.map((name): [string, string] => ["", `${name} above it is a link, over 64 KiB, or cannot be read`]),
   );
+  if (excluded && !unread.length) scan.unreadable.push(["", "an ignore rule above it excludes it"]);
   if (excluded || unread.length) return scan;
   const at = lead ? `${lead}/` : "";
   const pending: Array<[string, string, Rule[]]> = [[folder, "", outer]];
@@ -408,9 +409,9 @@ async function sourceText(
  * @param folder (string): the synced folder, whose name also scopes remove_missing.
  * @param scan (FolderScan): the folder's scan.
  * @param changed (ReadonlySet<string>): the files to read and sync.
- * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync; remove_missing retires nothing when a directory could not be read.
+ * @param options (SyncOptions): remove_missing, resolver, contradiction, chunking, and force for insert.sync; remove_missing retires nothing when a directory was skipped.
  * @param inside (string | null): the real directory a linked file must lead into, or null to follow any link.
- * @return (SyncResult): the result, with a source_skipped warning per directory or file that could not be read.
+ * @return (SyncResult): the result, with a source_skipped warning per directory or file that was skipped.
  */
 export async function syncFiles(
   graph: SelfGraph,

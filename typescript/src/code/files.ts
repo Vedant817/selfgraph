@@ -44,6 +44,7 @@ export const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
 const NESTED_CONFIGS: Record<string, string> = { "go.mod": "go", "Cargo.toml": "rust" };
 const GENERATED = /(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$/i;
 const IGNORE_FILE_BYTES = 65_536;
+const GIT_CONFIG_BYTES = 4 << 20;
 const LIMIT_KEYS = Object.keys(CODE_LIMITS);
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const LENIENT = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -188,12 +189,13 @@ function lexists(path: string): boolean {
  * Read a file git reads, following a link, or null when it or its link target does not exist.
  *
  * @param path (string): the file path.
- * @return (string | null): the text; throws when it exists but cannot be read or is over 64 KiB.
+ * @param limit (number): the most bytes to read, 64 KiB unless given.
+ * @return (string | null): the text; throws when it exists but cannot be read or is over the limit.
  */
-function gitFile(path: string): string | null {
+function gitFile(path: string, limit: number = IGNORE_FILE_BYTES): string | null {
   let data: Uint8Array | null;
   try {
-    data = readBounded(realpathSync(path), IGNORE_FILE_BYTES);
+    data = readBounded(realpathSync(path), limit);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return null;
@@ -226,7 +228,7 @@ function gitRules(root: string): Rule[] {
   let excludes = join(xdg, "git", "ignore");
   for (const config of [join(xdg, "git", "config"), join(home, ".gitconfig"), join(common, "config")]) {
     let section = "";
-    for (const raw of (gitFile(config) ?? "").split("\n")) {
+    for (const raw of (gitFile(config, GIT_CONFIG_BYTES) ?? "").split("\n")) {
       const line = raw.trim();
       if (line.startsWith("[")) section = line.slice(1, line.indexOf("]")).trim().toLowerCase();
       const eq = line.indexOf("=");
