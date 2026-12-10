@@ -94,7 +94,10 @@ print(result.source_diff)  # kept, added, and retired relation ids
   current. So does one another source still states, or one stated by hand or
   with no evidence, as after [deleting](schema.md#contradictions) the relation
   that displaced it. A source that `sync` or the code index removes settles its
-  endpoints the same way.
+  endpoints the same way. Unlike a deleted relation, the retired one stays in
+  history, so the one that comes back starts where the last retired one at
+  that endpoint ended, and `as_of` never reads two values at a `max_count`
+  endpoint.
 
 - A preference or decision the insert stated records the source version as
   evidence. One that only older versions stated, and that the new text no
@@ -102,7 +105,11 @@ print(result.source_diff)  # kept, added, and retired relation ids
   and a decision is marked `reversed`, whether it was `active` or
   `completed`. Each adds a `fact_retired_by_source` warning. One with evidence
   from another current source stays as it is, and one written without a source
-  is never touched. A hand edit, such as `preferences.update` or
+  (by `preferences.create`, `decisions.create`, or an insert with no
+  `source_id`) is never touched, even after a source states it too. A
+  preference whose opposite stance had superseded it comes back as current
+  when that stance is retired this way and a current source or a hand write
+  still states it. A hand edit, such as `preferences.update` or
   `decisions.update`, records no evidence, so it does not keep one a source
   stated. A retired preference the new text states again is current again. A
   reversed decision the new text states again keeps `reversed` unless it gives

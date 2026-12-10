@@ -125,6 +125,36 @@ await forEachStore("insert.text with facts", (spec) => {
     expect((await g.decisions.get(first.decisions[0]!.id))!.status).toBe("reversed");
   });
 
+  it("leaves a hand-written preference or decision current when a source drops it", async () => {
+    const g = open();
+    await g.entities.create("Ann Lee", "Person");
+    await g.entities.create("Mocks", "Practice");
+    const pref = await g.preferences.create("person:ann-lee", "practice", "practice:mocks", { stance: "disinterest" });
+    const dec = await g.decisions.create("Use Stripe", { status: "active" });
+    const stated = { ...MEMORY, decisions: [{ title: "Use Stripe", status: "active" as const }] };
+    await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: stated });
+    const second = await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+    expect(second.warnings).toEqual([]);
+    expect((await g.preferences.get(pref.id))!.is_current).toBe(true);
+    expect((await g.decisions.get(dec.id))!.status).toBe("active");
+  });
+
+  it.each([true, false])(
+    "brings back the preference another source states when its opposite stance is withdrawn (removed %s)",
+    async (removed) => {
+      const g = open();
+      const avoids = MEMORY.preferences![0]!;
+      const likes = { entities: MEMORY.entities, preferences: [{ ...avoids, stance: "preference" as const }] };
+      const [pref] = (await g.insert.text("Ann likes mocks.", { source_id: "likes", facts: likes })).preferences;
+      await g.insert.text("Ann avoids mocks.", { source_id: "avoids", facts: { ...MEMORY, decisions: [] } });
+      expect(await g.preferences.get(pref!.id)).toBeNull();
+      if (removed) await g.insert.sync({ avoids: "" });
+      else await g.insert.text("Use Adyen.", { source_id: "avoids", replace_source: true, facts: ADYEN });
+      const items = (await g.preferences.list("person:ann-lee")).items;
+      expect(items.map((p) => [p.id, p.stance])).toEqual([[pref!.id, "preference"]]);
+    },
+  );
+
   it("brings back a preference the text states again on replace_source", async () => {
     const g = open();
     const first = await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: MEMORY });
