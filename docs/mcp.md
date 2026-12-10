@@ -491,11 +491,13 @@ writes.
 ### `run_cypher`
 
 `run_cypher` runs one read statement. It must begin with `MATCH`,
-`OPTIONAL MATCH`, `WITH`, `UNWIND`, `RETURN`, `SHOW`, `EXPLAIN`, or `PROFILE`.
+`OPTIONAL MATCH`, `WITH`, `UNWIND`, `RETURN`, `EXPLAIN`, or `PROFILE`.
 
 A keyword guard, not a sandbox, rejects:
 
 - any write, schema, transaction, or admin clause, including `INSERT`;
+- any `SHOW` statement, since `SHOW TRANSACTIONS`, `SHOW SETTINGS`, and the like
+  return other clients' queries and parameters, users, and server settings;
 - a write keyword used as a bare alias or variable name (backtick-quote it);
 - any `\u` escape, since Neo4j decodes those before parsing (pass such text as a
   parameter).
