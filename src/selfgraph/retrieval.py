@@ -1264,7 +1264,7 @@ async def _collect_passages(
     """
     far = len(dist) + 1
     terms = _stems(query_tokens)
-    ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if e.source_count]
+    ordered = [e for e in sorted(entities, key=lambda e: dist.get(e.id, far)) if not e.placeholder]
     ordinal = {e.id: i for i, e in enumerate(ordered)}
     rank = [dist.get(e.id, far) for e in ordered]
     usable: dict[str, bool] = {}

@@ -78,6 +78,10 @@ print(result.source_diff)  # kept, added, and retired relation ids
   `certified_kept` warning.
 - The older versions are marked replaced, so retrieval stops quoting their
   passages, except when reading `as_of` a time before the replacement.
+- Every entity and relation the older versions supported is recounted, so a
+  source whose new text no longer states a fact stops counting in its
+  `source_count`. Its evidence records stay. Text extracted again unchanged
+  (`force`, or other extraction settings) keeps the counts it had.
 - Each retired relation adds a `fact_retired_by_source` warning. Entities are
   never deleted; one left with no facts shows up in
   [readiness](trust.md#readiness) as `orphan_entity`. When all its evidence is
@@ -148,7 +152,8 @@ Each source gets one status:
   Nothing is deleted, so `as_of` before the removal still reads them, and
   retrieval stops quoting the source's passages. A relation that another
   source, hand-added evidence, or a certification keeps current stays current,
-  as does a preference or decision another current source states.
+  as does a preference or decision another current source states. The removed
+  source no longer counts in `source_count` or in readiness `counts["sources"]`.
   Syncing the source again adds it back.
 - An empty text, or one of only whitespace, retires its source the same way,
   as a file emptied in place would.

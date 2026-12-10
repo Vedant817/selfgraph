@@ -1354,7 +1354,7 @@ export async function collectPassages(
 ): Promise<Map<string, string>> {
   const distOf = distanceIn(dist);
   const terms = stemSet(queryTokens);
-  const ordered = [...entities].sort((a, b) => distOf(a.id) - distOf(b.id)).filter((e) => e.source_count);
+  const ordered = [...entities].sort((a, b) => distOf(a.id) - distOf(b.id)).filter((e) => !e.placeholder);
   const ordinal = new Map<string, number>(ordered.map((e, i) => [e.id, i]));
   const rank = ordered.map((e) => distOf(e.id));
   const usable = new Map<string, boolean>();

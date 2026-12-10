@@ -289,6 +289,10 @@ Page through evidence with `entities.evidence(id, cursor=None, limit=50)` or
 - An entity or relation carries `source_count`, the number of distinct sources
   behind it. A write that adds a source sets it from the stored evidence, so
   retrying a write that failed partway counts each source once.
+- Evidence from a [replaced or removed](inserting.md#replacing-a-source) source
+  version stays listed but no longer counts in `source_count`, so a source that
+  is removed, or replaced by text that no longer states the fact, stops
+  counting. A `known_at` read from before the change still counts it.
 - `evidence` returns a `Page` ordered by evidence id and raises `NotFoundError`
   for an unknown id.
 - Evidence passed to `relations.update` adds records. It never replaces them.
