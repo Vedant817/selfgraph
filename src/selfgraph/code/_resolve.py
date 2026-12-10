@@ -2392,10 +2392,21 @@ class _Resolver:
             reexports = {b.span.start for b in model.bindings if b.kind == "reexport"}
             for ref in model.modules:
                 targets = list(self._files(f, ref.specifier, ref.relative))
+                direct = bool(targets)
                 for b in model.bindings:
                     if b.kind == "import" and ref.span.start <= b.span.start < ref.span.end:
                         found = self._import(f, b)
-                        for target in found[1][2] if found is not None and found[0] == "mod" else []:
+                        named = not direct and found is not None and found[0] == "sym" and found[1].kind != "namespace"
+                        prop = not direct and found is not None and found[0] == "var"
+                        for target in (
+                            found[1][2]
+                            if found is not None and found[0] == "mod"
+                            else [found[1].file]
+                            if named
+                            else [found[1][0]]
+                            if prop
+                            else []
+                        ):
                             if target not in targets:
                                 targets.append(target)
                 rtype = "REEXPORTS" if ref.span.start in reexports else "IMPORTS"
