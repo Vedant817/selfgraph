@@ -174,7 +174,12 @@ Each source gets one status:
   extracted, and `remove_missing` does not retire it.
 - A version is incomplete when a chunk's extraction call failed or an item
   extracted from it was dropped, as an `extraction_partial_failure` warning with
-  a `chunk_id` reports. An incomplete version retires nothing. The next sync
+  a `chunk_id` reports. When an extraction call failed, the version retires
+  nothing. When items were only dropped, the version keeps each fact that
+  touches an entity a dropped relation, preference, or decision named (matched
+  by canonical name or alias) and retires the rest as usual, so a line deleted
+  from the note is retired even while another line keeps a dropped item. A
+  dropped item none of whose names resolved keeps every fact. The next sync
   extracts the whole text again, so the failed chunks are retried, and a run
   with no failed chunk or dropped item marks the version complete.
 - Sources run one at a time in source id order, each in its own transaction. If

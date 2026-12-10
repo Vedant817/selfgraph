@@ -442,3 +442,36 @@ def test_a_dropped_extracted_relation_keeps_the_source_facts_and_is_extracted_ag
     assert edited.sources[0].source_diff.retired == []
     assert [r.id for r in run(g.relations.list()).items] == [works]
     assert statuses(run(g.insert.sync(sources))) == {"notes.md": "updated"}
+
+
+@pytest.mark.parametrize("entities", [[("Organization", LONG_NAME)], [("Company", "Acme"), ("Organization", "Acme")]])
+def test_a_dropped_extracted_relation_keeps_only_the_facts_of_its_entities(entities):
+    people = [("Person", "Ann"), ("Person", "Bob"), ("Person", "Cy")]
+    llm = extracting_llm([*people, ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme"), ("Bob", "KNOWS", "Cy")])
+    g = fresh_graph("sync-dropped-scope", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Ann works at Acme. Bob knows Cy."}))
+    works = next(r.id for r in first.sources[0].result.relations if r.type == "WORKS_AT")
+    target = entities[0][1]
+    llm.responses = extracting_llm([*people[:1], *entities], [("Ann", "WORKS_AT", target)]).responses
+    for _ in range(2):
+        edited = run(g.insert.sync({"notes.md": f"Ann works at {target}."}))
+        assert edited.sources[0].status == "updated"
+        assert [r.id for r in run(g.relations.list()).items] == [works]
+    llm.responses = extracting_llm(people[:1]).responses
+    gone = run(g.insert.sync({"notes.md": "Ann."}))
+    assert gone.sources[0].source_diff.retired == [works]
+    assert run(g.relations.list()).items == []
+
+
+def test_a_dropped_extracted_relation_matches_a_spelling_variant_of_a_stored_entity():
+    llm = extracting_llm(
+        [("Person", "Dr. Lee"), ("Organization", "MD Anderson"), ("Person", "Bob"), ("Person", "Cy")],
+        [("Dr. Lee", "WORKS_AT", "MD Anderson"), ("Bob", "KNOWS", "Cy")],
+    )
+    g = fresh_graph("sync-dropped-variant", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Dr. Lee works at MD Anderson. Bob knows Cy."}))
+    works = next(r.id for r in first.sources[0].result.relations if r.type == "WORKS_AT")
+    llm.responses = extracting_llm([("Organization", LONG_NAME)], [("Dr Lee", "WORKS_AT", LONG_NAME)]).responses
+    edited = run(g.insert.sync({"notes.md": f"Dr Lee works at {LONG_NAME}."}))
+    assert edited.sources[0].status == "updated"
+    assert [r.id for r in run(g.relations.list()).items] == [works]
