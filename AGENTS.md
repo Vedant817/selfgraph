@@ -63,7 +63,7 @@ embedder.
 - Errors are read by agents as well as people. Name the id, namespace, or setting at fault in the message; a missing entity suggests a close id of its type. The API, CLI, and MCP give the same code, field, and hint for the same failure (MCP adds `tool`), and identical text in both SDKs. Never echo a password, token, or credentialed URI in a message, hint, or chained cause. A new code needs a real call that raises it in the "every code" tests of both SDKs.
 - Models are pydantic. IDs are deterministic and every insert is an idempotent upsert; preserve both properties.
 - Keep the public surface listed in each module's `__all__` and exposed through the typed resource classes.
-- A graph option that users set also goes through `runtime.py` (`GraphSettings`, so `SELFGRAPH_*` reads it), the CLI flags, the MCP server, `SyncSelfGraph`, and the matching docs page. `level` and `max_tier` are the model to follow.
+- A graph option that users set also goes through `runtime.py` (`GraphSettings`, so `SELFGRAPH_*` reads it), the CLI flags, the MCP server, `SyncSelfGraph`, and the matching docs page. `level` and `max_tier` are the model to follow. `tests/test_settings_surfaces.py` and `typescript/test/settingsSurfaces.test.ts` walk every field; a field or `SelfGraph` option kept off a surface goes in their allow lists.
 - Schema fields have two roles. An alias is rewritten to the schema name on write, so it changes ids. A synonym only matches question words and never changes what is stored. `certified`, `mappings`, and `definitions` are stored and returned, never executed.
 
 ## Tiers
@@ -112,7 +112,7 @@ differ. Never publish by hand.
 
 ## Do not
 
-- Do not add a runtime dependency to the core beyond `pydantic` and the `neo4j` driver.
+- Do not add a runtime dependency to the core beyond `pydantic` and the `neo4j` driver. The precheck fails a new core dependency in either SDK unless a maintainer adds the `deps-ok` label.
 - Do not put logic in a `GraphStore`; keep backend dialects inside the store, not in `_ops`.
 - Do not reintroduce file or row-level structured-data ingestion, a vector store, or a bundled embedding model.
 - Do not add em dashes, module docstrings, class docstrings outside the public surface, or narration comments.

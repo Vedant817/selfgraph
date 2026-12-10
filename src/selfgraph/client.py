@@ -171,7 +171,9 @@ class _ConnectionOptions(TypedDict, total=False):
     namespace: str
     llm_provider: str | None
     llm_model: str | None
+    llm_tasks: LLMTasks | str | None
     llm_api_key: str | None
+    llm_api_key_env: str | None
     llm_base_url: str | None
     llm_timeout: float | str | None
     llm_concurrency: int | str | None
