@@ -134,3 +134,47 @@ def test_mcp_sync_folder_retires_a_file_deleted_after_the_project_moved(tmp_path
         ("notes/a.md", "unchanged"),
         ("notes/b.md", "removed"),
     ]
+
+
+def _repo(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "xdg" / "git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
+    repo = tmp_path / "repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+    (repo / "notes" / "private").mkdir(parents=True)
+    for name in ("a.md", "db.secret.md", "excluded.md", "plan.draft.md", "private/p.md"):
+        (repo / "notes" / name).write_text("Alice met Bob at Acme.", encoding="utf-8")
+    (repo / ".gitignore").write_text("notes/private/\n*.secret.md\n", encoding="utf-8")
+    (repo / ".git" / "info" / "exclude").write_text("notes/excluded.md\n", encoding="utf-8")
+    return home, repo
+
+
+def test_mcp_sync_folder_applies_the_repository_ignore_rules_above_the_folder(tmp_path, monkeypatch):
+    home, repo = _repo(tmp_path, monkeypatch)
+    (home / ".gitconfig").write_text(
+        '[user]\n\tname = x\n[core]\n\texcludesFile = "~/global-ignore"\n', encoding="utf-8"
+    )
+    (home / "global-ignore").write_text("*.draft.md\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    with mcp_session(prefix="mcp-sync-outer") as srv:
+        out = run(srv.sync_folder("notes"))
+    assert [s["source_id"] for s in out["sources"]] == ["notes/a.md"]
+
+
+def test_scan_folder_reads_the_default_global_excludes_and_ignored_ancestors(tmp_path, monkeypatch):
+    home, repo = _repo(tmp_path, monkeypatch)
+    (home / "xdg" / "git" / "ignore").write_text("*.draft.md\n", encoding="utf-8")
+    assert sorted(scan_folder(repo / "notes", [sync_glob("**/*.md")]).found) == ["a.md"]
+    (repo / ".gitignore").write_text("/notes/\n", encoding="utf-8")
+    assert sorted(scan_folder(repo / "notes" / "private", [sync_glob("**/*.md")]).found) == []
+    assert sorted(scan_folder(repo, [sync_glob("**/*.md")]).found) == []
+
+
+def test_scan_folder_treats_a_dangling_global_excludes_link_as_absent(tmp_path, monkeypatch):
+    home, repo = _repo(tmp_path, monkeypatch)
+    (home / "xdg" / "git" / "ignore").symlink_to(tmp_path / "nowhere")
+    scan = scan_folder(repo / "notes", [sync_glob("**/*.md")])
+    assert sorted(scan.found) == ["a.md", "plan.draft.md"]
+    assert scan.unreadable == []

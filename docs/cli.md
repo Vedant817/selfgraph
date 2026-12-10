@@ -270,6 +270,13 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   `--remove-missing` their earlier sources are retired. An ignore file that
   cannot be read, such as a link or one over 64 KiB, skips its whole directory
   with a `source_skipped` warning.
+- When `DIR` is inside a git repository, the rules git applies from outside it
+  hold too: the ignore files in each directory from the repository root down to
+  `DIR`, `.git/info/exclude`, and the global excludes file (`core.excludesFile`
+  in `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, or the repository's config,
+  else `$XDG_CONFIG_HOME/git/ignore`, which defaults to `~/.config/git/ignore`).
+  A `DIR` that is itself ignored syncs nothing. One of these files that cannot
+  be read skips the whole sync with a `source_skipped` warning.
 - Files are read as UTF-8 text; other formats are not parsed. A file that is not
   valid UTF-8, holds a NUL character, or cannot be read is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning, and its source is left

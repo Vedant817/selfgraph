@@ -35,7 +35,7 @@ from ._ops import (
 from ._serde import EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES, json_iso
 from ._unicode import casefold
 from .client import SelfGraph
-from .code._files import ignore_rules
+from .code._files import ignore_rules, outer_rules
 from .code._ignore import Rule, ignored
 from .code._remote import checked_source, remote_name
 from .errors import (
@@ -1127,11 +1127,16 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
     @param folder (Path): the folder.
     @param globs (list[Glob]): the compiled globs.
     @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other
-        entry still on disk outside the .gitignore and .selfgraphignore rules; each matched entry that could not be
-        read; and each directory skipped because it or an ignore file in it could not be read, with the reason.
+        entry still on disk outside the ignore rules git applies; each matched entry that could not be read; and each
+        directory skipped because it or an ignore file that applies to it could not be read, with the reason.
     """
     scan = FolderScan()
-    pending: list[tuple[Path, str, list[Rule]]] = [(folder, "", [])]
+    lead, outer, excluded, unread = outer_rules(str(folder))
+    scan.unreadable += [("", f"{name} above it is a link, over 64 KiB, or cannot be read") for name in unread]
+    if excluded or unread:
+        return scan
+    at = lead + "/" if lead else ""
+    pending: list[tuple[Path, str, list[Rule]]] = [(folder, "", outer)]
     while pending:
         directory, prefix, rules = pending.pop()
         try:
@@ -1140,7 +1145,7 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
         except OSError:
             scan.unreadable.append((prefix, "it cannot be read"))
             continue
-        found, failed = ignore_rules(str(directory), prefix.rstrip("/"), {entry.name for entry in entries})
+        found, failed = ignore_rules(str(directory), (at + prefix).rstrip("/"), {entry.name for entry in entries})
         if failed:
             scan.unreadable += [(prefix, f"its {name} is a link, over 64 KiB, or cannot be read") for name in failed]
             continue
@@ -1148,7 +1153,7 @@ def scan_folder(folder: Path, globs: list[Glob]) -> FolderScan:
         for entry in entries:
             path = prefix + entry.name
             is_dir = entry.is_dir(follow_symlinks=False)
-            if ignored(rules, path, is_dir):
+            if ignored(rules, at + path, is_dir):
                 continue
             if is_dir:
                 if not entry.name.startswith("."):

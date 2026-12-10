@@ -215,16 +215,16 @@ it("exits 1 after printing when a source failed", async () => {
     expect(await sync()).toEqual([
       0,
       [
-        ["a.md", "added"],
-        ["b.md", "added"],
+        ["exit/a.md", "added"],
+        ["exit/b.md", "added"],
       ],
     ]);
     writeFileSync(join(folder, "a.md"), "BOOM");
     expect(await sync()).toEqual([
       1,
       [
-        ["a.md", "failed"],
-        ["b.md", "unchanged"],
+        ["exit/a.md", "failed"],
+        ["exit/b.md", "unchanged"],
       ],
     ]);
     writeFileSync(join(folder, "b.md"), "Bob knows Dan.");
@@ -232,8 +232,8 @@ it("exits 1 after printing when a source failed", async () => {
     expect(await sync()).toEqual([
       1,
       [
-        ["a.md", "failed"],
-        ["b.md", "failed"],
+        ["exit/a.md", "failed"],
+        ["exit/b.md", "failed"],
       ],
     ]);
   } finally {

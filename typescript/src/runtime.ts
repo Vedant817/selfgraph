@@ -13,7 +13,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
-import { ignoreRules } from "./code/files.js";
+import { ignoreRules, outerRules } from "./code/files.js";
 import { ignored, type Rule } from "./code/ignore.js";
 import { checkedSource, remoteName } from "./code/remote.js";
 import {
@@ -298,11 +298,17 @@ export interface FolderScan {
  *
  * @param folder (string): the folder.
  * @param globs (Glob[]): the compiled globs.
- * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk outside the .gitignore and .selfgraphignore rules; each matched entry that could not be read; and each directory skipped because it or an ignore file in it could not be read, with the reason.
+ * @return (FolderScan): each matched file's relative path, with forward slashes, and its mtime and size; every other entry still on disk outside the ignore rules git applies; each matched entry that could not be read; and each directory skipped because it or an ignore file that applies to it could not be read, with the reason.
  */
 export function scanFolder(folder: string, globs: Glob[]): FolderScan {
   const scan: FolderScan = { found: new Map(), kept: new Set(), failed: [], unreadable: [] };
-  const pending: Array<[string, string, Rule[]]> = [[folder, "", []]];
+  const [lead, outer, excluded, unread] = outerRules(folder);
+  scan.unreadable.push(
+    ...unread.map((name): [string, string] => ["", `${name} above it is a link, over 64 KiB, or cannot be read`]),
+  );
+  if (excluded || unread.length) return scan;
+  const at = lead ? `${lead}/` : "";
+  const pending: Array<[string, string, Rule[]]> = [[folder, "", outer]];
   while (pending.length) {
     const [directory, prefix, outer] = pending.pop()!;
     let entries: Dirent[];
@@ -314,7 +320,7 @@ export function scanFolder(folder: string, globs: Glob[]): FolderScan {
     }
     const [found, failed] = ignoreRules(
       directory,
-      prefix.replace(/\/$/, ""),
+      (at + prefix).replace(/\/$/, ""),
       entries.map((entry) => entry.name),
     );
     if (failed.length) {
@@ -327,7 +333,7 @@ export function scanFolder(folder: string, globs: Glob[]): FolderScan {
     for (const entry of entries) {
       const path = prefix + entry.name;
       const full = join(directory, entry.name);
-      if (ignored(rules, path, entry.isDirectory())) continue;
+      if (ignored(rules, at + path, entry.isDirectory())) continue;
       if (entry.isDirectory()) {
         if (!entry.name.startsWith(".")) pending.push([full, `${path}/`, rules]);
         continue;

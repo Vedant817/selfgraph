@@ -607,7 +607,8 @@ command's flags except `--watch`: `globs` for `--glob`, and `remove_missing`,
   fails with `invalid_argument` on the `directory` field.
 - Hidden directories and what a `.gitignore` or `.selfgraphignore` file in the
   folder excludes are skipped, as with the CLI, so gitignored notes never reach
-  the LLM.
+  the LLM. In a git repository the ignore files above the folder up to the
+  repository root, `.git/info/exclude`, and the global excludes file apply too.
 - A linked file inside the folder is followed only when it leads inside the
   working directory. One that leads outside it is skipped with a
   [`source_skipped`](errors.md#source_skipped) warning and is never read.
