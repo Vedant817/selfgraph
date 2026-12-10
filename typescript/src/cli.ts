@@ -1508,7 +1508,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .option("--llm-provider <provider>", "an AI SDK provider, e.g. anthropic, openai, google, ollama")
     .option("--llm-model <model>", "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider")
     .option("--llm-api-key <key>")
-    .option("--llm-api-key-env <name>", "environment variable holding the LLM key")
+    .option("--llm-api-key-env <name>", "environment variable holding the LLM key, which must be set")
     .option("--llm-tasks <path>", "LLM task settings as inline JSON or a JSON file")
     .option("--llm-base-url <url>")
     .option("--llm-timeout <seconds>", "seconds to wait for each LLM call (default 120)")

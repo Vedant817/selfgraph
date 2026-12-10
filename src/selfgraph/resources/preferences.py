@@ -8,6 +8,7 @@ from typing_extensions import Unpack
 
 from .. import _ops
 from ..errors import NotFoundError
+from ..ids import _canonical_id, normalize_text
 from ..models import DeleteResult, InsertWarning, JsonValue, Page, Preference, Stance, _NoOptions, check_options
 from ..schema import log_schema_warnings
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
@@ -95,6 +96,7 @@ class Preferences(Resource):
             cursor=cursor,
             limit=limit,
             by_id="preference",
+            scope=[_canonical_id(subject_entity), normalize_text(key) if isinstance(key, str) else key, stance],
         )
 
     def iterate(

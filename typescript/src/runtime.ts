@@ -15,6 +15,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SelfGraph } from "./client.js";
 import { checkedSource, remoteName } from "./code/remote.js";
 import {
+  ExtractionError,
   MALFORMED_USERINFO_ESCAPE,
   maskUri,
   NotFoundError,
@@ -185,7 +186,7 @@ export async function currentRelation(graph: SelfGraph, id: string, hint: string
     throw exc;
   }
   if (latest.invalidated_at === null) return null;
-  throw new NotFoundError("Relation", id, `${invalidatedNote(latest)}; ${hint}`);
+  throw new ValidationError(`${invalidatedNote(latest)}; ${hint}`, { code: "relation_invalidated" });
 }
 
 /**
@@ -1084,6 +1085,25 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
     timeout: llmTimeout(settings.llm_timeout),
     concurrency: llmConcurrency(settings.llm_concurrency),
   });
+}
+
+/**
+ * Check a graph's LLM config, failing when the key variable that llm_api_key_env names is unset, empty or blank.
+ *
+ * @param settings (GraphSettings): the resolved settings.
+ * @param llm (ParsedLLMConfig | null): the LLM config buildLlm returned.
+ * @return (ParsedLLMConfig | null): the LLM config, or null when no LLM is set.
+ */
+export function keyedLlm(settings: GraphSettings, llm: ParsedLLMConfig | null): ParsedLLMConfig | null {
+  const name = settings.llm_api_key_env;
+  if (llm !== null && name && !pyStrip(process.env[name] ?? "")) {
+    throw new ExtractionError(
+      `no API key for LLM provider ${llm.provider}: ${name}, named by ${settingHint("llm_api_key_env")}, ` +
+        `is unset, empty or blank; set ${name} to the key`,
+      { code: "llm_auth_failed", field: "llm_api_key_env" },
+    );
+  }
+  return llm;
 }
 
 const unknownStore = (settings: GraphSettings) =>

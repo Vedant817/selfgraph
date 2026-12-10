@@ -717,7 +717,10 @@ describe("MCP tools over Kuzu", () => {
     });
     const acme = items.find((r) => r.invalidated_by !== null)!;
     const retired = await mcpError("get_relation", { id: acme.id });
-    expect(retired.error_type).toBe("NotFoundError");
+    expect([retired.error_type, (retired as { code?: string }).code]).toEqual([
+      "ValidationError",
+      "relation_invalidated",
+    ]);
     expect(retired.error).toContain(`relation ${acme.id} was invalidated by ${made.id}`);
     for (const name of ["relation_versions", "preference_versions"]) {
       expect((await mcpError(name, { id: `${name.split("_")[0]}:ghost` })).error_type).toBe("NotFoundError");

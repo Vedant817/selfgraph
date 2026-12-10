@@ -1,4 +1,5 @@
 import { NotFoundError } from "../errors.js";
+import { canonicalId, normalizeText } from "../ids.js";
 import {
   type DateTimeInput,
   DEFAULT_STANCE,
@@ -123,13 +124,21 @@ export class Preferences extends Resource {
   ): Promise<Page<Preference>> {
     const [subject, opts] = splitArgs(subjectOrOptions, options);
     checkOptions("preferences.list", opts, LIST_KEYS);
-    return this.pageById("preference", opts, (store, ns, window) =>
-      ops.listPreferences(store, ns, {
-        subject_entity: subject,
-        key: opts.key,
-        stance: opts.stance ?? null,
-        ...window,
-      }),
+    return this.pageById(
+      "preference",
+      opts,
+      [
+        canonicalId(subject ?? null),
+        typeof opts.key === "string" ? normalizeText(opts.key) : (opts.key ?? null),
+        opts.stance ?? null,
+      ],
+      (store, ns, window) =>
+        ops.listPreferences(store, ns, {
+          subject_entity: subject,
+          key: opts.key,
+          stance: opts.stance ?? null,
+          ...window,
+        }),
     );
   }
 

@@ -27,7 +27,7 @@ from selfgraph.models import (
     Relation,
 )
 from selfgraph.resolution import DefaultResolver, distinct_names, jaro_winkler, name_similarity, token_jaccard
-from selfgraph.resources._common import encode_cursor
+from selfgraph.resources._common import cursor_json, encode_cursor
 from selfgraph.retrieval import _fold, _format_props, _grep_score, _ppr_rank, _select_seeds, _tokens, answerability
 from selfgraph.runtime import cypher_names
 from selfgraph.schema import Schema, contradiction_caps
@@ -1303,7 +1303,8 @@ def main():
         ],
         "cursors": {str(n): encode_cursor(n) for n in [0, 1, 50, 999, 123456789]},
         "key_cursors": {
-            i: encode_cursor(i) for i in ["person:ada", "company:caf\u00e9 \U0001f680", "relation:a>b?c~d", "x:??>>>"]
+            i: encode_cursor(cursor_json(["caf\u00e9", None, i]))
+            for i in ["person:ada", "company:caf\u00e9 \U0001f680", "relation:a>b?c~d", "x:??>>>"]
         },
         "cypher_blocked": {q: _is_blocked_query(q) for q in CYPHER},
         "cypher_fuzz": cypher_fuzz(),

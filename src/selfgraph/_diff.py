@@ -23,7 +23,7 @@ from ._serde import (
 )
 from .models import TIMELINE_CHANGES, Certification, DecisionTrace, GraphDiff, Relation, TimelineEvent
 from .resolution import decode_merges
-from .resources._common import cursor_text, encode_cursor
+from .resources._common import cursor_json, cursor_text, encode_cursor
 
 _RANK = {change: i for i, change in enumerate(TIMELINE_CHANGES)}
 
@@ -249,15 +249,6 @@ def _field(change: str) -> str:
     return f"{noun[:-1]}ies_{verb}" if noun.endswith("y") else f"{noun}s_{verb}"
 
 
-def _dumps(value: list[Any]) -> str:
-    """Write a cursor position as compact JSON, the same text in both SDKs.
-
-    @param value (list[Any]): the position.
-    @return (str): the JSON text.
-    """
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
 def _is_iso(value: Any) -> bool:
     """Whether a cursor field is a UTC time in the exact form the cursor writes.
 
@@ -288,7 +279,7 @@ def decode_diff_cursor(
             value = json.loads(text)
         except (ValueError, RecursionError):
             return False
-        if not isinstance(value, list) or len(value) != 7 or _dumps(value) != text:
+        if not isinstance(value, list) or len(value) != 7 or cursor_json(value) != text:
             return False
         start, end, eid, at, change, rid, revision = value
         return (
@@ -333,5 +324,5 @@ def page(
     if end < len(events):
         at, _, rid, revision = _key(events[end - 1])
         window = [to_iso(diff.since), to_iso(diff.until), entity]
-        diff.next_cursor = encode_cursor(_dumps([*window, to_iso(at), events[end - 1].change, rid, revision]))
+        diff.next_cursor = encode_cursor(cursor_json([*window, to_iso(at), events[end - 1].change, rid, revision]))
     return diff

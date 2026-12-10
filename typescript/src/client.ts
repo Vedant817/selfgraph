@@ -72,6 +72,7 @@ import {
   checkSettings,
   DEFAULT_SETTINGS,
   type GraphSettings,
+  keyedLlm,
   SETTING_KEYS,
   settingsFromEnv,
 } from "./runtime.js";
@@ -737,7 +738,7 @@ export function buildGraph(value: GraphSettings, reuse: GraphStore | null = null
   const store = reuse ?? buildStore(settings);
   try {
     return new SelfGraph(store, {
-      llm: buildLlm(settings),
+      llm: keyedLlm(settings, buildLlm(settings)),
       llm_tasks: settings.llm_tasks as LLMTasks,
       instructions: settings.instructions as ExtractionInstructions | null,
       prompts: settings.prompts as ExtractionPrompts | null,

@@ -371,15 +371,24 @@ describe("MCP run_cypher write guard matches Python", () => {
       expect(() => decodeCursor(bad)).toThrow(`invalid cursor ${pyRepr(bad)}`);
     }
     for (const [id, c] of Object.entries(fx.key_cursors as Record<string, string>)) {
-      expect(encodeCursor(id)).toBe(c);
-      expect(decodeKeyCursor(c, "entity")).toBe(id);
+      expect(encodeCursor(JSON.stringify(["café", null, id]))).toBe(c);
+      expect(decodeKeyCursor(c, "entity", ["café", null])).toBe(id);
+      expect(() => decodeKeyCursor(c, "entity", ["cafe", null])).toThrow("was returned for other filters");
     }
-    expect(decodeKeyCursor(encodeCursor("relation:r"), "relation")).toBe("relation:r");
-    expect(decodeKeyCursor(null, "entity")).toBeNull();
-    for (const bad of ["", "AAAA", "garbage", "_w==", "MQ==", encodeCursor("decision:x")]) {
-      expect(() => decodeKeyCursor(bad, "relation")).toThrow(`invalid cursor ${pyRepr(bad)}`);
+    expect(decodeKeyCursor(encodeCursor('["relation:r"]'), "relation", [])).toBe("relation:r");
+    expect(decodeKeyCursor(null, "entity", [])).toBeNull();
+    for (const bad of [
+      "",
+      "AAAA",
+      "garbage",
+      "_w==",
+      "MQ==",
+      encodeCursor("relation:r"),
+      encodeCursor('["decision:x"]'),
+    ]) {
+      expect(() => decodeKeyCursor(bad, "relation", [])).toThrow(`invalid cursor ${pyRepr(bad)}`);
     }
-    expect(() => decodeKeyCursor(5, "entity")).toThrow("cursor must be a string, got number");
+    expect(() => decodeKeyCursor(5, "entity", [])).toThrow("cursor must be a string, got number");
   });
 });
 

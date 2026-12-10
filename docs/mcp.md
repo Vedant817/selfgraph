@@ -710,5 +710,5 @@ See [diff semantics and limits](retrieval.md#changes-between-known-times).
 
 `SELFGRAPH_LLM_API_KEY_ENV` names an environment variable containing the LLM key.
 The MCP runtime resolves it at startup, so a committed server entry can reference a key
-without storing its value. `selfgraph llm enable provider/model --api-key-env MY_KEY`
+without storing its value. An unset, empty or blank variable fails with `llm_auth_failed`, naming it. `selfgraph llm enable provider/model --api-key-env MY_KEY`
 adds this reference while keeping the existing store and URI.

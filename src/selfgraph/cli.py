@@ -1082,7 +1082,7 @@ def _add_globals(p: argparse.ArgumentParser, *, nested: bool = False, listed: bo
         ("--llm-provider", {"help": "any litellm provider, e.g. anthropic, openai, ollama"}),
         ("--llm-model", {"help": "the model; a provider-prefixed one such as openai/gpt-4o-mini sets the provider"}),
         ("--llm-api-key", {}),
-        ("--llm-api-key-env", {"help": "environment variable holding the LLM key"}),
+        ("--llm-api-key-env", {"help": "environment variable holding the LLM key, which must be set"}),
         ("--llm-tasks", {"help": "LLM task settings as inline JSON or a JSON file"}),
         ("--llm-base-url", {}),
         ("--llm-timeout", {"help": "seconds to wait for each LLM call (default 120)"}),
