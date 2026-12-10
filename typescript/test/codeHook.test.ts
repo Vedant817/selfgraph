@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { devNull } from "node:os";
@@ -144,6 +145,43 @@ describe("code hook install", () => {
     const outside = hook(join(root, ".."));
     expect(outside.code).toBe(2);
     expect(outside.err).toContain("error[invalid_argument]: the current folder is not in a git working tree");
+  });
+
+  it("refuses hooks the block cannot run in and appends to sh-compatible ones", () => {
+    for (const [text, message] of [
+      ['#!/usr/bin/env python3\nprint("mine")\n', "runs with python3, not sh"],
+      ["#!/usr/bin/env -S node --no-warnings\nconsole.log(1)\n", "runs with node, not sh"],
+      ['#!/bin/sh\nexec npx lefthook run post-commit "$@"\n', "can stop at exec or exit"],
+      ['#!/bin/sh\nif true; then\n  exec pre-commit "$@"\nfi\n', "can stop at exec or exit"],
+      ["#!/bin/bash\necho mine\nexit 0\n\n# done\n", "can stop at exec or exit"],
+    ] as const) {
+      const root = repo();
+      writeFileSync(join(root, ".git/hooks/post-merge"), text);
+      const res = hook(root);
+      expect([res.code, res.out]).toEqual([2, []]);
+      expect(res.err).toContain(`error[invalid_argument]: .git/hooks/post-merge ${message}`);
+      expect(readFileSync(join(root, ".git/hooks/post-merge"), "utf8")).toBe(text);
+      expect(existsSync(join(root, ".git/hooks/post-commit"))).toBe(false);
+    }
+    const root = repo();
+    const text = "#!/usr/bin/env bash\nexec >&2\necho mine\n";
+    writeFileSync(join(root, ".git/hooks/post-commit"), text);
+    expect(hook(root).code).toBe(0);
+    expect(readFileSync(join(root, ".git/hooks/post-commit"), "utf8")).toBe(`${text}${BLOCK}`);
+  });
+
+  it.skipIf(process.platform === "win32")("never writes through a symlinked hook", () => {
+    for (const dangling of [false, true]) {
+      const root = repo();
+      const script = join(root, "scripts/post-commit.sh");
+      mkdirSync(join(root, "scripts"));
+      if (!dangling) writeFileSync(script, "#!/bin/sh\necho team\n");
+      symlinkSync(script, join(root, ".git/hooks/post-commit"));
+      const res = hook(root);
+      expect([res.code, res.out]).toEqual([2, []]);
+      expect(res.err).toContain("error[invalid_argument]: .git/hooks/post-commit is a symlink");
+      expect(existsSync(script) ? readFileSync(script, "utf8") : null).toBe(dangling ? null : "#!/bin/sh\necho team\n");
+    }
   });
 
   it.skipIf(process.platform === "win32")("runs the index on commit without waiting or failing", async () => {

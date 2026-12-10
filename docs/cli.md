@@ -390,6 +390,13 @@ It prints one line per hook, such as `post-commit: wrote .git/hooks/post-commit`
   `# <<< selfgraph code hook <<<`. A hook that already exists keeps its other
   lines and gets the block at its end; a hook that does not gets `#!/bin/sh`
   and the block. Each hook is made executable.
+- Install refuses, and writes no hook, when an existing hook could not run the
+  block: one whose shebang names a program other than `sh`, `bash`, `dash`,
+  `ash`, `ksh`, or `zsh`, or one with an `exec` that runs a command or a final
+  `exit`, since lines added at its end would never run. Call `code index` from
+  such a hook by hand. It also never writes through a hook that is a symlink, so
+  a script tracked in the repository is never changed; add the lines to that
+  script by hand, or replace the link with a file.
 - Installing again replaces the block, so the latest flags and roots win, and
   prints `unchanged` when nothing differs.
 - `--remove` takes the block out, and deletes a hook only when nothing but a

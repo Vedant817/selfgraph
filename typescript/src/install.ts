@@ -46,6 +46,8 @@ const HOOKS = ["post-commit", "post-merge", "post-checkout"];
 const HOOK_START = "# >>> selfgraph code hook >>>";
 const HOOK_END = "# <<< selfgraph code hook <<<";
 const HOOK_BLOCK = /^# >>> selfgraph code hook >>>\r?\n[\s\S]*?^# <<< selfgraph code hook <<<(?:\r?\n)?/m;
+const SH_SHELLS = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
+const HOOK_EXEC = /^[ \t]*exec[ \t]+(?![0-9]*[<>&])\S/m;
 const NOTES_START = "<!-- >>> selfgraph memory >>> -->";
 const NOTES_END = "<!-- <<< selfgraph memory <<< -->";
 const NOTES_BLOCK = /^<!-- >>> selfgraph memory >>> -->\r?\n[\s\S]*?^<!-- <<< selfgraph memory <<< -->(?:\r?\n)?/m;
@@ -1037,6 +1039,50 @@ function gitHooks(): [string, string] {
 }
 
 /**
+ * Name the program a hook script's shebang runs, or sh when it has none.
+ *
+ * @param text (string): the hook's text.
+ * @return (string): the program's base name.
+ */
+function hookShell(text: string): string {
+  const first = text.split("\n", 1)[0]!.trim();
+  let words = first.startsWith("#!") ? first.slice(2).split(/\s+/).filter(Boolean) : [];
+  if (words.length && basename(words[0]!) === "env")
+    words = words.slice(1).filter((w) => !w.startsWith("-") && !w.includes("="));
+  return words.length ? basename(words[0]!) : "sh";
+}
+
+/**
+ * Refuse to change a hook that is a symlink, or to add the block to one it cannot run in.
+ *
+ * @param shown (string): the hook as shown to the user.
+ * @param text (string | null): the hook's text, or null when it does not exist.
+ */
+function checkHook(shown: string, text: string | null): void {
+  if (lstatSync(shown, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new ValidationError(
+      `${shown} is a symlink and code hook install never writes through one; add the selfgraph ` +
+        "lines to the script it points to by hand, or replace the link with a file",
+    );
+  if (!text?.trim() || HOOK_BLOCK.test(text)) return;
+  const shell = hookShell(text);
+  if (!SH_SHELLS.has(shell))
+    throw new ValidationError(
+      `${shown} runs with ${shell}, not sh, so the selfgraph lines would break it; ` +
+        "call selfgraph code index from it by hand",
+    );
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (HOOK_EXEC.test(text) || /^exit\b/.test(lines.at(-1) ?? ""))
+    throw new ValidationError(
+      `${shown} can stop at exec or exit, so lines added at its end would never run; ` +
+        "call selfgraph code index from it by hand before that line",
+    );
+}
+
+/**
  * Work out each git hook code hook install would write or remove, reading them all before anything is written.
  *
  * @param directories (string[]): the roots the hooks index; none means the current folder.
@@ -1067,6 +1113,7 @@ export function planHooks(
     const shown = `${hooks}/${name}`;
     const old = read(shown, shown);
     const text = mergeHook(old, block);
+    if (text !== old) checkHook(shown, old);
     if (old !== null || text !== null) changes.push({ agent: name, path: shown, shown, text, changed: text !== old });
   }
   return changes;

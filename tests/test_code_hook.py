@@ -115,6 +115,41 @@ def test_refuses_credentials_and_missing_roots(capsys, repo, argv, message, fiel
     assert not (repo / ".git/hooks/post-commit").exists()
 
 
+def test_refuses_hooks_the_block_cannot_run_in_and_appends_to_sh_compatible_ones(capsys, repo):
+    hooks = repo / ".git/hooks"
+    for text, message in [
+        ('#!/usr/bin/env python3\nprint("mine")\n', "runs with python3, not sh"),
+        ("#!/usr/bin/env -S node --no-warnings\nconsole.log(1)\n", "runs with node, not sh"),
+        ('#!/bin/sh\nexec npx lefthook run post-commit "$@"\n', "can stop at exec or exit"),
+        ('#!/bin/sh\nif true; then\n  exec pre-commit "$@"\nfi\n', "can stop at exec or exit"),
+        ("#!/bin/bash\necho mine\nexit 0\n\n# done\n", "can stop at exec or exit"),
+    ]:
+        (hooks / "post-merge").write_text(text)
+        code, out, err = hook(capsys)
+        assert (code, out) == (2, [])
+        assert f"error[invalid_argument]: .git/hooks/post-merge {message}" in err
+        assert (hooks / "post-merge").read_text() == text
+        assert not (hooks / "post-commit").exists()
+    text = "#!/usr/bin/env bash\nexec >&2\necho mine\n"
+    (hooks / "post-merge").write_text(text)
+    assert hook(capsys)[0] == 0
+    assert (hooks / "post-merge").read_text() == text + BLOCK
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+@pytest.mark.parametrize("dangling", [False, True])
+def test_never_writes_through_a_symlinked_hook(capsys, repo, dangling):
+    script = repo / "scripts/post-commit.sh"
+    script.parent.mkdir()
+    if not dangling:
+        script.write_text("#!/bin/sh\necho team\n")
+    (repo / ".git/hooks/post-commit").symlink_to(script)
+    code, out, err = hook(capsys)
+    assert (code, out) == (2, [])
+    assert "error[invalid_argument]: .git/hooks/post-commit is a symlink" in err
+    assert (script.read_text() if script.exists() else None) == (None if dangling else "#!/bin/sh\necho team\n")
+
+
 def test_refuses_outside_a_git_repository(capsys, repo, tmp_path):
     os.chdir(tmp_path)
     code, _, err = hook(capsys)
