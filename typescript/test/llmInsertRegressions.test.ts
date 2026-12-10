@@ -43,28 +43,42 @@ it.each(["", "   "])("339 drops empty extracted property %j", async (key) => {
   });
 });
 
+class UpstreamError extends Error {
+  override name = "UpstreamError";
+}
+
+async function judgedWrite(operation: string, reply: unknown): Promise<unknown> {
+  const llm = client(reply);
+  const generate = llm.generate.bind(llm);
+  llm.generate = async (args) => {
+    if (reply instanceof Error && "retired" in (args.output as unknown as { shape: object }).shape) throw reply;
+    return generate(args);
+  };
+  const g = graph({ llm, extraction: "llm", contradiction: "llm" });
+  await g.insert.facts({ entities, relations: [{ ...relation, to_entity: "t:b" }] });
+  const before = (await g.relations.list()).items;
+  const write =
+    operation === "text"
+      ? () => g.insert.text("A knows C.", { source_id: "new-source" })
+      : operation === "create"
+        ? () => g.relations.create("t:a", "KNOWS", "t:c")
+        : () =>
+            g.insert.facts(
+              { entities: [{ type: "T", name: "D" }], relations: [relation] },
+              { source_id: "new-source" },
+            );
+  const error = await write().catch((error: unknown) => error);
+  expect((await g.relations.list()).items).toEqual(before);
+  expect(await g.entities.get("t:d")).toBeNull();
+  expect(await g.store.getNode(g.namespace, "Source", "new-source")).toBeNull();
+  return error;
+}
+
 for (const operation of ["facts", "text", "create"]) {
   it.each([{ retired: "bad" }, { retired: [null] }])(
     `336 ${operation} rejects verdict %j before writes`,
     async (reply) => {
-      const g = graph({ llm: client(reply), extraction: "llm", contradiction: "llm" });
-      await g.insert.facts({ entities, relations: [{ ...relation, to_entity: "t:b" }] });
-      const before = (await g.relations.list()).items;
-      const write =
-        operation === "text"
-          ? () => g.insert.text("A knows C.", { source_id: "new-source" })
-          : operation === "create"
-            ? () => g.relations.create("t:a", "KNOWS", "t:c")
-            : () =>
-                g.insert.facts(
-                  { entities: [{ type: "T", name: "D" }], relations: [relation] },
-                  { source_id: "new-source" },
-                );
-      const error = await write().catch((error: unknown) => error);
-      expect((await g.relations.list()).items).toEqual(before);
-      expect(await g.entities.get("t:d")).toBeNull();
-      expect(await g.store.getNode(g.namespace, "Source", "new-source")).toBeNull();
-      expect(error).toMatchObject({
+      expect(await judgedWrite(operation, reply)).toMatchObject({
         name: new ExtractionError("").name,
         code: "invalid_llm_output",
         field: "retired",
@@ -73,6 +87,24 @@ for (const operation of ["facts", "text", "create"]) {
       });
     },
   );
+
+  it.each([
+    [new UpstreamError("upstream overloaded"), "UpstreamError: upstream overloaded"],
+    [new DOMException("timed out", "TimeoutError"), "TimeoutError: timed out"],
+  ])(`judge ${operation} codes LLM failure %s`, async (reply, reason) => {
+    const error = await judgedWrite(operation, reply);
+    expect(error).toBeInstanceOf(ExtractionError);
+    expect(error).toMatchObject({
+      code: "extraction_failed",
+      field: undefined,
+      hint: HINTS.extraction_failed,
+      retryable: false,
+      message: `LLM contradiction judge failed: ${reason}`,
+      cause: reply,
+    });
+    const coded = new ExtractionError("LLM authentication failed for provider openai", { code: "llm_auth_failed" });
+    expect(await judgedWrite(operation, coded)).toBe(coded);
+  });
 }
 
 const BLANK_NAME = "dropped an extracted entity: entity name cannot be empty";

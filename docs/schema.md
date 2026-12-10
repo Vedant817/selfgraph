@@ -348,6 +348,13 @@ stored text cannot add a numbered fact to the prompt.
 The LLM can decide differently on a rerun. Use `max_count` where the rule is
 known, and keep `llm` for what a schema cannot state.
 
+The judge runs before anything is written. If its LLM call fails, such as a
+provider outage, a refused connection, or a timeout, the write raises an
+`ExtractionError` with code [`extraction_failed`](errors.md#extraction_failed)
+and the message `LLM contradiction judge failed: <reason>`, and nothing is
+written. A key or model error keeps its own code, such as `llm_auth_failed`. A
+malformed verdict raises `invalid_llm_output`.
+
 ### Ranking and retirement
 
 Facts are ranked by effective time (`event_time`, else when the version was
