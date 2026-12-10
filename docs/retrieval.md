@@ -273,6 +273,8 @@ nothing to add and reports `bm25`.
 Every tier leaves out an entity whose evidence all comes from replaced source
 versions and that no current relation names, such as a function of a deleted
 file. An entity with no evidence, such as one created by hand, still seeds.
+The check runs on the best ranked entities first and widens only until `k`
+remain, so its cost follows `k`, not the number of matching entities.
 Reading `as_of` a time keeps such entities, and `entity_ids` seeds whatever it
 names.
 
