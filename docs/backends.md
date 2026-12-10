@@ -59,8 +59,10 @@ default ([switching from Kuzu](#switching-from-kuzu)).
 
 `SQLiteStore` keeps the graph in one SQLite file: a `nodes` table and an
 `edges` table that hold each record's JSON, with indexes on namespace, id,
-relation id, and endpoints. It writes the same ids and records as every other
-store.
+relation id, and endpoints, and on the `target_id` and `source_id` of a record,
+so finding a fact's evidence or a source's versions stays fast as the graph
+grows. Opening a file made before those indexes existed adds them. It writes the
+same ids and records as every other store.
 
 - It is the default store of `SelfGraph.connect`, `from_env`, the CLI, the MCP
   server, and `selfgraph install` when you set no store and no URI. Name it with
@@ -75,7 +77,7 @@ store.
   [`missing_package`](errors.md#missing_package). Kuzu, by contrast, is about
   12 MB as a Python wheel and downloads about 185 MB for Node, which unpacks to
   about 530 MB.
-- Disk size: about 0.8 MB for 1,000 entities and 1,000 relations, where Kuzu
+- Disk size: about 0.9 MB for 1,000 entities and 1,000 relations, where Kuzu
   takes about 11 MB for the same graph.
 - It runs in write-ahead log mode, so other processes can read the file while
   one writes. A second writer waits up to 5 seconds for the first (in
