@@ -1599,6 +1599,8 @@ async def _assemble(
 
     for d in decisions:
         parts = [f"Decision: {d.title}"]
+        if d.status == "reversed":
+            parts.append("status reversed")
         if d.outcome_entity:
             parts.append(f"outcome {names.get(d.outcome_entity, d.outcome_entity)}")
         if d.alternative_entities:
