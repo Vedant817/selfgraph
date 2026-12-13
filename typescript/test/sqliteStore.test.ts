@@ -305,16 +305,8 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       const { SQLiteStore: FileStore } = await import("../src/stores/sqlite.js");
       return {
         LocalHydraDBStore: class extends FileStore {
-          readonly folder: string;
-          readonly markMigrated: boolean;
-          constructor(folder: string, _database: string | null = null, _start = false, markMigrated = false) {
+          constructor(folder: string) {
             super(join(folder, "node.sqlite"));
-            this.folder = folder;
-            this.markMigrated = markMigrated;
-          }
-          override async initialize(): Promise<void> {
-            await super.initialize();
-            if (this.markMigrated) closeSync(openSync(join(this.folder, "migrated"), "a"));
           }
         },
       };
