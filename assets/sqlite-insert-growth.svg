@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="520" viewBox="0 0 920 520" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="70" y="34" font-size="21" font-weight="600" fill="#111827">SQLite: 20 small inserts vs graph size (issue #1281)</text>
+<text x="70" y="54" font-size="12.5" fill="#6b7280">Seconds for 20 two-entity inserts, Python 3.13, Windows, embedded SQLite. Rerun: benchmarks/sqlite_insert_growth.py</text>
+<line x1="70" y1="442.0" x2="890" y2="442.0" stroke="#e5e7eb"/>
+<text x="62" y="446.0" font-size="11" fill="#6b7280" text-anchor="end">0s</text>
+<line x1="70" y1="379.0" x2="890" y2="379.0" stroke="#e5e7eb"/>
+<text x="62" y="383.0" font-size="11" fill="#6b7280" text-anchor="end">2s</text>
+<line x1="70" y1="316.0" x2="890" y2="316.0" stroke="#e5e7eb"/>
+<text x="62" y="320.0" font-size="11" fill="#6b7280" text-anchor="end">4s</text>
+<line x1="70" y1="253.0" x2="890" y2="253.0" stroke="#e5e7eb"/>
+<text x="62" y="257.0" font-size="11" fill="#6b7280" text-anchor="end">6s</text>
+<line x1="70" y1="190.0" x2="890" y2="190.0" stroke="#e5e7eb"/>
+<text x="62" y="194.0" font-size="11" fill="#6b7280" text-anchor="end">8s</text>
+<line x1="70" y1="127.0" x2="890" y2="127.0" stroke="#e5e7eb"/>
+<text x="62" y="131.0" font-size="11" fill="#6b7280" text-anchor="end">10s</text>
+<line x1="70" y1="64.0" x2="890" y2="64.0" stroke="#e5e7eb"/>
+<text x="62" y="68.0" font-size="11" fill="#6b7280" text-anchor="end">12s</text>
+<line x1="70" y1="442" x2="890" y2="442" stroke="#9ca3af"/>
+<rect x="109.5" y="429.1" width="54" height="12.9" fill="#dc2626" rx="3"/>
+<text x="136.5" y="423.1" font-size="12" font-weight="600" fill="#dc2626" text-anchor="middle">0.41s</text>
+<rect x="181.5" y="432.2" width="54" height="9.8" fill="#059669" rx="3"/>
+<text x="208.5" y="426.2" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">0.31s</text>
+<text x="172.5" y="464" font-size="13" fill="#111827" text-anchor="middle">0 entities</text>
+<text x="172.5" y="484" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">1.3x faster</text>
+<rect x="314.5" y="378.1" width="54" height="63.9" fill="#dc2626" rx="3"/>
+<text x="341.5" y="372.1" font-size="12" font-weight="600" fill="#dc2626" text-anchor="middle">2.03s</text>
+<rect x="386.5" y="436.0" width="54" height="6.0" fill="#059669" rx="3"/>
+<text x="413.5" y="430.0" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">0.19s</text>
+<text x="377.5" y="464" font-size="13" fill="#111827" text-anchor="middle">2,000 entities</text>
+<text x="377.5" y="484" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">10.7x faster</text>
+<rect x="519.5" y="276.9" width="54" height="165.1" fill="#dc2626" rx="3"/>
+<text x="546.5" y="270.9" font-size="12" font-weight="600" fill="#dc2626" text-anchor="middle">5.24s</text>
+<rect x="591.5" y="430.3" width="54" height="11.7" fill="#059669" rx="3"/>
+<text x="618.5" y="424.3" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">0.37s</text>
+<text x="582.5" y="464" font-size="13" fill="#111827" text-anchor="middle">5,000 entities</text>
+<text x="582.5" y="484" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">14.2x faster</text>
+<rect x="724.5" y="112.2" width="54" height="329.8" fill="#dc2626" rx="3"/>
+<text x="751.5" y="106.2" font-size="12" font-weight="600" fill="#dc2626" text-anchor="middle">10.47s</text>
+<rect x="796.5" y="426.2" width="54" height="15.8" fill="#059669" rx="3"/>
+<text x="823.5" y="420.2" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">0.50s</text>
+<text x="787.5" y="464" font-size="13" fill="#111827" text-anchor="middle">10,000 entities</text>
+<text x="787.5" y="484" font-size="12" font-weight="600" fill="#059669" text-anchor="middle">20.9x faster</text>
+<rect x="70" y="14" width="10" height="10" fill="#dc2626"/>
+<text x="86" y="23" font-size="12" fill="#111827">Before (full scan)</text>
+<rect x="232" y="14" width="10" height="10" fill="#059669"/>
+<text x="248" y="23" font-size="12" fill="#111827">After (entity_keys index)</text>
+</svg>

@@ -2,8 +2,9 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { errorMessage, maskUri, STORE_KUZU_HINT, StoreError, splitScheme, TransientError } from "../errors.js";
-import { pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
+import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { sleep } from "../internal/time.js";
+import { L_ENTITY } from "../labels.js";
 import type { CypherResult, CypherRow } from "../models.js";
 import {
   type CountEdgesOptions,
@@ -18,7 +19,14 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
-import { AutoCommitStore, quoteLabel, requireIdentifier, requireKeys, sortedEntries } from "./cypherPrimitives.js";
+import {
+  AutoCommitStore,
+  entityKeys,
+  quoteLabel,
+  requireIdentifier,
+  requireKeys,
+  sortedEntries,
+} from "./cypherPrimitives.js";
 import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
 import { databasePath } from "./kuzu.js";
 
@@ -41,6 +49,9 @@ const PROPERTY_INDEXES = INDEXED.map(
   (key) => `CREATE INDEX IF NOT EXISTS nodes_${key} ON nodes(label, json_extract(doc, '$.${key}'))`,
 );
 const SCHEMA_NAMES = Array.from([...SCHEMA, ...PROPERTY_INDEXES].join(" ").matchAll(/EXISTS (\w+)/g), (m) => m[1]);
+const KEYS_TABLE =
+  "CREATE TABLE IF NOT EXISTS entity_keys(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, " +
+  "PRIMARY KEY(ns, key, id)) WITHOUT ROWID";
 const READONLY = "attempt to write a readonly database";
 const BATCH = 500;
 const BUSY_MS = 5000;
@@ -153,6 +164,8 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private readonly db: DatabaseSync;
   private inTransaction = false;
   private indexed: ReadonlySet<string> = new Set();
+  private hasKeys = false;
+  private keysPartial = true;
 
   /**
    * Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
@@ -332,6 +345,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
    */
   private ensureSchema(): Set<unknown> {
     const names = this.schemaNames();
+    if (names.has("entity_keys")) this.hasKeys = true;
     if (SCHEMA_NAMES.every((name) => names.has(name))) return names;
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -351,12 +365,68 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return this.schemaNames();
   }
 
+  /** Create and fill the entity key table when the file is writable and not locked by another writer. */
+  private tryKeys(): void {
+    if (this.hasKeys && !this.keysPartial) return;
+    try {
+      this.sqlite(() => this.db.exec("BEGIN IMMEDIATE"));
+      try {
+        if (!this.hasKeys) {
+          this.write(KEYS_TABLE);
+          this.hasKeys = true;
+        }
+        this.backfillKeys();
+        this.db.exec("COMMIT");
+      } catch (exc) {
+        this.db.exec("ROLLBACK");
+        throw exc;
+      }
+    } catch (exc) {
+      if (!(exc instanceof TransientError) && !(exc instanceof StoreError && exc.code === "read_only_store")) throw exc;
+    }
+  }
+
   /**
    * Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass.
    */
   async initialize(): Promise<void> {
     const names = await this.retry(() => this.ensureSchema());
+    this.tryKeys();
     this.indexed = new Set(INDEXED.filter((key) => names.has(`nodes_${key}`)));
+  }
+
+  /**
+   * Index the match keys of every stored entity that has none yet, written before the key table existed.
+   */
+  private backfillKeys(): void {
+    const rows = this.rows(
+      "SELECT n.ns AS ns, n.id AS id, n.doc AS doc FROM nodes n WHERE n.label = ? " +
+        "AND NOT EXISTS (SELECT 1 FROM entity_keys k WHERE k.ns = n.ns AND k.id = n.id)",
+      [L_ENTITY],
+    );
+    const inserts: Array<[string, string, string]> = [];
+    let unindexed = false;
+    for (const row of rows) {
+      let props: Props = {};
+      try {
+        props = JSON.parse(row.doc as string) as Props;
+      } catch {
+        props = {};
+      }
+      const keys = entityKeys(props);
+      if (!keys.size) unindexed = true;
+      for (const key of keys) inserts.push([row.ns as string, key, row.id as string]);
+    }
+    if (inserts.length) {
+      try {
+        for (const values of inserts)
+          this.write("INSERT OR IGNORE INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", values);
+      } catch (exc) {
+        if (exc instanceof StoreError && exc.code === "read_only_store") return;
+        throw exc;
+      }
+    }
+    this.keysPartial = unindexed;
   }
 
   async close(): Promise<void> {
@@ -403,13 +473,23 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     if (options.extra_label != null) quoteLabel(options.extra_label);
     for (const [, props] of rows) requireKeys(props);
     await this.atomic(() => {
+      const keyRows: Array<[string, string, string]> = [];
       for (const [id, props] of rows) {
         this.write(
           "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) " +
             "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
           [ns, id, label, jv(props)],
         );
+        if (label === L_ENTITY && this.hasKeys) {
+          const keys = entityKeys(props);
+          if (keys.size) {
+            this.write("DELETE FROM entity_keys WHERE ns = ? AND id = ?", [ns, id]);
+            for (const key of keys) keyRows.push([ns, key, id]);
+          }
+        }
       }
+      for (const values of keyRows)
+        this.write("INSERT OR IGNORE INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", values);
     });
   }
 
@@ -495,6 +575,44 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
     return new Map(rows.map((r) => [r.ns as string, Number(r.n)]));
   }
 
+  /**
+   * Read the entities sharing a match key with some keys, through the key table instead of a scan.
+   *
+   * A file opened read-only before the key table existed has none, so every entity is read there, as
+   * before. Entities the key table could not index are read too, so the result is never narrower than
+   * the scan it replaces.
+   *
+   * @param ns (string): namespace.
+   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @return (Promise<Props[]>): the matching entities' properties.
+   */
+  async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
+    const wanted = [...new Set(keys)].sort(comparePy);
+    if (!wanted.length) return [];
+    if (!this.hasKeys)
+      return docs(await this.read(`${NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?`, [ns, L_ENTITY]));
+    const found = new Map<string, Props>();
+    for (let i = 0; i < wanted.length; i += BATCH) {
+      const batch = wanted.slice(i, i + BATCH);
+      const rows = await this.read(
+        "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns FROM entity_keys k " +
+          "JOIN nodes n ON n.ns = k.ns AND n.id = k.id " +
+          `WHERE k.ns = ? AND k.key IN (${marks(batch)}) AND n.label = ?`,
+        [ns, ...batch, L_ENTITY],
+      );
+      for (const props of docs(rows)) found.set(props.id as string, props);
+    }
+    if (this.keysPartial) {
+      const rows = await this.read(
+        `${NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? ` +
+          "AND NOT EXISTS (SELECT 1 FROM entity_keys k WHERE k.ns = n.ns AND k.id = n.id)",
+        [ns, L_ENTITY],
+      );
+      for (const props of docs(rows)) if (!found.has(props.id as string)) found.set(props.id as string, props);
+    }
+    return [...found.values()];
+  }
+
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
     await this.deleteNodes(ns, label, [id]);
   }
@@ -510,6 +628,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
           ...batch,
         ]);
         this.write(`DELETE FROM nodes WHERE ns = ? AND id IN (${m})`, [ns, ...batch]);
+        if (this.hasKeys) this.write(`DELETE FROM entity_keys WHERE ns = ? AND id IN (${m})`, [ns, ...batch]);
       }
     });
   }

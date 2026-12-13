@@ -100,6 +100,80 @@ def test_sqlite_write_waits_for_another_writer_once_and_names_the_file(tmp_path)
     run(g.close())
 
 
+def test_sqlite_entities_matching_reads_only_entities_sharing_a_key(tmp_path):
+    from selfgraph.resolution import match_keys
+
+    g = SelfGraph(store=SQLiteStore(str(tmp_path / "graph.sqlite")), namespace="sq")
+    run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Person", "name": "Ann Lee", "aliases": ["Annie"], "external_ids": {"crm": "42"}},
+                    {"type": "Person", "name": "Bo"},
+                ]
+            }
+        )
+    )
+    by_alias = run(g.store.entities_matching("sq", match_keys("Annie", (), {})))
+    by_xid = run(g.store.entities_matching("sq", match_keys("Zed", (), {"crm": "42"})))
+    by_name = run(g.store.entities_matching("sq", match_keys("ann  lee", (), {})))
+    assert [e["id"] for e in by_alias] == ["person:ann-lee"]
+    assert [e["id"] for e in by_xid] == ["person:ann-lee"]
+    assert [e["id"] for e in by_name] == ["person:ann-lee"]
+    assert run(g.store.entities_matching("sq", match_keys("Nobody", (), {}))) == []
+    assert run(g.store.entities_matching("sq", ())) == []
+    run(g.close())
+
+
+def test_sqlite_entities_matching_tracks_renames_and_deletes(tmp_path):
+    from selfgraph.resolution import match_keys
+
+    g = SelfGraph(store=SQLiteStore(str(tmp_path / "graph.sqlite")), namespace="sq")
+    run(g.entities.create("Ann", "Person"))
+    run(g.entities.update("person:ann", name="Anna"))
+    assert run(g.store.entities_matching("sq", match_keys("Ann", (), {}))) == []
+    assert [e["id"] for e in run(g.store.entities_matching("sq", match_keys("Anna", (), {})))] == ["person:ann"]
+    run(g.entities.delete("person:ann"))
+    assert run(g.store.entities_matching("sq", match_keys("Anna", (), {}))) == []
+    run(g.close())
+
+
+def test_sqlite_key_table_backfills_a_legacy_file_on_initialize(tmp_path):
+    from selfgraph.resolution import match_keys
+
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.entities.create("Ann", "Person"))
+    run(g.close())
+    legacy = sqlite3.connect(path)
+    legacy.execute("DELETE FROM entity_keys")
+    legacy.commit()
+    legacy.close()
+    store = SQLiteStore(path)
+    run(store.initialize())
+    assert [e["id"] for e in run(store.entities_matching("sq", match_keys("Ann", (), {})))] == ["person:ann"]
+    run(store.close())
+
+
+def test_a_small_insert_into_a_large_sqlite_graph_does_not_scan_every_entity(tmp_path):
+    path = str(tmp_path / "graph.sqlite")
+    g = SelfGraph(store=SQLiteStore(path), namespace="sq")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": f"P{i}"} for i in range(2000)]}))
+    scanned = []
+    original = g.store.match_nodes
+
+    async def counting(ns, label, **kwargs):
+        if label == "Entity" and not (kwargs.get("any_of") or {}).get("id"):
+            scanned.append(1)
+        return await original(ns, label, **kwargs)
+
+    g.store.match_nodes = counting
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "New Person"}]}))
+    assert scanned == []
+    assert run(g.entities.get("person:new-person")) is not None
+    run(g.close())
+
+
 def test_sqlite_store_serializes_writers_on_separate_store_objects_without_warning(tmp_path, caplog):
     path = str(tmp_path / "graph.sqlite")
     schema = {

@@ -8,6 +8,7 @@ import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
 import { sleep } from "../src/internal/time.js";
+import { matchKeys } from "../src/resolution.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
@@ -579,6 +580,54 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     holder.exec("ROLLBACK");
     holder.close();
     await g.close();
+  });
+
+  it("reads only entities sharing a match key through entitiesMatching", async () => {
+    const path = join(dir, "matching.sqlite");
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann Lee", aliases: ["Annie"], external_ids: { crm: "42" } },
+        { type: "Person", name: "Bo" },
+      ],
+    });
+    const ids = async (name: string, externalIds: Record<string, string> = {}) =>
+      (await store.entitiesMatching("sq", matchKeys(name, [], externalIds))).map((e) => e.id);
+    expect(await ids("Annie")).toEqual(["person:ann-lee"]);
+    expect(await ids("Zed", { crm: "42" })).toEqual(["person:ann-lee"]);
+    expect(await ids("ann  lee")).toEqual(["person:ann-lee"]);
+    expect(await ids("Nobody")).toEqual([]);
+    expect(await store.entitiesMatching("sq", [])).toEqual([]);
+    await g.close();
+  });
+
+  it("tracks renames and deletes in entitiesMatching", async () => {
+    const path = join(dir, "matching-rename.sqlite");
+    const store = new SQLiteStore(path);
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.entities.create("Ann", "Person");
+    await g.entities.update("person:ann", { name: "Anna" });
+    const ids = async (name: string) => (await store.entitiesMatching("sq", matchKeys(name, [], {}))).map((e) => e.id);
+    expect(await ids("Ann")).toEqual([]);
+    expect(await ids("Anna")).toEqual(["person:ann"]);
+    await g.entities.delete("person:ann");
+    expect(await ids("Anna")).toEqual([]);
+    await g.close();
+  });
+
+  it("backfills the key table of a legacy file on initialize", async () => {
+    const path = join(dir, "matching-legacy.sqlite");
+    const g = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+    await g.entities.create("Ann", "Person");
+    await g.close();
+    const legacy = new sqlite!.DatabaseSync(path);
+    legacy.exec("DELETE FROM entity_keys");
+    legacy.close();
+    const store = new SQLiteStore(path);
+    await store.initialize();
+    expect((await store.entitiesMatching("sq", matchKeys("Ann", [], {}))).map((e) => e.id)).toEqual(["person:ann"]);
+    await store.close();
   });
 
   it("leaves an empty target file empty when a migrate copy fails", async () => {

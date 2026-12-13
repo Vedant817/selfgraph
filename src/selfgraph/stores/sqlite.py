@@ -9,16 +9,17 @@ import re
 import sqlite3
 import time
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from typing import Any
 
+from .._serde import L_ENTITY
 from ..errors import StoreError, TransientError, mask_uri, split_scheme
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
-from ._cypher import AutoCommitStore, require_keys
+from ._cypher import AutoCommitStore, entity_keys, require_keys
 from ._docrows import docs, edge_row, first_doc, merged_current_edge
 
 __all__ = ["SQLiteStore"]
@@ -43,6 +44,10 @@ _PROPERTY_INDEXES = tuple(
     f"CREATE INDEX IF NOT EXISTS nodes_{key} ON nodes(label, json_extract(doc, '$.{key}'))" for key in _INDEXED
 )
 _SCHEMA_NAMES = frozenset(re.findall(r"EXISTS (\w+)", " ".join((*_SCHEMA, *_PROPERTY_INDEXES))))
+_KEYS_TABLE = (
+    "CREATE TABLE IF NOT EXISTS entity_keys(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, "
+    "PRIMARY KEY(ns, key, id)) WITHOUT ROWID"
+)
 _READONLY = "attempt to write a readonly database"
 _BATCH = 500
 _BUSY_MS = 5000
@@ -51,6 +56,15 @@ _NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so re
 
 def _jv(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _json_or_none(doc: str) -> dict:
+    """Parse a stored document, or an empty mapping when it is not a JSON object."""
+    try:
+        parsed = json.loads(doc)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _path(key: str, what: str = "property name") -> str:
@@ -175,6 +189,8 @@ class SQLiteStore(AutoCommitStore):
         self._read_only = read_only and path != ":memory:"
         self.path = path if path == ":memory:" else os.path.abspath(path)
         self._indexed: frozenset[str] = frozenset()
+        self._has_keys = False
+        self._keys_partial = True
         self._pool()
         _LIVE.add(self)
 
@@ -339,6 +355,8 @@ class SQLiteStore(AutoCommitStore):
         @return (set[str]): the table and index names, read without the write lock when none is missing.
         """
         names = self._schema_names()
+        if "entity_keys" in names:
+            self._has_keys = True
         if names >= _SCHEMA_NAMES:
             return names
         with self._atomic():
@@ -352,14 +370,53 @@ class SQLiteStore(AutoCommitStore):
                         raise
         return self._schema_names()
 
+    def _try_keys(self) -> None:
+        """Create and fill the entity key table when the file is writable and not locked by another writer."""
+        if self._has_keys and not self._keys_partial:
+            return
+        try:
+            with self._atomic():
+                if not self._has_keys:
+                    self._execute(_KEYS_TABLE)
+                    self._has_keys = True
+                self._backfill_keys()
+        except (StoreError, TransientError):
+            pass
+
     def _create_schema(self) -> None:
         """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
         self._execute("PRAGMA busy_timeout = 0")
         try:
             names = _while_locked(self._ensure_schema)
+            self._try_keys()
         finally:
             self._execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
         self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
+
+    def _backfill_keys(self) -> None:
+        """Index the match keys of every stored entity that has none yet, written before the key table existed."""
+        rows = self._fetch(
+            "SELECT n.ns AS ns, n.id AS id, n.doc AS doc FROM nodes n WHERE n.label = ? "
+            "AND NOT EXISTS (SELECT 1 FROM entity_keys k WHERE k.ns = n.ns AND k.id = n.id)",
+            (L_ENTITY,),
+        )
+        inserts: list[tuple[str, str, str]] = []
+        unindexed = False
+        for r in rows:
+            keys = entity_keys(_json_or_none(r["doc"]))
+            if not keys:
+                unindexed = True
+            inserts += [(r["ns"], key, r["id"]) for key in keys]
+        if inserts:
+            try:
+                self._sqlite(
+                    self._conn.executemany, "INSERT OR IGNORE INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", inserts
+                )
+            except StoreError as exc:
+                if exc.code != "read_only_store":
+                    raise
+                return
+        self._keys_partial = unindexed
 
     async def initialize(self) -> None:
         await self._off(self._create_schema)
@@ -426,11 +483,23 @@ class SQLiteStore(AutoCommitStore):
 
         def write() -> None:
             with self._atomic():
+                key_rows: list[tuple[str, str, str]] = []
                 for id, props in rows:
                     self._execute(
                         "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) "
                         "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
                         (ns, id, label, _jv(props)),
+                    )
+                    if label == L_ENTITY and self._has_keys:
+                        keys = entity_keys(props)
+                        if keys:
+                            self._execute("DELETE FROM entity_keys WHERE ns = ? AND id = ?", (ns, id))
+                            key_rows += [(ns, key, id) for key in sorted(keys)]
+                if key_rows:
+                    self._sqlite(
+                        self._conn.executemany,
+                        "INSERT OR IGNORE INTO entity_keys(ns, key, id) VALUES (?, ?, ?)",
+                        key_rows,
                     )
 
         await self._off(write)
@@ -543,6 +612,43 @@ class SQLiteStore(AutoCommitStore):
         )
         return {r["ns"]: r["n"] for r in rows}
 
+    async def entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]:
+        """Read the entities sharing a match key with some keys, through the key table instead of a scan.
+
+        A file opened read-only before the key table existed has none, so every entity is read there, as
+        before. Entities the key table could not index are read too, so the result is never narrower than
+        the scan it replaces.
+
+        @param ns (str): namespace.
+        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @return (list[dict]): the matching entities' properties.
+        """
+        wanted = sorted(set(keys))
+        if not wanted:
+            return []
+        if not self._has_keys:
+            return docs(await self._rows(f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?", (ns, L_ENTITY)))
+        found: dict[str, dict] = {}
+        for i in range(0, len(wanted), _BATCH):
+            batch = wanted[i : i + _BATCH]
+            rows = await self._rows(
+                "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns FROM entity_keys k "
+                "JOIN nodes n ON n.ns = k.ns AND n.id = k.id "
+                f"WHERE k.ns = ? AND k.key IN ({_marks(batch)}) AND n.label = ?",
+                [ns, *batch, L_ENTITY],
+            )
+            for props in docs(rows):
+                found[props["id"]] = props
+        if self._keys_partial:
+            rows = await self._rows(
+                f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? "
+                "AND NOT EXISTS (SELECT 1 FROM entity_keys k WHERE k.ns = n.ns AND k.id = n.id)",
+                (ns, L_ENTITY),
+            )
+            for props in docs(rows):
+                found.setdefault(props["id"], props)
+        return list(found.values())
+
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self.delete_nodes(ns, label, [id])
 
@@ -557,6 +663,8 @@ class SQLiteStore(AutoCommitStore):
                         [ns, *batch, *batch],
                     )
                     self._execute(f"DELETE FROM nodes WHERE ns = ? AND id IN ({marks})", [ns, *batch])
+                    if self._has_keys:
+                        self._execute(f"DELETE FROM entity_keys WHERE ns = ? AND id IN ({marks})", [ns, *batch])
 
         await self._off(delete)
 

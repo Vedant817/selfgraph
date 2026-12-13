@@ -158,6 +158,12 @@ same ids and records as every other store.
   not retry it, so the whole wait stays about 5 seconds.
 - `transaction()` is a SQLite transaction, so a failed insert rolls back as one
   unit. Write groups in one process run one at a time.
+- Entity resolution reads candidates through an `entity_keys` table (one row
+  per match key: folded name and alias forms and external ids), maintained in
+  the same transaction as the entity document, so a small insert into a large
+  file does not decode every stored entity. A file written before the table
+  existed is indexed once when it is next opened for writing; opened
+  read-only, it keeps the full read.
 - In Python, a store runs its SQLite calls on one worker thread, so a long write
   does not block the event loop. TypeScript's `node:sqlite` is synchronous.
   One store serves several threads that each run their own event loop. A store
