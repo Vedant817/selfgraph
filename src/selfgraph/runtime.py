@@ -816,10 +816,12 @@ def _local_store(settings: GraphSettings, read_only: bool) -> GraphStore:
         )
     folder = _default_store_path("hydradb")
     _require_store_file(folder, read_only)
-    local = LocalHydraDBStore(folder, database=settings.database, start=_switch(settings.start_local, "start_local"))
-    if not settings.store and not read_only:
-        Path(folder, "migrated").touch()
-    return local
+    return LocalHydraDBStore(
+        folder,
+        database=settings.database,
+        start=_switch(settings.start_local, "start_local"),
+        mark_migrated=not settings.store and not read_only,
+    )
 
 
 def _remove_files(path: str, suffixes: tuple[str, ...] = ("", "-wal", "-shm")) -> None:

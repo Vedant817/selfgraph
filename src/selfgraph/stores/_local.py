@@ -183,14 +183,18 @@ def ensure_node(folder: str, port: int, start: bool = False) -> None:
 
 
 class LocalHydraDBStore(HydraDBStore):
-    def __init__(self, folder: str, *, database: str | None = None, start: bool = False) -> None:
+    def __init__(
+        self, folder: str, *, database: str | None = None, start: bool = False, mark_migrated: bool = False
+    ) -> None:
         """A HydraDB store on this project's local node, which initialize finds, or starts when allowed.
 
         @param folder (str): the project's HydraDB folder, holding the token and the node's data.
         @param database (str | None): the database, default "default".
         @param start (bool): start a missing node with graph-node or Docker.
+        @param mark_migrated (bool): write the folder's migrated marker once the node connects.
         """
         self.folder, self.port, self.start = folder, node_port(folder), start
+        self.mark_migrated = mark_migrated
         super().__init__(f"bolt://127.0.0.1:{self.port}", auth=node_token(folder), database=database)
 
     async def initialize(self) -> None:
@@ -212,3 +216,6 @@ class LocalHydraDBStore(HydraDBStore):
                 code="store_not_started",
                 field="store",
             ) from exc
+        if self.mark_migrated:
+            with open(os.path.join(self.folder, "migrated"), "a", encoding="utf-8"):
+                pass

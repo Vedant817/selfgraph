@@ -411,16 +411,25 @@ def test_no_store_finds_the_shared_kuzu_file_from_any_project(capsys, monkeypatc
     assert json.loads(capsys.readouterr().out)["from"] == shared
 
 
-def _file_node(folder, **_):
+def _file_node(folder, *, mark_migrated=False, **_):
     """Stand in for the project's local node with a SQLite file in the node's folder.
 
     @param folder (str): the project's HydraDB folder.
+    @param mark_migrated (bool): write the folder's migrated marker once this store initializes.
     @return (SQLiteStore): the store holding the node's graph.
     """
     from selfgraph import SQLiteStore
 
     os.makedirs(folder, exist_ok=True)
-    return SQLiteStore(os.path.join(folder, "node.sqlite"))
+
+    class Node(SQLiteStore):
+        async def initialize(self):
+            await super().initialize()
+            if mark_migrated:
+                with open(os.path.join(folder, "migrated"), "a", encoding="utf-8"):
+                    pass
+
+    return Node(os.path.join(folder, "node.sqlite"))
 
 
 def test_a_project_started_with_store_hydradb_opens_its_node_beside_the_shared_kuzu_file(capsys, monkeypatch, tmp_path):
@@ -466,6 +475,9 @@ def test_a_project_that_started_on_its_node_stays_there_when_its_sqlite_file_app
         monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(app)
     monkeypatch.setattr(_local, "LocalHydraDBStore", _file_node)
+    unconnected = runtime._build_store(runtime.GraphSettings())
+    assert not os.path.exists(os.path.join(runtime._default_store_path("hydradb"), "migrated"))
+    run(unconnected.close())
     assert main(["entity", "create", "--name", "Ann", "--type", "Person"]) == 0
     assert os.path.exists(os.path.join(runtime._default_store_path("hydradb"), "migrated"))
     assert main(["--store", "sqlite", "entity", "create", "--name", "Zed", "--type", "Person"]) == 0

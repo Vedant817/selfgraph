@@ -148,6 +148,25 @@ it("reports a node that rejects the project's token as store_not_started", async
   await store.close();
 });
 
+it("marks the project migrated only once the local node connects, not when the connect fails", async () => {
+  const folder = defaultStorePath("hydradb");
+  const marker = join(folder, "migrated");
+  const store = buildStore(checkSettings(DEFAULT_SETTINGS)) as LocalHydraDBStore;
+  expect(store).toBeInstanceOf(LocalHydraDBStore);
+  expect(existsSync(marker)).toBe(false);
+  const raised = await store.initialize().catch((exc: unknown) => exc);
+  expect(raised).toBeInstanceOf(StoreError);
+  expect((raised as StoreError).code).toBe("store_not_started");
+  expect(existsSync(marker)).toBe(false);
+  const server = createServer((socket) => socket.once("data", () => socket.end(Buffer.alloc(4))));
+  await new Promise<void>((done) => server.listen(store.port, "127.0.0.1", done));
+  vi.spyOn(HydraDBStore.prototype, "initialize").mockResolvedValue(undefined);
+  await store.initialize();
+  server.close();
+  expect(existsSync(marker)).toBe(true);
+  await store.close();
+});
+
 it("never truncates or removes a token draft another thread is writing", () => {
   const folder = defaultStorePath("hydradb");
   mkdirSync(folder, { recursive: true });

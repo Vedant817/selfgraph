@@ -223,6 +223,7 @@ export class LocalHydraDBStore extends HydraDBStore {
   readonly folder: string;
   readonly port: number;
   readonly start: boolean;
+  readonly markMigrated: boolean;
 
   /**
    * A HydraDB store on this project's local node, which initialize finds, or starts when allowed.
@@ -230,13 +231,15 @@ export class LocalHydraDBStore extends HydraDBStore {
    * @param folder (string): the project's HydraDB folder, holding the token and the node's data.
    * @param database (string | null): the database, default "default".
    * @param start (boolean): start a missing node with graph-node or Docker.
+   * @param markMigrated (boolean): write the folder's migrated marker once the node connects.
    */
-  constructor(folder: string, database: string | null = null, start = false) {
+  constructor(folder: string, database: string | null = null, start = false, markMigrated = false) {
     const port = nodePort(folder);
     super(`bolt://127.0.0.1:${port}`, { auth: nodeToken(folder), database });
     this.folder = folder;
     this.port = port;
     this.start = start;
+    this.markMigrated = markMigrated;
   }
 
   /** Find or start the project's node, then check it as HydraDBStore does, and report a node that rejects the token. @return (Promise<void>): nothing. */
@@ -254,5 +257,6 @@ export class LocalHydraDBStore extends HydraDBStore {
         { cause: exc, code: "store_not_started", field: "store" },
       );
     }
+    if (this.markMigrated) closeSync(openSync(join(this.folder, "migrated"), "a"));
   }
 }

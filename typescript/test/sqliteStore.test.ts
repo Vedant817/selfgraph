@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.js";
@@ -225,14 +234,26 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       const { SQLiteStore: FileStore } = await import("../src/stores/sqlite.js");
       return {
         LocalHydraDBStore: class extends FileStore {
-          constructor(folder: string) {
+          readonly folder: string;
+          readonly markMigrated: boolean;
+          constructor(folder: string, _database: string | null = null, _start = false, markMigrated = false) {
             super(join(folder, "node.sqlite"));
+            this.folder = folder;
+            this.markMigrated = markMigrated;
+          }
+          override async initialize(): Promise<void> {
+            await super.initialize();
+            if (this.markMigrated) closeSync(openSync(join(this.folder, "migrated"), "a"));
           }
         },
       };
     });
     try {
       const fresh = await import("../src/cli.js");
+      const { buildStore: freshBuildStore, DEFAULT_SETTINGS: freshDefaults } = await import("../src/runtime.js");
+      const unconnected = freshBuildStore(freshDefaults) as SQLiteStore;
+      expect(existsSync(join(defaultStorePath("hydradb"), "migrated"))).toBe(false);
+      await unconnected.close();
       expect(await fresh.main(["entity", "create", "--name", "Ann", "--type", "Person"])).toBe(0);
       expect(existsSync(join(defaultStorePath("hydradb"), "migrated"))).toBe(true);
       expect(await fresh.main(["--store", "sqlite", "entity", "create", "--name", "Zed", "--type", "Person"])).toBe(0);
@@ -284,8 +305,16 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       const { SQLiteStore: FileStore } = await import("../src/stores/sqlite.js");
       return {
         LocalHydraDBStore: class extends FileStore {
-          constructor(folder: string) {
+          readonly folder: string;
+          readonly markMigrated: boolean;
+          constructor(folder: string, _database: string | null = null, _start = false, markMigrated = false) {
             super(join(folder, "node.sqlite"));
+            this.folder = folder;
+            this.markMigrated = markMigrated;
+          }
+          override async initialize(): Promise<void> {
+            await super.initialize();
+            if (this.markMigrated) closeSync(openSync(join(this.folder, "migrated"), "a"));
           }
         },
       };

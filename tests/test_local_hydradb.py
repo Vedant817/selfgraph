@@ -161,6 +161,28 @@ def test_a_node_that_rejects_the_projects_token_reports_store_not_started(projec
     run(store.close())
 
 
+def test_a_failed_connect_does_not_mark_the_project_migrated_but_a_connected_node_does(project, monkeypatch):
+    from selfgraph.stores import _local
+
+    folder = runtime._default_store_path("hydradb")
+    marker = os.path.join(folder, "migrated")
+    store = runtime._build_store(check_settings(GraphSettings()))
+    assert isinstance(store, LocalHydraDBStore) and not os.path.exists(marker)
+    with pytest.raises(StoreError) as raised:
+        run(store.initialize())
+    assert raised.value.code == "store_not_started"
+    assert not os.path.exists(marker)
+
+    async def connected(self):
+        return None
+
+    monkeypatch.setattr(_local, "ensure_node", lambda *_: None)
+    monkeypatch.setattr(HydraDBStore, "initialize", connected)
+    run(store.initialize())
+    assert os.path.exists(marker)
+    run(store.close())
+
+
 def test_threads_creating_a_projects_token_at_once_share_one_token(tmp_path):
     for trial in range(20):
         folder = str(tmp_path / f"p{trial}.hydradb")

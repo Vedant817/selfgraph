@@ -1174,9 +1174,12 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
   }
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
-  const local = new LocalHydraDBStore(folder, settings.database, switchSetting(settings.start_local, "start_local"));
-  if (!settings.store && !readOnly) closeSync(openSync(join(folder, "migrated"), "a"));
-  return local;
+  return new LocalHydraDBStore(
+    folder,
+    settings.database,
+    switchSetting(settings.start_local, "start_local"),
+    !settings.store && !readOnly,
+  );
 }
 
 const LLM_TIMEOUT_NUMBER = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
