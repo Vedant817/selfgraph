@@ -20,6 +20,55 @@ import {
 const props = (ns: string, id: string) => ({ id, ns, name: id });
 
 function suite(spec: StoreSpec) {
+  it.runIf(spec.name === "hydradb")("pages full drop labels and counts each id once", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("drop_pages");
+    const graph = new SelfGraph(store, { namespace: ns });
+    try {
+      await graph.initialize();
+      const rows = Array.from({ length: 1025 }, (_, i) => [`s:${i}`, props(ns, `s:${i}`)] as const);
+      await store.upsertNodes(ns, "Source", rows);
+      await store.upsertNode(ns, "Chunk", "s:1", props(ns, "s:1"));
+      await store.upsertNode(ns, "Chunk", "c:1", props(ns, "c:1"));
+      expect(await graph.dropNamespace({ confirm: ns })).toMatchObject({ nodes: 1026, sources: 1025, passages: 1 });
+      expect((await graph.dropNamespace({ confirm: ns })).nodes).toBe(0);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("batches drop labels and preserves foreign nodes", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("drop_batch");
+    const other = uniqueNs("keep_batch");
+    const graph = new SelfGraph(store, { namespace: ns });
+    try {
+      await graph.entities.create("Ada", "Person");
+      for (const label of ["Chunk", "Source", "Archive"]) await store.upsertNode(ns, label, label, props(ns, label));
+      await store.upsertNode(other, "Source", "Source", props(other, "Source"));
+      const queue = store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<unknown> };
+      const execute = queue.exec.bind(store);
+      const calls: string[] = [];
+      queue.exec = (query, params) => {
+        if (!query.includes("_SgWriteLock") && !query.includes("RELATES")) calls.push(query);
+        return execute(query, params);
+      };
+      expect(await graph.dropNamespace({ confirm: ns })).toMatchObject({
+        nodes: 3,
+        entities: 1,
+        sources: 1,
+        passages: 1,
+      });
+      expect(calls.filter((q) => q.includes("DETACH DELETE"))).toHaveLength(1);
+      expect(calls.length).toBeLessThanOrEqual(5);
+      expect(await store.countNodesInNs(ns, "_SgEntityKey")).toBe(0);
+      expect(await store.countNodesInNs(ns, "Archive")).toBe(1);
+      expect(await store.countNodesInNs(other, "Source")).toBe(1);
+    } finally {
+      await store.close();
+    }
+  });
+
   it.runIf(spec.name === "hydradb")("counts only the requested namespace in one edge read per drop", async () => {
     const store = spec.make() as HydraDBStore;
     const graph = new SelfGraph(store, { namespace: uniqueNs("drop_grouped") });

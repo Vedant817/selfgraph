@@ -268,14 +268,15 @@ async def drop_rows(runner: GraphPrimitives, ns: str, *, dry_run: bool = False) 
     for name, from_label in (("relation", L_ENTITY), ("preference", L_PROFILE)):
         counts[f"{name}s"] = versions.get((from_label, L_ENTITY, True), 0)
         counts[f"{name}_history"] = versions.get((from_label, L_ENTITY, False), 0)
-    if not dry_run:
+    batch = getattr(runner, "delete_namespace_nodes", None)
+    if dry_run:
+        held = {label: await runner.count_nodes_in_ns(ns, label) for label in _SNAPSHOT_LABELS}
+    elif batch is not None:
+        held = await batch(ns, (L_WRITE_GENERATION, *_SNAPSHOT_LABELS))
+        held.pop(L_WRITE_GENERATION, None)
+    else:
         await runner.delete_nodes_by(ns, L_WRITE_GENERATION, equals={})
-    held = {}
-    for label in _SNAPSHOT_LABELS:
-        if dry_run:
-            held[label] = await runner.count_nodes_in_ns(ns, label)
-        else:
-            held[label] = await runner.delete_nodes_by(ns, label, equals={})
+        held = {label: await runner.delete_nodes_by(ns, label, equals={}) for label in _SNAPSHOT_LABELS}
     counts["nodes"] = sum(held.values())
     counts.update({name: held[label] for name, label in _DROP_COUNTS.items()})
     return {**counts, "has_schema": held[L_SCHEMA] > 0}

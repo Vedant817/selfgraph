@@ -326,11 +326,15 @@ export async function dropRows(
   dryRun = false,
 ): Promise<Omit<DropNamespaceResult, "namespace">> {
   const edges = await dropEdgeCounts(runner, ns);
-  if (!dryRun) await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
-  const held = new Map<string, number>();
-  for (const label of SNAPSHOT_LABELS) {
-    if (!dryRun) held.set(label, await runner.deleteNodesBy(ns, label, {}));
-    else held.set(label, await runner.countNodesInNs(ns, label));
+  let held = new Map<string, number>();
+  if (dryRun) {
+    for (const label of SNAPSHOT_LABELS) held.set(label, await runner.countNodesInNs(ns, label));
+  } else if (runner.deleteNamespaceNodes) {
+    held = await runner.deleteNamespaceNodes(ns, [L_WRITE_GENERATION, ...SNAPSHOT_LABELS]);
+    held.delete(L_WRITE_GENERATION);
+  } else {
+    await runner.deleteNodesBy(ns, L_WRITE_GENERATION, {});
+    for (const label of SNAPSHOT_LABELS) held.set(label, await runner.deleteNodesBy(ns, label, {}));
   }
   const count = (label: string) => held.get(label) ?? 0;
   return {

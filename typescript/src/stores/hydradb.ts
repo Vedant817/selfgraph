@@ -70,6 +70,7 @@ const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024;
 const WRITE_BATCH = 1000;
 const DELETE_BATCH = 1024;
+const DROP_LABEL_BATCH = 4;
 const TRANSIENT_MARKERS = ["snapshot", "epoch", "transient", "serializ", "conflict", "lock"];
 const OTHER_ENGINE_MARKERS = [
   "protocol version",
@@ -1218,6 +1219,48 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         });
       }
     }
+  }
+
+  async deleteNamespaceNodes(ns: string, labels: readonly string[]): Promise<Map<string, number>> {
+    const counts = new Map(labels.map((label) => [label, 0]));
+    const pending = [...labels, KEY];
+    const ids = new Set<bigint>();
+    let fullPage = false;
+    while (pending.length) {
+      const group = pending.slice(0, fullPage ? 1 : DROP_LABEL_BATCH);
+      const query = group
+        .map(
+          (label) =>
+            `MATCH (n:${requireIdentifier(label)}) WHERE ${same("n", "ns", "ns")} RETURN n.id AS iid, '${label}' AS kind LIMIT $limit`,
+        )
+        .join(" UNION ALL ");
+      const result = await this._run(query, { ns, limit: DELETE_BATCH });
+      const pages = new Map(group.map((label) => [label, [] as bigint[]]));
+      for (const row of result.rows) {
+        if (typeof row.iid !== "bigint" && !Number.isSafeInteger(row.iid)) {
+          throw new StoreError(`Invalid HydraDB node id in namespace ${pyRepr(ns)}`);
+        }
+        pages.get(String(row.kind))!.push(BigInt(row.iid as bigint));
+      }
+      for (const [label, page] of pages) {
+        const before = ids.size;
+        for (const id of page) ids.add(id);
+        if (label !== KEY) counts.set(label, counts.get(label)! + ids.size - before);
+        fullPage = page.length === DELETE_BATCH;
+        if (fullPage) break;
+        pending.shift();
+      }
+      if (fullPage || ids.size >= DELETE_BATCH || !pending.length) {
+        for (const batch of batches([...ids], DELETE_BATCH)) {
+          await this._run(`MATCH (n) WHERE n.id IN $ids AND ${same("n", "ns", "ns")} DETACH DELETE n`, {
+            ns,
+            ids: batch,
+          });
+        }
+        ids.clear();
+      }
+    }
+    return counts;
   }
 
   async deleteNodesBy(ns: string, label: string, equals: Props): Promise<number> {
