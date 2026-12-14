@@ -3228,6 +3228,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["retrieve", { query: "x", max_nodes: -1 }],
   ["retrieve", { query: "x", budget_tokens: 0 }],
   ["check_answerable", { question: "x", depth: 0 }],
+  ["check_answerable", { question: "x", depth: 5 }],
   ["list_entities", { limit: 1.5 }],
   ["retrieve", { query: "x", k: 9007199254740992 }],
   ["list_entities", { limit: -9007199254740992 }],

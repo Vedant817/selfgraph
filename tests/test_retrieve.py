@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 from functools import partial
 
@@ -998,6 +999,9 @@ def test_near_reaches_through_a_layered_graph_without_requeueing():
                 adjacency.setdefault(b, set()).add(a)
         level = following
         names += following
+    started = time.perf_counter()
+    assert _near({"root"}, adjacency, 20) == set(names[:41])
+    assert time.perf_counter() - started < 0.05
     assert _near({"root"}, adjacency, 25) == set(names)
     assert _near({"root"}, adjacency, 3) == {"root", "n0_0", "n0_1", "n1_0", "n1_1", "n2_0", "n2_1"}
     assert _near({"root"}, adjacency, 10**9) == set(names)
@@ -1005,6 +1009,10 @@ def test_near_reaches_through_a_layered_graph_without_requeueing():
 
 def test_check_answerable_many_terms_on_a_chain():
     g = new_graph()
+    with pytest.raises(ValidationError, match="depth must be between 1 and 4, got 5"):
+        run(g.check_answerable("q", depth=5))
+    with pytest.raises(ValidationError, match="terms must name at most 1000 phrases, got 1001"):
+        run(g.check_answerable("q", terms=[f"t{i}" for i in range(1001)]))
     run(
         g.insert.facts(
             {
@@ -1032,6 +1040,8 @@ def test_check_answerable_many_terms_on_a_chain():
 
 def test_check_answerable_reports_a_hub_only_pair():
     g = new_graph()
+    with pytest.raises(ValidationError, match="depth must be between 1 and 4, got 5"):
+        run(g.check_answerable("q", depth=5))
     leaves = HUB_DEGREE + 5
     run(
         g.insert.facts(

@@ -388,6 +388,7 @@ function suite(spec: StoreSpec): void {
 
   it("checks many terms and reports hub-only pairs", async () => {
     const g = open();
+    await expect(g.checkAnswerable("x", { depth: 5 })).rejects.toThrow("depth must be between 1 and 4, got 5");
     const leaves = 55;
     await g.insert.facts({
       entities: [
