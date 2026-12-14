@@ -1,3 +1,5 @@
+import inspect
+
 from helpers import fresh_graph, run, utc
 
 from selfgraph import Extraction
@@ -94,14 +96,34 @@ def test_replacing_a_source_rewrites_changed_source_counts_in_batches(monkeypatc
         ],
     }
     run(g.insert.text("seed", source_id="doc", facts=facts))
+    run(g.insert.text("seed again", source_id="doc2", facts=facts))
     calls = []
+    edge_reads = []
+    updates = []
     real = g.store.upsert_nodes
+    real_edge = g.store.get_current_edge
+    real_update = g.store.update_current_edge
 
     async def counting(*args, **kwargs):
         calls.append(1)
         return await real(*args, **kwargs)
 
+    async def counting_edge(ns, rid):
+        frame = inspect.currentframe()
+        while frame is not None:
+            if frame.f_code.co_name == "_write_source_counts":
+                edge_reads.append(rid)
+                break
+            frame = frame.f_back
+        return await real_edge(ns, rid)
+
+    def counting_update(*args, **kwargs):
+        updates.append(1)
+        return real_update(*args, **kwargs)
+
     monkeypatch.setattr(g.store, "upsert_nodes", counting)
+    monkeypatch.setattr(g.store, "get_current_edge", counting_edge)
+    monkeypatch.setattr(g.store, "update_current_edge", counting_update)
     half = n // 2
     facts_v2 = {
         "entities": facts["entities"][:half] + facts["entities"][n : n + half],
@@ -109,5 +131,11 @@ def test_replacing_a_source_rewrites_changed_source_counts_in_batches(monkeypatc
     }
     run(g.insert.text("seed v2", source_id="doc", facts=facts_v2, replace_source=True))
     assert len(calls) <= 25
-    assert run(g.entities.get("person:person-150")).source_count == 0
-    assert run(g.entities.get("person:person-50")).source_count == 1
+    assert edge_reads == []
+    assert updates == []
+    assert run(g.entities.get("person:person-150")).source_count == 1
+    assert run(g.entities.get("person:person-50")).source_count == 2
+    dropped = run(g.relations.list(from_entity="person:person-150", type="WORKS_AT")).items[0]
+    kept = run(g.relations.list(from_entity="person:person-50", type="WORKS_AT")).items[0]
+    assert dropped.source_count == 1
+    assert kept.source_count == 2

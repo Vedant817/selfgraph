@@ -621,6 +621,24 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       calls.push("upsertNodes");
       return original.apply(this, args);
     });
+    const edgeReads: string[] = [];
+    const updates: string[] = [];
+    const originalEdge = SQLiteStore.prototype.getCurrentEdge;
+    const edgeSpy = vi.spyOn(SQLiteStore.prototype, "getCurrentEdge").mockImplementation(async function (
+      this: SQLiteStore,
+      ...args: Parameters<typeof originalEdge>
+    ) {
+      if (new Error().stack?.includes("writeSourceCounts")) edgeReads.push("getCurrentEdge");
+      return originalEdge.apply(this, args);
+    });
+    const originalUpdate = SQLiteStore.prototype.updateCurrentEdge;
+    const updateSpy = vi.spyOn(SQLiteStore.prototype, "updateCurrentEdge").mockImplementation(async function (
+      this: SQLiteStore,
+      ...args: Parameters<typeof originalUpdate>
+    ) {
+      updates.push("updateCurrentEdge");
+      return originalUpdate.apply(this, args);
+    });
     const store = new SQLiteStore(path);
     const g = new SelfGraph(store, { namespace: "sq" });
     const n = 200;
@@ -634,6 +652,7 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       to_entity: `company:company-${i}`,
     }));
     await g.insert.text("seed", { source_id: "doc", facts: { entities, relations } });
+    await g.insert.text("seed again", { source_id: "doc2", facts: { entities, relations } });
     calls.length = 0;
     const half = n / 2;
     await g.insert.text("seed v2", {
@@ -645,9 +664,17 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
       replace_source: true,
     });
     spy.mockRestore();
+    edgeSpy.mockRestore();
+    updateSpy.mockRestore();
     expect(calls.length).toBeLessThanOrEqual(25);
-    expect((await g.entities.get("person:person-150"))?.source_count).toBe(0);
-    expect((await g.entities.get("person:person-50"))?.source_count).toBe(1);
+    expect(edgeReads).toEqual([]);
+    expect(updates).toEqual([]);
+    expect((await g.entities.get("person:person-150"))?.source_count).toBe(1);
+    expect((await g.entities.get("person:person-50"))?.source_count).toBe(2);
+    const dropped = (await g.relations.list({ from_entity: "person:person-150", type: "WORKS_AT" })).items[0]!;
+    const kept = (await g.relations.list({ from_entity: "person:person-50", type: "WORKS_AT" })).items[0]!;
+    expect(dropped.source_count).toBe(1);
+    expect(kept.source_count).toBe(2);
     await g.close();
   });
 

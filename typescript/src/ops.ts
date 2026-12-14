@@ -768,7 +768,9 @@ async function writeSourceCounts(runner: Runner, ns: string, counts: ReadonlyMap
   for (const [eid, props] of entities) {
     if (props.source_count === counts.get(eid)) continue;
     const etype = props.type as string;
-    byType.set(etype, [...(byType.get(etype) ?? []), [eid, { ...props, source_count: counts.get(eid)! }]]);
+    const rows = byType.get(etype) ?? [];
+    if (!byType.has(etype)) byType.set(etype, rows);
+    rows.push([eid, { ...props, source_count: counts.get(eid)! }]);
   }
   for (const [etype, rows] of byType) await runner.upsertNodes(ns, L_ENTITY, rows, { extra_label: etype });
   const rids = [...counts.keys()].filter((rid) => !entities.has(rid));
