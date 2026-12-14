@@ -211,7 +211,7 @@ def test_check_answerable_reads_the_graph_now_and_as_of():
     for kwargs, message in (
         ({"terms": []}, "terms must be a non-empty list"),
         ({"terms": ["ok", " "]}, "terms must be a non-empty list"),
-        ({"depth": 0}, "depth must be >= 1"),
+        ({"depth": 0}, "depth must be between 1 and 4, got 0"),
     ):
         with pytest.raises(ValidationError, match=message):
             run(g.check_answerable("Ann", **kwargs))

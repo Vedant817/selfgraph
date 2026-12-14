@@ -118,7 +118,7 @@ function suite(spec: StoreSpec): void {
     for (const [options, message] of [
       [{ terms: [] }, "terms must be a non-empty list"],
       [{ terms: ["ok", " "] }, "terms must be a non-empty list"],
-      [{ depth: 0 }, "depth must be >= 1"],
+      [{ depth: 0 }, "depth must be between 1 and 4, got 0"],
     ] as const) {
       await expect(g.checkAnswerable("Ann", options)).rejects.toThrow(message);
     }
