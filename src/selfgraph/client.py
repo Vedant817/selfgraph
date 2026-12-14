@@ -106,7 +106,7 @@ from .resolution import (
 )
 from .resources import Decisions, Entities, Maintenance, Preferences, Relations, Sources
 from .resources._common import page_limit
-from .retrieval import KINDS, first_number, followed, require_hops
+from .retrieval import KINDS, MAX_TERM_CHARS, MAX_TERMS, first_number, followed, require_hops
 from .retrieval import check_answerable as _check_answerable
 from .retrieval import find_path as _find_path
 from .retrieval import neighbors as _neighbors
@@ -1059,10 +1059,16 @@ class SelfGraph:
             if not terms or not all(isinstance(t, str) and t.strip() for t in terms):
                 raise ValidationError("terms must be a non-empty list of non-empty strings")
             terms = list(dict.fromkeys(t.strip() for t in terms))
-        _ops._require_int("depth", depth)
+            if len(terms) > MAX_TERMS:
+                raise ValidationError(f"terms must name at most {MAX_TERMS} phrases, got {len(terms)}", field="terms")
+            long = next((t for t in terms if len(t) > MAX_TERM_CHARS), None)
+            if long is not None:
+                raise ValidationError(
+                    f"a term is too long ({len(long)} characters); keep terms under {MAX_TERM_CHARS} characters",
+                    field="terms",
+                )
+        require_hops("depth", depth)
         depth = int(depth)
-        if depth < 1:
-            raise ValidationError(f"depth must be >= 1, got {depth}", field="depth")
         as_of = await self._read_at(as_of, known_at)
         report = await _check_answerable(self, question, terms=terms, as_of=as_of, depth=depth)
         if report.missing and self._seeds == "embeddings":

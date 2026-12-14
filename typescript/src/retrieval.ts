@@ -2812,6 +2812,10 @@ export type Direction = (typeof DIRECTIONS)[number];
 
 export const MAX_DEPTH = 4;
 
+export const MAX_TERMS = 1000;
+
+export const MAX_TERM_CHARS = 500;
+
 export const NEIGHBORS_DEFAULTS = { depth: 1, direction: "both", limit: 100 } as const;
 
 export const PATH_DEFAULTS = { max_depth: MAX_DEPTH, direction: "both" } as const;
@@ -2866,7 +2870,7 @@ type Step = [Relation, "out" | "in", string];
  * @param name (string): the argument name, for the message.
  * @param value (unknown): the hop bound.
  */
-function requireHops(name: string, value: unknown): asserts value is number {
+export function requireHops(name: string, value: unknown): asserts value is number {
   requireInt(name, value);
   if (value < 1 || value > MAX_DEPTH) {
     throw new ValidationError(`${name} must be between 1 and ${MAX_DEPTH}, got ${value}`, { field: name });
@@ -3764,8 +3768,17 @@ function near(start: Set<string>, adjacency: Map<string, Set<string>>, hops: num
   const seen = new Set(start);
   let level = [...start];
   for (let hop = 0; hop < hops; hop++) {
-    level = level.flatMap((node) => [...(adjacency.get(node) ?? [])].filter((other) => !seen.has(other)));
-    for (const node of level) seen.add(node);
+    if (!level.length) break;
+    const following: string[] = [];
+    for (const node of level) {
+      for (const other of adjacency.get(node) ?? []) {
+        if (!seen.has(other)) {
+          seen.add(other);
+          following.push(other);
+        }
+      }
+    }
+    level = following;
   }
   return seen;
 }
@@ -3791,6 +3804,7 @@ function reaches(
   const seen = new Set(start);
   let level = [...start];
   for (let hop = 0; hop < depth; hop++) {
+    if (!level.length) break;
     const following: string[] = [];
     for (const node of level) {
       if (hubs.has(node) && !start.has(node)) continue;
@@ -3805,6 +3819,84 @@ function reaches(
     level = following;
   }
   return false;
+}
+
+/**
+ * Collect the entities at most depth hops from a set of entities, without passing through a hub.
+ *
+ * @param start (Set<string>): the entities to walk from.
+ * @param adjacency (Map<string, Set<string>>): the undirected neighbours of each entity.
+ * @param depth (number): the most hops.
+ * @param hubs (ReadonlySet<string>): entities the walk may end at but not pass through.
+ * @return (Set<string>): the start entities and every entity reached.
+ */
+function reachSet(
+  start: Set<string>,
+  adjacency: Map<string, Set<string>>,
+  depth: number,
+  hubs: ReadonlySet<string>,
+): Set<string> {
+  const seen = new Set(start);
+  let level = [...start];
+  for (let hop = 0; hop < depth; hop++) {
+    if (!level.length) break;
+    const following: string[] = [];
+    for (const node of level) {
+      if (hubs.has(node) && !start.has(node)) continue;
+      for (const other of adjacency.get(node) ?? []) {
+        if (!seen.has(other)) {
+          seen.add(other);
+          following.push(other);
+        }
+      }
+    }
+    level = following;
+  }
+  return seen;
+}
+
+/**
+ * Report whether every pair of terms' entities connect within depth hops, and the pairs only a hub joins.
+ *
+ * @param linked (Map<string, Set<string>>): each term's matched entities.
+ * @param adjacency (Map<string, Set<string>>): the undirected neighbours of each entity.
+ * @param depth (number): the most hops.
+ * @param hubs (ReadonlySet<string>): entities a path may end at but not pass through.
+ * @return ({ allJoined: boolean, hubOnly: [string, string][] }): whether all pairs join, and the pairs joined only through a hub.
+ */
+function termLinks(
+  linked: Map<string, Set<string>>,
+  adjacency: Map<string, Set<string>>,
+  depth: number,
+  hubs: ReadonlySet<string>,
+): { allJoined: boolean; hubOnly: [string, string][] } {
+  const named = [...linked.keys()];
+  const none = new Set<string>();
+  const reached = new Map<string, Set<string>>();
+  const withinCached = (ids: Set<string>, useHubs: boolean): Set<string> => {
+    const key = `${useHubs ? "h" : "f"}:${JSON.stringify([...ids].sort(comparePy))}`;
+    let set = reached.get(key);
+    if (!set) {
+      set = reachSet(ids, adjacency, depth, useHubs ? hubs : none);
+      reached.set(key, set);
+    }
+    return set;
+  };
+  const free = new Map(named.map((term) => [term, withinCached(linked.get(term)!, false)]));
+  const guarded = new Map(named.map((term) => [term, withinCached(linked.get(term)!, true)]));
+  const hubOnly: [string, string][] = [];
+  let allJoined = true;
+  named.forEach((a, i) => {
+    for (const b of named.slice(i + 1)) {
+      const goal = linked.get(b)!;
+      if ([...goal].some((id) => free.get(a)!.has(id))) {
+        if (hubs.size && ![...goal].some((id) => guarded.get(a)!.has(id))) hubOnly.push([a, b]);
+      } else {
+        allJoined = false;
+      }
+    }
+  });
+  return { allJoined, hubOnly };
 }
 
 /**
@@ -3933,16 +4025,10 @@ export function answerability(
     if (status === "passage") quoted.push(new Set(matched));
     coverage.push({ term, status, matches: [...new Set(matched)].sort(comparePy).slice(0, MAX_MATCHES), certified });
   }
-  const named = [...linked.keys()];
-  const pairs = named.flatMap((a, i) => named.slice(i + 1).map((b) => [a, b] as const));
-  const none = new Set<string>();
-  const joined = pairs.filter(([a, b]) => reaches(linked.get(a)!, linked.get(b)!, adjacency, depth, none));
-  const hubOnly = joined
-    .filter(([a, b]) => !reaches(linked.get(a)!, linked.get(b)!, adjacency, depth, hubs))
-    .map(([a, b]) => [a, b]);
+  const { allJoined, hubOnly } = termLinks(linked, adjacency, depth, hubs);
   const missing = coverage.filter((c) => c.status === "schema_only" || c.status === "missing").map((c) => c.term);
   const shared = !quoted.length || [...quoted[0]!].some((cid) => quoted.every((cids) => cids.has(cid)));
-  const connected = joined.length === pairs.length && shared;
+  const connected = allJoined && shared;
   let verdict: AnswerabilityReport["verdict"] = "answerable";
   if (missing.length === coverage.length) verdict = "not_answerable";
   else if (missing.length) verdict = "partial";

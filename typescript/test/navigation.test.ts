@@ -168,6 +168,16 @@ function suite(spec: StoreSpec): void {
       [() => g.neighbors("a"), "entity id must be 'type:name'"],
       [() => g.findPath("thing:a", "thing:b", { max_depth: 5 }), "max_depth must be between 1 and 4, got 5"],
       [() => g.findPath("thing:a", "thing:b", { as_of: "soon" }), "invalid as_of"],
+      [() => g.checkAnswerable("q", { depth: 5 }), "depth must be between 1 and 4, got 5"],
+      [() => g.checkAnswerable("q", { depth: 0 }), "depth must be between 1 and 4, got 0"],
+      [
+        () => g.checkAnswerable("q", { terms: Array.from({ length: 1001 }, (_, i) => `t${i}`) }),
+        "terms must name at most 1000 phrases, got 1001",
+      ],
+      [
+        () => g.checkAnswerable("q", { terms: ["x".repeat(501)] }),
+        "a term is too long (501 characters); keep terms under 500 characters",
+      ],
     ] as const) {
       await expect(call()).rejects.toThrow(ValidationError);
       await expect(call()).rejects.toThrow(message);

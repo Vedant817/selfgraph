@@ -386,6 +386,44 @@ function suite(spec: StoreSpec): void {
     vi.restoreAllMocks();
   });
 
+  it("checks many terms and reports hub-only pairs", async () => {
+    const g = open();
+    const leaves = 55;
+    await g.insert.facts({
+      entities: [
+        { type: "Thing", name: "hub" },
+        ...Array.from({ length: leaves }, (_, i) => ({ type: "Thing", name: `leaf${i}` })),
+      ],
+      relations: Array.from({ length: leaves }, (_, i) => ({
+        type: "HAS",
+        from_entity: "thing:hub",
+        to_entity: `thing:leaf${i}`,
+      })),
+    });
+    const hub = await g.checkAnswerable("leaf0 and leaf1", { terms: ["leaf0", "leaf1"], depth: 2 });
+    expect(hub.verdict).toBe("uncertain");
+    expect(hub.hub_only).toEqual([["leaf0", "leaf1"]]);
+
+    const chained = open();
+    await chained.insert.facts({
+      entities: Array.from({ length: 300 }, (_, i) => ({ type: "Thing", name: `term${i}` })),
+      relations: Array.from({ length: 299 }, (_, i) => ({
+        type: "NEXT",
+        from_entity: `thing:term${i}`,
+        to_entity: `thing:term${i + 1}`,
+      })),
+    });
+    const chain = await chained.checkAnswerable("all terms", {
+      terms: Array.from({ length: 300 }, (_, i) => `term${i}`),
+      depth: 3,
+    });
+    expect(chain.terms).toHaveLength(300);
+    expect(chain.missing).toEqual([]);
+    expect(chain.connected).toBe(false);
+    expect(chain.hub_only).toEqual([]);
+    expect(chain.verdict).toBe("uncertain");
+  });
+
   it("search validates its arguments", async () => {
     const g = open();
     const cases: Array<[string, object, string]> = [

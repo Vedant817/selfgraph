@@ -41,6 +41,8 @@ import {
   IMPACT_DEFAULTS,
   KINDS,
   MAX_DEPTH,
+  MAX_TERM_CHARS,
+  MAX_TERMS,
   NEIGHBORS_DEFAULTS,
   PATH_DEFAULTS,
   RETRIEVE_DEFAULTS,
@@ -503,10 +505,10 @@ export const TOOLS: Tool[] = [
       "the graph held at that time, leaving out facts and corrections written later.",
     input: {
       question: str,
-      terms: z.array(z.string()).nullish(),
+      terms: z.array(z.string().max(MAX_TERM_CHARS)).max(MAX_TERMS).nullish(),
       as_of: optStr,
       known_at: optStr,
-      depth: safeInt().min(1).default(3),
+      depth: hops.default(3),
     },
     run: (g, a) =>
       g.checkAnswerable(a.question, {

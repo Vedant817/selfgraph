@@ -80,8 +80,11 @@ import {
   type FindPathOptions,
   findPath,
   listNeighbors,
+  MAX_TERM_CHARS,
+  MAX_TERMS,
   type NeighborsOptions,
   type RetrieveOptions,
+  requireHops,
   retrieve,
   type SearchOptions,
   search,
@@ -568,10 +571,21 @@ export class SelfGraph {
         throw new ValidationError("terms must be a non-empty list of non-empty strings");
       }
       terms = [...new Set(options.terms.map((t) => pyStrip(t)))];
+      if (terms.length > MAX_TERMS) {
+        throw new ValidationError(`terms must name at most ${MAX_TERMS} phrases, got ${terms.length}`, {
+          field: "terms",
+        });
+      }
+      const long = terms.find((t) => t.length > MAX_TERM_CHARS);
+      if (long !== undefined) {
+        throw new ValidationError(
+          `a term is too long (${long.length} characters); keep terms under ${MAX_TERM_CHARS} characters`,
+          { field: "terms" },
+        );
+      }
     }
     const depth = options.depth ?? 3;
-    requireInt("depth", depth);
-    if (depth < 1) throw new ValidationError(`depth must be >= 1, got ${depth}`, { field: "depth" });
+    requireHops("depth", depth);
     const asOf = ops.parseAsOf(options.as_of, options.known_at);
     const report = await this.graph.read(async (store, ns) =>
       checkAnswerable(this.graph, store, ns, question, terms, await ops.readAt(store, ns, asOf), depth),

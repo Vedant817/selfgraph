@@ -227,6 +227,8 @@ HUB_DEGREE = 50
 _MAX_MATCHES = 10
 DIRECTIONS = ("out", "in", "both")
 MAX_DEPTH = 4
+MAX_TERMS = 1000
+MAX_TERM_CHARS = 500
 
 
 def mark_partial() -> None:
@@ -3108,8 +3110,15 @@ def _near(start: set[str], adjacency: dict[str, set[str]], hops: int) -> set[str
     seen = set(start)
     level = list(start)
     for _ in range(hops):
-        level = [other for node in level for other in adjacency.get(node, ()) if other not in seen]
-        seen.update(level)
+        if not level:
+            break
+        following = []
+        for node in level:
+            for other in adjacency.get(node, ()):
+                if other not in seen:
+                    seen.add(other)
+                    following.append(other)
+        level = following
     return seen
 
 
@@ -3130,6 +3139,8 @@ def _reaches(
     seen = set(start)
     level = list(start)
     for _ in range(depth):
+        if not level:
+            break
         following = []
         for node in level:
             if node in hubs and node not in start:
@@ -3142,6 +3153,70 @@ def _reaches(
                     following.append(other)
         level = following
     return False
+
+
+def _reach_set(start: set[str], adjacency: dict[str, set[str]], depth: int, hubs: Collection[str]) -> set[str]:
+    """Collect the entities at most depth hops from a set of entities, without passing through a hub.
+
+    @param start (set[str]): the entities to walk from.
+    @param adjacency (dict[str, set[str]]): the undirected neighbours of each entity.
+    @param depth (int): the most hops.
+    @param hubs (Collection[str]): entities the walk may end at but not pass through.
+    @return (set[str]): the start entities and every entity reached.
+    """
+    seen = set(start)
+    level = list(start)
+    for _ in range(depth):
+        if not level:
+            break
+        following = []
+        for node in level:
+            if node in hubs and node not in start:
+                continue
+            for other in adjacency.get(node, ()):
+                if other not in seen:
+                    seen.add(other)
+                    following.append(other)
+        level = following
+    return seen
+
+
+def _term_links(
+    linked: dict[str, set[str]], adjacency: dict[str, set[str]], depth: int, hubs: Collection[str]
+) -> tuple[bool, list[list[str]]]:
+    """Report whether every pair of terms' entities connect within depth hops, and the pairs only a hub joins.
+
+    @param linked (dict[str, set[str]]): each term's matched entities.
+    @param adjacency (dict[str, set[str]]): the undirected neighbours of each entity.
+    @param depth (int): the most hops.
+    @param hubs (Collection[str]): entities a path may end at but not pass through.
+    @return (tuple[bool, list[list[str]]]): whether all pairs join, and the pairs joined only through a hub.
+    """
+    names = list(linked)
+    free: dict[str, set[str]] = {}
+    guarded: dict[str, set[str]] = {}
+    reached: dict[tuple[frozenset[str], bool], set[str]] = {}
+    for term in names:
+        key = frozenset(linked[term])
+        free_key = (key, False)
+        if free_key not in reached:
+            reached[free_key] = _reach_set(linked[term], adjacency, depth, ())
+        free[term] = reached[free_key]
+        if hubs:
+            guarded_key = (key, True)
+            if guarded_key not in reached:
+                reached[guarded_key] = _reach_set(linked[term], adjacency, depth, hubs)
+            guarded[term] = reached[guarded_key]
+    hub_only: list[list[str]] = []
+    all_joined = True
+    for index, a in enumerate(names):
+        for b in names[index + 1 :]:
+            if linked[b] & free[a]:
+                if hubs and not linked[b] & guarded[a]:
+                    hub_only.append([a, b])
+            else:
+                all_joined = False
+    return all_joined, hub_only
 
 
 def answerability(
@@ -3263,11 +3338,9 @@ def answerability(
         coverage.append(
             TermCoverage(term=term, status=status, matches=sorted(found)[:_MAX_MATCHES], certified=certified)
         )
-    pairs = [(a, b) for i, a in enumerate(linked) for b in list(linked)[i + 1 :]]
-    joined = [(a, b) for a, b in pairs if _reaches(linked[a], linked[b], adjacency, depth, ())]
-    hub_only = [[a, b] for a, b in joined if not _reaches(linked[a], linked[b], adjacency, depth, hubs)]
+    all_joined, hub_only = _term_links(linked, adjacency, depth, hubs)
     missing = [c.term for c in coverage if c.status in ("schema_only", "missing")]
-    connected = len(joined) == len(pairs) and (not quoted or bool(set.intersection(*quoted)))
+    connected = all_joined and (not quoted or bool(set.intersection(*quoted)))
     if len(missing) == len(coverage):
         verdict = "not_answerable"
     elif missing:

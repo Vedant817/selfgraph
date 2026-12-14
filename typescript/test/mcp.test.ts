@@ -727,6 +727,7 @@ describe("MCP tools over Kuzu", () => {
       ["list_entities", { limit: 5000 }, "limit: must be <= 1000"],
       ["graph_diff", { since: "1d", limit: 0 }, "limit: must be >= 1"],
       ["neighbors", { entity_id: "person:x", depth: 9 }, "depth: must be <= 4"],
+      ["check_answerable", { question: "x", depth: 5 }, "depth: must be <= 4"],
       ["find_path", { from_id: "t:a", to_id: "t:b", direction: "up" }, "direction: expected 'out', 'in' or 'both'"],
       ["retrieve", { query: "x", strategy: "bogus" }, "strategy: expected 'bfs', 'dfs' or 'ppr'"],
       ["retrieve", { query: "x", seeds: "vectors" }, "seeds: expected 'bm25', 'synonyms' or 'embeddings'"],

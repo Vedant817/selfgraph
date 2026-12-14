@@ -153,6 +153,16 @@ def test_arguments_are_validated():
         (g.neighbors("a"), "entity id must be 'type:name'"),
         (g.find_path("thing:a", "thing:b", max_depth=5), "max_depth must be between 1 and 4, got 5"),
         (g.find_path("thing:a", "thing:b", as_of="soon"), "invalid as_of"),
+        (g.check_answerable("q", depth=5), "depth must be between 1 and 4, got 5"),
+        (g.check_answerable("q", depth=0), "depth must be between 1 and 4, got 0"),
+        (
+            g.check_answerable("q", terms=[f"t{i}" for i in range(1001)]),
+            "terms must name at most 1000 phrases, got 1001",
+        ),
+        (
+            g.check_answerable("q", terms=["x" * 501]),
+            r"a term is too long \(501 characters\); keep terms under 500 characters",
+        ),
     ):
         with pytest.raises(ValidationError, match=message):
             run(call)

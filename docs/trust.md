@@ -94,7 +94,9 @@ covered by `住址` (address). Korean words are compared by character pairs too,
 `회사에` is covered by a passage that says `회사에서`, but a one-syllable Korean term
 needs that syllable as a word of its own, so `집` (house) is not covered by `집중`
 (focus).
-An agent can pass its own `terms` instead, and each one is checked.
+An agent can pass its own `terms` instead, and each one is checked. At most
+1000 terms of at most 500 characters each are accepted, and `depth` runs from
+1 to 4, as in `neighbors`.
 
 Each term is matched, in order, against entity names and aliases, then entity
 types, then [definitions](ontology.md#terms), then relation types, then property

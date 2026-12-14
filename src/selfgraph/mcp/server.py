@@ -39,7 +39,7 @@ from ..llm.base import summarize_error
 from ..models import ContextEvidence, Stance, Status, check_options, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
-from ..retrieval import MAX_DEPTH
+from ..retrieval import MAX_DEPTH, MAX_TERM_CHARS, MAX_TERMS
 from ..runtime import (
     _PARAM_REF,
     DECISION_CLEARABLE,
@@ -531,10 +531,10 @@ async def check_readiness() -> dict[str, Any]:
 
 async def check_answerable(
     question: str,
-    terms: list[str] | None = None,
+    terms: Annotated[list[Annotated[str, Field(max_length=MAX_TERM_CHARS)]], Field(max_length=MAX_TERMS)] | None = None,
     as_of: str | None = None,
     known_at: str | None = None,
-    depth: PositiveInteger = 3,
+    depth: Hops = 3,
 ) -> dict[str, Any]:
     """Check whether the graph holds what a question asks about before retrieving or answering. terms are the
     key phrases of the question (names, types, attributes); pass them when you can, else they are read from the
