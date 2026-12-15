@@ -31,7 +31,7 @@ FACTS = {
         {"type": "Company", "name": "Initrode", "external_ids": {"crm": "7"}},
         {"type": "Product", "name": "Initech"},
         {"type": "Place", "name": "New York", "aliases": ["NYC"]},
-        {"type": "Place", "name": "Big Apple", "aliases": ["nyc"]},
+        {"type": "Place", "name": "Big Apple", "aliases": ["Nyc"]},
         {"type": "Project", "name": "Project 12"},
         {"type": "Project", "name": "Project 13"},
     ],

@@ -166,3 +166,25 @@ def test_concurrent_initialize_creates_the_evidence_index():
         return [row["name"] for row in (await stores[0].run_cypher("SHOW INDEXES YIELD name")).rows]
 
     assert "selfgraph_evidence_ns_target_id" in run(race())
+
+
+@pytest.mark.skipif(
+    TEST_STORE not in ("neo4j", "cypher", "memgraph"), reason="only Neo4j and Memgraph backfill edge keys"
+)
+def test_concurrent_initialize_backfills_edge_keys():
+    g = fresh_graph("edgekeys")
+    things = [{"type": "Thing", "name": f"t{i}"} for i in range(31)]
+    nexts = [{"from_entity": f"thing:t{i}", "type": "NEXT", "to_entity": f"thing:t{i + 1}"} for i in range(30)]
+    run(g.insert.facts({"entities": things, "relations": nexts}))
+    stores = [make_store() for _ in range(8)]
+    forget = "MATCH (k:EdgeKey) WHERE k.ns = $ns OR (k.id = 'backfilled' AND k.ns = '') DELETE k"
+
+    async def race() -> int:
+        for _ in range(5):
+            await stores[0].run_cypher(forget, {"ns": g.namespace})
+            await asyncio.gather(*(s.initialize() for s in stores))
+        return (
+            await stores[0].run_cypher("MATCH (k:EdgeKey {ns: $ns}) RETURN count(k) AS n", {"ns": g.namespace})
+        ).rows[0]["n"]
+
+    assert run(race()) == 30

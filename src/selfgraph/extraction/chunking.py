@@ -22,9 +22,9 @@ _ENCODER_READY = False
 _AS_SPACE = str.maketrans("\x85\ufeff", "  ")
 _HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*", re.S)
 _CLOSING = re.compile(r"(?:^|[ \t]+)#+$")
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 _FENCE_END = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
-_LIST = re.compile(r"( {0,3})(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)")
+_LIST = re.compile(r"( {0,3})(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)")
 
 
 def _encoder():
@@ -164,6 +164,7 @@ def chunk_markdown(text: str, *, max_tokens: int = 512, overlap_tokens: int | No
     """
     size, overlap = _sizes(max_tokens, overlap_tokens)
     sections: list[tuple[int, int, str]] = [(0, 0, "")]
+    tables: dict[int, list[tuple[int, int, int]]] = {}
     path: list[tuple[int, str]] = []
     fence = ""
     offset = 0
@@ -187,14 +188,116 @@ def chunk_markdown(text: str, *, max_tokens: int = 512, overlap_tokens: int | No
             path = [(depth, title) for depth, title in path if depth < level]
             path.append((level, _CLOSING.sub("", heading.group(2) or "").strip(" \t")))
             sections.append((offset, offset + len(line) + 1, " > ".join(title for _, title in path if title)))
+        elif "|" in row and "-" in row and number and (span := _pipe_table(rows, number, offset, len(text))):
+            tables.setdefault(sections[-1][0], []).append(span)
         offset += len(line) + 1
     chunks: list[Chunk] = []
     for (start, body, section), (end, *_) in zip(sections, [*sections[1:], (len(text),)], strict=True):
         if not text[body:end].strip():
             continue
-        for piece in _markdown_windows(text[start:end], size=size, overlap=overlap):
+        pieces = _markdown_windows(text[start:end], size=size, overlap=overlap)
+        if (
+            start in tables
+            and len(pieces) > 1
+            and any(
+                not any(start + c.start_offset <= first and start + c.end_offset >= stop for c in pieces)
+                for first, _, stop in tables[start]
+            )
+        ):
+            pieces = _table_windows(text, start, end, tables[start], size, overlap)
+        for piece in pieces:
             shift = {"start_offset": start + piece.start_offset, "end_offset": start + piece.end_offset}
             chunks.append(Chunk(index=len(chunks), text=piece.text, section=section, **shift))
+    return chunks
+
+
+def _pipe_cells(row: str) -> list[str]:
+    """Split a pipe row on unescaped delimiters.
+
+    @param row (str): one markdown line.
+    @return (list[str]): cells without optional outer pipes.
+    """
+    cells = re.sub(r"\\.", "x", row.strip()).split("|")
+    if len(cells) < 2:
+        return []
+    return cells[int(not cells[0]) : len(cells) - int(not cells[-1])]
+
+
+def _is_heading(row: str) -> bool:
+    """Tell whether a line opens an ATX heading without a backtracking regex.
+
+    @param row (str): one markdown line.
+    @return (bool): whether the line is a heading.
+    """
+    body = row.lstrip(" ")
+    marks = len(body) - len(body.lstrip("#"))
+    return len(row) - len(body) <= 3 and 1 <= marks <= 6 and body[marks : marks + 1] in ("", " ", "\t")
+
+
+def _pipe_table(rows: list[str], i: int, offset: int, length: int) -> tuple[int, int, int] | None:
+    """Find the source span of a table at a possible delimiter row.
+
+    @param rows (list[str]): document lines.
+    @param i (int): delimiter line index.
+    @param offset (int): delimiter start.
+    @param length (int): document length.
+    @return (tuple[int, int, int] | None): header start, body start and table end.
+    """
+    cells = _pipe_cells(rows[i])
+    if not cells or not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
+        return None
+    if len(_pipe_cells(rows[i - 1])) != len(cells) or _is_heading(rows[i - 1]):
+        return None
+    body = end = offset + len(rows[i]) + 1
+    for j in range(i + 1, len(rows)):
+        row = rows[j]
+        if _FENCE.match(row) or _is_heading(row) or not _pipe_cells(row):
+            break
+        if (
+            j + 1 < len(rows)
+            and re.fullmatch(r"[ \t:|\-\r]+", rows[j + 1])
+            and "|" in rows[j + 1]
+            and "-" in rows[j + 1]
+        ):
+            break
+        end += len(row) + 1
+    return (offset - len(rows[i - 1]) - 1, body, min(length, end)) if end > body else None
+
+
+def _table_windows(
+    text: str, start: int, end: int, tables: list[tuple[int, int, int]], size: int, overlap: int
+) -> list[Chunk]:
+    """Reserve header space in split tables and keep offsets relative to the original section.
+
+    @param text (str): source document.
+    @param start (int): section start.
+    @param end (int): section end.
+    @param tables (list[tuple[int, int, int]]): table spans.
+    @param size (int): token budget.
+    @param overlap (int): overlap within windows.
+    @return (list[Chunk]): section windows with labels on each continuation.
+    """
+    chunks: list[Chunk] = []
+    cursor = start
+
+    def prose(until: int) -> None:
+        for c in _markdown_windows(text[cursor:until], size=size, overlap=overlap):
+            chunks.append(Chunk(len(chunks), c.text, cursor - start + c.start_offset, cursor - start + c.end_offset))
+
+    for first, body, stop in tables:
+        header = text[first:body]
+        room = size - (count_tokens(header) if _encoder() else ceil(len(header) / 4))
+        if room < 1:
+            continue
+        pieces = _markdown_windows(text[body:stop], size=room, overlap=min(overlap, room - 1), table=True)
+        if any(count_tokens(header + c.text) > size for c in pieces):
+            continue
+        prose(first)
+        for c in pieces:
+            begin = first if c.index == 0 else body + c.start_offset
+            chunks.append(Chunk(len(chunks), header + c.text, begin - start, body - start + c.end_offset))
+        cursor = stop
+    prose(end)
     return chunks
 
 
@@ -326,12 +429,13 @@ def _overlap_begin(begin: int, end: int, ranges: list[tuple[int, int]], opens: l
             return begin
 
 
-def _markdown_windows(text: str, *, size: int, overlap: int) -> list[Chunk]:
+def _markdown_windows(text: str, *, size: int, overlap: int, table: bool = False) -> list[Chunk]:
     """Pack section text into overlapping windows that begin and end on clean markdown edges within the budget.
 
     @param text (str): the section text.
     @param size (int): the token budget per window.
     @param overlap (int): the token overlap between windows.
+    @param table (bool): prefer complete rows for table bodies.
     @return (list[Chunk]): the windows, in order.
     """
     enc = _encoder()
@@ -351,7 +455,11 @@ def _markdown_windows(text: str, *, size: int, overlap: int) -> list[Chunk]:
         if remaining > limit:
             low = bounds[start + max(1, target // 2)]
             cap = bounds[min(start + limit, n)]
-            end = _choose_boundary(text, blocks, items, lines, low, end, cap)
+            at = bisect_right(lines, cap) - 1 if table else -1
+            if at >= 0 and lines[at] > begin:
+                end = lines[at]
+            else:
+                end = _choose_boundary(text, blocks, items, lines, low, end, cap)
         while enc and end > begin + 1 and len(_encode(enc, text[begin:end])) > size:
             end = max(begin + 1, bounds[bisect_left(bounds, end) - 1])
         if text[begin:end].strip():
@@ -362,10 +470,13 @@ def _markdown_windows(text: str, *, size: int, overlap: int) -> list[Chunk]:
         begin = end if not shared else max(begin + 1, bounds[min(n, max(start + 1, stop - shared))])
         if shared and ranges:
             begin = _overlap_begin(begin, end, ranges, opens)
-        while begin < end and begin > 0 and not text[begin - 1].isspace():
-            begin += 1
-        while begin < end and text[begin].isspace():
-            begin += 1
+        if table:
+            begin = min(end, lines[bisect_left(lines, begin)])
+        else:
+            while begin < end and begin > 0 and not text[begin - 1].isspace():
+                begin += 1
+            while begin < end and text[begin].isspace():
+                begin += 1
         start = bisect_left(bounds, begin)
     return chunks
 

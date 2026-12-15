@@ -71,7 +71,7 @@ const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}.])\\.(?=[${ALNUM
 export const DOT_WORD = " dot ";
 const CAMEL = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
 const DIGIT_LETTER = /(?<=[0-9])(?=[A-Z])/g;
-const ENTITY_SUFFIXES = new Set([
+export const ENTITY_SUFFIXES = new Set([
   "inc",
   "incorporated",
   "corp",
