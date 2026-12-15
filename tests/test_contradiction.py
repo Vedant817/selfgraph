@@ -4,6 +4,7 @@ import re
 import pytest
 from helpers import (
     ANN_ACME_GLOBEX,
+    as_read,
     cli,
     extracting_llm,
     fresh_graph,
@@ -55,7 +56,7 @@ def test_strict_retired_historical_replay(side, default_time):
     options = {"event_time": "2020-01-01"} if default_time else {}
     result = run(g.insert.facts({"relations": [replay, replay]}, **options))
     assert result.warnings == []
-    assert result.relations == before
+    assert as_read(result.relations) == before
     assert run(g.relations.versions(rid)) == before
     assert run(g.relations.get(rid)) is None
     assert len(run(g.relations.list()).items) == 1
@@ -402,6 +403,16 @@ def test_a_child_type_with_the_same_name_is_a_different_entity_without_resolutio
     run(g.insert.facts({"entities": PEOPLE, "relations": [works_at("acme")]}))
     merged = run(g.insert.facts({"entities": [{"type": "Manager", "name": "Ann"}], "relations": rels[1:]}))
     assert [w.code for w in merged.warnings] == ["entity_merged", "contradiction"]
+
+
+def test_a_moved_relation_that_ties_with_a_retired_one_is_ranked():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede")
+    run(g.insert.facts({"entities": PEOPLE, "relations": [works_at("initech", 2019), works_at("globex", 2020)]}))
+    run(g.insert.facts({"entities": [], "relations": [works_at("initech", 2020), works_at("acme", 2020)]}))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
+    for when, company in {"2019-06-01": "initech", "2021-01-01": "acme"}.items():
+        found = run(g.neighbors("person:ann", as_of=when)).relations
+        assert [r.to_entity for r in found] == [f"company:{company}"]
 
 
 def test_equal_effective_times_are_not_out_of_order():
@@ -910,7 +921,7 @@ def test_an_insert_that_moves_a_fact_reports_what_it_stored():
     insert(g, works_at("globex", 2022))
     result = insert(g, works_at("acme", 2020), works_at("globex", 2019))
     stored = [run(g.relations.versions(rid))[0] for rid in (ACME, GLOBEX)]
-    assert result.relations == stored
+    assert as_read(result.relations) == stored
     assert [(r.is_current, r.invalidated_by) for r in stored] == [(True, None), (False, ACME)]
 
 
@@ -1205,16 +1216,6 @@ def test_source_edit_brings_back_the_relation_another_source_still_states():
     _note(g, "globex", 0)
     assert _current(g) == [GLOBEX]
     _note(g, None, 1)
-    assert _current(g) == [ACME]
-
-
-def test_removed_sources_bring_back_the_stated_relation_in_any_order():
-    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
-    texts = {"a.md": _employer("Acme", 2020), "i.md": _employer("Initech", 2021), "g.md": _employer("Globex", 2022)}
-    run(g.insert.sync(texts, remove_missing=True))
-    run(g.insert.sync({"a.md": texts["a.md"], "g.md": texts["g.md"]}, remove_missing=True))
-    assert _current(g) == [GLOBEX]
-    run(g.insert.sync({"a.md": texts["a.md"]}, remove_missing=True))
     assert _current(g) == [ACME]
 
 

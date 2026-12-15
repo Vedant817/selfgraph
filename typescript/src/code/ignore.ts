@@ -7,48 +7,76 @@ export interface Rule {
   dirOnly: boolean;
 }
 
+const CLASSES: ReadonlyMap<string, Array<[number, number]>> = new Map(
+  Object.entries({
+    alnum: ["09", "AZ", "az"],
+    alpha: ["AZ", "az"],
+    blank: ["  ", "\t\t"],
+    cntrl: ["\x00\x1f", "\x7f\x7f"],
+    digit: ["09"],
+    graph: ["!~"],
+    lower: ["az"],
+    print: [" ~"],
+    punct: ["!/", ":@", "[`", "{~"],
+    space: ["  ", "\t\n", "\r\r"],
+    upper: ["AZ"],
+    xdigit: ["09", "AF", "af"],
+  }).map(([name, spans]) => [name, spans.map((span) => [span.charCodeAt(0), span.charCodeAt(1)])]),
+);
+
 /**
- * Translate a bracket expression starting after its "[" into a one-character token.
+ * Read a POSIX class such as [:digit:] inside a bracket expression.
+ *
+ * @param body (string[]): the pattern's code points.
+ * @param i (number): the index of a character inside the bracket.
+ * @return ([string, number] | null): the class name and the index past its "]", or null when no class starts there.
+ */
+function named(body: string[], i: number): [string, number] | null {
+  if (body[i] !== "[" || body[i + 1] !== ":") return null;
+  const end = body.indexOf("]", i + 2);
+  return end > i + 2 && body[end - 1] === ":" ? [body.slice(i + 2, end - 1).join(""), end + 1] : null;
+}
+
+/**
+ * Translate a bracket expression starting after its "[" into a one-character token, as git reads it.
  *
  * @param body (string[]): the pattern's code points.
  * @param start (number): the index just past "[".
- * @return ([Token, number] | null): the token and the index past "]", or null when the bracket never closes; throws for a range that runs backwards.
+ * @return ([Token, number] | null): the token and the index past "]", or null when the bracket never closes; throws for a range that runs backwards or an unknown class.
  */
 function bracket(body: string[], start: number): [Token, number] | null {
-  let i = start;
-  const negate = i < body.length && (body[i] === "!" || body[i] === "^");
-  if (negate) i++;
-  const items: Array<string | null> = [];
-  for (;;) {
-    if (i >= body.length) return null;
-    const ch = body[i]!;
-    if (ch === "]" && items.length) break;
-    if (ch === "\\" && i + 1 < body.length) {
-      items.push(body[i + 1]!);
-      i += 2;
-    } else if (ch === "-" && items.length && i + 1 < body.length && body[i + 1] !== "]") {
-      items.push(null);
-      i++;
-    } else {
-      items.push(ch);
-      i++;
-    }
-  }
+  const negate = body[start] === "!" || body[start] === "^";
+  const first = negate ? start + 1 : start;
   const ranges: Array<[number, number]> = [];
-  const code = (item: string | null | undefined) => (item ?? "-").codePointAt(0)!;
-  for (let j = 0; j < items.length; ) {
-    const lo = code(items[j]);
-    if (j + 2 < items.length && items[j + 1] === null) {
-      const hi = code(items[j + 2]);
-      if (hi < lo) throw new RangeError(`bad character range ${String.fromCodePoint(lo)}-${String.fromCodePoint(hi)}`);
-      ranges.push([lo, hi]);
-      j += 3;
-    } else {
-      ranges.push([lo, lo]);
-      j++;
+  let low: number | null = null;
+  let bad = "";
+  let i = first;
+  while (i < body.length) {
+    if (body[i] === "]" && i > first) {
+      if (bad) throw new RangeError(bad);
+      return [charClass(ranges, negate), i + 1];
     }
+    const found = named(body, i);
+    if (found) {
+      const spans = CLASSES.get(found[0]);
+      if (spans) ranges.push(...spans);
+      else bad ||= `unknown character class ${found[0]}`;
+      low = null;
+      i = found[1];
+      continue;
+    }
+    const from: number | null = body[i] === "-" && i + 1 < body.length && body[i + 1] !== "]" ? low : null;
+    if (from !== null) i++;
+    if (body[i] === "\\" && i + 1 < body.length) i++;
+    const high = body[i]!.codePointAt(0)!;
+    if (from !== null && high < from) {
+      bad ||= `bad character range ${String.fromCodePoint(from)}-${String.fromCodePoint(high)}`;
+    }
+    ranges.push([from ?? high, high]);
+    low = from === null ? high : null;
+    i++;
   }
-  return [charClass(ranges, negate), i + 1];
+  return null;
 }
 
 /**
@@ -104,7 +132,7 @@ export function translate(pattern: string): Token[] {
  */
 export function parseRules(text: string, base: string): Rule[] {
   const rules: Rule[] = [];
-  for (const raw of text.split("\n")) {
+  for (const raw of text.replace(/^\uFEFF/, "").split("\n")) {
     let line = raw.replace(/\r+$/, "");
     while (line.endsWith(" ") && !line.endsWith("\\ ")) line = line.slice(0, -1);
     if (!line || line.startsWith("#")) continue;

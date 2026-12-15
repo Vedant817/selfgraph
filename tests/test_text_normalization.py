@@ -20,7 +20,7 @@ def test_promoted_preference_key_uses_canonical_type():
             llm.responses.update(
                 extracting_llm([("Person", "Ann"), ("Database", "HydraDB")], [("Ann", "PREFERS", "HydraDB")]).responses
             )
-            second = await graph.insert.text("Ann likes HydraDB.")
+            second = await graph.insert.text("Ann likes HydraDB.", force=True)
             assert first.preferences[0].key == second.preferences[0].key == "database"
             assert first.preferences[0].id == second.preferences[0].id
             assert len((await graph.preferences.list()).items) == 1

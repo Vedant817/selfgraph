@@ -24,6 +24,8 @@ describe("code ignore rules", () => {
     ["/build", "src/build", true, false],
     ["src/gen", "src/gen", true, true],
     ["src/gen", "lib/src/gen", true, false],
+    ["\uFEFFvendor_stuff/\n*.log", "vendor_stuff", true, true],
+    ["\uFEFFvendor_stuff/\n*.log", "a.log", false, true],
     ["out/", "out", true, true],
     ["out/", "out", false, false],
     ["out/", "a/out", true, true],
@@ -72,7 +74,33 @@ describe("code ignore rules", () => {
     expect(verdict(text, path)).toBe(expected);
   });
 
+  it("matches POSIX classes as git does", () => {
+    const cases: Array<[string, string, boolean]> = [
+      ["draft-[[:digit:]].md", "draft-1.md", true],
+      ["draft-[[:digit:]].md", "draft-x.md", false],
+      ["[[:alpha:]].md", "a.md", true],
+      ["[[:upper:]]x", "Ax", true],
+      ["[[:upper:]]x", "ax", false],
+      ["[![:digit:]].md", "a.md", true],
+      ["[![:digit:]].md", "1.md", false],
+      ["[[:space:]]x", " x", true],
+      ["[[:alnum:]_]", "_", true],
+      ["[_[:xdigit:]]", "g", false],
+      ["[[:punct:]]", "-", true],
+      ["[[:digit:]-z]", "-", true],
+      ["[[:digit:]-z]", "b", false],
+      ["[[:alpha:]]", "é", false],
+      ["[[:alpha:]]", "a]", false],
+      ["[[:digit:]", "d]", false],
+      ["[[:d]]", "d]", true],
+      ["[a-[:digit:]]", "5]", false],
+      ["[[:print:]]", "/", false],
+    ];
+    expect(cases.map(([text, path]) => [text, path, verdict(text, path)])).toEqual(cases);
+  });
+
   it("skips patterns that never compile", () => {
+    expect(parseRules("[[:nope:]]\n[[::]]x", "")).toEqual([]);
     expect(parseRules("[z-a]\n[a--b]\n/\n!\n", "")).toEqual([]);
     expect(verdict("[z-a]\nx", "x")).toBe(true);
   });

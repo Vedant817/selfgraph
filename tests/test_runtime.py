@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from helpers import NEO4J_URI, DriverError, make_store, run, store_settings
+from helpers import NEO4J_URI, DriverError, as_read, make_store, run, store_settings
 
 from selfgraph import KuzuStore, Neo4jStore, Schema, SelfGraph, SyncSelfGraph, runtime
 from selfgraph._serde import LABELS, _cached_iso, _parse_iso, from_iso
@@ -626,6 +627,55 @@ def test_bolt_initialize_skips_existing_constraints():
     run(store.close())
 
 
+def test_bolt_initialize_with_read_only_only_checks_server_and_writes_nothing():
+    queries: list[str] = []
+    seen_databases: list[str | None] = []
+
+    class FakeResult:
+        def keys(self):
+            return ["ok"]
+
+        def __aiter__(self):
+            async def rows():
+                yield {"ok": 1}
+
+            return rows()
+
+        async def consume(self):
+            return SimpleNamespace(counters=SimpleNamespace())
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+        async def run(self, query, parameters=None, **kwargs):
+            queries.append(str(query))
+            return FakeResult()
+
+    def make_session(**kwargs):
+        seen_databases.append(kwargs.get("database"))
+        return FakeSession()
+
+    for store in (
+        CypherStore("bolt://127.0.0.1:1", database="ro_db", read_only=True),
+        Neo4jStore("bolt://127.0.0.1:1", database="ro_db", read_only=True),
+        build_graph(GraphSettings(store="neo4j", uri="bolt://127.0.0.1:1", database="ro_db", read_only=True)).store,
+        build_graph(GraphSettings(store="cypher", uri="bolt://127.0.0.1:1", database="ro_db", read_only=True)).store,
+        build_graph(GraphSettings(store="memgraph", uri="bolt://127.0.0.1:1", database="ro_db", read_only="1")).store,
+    ):
+        queries.clear()
+        seen_databases.clear()
+        run(store._driver.close())
+        store._driver = SimpleNamespace(session=make_session, close=lambda: asyncio.sleep(0))
+        run(store.initialize())
+        assert queries == ["RETURN 1"]
+        assert seen_databases == ["ro_db"]
+        run(store.close())
+
+
 def test_kuzu_paths_settings_and_errors(caplog, monkeypatch, tmp_path):
     pytest.importorskip("kuzu")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -669,7 +719,7 @@ def test_kuzu_relative_path_uses_each_stores_working_directory(tmp_path, monkeyp
         monkeypatch.chdir(other)
         with SyncSelfGraph(KuzuStore("graph.kuzu")) as second:
             assert second.entities.get(entity.id) is None
-        assert first.entities.get(entity.id) == entity
+        assert first.entities.get(entity.id) == as_read(entity)
 
 
 def test_kuzu_reopens_its_connection_without_changing_results(tmp_path):
@@ -834,7 +884,10 @@ def test_a_closed_store_says_so_on_reuse():
     run(g.close())
     again = SelfGraph(store, namespace="closed-reuse")
     for call in (again.initialize(), again.entities.list()):
-        with pytest.raises(StoreError, match=r"^this store is closed; create a new store for each SelfGraph$"):
+        with pytest.raises(
+            StoreError,
+            match=r"^this store is closed because its last SelfGraph closed or close\(\) was called on it; open a new store$",
+        ):
             run(call)
 
 
@@ -918,3 +971,19 @@ def test_the_postgres_store_needs_a_postgresql_uri_and_a_graph_name():
     assert "pw" not in str(bad_uri.value)
     g = build_graph(GraphSettings(store="postgres", uri="postgresql://reader:pw@h/db", database="work"))
     assert isinstance(g.store, PgHydraDBStore) and g.store._graph == "work"
+
+
+def test_a_json_file_with_a_leading_byte_order_mark_reads_like_one_without(tmp_path):
+    path = tmp_path / "facts.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"entities": []}).encode())
+
+    assert runtime.read_text(str(path)) == '{"entities": []}'
+    assert runtime.read_json(str(path)) == {"entities": []}
+
+
+def test_a_json_stdin_with_a_leading_byte_order_mark_reads_like_one_without(monkeypatch):
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xef\xbb\xbf[1]")))
+
+    assert runtime.read_json("-") == [1]

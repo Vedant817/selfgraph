@@ -123,6 +123,7 @@ export interface LanguageSpec {
   declarations?: Record<string, DeclarationSpec>;
   elixir?: { call: string; modules: string[]; functions: string[] };
   calls?: Record<string, CallSpec | null>;
+  stubs?: { decorator: string; names: string[] };
   imports?: Record<string, ImportRule>;
   require?: RequireSpec;
   relative?: string;
@@ -136,7 +137,7 @@ export interface LanguageData {
   types: Record<string, string>;
   method_owners: string[];
   excerpts: { declaration: number; call: number; import: number; signature: number; callee: number };
-  http: { methods: string[]; verbs: Record<string, string>; slash: string[] };
+  http: { methods: string[]; verbs: Record<string, string>; slash: string[]; prefixes: Record<string, string> };
   languages: LanguageSpec[];
 }
 

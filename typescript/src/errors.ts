@@ -22,6 +22,8 @@ export const HINTS = {
     "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the `schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` unless the user asks.",
   schema_violation:
     "The write contains facts that do not match the strict schema. Correct the types, properties, endpoints, or relation counts identified in the message and retry the write. Ask the user before changing the schema or its mode.",
+  schema_outdated:
+    "A newer schema version is stored in the namespace, and this graph's older schema would replace it, so the write was refused. Open the graph with the stored schema or a newer version of it, or without a schema to use the stored one. Ask the user before lowering the stored schema's version.",
   immutable_identity:
     "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints and type, or a preference's subject, stance, key, and value. Create a new object instead of updating this one.",
   external_id_conflict:
@@ -47,6 +49,8 @@ export const HINTS = {
     "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.",
   profile_required:
     "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`.",
+  tool_not_served:
+    "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart the server with the flag the message names.",
   cypher_query_limit: "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
   cypher_run_limit:
     "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
@@ -66,7 +70,7 @@ export const HINTS = {
     "The LLM provider got no API key, or rejected it. Pass `api_key` in the LLM config, or set `SELFGRAPH_LLM_API_KEY` or the provider's own variable. Do not write the key into source code.",
   llm_model_not_found: "The provider does not know the model. Check the model name and the provider.",
   invalid_llm_output:
-    "The model, or a custom LLM client, returned output that does not match the pass's schema. Use another model, or fix the client.",
+    "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client.",
   invalid_prompt_template:
     "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than `{text}` and `{instructions}`.",
   query_failed:
@@ -78,15 +82,15 @@ export const HINTS = {
   graph_closed:
     "This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.",
   store_closed:
-    "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+    "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
   store_unreachable:
     "The connection to the backend failed. Check the host, port, and reason in the message, verify the server is running and reachable from this process, and correct the address or network access before retrying.",
   store_locked:
     "Another process has the embedded database open. Stop the process holding that database, or use a different database path, then open the store again. Do not delete database files to release the lock.",
   store_migration_required:
-    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run `selfgraph migrate` to copy the graph into HydraDB with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
+    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
   store_not_started:
-    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, `SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
+    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
   store_auth_failed:
     "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.",
   unsupported_store_version: "Upgrade HydraDB to at least the version named in the error, then reconnect.",
@@ -172,6 +176,8 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "`remove_missing` retired nothing, because the folder's sources were synced from another directory with the same name that still exists, and two folders with the same name share their source ids. Sync one of them into its own namespace, or rename it. If you copied the folder rather than moved it, delete or rename the old copy first.",
   extraction_settings_changed:
     "`insert.sync` extracted sources whose text had not changed again, because they were last extracted with other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, since spaCy runs only in Python. After a change you made on purpose, this shows once.",
+  source_unchanged:
+    "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction settings. Pass `force` to extract it again.",
   grammar_missing:
     '`code.index` parsed no file, because no grammar is installed for the languages of the files it found. Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages of your languages in TypeScript.',
   credential_file_readable:
@@ -369,7 +375,8 @@ export class InternalError extends SelfGraphError {
 export const LLM_HINT = "pass llm in the SelfGraph options (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)";
 export const EMBEDDER_HINT = "pass embedder= to SelfGraph";
 export const RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings";
-export const STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph";
+export const STORE_CLOSED_MESSAGE =
+  "this store is closed because its last SelfGraph closed or close() was called on it; open a new store";
 export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set SELFGRAPH_AUTH)";
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
 export const STORE_HYDRADB_HINT = 'pass store: "hydradb" (or SELFGRAPH_STORE=hydradb)';
@@ -458,7 +465,7 @@ const SURFACE_HINTS: ReadonlyArray<readonly [string, string]> = [
   [OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"],
   [DECAY_HINT, "run maintenance decay --apply first"],
   [KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"],
-  ...["uri", "llm_provider", "llm_model", "llm_api_key_env", "start_local"].map(
+  ...["uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local"].map(
     (key) => [settingHint(key), `--${key.replaceAll("_", "-")} (or SELFGRAPH_${key.toUpperCase()})`] as const,
   ),
 ];

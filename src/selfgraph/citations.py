@@ -6,24 +6,41 @@ from typing import TypedDict
 
 from typing_extensions import NotRequired
 
-from ._unicode import DECIMAL_CLASS, lower
+from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
-from .retrieval import _FILLER, _STOPWORDS, _fold
+from .retrieval import (
+    _CLITIC,
+    _DASHES,
+    _FILLER,
+    _IRREGULAR,
+    _STOPWORDS,
+    _digit_groups,
+    _figure_runs,
+    _fold,
+    _group_search,
+)
 from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s|$)")
-_DIGIT = re.compile(f"[{DECIMAL_CLASS}]")
+_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_ABBREV = LazyPattern(
+    rf"(?:^|[^{WORD_CLASS}.])"
+    rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
+)
+_DIGIT = LazyPattern(f"[{DECIMAL_CLASS}]")
+_ENDING = LazyPattern(f"(?i){_CLITIC._source}")
+_SPLIT = LazyPattern(f"(?i){_IRREGULAR._source}")
 _COMMON = (
     _STOPWORDS
     | _FILLER
-    | frozenset({"also", "both", "but", "each", "he", "her", "here", "his", "if", "no", "not", "she", "so", "then"})
-    | frozenset({"these", "this", "those", "yes"})
+    | frozenset({"also", "am", "been", "being", "both", "but", "each", "he", "her", "here", "him", "his", "if", "may"})
+    | frozenset({"might", "must", "no", "nor", "not", "only", "she", "so", "than", "then", "these", "this", "those"})
+    | frozenset({"too", "us", "very", "yes", "yet"})
 )
 _BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records"
 _NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve"
@@ -39,11 +56,11 @@ class _CitationRecord(TypedDict):
 CitationEvidence = RetrievalResult | Mapping[str, object] | Sequence[ContextEvidence | _CitationRecord] | None
 
 
-def _evidence_texts(evidence: object) -> dict[int, str]:
+def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
     """Read numbered evidence from a retrieve result, its JSON, or its evidence list.
 
     @param evidence (object): a RetrievalResult, a result as a mapping, or a list of evidence records.
-    @return (dict[int, str]): each record's text by its number.
+    @return (dict[int, tuple[bool, str]]): whether each record is an entity record, and its text, by its number.
     """
     if isinstance(evidence, RetrievalResult | Mapping):
         evidence = evidence.evidence if isinstance(evidence, RetrievalResult) else evidence.get("evidence")
@@ -51,14 +68,14 @@ def _evidence_texts(evidence: object) -> dict[int, str]:
         raise ValidationError(_NO_EVIDENCE, field="evidence")
     if not isinstance(evidence, list | tuple):
         raise ValidationError(_BAD_EVIDENCE, field="evidence")
-    texts: dict[int, str] = {}
+    texts: dict[int, tuple[bool, str]] = {}
     for record in evidence:
         if isinstance(record, ContextEvidence):
             record = record.model_dump()
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
-        texts[n] = text
+        texts[n] = (record.get("kind") == "entity", text)
     return texts
 
 
@@ -69,23 +86,34 @@ def _sentences(answer: str) -> Iterator[str]:
     @return (Iterator[str]): each sentence, stripped, in order; empty ones included.
     """
     for line in re.split(r"\r\n|[\n\r]", answer):
+        line = line.strip()
         start = 0
         for end in _SENTENCE_END.finditer(line):
+            following = end[1] or ""
+            if (
+                end[0] == "."
+                and (following.islower() or following.isdecimal())
+                and _ABBREV.search(line[start : end.end()])
+            ):
+                continue
             yield line[start : end.end()].strip()
             start = end.end()
         yield line[start:].strip()
 
 
 def _terms(sentence: str) -> list[str]:
-    """The words of a sentence a citation must support: numbers, and capitalized words that are not common words.
+    """The words of a sentence a citation must support: every word that is not a common word, and every number.
 
     @param sentence (str): the sentence, markers included.
-    @return (list[str]): the distinct terms as written, in order.
+    @return (list[str]): the distinct terms as written, in order, then each digit group such as a date or a time.
     """
     found: dict[str, None] = {}
-    for word in _word_runs(normalize_text(_MARKERS.sub(" ", sentence))):
-        if _DIGIT.search(word) or (word[0] != lower(word[0]) and _fold(word) not in _COMMON):
+    text = normalize_text(_MARKERS.sub(" ", sentence))
+    for word in _figure_runs(_ENDING.sub("", _SPLIT.sub(" ", text))):
+        if _DIGIT.search(word) or _fold(word) not in _COMMON:
             found.setdefault(word, None)
+    for group in _digit_groups(text):
+        found.setdefault(group, None)
     return list(found)
 
 
@@ -98,7 +126,9 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
 
     Returns:
         ok (False for an answer with no words), the cited numbers not in the evidence, the sentences with no
-        citation, and the sentences citing a known record with numbers or names that none of their cited records hold.
+        citation, and the sentences citing a known record with words that none of their cited records hold. When
+        every cited record is an entity record, only the one holding the most of its words (the first on a
+        tie) supports it.
     """
     if not isinstance(answer, str):
         raise ValidationError(f"answer must be a string, got {type_name(answer)}", field="answer")
@@ -118,8 +148,25 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
             continue
         if all(n not in texts for n in cited):
             continue
-        held = {stem(word) for n in cited if n in texts for word in _word_runs(_fold(texts[n]))}
-        missing = [term for term in _terms(sentence) if stem(_fold(term)) not in held]
+        records = [
+            (
+                texts[n][0],
+                {stem(word) for word in _figure_runs(_CLITIC.sub("", _fold(texts[n][1])))},
+                _fold(texts[n][1]).translate(_DASHES),
+            )
+            for n in cited
+            if n in texts
+        ]
+        terms = [(term, stem(_fold(term))) for term in _terms(sentence)]
+
+        def has(record: tuple[bool, set[str], str], term: str, key: str) -> bool:
+            return bool(_group_search(term).search(record[2])) if _digit_groups(term) == [term] else key in record[1]
+
+        if all(record[0] for record in records):
+            best = max(records, key=lambda r: sum(has(r, term, key) for term, key in terms))
+            missing = [term for term, key in terms if not has(best, term, key)]
+        else:
+            missing = [term for term, key in terms if not any(has(r, term, key) for r in records)]
         if missing:
             unsupported.append(UnsupportedSentence(sentence=sentence, cited=cited, missing=missing))
     return CitationReport(

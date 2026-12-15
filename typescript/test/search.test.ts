@@ -85,6 +85,114 @@ function suite(spec: StoreSpec): void {
     expect((await g.search("мои")).hits).toEqual([]);
   });
 
+  it("finds words inside unspaced Thai, Lao, Khmer, and Burmese text", async () => {
+    const g = open();
+    const unspaced = [
+      ["สมชายทำงานที่ธนาคารกรุงเทพ", "ธนาคาร"],
+      ["ສົມພອນເຮັດວຽກຢູ່ທະນາຄານ", "ທະນາຄານ"],
+      ["សុខដារាធ្វើការនៅធនាគារ", "ធនាគារ"],
+      ["အောင်ကျော်သည်ဘဏ်တွင်အလုပ်လုပ်သည်", "ဘဏ်"],
+    ] as const;
+    for (const [i, [text]] of unspaced.entries())
+      await g.insert.text(text, { source_id: `u${i}`, facts: { entities: [], relations: [] } });
+    const found = [];
+    for (const [, word] of unspaced) found.push((await g.search(word)).hits.map((h) => h.passage?.text));
+    expect(found).toEqual(unspaced.map(([text]) => [text]));
+  });
+
+  it("splits unspaced questions at names and question words", async () => {
+    const g = open();
+    await g.insert.facts({ entities: ["张伟", "田中太郎", "สมชาย"].map((name) => ({ type: "Person", name })) });
+    const reports = [];
+    for (const q of ["张伟在哪里工作？", "田中太郎はどこで働いていますか？", "สมชายทำงานที่ไหน"])
+      reports.push(await g.checkAnswerable(q));
+    expect(reports.map((r) => [r.verdict, r.terms.map((t) => [t.term, t.status])])).toEqual([
+      [
+        "partial",
+        [
+          ["张伟", "entity"],
+          ["工作", "missing"],
+        ],
+      ],
+      [
+        "partial",
+        [
+          ["田中太郎", "entity"],
+          ["働", "missing"],
+        ],
+      ],
+      [
+        "partial",
+        [
+          ["สมชาย", "entity"],
+          ["ทำงาน", "missing"],
+        ],
+      ],
+    ]);
+  });
+
+  it("keeps question words inside words and covers lone characters", async () => {
+    const g = open();
+    const passages = ["ผ้าฝ้ายราคาสองร้อยบาท", "张伟住在北京", "田中太郎は東京の会社で働いています"];
+    for (const [i, text] of passages.entries())
+      await g.insert.text(text, { source_id: `p${i}`, facts: { entities: [], relations: [] } });
+    await g.insert.facts({ entities: ["张伟", "田中太郎", "အောင်ကျော်"].map((name) => ({ type: "Person", name })) });
+    const questions = [
+      "ผ้าไหมราคาเท่าไหร่",
+      "อาคารไหม้เมื่อไหร่",
+      "အောင်ကျော်ဘာသာဘာသင်သလဲ",
+      "张伟教几何吗",
+      "张伟住哪里？",
+      "田中太郎はどこで働いていますか？",
+    ];
+    const reports = [];
+    for (const q of questions) reports.push(await g.checkAnswerable(q));
+    expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
+      ["not_answerable", "ผ้าไหมราคา:missing"],
+      ["not_answerable", "อาคารไหม้:missing"],
+      ["partial", "အောင်ကျော်:entity", "ဘာသာဘာသင်:missing"],
+      ["partial", "张伟:entity", "教几何:missing"],
+      ["answerable", "张伟:entity", "住:passage"],
+      ["answerable", "田中太郎:entity", "働:passage"],
+    ]);
+  });
+
+  it("needs lone kanji and Korean syllables to stand alone", async () => {
+    const g = open();
+    const passages = [
+      "田中太郎は銀行で働いています",
+      "田中太郎の祖父は医者です",
+      "田中太郎は住所を変えた",
+      "민수는 집중을 좋아해요",
+    ];
+    for (const [i, text] of [...passages, "ひろしは学生です"].entries())
+      await g.insert.text(text, { source_id: `p${i}`, facts: { entities: [], relations: [] } });
+    await g.insert.facts({ entities: ["田中太郎", "민수", "ひろし"].map((name) => ({ type: "Person", name })) });
+    const questions = [
+      "田中太郎はどこへ行きましたか？",
+      "田中太郎の父は誰ですか？",
+      "田中太郎はどこに住んでいますか？",
+      "민수 집 좋아해요?",
+      "ひろしはどこ？",
+    ];
+    const reports = [];
+    for (const q of questions) reports.push(await g.checkAnswerable(q));
+    expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
+      ["partial", "田中太郎:entity", "行:missing"],
+      ["partial", "田中太郎:entity", "父:missing"],
+      ["partial", "田中太郎:entity", "住:missing"],
+      ["partial", "민수:entity", "집:missing", "좋아해요:passage"],
+      ["answerable", "ひろし:entity"],
+    ]);
+    await g.insert.text("田中太郎は北京に行きました", { source_id: "p5", facts: { entities: [], relations: [] } });
+    const report = await g.checkAnswerable(questions[0]!);
+    expect([report.verdict, ...report.terms.map((t) => `${t.term}:${t.status}`)]).toEqual([
+      "answerable",
+      "田中太郎:entity",
+      "行:passage",
+    ]);
+  });
+
   it("tuned defaults rank the causing incident above generic systems", async () => {
     const g = await agentGraph();
     const found = await g.search("List every incident and the system that caused it.", { kinds: ["entity"], k: 8 });

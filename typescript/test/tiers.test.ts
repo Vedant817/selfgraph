@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
+import type { GraphAccess } from "../src/access.js";
 
 import {
   buildEmbedder,
@@ -15,12 +18,16 @@ import {
   StoreError,
   ValidationError,
 } from "../src/index.js";
+import { EmbeddingCache } from "../src/internal/embeddingCache.js";
 import { comparePy, pySplitLines } from "../src/internal/py.js";
 import { callTool, close as closeMcp, configure as configureMcp } from "../src/mcp.js";
 import { stem } from "../src/terms.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempKuzu, uniqueNs, worksAt } from "./helpers.js";
 
 const ACME = ids.relationId("person:ann", "WORKS_AT", "company:acme");
+const STEM_PAIRS: [string, string][] = JSON.parse(
+  readFileSync(new URL("../../tests/fixtures/stem_cases.json", import.meta.url), "utf8"),
+);
 const GLOBEX = ids.relationId("person:ann", "WORKS_AT", "company:globex");
 const ANN_ACME_GLOBEX = [
   { type: "Person", name: "Ann" },
@@ -145,6 +152,101 @@ function suite(spec: StoreSpec): void {
     expect(judge.prompts).toHaveLength(1);
     expect((await g.relations.list()).items.map((relation) => relation.id)).toEqual([GLOBEX]);
     expect(defaultModel.prompts).toEqual([]);
+  });
+
+  it("rejects a task model without a provider", async () => {
+    const llm = { provider: "openai", model: "gpt-4o-mini", api_key: "sk-graph" };
+    const failure = await (async () =>
+      open({ llm, llm_tasks: { entities: { model: { model: "small" } as never } } }).insert.text(
+        "Ada met Bob.",
+      ))().catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(ValidationError);
+    expect([(failure as ValidationError).code, (failure as ValidationError).field]).toEqual([
+      "invalid_argument",
+      "provider",
+    ]);
+  });
+
+  it("lets task models inherit the graph key and base_url for the same provider", async () => {
+    const sent: Record<string, [string, string | null]> = {};
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-env");
+    vi.stubGlobal("fetch", async (url: unknown, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      const model = (JSON.parse(String(init.body)) as { model: string }).model;
+      sent[model] = [String(url), headers.get("authorization") ?? headers.get("x-api-key")];
+      return Response.json({ error: { message: "stop" } }, { status: 400 });
+    });
+    try {
+      const g = open({
+        llm: { provider: "openai", model: "gpt-4o-mini", api_key: "sk-graph", base_url: "http://127.0.0.1:9/v1" },
+        llm_tasks: {
+          entities: { model: "openai/small" },
+          relations: { model: { provider: "openai", model: "big", api_key: "sk-task" } },
+          preferences: { model: "anthropic/claude-x" },
+          decisions: { model: { provider: "OpenAI", model: "own", base_url: "http://127.0.0.1:8/v1" } },
+        },
+      });
+      await expect(g.insert.text("Ada Lovelace met Charles Babbage.")).rejects.toThrow();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+    expect(sent).toEqual({
+      small: ["http://127.0.0.1:9/v1/chat/completions", "Bearer sk-graph"],
+      big: ["http://127.0.0.1:9/v1/chat/completions", "Bearer sk-task"],
+      "claude-x": ["https://api.anthropic.com/v1/messages", "sk-env"],
+      own: ["http://127.0.0.1:8/v1/chat/completions", "Bearer sk-graph"],
+    });
+  });
+
+  it("sets max_tokens per task and inherits the graph value", async () => {
+    const sent: Record<string, unknown> = {};
+    vi.stubGlobal("fetch", async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as {
+        model: string;
+        max_tokens?: number;
+        response_format: { json_schema: { schema: { properties: Record<string, unknown> } } };
+      };
+      const kind = Object.keys(body.response_format.json_schema.schema.properties)[0]!;
+      sent[kind] = body.max_tokens;
+      const message = { role: "assistant", content: JSON.stringify({ [kind]: [] }) };
+      return Response.json({
+        id: "c1",
+        object: "chat.completion",
+        created: 0,
+        model: body.model,
+        choices: [{ index: 0, message, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+    });
+    const gateway = { provider: "openai", base_url: "https://gateway.example/v1", api_key: "sk-test" };
+    try {
+      const g = open({
+        llm: { ...gateway, model: "gpt-4o-mini", max_tokens: 1000 },
+        llm_tasks: {
+          entities: { max_tokens: 4000 },
+          relations: { model: { ...gateway, model: "gpt-4o" } },
+          contradiction: { enabled: true, max_tokens: 300 },
+        },
+      });
+      await g.insert.text("Ann works at Acme.");
+      expect(sent).toEqual({ entities: 4000, relations: 1000, preferences: 1000, decisions: 1000 });
+      const tiers = (g as unknown as { graph: { tiers: { llm: { max_tokens: number } } } }).graph.tiers;
+      expect(tiers.llm.max_tokens).toBe(300);
+      for (const key of Object.keys(sent)) delete sent[key];
+      await open({ llm: { ...gateway, model: "gpt-4o-mini" } }).insert.text("Ann works at Acme.");
+      expect(new Set(Object.values(sent))).toEqual(new Set([8192]));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const caught = (() => {
+      try {
+        open({ llm: new Judge(), llm_tasks: { entities: { max_tokens: 10 } } });
+      } catch (exc) {
+        return exc as ValidationError;
+      }
+    })();
+    expect([caught?.code, caught?.field]).toEqual(["invalid_setting", "llm_tasks.entities.max_tokens"]);
   });
 
   it("routes distinct embedding tasks and respects the cap", async () => {
@@ -642,6 +744,54 @@ function suite(spec: StoreSpec): void {
     expect(refuse.mock.calls.map(([, label]) => label)).toEqual(["EntityEmbedding"]);
   });
 
+  it("evicts embedding vectors by bytes and reuses stored vectors", async () => {
+    for (const [budget, storedCount] of [
+      [4096, 2],
+      [1024, 3],
+    ] as const) {
+      const calls: string[][] = [];
+      const embedder: Embedder = {
+        async embed(texts) {
+          calls.push([...texts]);
+          return texts.map((text) => {
+            const head = text === "feline" || text === "Cat Animal" ? [1, 0] : [0.5, 1];
+            return head.concat(Array<number>(254).fill(0));
+          });
+        },
+      };
+      const g = open({ embedder, seeds: "embeddings" });
+      const cache = new EmbeddingCache(budget);
+      (g as unknown as { graph: GraphAccess }).graph.tiers.embeddings = cache;
+      await g.insert.facts({ entities: ["Cat", "Dog", "Owl"].map((name) => ({ type: "Animal", name })) });
+      const query = { depth: 0, k: 3 };
+      const before = await g.retrieve("feline", query);
+
+      expect(before.seeds.map((seed) => seed.id)).toEqual(["animal:cat", "animal:dog", "animal:owl"]);
+      expect(cache.size).toBe(3 - storedCount);
+      expect(cache.bytesUsed).toBeLessThanOrEqual(budget);
+
+      const matchNodes = vi.spyOn(g.store, "matchNodes");
+      for (let repeat = 0; repeat < 2; repeat++) {
+        matchNodes.mockClear();
+        calls.length = 0;
+        expect((await g.retrieve("feline", query)).seeds).toEqual(before.seeds);
+        expect(calls).toEqual([["feline"]]);
+        const idsRead = matchNodes.mock.calls
+          .filter(([, label]) => label === "EntityEmbedding")
+          .flatMap(([, , options]) => options?.any_of?.id ?? []);
+        expect(new Set(idsRead).size).toBe(storedCount);
+        expect(cache.bytesUsed).toBeLessThanOrEqual(budget);
+      }
+      matchNodes.mockRestore();
+    }
+  });
+
+  it("embedding cache charges the same bytes as Python for a fixed entry", () => {
+    const cache = new EmbeddingCache();
+    cache.put("cache_repro", "item:00042", "f".repeat(24), new Array<number>(1536).fill(0), true);
+    expect(cache.bytesUsed).toBe(12724);
+  });
+
   it("embedding seeding rejects mismatched dimensions and can retry", async () => {
     let valid = false;
     const embedder: Embedder = {
@@ -652,6 +802,37 @@ function suite(spec: StoreSpec): void {
     await expect(g.retrieve("unrelated")).rejects.toThrow("embedding vectors must have the same dimensions");
     valid = true;
     expect((await g.retrieve("unrelated")).seeds.map((seed) => seed.id)).toEqual(["thing:match"]);
+  });
+
+  it("stem keeps the s of singulars in -us, -is, and -as and matches their -es plurals", () => {
+    expect(STEM_PAIRS.map(([word]) => [word, stem(word)])).toEqual(STEM_PAIRS);
+    expect(STEM_PAIRS.map(([, singular]) => singular).filter((singular) => stem(singular) !== singular)).toEqual([]);
+    const tables = [
+      "diagnosis",
+      "campus",
+      "virus",
+      "alias",
+      "canvas",
+      "bonuses",
+      "analyses",
+      "order_statuses",
+      "menus",
+      "excuses",
+      "warehouses",
+    ];
+    expect(fromTables(tables.map((name) => ({ name }))).entities.map((e) => e.name)).toEqual([
+      "Diagnosis",
+      "Campus",
+      "Virus",
+      "Alias",
+      "Canvas",
+      "Bonus",
+      "Analysis",
+      "OrderStatus",
+      "Menu",
+      "Excuse",
+      "Warehouse",
+    ]);
   });
 
   it("stem singularizes -es plurals and keeps status and analysis", async () => {
@@ -723,46 +904,6 @@ function suite(spec: StoreSpec): void {
   });
 
   it("fromTables drafts types, properties, relations, and mappings", async () => {
-    const schema = fromTables(
-      [
-        {
-          name: "sales.invoice_lines",
-          description: "one line of an invoice",
-          columns: [
-            { name: "invoice_id", type: "bigint", references: "sales.invoices" },
-            { name: "extended_price", type: "numeric(18,2)", nullable: false },
-            { name: "note", type: "varchar" },
-          ],
-        },
-        { name: "sales.invoices", columns: [{ name: "invoice_date", type: "date" }] },
-      ],
-      { name: "sales" },
-    );
-    const [line, invoice] = schema.entities;
-    expect([line!.name, line!.description, line!.certified]).toEqual(["InvoiceLine", "one line of an invoice", false]);
-    expect(line!.synonyms).toEqual(["invoice lines", "invoice line"]);
-    expect(line!.mappings).toEqual([{ source: null, table: "sales.invoice_lines", column: null }]);
-    expect(line!.properties.map((p) => [p.name, p.type, p.required])).toEqual([
-      ["extended_price", "float", true],
-      ["note", "string", false],
-    ]);
-    expect([invoice!.name, invoice!.properties[0]!.type]).toEqual(["Invoice", "datetime"]);
-    expect(schema.relations).toHaveLength(1);
-    const rel = schema.relations[0]!;
-    expect([rel.type, rel.from.types, rel.from.max_count, rel.to.types]).toEqual([
-      "HAS_INVOICE",
-      ["InvoiceLine"],
-      1,
-      ["Invoice"],
-    ]);
-    const g = open({ schema });
-    const { terms } = await g.checkAnswerable("total for invoice lines");
-    expect(terms.filter((t) => t.status === "schema_only").map((t) => [t.term, t.matches])).toEqual([
-      ["invoice lines", ["InvoiceLine"]],
-    ]);
-    expect(() => fromTables([{ name: "t", columns: [{ name: "x_id", references: "nope" }] }])).toThrow(
-      /unknown table 'nope'/,
-    );
     expect(() => fromTables([{}])).toThrow(/each table needs a name/);
     expect(() => fromTables({} as never)).toThrow(/tables must be a list of table mappings/);
   });

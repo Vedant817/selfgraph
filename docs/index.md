@@ -12,3 +12,5 @@ and needs no vector store. The Python and TypeScript SDKs share one graph format
 
 Coming from 0.3.0? [Upgrading](upgrading.md) lists what to change, and the
 [changelog](../CHANGELOG.md) lists every change.
+
+Code snippets assume `graph`, an open `SelfGraph` from the [quickstart](quickstart.md) (`const graph = new SelfGraph(...)` in TypeScript), and an async context such as `python -m asyncio` or an ES module, so top-level `await` works. Every other name is imported or defined in the snippet or in an earlier one on the same page.

@@ -13,20 +13,36 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["", String.raw`<private>[\s\S]*?(?:</private>|(?![\s\S]))`, "[private]"],
   [
     "",
-    String.raw`-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z0-9 ]{0,40}PRIVATE KEY-----|(?![\s\S]))`,
+    String.raw`-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|(?![\s\S]))`,
     "[redacted]",
   ],
   [String.raw`\b[a-z][a-z0-9+.-]{0,30}://[^ \t\r\n:/?#@]{0,128}:`, String.raw`[^ \t\r\n/?#\[\]]+(?=@)`, "[redacted]"],
   [String.raw`\bBearer[ \t]+`, "(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}", "[redacted]"],
   [String.raw`\bAuthorization:[ \t]*Basic[ \t]+`, "[A-Za-z0-9+/]{8,}={0,2}", "[redacted]"],
   ["", String.raw`\bsk-[A-Za-z0-9_-]{20,}`, "[redacted]"],
-  ["", String.raw`\b[rs]k_live_[A-Za-z0-9]{16,}`, "[redacted]"],
+  ["", String.raw`\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}`, "[redacted]"],
   ["", String.raw`\bgh[oprsu]_[A-Za-z0-9]{20,}`, "[redacted]"],
   ["", String.raw`\bgithub_pat_[A-Za-z0-9_]{20,}`, "[redacted]"],
-  ["", String.raw`\bglpat-[A-Za-z0-9_-]{20,}`, "[redacted]"],
-  ["", String.raw`\bxox[bp]-[A-Za-z0-9-]{10,}`, "[redacted]"],
-  ["", String.raw`\bAKIA[A-Z0-9]{16}\b`, "[redacted]"],
+  ["", String.raw`\bgl(?:pat|rt|dt|ptt)-[A-Za-z0-9_-]{20,}`, "[redacted]"],
+  ["", String.raw`\bxox[abepr]-[A-Za-z0-9-]{10,}`, "[redacted]"],
+  ["", String.raw`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`, "[redacted]"],
   ["", String.raw`\bAIza[A-Za-z0-9_-]{35}`, "[redacted]"],
+  ["", String.raw`\bwhsec_[A-Za-z0-9]{24,}`, "[redacted]"],
+  ["", String.raw`(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])`, "[redacted]"],
+  ["", String.raw`\bxapp-[A-Za-z0-9-]{10,}`, "[redacted]"],
+  ["", String.raw`\bhf_[A-Za-z0-9]{30,}`, "[redacted]"],
+  ["", String.raw`\bnpm_[A-Za-z0-9]{36,}`, "[redacted]"],
+  ["", String.raw`\bpypi-[A-Za-z0-9_-]{50,}`, "[redacted]"],
+  ["", String.raw`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
+  ["", String.raw`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`, "[redacted]"],
+  ["", String.raw`\bya29\.[A-Za-z0-9_-]{20,}`, "[redacted]"],
+  ["", String.raw`\bdo[opr]_v1_[a-f0-9]{64}`, "[redacted]"],
+  ["", String.raw`\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}`, "[redacted]"],
+  ["", String.raw`\bdapi[a-f0-9]{32}`, "[redacted]"],
+  ["", String.raw`\bgsk_[A-Za-z0-9]{40,}`, "[redacted]"],
+  ["", String.raw`\blin_(?:api|oauth)_[A-Za-z0-9]{32,}`, "[redacted]"],
+  [String.raw`\bhttps?://hooks\.slack\.com/services/`, "[A-Za-z0-9_/-]{20,}", "[redacted]"],
+  [String.raw`\bhttps?://(?:[a-z]+\.)?discord(?:app)?\.com/api/webhooks/`, "[0-9]+/[A-Za-z0-9_-]{20,}", "[redacted]"],
   [
     `${NAME}=[ \\t]*`,
     `${QUOTED}|(?![=>\\[])(?=${VALUE}*[0-9])(?=${VALUE}*[A-Za-z])${VALUE}{6,}(?![^ \\t\\r\\n"'\`,;&)])`,
@@ -35,39 +51,86 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${VALUE}*[0-9])${VALUE}{8,}`, "[redacted]"],
 ];
 
+/**
+ * Find the first non-empty match of a pattern at or after a position.
+ *
+ * @param pattern (RegExp): the compiled pattern, with the g flag.
+ * @param text (string): the text.
+ * @param from (number): the position to search from.
+ * @return (RegExpExecArray | null): the match, or null when there is none.
+ */
+function nextMatch(pattern: RegExp, text: string, from: number): RegExpExecArray | null {
+  for (let at = from; at <= text.length; ) {
+    pattern.lastIndex = at;
+    const match = pattern.exec(text);
+    if (!match || match[0]) return match;
+    at = match.index + 1;
+  }
+  return null;
+}
+
+/**
+ * Build the mask for one match and count it as a secret or a private block.
+ *
+ * @param match (RegExpExecArray): the match.
+ * @param index (number): 0 for the shared patterns, or the extra pattern's place after them.
+ * @param counts (number[]): the secrets and private blocks masked so far, updated in place.
+ * @return (string): the text that replaces the match.
+ */
+function replacement(match: RegExpExecArray, index: number, counts: number[]): string {
+  if (index === 0) {
+    for (const [group, [, , mask]] of PATTERNS.entries()) {
+      if (match[2 * group + 2] !== undefined) {
+        counts[group === 0 ? 1 : 0]! += 1;
+        return `${match[2 * group + 1]}${mask}`;
+      }
+    }
+  }
+  counts[0]! += 1;
+  return "[redacted]";
+}
+
 export class Redactor {
-  private readonly pattern: RegExp;
+  private readonly patterns: RegExp[];
 
   /**
-   * Compile the shared patterns, then each extra pattern, into one left-to-right scan.
+   * Compile the shared patterns into one scan and each extra pattern on its own, so its groups stay local.
    *
    * @param extra (readonly string[]): extra regular expressions whose matches are masked as secrets.
    */
   constructor(extra: readonly string[] = []) {
-    const parts = PATTERNS.map(([before, secret]) => `(${before})(${secret})`);
-    this.pattern = new RegExp([...parts, ...extra.map((p) => `(?:${p})`)].join("|"), "gi");
+    const shared = new RegExp(PATTERNS.map(([before, secret]) => `(${before})(${secret})`).join("|"), "gi");
+    this.patterns = [shared, ...extra.map((p) => new RegExp(`(?:${p})`, "gi"))];
   }
 
   /**
-   * Mask every private block and secret in a text.
+   * Mask every private block and secret in a text, taking the leftmost match and the earliest pattern on a tie.
    *
    * @param text (string): the text.
    * @return ([string, number, number]): the masked text, the secrets masked, and the private blocks masked.
    */
   mask(text: string): [string, number, number] {
     const counts = [0, 0];
-    const masked = text.replace(this.pattern, (...args: unknown[]) => {
-      if (!args[0]) return "";
-      for (const [index, [, , mask]] of PATTERNS.entries()) {
-        if (args[2 * index + 2] !== undefined) {
-          counts[index === 0 ? 1 : 0]! += 1;
-          return `${args[2 * index + 1]}${mask}`;
+    const found = this.patterns.map((pattern) => nextMatch(pattern, text, 0));
+    const out: string[] = [];
+    let pos = 0;
+    for (;;) {
+      let best = -1;
+      for (const [index, pattern] of this.patterns.entries()) {
+        let match = found[index] ?? null;
+        if (match && match.index < pos) {
+          match = nextMatch(pattern, text, pos);
+          found[index] = match;
         }
+        if (match && (best < 0 || match.index < found[best]!.index)) best = index;
       }
-      counts[0]! += 1;
-      return "[redacted]";
-    });
-    return [masked, counts[0]!, counts[1]!];
+      if (best < 0) break;
+      const match = found[best]!;
+      out.push(text.slice(pos, match.index), replacement(match, best, counts));
+      pos = match.index + match[0].length;
+    }
+    out.push(text.slice(pos));
+    return [out.join(""), counts[0]!, counts[1]!];
   }
 
   /**

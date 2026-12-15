@@ -42,6 +42,7 @@ import { blankLexicalTokens } from "./internal/cypherGuard.js";
 import { descriptorPath, realPath } from "./internal/filePath.js";
 import { ANY, DIRS, Glob, literal, NAME_STAR, PATH_STAR, type Token } from "./internal/glob.js";
 import { log } from "./internal/log.js";
+import { isMissing, packageRequire } from "./internal/optional.js";
 import { comparePy, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pySplit, pyStrip } from "./internal/py.js";
 import { EDGE_TYPES, LABELS, PREFERENCE_EDGE_TYPES } from "./labels.js";
 import { checkLlmTasks, type LLMTasks } from "./llm/tasks.js";
@@ -69,6 +70,7 @@ import { invalidatedNote, readAt } from "./ops.js";
 import type { GraphStore } from "./protocols.js";
 import { redactor } from "./redact.js";
 import { requireResolver } from "./resolution.js";
+import type { GetOptions } from "./resources/common.js";
 import type { PruneOptions } from "./resources/maintenance.js";
 import { asSchema, type ParsedSchema, requireContradictionMode, requireSchemaMode, type Schema } from "./schema.js";
 import { parseAuth } from "./stores/bolt.js";
@@ -110,6 +112,7 @@ export interface GraphSettings {
   llm_base_url: string | null;
   llm_timeout: number | string | null;
   llm_concurrency: number | string | null;
+  llm_max_tokens: number | string | null;
   schema: string | Schema | ParsedSchema | null;
   instructions: string | ExtractionInstructions | null;
   prompts: string | ExtractionPrompts | null;
@@ -140,6 +143,7 @@ export const DEFAULT_SETTINGS: Readonly<GraphSettings> = Object.freeze({
   llm_base_url: null,
   llm_timeout: null,
   llm_concurrency: null,
+  llm_max_tokens: null,
   schema: null,
   instructions: null,
   prompts: null,
@@ -167,7 +171,14 @@ const FALKOR_ADDRESS = "host:port or a redis://, rediss://, falkor://, or falkor
 const PARAM_REF = new RegExp(`\\$([${PY_WORD_CLASS}]+)`, "gu");
 
 export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS);
-const ENV_KEYS = [...SETTING_KEYS, "mcp_token", "maintenance_every", "maintenance_prune"];
+const ENV_KEYS = [
+  ...SETTING_KEYS,
+  "mcp_token",
+  "mcp_allowed_hosts",
+  "maintenance_every",
+  "maintenance_prune",
+  "output",
+];
 const KEY_SETTINGS: Array<keyof GraphSettings> = ["llm_api_key", "llm_api_key_env"];
 
 /**
@@ -191,11 +202,17 @@ export async function namespaceListing(
  * @param graph (SelfGraph): the graph.
  * @param id (string): the relation id.
  * @param hint (string): how to read a retired relation on this surface, appended to the error.
- * @return (Relation | null): the current version, or null when the id has no version.
+ * @param at (GetOptions): as_of and known_at, to fetch the version valid then instead, never failing for a retired one.
+ * @return (Relation | null): the version, or null when the id has no version.
  */
-export async function currentRelation(graph: SelfGraph, id: string, hint: string): Promise<Relation | null> {
-  const rel = await graph.relations.get(id);
-  if (rel !== null) return rel;
+export async function currentRelation(
+  graph: SelfGraph,
+  id: string,
+  hint: string,
+  at: GetOptions = {},
+): Promise<Relation | null> {
+  const rel = await graph.relations.get(id, at);
+  if (rel !== null || at.as_of != null || at.known_at != null) return rel;
   let latest: Relation;
   try {
     [latest] = (await graph.relations.versions(id)) as [Relation];
@@ -677,7 +694,7 @@ function readStdin(): Buffer {
 }
 
 /**
- * Read a UTF-8 text file, or stdin when the path is "-".
+ * Read a UTF-8 text file, or stdin when the path is "-". A leading byte order mark is dropped.
  *
  * @param path (string): the file path, or "-".
  * @return (string): the text.
@@ -691,7 +708,7 @@ export function readText(path: string): string {
         field: "path",
       });
     }
-    return text;
+    return text.startsWith("\uFEFF") ? text.slice(1) : text;
   } catch (exc) {
     if (exc instanceof ValidationError) throw exc;
     throw new ValidationError(`cannot read ${pyRepr(path)}: ${(exc as Error).message}`);
@@ -733,6 +750,13 @@ const NAME_LITERAL = new RegExp(
   `(?:\\.${S}*name${S}*=|(?<!${W})name${S}*:)${S}*(?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)")`,
   "gu",
 );
+const QUOTED = `(?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)")`;
+const QUOTED_RAW = `(?:'(?:[^'\\\\]|\\\\.)*'|"(?:[^"\\\\]|\\\\.)*")`;
+const ETYPE_FILTER = new RegExp(
+  `(?:\\.${S}*etype${S}*=|(?<!${W})etype${S}*:)${S}*${QUOTED}|\\.${S}*etype${S}+[Ii][Nn]${S}*\\[((?:[^\\]'"]|${QUOTED_RAW})*)\\]`,
+  "gu",
+);
+const QUOTED_ITEM = new RegExp(QUOTED, "gu");
 const LISTED_NAMES = 20;
 
 /**
@@ -755,6 +779,21 @@ export function cypherNames(query: string): [string[], string[], string[]] {
 }
 
 /**
+ * Read the relation types a Cypher query compares to r.etype, as = 'x', {etype: 'x'}, or IN ['x', 'y'].
+ *
+ * @param query (string): the Cypher query.
+ * @return (string[]): the distinct relation types, in order.
+ */
+export function cypherEtypes(query: string): string[] {
+  const found = new Set<string>();
+  for (const [, single, double, items] of query.matchAll(ETYPE_FILTER)) {
+    if (items === undefined) found.add(single ?? double ?? "");
+    else for (const [, one, two] of items.matchAll(QUOTED_ITEM)) found.add(one ?? two ?? "");
+  }
+  return [...found];
+}
+
+/**
  * Collapse whitespace and casefold, so a literal matches a stored name that differs only in case or spacing.
  *
  * @param text (string): the text.
@@ -771,23 +810,39 @@ const squash = (text: string): string => casefold(pySplit(text).join(" "));
  */
 async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
   const [labels, types, literals] = cypherNames(query);
-  if (!(labels.length || types.length || literals.length)) return [];
+  const store = graph.store as {
+    queryLabels?: readonly string[];
+    relationEdge?: string;
+    typeMatch?: string;
+    typeLabel?: RegExp;
+  };
+  const edge = store.relationEdge;
+  const etypes = edge ? cypherEtypes(query) : [];
+  if (!(labels.length || types.length || literals.length || etypes.length)) return [];
   const ns = graph.namespace;
   const entities = await scanEntities(graph.store, ns);
   const relations = await scanRelations(graph.store, ns, await readAt(graph.store, ns));
-  const store = graph.store as { queryLabels?: readonly string[]; relationEdge?: string };
-  const edge = store.relationEdge;
+  const storedTypes = [...new Set(relations.map((r) => r.type))].sort(comparePy);
   const advice = `match [r:${edge}] and filter on r.etype`;
   const physical = new Set([...LABELS, ...EDGE_TYPES, ...PREFERENCE_EDGE_TYPES, ...(store.queryLabels ?? [])]);
+  const typeMatch = store.typeMatch ?? "";
+  const entityTypes = [...new Set(entities.map((e) => e.type))].sort(comparePy);
+  const unlabeled = new Set(entityTypes.filter((t) => typeMatch && !physical.has(t) && !store.typeLabel?.test(t)));
   const notes: string[] = [];
   const kinds: Array<[string, string[], string[]]> = [
-    ["label", labels, [...new Set(entities.map((e) => e.type))].sort(comparePy)],
-    ["relationship type", types, [...new Set(relations.map((r) => r.type))].sort(comparePy)],
+    ["label", labels, entityTypes],
+    ["relationship type", types, storedTypes],
   ];
   for (const [kind, used, stored] of kinds) {
     const listed = stored.slice(0, LISTED_NAMES).join(", ") || "none";
     for (const name of used) {
       const onEdge = kind !== "label" && !!edge && name !== edge;
+      if (kind === "label" && unlabeled.has(name)) {
+        notes.push(
+          `label ${pyRepr(name)} is an entity type, not a label in this store; ${typeMatch.replace("{}", () => name)}`,
+        );
+        continue;
+      }
       if (physical.has(name) || stored.includes(name)) {
         if (onEdge)
           notes.push(`${kind} ${pyRepr(name)} is not an edge type in this store; ${advice} = ${pyRepr(name)}`);
@@ -796,6 +851,11 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
       const note = `${kind} ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listed}`;
       notes.push(onEdge ? `${note}; ${advice}` : note);
     }
+  }
+  const listedTypes = storedTypes.slice(0, LISTED_NAMES).join(", ") || "none";
+  for (const name of etypes) {
+    if (!physical.has(name) && !storedTypes.includes(name) && !types.includes(name))
+      notes.push(`relationship type ${pyRepr(name)} is not stored in namespace ${pyRepr(ns)}; stored: ${listedTypes}`);
   }
   const names = new Set(entities.map((e) => e.name));
   const squashed = new Map<string, string>();
@@ -812,7 +872,7 @@ async function cypherNotes(graph: SelfGraph, query: string): Promise<string[]> {
 /**
  * Run a Cypher query and, when it returns no rows or fails, explain likely mistakes.
  *
- * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
+ * A note names each label or relationship type the namespace never stored (internal ones and the store's own physical names count as stored) and each name literal no entity has exactly while one differs only by letter case or spacing. On a store that keeps every relation under one edge type, such as HydraDB, a note also says to match that type and filter on r.etype, and on a store that keeps an entity type out of labels, such as Kuzu, a note says how to match that type. A note also names each r.etype value in a filter that the namespace never stored. Notes go in the result's warnings, or are appended to the StoreError of a failed query. The checks read every entity and relation, so they run only then.
  *
  * @param graph (SelfGraph): the open graph.
  * @param query (string): the Cypher query.
@@ -859,6 +919,11 @@ export function bindParams<T>(query: string, params: Record<string, T> | null | 
 }
 
 const boltOptions = (settings: GraphSettings) => ({ auth: settings.auth, database: settings.database });
+
+const cypherOptions = (settings: GraphSettings) => ({
+  ...boltOptions(settings),
+  read_only: switchSetting(settings.read_only),
+});
 
 /**
  * Parse a FalkorDB address: host:port, or a redis://, rediss://, falkor://, or falkors:// URL.
@@ -942,9 +1007,9 @@ function falkorStore(uri: string, settings: GraphSettings): GraphStore {
 
 const SERVER_STORES: Record<string, { address: string; build: (uri: string, settings: GraphSettings) => GraphStore }> =
   {
-    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, boltOptions(s)) },
-    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
-    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
+    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, cypherOptions(s)) },
+    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
+    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
     hydradb: { address: "a Bolt URI", build: (uri, s) => new HydraDBStore(uri, boltOptions(s)) },
     falkordb: { address: FALKOR_ADDRESS, build: falkorStore },
     postgres: {
@@ -975,7 +1040,7 @@ function requirePostgres(uri: string, database: string | null): void {
   }
 }
 
-const FILE_STORES: readonly string[] = ["kuzu", "ladybug", "sqlite"];
+export const FILE_STORES: readonly string[] = ["kuzu", "ladybug", "sqlite"];
 export const STORES: readonly string[] = [...Object.keys(SERVER_STORES), ...FILE_STORES];
 
 /**
@@ -994,7 +1059,7 @@ export function storeKind(settings: GraphSettings): string {
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string | null): "sqlite" or "kuzu" for the project's older file, or null when the settings open the node.
  */
-function legacyFile(settings: GraphSettings): string | null {
+export function legacyFile(settings: GraphSettings): string | null {
   if (settings.store || settings.uri || existsSync(join(defaultStorePath("hydradb"), "migrated"))) return null;
   if (existsSync(defaultStorePath("sqlite"))) return "sqlite";
   const kuzu = kuzuFile();
@@ -1144,6 +1209,22 @@ export function buildStore(settings: GraphSettings): GraphStore {
 }
 
 /**
+ * Whether a package resolves from the running selfgraph module.
+ *
+ * @param name (string): the package name, such as kuzu.
+ * @return (boolean): true when require.resolve finds it.
+ */
+function resolves(name: string): boolean {
+  try {
+    packageRequire().resolve(name);
+    return true;
+  } catch (exc) {
+    if (isMissing(exc, name)) return false;
+    throw exc;
+  }
+}
+
+/**
  * Open this project's local HydraDB node, or with no store set an older SQLite file not yet migrated into it.
  *
  * @param settings (GraphSettings): the resolved store configuration.
@@ -1165,17 +1246,30 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
     const shared =
       kuzu === defaultStorePath()
         ? ""
-        : `; it is the file every project shared in earlier releases, so ${STORE_HYDRADB_HINT} to start this project empty`;
+        : "; it is the file every project shared in earlier releases, so migrate copies all of it into this project, " +
+          `or ${STORE_HYDRADB_HINT} to start this project empty`;
+    const steps = [
+      ...(resolves("kuzu") ? [] : ["npm install kuzu"]),
+      "selfgraph migrate",
+      "selfgraph install again for the agents you set up, such as selfgraph install claude",
+    ];
     throw new StoreError(
       `no store is set, so SelfGraph now uses HydraDB, but this project's graph is in the Kuzu file ` +
-        `${pyRepr(kuzu)}; run selfgraph migrate to copy it into HydraDB, or ${STORE_KUZU_HINT}${shared}`,
+        `${pyRepr(kuzu)}; to copy it into HydraDB run ${steps.join(", then ")}; or ${STORE_KUZU_HINT}${shared}`,
       { code: "store_migration_required", field: "store" },
     );
   }
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
-  const local = new LocalHydraDBStore(folder, settings.database, switchSetting(settings.start_local, "start_local"));
-  if (!settings.store && !readOnly) closeSync(openSync(join(folder, "migrated"), "a"));
+  const local = new LocalHydraDBStore(folder, settings.database, startLocalSetting(settings.start_local));
+  if (!settings.store && !readOnly) {
+    const opened = local.initialize.bind(local);
+    /** Open the node, then mark the project migrated so the default stays on it. @return (Promise<void>): nothing. */
+    local.initialize = async (): Promise<void> => {
+      await opened();
+      closeSync(openSync(join(folder, "migrated"), "a"));
+    };
+  }
   return local;
 }
 
@@ -1250,6 +1344,16 @@ export function switchSetting(value: boolean | string | null, field = "read_only
 }
 
 /**
+ * Parse start_local, which is on unless set off.
+ *
+ * @param value (boolean | string | null): the setting, or null for the default.
+ * @return (boolean): whether SelfGraph may start this project's local node.
+ */
+export function startLocalSetting(value: boolean | string | null): boolean {
+  return value == null ? true : switchSetting(value, "start_local");
+}
+
+/**
  * Whether the MCP server keeps to its starting namespace: pin_namespace when set, else read_only.
  *
  * @param settings (GraphSettings): the settings.
@@ -1285,22 +1389,43 @@ export function toolsSetting(value: string | null): string {
 }
 
 /**
+ * Parse a positive integer setting such as llm_concurrency.
+ *
+ * @param value (number | string | null): the setting, or null or empty when unset.
+ * @param field (string): the setting's name for the error.
+ * @return (number | null): the integer, or null when unset.
+ */
+function positiveInteger(value: number | string | null, field: string): number | null {
+  if (value === null || value === "") return null;
+  const text = typeof value === "string" ? pyStrip(value) : value;
+  const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
+    throw new ValidationError(`${field} must be a positive integer, got ${pyRepr(value)}`, {
+      code: "invalid_setting",
+      field,
+    });
+  }
+  return n;
+}
+
+/**
  * Parse the LLM concurrency setting: how many chunks extract at once, a positive integer, default 4.
  *
  * @param value (number | string | null): the setting, or null for the default.
  * @return (number): the number of chunks.
  */
 export function llmConcurrency(value: number | string | null): number {
-  if (value === null || value === "") return LLM_DEFAULTS.concurrency;
-  const text = typeof value === "string" ? pyStrip(value) : value;
-  const n = typeof text === "string" && /^\+?\d+$/.test(text) ? Number(text) : text;
-  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
-    throw new ValidationError(`llm_concurrency must be a positive integer, got ${pyRepr(value)}`, {
-      code: "invalid_setting",
-      field: "llm_concurrency",
-    });
-  }
-  return n;
+  return positiveInteger(value, "llm_concurrency") ?? LLM_DEFAULTS.concurrency;
+}
+
+/**
+ * Parse the LLM max_tokens setting: the most output tokens per call, a positive integer.
+ *
+ * @param value (number | string | null): the setting, or null when unset.
+ * @return (number | null): the limit, or null for the default.
+ */
+export function llmMaxTokens(value: number | string | null): number | null {
+  return positiveInteger(value, "llm_max_tokens");
 }
 
 /**
@@ -1349,6 +1474,7 @@ export function buildLlm(settings: GraphSettings): ParsedLLMConfig | null {
     base_url: settings.llm_base_url,
     timeout: llmTimeout(settings.llm_timeout),
     concurrency: llmConcurrency(settings.llm_concurrency),
+    max_tokens: llmMaxTokens(settings.llm_max_tokens),
   });
 }
 
@@ -1402,10 +1528,11 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   if (settings.resolver != null) requireResolver(settings.resolver);
   llmTimeout(settings.llm_timeout);
   llmConcurrency(settings.llm_concurrency);
+  llmMaxTokens(settings.llm_max_tokens);
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
-  const start_local = switchSetting(settings.start_local, "start_local");
+  const start_local = startLocalSetting(settings.start_local);
   const tools = toolsSetting(settings.tools);
   const redact = redactSetting(settings.redact ?? null);
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));

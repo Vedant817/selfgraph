@@ -75,7 +75,26 @@ March" are left out, while "Where does June work?" still reports `june`, "Sun in
 `sun`, and "Boeing 747", "Windows 95 and 98" and "Apollo 11 in 1969" keep their
 numbers. Numeric dates written with `-` or `/` (such as `2024-03-03`), quarter
 names such as `Q3`, and lists of days joined by "and" are not recognised as
-dates. An agent can pass its own `terms` instead, and each one is checked.
+dates. A word written without spaces in Chinese, Japanese, Thai, Lao, Khmer, or
+Burmese is split at the stored names it holds, written with or without spaces,
+and at question words such as `哪里`, `どこ`, and `ที่ไหน`; the rest between them
+stays one term, with the particles `在是的了吗呢哪谁誰` trimmed from its ends, a lone
+`几` or `何` dropped, a lone hiragana character dropped and, in a word that is not
+all hiragana, its hiragana dropped.
+A word is never cut before a combining mark, and Thai, Lao, Khmer, and Burmese
+question words are dropped only at the end of a word, so `ผ้าไหม` (silk) and
+`ဘာသာ` (language) stay whole. So "张伟在哪里工作？" is the terms `张伟` and `工作`,
+and "田中太郎はどこで働いていますか？" is `田中太郎` and `働`. Such a term is covered by a
+passage when the passage holds its character pairs, as search matches them. A
+one-character term in these scripts, such as `働`, is covered by any pair that holds
+it, except that a lone kanji in a passage with kana must stand alone between
+non-kanji characters: `働` is covered by `働いています`, but `行` is not covered by
+`銀行` (bank). In Chinese text, which has no kana to mark word ends, `住` is still
+covered by `住址` (address). Korean words are compared by character pairs too, so
+`회사에` is covered by a passage that says `회사에서`, but a one-syllable Korean term
+needs that syllable as a word of its own, so `집` (house) is not covered by `집중`
+(focus).
+An agent can pass its own `terms` instead, and each one is checked.
 
 Each term is matched, in order, against entity names and aliases, then entity
 types, then [definitions](ontology.md#terms), then relation types, then property
@@ -92,13 +111,22 @@ match "Joanne Smith". Types, definitions, relation types, and keys match with th
 ignoring a plain plural ending, or as a substring when it has three or more
 letters. A type's alias or synonym matches only a term with exactly its words,
 so the synonym `heart attack` covers "heart attacks" but not "heart" or "atta",
-as [synonym seeding](retrieval.md#seeding-tiers) does. When some term matches an entity, a relation type covers a term only
+as [synonym seeding](retrieval.md#seeding-tiers) does. A relation type's synonym of
+more than one word matches only when the question or the term holds all its words
+side by side and in order, stopwords included, ignoring a plain plural ending: with
+`used for` on `TREATS` and `used by` on `BOUGHT_BY`, "What is aspirin used for?"
+matches only `TREATS`, and with `chief executive` on `LEADS`, "Who is the executive
+of Ford?" does not match `LEADS`. When some term matches an entity, a relation type covers a term only
 when a walk of at most `depth` hops from a matched entity crosses a relation of
 that type, so "Where does Smith live?" stays `partial` when only Tim has a `LIVES_IN`.
 A term that no entity, type, definition, relation type, or key covers is then
 looked for in the source passages `retrieve` can quote (the current version of
 each source, or the one in effect at `as_of`). A passage covers the term when it
-holds every word of it as a whole word, ignoring a plain plural ending, so after
+holds every word of it as a whole word, ignoring a plain plural ending, and every
+number in it with `.` or `,` between digits whole (`$2.1 billion` is not covered by
+`$1.2 billion`). A term split from the question keeps such a number as one word
+too, so "Did Acme have 250,1 employees?" is not covered by "1,250 employees" when
+`terms` is left out. So after
 inserting "Backups run nightly at 02:00 UTC." the question "When do backups
 run?" is `answerable` with both terms covered by that passage. When some term
 matches an entity, only a passage that names a matched entity in the words of
@@ -129,8 +157,13 @@ missing terms carries a `note` that the check is lexical, since `retrieve` may
 still find them by meaning. `as_of` judges the graph as it stood then, with the
 [as_of rules](retrieval.md#as-of-a-point-in-time), and `known_at` judges only what
 it held at that time ([As the graph knew it](retrieval.md#as-the-graph-knew-it)).
-The check reads every entity
-and relation in the namespace, and every quotable passage when a term is still missing. A store that cannot list every row, such as the
+Without `as_of` or `known_at`, the check reads every entity
+and current relation in the namespace once per write to it, and keeps in memory, per graph, each entity's folded
+names, word stems, and phrases with the namespace's entity types, relation types, and property keys. A later check
+then reads only the relations within `depth - 1` hops of the entities the question names, for the same report as a
+full read. The [SQLite store](backends.md#sqlite) reads these from its own table instead. With `as_of` or
+`known_at`, or past 200,000 entities, the check reads every entity and relation. It reads every quotable passage
+when a term is still missing. A store that cannot list every row, such as the
 [Postgres store](backends.md#postgres-tables-read-only), is judged over the
 entities whose names hold a word of the question or of `terms`, found as
 `retrieve` seeds, and the entities within `depth` hops of them. That report has
@@ -154,6 +187,7 @@ or a generic `Person`. Two entities linked only through a hub are weakly related
 ## Certification
 
 ```python
+rid = (await graph.relations.list(type="WORKS_AT")).items[0].id
 await graph.relations.certify(rid, by="ops-team")
 await graph.relations.uncertify(rid)
 ```
@@ -211,7 +245,15 @@ returns no rows. `warnings` names:
   case or spacing;
 - on Kuzu and HydraDB, which keep every relation under one edge type (`R` and
   `RELATES`), each relationship type used in a pattern, with a note to match that
-  edge type and filter on `r.etype`.
+  edge type and filter on `r.etype`. On those stores, each relation type that
+  an `r.etype` filter compares to (`=`, `IN [...]`, or `{etype: '...'}`) and the
+  namespace never stored gets the same "not stored" note;
+- each stored entity type used as a label on a store that keeps it out of
+  labels, with the pattern that matches it. Kuzu keeps every entity in table
+  `N`, so `MATCH (n:Person)` gets
+  `match (n:N) and filter on json_extract(n.doc, 'type') = '"Person"'`.
+  HydraDB does the same for a type that is not a valid HydraDB label, such as
+  `Big Co`: `match (n:Entity) and filter on n.type = 'Big Co'`.
 
 When the backend rejects the query instead (Kuzu does for an unknown label), the
 same notes are appended to the error. The notes read every entity and relation,

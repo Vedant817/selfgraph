@@ -1,6 +1,7 @@
 ## Ingesting data
 
 ```python
+text = "Ann works at Acme."
 res = await graph.insert.text(text, source_id="doc1", metadata={"url": "..."}, event_time=None)
 ```
 
@@ -89,6 +90,7 @@ schema = Schema(
     ],
     relations=[{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}],
 )
+facts = {"entities": [{"type": "user", "name": "Ann"}, {"type": "org", "name": "Acme"}]}
 res = await graph.insert.facts(facts, schema=schema)
 for w in res.warnings:
     print(w.code, w.message)
@@ -190,6 +192,8 @@ or `"disinterest"`. In `update`, `None` keeps a field; `clear` removes `strength
 ## Decision traces
 
 ```python
+r1 = await graph.relations.create("person:jane", "EVALUATED", "company:acme")
+r2 = await graph.relations.create("person:jane", "EVALUATED", "company:other")
 await graph.decisions.create(
     "Pick the database",
     steps=[r1.id, r2.id],

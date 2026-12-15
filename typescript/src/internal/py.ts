@@ -9,7 +9,7 @@ export const NON_ASCII = /[\u0080-\uffff]/;
 
 const WS_RUN = new RegExp(`[${PY_WS_CLASS}]+`, "gu");
 const WS_LEAD = new RegExp(`^[${PY_WS_CLASS}]+`, "u");
-const WS_TRAIL = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
+const WS_CHAR = new RegExp(`[${PY_WS_CLASS}]`, "u");
 // biome-ignore lint/suspicious/noControlCharactersInRegex: Python counts these control characters as line breaks
 const LINE_BREAK = /\r\n|[\n\v\f\r\x1c-\x1e\x85\u2028\u2029]/u;
 const NON_PRINTABLE = /[\p{C}\p{Z}]/u;
@@ -22,7 +22,12 @@ const NON_PRINTABLE = /[\p{C}\p{Z}]/u;
  * @return (string): the stripped text.
  */
 export function pyStrip(s: string, chars?: string): string {
-  if (chars === undefined) return s.replace(WS_LEAD, "").replace(WS_TRAIL, "");
+  if (chars === undefined) {
+    const lead = s.replace(WS_LEAD, "");
+    let end = lead.length;
+    while (end > 0 && WS_CHAR.test(lead[end - 1]!)) end--;
+    return lead.slice(0, end);
+  }
   const set = new Set(Array.from(chars));
   const cps = Array.from(s);
   let start = 0;

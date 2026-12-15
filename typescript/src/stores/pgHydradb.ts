@@ -373,7 +373,7 @@ export class PgHydraDBStore implements GraphStore {
   private async start(): Promise<void> {
     const pg = await loadOptional<{ default?: { Pool: typeof Pool }; Pool?: typeof Pool }>(
       "pg",
-      "the postgres store needs pg: npm install pg, or add -p pg to the npx arguments",
+      "the postgres store needs pg: npm install pg, or rerun selfgraph install",
       SetupError,
     );
     if (this.closed) throw new StoreError(STORE_CLOSED_MESSAGE, { code: "store_closed" });
@@ -984,6 +984,14 @@ export class PgHydraDBStore implements GraphStore {
 
   async childNodes(): Promise<Props[]> {
     return [];
+  }
+
+  async countNodesInNs(_ns: string, _label: string): Promise<number> {
+    throw unsupportedRead("count every row");
+  }
+
+  async countEdgeVersionsInNs(_ns: string): Promise<[string, string, boolean, number][]> {
+    throw unsupportedRead("count every row");
   }
 
   async countNodesByNs(): Promise<Map<string, number>> {

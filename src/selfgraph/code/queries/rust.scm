@@ -1,10 +1,20 @@
-[(source_file) (function_item) (closure_expression) (block) (impl_item) (mod_item)] @local.scope
+[(source_file) (function_item) (closure_expression) (block) (impl_item) (mod_item) (match_arm)
+  (if_expression) (while_expression)] @local.scope
 
 (parameter pattern: (identifier) @local.definition type: (_) @local.type)
 (let_declaration pattern: (identifier) @local.definition type: (_)? @local.type value: (_)? @local.value)
 (let_declaration pattern: (identifier) @local.definition value: (struct_expression name: (_) @local.type))
 (let_declaration pattern: (identifier) @local.definition
   value: [(try_expression (_) @local.value) (await_expression (_) @local.value) (reference_expression value: (_) @local.value)])
+(closure_parameters (identifier) @local.definition)
+(let_condition pattern: (identifier) @local.definition)
+(field_pattern name: (shorthand_field_identifier) @local.definition)
+([(match_pattern (identifier) @local.definition) (tuple_struct_pattern (identifier) @local.definition)
+  (tuple_pattern (identifier) @local.definition) (slice_pattern (identifier) @local.definition)
+  (or_pattern (identifier) @local.definition) (ref_pattern (identifier) @local.definition)
+  (reference_pattern (identifier) @local.definition) (mut_pattern (identifier) @local.definition)
+  (field_pattern pattern: (identifier) @local.definition) (captured_pattern . (identifier) @local.definition)]
+  (#match? @local.definition "^[a-z_]"))
 (field_declaration name: (field_identifier) @local.definition.field type: (_) @local.type)
 (for_expression pattern: (identifier) @local.definition.loop value: (_) @local.value)
 

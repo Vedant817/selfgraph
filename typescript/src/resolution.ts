@@ -37,6 +37,7 @@ import {
   type JsonObject,
   type MergeRecord,
   type MergeRewrite,
+  noOutcomes,
   type ParsedDecisionTraceInput,
   type ParsedEntityInput,
   type ParsedExtraction,
@@ -51,7 +52,7 @@ import {
 } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, LLMClient, Props } from "./protocols.js";
-import { fold, nameTokens } from "./retrieval.js";
+import { fold, nameTokens, plain } from "./retrieval.js";
 import { canonicalEntityType, entityIndex, lineage, type ParsedSchema, requireMode } from "./schema.js";
 import { decodeEntity, decodeEvidence } from "./serde.js";
 import { clamp, type Level } from "./tiers.js";
@@ -73,6 +74,7 @@ const SCORE_SLACK = 1e-9;
 const DUPLICATE_REASONS = ["external_id", "alias", "similarity"];
 const SCORE_SLICE_MS = 10;
 const GENERATIONAL = new Set(["jr", "sr"]);
+const DETERMINERS = new Set(["the", "a", "an", "this", "that", "these", "those"]);
 const ROMAN = /^x{0,3}(?:ix|iv|v?i{0,3})$/;
 const SYMBOL_WORDS = new Set([...ids.SYMBOL_WORDS.map(([, word]) => word.trim()), ids.DOT_WORD.trim()]);
 const LLM_SYSTEM =
@@ -222,6 +224,23 @@ function scored(a: Surface, b: Surface, floor: number): number {
   return common < need ? jaccard : Math.max(jaroWinkler(a.folded, b.folded), jaccard);
 }
 
+const ALL_DIGITS = new RegExp(`^[${DECIMAL_CLASS}]+$`, "u");
+const ACRONYM_MAX = 4;
+const HONORIFICS = new Set([
+  "mr",
+  "mrs",
+  "ms",
+  "miss",
+  "mx",
+  "dr",
+  "prof",
+  "professor",
+  "sir",
+  "dame",
+  "lord",
+  "lady",
+  "rev",
+]);
 const NUMBERS = new RegExp(`[${DECIMAL_CLASS}]+[${LETTER_CLASS}]*`, "gu");
 const DECIMAL_CHAR = new RegExp(`^[${DECIMAL_CLASS}]$`, "u");
 const TRAILING_CAPITAL = new RegExp(
@@ -321,15 +340,114 @@ const candidateId = (candidate: ParsedEntityInput): string =>
   candidate.id || ids.entityId(ops.cleanText(candidate.type), ops.cleanText(candidate.name));
 
 /**
- * Report whether any of the candidate's name and aliases matches the entity's name or one of its aliases.
+ * Report whether an alias may merge two entities on its own in the default resolver. An alias that starts with a determiner or is written all in lowercase is kept on the entity for display and lookups, but does not trigger an alias or fuzzy merge by itself.
+ *
+ * @param alias (string): the raw alias.
+ * @return (boolean): true when the alias may participate in default resolution.
+ */
+function mergeableAlias(alias: string): boolean {
+  const parts = pySplit(alias);
+  if (!parts.length || DETERMINERS.has(fold(parts[0]!))) return false;
+  const cased = alias.replace(/[\u10d0-\u10ff]/gu, "");
+  return cased !== cased.toLowerCase() || cased === cased.toUpperCase();
+}
+
+/**
+ * Filter aliases to those allowed to trigger a default-resolver merge.
+ *
+ * @param aliases (readonly string[]): the entity's aliases.
+ * @return (string[]): the mergeable aliases, in order.
+ */
+function mergeableAliases(aliases: readonly string[]): string[] {
+  return aliases.filter(mergeableAlias);
+}
+
+/**
+ * Report whether any of the candidate's name and mergeable aliases matches the entity's name or one of its mergeable aliases.
  *
  * @param candidate (ParsedEntityInput): the candidate entity.
  * @param ent (Entity): the existing entity.
  * @return (boolean): true on a folded match.
  */
 function surfaceMatch(candidate: ParsedEntityInput, ent: Entity): boolean {
-  const forms = formsOf(ent.name, ent.aliases);
-  return [...formsOf(candidate.name, candidate.aliases)].some((f) => forms.has(f));
+  const forms = formsOf(ent.name, mergeableAliases(ent.aliases));
+  return [...formsOf(candidate.name, mergeableAliases(candidate.aliases))].some((f) => forms.has(f));
+}
+
+/**
+ * Join the first letter of each word of a name.
+ *
+ * @param name (string): the entity name.
+ * @return (string): the initialism the name spells, folded.
+ */
+function initials(name: string): string {
+  return words(name)
+    .map((w) => [...w][0] ?? "")
+    .join("");
+}
+
+/**
+ * Report whether a name begins with an acronym's letters and then carries more words, as U.S. Steel does for US.
+ *
+ * @param name (string): the entity name.
+ * @param initial (string): the folded acronym.
+ * @return (boolean): true when the name's leading words spell the acronym and other words follow, corporate suffixes aside.
+ */
+function embeds(name: string, initial: string): boolean {
+  const core = words(name).filter((w) => !ids.ENTITY_SUFFIXES.has(w));
+  let spelled = "";
+  for (const [i, word] of core.entries()) {
+    spelled += word;
+    if (!initial.startsWith(spelled)) return false;
+    if (spelled === initial) return i < core.length - 1;
+  }
+  return false;
+}
+
+/**
+ * Report whether a shared alias says too little to tie two differently named entities together: a corporate suffix or number, an uppercase acronym of at most four letters that no name spells, that both names spell out as their own initials, or that a longer name carries inside it, or a word or words that only part of a name holds when the names conflict. Honorifics such as Mr. and Dr. count for nothing in any of these.
+ *
+ * @param raw (string): the alias as written.
+ * @param names ([string, string]): the two entities' names.
+ * @return (boolean): true when the alias is generic.
+ */
+function genericAlias(raw: string, names: readonly [string, string]): boolean {
+  const parts = words(raw);
+  const core = parts.filter((w) => !HONORIFICS.has(w));
+  if (core.every((w) => ids.ENTITY_SUFFIXES.has(w) || ALL_DIGITS.test(w))) return true;
+  const initial = parts.join("");
+  if (raw !== raw.toLowerCase() && raw === raw.toUpperCase() && cpLen(initial) <= ACRONYM_MAX) {
+    const spelled = names.map((n) => initials(n) === initial || words(n).join("") === initial);
+    const expanded = names.map((n) => initials(n) === initial && words(n).join("") !== initial);
+    return !spelled.some(Boolean) || expanded.every(Boolean) || names.some((n) => embeds(n, initial));
+  }
+  const mine = new Set(core);
+  const part = names.some((n) => {
+    const theirs = new Set(words(n).filter((w) => !HONORIFICS.has(w)));
+    return mine.size < theirs.size && [...mine].every((w) => theirs.has(w));
+  });
+  return part && distinctNames(names[0], names[1]);
+}
+
+/**
+ * Report whether the surface forms two entities share are enough to merge them. A shared name always is. When only aliases are shared and the names differ, one alias must be specific to both.
+ *
+ * @param candidate (ParsedEntityInput): the candidate entity.
+ * @param ent (Entity): the existing entity.
+ * @return (boolean): true when the shared forms tie the entities together.
+ */
+function aliasBinds(candidate: ParsedEntityInput, ent: Entity): boolean {
+  const theirs = formsOf(ent.name, mergeableAliases(ent.aliases));
+  const shared = new Set(
+    [...formsOf(candidate.name, mergeableAliases(candidate.aliases))].filter((f) => theirs.has(f)),
+  );
+  if (shared.size === 0) return false;
+  const named = formsOf(candidate.name, [ent.name]);
+  if ([...shared].some((f) => named.has(f))) return true;
+  const names: [string, string] = [candidate.name, ent.name];
+  return [...mergeableAliases(candidate.aliases), ...mergeableAliases(ent.aliases)].some(
+    (raw) => shared.has(fold(pySplit(raw).join(" "))) && !genericAlias(raw, names),
+  );
 }
 
 const FORMS_CACHE_LIMIT = 1 << 16;
@@ -357,7 +475,7 @@ function formsOf(name: string, aliases: readonly string[], collapse = true): Rea
 const overlaps = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => [...a].some((f) => b.has(f));
 
 /**
- * The keys an entity is indexed under for the default resolver: its folded name and aliases, and its external ids. Two entities share a key exactly when the default resolver's alias or external id signal can fire between them.
+ * The keys an entity is indexed under for the default resolver: its folded name, mergeable aliases, and external ids. Two entities share a key exactly when the default resolver's alias or external id signal can fire between them.
  *
  * @param name (string): the name.
  * @param aliases (readonly string[]): the aliases.
@@ -365,8 +483,34 @@ const overlaps = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => [.
  * @return (Set<string>): the keys.
  */
 export function matchKeys(name: string, aliases: readonly string[], externalIds: Record<string, string>): Set<string> {
-  const forms = [...new Set([...formsOf(name, aliases), ...formsOf(name, aliases, false)])].map((f) => `form:${f}`);
+  const mergeable = mergeableAliases(aliases);
+  const forms = [...new Set([...formsOf(name, mergeable), ...formsOf(name, mergeable, false)])].map((f) => `form:${f}`);
   return new Set([...forms, ...Object.entries(externalIds).map(([k, v]) => `xid:${dumps([k, v])}`)]);
+}
+
+/**
+ * The keys a store indexes an entity under: its match keys, all folded forms, and its accent-free forms and id name for lookups.
+ *
+ * @param eid (string): the entity id.
+ * @param name (string): the name.
+ * @param aliases (readonly string[]): the aliases.
+ * @param externalIds (Record<string, string>): the external ids.
+ * @return (Set<string>): the keys.
+ */
+export function lookupKeys(
+  eid: string,
+  name: string,
+  aliases: readonly string[],
+  externalIds: Record<string, string>,
+): Set<string> {
+  const at = eid.indexOf(":");
+  const allForms = [...new Set([...formsOf(name, aliases), ...formsOf(name, aliases, false)])];
+  const forms = [...allForms, at < 0 ? "" : eid.slice(at + 1)];
+  return new Set([
+    ...matchKeys(name, aliases, externalIds),
+    ...allForms.map((f) => `form:${f}`),
+    ...forms.map((f) => `plain:${plain(f)}`),
+  ]);
 }
 
 const noMatch = (): ResolutionDecision => ({ target_id: null, confidence: 0, reason: "no_match" });
@@ -437,8 +581,7 @@ export class DefaultResolver implements EntityResolver {
   private scorer(candidate: ParsedEntityInput): (ent: Entity) => [number, string] | null {
     const ctype = ops.cleanText(candidate.type);
     const ckey = ops.entityTypeKey(ctype);
-    const forms = formsOf(candidate.name, candidate.aliases);
-    const names = [candidate.name, ...candidate.aliases];
+    const names = [candidate.name, ...mergeableAliases(candidate.aliases)];
     let derived: string | undefined;
     const cid = (): string => {
       derived ??= candidateId(candidate);
@@ -454,14 +597,14 @@ export class DefaultResolver implements EntityResolver {
       )
         return null;
       if (ckey === FALLBACK_KEY && ekey !== ckey) {
-        return overlaps(forms, formsOf(ent.name, ent.aliases)) ? [ALIAS_CONFIDENCE, "alias"] : null;
+        return aliasBinds(candidate, ent) ? [ALIAS_CONFIDENCE, "alias"] : null;
       }
       if (Object.entries(ent.external_ids).some(([key, value]) => candidate.external_ids[key] === value)) {
         return [1, "external_id"];
       }
-      if (overlaps(forms, formsOf(ent.name, ent.aliases))) return [ALIAS_CONFIDENCE, "alias"];
+      if (aliasBinds(candidate, ent)) return [ALIAS_CONFIDENCE, "alias"];
       if (this.fuzzy && ekey === ckey) {
-        const similarity = this.similarity(names, [ent.name, ...ent.aliases]);
+        const similarity = this.similarity(names, [ent.name, ...mergeableAliases(ent.aliases)]);
         if (similarity >= this.threshold) return [similarity, "similarity"];
       }
       return null;
@@ -473,16 +616,19 @@ export class DefaultResolver implements EntityResolver {
    *
    * @param names (readonly string[]): the candidate's name and aliases.
    * @param others (readonly string[]): the existing entity's name and aliases.
-   * @return (number): the highest similarity of a pair that may merge, 0 when none may.
+   * @return (number): the highest similarity of a pair that may merge, 0 when none may. Forms that fold alike belong to the alias signal and never score here.
    */
   private similarity(names: readonly string[], others: readonly string[]): number {
     const theirs = others.map((b) => [b, surfaceOf(b)] as const);
+    const pair = [names[0]!, others[0]!] as const;
     let best = 0;
-    for (const a of names) {
+    for (const [i, a] of names.entries()) {
       const mine = surfaceOf(a);
-      for (const [b, form] of theirs) {
+      for (const [j, [b, form]] of theirs.entries()) {
         const sim = scored(mine, form, this.threshold);
-        if (sim > best && sim >= this.threshold && !distinctNames(a, b, this.threshold)) best = sim;
+        if (sim <= best || sim < this.threshold || mine.folded === form.folded) continue;
+        if ((i && genericAlias(a, pair)) || (j && genericAlias(b, pair))) continue;
+        if (!distinctNames(a, b, this.threshold)) best = sim;
       }
     }
     return best;
@@ -543,22 +689,41 @@ function question(candidate: ParsedEntityInput, ent: Entity): string {
 }
 
 /**
- * Score one entity as a match for a looked up name, by the default resolver's alias and similarity signals.
+ * Score one entity as a match for a looked up name, by the default resolver's id, alias and similarity signals.
  *
  * @param name (string): the cleaned name looked up.
  * @param form (string): its folded form.
+ * @param bare (string): its folded form without accents.
  * @param ent (Entity): the stored entity.
  * @param fuzzy (boolean): also score similar names, as a fuzzy merge would.
  * @return (EntityMatch | null): the match, or null when nothing does.
  */
-function lookupMatch(name: string, form: string, ent: Entity, fuzzy: boolean): EntityMatch | null {
-  if (folded(ent.name) === form) return { entity: ent, score: 1, matched: "name" };
-  if (formsOf(ent.name, ent.aliases, false).has(form)) return { entity: ent, score: 1, matched: "alias" };
+function lookupMatch(name: string, form: string, bare: string, ent: Entity, fuzzy: boolean): EntityMatch | null {
+  const forms = formsOf(ent.name, ent.aliases, false);
+  const eid = ids.entityId(ent.type, name);
+  if (folded(ent.name) === form || eid === ent.id) return { entity: ent, score: 1, matched: "name" };
+  if (forms.has(form)) return { entity: ent, score: 1, matched: "alias" };
+  if (plain(ent.name) === bare || plain(eid) === plain(ent.id)) {
+    return { entity: ent, score: ALIAS_CONFIDENCE, matched: "name" };
+  }
+  if ([...forms].some((f) => plain(f) === bare)) return { entity: ent, score: ALIAS_CONFIDENCE, matched: "alias" };
   if (fuzzy && !distinctNames(name, ent.name)) {
     const score = nameSimilarity(name, ent.name);
     if (score >= DEFAULT_THRESHOLD) return { entity: ent, score, matched: "similarity" };
   }
   return null;
+}
+
+/**
+ * The index keys a name lookup reads: the folded and accent-free name, and the id names it derives.
+ *
+ * @param name (string): the cleaned name looked up.
+ * @param type (string | null): the schema type it derives ids under, or null for the plain and organisation rules.
+ * @return (string[]): the keys.
+ */
+function lookupIndex(name: string, type: string | null): string[] {
+  const slugs = (type === null ? ["", "company"] : [type]).map((t) => ids.canonicalName(t, name));
+  return [...new Set([`form:${fold(name)}`, ...[name, ...slugs].map((s) => `plain:${plain(s)}`)])].sort(comparePy);
 }
 
 /**
@@ -584,9 +749,13 @@ export async function findEntities(
 ): Promise<EntityMatch[]> {
   const external = args.external_id ?? null;
   const form = name === null ? "" : fold(name);
-  const index = external === null ? `form:${form}` : `xid:${dumps(external)}`;
+  const bare = name === null ? "" : plain(name);
+  const index =
+    external === null
+      ? lookupIndex(name!, args.type === null ? null : (args.canonical?.(args.type) ?? args.type))
+      : [`xid:${dumps(external)}`];
   const score = (ent: Entity): EntityMatch | null => {
-    if (external === null) return lookupMatch(name!, form, ent, args.fuzzy);
+    if (external === null) return lookupMatch(name!, form, bare, ent, args.fuzzy);
     const [system, value] = external;
     return Object.hasOwn(ent.external_ids, system) && ent.external_ids[system] === value
       ? { entity: ent, score: 1, matched: "external_id" }
@@ -596,7 +765,7 @@ export async function findEntities(
   const wanted = args.type === null ? null : key(args.type);
   async function* candidates(): AsyncGenerator<Props[]> {
     if (runner.entitiesMatching && !args.fuzzy) {
-      yield await runner.entitiesMatching(ns, [index]);
+      yield await runner.entitiesMatching(ns, index);
       return;
     }
     yield* ops.scanNodes(runner, ns, L_ENTITY);
@@ -645,7 +814,7 @@ function root(parent: Map<string, string>, eid: string): string {
  */
 function* similarLater(bucket: Entity[], floor: number): Generator<Set<number>> {
   const forms = bucket.map((ent) =>
-    [ent.name, ...ent.aliases].map((name) => {
+    [ent.name, ...mergeableAliases(ent.aliases)].map((name) => {
       const [digits, , suffixes] = distinguishers(name);
       return [JSON.stringify([digits, suffixes]), surfaceOf(name)] as const;
     }),
@@ -1088,6 +1257,7 @@ const dumpDecision = (d: ParsedDecisionTraceInput): JsonObject => ({
  */
 function viewOf(ent: ParsedEntityInput, eid: string, etype: string, ename: string, at: Date): Entity {
   return {
+    outcome: null,
     id: eid,
     type: etype,
     name: ename,
@@ -1511,14 +1681,17 @@ export async function planResolution(
   const fallbackForms = new Set(
     keyed
       .filter((k) => key(k.etype) === FALLBACK_KEY && !k.ent.id)
-      .flatMap((k) => [...formsOf(k.ent.name, k.ent.aliases)]),
+      .flatMap((k) => [...formsOf(k.ent.name, mergeableAliases(k.ent.aliases))]),
   );
   const named = new Set(keyed.map((k) => k.eid));
   const keep = (props: Props): boolean =>
     named.has(props.id as string) ||
     (!props.placeholder &&
       (wanted.has(key(props.type as string)) ||
-        overlaps(formsOf(props.name as string, (props.aliases as string[] | null) ?? []), fallbackForms)));
+        overlaps(
+          formsOf(props.name as string, mergeableAliases((props.aliases as string[] | null) ?? [])),
+          fallbackForms,
+        )));
   async function* candidates(): AsyncGenerator<Props[]> {
     if (
       runner.entitiesMatching &&
@@ -2387,6 +2560,8 @@ export async function mergeEntities(
     merges,
     tiers: {},
     source_diff: null,
+    status: "unchanged",
+    outcomes: noOutcomes(),
   };
 }
 
@@ -2719,13 +2894,13 @@ function explained(
  * @param ns (string): the namespace.
  * @param rec (MergeRecord): the merge being reverted.
  * @param rw (MergeRewrite): one of its rewrites onto the existing relation.
- * @return (Promise<void>): nothing.
+ * @return (Promise<EdgeRow | null>): the newest edge row the undo removed, or null when it left the relation as it is.
  */
-async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<void> {
+async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: MergeRewrite): Promise<EdgeRow | null> {
   const edges = await ops.relationEdges(runner, ns, rw.id);
   const wrote = edges.map((e) => fromIso(e.props.created_at as string)!.getTime() === rec.created_at.getTime());
   const first = Math.max(0, wrote.indexOf(true));
-  if (first === 0 || !wrote.slice(first).every(Boolean)) return;
+  if (first === 0 || !wrote.slice(first).every(Boolean)) return null;
   const before = ops.relationOf(edges[first - 1]!);
   const newest = ops.relationOf(edges[edges.length - 1]!);
   const rows = await ops.scan(ops.nodeListing(runner, ns, L_MERGE, { equals: { created_at: toIso(rec.created_at) } }));
@@ -2735,7 +2910,7 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
     .filter((r) => r.kind === rw.kind && r.id === rw.id && r.existed && !r.dropped)
     .map((r) => parseOrThrow(RelationInput, r.rewritten, "relation"));
   if (before.certifications.length > 0 || newest.certifications.length > 0 || !explained(before, stated, newest)) {
-    return;
+    return null;
   }
   const kept: EdgeWrite[] = edges.slice(0, first - 1).map((e) => [e.type, e.from_id, e.to_id, e.props]);
   const last = edges[first - 1]!;
@@ -2745,19 +2920,20 @@ async function undoRevision(runner: Runner, ns: string, rec: MergeRecord, rw: Me
   kept.push([last.type, last.from_id, last.to_id, { ...last.props, ...ending }]);
   await runner.deleteEdges(ns, rw.id);
   await runner.createEdges(ns, L_ENTITY, L_ENTITY, kept);
+  return edges[edges.length - 1]!;
 }
 
 /**
- * The source version and time that withdrew the last of a relation's evidence, when every record was replaced.
+ * The source version that withdrew the last of a relation's evidence, when every record was replaced.
  *
  * Evidence recorded by hand has no stored version and always counts, as in ops.replaceSource.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rows (Props[]): the stored evidence nodes of a relation.
- * @return ([string, Date] | undefined): the replacing version and when it replaced, or undefined when any record stands.
+ * @return ([string, Date, string] | undefined): the replacing version, when it replaced, and when the last replacement was stored, or undefined when any record stands.
  */
-async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[string, Date] | undefined> {
+async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[string, Date, string] | undefined> {
   const stored = await ops.nodesById(
     runner,
     ns,
@@ -2767,7 +2943,28 @@ async function withdrawal(runner: Runner, ns: string, rows: Props[]): Promise<[s
   const marks = rows.map((r) => stored.get(r.source_version as string));
   if (!marks.length || !marks.every((m) => m?.replaced_by)) return undefined;
   const last = marks.reduce((a, b) => (String(b!.replaced_at) > String(a!.replaced_at) ? b : a))!;
-  return [last.replaced_by as string, fromIso(last.replaced_at as string)!];
+  const storedAt = marks.map((m) => {
+    const history = loads<Array<{ known_at?: string | null }>>(m!.replacements_json, []);
+    return history.at(-1)?.known_at || (m!.replaced_at as string);
+  });
+  return [last.replaced_by as string, fromIso(last.replaced_at as string)!, storedAt.sort().at(-1)!];
+}
+
+/**
+ * The last time a relation is known to have been current on its own around a merge.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rid (string): the relation id.
+ * @param at (string): when a merge was stored.
+ * @return (string | undefined): when its current version was stored if that is after the merge, else at, or undefined when the relation was retired or not stored just before the merge.
+ */
+async function stoodAt(runner: Runner, ns: string, rid: string, at: string): Promise<string | undefined> {
+  const versions = await ops.listRelationVersions(runner, ns, rid, true);
+  const newest = versions[0] === undefined ? at : toIso(versions[0].created_at)!;
+  if (versions[0]?.is_current && newest > at) return newest;
+  const before = versions.find((v) => toIso(v.created_at)! < at);
+  return before === undefined || before.invalidated_at != null ? undefined : at;
 }
 
 /**
@@ -2893,7 +3090,7 @@ function laterMerges(rec: MergeRecord, live: Props[], entries: Map<string, Props
  *
  * The record is replayed exactly: the absorbed entity gets back the created_at of the merge and the evidence the merge wrote on the survivor, which restores its source_count and leaves the survivor the evidence it had without the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a relation the merge created on the survivor is removed with all its
  * versions, and its original is written back as the current relation of the absorbed entity, or retired again when a
- * replaced source retired its last version, so an unmerge never reasserts a withdrawn fact; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
+ * replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one stated by hand after its source withdrew it stays current; one a contradiction retired comes back current, since the conflict came from the merged identity. Each evidence row records the merges whose
  * rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor relation that a
  * direct statement or another live merge still backs stays, with its other evidence, its recounted source_count, and
  * its decision steps. A relation that existed before the merge goes back to the revision it had when only the merge wrote after it, and a survivor relation or preference a removed one retired is current again. An object an earlier rewrite of this merge created is this merge's to undo even where a repeat
@@ -3003,7 +3200,10 @@ export async function unmerge(
   const moved: Moved = [];
   const handed = new Set<string>();
   const gone: EdgeRow[] = [];
+  const undone: EdgeRow[] = [];
   const superseded: Array<[Relation, Relation]> = [];
+  const mergedAt = toIso(rec.created_at)!;
+  const stood = new Map<string, string>();
   let relations: Relation[] = [];
   for (const rw of rec.rewrites.filter((r) => r.kind === "relation")) {
     const original = parseOrThrow(RelationInput, rw.original, "relation");
@@ -3057,7 +3257,8 @@ export async function unmerge(
     });
     if (keep) {
       if (rw.existed && !rec.source_ids.some((id) => split.sources.has(id)) && !backedElsewhere(rw, rec, siblings)) {
-        await undoRevision(runner, ns, rec, rw);
+        const edge = await undoRevision(runner, ns, rec, rw);
+        if (edge) undone.push(edge);
       }
       await leaveEvidence(runner, ns, rw.id, split);
     } else if (latest !== undefined && !reused) {
@@ -3074,6 +3275,8 @@ export async function unmerge(
       [rel] = await ops.retireRelations(runner, ns, [[edge!, latest.invalidated_by!, latest.invalidated_at!]], at);
     }
     if (withdrawn) superseded.push([rel!, latest]);
+    const rewrote = latest?.is_current && !keep ? toIso(latest.created_at)! : mergedAt;
+    stood.set(rel!.id, [rewrote, stood.get(rel!.id) ?? mergedAt].sort().at(-1)!);
     restored.set(rw.id, rel!.id);
     origRestored.set(ridOf(original), rel!.id);
     relations.push(rel!);
@@ -3096,7 +3299,10 @@ export async function unmerge(
     if (edge === null || (edge.props.certified_at ?? null) !== null) continue;
     const cut = await withdrawal(runner, ns, await ops.nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rid]));
     if (cut === undefined) continue;
-    const [ended] = await ops.retireRelations(runner, ns, [[edge, ...cut]], at);
+    const [by, endedAt, storedAt] = cut;
+    const since = stood.get(rid) ?? (await stoodAt(runner, ns, rid, mergedAt));
+    if (since !== undefined && storedAt < since) continue;
+    const [ended] = await ops.retireRelations(runner, ns, [[edge, by, endedAt]], at);
     relations = relations.map((r) => (r.id === rid ? ended! : r));
   }
 
@@ -3229,7 +3435,10 @@ export async function unmerge(
   const left = moved.filter(([rw]) => rw.kind !== "relation" && !rw.existed);
   const back = left.filter(([rw]) => !handed.has(JSON.stringify([rw.kind, rw.id])));
   await moveEvidence(runner, ns, new Map(back.map(([rw, to]) => [rw.id, to.id])));
-  await ops.resettleEndpoints(runner, ns, gone, caps, at, true);
+  const judged = await ops.retiredBy(runner, ns, gone, new Set(gone.map((edge) => edge.props.id as string)));
+  const undid = await ops.retiredBy(runner, ns, undone, new Set(undone.map((edge) => edge.props.id as string)));
+  judged.push(...undid.filter((edge) => edge.props.invalidated_known_at === toIso(rec.created_at)));
+  await ops.resettleEndpoints(runner, ns, gone, caps, at, true, null, new Set(), false, judged);
   if (moved.length) await forwardSiblings(runner, ns, rec.id, moved, deleted, handed, liveMerges, liveEntries);
   const survivor = (await exists(rec.survivor_id))
     ? await ops.updateEntity(
@@ -3248,5 +3457,7 @@ export async function unmerge(
     const [latest] = await ops.listRelationVersions(runner, ns, rid, true);
     if (latest !== undefined) restoredRelations.push(latest);
   }
+  if (held === null) entity!.outcome = "created";
+  ops.stampOutcomes([entity, survivor, ...restoredRelations, ...preferences, ...decisions], at);
   return { merge: reverted, entity: entity!, survivor, relations: restoredRelations, preferences, decisions };
 }

@@ -114,7 +114,8 @@ def test_default_resolver_decisions():
     ]
     assert decide(EntityInput(type="Person", name="Sam"), people).target_id == "person:a"
     assert decide(EntityInput(type="Person", name="Janie", aliases=["Jane"]), people).target_id == "person:jane"
-    assert decide(EntityInput(type="Person", name="Jay", aliases=["jd"]), people).target_id == "person:jd"
+    assert decide(EntityInput(type="Person", name="Jay", aliases=["Jd"]), people).target_id == "person:jd"
+    assert decide(EntityInput(type="Person", name="Jay", aliases=["jd"]), people).target_id is None
 
     stored = [_entity("person:jonathan-smith", "Person", "Jonathan Smith")]
     candidate = EntityInput(type="Person", name="Jonathon Smith")
@@ -809,7 +810,7 @@ def test_hydradb_key_index_finds_alias_and_external_id_matches_and_drops_stale_k
     robert = entity_id("Person", "Robert Smith")
     keys = "MATCH (k:_SgEntityKey) WHERE k.eid IN $iids RETURN count(*) AS n"
     own = {"iids": [_sk(ns, robert)]}
-    assert run(new_graph(namespace=ns).run_cypher(keys, own)).rows == [{"n": 2}]
+    assert run(new_graph(namespace=ns).run_cypher(keys, own)).rows == [{"n": 5}]
 
     g = new_graph(namespace=ns, resolver="default")
     facts = {
@@ -823,7 +824,8 @@ def test_hydradb_key_index_finds_alias_and_external_id_matches_and_drops_stale_k
 
     run(g.entities.update(robert, remove_aliases=run(g.entities.get(robert)).aliases))
     assert run(g.insert.facts({"entities": [{"type": "Person", "name": "Bob Smith"}]})).merges == []
-    assert run(g.run_cypher(keys, own)).rows == [{"n": 1}]
+    assert [m.entity.id for m in run(g.entities.find("Bob Smith"))] == ["person:bob-smith"]
+    assert run(g.run_cypher(keys, own)).rows == [{"n": 3}]
 
     run(g.entities.delete(robert))
     assert run(g.run_cypher(keys, own)).rows == [{"n": 0}]
@@ -840,7 +842,7 @@ def test_kuzu_key_table_finds_alias_and_external_id_matches_and_drops_stale_keys
     robert = entity_id("Person", "Robert Smith")
     keys = "MATCH (k:K) WHERE k.ns = $ns AND k.eid = $eid RETURN count(*) AS n"
     own = {"ns": ns, "eid": robert}
-    assert run(new_graph(namespace=ns).run_cypher(keys, own)).rows == [{"n": 2}]
+    assert run(new_graph(namespace=ns).run_cypher(keys, own)).rows == [{"n": 5}]
 
     g = new_graph(namespace=ns, resolver="default")
     facts = {
@@ -854,7 +856,8 @@ def test_kuzu_key_table_finds_alias_and_external_id_matches_and_drops_stale_keys
 
     run(g.entities.update(robert, remove_aliases=run(g.entities.get(robert)).aliases))
     assert run(g.insert.facts({"entities": [{"type": "Person", "name": "Bob Smith"}]})).merges == []
-    assert run(g.run_cypher(keys, own)).rows == [{"n": 1}]
+    assert [m.entity.id for m in run(g.entities.find("Bob Smith"))] == ["person:bob-smith"]
+    assert run(g.run_cypher(keys, own)).rows == [{"n": 3}]
 
     run(g.entities.delete(robert))
     assert run(g.run_cypher(keys, own)).rows == [{"n": 0}]
@@ -1873,6 +1876,49 @@ def test_unmerge_retires_a_survivor_relation_only_the_merge_kept_current():
     assert merged == plain
 
 
+def test_1603_unmerge_keeps_a_relation_stated_by_hand_after_its_source_withdrew_it():
+    globex, initech, partner = (
+        ("person:ann", "company:globex"),
+        ("person:ann", "company:initech"),
+        ("company:globex", "company:initech"),
+    )
+    cases = (
+        ("note:initech note: hand:initech merge", {initech}),
+        ("note:globex note: hand:globex other:initech merge", {globex, initech}),
+        ("note:partner note: hand:partner merge", {partner}),
+        ("note:initech merge note: hand:globex", {initech}),
+        ("note:initech merge note:", set()),
+        ("other:globex note:initech merge note:", {globex}),
+        ("note:globex note: other:initech merge", {initech}),
+        ("note:globex other:initech merge note: other: hand:globex", {globex}),
+        ("note:partner@2020 merge note:@2021", set()),
+    )
+    ends = {"globex": globex, "initech": initech, "partner": partner}
+    names = [{"type": "Person", "name": "Ann"}, *({"type": "Company", "name": n} for n in ("Globex", "Initech"))]
+    seen = {}
+    for steps, _ in cases:
+        g = fresh_graph("res")
+        run(g.insert.facts({"entities": names}))
+        for step in steps.split():
+            source, _, rest = step.partition(":")
+            fact, _, year = rest.partition("@")
+            if source == "merge":
+                [merge] = run(g.entities.merge("company:globex", "company:initech")).merges
+                continue
+            facts = {"relations": []}
+            if fact:
+                start, end = ends[fact]
+                facts["relations"] = [{"from_entity": start, "type": "TIED_TO", "to_entity": end}]
+            if source == "hand":
+                run(g.insert.facts(facts))
+            else:
+                when = utc(int(year)) if year else None
+                run(g.insert.text(f"{step} text", source_id=source, facts=facts, event_time=when, replace_source=True))
+        run(g.entities.unmerge(merge.id))
+        seen[steps] = {(r.from_entity, r.to_entity) for r in run(g.relations.list()).items}
+    assert seen == dict(cases)
+
+
 def test_unmerge_restores_a_relation_that_existed_unless_it_was_certified():
     seen = {}
     for certified in (False, True):
@@ -2006,3 +2052,81 @@ def test_inputs_that_resolve_to_one_relation_or_preference_replay_without_new_re
         assert [p.id for p in res.preferences] == [pid]
         assert [(v.revision, v.properties) for v in run(g.relations.versions(rid))] == [(1, {"w": 2})]
         assert [(v.revision, v.strength) for v in run(g.preferences.versions(pid))] == [(1, 0.2)]
+
+
+def test_generic_aliases_do_not_merge_in_default_or_fuzzy_resolver():
+    alameda = _entity(
+        "organization:alameda-research",
+        "Organization",
+        "Alameda Research",
+        aliases=[
+            "Alameda",
+            "the company",
+            "company",
+            "A Startup",
+            "An Org",
+            "This Firm",
+            "That Case",
+            "These",
+            "Those",
+            "თბილისი labs",
+        ],
+    )
+    for alias in (
+        "the company",
+        "The Company",
+        "THE COMPANY",
+        "a startup",
+        "A Startup",
+        "an org",
+        "this firm",
+        "that case",
+        "these",
+        "those",
+        "company",
+        "თბილისი labs",
+    ):
+        for fuzzy in (False, True):
+            res = DefaultResolver(fuzzy=fuzzy).decide(
+                EntityInput(type="Organization", name="Uber Technologies", aliases=[alias]),
+                [alameda],
+            )
+            assert res.target_id is None, (alias, fuzzy)
+
+    assert (
+        DefaultResolver()
+        .decide(EntityInput(type="Organization", name="Other", aliases=["Alameda"]), [alameda])
+        .target_id
+        == alameda.id
+    )
+    assert DefaultResolver().decide(EntityInput(type="Organization", name="alameda"), [alameda]).target_id == alameda.id
+    cased = [
+        _entity("person:t", "Person", "Target", aliases=["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"])
+    ]
+    for alias in ("Theseus", "北京", "თბილისი", "ª", "ʰ", "თბილისი Labs"):
+        assert (
+            DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=[alias]), cased).target_id
+            == "person:t"
+        )
+    assert DefaultResolver().decide(EntityInput(type="Person", name="Other", aliases=["42"]), cased).target_id is None
+
+
+def test_generic_alias_kept_for_display_and_lookup_without_merging():
+    g = fresh_graph("res", resolver="default")
+    alameda_id = entity_id("Organization", "Alameda Research")
+    uber_id = entity_id("Organization", "Uber Technologies")
+    boeing_id = entity_id("Organization", "Boeing")
+    for source, ent in (
+        ("a1", {"type": "Organization", "name": "Alameda Research", "aliases": ["Alameda", "the company"]}),
+        ("a2", {"type": "Organization", "name": "Uber Technologies", "aliases": ["Uber", "the company"]}),
+        ("a3", {"type": "Organization", "name": "Boeing", "aliases": ["the company"]}),
+    ):
+        res = run(g.insert.facts({"entities": [ent]}, source_id=source))
+        assert res.merges == []
+        assert res.warnings == []
+    assert _ids(g) == sorted([alameda_id, uber_id, boeing_id])
+    assert "the company" in run(g.entities.get(alameda_id)).aliases
+    assert "the company" in run(g.entities.get(uber_id)).aliases
+    assert "the company" in run(g.entities.get(boeing_id)).aliases
+    found = sorted(m.entity.id for m in run(g.entities.find("the company")))
+    assert found == sorted([alameda_id, uber_id, boeing_id])

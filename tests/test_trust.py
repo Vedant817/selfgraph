@@ -33,7 +33,7 @@ from selfgraph import (
 )
 from selfgraph._export import obsidian_vault
 from selfgraph.retrieval import HUB_DEGREE, _ppr_rank, answerability
-from selfgraph.runtime import checked_cypher, cypher_names
+from selfgraph.runtime import checked_cypher, cypher_etypes, cypher_names
 from selfgraph.stores.cypher import Neo4jStore
 
 T0 = utc(2026)
@@ -84,7 +84,7 @@ def _merged_graph(prefix):
     @return (tuple[SelfGraph, InsertResult]): the graph and the merging insert.
     """
     g = fresh_graph(prefix, extractor=LineExtractor())
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     return g, run(g.insert.text("ann WORKS_AT acmecorp", source_id="hr", event_time=utc(2024)))
 
 
@@ -284,6 +284,52 @@ def test_check_answerable_and_retrieve_agree_on_a_multi_word_synonym():
                 assert all(t.status == "type" and t.matches == [etype] for t in report.terms), question
         report = run(g.check_answerable(synonym, terms=[synonym.split()[0]]))
         assert report.verdict == "answerable" and report.terms[0].matches == [etype]
+
+
+def test_check_answerable_needs_every_word_of_a_multi_word_relation_synonym_in_order():
+    schema = {
+        "entities": [{"name": "Drug"}, {"name": "Disease"}, {"name": "Company"}, {"name": "Person"}],
+        "relations": [
+            {"type": "TREATS", "synonyms": ["used for"]},
+            {"type": "BOUGHT_BY", "synonyms": ["used by"]},
+            {"type": "LEADS", "synonyms": ["chief executive"]},
+        ],
+    }
+    g = fresh_graph("phrase", schema=schema)
+    run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"name": "Aspirin", "type": "Drug"},
+                    {"name": "Pain", "type": "Disease"},
+                    {"name": "Bayer", "type": "Company"},
+                    {"name": "Bill", "type": "Person"},
+                ],
+                "relations": [
+                    {"type": "TREATS", "from_entity": "drug:aspirin", "to_entity": "disease:pain"},
+                    {"type": "BOUGHT_BY", "from_entity": "drug:aspirin", "to_entity": "company:bayer"},
+                    {"type": "LEADS", "from_entity": "person:bill", "to_entity": "company:bayer"},
+                ],
+            }
+        )
+    )
+    cases = [
+        ("what is aspirin used for", None, ["TREATS"]),
+        ("who is aspirin used by", None, ["BOUGHT_BY"]),
+        ("who is the chief executive of Bayer", None, ["LEADS"]),
+        ("who are the chief executives of Bayer", None, ["LEADS"]),
+        ("who is the executive of Bayer", None, []),
+        ("who is the executive chief of Bayer", None, []),
+        ("what is aspirin used for", ["used"], ["TREATS"]),
+        ("aspirin", ["used for"], ["TREATS"]),
+        ("aspirin", ["used"], []),
+    ]
+    for question, terms, relations in cases:
+        report = run(g.check_answerable(question, terms=terms))
+        assert [t.matches for t in report.terms if t.status == "relation"] == ([relations] if relations else []), (
+            question,
+            terms,
+        )
 
 
 def test_certified_relations_survive_supersede_and_lead_retrieval():
@@ -579,6 +625,46 @@ def test_cypher_names_reads_labels_types_and_name_literals():
     assert cypher_names("MATCH (n {ns: $ns}) RETURN [x IN [1] | x]") == ([], [], [])
 
 
+def test_cypher_etypes_reads_the_strings_an_etype_filter_compares():
+    query = (
+        "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\", 'G]H'] "
+        "AND a.name = 'E' AND r.etype <> 'F' RETURN a"
+    )
+    assert cypher_etypes(query) == ["A", "B", "C", "D", "G]H"]
+    assert cypher_etypes("MATCH (a)-[r:R]->(b) WHERE r.etype IN $types RETURN a") == []
+
+
+def test_checked_cypher_explains_an_etype_filter_on_a_relation_the_namespace_never_stored():
+    edge = "R" if KUZU else "RELATES" if HYDRADB else None
+    if edge is None:
+        pytest.skip("the store keeps each relation type as its own edge type")
+    g = employment_graph("etype-notes")
+    run(g.insert.facts({"relations": [works_at("acme")]}))
+    note = f"relationship type 'WORKS_FOR' is not stored in namespace {g.namespace!r}; stored: WORKS_AT"
+    filters = (
+        "WHERE r.etype = 'WORKS_FOR'",
+        "WHERE r.etype IN ['WORKS_AT', 'WORKS_FOR']",
+        "WHERE r.etype IN ['WORKS_FOR'] AND r.etype = 'WORKS_FOR'",
+    )
+    for where in filters:
+        query = f"MATCH (p)-[r:{edge}]->(c) {where} AND p.id = 'none' RETURN p.id AS who"
+        text = " ".join(run(checked_cypher(g, query, None)).warnings)
+        assert text.count(note) == 1 and "filter on r.etype" not in text, text
+    mapped = f"MATCH (p)-[r:{edge} {{etype: 'WORKS_FOR'}}]->(c) RETURN p.id AS who"
+    assert run(checked_cypher(g, mapped, None)).warnings == [note]
+    both = "MATCH (p)-[r:WORKS_FOR]->(c) WHERE r.etype = 'WORKS_FOR' AND p.id = 'none' RETURN p"
+    try:
+        notes = run(checked_cypher(g, both, None)).warnings
+    except StoreError as exc:
+        notes = [str(exc)]
+    assert " ".join(notes).count("relationship type 'WORKS_FOR' is not stored") == 1
+    stored = f"MATCH (p)-[r:{edge}]->(c) WHERE r.etype = 'WORKS_AT' AND p.id = 'none' RETURN p.id AS who"
+    assert run(checked_cypher(g, stored, None)).warnings == []
+    for internal in ("= 'HAS_VERSION'", "IN ['PREFERS', 'HAS_CHUNK']"):
+        query = f"MATCH (p)-[r:{edge}]->(c) WHERE r.etype {internal} AND p.id = 'none' RETURN p.id AS who"
+        assert run(checked_cypher(g, query, None)).warnings == []
+
+
 def test_checked_cypher_explains_an_empty_or_failed_query():
     g = employment_graph("notes")
     run(g.insert.facts({"relations": [works_at("acme")]}))
@@ -610,13 +696,33 @@ def test_checked_cypher_points_a_typed_edge_at_the_store_relation_edge():
         edge: None,
     }
     for rtype, note in expected.items():
-        query = f"MATCH (p)-[r:{rtype}]->(c) WHERE r.etype = 'NONE' RETURN p.id AS who"
+        query = f"MATCH (p)-[r:{rtype}]->(c) WHERE p.id = 'none' RETURN p.id AS who"
         try:
             notes = run(checked_cypher(g, query, None)).warnings
         except StoreError as exc:
             notes = [str(exc)]
         text = " ".join(notes)
         assert (note in text) if note else "relationship type" not in text, text
+
+
+def test_checked_cypher_shows_how_to_match_an_entity_type_the_store_keeps_out_of_labels():
+    g = fresh_graph("type-notes")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, {"type": "Big Co", "name": "Acme"}]}))
+    kept_out = ["Person", "Big Co"] if KUZU else ["Big Co"] if HYDRADB else []
+    for etype in ("Person", "Big Co"):
+        try:
+            notes = run(checked_cypher(g, f"MATCH (n:`{etype}`) WHERE n.ns = 'none' RETURN count(*) AS c", None))
+            text = " ".join(notes.warnings)
+        except StoreError as exc:
+            text = str(exc)
+        prefix = f"label {etype!r} is an entity type, not a label in this store; match (n:"
+        if etype not in kept_out:
+            assert "is an entity type" not in text, text
+            continue
+        assert prefix in text, text
+        label, _, where = text.split(prefix, 1)[1].partition(") and filter on ")
+        query = f"MATCH (n:{label}) WHERE {where.split('; ')[0]} AND n.ns = $ns RETURN count(*) AS c"
+        assert run(g.run_cypher(query, {"ns": g.namespace})).rows == [{"c": 1}]
 
 
 def test_cli_surfaces(tmp_path, capsys):
@@ -878,7 +984,7 @@ def _before_apply(monkeypatch, g, write):
 
 def test_prune_lists_a_merge_made_after_its_plan(monkeypatch):
     g = fresh_graph("prune-race-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     made = []
 
     async def merge():
@@ -931,7 +1037,7 @@ def test_dedupe_reports_only_the_duplicates_it_folded(monkeypatch):
 
 def test_lint_keeps_a_merge_survivor_off_the_orphan_list():
     g = fresh_graph("lint-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     assert run(g.insert.facts({"entities": [{"type": "Thing", "name": "acmecorp"}]})).merges
     assert "orphan_entity" not in {i.code for i in run(g.readiness()).lint}
 
@@ -1123,3 +1229,45 @@ def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity()
         "answerable",
         [("smith", "entity"), ("live", "passage")],
     )
+
+
+def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for term, missing in (
+        ("$1.2 billion", []),
+        ("3.5%", []),
+        ("1,250 employees", []),
+        ("$2.1 billion", ["$2.1 billion"]),
+        ("5.3%", ["5.3%"]),
+        ("250,1 employees", ["250,1 employees"]),
+        ("$12 billion", ["$12 billion"]),
+    ):
+        assert run(g.check_answerable("x", terms=["Acme", term])).missing == missing, term
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("x", terms=["Windows 3.1"])).verdict == "answerable"
+    assert run(named.check_answerable("x", terms=["Windows 1.3"])).missing == ["Windows 1.3"]
+
+
+def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for question, number in (
+        ("Did Acme have 1,250 employees?", None),
+        ("Acme revenue rose 3.5%?", None),
+        ("Did Acme have 250,1 employees?", "250,1"),
+        ("Acme revenue rose 5.3%?", "5.3"),
+        ("Was Acme revenue $2.1 billion?", "2.1"),
+    ):
+        result = run(g.check_answerable(question))
+        if number is None:
+            assert result.verdict == "answerable", question
+        else:
+            assert result.verdict != "answerable" and number in result.missing, (question, result.missing)
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("What is Windows 3.1?")).verdict == "answerable"
+    assert "1.3" in run(named.check_answerable("What is Windows 1.3?")).missing

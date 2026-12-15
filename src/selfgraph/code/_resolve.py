@@ -7,15 +7,17 @@ import re
 from bisect import bisect_right
 from typing import Any
 
+from ..models import CodeNotice
 from ._languages import tables
-from ._model import Binding, Declaration, FileModel, ProjectModel, Request, ResolvedEdge
+from ._model import Binding, Declaration, FileModel, ModuleRef, ProjectModel, Request, ResolvedEdge
 
-__all__ = ["CONFIG_FILES", "clean_type", "resolve", "shape_type"]
+__all__ = ["CONFIG_FILES", "PLACES", "clean_type", "resolve", "shape_type"]
 
 CONFIG_FILES = ("tsconfig.json", "jsconfig.json", "package.json", "go.mod", "Cargo.toml")
 TYPE_KINDS = frozenset({"class", "struct", "interface", "enum", "type"})
 FUNC_KINDS = frozenset({"function", "method"})
 _DEPTH = 6
+PLACES = {"root": "", "lib": "lib", "src": "src"}
 _IDENT = re.compile(r"(?a)^[$@#]?[A-Za-z_][A-Za-z0-9_$]*$")
 _TYPE = re.compile(r"(?a)^\\?[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::|\\)[A-Za-z_$][A-Za-z0-9_$]*)*$")
 _WRAPPERS = re.compile(
@@ -414,6 +416,7 @@ class _File:
         spans = sorted({(0, len(source.text) + 1), *inner}, key=lambda s: (s[0], -s[1]))
         self.scopes = [_Scope(a, b) for a, b in spans]
         self.scope_starts = [s.start for s in self.scopes]
+        self.comprehensions = set(model.comprehensions)
         stack: list[_Scope] = []
         for scope in self.scopes:
             while stack and stack[-1].end < scope.end:
@@ -450,6 +453,8 @@ class _Resolver:
         self.by_path = {(f.root, f.path): f for f in self.files}
         self.cache: dict[Any, Any] = {}
         self.active: set[Any] = set()
+        self.starred: dict[Any, Any] = {}
+        self.cut = False
         self.deep = False
         self.packages: dict[tuple[str, str], dict[str, list[_Sym]]] = {}
         self.package_files: dict[tuple[str, str], list[_File]] = {}
@@ -547,14 +552,18 @@ class _Resolver:
             scope = self._scope_at(f, decl.span.start)
             while scope.parent is not None and scope.start >= decl.span.start and scope.end <= decl.span.end:
                 scope = scope.parent
-            scope.names.setdefault(sym.name, []).append(("sym", sym))
+            held = [*scope.names.get(sym.name, []), ("sym", sym)]
+            scope.names[sym.name] = sorted(held, key=lambda entry: entry[1].decl.stub)
             sym.home = scope
         for b in sorted(f.model.bindings, key=lambda b: b.kind == "write"):
             scope = self._scope_at(f, b.span.start)
             if b.kind == "write":
                 while scope.parent is not None and b.name not in scope.names:
                     scope = scope.parent
-            if b.kind in ("var", "loop", "enter", "write"):
+            elif b.kind == "walrus":
+                while scope.parent is not None and (scope.start, scope.end) in f.comprehensions:
+                    scope = scope.parent
+            if b.kind in ("var", "loop", "enter", "write", "walrus"):
                 scope.names.setdefault(b.name, []).append(("var", b))
             elif b.kind in ("using", "bound"):
                 scope.names.setdefault(b.name, []).append((b.kind, b))
@@ -845,6 +854,8 @@ class _Resolver:
             before = [b for b in held if ";" in text[b.span.end : offset]] if f.r.get("shadows") else []
             if held and not types:
                 return "var", (f, before[-1:] or held), "scope"
+            if any(kind == "import" for kind, _ in entries):
+                return None
             stars = [(f, star) for star in scope.stars]
             stars += self.globals.get((f.root, f.model.source.language), []) if scope.parent is None else []
             deferred += stars if declared else []
@@ -1028,7 +1039,7 @@ class _Resolver:
             self.active.discard(key)
             self.cache[key] = None
             return None
-        if not member and not b.name and f.m.get("local") == "first":
+        if not member and not b.name and b.kind != "star" and f.m.get("local") == "first":
             module = module.split(sep)[0]
         result = self._module(f, module)
         if member:
@@ -1045,7 +1056,8 @@ class _Resolver:
                 if not member and result is None and pkg:
                     result = self._module(f, pkg + sep + module)
         self.active.discard(key)
-        self.cache[key] = result
+        if not self.cut:
+            self.cache[key] = result
         return result
 
     def _qualified(self, f: _File, segs: list[str]) -> tuple[str, Any] | None:
@@ -1125,7 +1137,8 @@ class _Resolver:
         for m in files:
             if name == "default":
                 exported = [b.name for b in m.model.bindings if b.kind == "default"]
-                hit = self._top(m, exported[0], types) if exported else None
+                held = exported[0] if exported else name if name in m.top.names else None
+                hit = self._top(m, held, types) if held is not None else None
             else:
                 hit = self._top(m, name, types)
             if hit is not None and hit not in found:
@@ -1158,11 +1171,34 @@ class _Resolver:
                     hit = self._top_sym(m, b.name + sep + name)
                     if hit is not None:
                         return "sym", hit
+        return self._starred(m, name, types) if m.top.stars else None
+
+    def _starred(self, m: _File, name: str, types: bool) -> tuple[str, Any] | None:
+        """Look a name up through a file's star imports, reading each file once per search so a cycle of them ends.
+
+        @param m (_File): the file.
+        @param name (str): the name.
+        @param types (bool): whether the name is in a type position.
+        @return (tuple[str, Any] | None): the binding, or None.
+        """
+        key = (m.sid, name, types)
+        if key in self.starred:
+            done, hit = self.starred[key]
+            self.cut = self.cut or not done
+            return hit
+        outermost = not self.starred
+        self.starred[key] = (False, None)
+        found = None
         for star in m.top.stars:
             hit = self._member(self._import(m, star), name, types)
             if hit is not None and hit[0] != "mod":
-                return hit
-        return None
+                found = hit
+                break
+        self.starred[key] = (True, found)
+        if outermost:
+            self.starred.clear()
+            self.cut = False
+        return found
 
     def _files(self, f: _File, text: str, relative: bool) -> list[_File]:
         """The indexed files a module name or path stands for, through the language's module table.
@@ -1209,7 +1245,7 @@ class _Resolver:
                     parts = f.dir.split("/") if f.dir else []
                     bases.extend((f.root, "/".join(parts[:i])) for i in range(len(parts), -1, -1))
                 else:
-                    place = {"file": f.dir, "root": "", "lib": "lib"}.get(where)
+                    place = {"file": f.dir, **PLACES}.get(where)
                     bases.append((f.root, place if place is not None else self._anchor(f, where)))
             if "root" in search:
                 bases.extend((i, "") for i in range(len(self.roots)) if i != f.root)
@@ -1658,7 +1694,12 @@ class _Resolver:
                 continue
             held = current.fields.get(name)
             if held:
+                key = ("method", current.id, name)
+                if key in self.active:
+                    return None
+                self.active.add(key)
                 outcomes = [self._eval(f, b.span.start, b.value, 1) for f, b in held]
+                self.active.discard(key)
                 found = self._declared([b for _, b in held], outcomes) or self._agree(outcomes)
                 return found[1] if found is not None and found[0] == "sym" and found[1].kind in FUNC_KINDS else None
             pending.extend([*(base[0] for base in bases), *self._reopened(current)])
@@ -2352,6 +2393,29 @@ class _Resolver:
             f, offset, receiver, segs[-1], args, valued, hint
         )
 
+    def _unresolved(self, f: _File, ref: ModuleRef) -> None:
+        """Add a notice for an import that names a top-level runtime package of the index but no indexed file.
+
+        @param f (_File): the importing file.
+        @param ref (ModuleRef): the import, which resolved to no file.
+        @return (None): nothing.
+        """
+        head = ref.specifier.split(f.m.get("separator", "/"))[0]
+        if "packages" not in f.m or head in f.m.get("stdlib", []):
+            return
+        if ("packages",) not in self.cache:
+            dirs = {(o.root, o.dir) for o in self.files if posixpath.basename(o.path) in o.m.get("packages", [])[:1]}
+            self.cache[("packages",)] = {
+                posixpath.basename(d) for root, d in dirs if d and (root, posixpath.dirname(d)) not in dirs
+            }
+        if head in self.cache[("packages",)]:
+            line = ref.span.line
+            message = (
+                f"line {line} imports {ref.specifier}, which names the package {head} in the index but no indexed "
+                "file; calls through it are not linked"
+            )
+            f.model.notices.append(CodeNotice(path=f.sid, line=line, code="unresolved_import", message=message))
+
     def edges(self) -> list[ResolvedEdge]:
         """Resolve every import, base, call, route handler, and client call of the project.
 
@@ -2409,6 +2473,8 @@ class _Resolver:
                         ):
                             if target not in targets:
                                 targets.append(target)
+                if not targets:
+                    self._unresolved(f, ref)
                 rtype = "REEXPORTS" if ref.span.start in reexports else "IMPORTS"
                 for target in targets:
                     if target is not f:

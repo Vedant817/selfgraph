@@ -266,7 +266,7 @@ function suite(spec: StoreSpec): void {
     expect(diff.relations_added.map((r) => [r.id, r.revision])).toEqual([[first.id, 1]]);
     expect(diff.relations_revised.map((r) => [r.id, r.revision])).toEqual([[first.id, 2]]);
     expect(diff.entities_created.map((e) => e.id)).toEqual(["company:acme", "person:ann"]);
-    expect(diff.limitations).toEqual(["Entity edits are not visible."]);
+    expect(diff.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
     const boundary = await g.diff(first.created_at, second.created_at);
     expect(boundary.relations_added).toEqual([]);
     expect(boundary.relations_revised.map((r) => r.revision)).toEqual([2]);
@@ -385,10 +385,25 @@ function suite(spec: StoreSpec): void {
       const before = new Date();
       await g.entities.create("Ann", "Person");
       expect((await g.diff(before)).entities_created.map((e) => e.id)).toEqual(["person:ann"]);
-      expect((await g.search("Ann", { known_at: before })).hits).toEqual([]);
+      expect((await g.search("Ann", { known_at: before })).hits.map((h) => h.id)).toEqual(["person:ann"]);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("stamps real time in a graph opened after time was frozen in the future", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2090-01-01T00:00:00Z") });
+    try {
+      await open().entities.create("Ann", "Person");
+    } finally {
+      vi.useRealTimers();
+    }
+    const g = open();
+    await g.entities.create("Bob", "Person");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const known = new Date();
+    expect((await g.entities.get("person:bob"))?.created_at.getTime()).toBeLessThanOrEqual(known.getTime());
+    expect((await g.retrieve("Bob", { known_at: known })).seeds.map((s) => s.id)).toEqual(["person:bob"]);
   });
 
   it.each([499, 500, 501, 505, 1005])("pages every revision of one relation with %i revisions", async (count) => {
@@ -508,7 +523,62 @@ function suite(spec: StoreSpec): void {
     await g.insert.text("Ann works at Globex in Berlin.", { source_id: "note", replace_source: true });
     expect((await g.diff("1900-01-01", "2100-01-01")).relations_retired.length).toBeGreaterThan(1);
     await g.relations.delete(b.id);
-    expect((await g.diff("1900-01-01", "2100-01-01")).relations_added.some((r) => r.id === b.id)).toBe(false);
+    const deleted = await g.diff("1900-01-01", "2100-01-01");
+    expect(deleted.relations_added.some((r) => r.id === b.id)).toBe(true);
+    expect(deleted.relations_deleted.map((t) => t.id)).toEqual([b.id]);
+  });
+
+  it("keeps the history of a deleted relation", async () => {
+    const g = open();
+    for (const [name, type] of [
+      ["Ann", "Person"],
+      ["Bo", "Person"],
+      ["Acme", "Company"],
+    ]) {
+      await g.entities.create(name!, type!);
+    }
+    const start = await instant();
+    const knows = await g.relations.create("person:ann", "KNOWS", "person:bo");
+    await g.relations.update(knows.id, { set_properties: { since: "2019" } });
+    const works = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    const edited = await instant();
+    await g.relations.delete(knows.id);
+    await g.entities.delete("company:acme");
+    const end = await instant();
+    const d = await g.diff(start, end);
+    const pairs = (rs: { id: string; revision: number }[]) => rs.map((r) => [r.id, r.revision]);
+    expect(pairs(d.relations_added)).toEqual(
+      [
+        [knows.id, 1],
+        [works.id, 1],
+      ].sort(),
+    );
+    expect(d.relations_revised.map((r) => [r.id, r.revision, r.properties])).toEqual([
+      [knows.id, 2, { since: "2019" }],
+    ]);
+    expect(d.relations_deleted.map((t) => t.id).sort()).toEqual([knows.id, works.id].sort());
+    expect(diffTimeline(d).map((e) => e.change)).toEqual([
+      "relation_added",
+      "relation_revised",
+      "relation_added",
+      "relation_deleted",
+      "entity_deleted",
+      "relation_deleted",
+    ]);
+    const before = await g.diff(start, edited);
+    expect(pairs(before.relations_revised)).toEqual([[knows.id, 2]]);
+    expect(before.relations_deleted).toEqual([]);
+    const after = await g.diff(edited, end);
+    expect([after.relations_added, after.relations_revised]).toEqual([[], []]);
+    const bo = await g.diff(start, end, { entity: "person:bo" });
+    expect(pairs([...bo.relations_added, ...bo.relations_revised])).toEqual([
+      [knows.id, 1],
+      [knows.id, 2],
+    ]);
+    const again = await g.relations.create("person:ann", "KNOWS", "person:bo");
+    expect(again.id).toBe(knows.id);
+    const all = await g.diff(start);
+    expect(all.relations_added.filter((r) => r.id === knows.id).map((r) => r.revision)).toEqual([1, 1]);
   });
   it("reports a preference retired by its opposite stance", async () => {
     const g = open();
@@ -575,7 +645,7 @@ function suite(spec: StoreSpec): void {
       [likes.id]: ["prune", "person:bob", "LIKES", "company:acme"],
       "relation:x2": ["dedupe", "person:bob", "KNOWS", "company:acme"],
     });
-    expect(d.limitations).toEqual(["Entity edits are not visible."]);
+    expect(d.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
     const changes = diffTimeline(d).map((e) => e.change);
     expect([
       changes.filter((c) => c === "entity_deleted").length,

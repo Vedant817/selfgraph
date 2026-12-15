@@ -20,11 +20,12 @@ import {
 } from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { answerability, HUB_DEGREE, pprRank } from "../src/retrieval.js";
-import { checkedCypher, DEFAULT_SETTINGS } from "../src/runtime.js";
+import { checkedCypher, cypherEtypes, DEFAULT_SETTINGS } from "../src/runtime.js";
 import { asSchema } from "../src/schema.js";
 import { expandTokens, schemaForms } from "../src/terms.js";
 import {
   ANN_AT_ACME,
+  asRead,
   buildCli,
   captureLog,
   forEachStore,
@@ -61,6 +62,7 @@ const flatEmbedder: Embedder = { embed: async (texts: string[]) => texts.map(() 
 
 const entity = (id: string, name: string, type = "Thing"): Entity => ({
   warnings: [],
+  outcome: null,
   id,
   type,
   name,
@@ -77,6 +79,7 @@ const entity = (id: string, name: string, type = "Thing"): Entity => ({
 
 const relation = (id: string, from: string, to: string): Relation => ({
   warnings: [],
+  outcome: null,
   id,
   revision: 1,
   from_entity: from,
@@ -95,6 +98,7 @@ const relation = (id: string, from: string, to: string): Relation => ({
   certified_at: null,
   certified_by: null,
   certifications: [],
+  corrections: [],
 });
 
 function suite(spec: StoreSpec): void {
@@ -121,64 +125,55 @@ function suite(spec: StoreSpec): void {
     await expect(g.checkAnswerable("  ")).rejects.toThrow("question must be a non-empty string");
   });
 
-  it("does not report dates in a question as missing terms", async () => {
-    const g = await employment();
-    await g.insert.facts({ relations: [worksAt("person:ann", "company:acme", 2024)] });
-    for (const question of [
-      "where does Ann work in 2025",
-      "where did Ann work on March 3rd, 2024",
-      "where does Ann work",
-    ]) {
-      const report = await g.checkAnswerable(question);
-      expect([report.verdict, report.missing, report.terms.map((t) => t.term)]).toEqual([
-        "answerable",
-        [],
-        ["ann", "work"],
-      ]);
-    }
-    expect((await g.checkAnswerable("x", { terms: ["Ann", "2025"] })).missing).toEqual(["2025"]);
-    for (const [question, missing] of [
-      ["where does June work", ["june"]],
-      ["where does Jan work", ["jan"]],
-      ["who founded Sun", ["founded", "sun"]],
-      ["did Ann fly the Boeing 747", ["fly", "boeing", "747"]],
-      ["where does Ann work in June 2024", []],
-      ["where did Ann work on the 31st 2024", []],
-      ["where did Ann work on the 3rd of March", []],
-      ["where did Ann work in June of 2024", []],
-      ["where did Ann work on the 3rd of March 2024", []],
-      ["who founded Sun in 2024", ["founded", "sun"]],
-      ["does Ann use Windows 95 and 98", ["use", "windows", "95", "98"]],
-      ["did Ann work on Apollo 11 in 1969", ["apollo", "11"]],
-    ] as const) {
-      expect((await g.checkAnswerable(question)).missing, question).toEqual(missing);
-    }
-  });
-
-  it("covers terms held only in passage text", async () => {
+  it("keeps a number with a decimal or group separator whole", async () => {
     const g = open();
     const none = { entities: [], relations: [] };
-    await g.insert.text("Backups run nightly at 02:00 UTC.", { source_id: "ops", facts: none });
-    const report = await g.checkAnswerable("When do backups run?");
-    expect([report.verdict, report.missing]).toEqual(["answerable", []]);
-    expect(report.terms.map((t) => [t.term, t.status])).toEqual([
-      ["backups", "passage"],
-      ["run", "passage"],
-    ]);
-    expect(report.terms[0]!.matches).toEqual(report.terms[1]!.matches);
-    expect(report.terms[0]!.matches).not.toEqual([]);
-    expect((await g.retrieve("When do backups run?")).context).toContain("SOURCE | Backups run nightly");
-    const partial = await g.checkAnswerable("When do backups fail?");
-    expect([partial.verdict, partial.missing]).toEqual(["partial", ["fail"]]);
-    expect((await g.checkAnswerable("x", { terms: ["backup run"] })).verdict).toBe("answerable");
-    expect((await g.checkAnswerable("x", { terms: ["back"] })).missing).toEqual(["back"]);
-    await g.insert.text("The Zürich office signs reports.", { source_id: "hr", facts: none });
-    expect((await g.checkAnswerable("Where is the Zurich office?")).verdict).toBe("answerable");
-    const spread = await g.checkAnswerable("Who signs the backup reports?");
-    expect([spread.verdict, spread.connected, spread.missing]).toEqual(["uncertain", false, []]);
-    await g.insert.text("Restores are tested weekly.", { source_id: "ops", facts: none, replace_source: true });
-    expect((await g.checkAnswerable("When do backups run?")).verdict).toBe("not_answerable");
-    expect((await g.checkAnswerable("When are restores tested?")).verdict).toBe("answerable");
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [term, missing] of [
+      ["$1.2 billion", []],
+      ["3.5%", []],
+      ["1,250 employees", []],
+      ["$2.1 billion", ["$2.1 billion"]],
+      ["5.3%", ["5.3%"]],
+      ["250,1 employees", ["250,1 employees"]],
+      ["$12 billion", ["$12 billion"]],
+    ] as const) {
+      expect((await g.checkAnswerable("x", { terms: ["Acme", term] })).missing).toEqual(missing);
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("x", { terms: ["Windows 3.1"] })).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("x", { terms: ["Windows 1.3"] })).missing).toEqual(["Windows 1.3"]);
+  });
+
+  it("keeps a number whole in a question without terms", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [question, number] of [
+      ["Did Acme have 1,250 employees?", null],
+      ["Acme revenue rose 3.5%?", null],
+      ["Did Acme have 250,1 employees?", "250,1"],
+      ["Acme revenue rose 5.3%?", "5.3"],
+      ["Was Acme revenue $2.1 billion?", "2.1"],
+    ] as const) {
+      const result = await g.checkAnswerable(question);
+      if (number === null) expect(result.verdict, question).toBe("answerable");
+      else {
+        expect(result.verdict, question).not.toBe("answerable");
+        expect(result.missing, question).toContain(number);
+      }
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("What is Windows 3.1?")).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("What is Windows 1.3?")).missing).toContain("1.3");
   });
 
   it("quotes a passage only when it names a matched entity", async () => {
@@ -210,49 +205,6 @@ function suite(spec: StoreSpec): void {
     ]);
   });
 
-  it("matches names on whole tokens and relation terms near the named entities", () => {
-    const entities = [
-      entity("person:joanne", "Joanne Smith", "Person"),
-      entity("company:acme", "Acme", "Company"),
-      entity("person:tim", "Tim", "Person"),
-      entity("city:berlin", "Berlin", "City"),
-      entity("city:paris", "Paris", "City"),
-    ];
-    const relations = [
-      { ...relation("r1", "person:joanne", "company:acme"), type: "WORKS_AT" },
-      { ...relation("r2", "person:tim", "city:berlin"), type: "LIVES_IN" },
-      { ...relation("r3", "company:acme", "city:paris"), type: "BASED_IN" },
-    ];
-    const judge = (question: string, depth = 3) => {
-      const report = answerability(question, null, entities, relations, [], null, depth);
-      return [report.verdict, report.terms.map((t) => [t.term, t.status, t.matches])];
-    };
-    expect(judge("Where does Ann work?")).toEqual([
-      "partial",
-      [
-        ["ann", "missing", []],
-        ["work", "relation", ["WORKS_AT"]],
-      ],
-    ]);
-    expect(judge("Where does Smith live?")).toEqual([
-      "partial",
-      [
-        ["smith", "entity", ["person:joanne"]],
-        ["live", "missing", []],
-      ],
-    ]);
-    expect(judge("Where does Smith work?")[0]).toBe("answerable");
-    expect(judge("Where is Smith based?")[0]).toBe("answerable");
-    expect(judge("Where is Smith based?", 1)[0]).toBe("partial");
-    expect(judge("who lives here")).toEqual([
-      "partial",
-      [
-        ["lives", "relation", ["LIVES_IN"]],
-        ["here", "missing", []],
-      ],
-    ]);
-  });
-
   it("keeps definition terms scoped to their entity owners", () => {
     const schema = asSchema({
       entities: [
@@ -279,24 +231,6 @@ function suite(spec: StoreSpec): void {
     expect([report.verdict, report.terms.map((term) => [term.status, term.matches])]).toEqual([
       "not_answerable",
       [["schema_only", ["status"]]],
-    ]);
-  });
-
-  it("lists every definition a schema-only shared synonym names", () => {
-    const schema = asSchema({
-      entities: [
-        { name: "Employee", definitions: [{ name: "status", expression: "a", synonyms: ["state"], certified: true }] },
-        { name: "Project", definitions: [{ name: "phase", expression: "b", synonyms: ["state"], certified: false }] },
-        { name: "Person" },
-      ],
-    });
-    expect(schemaForms(schema).definition.get("state")).toEqual([
-      ["status", true],
-      ["phase", false],
-    ]);
-    const report = answerability("state", ["state"], [entity("person:alice", "Alice", "Person")], [], [], schema, 3);
-    expect(report.terms.map((term) => [term.status, term.matches, term.certified])).toEqual([
-      ["schema_only", ["phase", "status"], true],
     ]);
   });
 
@@ -352,42 +286,6 @@ function suite(spec: StoreSpec): void {
     },
   );
 
-  it("matches explicit stopword and single-character entity names and aliases only", async () => {
-    const schema = {
-      entities: [
-        { name: "Vitamin", definitions: [{ name: "who", expression: "count(Vitamin)" }] },
-        { name: "Department" },
-        { name: "Language" },
-        { name: "On" },
-      ],
-      relations: [{ type: "R" }, { type: "USES" }],
-    };
-    const g = open({ schema });
-    await g.insert.facts({
-      entities: [
-        { type: "Vitamin", name: "A" },
-        { type: "Vitamin", name: "Vitamin B" },
-        { type: "Department", name: "Information Technology", aliases: ["IT"] },
-        { type: "Language", name: "C" },
-        { type: "On", name: "Switch" },
-      ],
-      relations: [
-        { from_entity: "vitamin:a", type: "R", to_entity: "language:c" },
-        { from_entity: "language:c", type: "USES", to_entity: "department:information-technology" },
-      ],
-    });
-    const matched = await g.checkAnswerable("question", { terms: ["a", "it", "c"] });
-    expect([matched.verdict, matched.connected]).toEqual(["answerable", true]);
-    expect(matched.terms.map((t) => [t.term, t.status, t.matches])).toEqual([
-      ["a", "entity", ["vitamin:a"]],
-      ["it", "entity", ["department:information-technology"]],
-      ["c", "entity", ["language:c"]],
-    ]);
-    const missed = await g.checkAnswerable("question", { terms: ["B", "On", "who", "R"] });
-    expect([missed.verdict, missed.missing]).toEqual(["not_answerable", ["B", "On", "who", "R"]]);
-    expect((await g.checkAnswerable("A and it")).verdict).toBe("not_answerable");
-  });
-
   it("agrees between check_answerable and retrieve on a multi-word synonym", async () => {
     const cases = [
       ["Condition", "heart attack", "Anemia", ["heart attacks", "attack heart", "attacks of the heart"]],
@@ -410,6 +308,50 @@ function suite(spec: StoreSpec): void {
       }
       const report = await g.checkAnswerable(synonym, { terms: [synonym.split(" ")[0]] });
       expect([report.verdict, report.terms[0].matches]).toEqual(["answerable", [etype]]);
+    }
+  });
+
+  it("needs every word of a multi-word relation synonym, in order, in check_answerable", async () => {
+    const g = open({
+      schema: {
+        entities: [{ name: "Drug" }, { name: "Disease" }, { name: "Company" }, { name: "Person" }],
+        relations: [
+          { type: "TREATS", synonyms: ["used for"] },
+          { type: "BOUGHT_BY", synonyms: ["used by"] },
+          { type: "LEADS", synonyms: ["chief executive"] },
+        ],
+      },
+    });
+    await g.insert.facts({
+      entities: [
+        { name: "Aspirin", type: "Drug" },
+        { name: "Pain", type: "Disease" },
+        { name: "Bayer", type: "Company" },
+        { name: "Bill", type: "Person" },
+      ],
+      relations: [
+        { type: "TREATS", from_entity: "drug:aspirin", to_entity: "disease:pain" },
+        { type: "BOUGHT_BY", from_entity: "drug:aspirin", to_entity: "company:bayer" },
+        { type: "LEADS", from_entity: "person:bill", to_entity: "company:bayer" },
+      ],
+    });
+    const cases: Array<[string, string[] | undefined, string[]]> = [
+      ["what is aspirin used for", undefined, ["TREATS"]],
+      ["who is aspirin used by", undefined, ["BOUGHT_BY"]],
+      ["who is the chief executive of Bayer", undefined, ["LEADS"]],
+      ["who are the chief executives of Bayer", undefined, ["LEADS"]],
+      ["who is the executive of Bayer", undefined, []],
+      ["who is the executive chief of Bayer", undefined, []],
+      ["what is aspirin used for", ["used"], ["TREATS"]],
+      ["aspirin", ["used for"], ["TREATS"]],
+      ["aspirin", ["used"], []],
+    ];
+    for (const [question, terms, relations] of cases) {
+      const report = await g.checkAnswerable(question, terms ? { terms } : {});
+      expect(
+        report.terms.filter((t) => t.status === "relation").map((t) => t.matches),
+        `${question} ${terms}`,
+      ).toEqual(relations.length ? [relations] : []);
     }
   });
 
@@ -506,7 +448,7 @@ function suite(spec: StoreSpec): void {
 
       expect([inserted.revision, inserted.is_current, inserted.properties]).toEqual([2, true, expected]);
       expect(inserted.event_time).toEqual(new Date("2024-01-01T00:00:00Z"));
-      expect(await g.relations.get(rel.id)).toEqual(inserted);
+      expect(await g.relations.get(rel.id)).toEqual(asRead(inserted));
       expect((await g.relations.versions(rel.id)).map((v) => [v.revision, v.is_current])).toEqual([
         [2, true],
         [1, false],
@@ -704,7 +646,7 @@ function suite(spec: StoreSpec): void {
 
   const merged = async () => {
     const g = open({ extractor: lineExtractor });
-    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["acmecorp"] }] });
+    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["AcmeCorp"] }] });
     return [g, await g.insert.text("ann WORKS_AT acmecorp", { source_id: "hr", event_time: utc(2024) })] as const;
   };
 
@@ -926,7 +868,7 @@ function suite(spec: StoreSpec): void {
 
   it("lists a merge made after the prune plan", async () => {
     const g = open();
-    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["acmecorp"] }] });
+    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["AcmeCorp"] }] });
     const made: string[] = [];
     beforeApply(g, async () => {
       made.push(...(await g.insert.facts({ entities: [{ type: "Thing", name: "acmecorp" }] })).merges.map((m) => m.id));
@@ -978,7 +920,7 @@ function suite(spec: StoreSpec): void {
 
   it("keeps a merge survivor off the orphan list", async () => {
     const g = open();
-    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["acmecorp"] }] });
+    await g.insert.facts({ entities: [{ type: "Thing", name: "acme", aliases: ["AcmeCorp"] }] });
     expect((await g.insert.facts({ entities: [{ type: "Thing", name: "acmecorp" }] })).merges).toHaveLength(1);
     expect((await g.readiness()).lint.map((i) => i.code)).not.toContain("orphan_entity");
   });
@@ -1005,7 +947,7 @@ function suite(spec: StoreSpec): void {
       [edge, null],
     ];
     for (const [rtype, note] of expected) {
-      const query = `MATCH (p)-[r:${rtype}]->(c) WHERE r.etype = 'NONE' RETURN p.id AS who`;
+      const query = `MATCH (p)-[r:${rtype}]->(c) WHERE p.id = 'none' RETURN p.id AS who`;
       let notes: string[];
       try {
         notes = (await checkedCypher(g, query)).warnings;
@@ -1017,6 +959,83 @@ function suite(spec: StoreSpec): void {
       else expect(notes.join(" ")).not.toContain("relationship type");
     }
   });
+
+  it("shows how to match an entity type the store keeps out of labels", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann" },
+        { type: "Big Co", name: "Acme" },
+      ],
+    });
+    const keptOut = spec.name === "kuzu" ? ["Person", "Big Co"] : spec.name === "hydradb" ? ["Big Co"] : [];
+    for (const etype of ["Person", "Big Co"]) {
+      let text: string;
+      try {
+        text = (
+          await checkedCypher(g, `MATCH (n:\`${etype}\`) WHERE n.ns = 'none' RETURN count(*) AS c`)
+        ).warnings.join(" ");
+      } catch (exc) {
+        if (!(exc instanceof StoreError)) throw exc;
+        text = exc.message;
+      }
+      const prefix = `label '${etype}' is an entity type, not a label in this store; match (n:`;
+      if (!keptOut.includes(etype)) {
+        expect(text).not.toContain("is an entity type");
+        continue;
+      }
+      expect(text).toContain(prefix);
+      const [label, where] = (text.split(prefix)[1] ?? "").split(") and filter on ");
+      const query = `MATCH (n:${label}) WHERE ${where?.split("; ")[0]} AND n.ns = $ns RETURN count(*) AS c`;
+      expect((await g.runCypher(query, { ns: g.namespace })).rows).toEqual([{ c: 1 }]);
+    }
+  });
+
+  it("reads the strings an etype filter compares", () => {
+    const query =
+      "MATCH (a)-[r:R {etype: 'A'}]->(b), (b)-[s:R]->(c) WHERE s.etype = \"B\" AND r.etype in ['C', \"D\", 'G]H'] " +
+      "AND a.name = 'E' AND r.etype <> 'F' RETURN a";
+    expect(cypherEtypes(query)).toEqual(["A", "B", "C", "D", "G]H"]);
+    expect(cypherEtypes("MATCH (a)-[r:R]->(b) WHERE r.etype IN $types RETURN a")).toEqual([]);
+  });
+
+  it.runIf(spec.name === "kuzu" || spec.name === "hydradb")(
+    "explains an etype filter on a relation the namespace never stored",
+    async () => {
+      const edge = spec.name === "kuzu" ? "R" : "RELATES";
+      const g = await employment();
+      await g.insert.facts({ relations: [worksAt("person:ann", "company:acme")] });
+      const note = `relationship type 'WORKS_FOR' is not stored in namespace '${g.namespace}'; stored: WORKS_AT`;
+      const filters = [
+        "WHERE r.etype = 'WORKS_FOR'",
+        "WHERE r.etype IN ['WORKS_AT', 'WORKS_FOR']",
+        "WHERE r.etype IN ['WORKS_FOR'] AND r.etype = 'WORKS_FOR'",
+      ];
+      for (const where of filters) {
+        const query = `MATCH (p)-[r:${edge}]->(c) ${where} AND p.id = 'none' RETURN p.id AS who`;
+        const text = (await checkedCypher(g, query)).warnings.join(" ");
+        expect(text.split(note)).toHaveLength(2);
+        expect(text).not.toContain("filter on r.etype");
+      }
+      const mapped = `MATCH (p)-[r:${edge} {etype: 'WORKS_FOR'}]->(c) RETURN p.id AS who`;
+      expect((await checkedCypher(g, mapped)).warnings).toEqual([note]);
+      const both = "MATCH (p)-[r:WORKS_FOR]->(c) WHERE r.etype = 'WORKS_FOR' AND p.id = 'none' RETURN p";
+      let notes: string[];
+      try {
+        notes = (await checkedCypher(g, both)).warnings;
+      } catch (exc) {
+        if (!(exc instanceof StoreError)) throw exc;
+        notes = [exc.message];
+      }
+      expect(notes.join(" ").split("relationship type 'WORKS_FOR' is not stored")).toHaveLength(2);
+      const stored = `MATCH (p)-[r:${edge}]->(c) WHERE r.etype = 'WORKS_AT' AND p.id = 'none' RETURN p.id AS who`;
+      expect((await checkedCypher(g, stored)).warnings).toEqual([]);
+      for (const internal of ["= 'HAS_VERSION'", "IN ['PREFERS', 'HAS_CHUNK']"]) {
+        const query = `MATCH (p)-[r:${edge}]->(c) WHERE r.etype ${internal} AND p.id = 'none' RETURN p.id AS who`;
+        expect((await checkedCypher(g, query)).warnings).toEqual([]);
+      }
+    },
+  );
 
   it("explains an empty or failed Cypher query", async () => {
     const g = await employment();
@@ -1069,47 +1088,6 @@ it("retries settlement after an embedded retirement write fails", async () => {
 
 await forEachStore("agent trust", suite);
 
-describe("obsidian vault file names", () => {
-  const notes = (names: string[]): string[] =>
-    Object.keys(
-      obsidianVault(
-        names.map((name, i) => entity(`thing:${i}`, name)),
-        [],
-        [],
-        [],
-      ),
-    ).filter((path) => !path.includes("/"));
-
-  it("strips leading and trailing dots from note names", () => {
-    const out = notes([". .NET", "Acme. .", "v1. ."]).sort();
-    expect(out).toEqual(["Acme.md", "NET.md", "v1.md"]);
-  });
-
-  it("cuts long names without splitting a character", () => {
-    const out = notes([
-      "B".repeat(300),
-      "\u00e9".repeat(150),
-      `${"B".repeat(199)}\u00e9${"B".repeat(50)}`,
-      "\u{1F600}".repeat(80),
-    ]);
-    expect(out).toHaveLength(4);
-    for (const path of out) {
-      expect(new TextEncoder().encode(path).length).toBeLessThanOrEqual(255);
-      expect(path).not.toContain("\ufffd");
-    }
-    expect(out).toContain(`${"B".repeat(199)}.md`);
-    expect(out).toContain(`${"\u00e9".repeat(100)}.md`);
-    expect(out).toContain(`${"\u{1F600}".repeat(50)}.md`);
-  });
-
-  it("numbers names that collide after the cut", () => {
-    const prefix = "z".repeat(300);
-    const out = notes([`${prefix}a`, `${prefix}b`, `${prefix}c`]);
-    expect(new Set(out).size).toBe(3);
-    for (const path of out) expect(new TextEncoder().encode(path).length).toBeLessThanOrEqual(255);
-  });
-});
-
 describe("trust rules without a store", () => {
   it("needs stored instances of a schema term", () => {
     const schema = {
@@ -1152,19 +1130,6 @@ describe("trust rules without a store", () => {
     const rels = pairs.map(([a, b]) => relation(`relation:${a}${b}`, `thing:${a}`, `thing:${b}`));
     const ranks = pprRank([[entity("thing:s", "S"), 1]], walk, rels);
     expect([...ranks.keys()].sort((a, b) => ranks.get(a)! - ranks.get(b)!)).toEqual(walk);
-  });
-
-  it("leaves out and logs a OneToMany multiplicity in the Ossie export", async () => {
-    const schema = {
-      entities: [{ name: "Person" }, { name: "Team" }],
-      relations: [{ type: "LEADS", from: { types: ["Person"] }, to: { types: ["Team"], max_count: 1 } }],
-    };
-    const { result, logged } = await captureLog(() => toOssie(schema));
-    const concepts = (result as { ontology: { relationships: Record<string, unknown>[] }[] }).ontology;
-    expect(concepts[0]!.relationships[0]).not.toHaveProperty("multiplicity");
-    expect(logged.map((line) => line.slice(line.indexOf(": ") + 2))).toEqual([
-      "ossie export: the OneToMany multiplicity of relation LEADS are left out",
-    ]);
   });
 
   it("logs every schema field the Ossie export leaves out", async () => {

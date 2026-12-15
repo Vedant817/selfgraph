@@ -1,6 +1,7 @@
 ## Maintenance (explicit, never automatic)
 
 ```python
+cutoff = "2025-01-01"
 await graph.maintenance.decay(half_life_days=30, dry_run=False)
 plan = await graph.maintenance.prune(min_relevance=0.05)
 await graph.maintenance.prune(older_than=cutoff, types=["Session"], dry_run=False)

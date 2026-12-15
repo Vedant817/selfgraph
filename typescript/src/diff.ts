@@ -1,3 +1,4 @@
+import { loads } from "./internal/json.js";
 import { comparePy } from "./internal/py.js";
 import { epochMicros, fromIso, parseIso, toIso } from "./internal/time.js";
 import { L_ENTITY, L_MERGE, L_PROFILE, L_SOURCE_VERSION, L_TOMBSTONE, L_TRACE } from "./labels.js";
@@ -15,7 +16,7 @@ import { decodeTraces, edgesAt, preferenceOf, relationOf, scanNodes } from "./op
 import type { GraphPrimitives, Props } from "./protocols.js";
 import { decodeMerges } from "./resolution.js";
 import { cursorText, encodeCursor } from "./resources/common.js";
-import { decodeEntity, decodeSourceVersion, decodeTombstone } from "./serde.js";
+import { decodeEntity, decodeRelation, decodeSourceVersion, decodeTombstone } from "./serde.js";
 
 const order = (a: { id: string; revision: number }, b: { id: string; revision: number }): number =>
   comparePy(a.id, b.id) || a.revision - b.revision;
@@ -75,7 +76,31 @@ function byRetirement<T extends Relation | Preference>(retired: Map<string, T>):
 }
 
 /**
- * Add the entities created and the relation versions written, retired, certified, or uncertified in the window.
+ * Add one relation version to the lists it was written, retired, certified, or uncertified in.
+ *
+ * @param relation (Relation): the relation version, stored or kept by its tombstone.
+ * @param within ((stamp: Date | null) => boolean): whether a known time falls in the window.
+ * @param result (GraphDiff): the diff to fill.
+ * @param retired (Map<string, Relation>): the retired versions found so far.
+ * @return (void): nothing.
+ */
+function addRelation(
+  relation: Relation,
+  within: (stamp: Date | null) => boolean,
+  result: GraphDiff,
+  retired: Map<string, Relation>,
+): void {
+  if (within(relation.created_at)) {
+    (relation.revision === 1 ? result.relations_added : result.relations_revised).push(relation);
+  }
+  retire(retired, relation, within);
+  const own = ownCertifications(relation);
+  if (own.some((c) => within(c.at))) result.relations_certified.push(relation);
+  if (own.some((c) => within(c.until))) result.relations_uncertified.push(relation);
+}
+
+/**
+ * Add the entity and relation changes in the window, the versions a relation tombstone keeps included.
  *
  * @param runner (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
@@ -97,14 +122,23 @@ async function relations(
     }
     const from = page.map((row) => row.id as string);
     for (const row of await edgesAt(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, "from_in", from)) {
-      const relation = relationOf(row);
-      if (within(relation.created_at)) {
-        (relation.revision === 1 ? result.relations_added : result.relations_revised).push(relation);
+      addRelation(relationOf(row), within, result, retired);
+    }
+  }
+  for await (const page of nodes(runner, ns, L_TOMBSTONE)) {
+    for (const row of page) {
+      const tombstone = decodeTombstone(row);
+      if (within(tombstone.deleted_at)) {
+        (tombstone.kind === "entity" ? result.entities_deleted : result.relations_deleted).push(tombstone);
       }
-      retire(retired, relation, within);
-      const own = ownCertifications(relation);
-      if (own.some((c) => within(c.at))) result.relations_certified.push(relation);
-      if (own.some((c) => within(c.until))) result.relations_uncertified.push(relation);
+      for (const props of loads<Props[]>(row.versions_json, [])) {
+        const ends = {
+          from_entity: row.from_entity as string,
+          to_entity: row.to_entity as string,
+          type: tombstone.type,
+        };
+        addRelation(decodeRelation(props, ends), within, result, retired);
+      }
     }
   }
   result.relations_retired = byRetirement(retired);
@@ -139,7 +173,7 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
     source_versions_added: [],
     entities_deleted: [],
     relations_deleted: [],
-    limitations: ["Entity edits are not visible."],
+    limitations: ["Entity edits are not visible.", "Event time corrections are not visible."],
     next_cursor: null,
   };
   const within = (stamp: Date | null): boolean =>
@@ -175,13 +209,6 @@ export async function graphDiff(runner: GraphPrimitives, ns: string, since: Date
   }
   for await (const page of nodes(runner, ns, L_SOURCE_VERSION)) {
     result.source_versions_added.push(...page.map(decodeSourceVersion).filter((v) => within(v.created_at)));
-  }
-  for await (const page of nodes(runner, ns, L_TOMBSTONE)) {
-    for (const tombstone of page.map(decodeTombstone)) {
-      if (within(tombstone.deleted_at)) {
-        (tombstone.kind === "entity" ? result.entities_deleted : result.relations_deleted).push(tombstone);
-      }
-    }
   }
   for (const versions of [
     result.relations_added,

@@ -18,10 +18,11 @@ export interface Declaration {
   span: Span;
   signature: string;
   excerpt: string;
+  stub: boolean;
   id: string;
 }
 
-interface ModuleRef {
+export interface ModuleRef {
   specifier: string;
   module: string;
   relative: boolean;
@@ -81,6 +82,7 @@ export interface FileModel {
   calls: CallSite[];
   bindings: Binding[];
   scopes: [number, number][];
+  comprehensions?: [number, number][];
   routes: Route[];
   requests: Request[];
   notices: CodeNotice[];

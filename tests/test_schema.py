@@ -319,48 +319,68 @@ def test_invalid_schema_and_mode_raise_validation_error():
     ],
 )
 def test_inconsistent_schemas_are_rejected_with_a_path(spec, message):
-    with pytest.raises(ValidationError) as err:
-        as_schema(spec)
-    assert str(err.value) == f"invalid schema: {message}"
-    with pytest.raises(ValidationError) as direct:
-        Schema(**spec)
-    assert str(direct.value) == f"invalid schema: {message}"
-
-
-@pytest.mark.parametrize(
-    ("spec", "field"),
-    [
-        ({"entities": [{"name": "Person"}, {"name": "Person"}]}, "entities[1].name"),
-        ({"entities": [{"name": "Person"}, {"name": "Company", "aliases": ["Person"]}]}, "entities[1].aliases[0]"),
-        ({"entities": [{"name": "Person", "parent": "Unknown"}]}, "entities[0].parent"),
-        ({"entities": [{"name": "Person", "parent": "Person"}]}, "entities[0].parent"),
-        ({"relations": [{"type": "KNOWS"}, {"type": "knows"}]}, "relations[1].type"),
-        ({"relations": [{"type": "KNOWS"}, {"type": "OWNS", "aliases": ["knows"]}]}, "relations[1].aliases[0]"),
-        *(
-            (
-                {"entities": [{"name": "Person"}], "relations": [{"type": "R", side: {"types": ["Unknown"]}}]},
-                f"relations[0].{side}.types[0]",
-            )
-            for side in ("from", "to")
-        ),
-        *(
-            ({"relations": [{"type": "R", side: counts}]}, f"relations[0].{side}.{key}")
-            for side in ("from", "to")
-            for counts, key in (
-                ({"max_count": 0}, "max_count"),
-                ({"min_count": -1}, "min_count"),
-                ({"min_count": 2, "max_count": 1}, "min_count"),
-            )
-        ),
-    ],
-)
-def test_schema_consistency_errors_identify_the_field(spec, field):
     for build in (as_schema, Schema.model_validate, lambda data: Schema(**data)):
         with pytest.raises(ValidationError) as err:
             build(spec)
-        assert err.value.code == "invalid_argument"
-        assert err.value.field == field
-        assert str(err.value).startswith(f"invalid schema: {field}: ")
+        assert str(err.value) == f"invalid schema: {message}"
+        assert (err.value.code, err.value.field) == ("invalid_argument", message.split(": ")[0])
+
+
+def test_schema_rejects_duplicate_and_retyped_properties_and_blank_aliases():
+    person = {"name": "Person", "properties": [{"name": "age", "type": "string"}]}
+    cases = [
+        (
+            {"entities": [{"name": "Person", "properties": [{"name": "age"}, {"name": "age", "type": "integer"}]}]},
+            "entities[0].properties[1].name: duplicate property 'age'",
+        ),
+        (
+            {"relations": [{"type": "R", "properties": [{"name": "since"}, {"name": "since"}]}]},
+            "relations[0].properties[1].name: duplicate property 'since'",
+        ),
+        (
+            {"entities": [{"name": "Person", "aliases": [""]}]},
+            "entities[0].aliases[0]: must be a non-empty string, got ''",
+        ),
+        (
+            {"relations": [{"type": "R", "aliases": [" "]}]},
+            "relations[0].aliases[0]: must be a non-empty string, got ' '",
+        ),
+        (
+            {
+                "entities": [
+                    person,
+                    {"name": "Employee", "parent": "Person", "properties": [{"name": "age", "type": "integer"}]},
+                ]
+            },
+            "entities[1].properties[0].type: property 'age' is 'string' in parent type 'Person', got 'integer'",
+        ),
+        (
+            {
+                "entities": [
+                    {"name": "Manager", "parent": "Employee", "properties": [{"name": "age", "type": "float"}]},
+                    {"name": "Employee", "parent": "Person"},
+                    person,
+                ]
+            },
+            "entities[0].properties[0].type: property 'age' is 'string' in parent type 'Employee', got 'float'",
+        ),
+    ]
+    for spec, message in cases:
+        with pytest.raises(ValidationError) as err:
+            as_schema(spec)
+        assert str(err.value) == f"invalid schema: {message}"
+        assert err.value.field == message.split(":")[0]
+    child = {"name": "Employee", "parent": "Person", "properties": [{"name": "age", "required": True}]}
+    assert as_schema({"entities": [person, child]}).entities[1].properties[0].required is True
+
+
+def test_symbol_only_relation_alias_is_rejected():
+    spec = {"relations": [{"type": "WORKS_AT", "aliases": ["employed by", "!!!"]}]}
+    with pytest.raises(ValidationError) as err:
+        as_schema(spec)
+    assert err.value.code == "invalid_argument"
+    assert err.value.field == "relations[0].aliases[1]"
+    assert str(err.value) == "relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'"
 
 
 @pytest.mark.parametrize(
@@ -578,7 +598,8 @@ def test_datetime_properties_must_be_iso_8601():
     def check(value):
         return codes(spec, {"entities": [{"type": "Event", "name": "E", "properties": {"at": value}}]})
 
-    assert [check(v) for v in ("2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30")] == [[], [], []]
+    good = ("2024-01-02", "2024-01-02T03:04:05Z", "2024-01-02T03:04:05+05:30", "2024", "2024-03")
+    assert [check(v) for v in good] == [[]] * 5
     assert [check(v) for v in ("yesterday", "", "2024-13-01", 5)] == [["property_type_mismatch"]] * 4
 
 
@@ -994,6 +1015,18 @@ def test_explicit_entity_ids_accept_all_schema_alias_references(prefix):
     assert (decision.actor_entity, decision.outcome_entity) == ("company:42",) * 2
     assert decision.alternative_entities == ["company:42"]
     assert [s.relation_id for s in decision.steps] == [relation.id]
+
+
+def test_alias_prefixed_ids_read_and_link_entities_created_earlier():
+    schema = {"entities": [{"name": "Person", "aliases": ["contact"]}, {"name": "Company", "aliases": ["org"]}]}
+    g = fresh_graph("alias_ids", schema={**schema, "relations": [{"type": "WORKS_AT"}, {"type": "KNOWS"}]})
+    assert run(g.entities.create("Bob", "contact", id="contact:bob")).id == "person:bob"
+    run(g.entities.create("Acme", "org", id="org:acme"))
+    assert run(g.entities.get("contact:bob")).id == "person:bob"
+    rel = run(g.relations.create("contact:bob", "WORKS_AT", "org:acme"))
+    assert (rel.from_entity, rel.to_entity) == ("person:bob", "company:acme")
+    res = run(g.insert.facts({"relations": [{"from_entity": "org:acme", "type": "KNOWS", "to_entity": "contact:bob"}]}))
+    assert [(r.from_entity, r.to_entity) for r in res.relations] == [("company:acme", "person:bob")]
 
 
 def test_endpoint_types_resolve_like_entity_types_and_are_only_checked_with_entities():

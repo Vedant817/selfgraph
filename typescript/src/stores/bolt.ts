@@ -1,21 +1,5 @@
-import neo4j, {
-  type AuthToken,
-  type Config,
-  type Driver,
-  isDate,
-  isDateTime,
-  isDuration,
-  isInt,
-  isLocalDateTime,
-  isLocalTime,
-  isNode,
-  isPath,
-  isPoint,
-  isRelationship,
-  isTime,
-  type QueryResult,
-  type Result,
-} from "neo4j-driver";
+import type neo4j from "neo4j-driver";
+import type { AuthToken, Config, Driver, QueryResult, Result } from "neo4j-driver";
 
 import {
   connectionLost,
@@ -30,6 +14,7 @@ import {
   TransientError,
   ValidationError,
 } from "../errors.js";
+import { isMissing, packageRequire } from "../internal/optional.js";
 import { isPlainObject, pyRepr } from "../internal/py.js";
 import { type CypherResult, checkResultDepth, type JsonValue } from "../models.js";
 import { CONNECT_TIMEOUT, type CounterName, graphProperties, WRITE_COUNTER_NAMES } from "./cypherPrimitives.js";
@@ -39,6 +24,27 @@ const COUNTER_NAMES: ReadonlyArray<readonly [CounterName, string]> = [
   ["labelsAdded", "labels_added"],
   ["labelsRemoved", "labels_removed"],
 ];
+
+let driverModule: typeof neo4j | undefined;
+
+/**
+ * Load neo4j-driver on first use, so an app that never opens a Bolt store never loads it.
+ *
+ * @return (typeof neo4j): the driver's default export; throws StoreError with code missing_package when it is not installed.
+ */
+function neo4jDriver(): typeof neo4j {
+  if (driverModule) return driverModule;
+  try {
+    driverModule = (packageRequire()("neo4j-driver") as { default: typeof neo4j }).default;
+  } catch (exc) {
+    if (!isMissing(exc, "neo4j-driver")) throw exc;
+    throw new StoreError("the 'neo4j-driver' Bolt driver is required; npm install neo4j-driver", {
+      code: "missing_package",
+      cause: exc,
+    });
+  }
+  return driverModule;
+}
 
 export type BoltAuth = string | readonly [string, string] | AuthToken | null | undefined;
 
@@ -261,11 +267,12 @@ export function openDriver(uri: string, auth: BoltAuth, config: BoltDriverConfig
       field: "uri",
     });
   }
+  const driver = neo4jDriver();
   const pair = isPlainObject(auth) && typeof auth.scheme === "string" ? null : parseAuth(auth);
-  const token = pair === null ? (auth as AuthToken | undefined) || undefined : neo4j.auth.basic(pair[0], pair[1]);
+  const token = pair === null ? (auth as AuthToken | undefined) || undefined : driver.auth.basic(pair[0], pair[1]);
   const { connectionTimeout = CONNECT_TIMEOUT, connectionAcquisitionTimeout = CONNECT_TIMEOUT, ...rest } = config;
   try {
-    return neo4j.driver(uri, token, {
+    return driver.driver(uri, token, {
       ...rest,
       connectionTimeout: connectionTimeout * 1000,
       connectionAcquisitionTimeout: connectionAcquisitionTimeout * 1000,
@@ -288,8 +295,8 @@ export function openDriver(uri: string, auth: BoltAuth, config: BoltDriverConfig
  * @return (unknown): the Bolt-ready value.
  */
 function toBolt(value: unknown): unknown {
-  if (typeof value === "number") return Number.isSafeInteger(value) ? neo4j.int(value) : value;
-  if (typeof value === "bigint") return neo4j.int(value.toString());
+  if (typeof value === "number") return Number.isSafeInteger(value) ? neo4jDriver().int(value) : value;
+  if (typeof value === "bigint") return neo4jDriver().int(value.toString());
   if (Array.isArray(value)) return value.map(toBolt);
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
@@ -310,6 +317,19 @@ export const toBoltParams = (params: Record<string, unknown> | null | undefined)
  */
 function fromBolt(value: unknown): unknown {
   if (value === null || value === undefined) return null;
+  const {
+    isDate,
+    isDateTime,
+    isDuration,
+    isInt,
+    isLocalDateTime,
+    isLocalTime,
+    isNode,
+    isPath,
+    isPoint,
+    isRelationship,
+    isTime,
+  } = neo4jDriver();
   if (isInt(value)) return value.inSafeRange() ? value.toNumber() : value.toBigInt();
   if (isNode(value) || isRelationship(value)) return fromBolt(graphProperties(value.properties));
   if (isPath(value)) {

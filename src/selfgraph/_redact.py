@@ -20,20 +20,37 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("", r"<private>[\s\S]*?(?:</private>|(?![\s\S]))", "[private]"),
     (
         "",
-        r"-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END[A-Z0-9 ]{0,40}PRIVATE KEY-----|(?![\s\S]))",
+        r"-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
+        r"(?:-----END[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|(?![\s\S]))",
         "[redacted]",
     ),
     (r"\b[a-z][a-z0-9+.-]{0,30}://[^ \t\r\n:/?#@]{0,128}:", r"[^ \t\r\n/?#\[\]]+(?=@)", "[redacted]"),
     (r"\bBearer[ \t]+", r"(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}", "[redacted]"),
     (r"\bAuthorization:[ \t]*Basic[ \t]+", r"[A-Za-z0-9+/]{8,}={0,2}", "[redacted]"),
     ("", r"\bsk-[A-Za-z0-9_-]{20,}", "[redacted]"),
-    ("", r"\b[rs]k_live_[A-Za-z0-9]{16,}", "[redacted]"),
+    ("", r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}", "[redacted]"),
     ("", r"\bgh[oprsu]_[A-Za-z0-9]{20,}", "[redacted]"),
     ("", r"\bgithub_pat_[A-Za-z0-9_]{20,}", "[redacted]"),
-    ("", r"\bglpat-[A-Za-z0-9_-]{20,}", "[redacted]"),
-    ("", r"\bxox[bp]-[A-Za-z0-9-]{10,}", "[redacted]"),
-    ("", r"\bAKIA[A-Z0-9]{16}\b", "[redacted]"),
+    ("", r"\bgl(?:pat|rt|dt|ptt)-[A-Za-z0-9_-]{20,}", "[redacted]"),
+    ("", r"\bxox[abepr]-[A-Za-z0-9-]{10,}", "[redacted]"),
+    ("", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[redacted]"),
     ("", r"\bAIza[A-Za-z0-9_-]{35}", "[redacted]"),
+    ("", r"\bwhsec_[A-Za-z0-9]{24,}", "[redacted]"),
+    ("", r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])", "[redacted]"),
+    ("", r"\bxapp-[A-Za-z0-9-]{10,}", "[redacted]"),
+    ("", r"\bhf_[A-Za-z0-9]{30,}", "[redacted]"),
+    ("", r"\bnpm_[A-Za-z0-9]{36,}", "[redacted]"),
+    ("", r"\bpypi-[A-Za-z0-9_-]{50,}", "[redacted]"),
+    ("", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[redacted]"),
+    ("", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}", "[redacted]"),
+    ("", r"\bya29\.[A-Za-z0-9_-]{20,}", "[redacted]"),
+    ("", r"\bdo[opr]_v1_[a-f0-9]{64}", "[redacted]"),
+    ("", r"\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}", "[redacted]"),
+    ("", r"\bdapi[a-f0-9]{32}", "[redacted]"),
+    ("", r"\bgsk_[A-Za-z0-9]{40,}", "[redacted]"),
+    ("", r"\blin_(?:api|oauth)_[A-Za-z0-9]{32,}", "[redacted]"),
+    (r"\bhttps?://hooks\.slack\.com/services/", r"[A-Za-z0-9_/-]{20,}", "[redacted]"),
+    (r"\bhttps?://(?:[a-z]+\.)?discord(?:app)?\.com/api/webhooks/", r"[0-9]+/[A-Za-z0-9_-]{20,}", "[redacted]"),
     (
         _NAME + r"=[ \t]*",
         _QUOTED + rf"""|(?![=>\[])(?={_VALUE}*[0-9])(?={_VALUE}*[A-Za-z]){_VALUE}{{6,}}(?![^ \t\r\n"'`,;&)])""",
@@ -44,35 +61,53 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
 _FLAGS = re.ASCII | re.IGNORECASE
 
 
+def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None:
+    """Find the first non-empty match of a pattern at or after a position.
+
+    @param pattern (re.Pattern[str]): the compiled pattern.
+    @param text (str): the text.
+    @param pos (int): the position to search from.
+    @return (re.Match[str] | None): the match, or None when there is none.
+    """
+    while pos <= len(text):
+        match = pattern.search(text, pos)
+        if match is None or match.group(0):
+            return match
+        pos = match.start() + 1
+    return None
+
+
 class Redactor:
     def __init__(self, extra: Sequence[str] = ()) -> None:
-        """Compile the shared patterns, then each extra pattern, into one left-to-right scan.
+        """Compile the shared patterns into one scan and each extra pattern on its own, so its groups stay local.
 
         @param extra (Sequence[str]): extra regular expressions whose matches are masked as secrets.
         """
-        parts = [f"({before})({secret})" for before, secret, _ in PATTERNS]
-        self._pattern = re.compile("|".join([*parts, *(f"(?:{p})" for p in extra)]), _FLAGS)
+        shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in PATTERNS), _FLAGS)
+        self._patterns = [shared, *(re.compile(f"(?:{p})", _FLAGS) for p in extra)]
 
     def mask(self, text: str) -> tuple[str, int, int]:
-        """Mask every private block and secret in a text.
+        """Mask every private block and secret in a text, taking the leftmost match and the earliest pattern on a tie.
 
         @param text (str): the text.
         @return (tuple[str, int, int]): the masked text, the secrets masked, and the private blocks masked.
         """
         counts = [0, 0]
-
-        def replace(match: re.Match[str]) -> str:
-            if not match.group(0):
-                return ""
-            for index, (_, _, mask) in enumerate(PATTERNS):
-                if match.group(2 * index + 2) is not None:
-                    counts[index == 0] += 1
-                    return match.group(2 * index + 1) + mask
-            counts[0] += 1
-            return "[redacted]"
-
-        masked = self._pattern.sub(replace, text)
-        return masked, counts[0], counts[1]
+        found = [_next(pattern, text, 0) for pattern in self._patterns]
+        out: list[str] = []
+        pos = 0
+        while True:
+            for index, match in enumerate(found):
+                if match is not None and match.start() < pos:
+                    found[index] = _next(self._patterns[index], text, pos)
+            live = [(match.start(), index, match) for index, match in enumerate(found) if match is not None]
+            if not live:
+                break
+            start, index, match = min(live, key=lambda item: item[:2])
+            out.append(text[pos:start] + _replace(match, index, counts))
+            pos = match.end()
+        out.append(text[pos:])
+        return "".join(out), counts[0], counts[1]
 
     def mask_evidence(self, evidence: list[_Quoted]) -> tuple[list[_Quoted], int, int]:
         """Mask the quote of every evidence record.
@@ -105,6 +140,23 @@ class Redactor:
             secrets, private = secrets + found, private + hidden
             relations.append(rel.model_copy(update={"evidence": evidence}))
         return facts.model_copy(update={"relations": relations}), secrets, private
+
+
+def _replace(match: re.Match[str], index: int, counts: list[int]) -> str:
+    """Build the mask for one match and count it as a secret or a private block.
+
+    @param match (re.Match[str]): the match.
+    @param index (int): 0 for the shared patterns, or the extra pattern's place after them.
+    @param counts (list[int]): the secrets and private blocks masked so far, updated in place.
+    @return (str): the text that replaces the match.
+    """
+    if index == 0:
+        for group, (_, _, mask) in enumerate(PATTERNS):
+            if match.group(2 * group + 2) is not None:
+                counts[group == 0] += 1
+                return match.group(2 * group + 1) + mask
+    counts[0] += 1
+    return "[redacted]"
 
 
 _DEFAULT: list[Redactor] = []

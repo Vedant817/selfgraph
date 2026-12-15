@@ -9,6 +9,7 @@ from helpers import (
     KUZU,
     SQLITE,
     EmbeddedStore,
+    as_read,
     create_entities,
     employment_graph,
     fresh_graph,
@@ -232,6 +233,23 @@ def test_list_filters():
     assert len(by_from.items) == 2
 
 
+def test_an_empty_type_filter_is_rejected_like_a_blank_one_instead_of_listing_every_relation():
+    g = new_graph()
+    seed(g)
+    run(g.relations.create("person:soham", "WORKS_AT", "company:hydradb"))
+
+    for blank in ("", " "):
+        with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+            run(g.relations.list(type=blank))
+
+        async def drain(blank=blank):
+            return [r async for r in g.relations.iterate(type=blank)]
+
+        with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+            run(drain())
+    assert len(run(g.relations.list(type=None)).items) == 1
+
+
 def test_a_type_with_a_digit_before_a_letter_reads_back_and_reinserts():
     g = new_graph()
     create_entities(g, "Thing:App", "Thing:Cluster")
@@ -352,7 +370,7 @@ def test_an_update_completes_a_relation_an_interrupted_update_left_without_a_cur
     updated = run(g.relations.update(rel.id, **changes))
 
     assert (updated.revision, updated.is_current, updated.properties) == (2, True, expected)
-    assert run(g.relations.get(rel.id)) == updated
+    assert run(g.relations.get(rel.id)) == as_read(updated)
     history = run(g.relations.versions(rel.id))
     assert [(v.revision, v.is_current, v.properties) for v in history] == [
         (2, True, expected),
@@ -456,7 +474,7 @@ def test_an_insert_completes_a_relation_an_interrupted_update_left_without_a_cur
 
     assert (inserted.revision, inserted.is_current, inserted.properties) == (2, True, expected)
     assert inserted.event_time == utc(2024)
-    assert run(g.relations.get(rel.id)) == inserted
+    assert run(g.relations.get(rel.id)) == as_read(inserted)
     assert [(v.revision, v.is_current) for v in run(g.relations.versions(rel.id))] == [(2, True), (1, False)]
 
 

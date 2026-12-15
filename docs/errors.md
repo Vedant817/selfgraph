@@ -78,6 +78,11 @@ An argument, input field, or option has an invalid value. Use the message and `f
 A time takes an ISO 8601 value such as `2024-01-02T03:04:05Z`, `2024-01-02`,
 `2024-01`, or `2024` within years 1 to 9999, and the message says so when a time is at fault.
 
+`correct` on a relation or preference raises it with `field="event_time"` when
+the new start is at or after the next revision's start or the version's own
+end, such as `relation ID revision 1 cannot start at T; it must start before
+T2, when revision 2 starts`. Pick a time before that limit.
+
 Remote code fetch or ref failures, including missing git, use `invalid_argument`
 with `field="roots"`. Install git and check the repository, ref, and git access.
 The error omits the URL and git output so credentials are not exposed.
@@ -88,7 +93,7 @@ also raises `invalid_argument` with `field="roots"`, before any fetch.
 
 The call does not accept the key or option named in the message. Rename it to the `did you mean` suggestion when present; otherwise check the accepted keys for that call. Preserve the intended value.
 
-Every public method of the graph and its resources that takes arguments raises it for an option it does not take, so a misspelled keyword argument in Python is this error rather than a bare `TypeError`. The message names the method as TypeScript does, such as `unknown option 'kind' for search` or `unknown option 'as_of' for entities.get`.
+Every public method of the graph and its resources that takes arguments raises it for an option it does not take, so a misspelled keyword argument in Python is this error rather than a bare `TypeError`. The message names the method as TypeScript does, such as `unknown option 'kind' for search` or `unknown option 'valid_from' for entities.get`.
 
 #### `credential_in_project`
 
@@ -122,6 +127,15 @@ The write contains facts that do not match the strict schema. Correct the types,
 A relation over its `max_count` is a [contradiction](schema.md#contradictions).
 When the newer fact replaces the older one, contradiction mode `supersede`
 retires the older relation instead of failing.
+
+#### `schema_outdated`
+
+A newer schema version is stored in the namespace, and this graph's older schema would replace it, so the write was refused. Open the graph with the stored schema or a newer version of it, or without a schema to use the stored one. Ask the user before lowering the stored schema's version.
+
+A write stores the graph's schema in its namespace. When both versions are
+dotted numbers, such as `"2"` or `"1.4.0"`, a schema with a lower `version`
+than the stored one never replaces it, and the write raises instead. See
+[Schema versions](schema.md#schema-versions).
 
 #### `missing_package`
 
@@ -176,6 +190,20 @@ a relation in `facts` cannot list `certifications`. A stricter `schema_mode`,
 or a `schema` on a server without one, is allowed. The SDK and CLI are not
 affected.
 
+#### `tool_not_served`
+
+This MCP server leaves the tool out on purpose: it is read-only, or it keeps
+every session in one namespace. Do not retry the call under another name; use
+the tools it lists, or ask the user to restart the server with the flag the
+message names.
+
+A [read-only](mcp.md#read-only-mode) server raises it with `field="read_only"`
+for a tool that writes, and a [pinned](mcp.md#pinning-the-namespace) one with
+`field="pin_namespace"` for `use_namespace` and `run_cypher`. When the tool also
+needs a larger `--tools` profile, the message names that profile next to the
+flag. A tool that only a larger `--tools` profile serves stays
+`invalid_argument` with `field="tools"`.
+
 #### `cypher_query_limit`
 
 Shorten the Cypher statement or reduce its delimiter nesting before trying again.
@@ -222,8 +250,10 @@ nothing that time, logs the failure, and runs again on time. See
 
 The requested object id was not found in the active namespace. Check the id and namespace in the message; use the `did you mean` id when present, or list objects in that namespace to find the correct id. Do not create a placeholder to bypass the error.
 
-For an entity id, the message suggests a close existing id of the same type,
-such as `did you mean 'person:ada'?`. To stay cheap, the lookup reads at most
+For an entity id, the message names the namespace and suggests a close
+existing id of the same type, such as `did you mean 'person:ada'?`. Reads give
+the same message as `entity get`: `neighbors`, `find_path` (`path` in
+the CLI), and `retrieve` with `entity_ids`. To stay cheap, the lookup reads at most
 500 ids from each of three places: ids that share all but the last two
 characters of the missing id, ids that share the name's first character, and
 the type's first ids. It suggests the closest id among those, so in a large
@@ -308,7 +338,8 @@ The provider does not know the model. Check the model name and the provider.
 #### `invalid_llm_output`
 
 The model, or a custom LLM client, returned output that does not match the
-pass's schema. Use another model, or fix the client.
+pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use
+another model, or fix the client.
 
 #### `invalid_prompt_template`
 
@@ -384,7 +415,7 @@ This graph instance has been closed and cannot be reused. Create a new store and
 
 #### `store_closed`
 
-This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.
+This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.
 
 #### `store_unreachable`
 
@@ -396,15 +427,15 @@ Another process has the embedded database open. Stop the process holding that da
 
 #### `store_migration_required`
 
-An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run `selfgraph migrate` to copy the graph into HydraDB with its history, or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
+An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.
 
 No store is set, this project has no default SQLite file and has not been migrated, and its default Kuzu file exists, or with none `~/.selfgraph/default.kuzu` exists and the project has no local node folder yet. In the shared-file case the message also names `--store hydradb` to start this project empty. SelfGraph refuses to start an empty HydraDB graph beside it ([switching from Kuzu or SQLite](backends.md#switching-from-kuzu-or-sqlite)).
 
 #### `store_not_started`
 
-No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, `SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, then reconnect. Do not switch the store to `sqlite` unless the user asks.
+No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.
 
-No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. Without `start_local` SelfGraph only looks for the node; with it, SelfGraph found neither `graph-node` nor `docker` on PATH, `docker run` failed (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
+No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. With `start_local` off SelfGraph only looks for the node; with it on (the default), SelfGraph found neither `graph-node` nor `docker` on PATH, a docker command failed or passed its time limit (the message holds Docker's error), or the node it started did not answer within 60 seconds. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
 
 #### `store_auth_failed`
 
@@ -462,7 +493,8 @@ name a value's type as JSON does (`string`, `number`, `boolean`, `null`, `array`
 | Malformed list cursor ([paging](resources.md#listing-and-iterating)) | `invalid cursor '...'` |
 | Evidence `confidence` outside 0 to 1 (a preference `strength` reports the same way) | `evidence confidence must be between 0 and 1, got 1.5` |
 | A property or external id key named `__proto__` | `property and external id keys cannot be '__proto__'` |
-| A value JSON cannot hold, such as an infinite float | `value is not JSON-serializable: Out of range float values are not JSON compliant` |
+| A NaN or infinite number | `<field> cannot hold NaN or Infinity; use a finite number or a string` |
+| Any other value JSON cannot hold, such as an instance of a class `Foo` | `<field> cannot hold Foo values; use plain JSON` |
 | A time outside years 1 to 9999 | `<field> is outside the representable datetime range` |
 
 ### LLM and prompts
@@ -497,7 +529,7 @@ message names the variable its provider package reads, such as
 |-----------|---------|
 | Using a closed graph | `StoreError: this SelfGraph is closed; create a new SelfGraph to keep using the store` |
 | A write still running 30 seconds after `close()` started | `StoreError: this SelfGraph was closed while a write was running and the write did not finish; run it again on a new SelfGraph` |
-| Passing a closed store to a new graph (closing a graph closes its store) | `StoreError: this store is closed; create a new store for each SelfGraph` |
+| Passing a closed store to a new graph (closing the last open graph on a store closes it) | `StoreError: this store is closed because its last SelfGraph closed or close() was called on it; open a new store` |
 
 ### Wording by surface
 
@@ -513,8 +545,10 @@ Hints name the setting for the surface you use:
 
 MCP names the tool where the library names a call that has one.
 
-A missing optional package names an install command that works in every shell,
-such as `pip install "selfgraph[falkordb]"`. Times in messages are UTC with a `Z`
+A missing optional package names an install command that works in every shell.
+In Python the command installs into the running interpreter, such as
+`/path/to/venv/bin/python -m pip install "selfgraph[falkordb]"`, or goes through
+`uv tool` or `pipx` when one of them installed SelfGraph. Times in messages are UTC with a `Z`
 suffix, as in JSON output.
 
 ## Connections
@@ -671,6 +705,8 @@ Some extraction calls or items failed, and the rest was inserted. The message
 names the failure, the source, and the chunk. Insert that chunk again once the
 cause is fixed.
 
+A failed extraction call is also logged at WARNING on the `selfgraph` logger.
+
 #### `dropped_reserved_relation`
 
 A relation or decision step used a reserved type, so it was dropped. Use another
@@ -728,7 +764,10 @@ server's working directory.
 `remove_missing` retired nothing in that call. The message names the source and
 the failure. Sync again once the cause is fixed.
 
-The source gets the status `failed`, and the sources after it still run.
+The source gets the status `failed`, and the sources after it still run. An
+LLM error that every source would hit (`llm_auth_failed`,
+`llm_model_not_found`, `missing_package`) is raised instead, once, and stops
+the sync.
 
 #### `folder_conflict`
 
@@ -754,6 +793,15 @@ once.
 One warning covers the whole sync. The message counts the sources and names the
 tier this sync runs, and the tier they were last extracted with when it was
 `regex`, `spacy`, or `custom` under the same chunking.
+
+#### `source_unchanged`
+
+`insert.text` made no extraction and no writes, because a current, complete
+version of its `source_id` already holds this exact text, with the same
+`event_time` and metadata, extracted with the same extraction settings. Pass
+`force` to extract it again.
+
+The message names the source and the stored version id.
 
 #### `grammar_missing`
 

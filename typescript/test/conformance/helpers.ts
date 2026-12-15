@@ -47,6 +47,7 @@ export function py(
     | "pinned_unicode"
     | "term_folding"
     | "answerable_passages"
+    | "unspaced_scripts"
     | "kuzu_statements"
     | "kuzu_cut_update"
     | "kuzu_cut_delete"

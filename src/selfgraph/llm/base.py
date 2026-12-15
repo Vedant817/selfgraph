@@ -22,12 +22,13 @@ from ..errors import (
     ValidationError,
     _connect_failure,
     error_reason,
+    install_command,
     mask_uri,
     redact_uri,
     setting_hint,
 )
 from ..ids import type_name
-from ..models import _KNOWN_PROVIDERS, LLMConfig, as_input, did_you_mean, suggest_key
+from ..models import _KNOWN_PROVIDERS, LLM_MAX_TOKENS, LLMConfig, as_input, did_you_mean, suggest_key
 from ..protocols import Embedder, LLMClient, Provider, Reranker
 
 __all__ = ["build_embedder", "build_llm_client", "build_provider", "resolve_llm", "summarize_error"]
@@ -48,7 +49,7 @@ _SUMMARY_LIMIT = 300
 _RETRY_DELAY = 2.0
 _RETRY_AFTER_LIMIT = 60.0
 _ROUTED_PROVIDERS = _KNOWN_PROVIDERS - {"fireworks", "gateway", "google", "togetherai", "vertex"}
-_MISSING_LLM_PACKAGE = "an LLM needs the 'instructor' and 'litellm' packages; pip install \"selfgraph[llm]\""
+_MISSING_LLM_PACKAGE = "an LLM needs the 'instructor' and 'litellm' packages; {}"
 
 
 def _drop_reraised(record: logging.LogRecord) -> bool:
@@ -215,6 +216,13 @@ def _fatal(exc: BaseException, config: LLMConfig, model: str) -> ExtractionError
         name = type(err).__name__
         status = getattr(err, "status_code", None)
         text = str(err)
+        if name == "IncompleteOutputException":
+            return ExtractionError(
+                f"LLM model {config.model!r} stopped at max_tokens {config.max_tokens or LLM_MAX_TOKENS} before "
+                f"finishing its reply; raise max_tokens in the LLM config or llm_tasks, or pass "
+                f"{setting_hint('llm_max_tokens')}",
+                code="invalid_llm_output",
+            )
         if _MISSING_KEY.search(text):
             var = _KEY_ENV.get(provider.lower()) or (found.group(0) if (found := _KEY_VAR.search(text)) else None)
             own = f"the provider's {var} variable" if var else "the provider's own key variable"
@@ -323,10 +331,11 @@ def check_llm_config(config: LLMConfig) -> None:
 class _UnifiedLLMClient:
     def __init__(self, config: LLMConfig) -> None:
         if any(importlib.util.find_spec(name) is None for name in ("instructor", "litellm")):
-            raise SetupError(_MISSING_LLM_PACKAGE, code="missing_package")
+            raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package")
         check_llm_config(config)
         self._config = config
         self.concurrency = config.concurrency
+        self.max_tokens = config.max_tokens
         self.base_url = config.base_url
         prefixed = config.model.lower().startswith(f"{config.provider.lower()}/")
         self._model = config.model if prefixed else f"{config.provider}/{config.model}"
@@ -345,7 +354,7 @@ class _UnifiedLLMClient:
             import litellm
             from litellm import acompletion
         except ImportError as exc:  # pragma: no cover
-            raise SetupError(_MISSING_LLM_PACKAGE, code="missing_package") from exc
+            raise SetupError(_MISSING_LLM_PACKAGE.format(install_command("llm")), code="missing_package") from exc
         litellm.suppress_debug_info = True
         litellm.set_verbose = False
         retry_logger = logging.getLogger("instructor.v2.retry")
@@ -372,7 +381,12 @@ class _UnifiedLLMClient:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        kwargs = {"max_retries": self._config.max_retries, "num_retries": 0, "drop_params": True}
+        kwargs = {
+            "max_retries": self._config.max_retries,
+            "num_retries": 0,
+            "drop_params": True,
+            "max_tokens": self._config.max_tokens or LLM_MAX_TOKENS,
+        }
         if _sends_temperature(self._model):
             kwargs["temperature"] = self._config.temperature
         if self._config.base_url is not None:
@@ -422,7 +436,7 @@ class _LibraryEmbedder:
             from litellm import aembedding
         except ImportError as exc:
             raise ExtractionError(
-                'embeddings need the optional LLM dependencies; pip install "selfgraph[llm]"',
+                f"embeddings need the optional LLM dependencies; {install_command('llm')}",
                 code="missing_package",
             ) from exc
         config = self._config
@@ -469,6 +483,25 @@ def build_llm_client(config: LLMConfig | str) -> LLMClient:
     @return (LLMClient): the client.
     """
     return _UnifiedLLMClient(model_shorthand(config) if isinstance(config, str) else config)
+
+
+def with_max_tokens(client: LLMClient, limit: int | None, field: str) -> LLMClient:
+    """Give a client built from LLM settings another max_tokens.
+
+    @param client (LLMClient): the client.
+    @param limit (int | None): the output token limit, or None to keep the client's own.
+    @param field (str): the setting that asks for the limit, for the error.
+    @return (LLMClient): the client with that limit; raises ValidationError for a client object SelfGraph did not build.
+    """
+    if limit is None or getattr(client, "max_tokens", None) == limit:
+        return client
+    if not isinstance(client, _UnifiedLLMClient):
+        raise ValidationError(
+            f"{field} needs a model given as provider/model or LLM settings, not a client object",
+            code="invalid_setting",
+            field=field,
+        )
+    return _UnifiedLLMClient(client._config.model_copy(update={"max_tokens": limit}))
 
 
 class _ProviderAdapter:

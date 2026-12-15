@@ -2,14 +2,21 @@
   (decorated_definition definition: (function_definition name: (identifier) @local.definition.field))))
 
 [(module) (function_definition) (class_definition) (lambda)] @local.scope
+[(list_comprehension) (set_comprehension) (dictionary_comprehension) (generator_expression)] @local.scope.comprehension
 
 (parameters (identifier) @local.definition)
+(lambda_parameters (identifier) @local.definition)
+[(list_splat_pattern (identifier) @local.definition) (dictionary_splat_pattern (identifier) @local.definition)]
+(case_pattern (dotted_name . (identifier) @local.definition .))
+(case_pattern (as_pattern (identifier) @local.definition .))
+(keyword_pattern (identifier) (dotted_name . (identifier) @local.definition .))
+(splat_pattern (identifier) @local.definition)
 (typed_parameter (identifier) @local.definition type: (type) @local.type)
 (typed_default_parameter name: (identifier) @local.definition type: (type) @local.type)
 (default_parameter name: (identifier) @local.definition value: (_) @local.value)
 (assignment left: (identifier) @local.definition type: (type)? @local.type right: (_)? @local.value)
 (assignment left: (identifier) @local.definition right: (await (_) @local.value))
-(named_expression name: (identifier) @local.definition value: (_) @local.value)
+(named_expression name: (identifier) @local.definition.walrus value: (_) @local.value)
 ((assignment left: (identifier) @local.definition right: (call function: [(identifier) (attribute)] @_cast
   arguments: (argument_list . [(identifier) (attribute) (string)] @local.type)))
   (#match? @_cast "^(typing[.])?cast$"))
@@ -27,6 +34,8 @@
   right: (conditional_expression (_) @local.value .))
   (#any-of? @_self "self" "cls"))
 (for_statement left: (identifier) @local.definition.loop right: (_) @local.value)
+(for_in_clause left: (identifier) @local.definition.loop right: (_) @local.value)
+(for_in_clause left: [(pattern_list (identifier) @local.definition) (tuple_pattern (identifier) @local.definition)])
 (assignment left: (identifier) @local.definition.loop right: (subscript value: (_) @local.value))
 (as_pattern (_) @local.value alias: (as_pattern_target (identifier) @local.definition.enter))
 ((call function: (identifier) @_isinstance
@@ -52,10 +61,15 @@
   name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @local.definition.import))
 (import_from_statement module_name: (_) @import.module (wildcard_import) @import.star)
 
+(class_definition) @route.class
 ((decorated_definition
-  (decorator (call function: (attribute attribute: (identifier) @route.verb) arguments: (argument_list . (string) @route.path)))
+  (decorator (call function: (attribute object: (_) @route.router attribute: (identifier) @route.verb)
+    arguments: (argument_list . (string) @route.path)))
   definition: (function_definition) @route.handler)
   (#any-of? @route.verb "get" "post" "put" "patch" "delete" "route"))
+((assignment left: (identifier) @route.mount right: (call
+  function: [(identifier) @route.factory (attribute attribute: (identifier) @route.factory)] arguments: (_) @route.arguments))
+  (#any-of? @route.factory "APIRouter" "Blueprint"))
 ((decorator (call function: (attribute attribute: (identifier) @route.verb)
   arguments: (argument_list (keyword_argument name: (identifier) @_methods value: (_) @route.methods))))
   (#eq? @route.verb "route")

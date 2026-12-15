@@ -3,8 +3,10 @@ from __future__ import annotations
 import errno
 import functools
 import json
+import os
 import re
 import socket
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +35,7 @@ ErrorCode = Literal[
     "embedder_required",
     "schema_required",
     "schema_violation",
+    "schema_outdated",
     "immutable_identity",
     "external_id_conflict",
     "unknown_reference",
@@ -46,6 +49,7 @@ ErrorCode = Literal[
     "read_only_query",
     "remote_code_disabled",
     "profile_required",
+    "tool_not_served",
     "cypher_query_limit",
     "cypher_run_limit",
     "scan_too_large",
@@ -118,6 +122,11 @@ HINTS: dict[ErrorCode, str] = {
         "endpoints, or relation counts identified in the message and retry the write. Ask the user before "
         "changing the schema or its mode."
     ),
+    "schema_outdated": (
+        "A newer schema version is stored in the namespace, and this graph's older schema would replace it, "
+        "so the write was refused. Open the graph with the stored schema or a newer version of it, or without "
+        "a schema to use the stored one. Ask the user before lowering the stored schema's version."
+    ),
     "immutable_identity": (
         "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints "
         "and type, or a preference's subject, stance, key, and value. Create a new object instead of updating "
@@ -169,6 +178,11 @@ HINTS: dict[ErrorCode, str] = {
         "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask "
         "the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`."
     ),
+    "tool_not_served": (
+        "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one "
+        "namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart "
+        "the server with the flag the message names."
+    ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
     "cypher_run_limit": (
         "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's "
@@ -207,8 +221,8 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "llm_model_not_found": "The provider does not know the model. Check the model name and the provider.",
     "invalid_llm_output": (
-        "The model, or a custom LLM client, returned output that does not match the pass's schema. Use "
-        "another model, or fix the client."
+        "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply "
+        "cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client."
     ),
     "invalid_prompt_template": (
         "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than "
@@ -231,8 +245,8 @@ HINTS: dict[ErrorCode, str] = {
         "before making another call."
     ),
     "store_closed": (
-        "This store instance has been closed, possibly by closing its graph. Create a new store for the new "
-        "graph; do not reuse the closed store."
+        "This store instance has been closed because the last SelfGraph using it closed or close() was called "
+        "on the store. Open a new store for the next graph; do not reuse the closed store."
     ),
     "store_unreachable": (
         "The connection to the backend failed. Check the host, port, and reason in the message, verify the "
@@ -246,14 +260,16 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "store_migration_required": (
         "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run "
-        "`selfgraph migrate` to copy the graph into HydraDB with its history, or set the store to `kuzu` to keep "
-        "using that file. Do not delete the Kuzu file."
+        "the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph "
+        "migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent "
+        "so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the "
+        "Kuzu file."
     ),
     "store_not_started": (
         "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the "
-        "message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, "
-        "`SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, "
-        "then reconnect. Do not switch the store to `sqlite` unless the user asks."
+        "message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node "
+        "(`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start "
+        "command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks."
     ),
     "store_auth_failed": (
         "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, "
@@ -425,6 +441,11 @@ WARNING_HINTS: dict[str, str] = {
         "other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the "
         "same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, "
         "since spaCy runs only in Python. After a change you made on purpose, this shows once."
+    ),
+    "source_unchanged": (
+        "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` "
+        "already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction "
+        "settings. Pass `force` to extract it again."
     ),
     "grammar_missing": (
         "`code.index` parsed no file, because no grammar is installed for the languages of the files it found. "
@@ -610,7 +631,9 @@ CLOSED_WRITE_MESSAGE = (
 LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
 RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
-STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
+STORE_CLOSED_MESSAGE = (
+    "this store is closed because its last SelfGraph closed or close() was called on it; open a new store"
+)
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
 STORE_HYDRADB_HINT = 'pass store="hydradb" (or SELFGRAPH_STORE=hydradb)'
@@ -619,6 +642,71 @@ OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
 RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
+
+
+def on_path(name: str) -> str | None:
+    """Find an executable in the non-empty PATH entries only.
+
+    shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
+    `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
+
+    @param name (str): the command, such as docker.
+    @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        for suffix in suffixes if folder else ():
+            path = os.path.join(folder, name + suffix)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def pip_command() -> list[str]:
+    """The command that installs packages into this interpreter, through uv when it is on the path.
+
+    @return (list[str]): the command, before the package specs.
+    """
+    uv = on_path("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+
+
+def install_command(*extras: str) -> str:
+    """The shell command that adds selfgraph extras the way this selfgraph was installed: uv tool, pipx, or pip.
+
+    A uv tool or pipx environment keeps a receipt in its folder, and a plain pip install there is lost on the next
+    tool upgrade, so the command goes through the tool instead. Any other environment gets a pip command bound to
+    this interpreter, because agents run <venv>/bin/selfgraph without activating the venv, and a bare pip there
+    can belong to another environment.
+
+    @param extras (str): the extras to add, such as kuzu.
+    @return (str): the command, such as `uv tool install "selfgraph[mcp,kuzu]" --force`.
+    """
+    prefix = Path(sys.prefix)
+    try:
+        receipt = (prefix / "uv-receipt.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        receipt = None
+    if receipt is not None:
+        entry = re.search(r'\{\s*name\s*=\s*"selfgraph"[^}]*\}', receipt)
+        kept = re.search(r"extras\s*=\s*\[([^\]]*)\]", entry.group(0)) if entry else None
+        names = dict.fromkeys([*re.findall(r'"([^"]+)"', kept.group(1) if kept else ""), *extras])
+        return f'uv tool install "selfgraph[{",".join(names)}]" --force'
+    if (prefix / "pipx_metadata.json").is_file():
+        from importlib.metadata import PackageNotFoundError, requires
+
+        try:
+            requirements = requires("selfgraph") or []
+        except PackageNotFoundError:
+            requirements = []
+        wanted = [
+            requirement.split(";")[0].strip()
+            for requirement in requirements
+            if any(re.search(rf"extra\s*==\s*['\"]{re.escape(extra)}['\"]", requirement) for extra in extras)
+        ]
+        return "pipx inject selfgraph " + " ".join(f'"{name}"' for name in wanted or extras)
+    pip = " ".join(f'"{part}"' if " " in part else part for part in pip_command())
+    return f'{pip} "selfgraph[{",".join(extras)}]"'
 
 
 def needs_llm(what: str) -> ValidationError:
@@ -705,7 +793,7 @@ _SURFACE_HINTS = (
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "start_local")
+        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
     ),
 )
 _MCP_HINTS = (

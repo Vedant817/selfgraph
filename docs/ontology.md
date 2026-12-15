@@ -7,6 +7,8 @@ reusable definitions. They are plain data. Nothing here calls an LLM.
 ## Terms
 
 ```python
+from selfgraph import Schema
+
 schema = Schema(
     entities=[
         {

@@ -57,10 +57,10 @@ function suite(spec: StoreSpec): void {
       uncited: ["Yes."],
       unsupported: [
         { sentence: "It is in Berlin [1, 9]!", cited: [1, 9], missing: ["Berlin"] },
-        { sentence: "Bob runs it [1].", cited: [1], missing: ["Bob"] },
+        { sentence: "Bob runs it [1].", cited: [1], missing: ["Bob", "runs"] },
       ],
     });
-    const good = `Ann leads Acme since 2019 [${ceo}].\n\nAcme has 40 engineers [1].`;
+    const good = `Ann is CEO of Acme since 2019 [${ceo}].\n\nAcme has 40 engineers [1].`;
     expect(checkCitations(good, result).ok).toBe(true);
     expect(checkCitations(good, JSON.parse(JSON.stringify(result))).ok).toBe(true);
     expect(checkCitations(good, result.evidence).ok).toBe(true);
@@ -131,7 +131,13 @@ it("continues MCP numbering across retrieves and resets it on a namespace switch
   expect("evidence" in ((await callTool("retrieve", { query: "Acme" })).result as object)).toBe(false);
   expect([...first, ...second].map((r) => r.n)).toEqual([...first, ...second].map((_, i) => i + 1));
   const last = second.find((r) => r.text.includes("CEO_OF"))!.n;
-  const checked = () => callTool("check_citations", { answer: `Ann leads Acme [${last}].` });
+  const checked = () => callTool("check_citations", { answer: `Ann is CEO of Acme [${last}].` });
+  const leads = await callTool("check_citations", {
+    answer: `Ann is CEO of Acme [${last}]. Ann leads Acme [${last}].`,
+  });
+  expect((leads.result as { unsupported: unknown }).unsupported).toEqual([
+    { sentence: `Ann leads Acme [${last}].`, cited: [last], missing: ["leads"] },
+  ]);
   expect(await checked()).toMatchObject({ result: { ok: true } });
   await callTool("use_namespace", { namespace: uniqueNs("cite-other") });
   const failed = await checked();
@@ -155,6 +161,103 @@ it("never gives concurrent MCP retrieves in one session the same number", async 
   const numbers = [...first!, ...second!].map((r) => r.n).sort((a, b) => a - b);
   expect(numbers).toEqual(numbers.map((_, i) => i + 1));
   const [a, b] = [first!, second!].map((held) => held.find((r) => r.text.includes("CEO_OF"))!.n);
-  const checked = await callTool("check_citations", { answer: `Ann leads Acme [${a}]. Ann runs Acme [${b}].` });
-  expect(checked).toMatchObject({ result: { ok: true } });
+  const checked = await callTool("check_citations", { answer: `Ann is CEO of Acme [${a}]. Ann runs Acme [${b}].` });
+  const report = checked.result as { unknown: number[]; unsupported: Array<{ missing: string[] }> };
+  expect([report.unknown, report.unsupported.map((u) => u.missing)]).toEqual([[], [["runs"]]]);
+});
+
+it("checks lowercase words, and one entity record per claim", () => {
+  const evidence = [
+    { n: 1, kind: "entity", id: "person:priya-raman", text: "Priya Raman (Person)" },
+    { n: 2, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" },
+    { n: 3, kind: "relation", id: "r1", text: "Priya Raman WORKS_AT Acme. Acme stores orders in Postgres." },
+  ];
+  const answers: Record<string, string[]> = {
+    "Priya Raman leads the Platform Team [1, 2].": ["leads", "Platform", "Team"],
+    "Priya Raman is in the Platform Team [1, 2].": ["Platform", "Team"],
+    "Priya Raman owns a robot named zed [1].": ["owns", "robot", "named", "zed"],
+    "Acme stores orders in mysql [3].": ["mysql"],
+    "Acme stores orders in MySQL [3].": ["MySQL"],
+  };
+  for (const [answer, missing] of Object.entries(answers)) {
+    const report = checkCitations(answer, evidence);
+    expect([report.ok, report.unsupported.map((u) => u.missing)]).toEqual([false, [missing]]);
+  }
+  for (const answer of [
+    "Priya Raman works at Acme [3].",
+    "Priya Raman is a person [1].",
+    "Acme stores orders [1, 3].",
+  ]) {
+    expect(checkCitations(answer, evidence).ok).toBe(true);
+  }
+});
+
+it("keeps abbreviations inside cited sentences while splitting real sentence ends", () => {
+  const evidence = [
+    {
+      n: 1,
+      kind: "passage",
+      id: "p1",
+      text: "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities. No. 1",
+    },
+    { n: 2, kind: "passage", id: "p2", text: "European grid assets expanded." },
+  ];
+  for (const answer of [
+    "Duke Energy Corp. operates utilities [1].",
+    "Duke Energy Corp. operates No. 1 [1].",
+    "NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities [1].",
+    "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
+  ]) {
+    expect(checkCitations(answer, evidence).ok).toBe(true);
+  }
+  const ev = [
+    { n: 1, kind: "passage", id: "p1", text: "Ann acquired Globex." },
+    { n: 2, kind: "passage", id: "p2", text: "She leads sales." },
+  ];
+  for (const [answer, first] of [
+    ["Bob said no. Ann acquired Globex [1].", "Bob said no."],
+    ["Acme Corp. She leads sales [2].", "Acme Corp."],
+    ["Bob said no. she leads sales [2].", "Bob said no."],
+  ] as const) {
+    const report = checkCitations(answer, ev);
+    expect([report.uncited, report.unsupported]).toEqual([[first], []]);
+  }
+  const split = checkCitations("U.S. utilities operate. European grid assets expanded [2].", evidence);
+  expect([split.uncited, split.unsupported]).toEqual([["U.S. utilities operate."], []]);
+  const splitQ = checkCitations("Did it operate in the U.S.? European grid assets expanded [2].", evidence);
+  expect([splitQ.ok, splitQ.uncited, splitQ.unsupported]).toEqual([false, ["Did it operate in the U.S.?"], []]);
+  const uncited = checkCitations("Duke Energy Corp. operates in the U.S.", evidence);
+  expect([uncited.ok, uncited.uncited]).toEqual([false, ["Duke Energy Corp. operates in the U.S."]]);
+});
+
+it("supports with the best entity record in any order, and keeps clitics whole", () => {
+  const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
+  const head = {
+    n: 2,
+    kind: "entity",
+    id: "person:priya-raman",
+    text: "Priya Raman (Person) {role=head of Platform Team}",
+  };
+  for (const evidence of [
+    [team, head],
+    [
+      { ...head, n: 1 },
+      { ...team, n: 2 },
+    ],
+  ]) {
+    expect(checkCitations("Priya Raman is head of Platform Team [1, 2].", evidence).ok).toBe(true);
+    const report = checkCitations("Priya Raman leads Platform Team [1, 2].", evidence);
+    expect(report.unsupported.map((u) => u.missing)).toEqual([["leads"]]);
+  }
+  const relation = [{ n: 1, kind: "relation", id: "r1", text: "Ann -[CEO_OF]-> Acme" }];
+  expect(checkCitations("Ann is Acme's CEO [1].", relation).ok).toBe(true);
+  expect(checkCitations("ANN IS ACME'S CEO [1].", relation).ok).toBe(true);
+  for (const answer of [
+    "Ann doesn't run Acme [1].",
+    "Ann can't run Acme [1].",
+    "Ann won’t run Acme [1].",
+    "Can't Ann run Acme [1].",
+  ]) {
+    expect(checkCitations(answer, relation).unsupported.map((u) => u.missing)).toEqual([["run"]]);
+  }
 });

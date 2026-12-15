@@ -1,12 +1,14 @@
 import { basename, normalize } from "node:path";
 import { comparePy, cpLen, isPlainObject, PY_WS_CLASS, pyStrip } from "../internal/py.js";
+import type { CodeNotice } from "../models.js";
 import { type ModuleSpec, type ResolveSpec, tables } from "./languages.js";
-import type { Binding, Declaration, FileModel, ProjectModel, Request, ResolvedEdge } from "./model.js";
+import type { Binding, Declaration, FileModel, ModuleRef, ProjectModel, Request, ResolvedEdge } from "./model.js";
 
 export const CONFIG_FILES = ["tsconfig.json", "jsconfig.json", "package.json", "go.mod", "Cargo.toml"] as const;
 const TYPE_KINDS = new Set(["class", "struct", "interface", "enum", "type"]);
 const FUNC_KINDS = new Set(["function", "method"]);
 const DEPTH = 6;
+export const PLACES: Record<string, string> = { root: "", lib: "lib", src: "src" };
 const WS = "[ \\t\\n\\r\\f\\v]";
 const IDENT = /^[$@#]?[A-Za-z_][A-Za-z0-9_$]*$/;
 const TYPE = /^\\?[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::|\\)[A-Za-z_$][A-Za-z0-9_$]*)*$/;
@@ -249,7 +251,7 @@ function norm(path: string): string {
  * @param path (string): the path.
  * @return (string): everything before the last slash, or "".
  */
-function dirname(path: string): string {
+export function dirname(path: string): string {
   const slash = path.lastIndexOf("/");
   return slash < 0 ? "" : path.slice(0, slash);
 }
@@ -531,6 +533,7 @@ class File {
   readonly spaces = new Map<string, Sym>();
   readonly scopes: Scope[];
   readonly scopeStarts: number[];
+  readonly comprehensions: Set<string>;
   readonly top: Scope;
 
   constructor(readonly model: FileModel) {
@@ -555,6 +558,7 @@ class File {
     for (const [a, b] of model.scopes) if (a > 0 || b < whole) spans.set(`${a}:${b}`, [a, b]);
     this.scopes = [...spans.values()].sort((x, y) => x[0] - y[0] || y[1] - x[1]).map(([a, b]) => new Scope(a, b));
     this.scopeStarts = this.scopes.map((s) => s.start);
+    this.comprehensions = new Set((model.comprehensions ?? []).map(([a, b]) => `${a}:${b}`));
     const stack: Scope[] = [];
     for (const scope of this.scopes) {
       while (stack.length && stack[stack.length - 1]!.end < scope.end) stack.pop();
@@ -630,11 +634,13 @@ class Resolver {
   readonly byPath = new Map<string, File>();
   readonly cache = new Map<string, unknown>();
   readonly active = new Set<string>();
+  readonly starred = new Map<string, [boolean, Value | null]>();
   readonly packages = new Map<string, Map<string, Sym[]>>();
   readonly packageFiles = new Map<string, File[]>();
   readonly extensions = new Map<string, Map<string, Sym[]>>();
   readonly globals = new Map<string, [File, Binding][]>();
   deep = false;
+  cut = false;
 
   constructor(project: ProjectModel) {
     this.roots = project.roots;
@@ -747,14 +753,17 @@ class Resolver {
         scope = scope.parent;
       }
       add(scope, sym.name, ["sym", sym]);
+      scope.names.get(sym.name)!.sort(([, a], [, b]) => Number((a as Sym).decl.stub) - Number((b as Sym).decl.stub));
       sym.home = scope;
     }
     for (const b of [...f.model.bindings].sort((a, b) => Number(a.kind === "write") - Number(b.kind === "write"))) {
       let scope = this.scopeAt(f, b.span.start);
       if (b.kind === "write") {
         while (scope.parent !== null && !scope.names.has(b.name)) scope = scope.parent;
+      } else if (b.kind === "walrus") {
+        while (scope.parent !== null && f.comprehensions.has(`${scope.start}:${scope.end}`)) scope = scope.parent;
       }
-      if (["var", "loop", "enter", "write"].includes(b.kind)) add(scope, b.name, ["var", b]);
+      if (["var", "loop", "enter", "write", "walrus"].includes(b.kind)) add(scope, b.name, ["var", b]);
       else if (b.kind === "using" || b.kind === "bound") add(scope, b.name, [b.kind, b]);
       else if (b.kind === "import") add(scope, this.local(f, b), ["import", b]);
       else if (b.kind === "star" && b.name === "global") {
@@ -1079,6 +1088,7 @@ class Resolver {
       const held = entries.filter((entry) => entry[0] === "var").map(([, value]) => value as Binding);
       const before = f.r.shadows ? held.filter((b) => f.slice(b.span.end, offset).includes(";")) : [];
       if (held.length && !types) return ["var", [f, before.length ? before.slice(-1) : held], "scope"];
+      if (entries.some(([kind]) => kind === "import")) return null;
       const stars: [File, Binding][] = scope.stars.map((star) => [f, star]);
       if (scope.parent === null) stars.push(...(this.globals.get(`${f.root}\0${f.model.source.language}`) ?? []));
       if (declared) deferred.push(...stars);
@@ -1282,7 +1292,7 @@ class Resolver {
       return null;
     }
     let module = lifted;
-    if (!member && !b.name && f.m.local === "first") module = module.split(sep)[0]!;
+    if (!member && !b.name && b.kind !== "star" && f.m.local === "first") module = module.split(sep)[0]!;
     let result = this.module(f, module);
     if (member) {
       result = this.member(result, member, types) ?? this.module(f, this.join(f, module, member));
@@ -1305,7 +1315,7 @@ class Resolver {
       }
     }
     this.active.delete(key);
-    this.cache.set(key, result);
+    if (!this.cut) this.cache.set(key, result);
     return result;
   }
 
@@ -1400,7 +1410,8 @@ class Resolver {
       let hit: Value | null;
       if (name === "default") {
         const exported = m.model.bindings.filter((b) => b.kind === "default").map((b) => b.name);
-        hit = exported.length ? this.top(m, exported[0]!, types) : null;
+        const held = exported[0] ?? (m.top.names.has(name) ? name : null);
+        hit = held !== null ? this.top(m, held, types) : null;
       } else {
         hit = this.top(m, name, types);
       }
@@ -1432,11 +1443,40 @@ class Resolver {
         if (hit !== null) return ["sym", hit];
       }
     }
+    return m.top.stars.length ? this.throughStars(m, name, types) : null;
+  }
+
+  /**
+   * Look a name up through a file's star imports, reading each file once per search so a cycle of them ends.
+   *
+   * @param m (File): the file.
+   * @param name (string): the name.
+   * @param types (boolean): whether the name is in a type position.
+   * @return (Value | null): the binding, or null.
+   */
+  throughStars(m: File, name: string, types: boolean): Value | null {
+    const key = `${m.sid}\0${name}\0${types}`;
+    const held = this.starred.get(key);
+    if (held !== undefined) {
+      this.cut = this.cut || !held[0];
+      return held[1];
+    }
+    const outermost = !this.starred.size;
+    this.starred.set(key, [false, null]);
+    let found: Value | null = null;
     for (const star of m.top.stars) {
       const hit = this.member(this.importOf(m, star), name, types);
-      if (hit !== null && hit[0] !== "mod") return hit;
+      if (hit !== null && hit[0] !== "mod") {
+        found = hit;
+        break;
+      }
     }
-    return null;
+    this.starred.set(key, [true, found]);
+    if (outermost) {
+      this.starred.clear();
+      this.cut = false;
+    }
+    return found;
   }
 
   /**
@@ -1496,7 +1536,7 @@ class Resolver {
           const parts = f.dir ? f.dir.split("/") : [];
           for (let i = parts.length; i >= 0; i--) bases.push([f.root, parts.slice(0, i).join("/")]);
         } else {
-          const places: Record<string, string> = { file: f.dir, root: "", lib: "lib" };
+          const places: Record<string, string> = { file: f.dir, ...PLACES };
           bases.push([f.root, Object.hasOwn(places, where) ? places[where]! : this.anchor(f, where)]);
         }
       }
@@ -1995,7 +2035,11 @@ class Resolver {
       }
       const held = current.fields.get(name);
       if (held?.length) {
+        const key = `method\0${current.id}\0${name}`;
+        if (this.active.has(key)) return null;
+        this.active.add(key);
         const outcomes = held.map(([f, b]) => this.evaluate(f, b.span.start, b.value, 1));
+        this.active.delete(key);
         const found =
           this.declared(
             held.map(([, b]) => b),
@@ -2772,6 +2816,33 @@ class Resolver {
   }
 
   /**
+   * Add a notice for an import that names a top-level runtime package of the index but no indexed file.
+   *
+   * @param f (File): the importing file.
+   * @param ref (ModuleRef): the import, which resolved to no file.
+   */
+  unresolved(f: File, ref: ModuleRef): void {
+    const head = ref.specifier.split(f.m.separator ?? "/")[0]!;
+    if (f.m.packages === undefined || (f.m.stdlib ?? []).includes(head)) return;
+    if (!this.cache.has("packages")) {
+      const dirs = new Set(
+        this.files
+          .filter((o) => (o.m.packages ?? []).slice(0, 1).includes(basename(o.path)))
+          .map((o) => `${o.root}\0${o.dir}`),
+      );
+      const tops = this.files.filter(
+        (o) => o.dir && dirs.has(`${o.root}\0${o.dir}`) && !dirs.has(`${o.root}\0${dirname(o.dir)}`),
+      );
+      this.cache.set("packages", new Set(tops.map((o) => basename(o.dir))));
+    }
+    if (!(this.cache.get("packages") as Set<string>).has(head)) return;
+    const line = ref.span.line;
+    const message = `line ${line} imports ${ref.specifier}, which names the package ${head} in the index but no indexed file; calls through it are not linked`;
+    const notice: CodeNotice = { path: f.sid, line, code: "unresolved_import", message };
+    f.model.notices.push(notice);
+  }
+
+  /**
    * Resolve every import, base, call, route handler, and client call of the project.
    *
    * @return (ResolvedEdge[]): the edges, file by file in path order, each in document order.
@@ -2836,6 +2907,7 @@ class Resolver {
             if (!targets.includes(target)) targets.push(target);
           }
         }
+        if (!targets.length) this.unresolved(f, ref);
         const type = reexports.has(ref.span.start) ? "REEXPORTS" : "IMPORTS";
         for (const target of targets) {
           if (target === f) continue;

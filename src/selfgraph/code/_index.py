@@ -16,7 +16,7 @@ from .. import _ops
 from .._redact import redacted_warning
 from .._serde import L_ENTITY, L_SOURCE_VERSION, decode_entity, now
 from .._tracing import code_index_attributes, traced_method
-from ..errors import ValidationError
+from ..errors import ValidationError, install_command
 from ..ids import canonical_entity_id, content_hash, source_version_id, type_name
 from ..models import (
     ChangeImpactResult,
@@ -288,13 +288,13 @@ class Code:
                 )
             else:
                 models.append(model)
-                notices.extend(model.notices)
         configs = await asyncio.to_thread(_configs, real)
         project = ProjectModel(roots=real, names=prefixes, files=models, configs=configs)
         assign_ids(project)
         edges: dict[str, list[ResolvedEdge]] = {}
         for edge in await asyncio.to_thread(resolve, project):
             edges.setdefault(edge.source_id, []).append(edge)
+        notices.extend(notice for model in models for notice in model.notices)
         facts = [(model, file_facts(model, edges.get(model.source.source_id, []))) for model in models]
         for kind, bound in (("entities", bounds.entities), ("relations", bounds.relations)):
             if sum(len(f[kind]) for _, f in facts) > bound:
@@ -317,7 +317,7 @@ class Code:
                 InsertWarning(
                     code="grammar_missing",
                     message=f"no file was parsed because no grammar is installed for {', '.join(missing)}; install "
-                    'them with pip install "selfgraph[code]" in Python, or npm install web-tree-sitter and the '
+                    f"them with {install_command('code')} in Python, or npm install web-tree-sitter and the "
                     "grammar packages of your languages in TypeScript",
                 )
             )

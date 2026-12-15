@@ -16,8 +16,8 @@ To use the MCP server as your memory (when to recall, what to save), read `refer
 
 ## Setup
 
-Run `npm install @hydradb/selfgraph`, plus `kuzu` for an embedded store and `ai` with a
-provider package such as `@ai-sdk/anthropic` for extraction.
+Run `npm install @hydradb/selfgraph`; the embedded SQLite store needs Node 22.13 or newer and
+no extra package. Add `ai` with a provider package such as `@ai-sdk/anthropic` for extraction.
 Configure the store and namespace before writing. `npx selfgraph init` checks the connection.
 `npx selfgraph install` adds the MCP server and this directory to a supported agent config.
 Use `npx selfgraph readiness` to check reachability and graph contents. The helper
@@ -41,9 +41,9 @@ with `graph.checkCitations(answer, result)`. Missing evidence means the graph ca
 ## End to end
 
 ```ts
-import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
+import { SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
-const graph = new SelfGraph(new KuzuStore("notes.kuzu"), { extraction: "regex" });
+const graph = new SelfGraph(new SQLiteStore("notes.sqlite"), { extraction: "regex" });
 try {
   await graph.insert.text("Ann works at Acme.", { source_id: "note" });
   const result = await graph.retrieve("Ann");
@@ -61,7 +61,8 @@ With no LLM configured, extract the facts yourself instead of relying on the heu
 extractor: give entities real types, name the relations, and pass them with the text.
 
 ```ts
-await graph.insert.text(text, { source_id: "note", facts: { entities: [...], relations: [...] } });
+const text = "Ann works at Acme.";
+await graph.insert.text(text, { source_id: "note", facts: { entities: [{ type: "Person", name: "Ann" }], relations: [] } });
 ```
 
 Nothing is extracted. The text is still stored as the source, so passages, citations, and

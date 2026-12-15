@@ -839,3 +839,148 @@ def test_retrieve_marks_a_reversed_decision_in_every_context_format():
         if fmt != "json":
             assert f"GRAPH [reversed] | {reversed_line}" in res.context
             assert f"GRAPH | {live_line}" in res.context and f"GRAPH | {forged_line}" in res.context
+
+
+def _boundary_hub_graph(prefix="probe-hub", event_time=None, future_induced=False):
+    g = fresh_graph(prefix)
+    leaves = [f"Leaf{i}" for i in range(HUB_DEGREE * 4)]
+    relations = [
+        {"id": "relation:ah", "from_entity": "thing:ada", "type": "HAS", "to_entity": "thing:hub"},
+        {"id": "relation:ab", "from_entity": "thing:ada", "type": "HAS", "to_entity": "thing:bob"},
+        {"id": "relation:hb", "from_entity": "thing:hub", "type": "HAS", "to_entity": "thing:bob"},
+        *[
+            {
+                "id": f"relation:leaf{i}",
+                "from_entity": "thing:hub",
+                "type": "HAS",
+                "to_entity": f"thing:leaf{i}",
+            }
+            for i in range(HUB_DEGREE * 4)
+        ],
+    ]
+    if event_time:
+        for rel in relations:
+            rel["event_time"] = event_time
+    if future_induced:
+        relations[2]["event_time"] = "2030-01-01"
+    run(
+        g.insert.facts(
+            {
+                "entities": [{"type": "Thing", "name": n} for n in ["Ada", "Bob", "Hub", *leaves]],
+                "relations": relations,
+            }
+        )
+    )
+    return g
+
+
+def _match_edges_spy(store, watch):
+    calls = {"rows": 0}
+    real = store.match_edges
+
+    def relevant(kwargs):
+        watch_set = set(watch)
+        if kwargs.get("from_id") in watch_set or kwargs.get("to_id") in watch_set:
+            return True
+        for key in ("from_in", "to_in"):
+            listed = kwargs.get(key) or []
+            if listed and set(listed) <= watch_set:
+                return True
+        return kwargs.get("limit", 0) <= HUB_DEGREE
+
+    async def spy(ns, **kwargs):
+        rows = await real(ns, **kwargs)
+        if relevant(kwargs):
+            calls["rows"] += len(rows)
+        return rows
+
+    store.match_edges = spy
+    return calls
+
+
+@pytest.mark.parametrize("strategy", ["bfs", "dfs", "ppr"])
+def test_retrieve_boundary_hub_reads_bounded_edges(strategy):
+    g = _boundary_hub_graph()
+    calls = _match_edges_spy(g.store, ["thing:hub", "thing:bob"])
+    result = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy))
+    assert calls["rows"] < HUB_DEGREE * 3
+    assert result.hubs == ["thing:hub"]
+    assert any(line.startswith("GRAPH (via hub) |") and "Hub" in line for line in result.context.splitlines())
+    assert "relation:hb" in {r.id for r in result.subgraph.relations}
+
+
+@pytest.mark.parametrize("strategy", ["bfs"])
+def test_retrieve_boundary_hub_as_of_reads_bounded_edges(strategy):
+    g = _boundary_hub_graph("probe-hub-time", event_time="2022-01-01", future_induced=True)
+    calls = _match_edges_spy(g.store, ["thing:hub", "thing:bob"])
+    result = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy, as_of="2025-01-01"))
+    assert calls["rows"] < HUB_DEGREE * 3
+    assert result.hubs == ["thing:hub"]
+    assert "relation:hb" not in {r.id for r in result.subgraph.relations}
+    calls["rows"] = 0
+    later = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy, as_of="2035-01-01"))
+    assert "relation:hb" in {r.id for r in later.subgraph.relations}
+
+
+@pytest.mark.parametrize("strategy", ["bfs"])
+def test_retrieve_boundary_hub_self_loop_with_bounded_probe(strategy):
+    g = fresh_graph("probe-loop")
+    leaves = [f"Leaf{i}" for i in range(HUB_DEGREE * 6)]
+    run(
+        g.insert.facts(
+            {
+                "entities": [{"type": "Thing", "name": n} for n in ["Ada", "Mid", "Big", *leaves]],
+                "relations": [
+                    {"id": "relation:am", "from_entity": "thing:ada", "type": "HAS", "to_entity": "thing:mid"},
+                    {"id": "relation:ab", "from_entity": "thing:ada", "type": "HAS", "to_entity": "thing:big"},
+                    {
+                        "id": "relation:loop",
+                        "from_entity": "thing:mid",
+                        "type": "HAS",
+                        "to_entity": "thing:mid",
+                    },
+                    *[
+                        {
+                            "id": f"relation:in{i}",
+                            "from_entity": f"thing:leaf{i}",
+                            "type": "HAS",
+                            "to_entity": "thing:mid",
+                        }
+                        for i in range(HUB_DEGREE - 3)
+                    ],
+                    *[
+                        {
+                            "id": f"relation:out{i}",
+                            "from_entity": "thing:big",
+                            "type": "HAS",
+                            "to_entity": f"thing:leaf{i}",
+                        }
+                        for i in range(HUB_DEGREE * 6)
+                    ],
+                ],
+            }
+        )
+    )
+    calls = _match_edges_spy(g.store, ["thing:mid", "thing:big"])
+    result = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy))
+    assert calls["rows"] < HUB_DEGREE * 4
+    assert result.hubs == ["thing:big"]
+    run(
+        g.insert.facts(
+            {
+                "entities": [{"type": "Thing", "name": f"Leaf{HUB_DEGREE - 3}"}],
+                "relations": [
+                    {
+                        "id": f"relation:in{HUB_DEGREE - 3}",
+                        "from_entity": f"thing:leaf{HUB_DEGREE - 3}",
+                        "type": "HAS",
+                        "to_entity": "thing:mid",
+                    }
+                ],
+            }
+        )
+    )
+    calls["rows"] = 0
+    again = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy))
+    assert calls["rows"] < HUB_DEGREE * 4
+    assert again.hubs == ["thing:big", "thing:mid"]

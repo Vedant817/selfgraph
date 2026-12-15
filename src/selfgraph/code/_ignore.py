@@ -15,46 +15,73 @@ class Rule:
     dir_only: bool
 
 
+_CLASSES: dict[str, tuple[tuple[str, str], ...]] = {
+    "alnum": (("0", "9"), ("A", "Z"), ("a", "z")),
+    "alpha": (("A", "Z"), ("a", "z")),
+    "blank": ((" ", " "), ("\t", "\t")),
+    "cntrl": (("\x00", "\x1f"), ("\x7f", "\x7f")),
+    "digit": (("0", "9"),),
+    "graph": (("!", "~"),),
+    "lower": (("a", "z"),),
+    "print": ((" ", "~"),),
+    "punct": (("!", "/"), (":", "@"), ("[", "`"), ("{", "~")),
+    "space": ((" ", " "), ("\t", "\n"), ("\r", "\r")),
+    "upper": (("A", "Z"),),
+    "xdigit": (("0", "9"), ("A", "F"), ("a", "f")),
+}
+
+
+def _named(body: str, i: int) -> tuple[str, int] | None:
+    """Read a POSIX class such as [:digit:] inside a bracket expression.
+
+    @param body (str): the pattern.
+    @param i (int): the index of a character inside the bracket.
+    @return (tuple[str, int] | None): the class name and the index past its "]", or None when no class starts there.
+    """
+    if not body.startswith("[:", i):
+        return None
+    end = body.find("]", i + 2)
+    return (body[i + 2 : end - 1], end + 1) if end > i + 2 and body[end - 1] == ":" else None
+
+
 def _class(body: str, i: int) -> tuple[Token, int] | None:
-    """Translate a bracket expression after its "[" into a one-character token, raising ValueError for a backward range.
+    """Translate a bracket expression after its "[" into a one-character token, as git reads it.
 
     @param body (str): the pattern.
     @param i (int): the index just past "[".
-    @return (tuple[Token, int] | None): the token and the index past "]", or None when it never closes.
+    @return (tuple[Token, int] | None): the token and the index past "]", or None when it never closes; raises
+        ValueError for a backward range or an unknown class.
     """
     negate = i < len(body) and body[i] in "!^"
     if negate:
         i += 1
-    items: list[str | None] = []
+    ranges: list[tuple[str, str]] = []
+    low: str | None = None
+    bad = ""
+    start = i
     while i < len(body):
         ch = body[i]
-        if ch == "]" and items:
-            break
-        if ch == "\\" and i + 1 < len(body):
-            items.append(body[i + 1])
-            i += 2
-        elif ch == "-" and items and i + 1 < len(body) and body[i + 1] != "]":
-            items.append(None)
+        if ch == "]" and i > start:
+            if bad:
+                raise ValueError(bad)
+            return char_class(tuple(ranges), negate), i + 1
+        if named := _named(body, i):
+            name, i = named
+            ranges += _CLASSES.get(name, ())
+            bad = bad or ("" if name in _CLASSES else f"unknown character class {name}")
+            low = None
+            continue
+        ranged = ch == "-" and low is not None and i + 1 < len(body) and body[i + 1] != "]"
+        i += ranged
+        if body[i] == "\\" and i + 1 < len(body):
             i += 1
-        else:
-            items.append(ch)
-            i += 1
-    else:
-        return None
-    ranges: list[tuple[str, str]] = []
-    j = 0
-    while j < len(items):
-        lo = items[j] or "-"
-        if j + 2 < len(items) and items[j + 1] is None:
-            hi = items[j + 2] or "-"
-            if hi < lo:
-                raise ValueError(f"bad character range {lo}-{hi}")
-            ranges.append((lo, hi))
-            j += 3
-        else:
-            ranges.append((lo, lo))
-            j += 1
-    return char_class(tuple(ranges), negate), i + 1
+        high = body[i]
+        first = low if ranged and low is not None else high
+        bad = bad or (f"bad character range {first}-{high}" if high < first else "")
+        ranges.append((first, high))
+        low = None if ranged else high
+        i += 1
+    return None
 
 
 def _translate(body: str) -> list[Token]:
@@ -104,7 +131,7 @@ def parse_rules(text: str, base: str) -> list[Rule]:
     @return (list[Rule]): the rules in file order.
     """
     rules: list[Rule] = []
-    for raw in text.split("\n"):
+    for raw in text.removeprefix("\ufeff").split("\n"):
         line = raw.rstrip("\r")
         while line.endswith(" ") and not line.endswith("\\ "):
             line = line[:-1]

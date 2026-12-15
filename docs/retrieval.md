@@ -15,10 +15,10 @@ print(result.context)
 | `seeds` | The seed entities as `{id, score, entity}`, best first. |
 | `subgraph` | The collected `entities`, `relations`, `preferences`, and `decisions`. A decision is collected when the walk keeps one of its step relations or reaches its actor, outcome, or an alternative entity, at most `max_nodes` of them through entities alone. Decisions come nearest first, by the closest of their actor, outcome, alternatives, and step endpoints, then by id. |
 | `context` | The rendered source passages and graph records. Defaults to the prompt format. |
-| `context_records` | The ordered, complete context records as `{kind, id, text, labels, n}`. Passage IDs are chunk IDs and `n` is null when unnumbered. |
+| `context_records` | The ordered, complete context records as `{kind, id, text, labels, n, source_id, source_version, source_ids}`. Passage IDs are chunk IDs and `n` is null when unnumbered. See [citing the context](#citing-the-context) for the source fields. |
 | `hubs` | The hubs the walk reached: entities with 50 or more current relations. |
 | `conflicts` | Each endpoint of a collected relation that holds more relations of a type than the schema's `max_count` allows, as `{endpoint, side, type, relations}`, with every such relation id, collected or not. See [conflicting facts](#conflicting-facts). |
-| `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text}`. See [citing the context](#citing-the-context). |
+| `evidence` | Only with `numbered`: each numbered record as `{n, kind, id, text, source_id, source_version, source_ids}`. See [citing the context](#citing-the-context). |
 
 Passages come only from `insert.text` calls made with a `source_id`. A graph
 built with `insert.facts` returns relation and entity lines but no passages.
@@ -194,6 +194,7 @@ marked.
 ## Parameters
 
 ```python
+query = "who runs Acme"
 await graph.retrieve(
     query,               # or None with entity_ids
     entity_ids=None,     # start from these entities instead of a query
@@ -255,13 +256,17 @@ CLI: `selfgraph retrieve --entity ID` (repeatable). MCP: `retrieve` with
 ## Citing the context
 
 `numbered=True` gives each record in `context` a number in its header, from 1,
-in context order, and lists them in `result.evidence` as `{n, kind, id, text}`:
+in context order, and lists them in `result.evidence` as
+`{n, kind, id, text, source_id, source_version, source_ids}`:
 
 | Field | Holds |
 |-------|-------|
 | `kind` | `passage`, `relation`, `preference`, `decision`, or `entity`. |
 | `id` | The chunk id of a passage, else the record's id. |
 | `text` | The record's content as stored, without its header or escaping. |
+| `source_ids` | The sources behind the record, sorted: a passage's source; for a relation, preference, decision, or entity, the sources of its evidence that is current at the read time. Empty for a record with no evidence. |
+| `source_id` | The first of `source_ids`, or `None` (`null` in TypeScript) when there is none. |
+| `source_version` | The source version a passage was quoted from; `None` for other records. |
 
 Only records that fit the budget are numbered. A whole number such as
 `numbered=7` starts the numbering there, to continue it across calls. Without
@@ -271,6 +276,7 @@ Ask the model to cite records as `[n]` or `[n, m]`, then check its answer:
 
 ```python
 result = await graph.retrieve("who runs Acme", numbered=True)
+answer = "Jane Doe runs Acme [1]."
 report = await graph.check_citations(answer, result)  # or check_citations(answer, result)
 ```
 
@@ -288,11 +294,22 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `numbered`, raises a `ValidationError` on `evidence`.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
-- The terms checked are words with a digit and capitalized words other than
-  common ones such as `The` or `She`. They match the cited texts as words,
-  ignoring case and a plain plural ending.
-- It checks names and numbers, not meaning: `Ann left Acme [1]` passes against
-  `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
+- The terms checked are every word other than common ones such as `the`,
+  `is`, or `she`, in any case. They match the cited texts as words, ignoring
+  case, a plain plural ending, and endings such as `'s` or `n't`, so
+  `stored in mysql [1]` fails against a record that says Postgres, and so
+  does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
+  while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+- A number with `.` or `,` between digits is one term, such as `3.5`, `1,250`,
+  or `250,1`, and must appear whole, so `5.3%` fails against a record that says
+  `3.5%`, and so does a lone `3`. A minus sign is not checked.
+- An entity record holds only a name and type. When every cited record is an
+  entity record, only the cited one holding the most checked words supports
+  the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
+  the `Ann` and `Acme` entity records reports `Acme` missing. Cite the relation
+  or passage that links them.
+- It checks words, not meaning: `Ann is not the CEO of Acme [1]` passes
+  against `Ann -[CEO_OF]-> Acme`. Abbreviations such as `Dr.` end a sentence.
 
 TypeScript uses `graph.checkCitations(answer, result)` and `checkCitations`.
 
@@ -320,6 +337,11 @@ vector per text. SelfGraph ships no embedder. It stores each entity's vector in
 the graph so a new process does not embed the graph again.
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+
+
 class MyEmbedder:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         ...
@@ -330,13 +352,14 @@ graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 - Each entity's vector is stored in an `EntityEmbedding` node with a digest of
   the embedder's `model` name (when it has a string `model` attribute) and the
   entity's text. It is reused, by any process, until either changes, so an edit
-  re-embeds only the edited entities. Vectors read are also kept in memory on
-  the graph object. Deleting an entity deletes its vector.
+  re-embeds only the edited entities. Each graph caches vectors in memory under
+  a 64 MiB budget that accounts for vector width. It reloads evicted vectors
+  from the store. Deleting an entity deletes its stored vector.
 - A stored vector whose length differs from the query vector is embedded again.
   Give a custom embedder a `model` attribute so that switching to another model
   of the same length re-embeds the graph.
 - A store that refuses the write, such as the read-only `PgHydraDBStore`, keeps
-  the vectors in memory only.
+  vectors only while they fit in the memory cache.
 - Every entity is scored by cosine similarity to the query, and the top `k`
   join the BM25 seeds by reciprocal rank fusion.
 - The first query embeds every entity without a stored vector. Every query
@@ -357,6 +380,10 @@ before `budget_tokens` cuts them, so the best records survive a tight budget.
 | `embeddings` | Cosine similarity of the query and the record, by your `embedder=`. |
 
 ```python
+class MyReranker:
+    async def score(self, query: str, texts: list[str]) -> list[float]:
+        return [float(query.lower() in text.lower()) for text in texts]
+
 graph = SelfGraph(store=store, reranker=MyReranker())  # tiers["rerank"] is "custom"
 await graph.retrieve("where does Ann live", rerank="lexical")
 ```
@@ -415,8 +442,10 @@ found.hits[0].id  # "function:billing.chargecard"
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds
   `Café`; other scripts keep their marks, so Cyrillic `мой` and `мои` differ. Chinese,
-  Japanese, and Korean text is matched by overlapping character pairs, so `火箭`
-  finds a passage that holds it inside a longer run.
+  Japanese, Korean, Thai, Lao, Khmer, and Burmese text is matched by overlapping
+  character pairs, combining marks counted as characters, so `火箭` and `ธนาคาร`
+  find a passage that holds them inside a longer run. Tokens are computed when a
+  query runs and never stored, so nothing needs reindexing.
 - Matching is code aware: a query word with an inner case change also counts
   as its parts, so `chargeCard` finds `charge_card`, and `charge card` finds
   `chargeCard` as a substring. Passages and the `lexical` rerank split both
@@ -462,8 +491,24 @@ What follows from these rules:
 - An update without a new `event_time` keeps the old effective time. An `as_of`
   at that time already shows the new values. Pass `event_time` to start them
   later.
+- An update with `event_time` adds a version that starts then, and the old one
+  still answers until then. When the old start was simply wrong, use
+  `relations.correct(id, event_time=...)` instead (see
+  [Correcting a start time](resources.md#correcting-a-start-time)).
 - A fact inserted today with a 2020 `event_time` shows, with its entities, from
   2020 on.
+
+`entities.get`, `relations.get`, `preferences.get`, and `decisions.get` take
+`as_of` and `known_at` too (TypeScript `get(id, { as_of, known_at })`, CLI
+`--as-of` and `--known-at`, MCP `as_of` and `known_at`) and read one record by
+these rules: an entity comes back with the properties stored then, and each
+returns `None` (`null`) when `retrieve` would not show it then.
+
+```python
+await graph.entities.get("person:ann", as_of="2020-01-01")   # None: stored later
+rid = (await graph.relations.list(from_entity="person:ann")).items[0].id
+await graph.relations.get(rid, known_at="2024-06-01")        # the version the graph held then
+```
 
 ### Scheduled facts
 
@@ -523,6 +568,7 @@ With `known_at`, the `as_of` rules apply only to what was written by then:
 | Relation and preference versions | Their `created_at` is at or before `known_at`. |
 | A retirement | Its `invalidated_known_at`, when the retirement was written, is at or before `known_at`. A retirement written later is not applied, and the version reads as current. |
 | A certification | The one in force at `known_at`, from the relation's `certifications`; one made later reads as uncertified, and one removed later as still certified. |
+| A start time correction | The `event_time` in force at `known_at`, from the version's `corrections`; a correction made later is not applied. |
 | `source_count` | Counts the sources whose evidence was recorded by `known_at`, from a version not [replaced](inserting.md#replacing-a-source) as known then. |
 | Entities and decisions | Their `created_at` is at or before `known_at`. |
 | Entity properties | The properties stored at `known_at`, or at `as_of` when that is earlier. |
@@ -731,12 +777,16 @@ empty namespace.
 ## Export as facts
 
 ```python
+other_graph = SelfGraph(SQLiteStore("copy.sqlite"))
 facts = await graph.export_facts()  # TypeScript: await graph.exportFacts()
 await other_graph.insert.facts(facts, placeholders=True)
 ```
 
 `export_facts` returns the namespace's current state in the shape
-[`insert.facts`](inserting.md#from-facts) reads, and writes nothing.
+[`insert.facts`](inserting.md#from-facts) reads, and writes nothing. In Python
+it is an `ExportFacts`, an `Extraction` whose `model_dump()` keeps only the
+fields the export set; use `model_dump(mode="json")` or `model_dump_json()` for
+JSON, since times are `datetime` objects. In TypeScript it is an `ExportFacts` object.
 `selfgraph export facts FILE` writes it to `FILE`, or to stdout without one or for `-`.
 
 - It lists entities with their aliases, external ids, and properties; current
@@ -772,11 +822,20 @@ for moving a namespace to another store.
   `from_id`, `to_label`, `to_id`, and `props`. The last row is
   `{"kind": "end", "nodes": N, "edges": M}`, with the number of node and edge
   rows.
+- Each row is a `SnapshotRow`: a `SnapshotHeader`, `SnapshotNode`,
+  `SnapshotEdge`, or `SnapshotEnd`, in both SDKs (pydantic models in Python,
+  `row.model_dump()` gives the JSON object). `import_snapshot` takes these rows
+  or their JSON objects and returns a `SnapshotImport` with the `nodes` and
+  `edges` it wrote.
 - `import_snapshot` checks every row before it writes any. A snapshot without
   the end row, or whose end row counts other than the node and edge rows it
   holds, fails with `invalid_argument` on field `snapshot` and writes nothing,
   so a file cut off by a full disk, a stopped export, or a partial copy never
-  restores as a partial graph.
+  restores as a partial graph. Each entity, relation, preference, decision,
+  evidence, source version, and deletion record row is also decoded the way a
+  read decodes it; a row a read would reject, such as a `created_at` that is not
+  a timestamp, fails the same way and names its row, so one bad row never
+  breaks listing and search for the whole namespace.
 - It keeps what `export_facts` leaves out: retired relation versions, sources,
   source versions and their passages, evidence, merge records, profiles, and
   decisions, with every stored timestamp and id.
@@ -801,13 +860,22 @@ them into the active namespace; `-` reads stdin.
 ## Dropping a namespace
 
 ```python
-await graph.drop_namespace()  # TypeScript: await graph.dropNamespace()
+preview = await graph.drop_namespace(dry_run=True)  # TypeScript: await graph.dropNamespace({ dry_run: true })
+await graph.drop_namespace(confirm="tenant-a")  # TypeScript: await graph.dropNamespace({ confirm: "tenant-a" })
 ```
 
 `drop_namespace` deletes everything the graph's namespace stores: entities,
 relations with their retired versions, tombstones, sources, source versions,
 passages, evidence, merge records, profiles, preferences, decisions, embeddings,
-edge keys, and the stored schema. It returns `{"nodes": n}`, the nodes deleted.
+edge keys, and the stored schema. It returns a `DropNamespaceResult`:
+`namespace`, `dry_run`, `nodes` (every node deleted), and the counts by kind,
+`entities`, `relations` and `relation_history` (current and retired versions),
+`preferences` and `preference_history`, `decisions`, `sources`,
+`source_versions`, `passages`, `tombstones`, and `has_schema`, whether a stored
+schema was deleted. `dry_run=True` writes nothing and returns the same counts
+for what a drop would delete. `confirm`, when given, must equal the graph's
+namespace, or the call fails with `invalid_argument` and field `confirm` and
+nothing is deleted. Any other option fails with `unknown_key`.
 Afterwards no id or name of the namespace is left in the store, `diff` lists
 nothing, `namespaces` leaves it out, and `import_snapshot` accepts it as empty.
 Other namespaces are untouched. `SyncSelfGraph` has the same method.
@@ -824,7 +892,10 @@ a backup. The read-only Postgres store refuses it with `read_only_store`, as it
 refuses every write.
 
 `selfgraph drop-namespace --yes` drops the active `--namespace` and prints the
-namespace and the nodes deleted. Without `--yes` it fails and deletes nothing.
+result. Without `--yes` it fails and deletes nothing. `--dry-run` prints the
+counts without deleting and needs no `--yes`. `--confirm NAME` passes `confirm`;
+without it, when stdin is a terminal, the command asks for the namespace name
+and drops only when the answer matches.
 
 ## Changes between known times
 
@@ -838,7 +909,9 @@ even within one clock tick, so a write made after a diff returns falls after tha
 diff's `until`, and passing `until` as the next `since` finds it. A write also falls
 after any time read from the clock before it: in TypeScript, where `Date` keeps
 only milliseconds, a write is stamped past the start of its millisecond, so a
-`Date` taken just before a write and passed as `since` still lists it.
+`Date` taken just before a write and passed as `since` still lists it. When the
+clock goes back more than a second, as when a test stops freezing time in the
+future, writes follow the clock again instead of the latest time handed out.
 
 | List | Holds | In the window when |
 |------|-------|--------------------|
@@ -869,6 +942,14 @@ entity delete, relation delete, prune, and `dedupe_relations` writes one per
 deleted entity and relation, including the relations an entity delete takes with
 it. A deleted relation is listed once, not once per version. Tombstones are kept,
 so an id deleted, recreated, and deleted again has one per delete.
+
+A relation's tombstone keeps every version the delete removed, so a diff still
+lists the deleted relation's earlier adds, revisions, retirements, and
+certifications in the windows that hold them, followed by the delete. This holds
+for `relations.delete`, entity deletes, and prunes. `dedupe_relations` keeps no
+versions of a duplicate, whose facts live on in the relation it was folded into.
+So deleting a relation does not erase its text or properties: they stay on the
+tombstone until [`drop_namespace`](#dropping-a-namespace) deletes the namespace.
 
 ### One entity
 
@@ -947,10 +1028,10 @@ preferences by id and retirement time, deleted entities and relations by id and 
 the others by id.
 
 This scans the namespace's stored records, not an isolated snapshot or an audit
-log. Entity edits are not visible. The result includes
-`limitations: ["Entity edits are not visible."]`. A delete is listed as a
-tombstone, but the deleted record and overwritten retirement history cannot be
-recovered. A delete-triggered restoration is visible as a new relation revision.
+log. Entity edits and event time corrections are not visible. The result includes
+`limitations: ["Entity edits are not visible.", "Event time corrections are not visible."]`. A deleted entity is listed only as a
+tombstone, so its record cannot be recovered, and overwritten retirement history
+is not kept. A delete-triggered restoration is visible as a new relation revision.
 Deleted preferences and decisions are not listed.
 Returned records reflect their stored values, not their historical values.
 TypeScript uses `await graph.diff(since, until, { entity })`. Both SDKs return the same fields.

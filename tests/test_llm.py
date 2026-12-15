@@ -400,6 +400,48 @@ def test_settings_build_the_llm_config():
         _build_llm(GraphSettings(llm_model="openai/m", llm_timeout="soon"))
 
 
+def test_llm_max_tokens_is_checked_the_same_on_config_settings_and_tasks():
+    assert LLMConfig(provider="openai", model="m").max_tokens is None
+    assert _build_llm(GraphSettings(llm_model="openai/m", llm_max_tokens=" 300 ")).max_tokens == 300
+    for value in (0, -1, True, "5", 2.0, 2**53):
+        with pytest.raises(ValidationError) as caught:
+            LLMConfig(provider="openai", model="m", max_tokens=value)
+        assert (caught.value.code, caught.value.field) == ("invalid_argument", "max_tokens")
+    with pytest.raises(ValidationError, match="llm_max_tokens must be a positive integer, got '0'"):
+        check_settings(GraphSettings(llm_max_tokens="0"))
+    assert check_settings(GraphSettings(llm_tasks='{"entities":{"max_tokens":4000}}')).llm_tasks == {
+        "entities": {"max_tokens": 4000}
+    }
+    for task in ('{"entities":{"max_tokens":0}}', '{"relations":{"max_tokens":true}}', '{"seeds":{"max_tokens":5}}'):
+        with pytest.raises(ValidationError, match="must be an object with optional enabled") as caught:
+            check_settings(GraphSettings(llm_tasks=task))
+        assert caught.value.code == "invalid_setting"
+
+
+def test_every_llm_call_sends_max_tokens_and_a_cut_off_reply_names_it(monkeypatch):
+    pytest.importorskip("instructor")
+    litellm = pytest.importorskip("litellm")
+    sent = []
+
+    async def acompletion(**kwargs):
+        sent.append(kwargs["max_tokens"])
+        function = {"name": "_RelationsOut", "arguments": '{"relations": [{"from_entity": "Ann"'}
+        message = {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": function}]}
+        return litellm.ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "length"}])
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    for limit, shown in ((None, 8192), (50, 50)):
+        config = LLMConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test", max_retries=2, max_tokens=limit)
+        with pytest.raises(ExtractionError) as caught:
+            run(resolve_llm(config).generate(system="s", user="u", output=_RelationsOut))
+        assert caught.value.code == "invalid_llm_output"
+        assert str(caught.value) == (
+            f"LLM model 'gpt-4o-mini' stopped at max_tokens {shown} before finishing its reply; raise max_tokens "
+            "in the LLM config or llm_tasks, or pass the llm_max_tokens option (or SELFGRAPH_LLM_MAX_TOKENS)"
+        )
+    assert sent == [8192, 50]
+
+
 LLM_TIMEOUTS = [("30", 30.0), (" 1.5 ", 1.5), ("+2", 2.0), (".5", 0.5), ("5.", 5.0), ("1e1", 10.0), ("1E+1", 10.0)]
 LLM_CONCURRENCIES = [
     ("7", 7),
@@ -703,19 +745,26 @@ def test_853_client_side_timeout_is_not_retried(provider):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
-            hits.append(1)
             time.sleep(1)
 
         def log_message(self, *args: object) -> None:
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class CountingServer(ThreadingHTTPServer):
+        def verify_request(self, request, client_address) -> bool:
+            hits.append(1)
+            return True
+
+    server = CountingServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     config = LLMConfig(provider=provider, model="m", api_key="fake", base_url=base, max_retries=3, timeout=0.2)
     try:
         with pytest.raises(Exception, match="Timeout"):
             run(resolve_llm(config).generate(system="s", user="u", output=_EntityOut))
+        deadline = time.monotonic() + 10
+        while not hits and time.monotonic() < deadline:
+            time.sleep(0.01)
     finally:
         server.shutdown()
         server.server_close()

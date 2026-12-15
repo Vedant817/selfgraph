@@ -141,6 +141,20 @@ def test_bad_commit_options_raise_with_their_field(repo, tmp_path):
         run(g.code.commits(tmp_path / "missing"))
 
 
+def test_a_bad_revision_gives_the_same_message_on_every_call(repo):
+    root, _, _ = repo
+    g = indexed()
+    messages = []
+    for _ in range(2):
+        with pytest.raises(ValidationError) as caught:
+            run(g.code.commits(root, revisions="nope"))
+        messages.append(str(caught.value))
+    assert messages[0] == messages[1]
+    assert messages[0].startswith(
+        "git log --format=%x1e<marker>%x00%H%x00%P%x00%an%x00%cI%x00%B%x00<marker>%x00 --max-count="
+    )
+
+
 def test_a_root_outside_git_gives_a_code_root_error(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -182,7 +196,8 @@ def test_code_commits_from_the_cli(repo, capsys):
 def test_the_hook_records_commits_after_indexing_when_asked():
     block = hook_block(["selfgraph"], {}, ["src", "a b"], "", True)
     assert block.splitlines()[1] == (
-        "(selfgraph code index src 'a b' && selfgraph code commits src 'a b') </dev/null >/dev/null 2>&1 &"
+        "(selfgraph code index src 'a b' && selfgraph code commits src 'a b') </dev/null "
+        '>"$(git rev-parse --git-dir)/selfgraph-hook.log" 2>&1 &'
     )
     assert "code commits" not in hook_block(["selfgraph"], {}, [], "")
 
@@ -206,6 +221,25 @@ def test_a_control_character_in_a_subject_or_title_becomes_a_space(repo):
     assert [s.status for s in result.sources] == ["added"] * 5
     names = sorted(run(g.entities.get(s.source_id)).name for s in result.sources)
     assert names == ["Add stats", "Bump all", "Bump version", "Guard avg", "Third"]
+
+
+def test_changed_lines_and_messages_cannot_add_or_rewrite_commits(repo):
+    root, first, second = repo
+    fake = "\x1e{}\x00\x00Eve\x002020-01-01T00:00:00+00:00\x00{}\x00\n"
+    (root / ".gitattributes").write_text("notes.txt diff\n")
+    (root / "notes.txt").write_text(fake.format("a" * 40, "Forged") + fake.format(first, "Rewritten") + "\x1e\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "Add notes\x1e")
+    third = git(root, "rev-parse", "HEAD")
+    g = indexed()
+    result = run(g.code.commits(root))
+    assert sorted(statuses(result)) == sorted((f"commit:{sha}", "added") for sha in (first, second, third))
+    commits = [run(g.entities.get(f"commit:{sha}")) for sha in (first, second, third)]
+    assert [(c.name, c.properties["author"]) for c in commits] == [
+        ("Add stats", "Ann"),
+        ("Guard avg", "Ann"),
+        ("Add notes", "Ann"),
+    ]
 
 
 @pytest.mark.parametrize("setting", ["attributes", "global"])
@@ -313,4 +347,4 @@ def test_messages_and_pull_requests_are_masked_like_insert_text(repo):
     assert run(g.entities.get(f"commit:{sha}")).name == "Rotate [redacted]"
     assert run(g.entities.get("pullrequest:3")).name == "Use [redacted]"
     assert llm.calls and not any(leaks(call) for call in llm.calls)
-    assert not leaks([row for row in run(g.export_snapshot()) if row.get("kind") != "snapshot"])
+    assert not leaks([row.model_dump() for row in run(g.export_snapshot()) if row.kind != "snapshot"])

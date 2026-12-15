@@ -31,8 +31,9 @@ Install the `llm` extra for Python.
 ```python
 import os
 
-from selfgraph import LLMConfig, SelfGraph
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
 
+store = SQLiteStore("graph.sqlite")
 chat = LLMConfig(
     provider=os.environ["GATEWAY_CHAT_ROUTE"],
     base_url="https://gateway.example.test/v1",
@@ -45,8 +46,9 @@ graph = SelfGraph(store, llm=chat)
 Install the optional generation dependencies for the chosen route in TypeScript.
 
 ```typescript
-import { type LLMConfig, SelfGraph } from "@hydradb/selfgraph";
+import { type LLMConfig, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
+const store = new SQLiteStore("graph.sqlite");
 const chat: LLMConfig = {
   provider: process.env.GATEWAY_CHAT_ROUTE!,
   base_url: "https://gateway.example.test/v1",
@@ -55,6 +57,12 @@ const chat: LLMConfig = {
 };
 const graph = new SelfGraph(store, { llm: chat });
 ```
+
+An `LLMConfig` also takes `timeout`, `concurrency`, and `max_tokens`, the most
+output tokens each call may use. Unset, `max_tokens` is 8192 in both SDKs, so the
+gateway sees the same limit from either; see [LLM options](inserting.md#with-an-llm).
+A model or server that allows fewer output tokens than 8192 rejects every call
+at the default, so set `max_tokens` (or `--llm-max-tokens`) at or below its limit.
 
 ## Use a custom gateway for all three capabilities
 

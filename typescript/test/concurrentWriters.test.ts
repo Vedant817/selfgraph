@@ -80,6 +80,45 @@ await forEachStore("concurrent writers", (spec) => {
     expect((await g.entities.list()).items.map((e) => e.name)).toHaveLength(1);
   });
 
+  it.runIf(spec.name === "neo4j")("creates the evidence index from concurrent initialize calls", async () => {
+    const stores = Array.from({ length: 8 }, () => spec.make());
+    try {
+      for (let round = 0; round < 5; round++) {
+        await stores[0]!.runCypher("DROP INDEX selfgraph_evidence_ns_target_id IF EXISTS");
+        await Promise.all(stores.map((s) => s.initialize()));
+      }
+      const rows = (await stores[0]!.runCypher("SHOW INDEXES YIELD name")).rows;
+      expect(rows.map((r) => r.name)).toContain("selfgraph_evidence_ns_target_id");
+    } finally {
+      await Promise.all(stores.map((s) => s.close?.()));
+    }
+  });
+
+  it.runIf(server)("backfills edge keys from concurrent initialize calls", async () => {
+    const g = fresh();
+    await g.insert.facts({
+      entities: Array.from({ length: 31 }, (_, i) => ({ type: "Thing", name: `t${i}` })),
+      relations: Array.from({ length: 30 }, (_, i) => ({
+        from_entity: `thing:t${i}`,
+        type: "NEXT",
+        to_entity: `thing:t${i + 1}`,
+      })),
+    });
+    const stores = Array.from({ length: 8 }, () => spec.make());
+    const forget = "MATCH (k:EdgeKey) WHERE k.ns = $ns OR (k.id = 'backfilled' AND k.ns = '') DELETE k";
+    try {
+      for (let round = 0; round < 5; round++) {
+        await stores[0]!.runCypher(forget, { ns: g.namespace });
+        await Promise.all(stores.map((s) => s.initialize()));
+      }
+      const rows = (await stores[0]!.runCypher("MATCH (k:EdgeKey {ns: $ns}) RETURN count(k) AS n", { ns: g.namespace }))
+        .rows;
+      expect(Number(rows[0]!.n)).toBe(30);
+    } finally {
+      await Promise.all(stores.map((s) => s.close?.()));
+    }
+  });
+
   it.runIf(spec.name === "falkordb")("makes a write on another store object wait for the running one", async () => {
     const first = fresh();
     const second = new SelfGraph(spec.make(), { namespace: first.namespace });

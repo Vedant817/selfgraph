@@ -132,6 +132,16 @@ def test_unified_diff_parsing_keeps_added_lines_deletion_points_and_removed_line
     assert changes.removed == {"x.py": [(4, 5), (7, 7)]}
 
 
+def test_a_quoted_path_is_decoded_as_git_wrote_it():
+    def paths(old, new):
+        read = diff_changes(f"--- {old}\n+++ {new}\n@@ -1 +1 @@\n-a\n+b\n")
+        return [*read.removed, *read.lines]
+
+    assert paths(r'"a/caf\303\251.py"', r'"b/caf\303\251.py"') == ["café.py", "café.py"]
+    assert paths(r'"a/\"q\"\\\t.py"', r'"b/\346\227\245 x.py"') == ['"q"\\\t.py', "日 x.py"]
+    assert paths('a/"half.py', "b/a b.py\t") == ['"half.py', "a b.py"]
+
+
 def test_change_impact_rejects_bad_changes():
     g = graph()
     for changes, message in (
@@ -145,6 +155,32 @@ def test_change_impact_rejects_bad_changes():
         assert caught.value.field == "changes"
     with pytest.raises(ValidationError, match="limit must be >= 1, got 0"):
         run(g.code.change_impact(DIFF, limit=0))
+
+
+RENAMED = (
+    "diff --git a/old.py b/stats.py\nsimilarity index 100%\nrename from old.py\nrename to stats.py\n"
+    "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-from old import avg\n+from stats import avg\n"
+)
+
+
+def test_a_renamed_file_counts_as_changed_and_its_old_declarations_as_deleted():
+    g = fresh_graph("change-rename", extractor=Declarations())
+    run(g.insert.text("old.py\ntotal 1 2\n", source_id="old.py", replace_source=True))
+    run(g.insert.text("old.py\n", source_id="old.py", replace_source=True))
+    run(g.insert.text(STATS, source_id="stats.py", replace_source=True))
+    run(g.insert.text(APP, source_id="app.py", replace_source=True))
+    result = run(g.code.change_impact(RENAMED))
+    declared = ["avg", "helper", "helper.inner", "total"]
+    assert ids(result.changed) == ["file:app.py", *(f"function:stats.py:{name}" for name in declared)]
+    assert reached(result) == [("function:app.py:report", 1)]
+    assert result.deleted == ["function:old.py:total"]
+    assert [(n.path, n.code) for n in result.notices] == [("app.py", "no_declaration")]
+
+
+def test_a_rename_is_read_only_from_a_git_header():
+    read = diff_changes("rename to prose.py\n" + RENAMED + "rename to prose.py\n")
+    assert read.renamed == {"stats.py"}
+    assert list(read.removed) == ["app.py", "old.py"]
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")

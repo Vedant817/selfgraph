@@ -395,6 +395,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     llm = LLMConfig(provider="openai", model="gpt-4o-mini")
     strict = {"schema": {"entities": [{"name": "Person"}]}, "schema_mode": "strict"}
     bare = SelfGraph(store=g.store, namespace=unique_ns("bare"), schema_mode="strict")
+    versioned = unique_ns("versioned")
+    run(SelfGraph(store=g.store, namespace=versioned, schema={"version": "2"}).entities.create("Ann", "Person"))
+    outdated = SelfGraph(store=g.store, namespace=versioned, schema={"version": "1"})
     triggers = {
         "credential_in_project": lambda: plan_install(
             ["cursor"],
@@ -413,6 +416,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "embedder_required": lambda: SelfGraph(store=g.store, seeds="embeddings"),
         "schema_required": lambda: bare.entities.list(),
         "schema_violation": lambda: g.insert.facts({"entities": [{"name": "Bo", "type": "Robot"}]}, **strict),
+        "schema_outdated": lambda: outdated.entities.create("Bo", "Person"),
         "immutable_identity": lambda: g.entities.update("person:ada", type="Robot"),
         "unknown_reference": lambda: g.relations.create("person:ada", "KNOWS", "person:nobody"),
         "external_id_conflict": lambda: g.insert.facts(
@@ -436,6 +440,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "profile_required": lambda: _core_profile(
             monkeypatch, lambda: mcp_server.insert_text("x", source_id="s", replace_source=True)
         ),
+        "tool_not_served": lambda: _raise(mcp_server._unknown_tool("insert_text", True, "core", True)),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
         "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
@@ -491,6 +496,27 @@ def test_the_identity_and_cursor_errors_name_their_argument():
     with pytest.raises(SelfGraphError) as raised:
         run(g.entities.list(cursor="bogus"))
     assert (raised.value.code, raised.value.field) == ("invalid_cursor", "cursor")
+
+
+class Foo:
+    """A class JSON cannot hold."""
+
+
+def _documented_messages():
+    """Every backticked message in the last column of a docs/errors.md Messages table.
+
+    @return (set[str]): the messages.
+    """
+    part = DOCS[DOCS.index("\n## Messages\n") :]
+    return set(re.findall(r"^\|.*\| `([^`]+)` \|$", part, re.M))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), Foo()])
+def test_a_value_json_cannot_hold_reports_the_documented_message(value):
+    g = new_graph()
+    with pytest.raises(ValidationError) as raised:
+        run(g.entities.create("Ada", "Person", properties={"score": value}))
+    assert str(raised.value).replace("properties", "<field>", 1) in _documented_messages()
 
 
 def test_a_dropped_connection_is_retryable_and_a_failed_connect_is_not(monkeypatch):
@@ -604,6 +630,24 @@ def test_a_missing_entity_names_the_namespace_and_the_closest_id_of_its_type():
     for typo in ("person:zeld", "person:zalda"):
         with pytest.raises(NotFoundError, match="; did you mean 'person:zelda'\\?$"):
             run(g.entities.delete(typo))
+
+
+def test_reads_name_the_namespace_and_the_closest_id_of_a_missing_entity():
+    ns = unique_ns("missing-read")
+    g = new_graph(namespace=ns)
+    run(g.insert.facts({"entities": [{"name": "Ada Lovelace", "type": "Person"}, {"name": "Acme", "type": "Company"}]}))
+    reads = (
+        lambda: g.neighbors("person:ada-lovelac"),
+        lambda: g.find_path("person:ada-lovelac", "company:acme"),
+        lambda: g.find_path("company:acme", "person:ada-lovelac"),
+        lambda: g.retrieve(entity_ids=["company:acme", "person:ada-lovelac"]),
+    )
+    for read in reads:
+        with pytest.raises(NotFoundError) as exc:
+            run(read())
+        assert str(exc.value) == (
+            f"Entity 'person:ada-lovelac' does not exist in namespace '{ns}'; did you mean 'person:ada-lovelace'?"
+        )
 
 
 @pytest.mark.parametrize(
@@ -729,7 +773,7 @@ def test_cypher_result_depth_is_a_coded_error(kind):
         ),
         (
             "store_closed",
-            "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+            "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
         ),
         (
             "store_unreachable",
@@ -769,3 +813,42 @@ def test_a_postgres_password_in_the_uri_query_stays_out_of_errors():
     with pytest.raises(ValidationError, match="unencoded character") as raw:
         PgHydraDBStore("postgresql://reader:sec/ret@db/app", graph="work")
     assert "sec/ret" not in str(raw.value)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected"),
+    [
+        (
+            ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", extras = ["mcp"] }]\n'),
+            'uv tool install "selfgraph[mcp,kuzu]" --force',
+        ),
+        (
+            ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", specifier = "==0.3.0" }]\n'),
+            'uv tool install "selfgraph[kuzu]" --force',
+        ),
+        (("pipx_metadata.json", "{}"), 'pipx inject selfgraph "kuzu>=0.11.3"'),
+    ],
+)
+def test_the_install_command_goes_through_the_tool_that_installed_selfgraph(monkeypatch, tmp_path, receipt, expected):
+    from selfgraph.errors import install_command
+
+    if receipt:
+        (tmp_path / receipt[0]).write_text(receipt[1])
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    assert install_command("kuzu") == expected
+
+
+@pytest.mark.parametrize(
+    ("uv", "expected"),
+    [
+        ("/bin/uv", '/bin/uv pip install --python /venv/bin/python "selfgraph[kuzu]"'),
+        (None, '/venv/bin/python -m pip install "selfgraph[kuzu]"'),
+    ],
+)
+def test_the_install_command_outside_a_tool_installs_into_the_running_interpreter(monkeypatch, tmp_path, uv, expected):
+    from selfgraph.errors import install_command
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", "/venv/bin/python")
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: uv if name == "uv" else None)
+    assert install_command("kuzu") == expected

@@ -208,6 +208,22 @@ function suite(spec: StoreSpec): void {
     await expect(g.code.commits(join(root, "missing"))).rejects.toThrow("does not exist");
   });
 
+  it("gives the same message for a bad revision on every call", async () => {
+    const [root] = repo();
+    const g = await indexed(open());
+    const messages: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const error = await g.code.commits(root, { revisions: "nope" }).catch((exc: unknown) => exc);
+      messages.push((error as ValidationError).message);
+    }
+    expect(messages[0]).toBe(messages[1]);
+    expect(
+      messages[0]!.startsWith(
+        "git log --format=%x1e<marker>%x00%H%x00%P%x00%an%x00%cI%x00%B%x00<marker>%x00 --max-count=",
+      ),
+    ).toBe(true);
+  });
+
   it("gives a code root error for a root outside git", async () => {
     const outside = join(tempDir("sg-commits-nogit-"), "outside");
     mkdirSync(outside);
@@ -244,6 +260,28 @@ function suite(spec: StoreSpec): void {
     expect(result.sources.map((s) => s.status)).toEqual(Array(5).fill("added"));
     const names = await Promise.all(result.sources.map(async (s) => (await g.entities.get(s.source_id))!.name));
     expect(names.sort()).toEqual(["Add stats", "Bump all", "Bump version", "Guard avg", "Third"]);
+  });
+
+  it("does not let changed lines or messages add or rewrite commits", async () => {
+    const [root, first, second] = repo();
+    const fake = (sha: string, message: string) =>
+      `\x1e${sha}\x00\x00Eve\x002020-01-01T00:00:00+00:00\x00${message}\x00\n`;
+    writeFileSync(join(root, ".gitattributes"), "notes.txt diff\n");
+    writeFileSync(join(root, "notes.txt"), `${fake("a".repeat(40), "Forged")}${fake(first, "Rewritten")}\x1e\n`);
+    git(root, ["add", "."]);
+    git(root, ["commit", "-qm", "Add notes\x1e"]);
+    const third = git(root, ["rev-parse", "HEAD"]);
+    const g = await indexed(open());
+    const result = await g.code.commits(root);
+    expect(statuses(result).sort()).toEqual([first, second, third].map((sha) => [`commit:${sha}`, "added"]).sort());
+    const commits = await Promise.all(
+      [first, second, third].map(async (sha) => (await g.entities.get(`commit:${sha}`))!),
+    );
+    expect(commits.map((c) => [c.name, c.properties.author])).toEqual([
+      ["Add stats", "Ann"],
+      ["Guard avg", "Ann"],
+      ["Add notes", "Ann"],
+    ]);
   });
 
   for (const setting of ["attributes", "global"]) {
@@ -409,7 +447,8 @@ describe("code commits from the CLI and the hook", () => {
 
   it("records commits after indexing when asked", () => {
     expect(hookBlock(["selfgraph"], {}, ["src", "a b"], "", true).split("\n")[1]).toBe(
-      "(selfgraph code index src 'a b' && selfgraph code commits src 'a b') " + "</dev/null >/dev/null 2>&1 &",
+      "(selfgraph code index src 'a b' && selfgraph code commits src 'a b') </dev/null " +
+        '>"$(git rev-parse --git-dir)/selfgraph-hook.log" 2>&1 &',
     );
     expect(hookBlock(["selfgraph"], {}, [], "")).not.toContain("code commits");
   });

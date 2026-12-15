@@ -21,6 +21,9 @@ const APP = "app.py\nreport 4 5 function:stats.py:avg\n";
 const DIFF =
   "diff --git a/stats.py b/stats.py\n--- a/stats.py\n+++ b/stats.py\n@@ -2 +2 @@ def total(xs):\n" +
   "-    return sum(xs)\n+    return sum(x for x in xs if x is not None)\n";
+const RENAMED =
+  "diff --git a/old.py b/stats.py\nsimilarity index 100%\nrename from old.py\nrename to stats.py\n" +
+  "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-from old import avg\n+from stats import avg\n";
 
 /**
  * Read a file path, then one "name line end_line callee..." declaration per line, as code.index states them.
@@ -129,6 +132,24 @@ function suite(spec: StoreSpec): void {
     );
   });
 
+  it("counts a renamed file as changed and its old declarations as deleted", async () => {
+    const g = open({ extractor: declarations });
+    for (const [source_id, text] of [
+      ["old.py", "old.py\ntotal 1 2\n"],
+      ["old.py", "old.py\n"],
+      ["stats.py", STATS],
+      ["app.py", APP],
+    ] as const) {
+      await g.insert.text(text, { source_id, replace_source: true });
+    }
+    const result = await g.code.changeImpact(RENAMED);
+    const declared = ["avg", "helper", "helper.inner", "total"];
+    expect(ids(result.changed)).toEqual(["file:app.py", ...declared.map((name) => `function:stats.py:${name}`)]);
+    expect(reached(result)).toEqual([["function:app.py:report", 1]]);
+    expect(result.deleted).toEqual(["function:old.py:total"]);
+    expect(notices(result)).toEqual([["app.py", 1, "no_declaration"]]);
+  });
+
   it("rejects bad changes", async () => {
     const g = await graph();
     for (const [changes, message] of [
@@ -145,6 +166,16 @@ function suite(spec: StoreSpec): void {
     await expect(g.code.changeImpact(DIFF, { limit: 0 })).rejects.toThrow("limit must be >= 1, got 0");
   });
 }
+
+it("decodes a quoted path as git wrote it", () => {
+  const paths = (before: string, after: string) => {
+    const read = diffChanges(`--- ${before}\n+++ ${after}\n@@ -1 +1 @@\n-a\n+b\n`);
+    return [...read.removed.keys(), ...read.lines.keys()];
+  };
+  expect(paths(String.raw`"a/caf\303\251.py"`, String.raw`"b/caf\303\251.py"`)).toEqual(["café.py", "café.py"]);
+  expect(paths(String.raw`"a/\"q\"\\\t.py"`, String.raw`"b/\346\227\245 x.py"`)).toEqual(['"q"\\\t.py', "日 x.py"]);
+  expect(paths('a/"half.py', "b/a b.py\t")).toEqual(['"half.py', "a b.py"]);
+});
 
 it("reads added lines, deletion points, and removed lines from a unified diff", () => {
   const changes = diffChanges(
@@ -213,6 +244,12 @@ it("honours the user's global safe.directory when it runs git diff", () => {
 describe("change impact from the CLI and MCP", () => {
   beforeAll(buildCli);
   afterAll(close);
+
+  it("reads a rename only from a git header", () => {
+    const read = diffChanges(`rename to prose.py\n${RENAMED}rename to prose.py\n`);
+    expect([...read.renamed!]).toEqual(["stats.py"]);
+    expect([...read.removed.keys()]).toEqual(["app.py", "old.py"]);
+  });
 
   it("runs git diff for --diff and --since", () => {
     const repo = tempDir("sg-change-impact-");
