@@ -24,6 +24,22 @@ function suite(spec: StoreSpec): void {
     return g;
   };
 
+  it("finds and cites a word split by an invisible format character", async () => {
+    for (const hidden of ["\u00ad", "\u2060"]) {
+      const text = `The sur${hidden}charge on high in${hidden}comes is due.`;
+      const g = open();
+      await g.insert.text(text, { source_id: "doc", facts: { entities: [], relations: [] } });
+      expect((await g.search("surcharge incomes")).hits).toHaveLength(1);
+      const passage = [{ n: 1, kind: "passage", id: "p", text }];
+      expect(checkCitations("The surcharge on high incomes is due [1].", passage).ok).toBe(true);
+      const plain = [{ n: 1, kind: "passage", id: "p", text: text.replaceAll(hidden, "") }];
+      expect(checkCitations(`${text.slice(0, -1)} [1].`, plain).ok).toBe(true);
+    }
+    const bought = "บริษัทแอคมี\u200bซื้อ\u200bบริษัทโกลเบ็กซ์";
+    const thai = [{ n: 1, kind: "passage", id: "p", text: `${bought}\u200bในปี 2021` }];
+    expect(checkCitations(`${bought} [1].`, thai).ok).toBe(true);
+  });
+
   it("numbers every record and lists the evidence", async () => {
     const g = await graph();
     const plain = await g.retrieve("Ann Acme engineers");
@@ -228,6 +244,80 @@ it("keeps abbreviations inside cited sentences while splitting real sentence end
   expect([splitQ.ok, splitQ.uncited, splitQ.unsupported]).toEqual([false, ["Did it operate in the U.S.?"], []]);
   const uncited = checkCitations("Duke Energy Corp. operates in the U.S.", evidence);
   expect([uncited.ok, uncited.uncited]).toEqual([false, ["Duke Energy Corp. operates in the U.S."]]);
+});
+
+it("checkCitations skips function words but not acronyms and names", () => {
+  for (const [answer, text, missing] of [
+    ["Le plafond est fixé à 32 600 € par enfant pour les familles [1].", "Plafond fixé 32 600 € enfant.", ["familles"]],
+    ["Für einen Antrag mit einem Formular [1].", "Antrag Formular", []],
+    ["Les familles ont un plafond [1].", "Familles plafond", []],
+    ["À Paris, une famille per ora [1].", "Paris famille ora", []],
+    ["The UN sanctioned Iran [1].", "The EU sanctioned Iran.", ["UN"]],
+    ["UN sanctioned Iran [1].", "The EU sanctioned Iran.", ["UN"]],
+    ["Ed met Al about Y, OS and NAS [1].", "Met.", ["Ed", "Al", "Y", "OS", "NAS"]],
+  ] as const) {
+    const report = checkCitations(answer, [{ n: 1, kind: "passage", id: "p1", text }]);
+    expect(report.unsupported.flatMap((u) => u.missing)).toEqual(missing);
+  }
+});
+
+it("checkCitations ignores romance and German function words and elisions", () => {
+  const evidence = [
+    { n: 1, kind: "passage", id: "p1", text: "Le plafond est fixé à 32 600 € et la majoration à 100 € par enfant." },
+  ];
+  expect(checkCitations("Le plafond de la majoration est de 100 € par enfant [1].", evidence).ok).toBe(true);
+  const report = checkCitations("Le plafond du quotient familial s'élève à 32 600 € [1].", evidence);
+  expect(report.unsupported.map((u) => u.missing)).toEqual([["quotient", "familial", "élève"]]);
+  const english = [{ n: 1, kind: "passage", id: "p1", text: "Cells need oxygen." }];
+  expect(checkCitations("Cells die without oxygen [1].", english).unsupported.map((u) => u.missing)).toEqual([
+    ["die", "without"],
+  ]);
+  expect(checkCitations("Cells need l'2 oxygen [1].", english).unsupported.map((u) => u.missing)).toEqual([["l", "2"]]);
+  const two = [{ n: 1, kind: "passage", id: "p1", text: "Cells need 2 oxygen." }];
+  expect(checkCitations("Cells need l'_2 oxygen [1].", two).unsupported.map((u) => u.missing)).toEqual([["l"]]);
+  const modifier = [{ n: 1, kind: "passage", id: "p1", text: "L\u02bcenfant dort." }];
+  expect(checkCitations("L\u02bcenfant dort [1].", modifier).ok).toBe(true);
+});
+
+it("rejects two evidence records with one number, in either order", () => {
+  const good = { n: 1, kind: "passage", id: "p1", text: "The fee is 25 dollars." };
+  const other = { n: 1, kind: "passage", id: "p2", text: "Unrelated text about reporting." };
+  for (const evidence of [[good, other], [other, good], { evidence: [good, { ...good, n: 2 }, other] }]) {
+    const check = () => checkCitations("The fee is 25 dollars [1].", evidence);
+    expect(check).toThrow(ValidationError);
+    expect(check).toThrow(
+      expect.objectContaining({
+        message:
+          "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does",
+        field: "evidence",
+      }),
+    );
+  }
+});
+it("ignores discourse markers and plain prepositions, whatever their case", () => {
+  const evidence = [
+    { n: 1, kind: "passage", id: "p1", text: "The rule requires a firm to keep records for six years." },
+  ];
+  for (const answer of [
+    "Under the rule, a firm must keep records for six years [1].",
+    "A firm must keep records for six years under the rule [1].",
+    "However, a firm must keep records for six years [1].",
+    "Therefore a firm must keep records within six years [1].",
+    "Moreover, upon the rule a firm thus keeps records because of six years [1].",
+  ]) {
+    expect(checkCitations(answer, evidence).ok).toBe(true);
+  }
+  const report = checkCitations("However, a bank must keep files for six years [1].", evidence);
+  expect(report.unsupported.map((u) => u.missing)).toEqual([["bank", "files"]]);
+  for (const [answer, text, missing] of [
+    ["Recruit owns Indeed [1].", "Recruit owns Glassdoor.", ["Indeed"]],
+    ["Ann rides Via [1].", "Ann rides Uber.", ["Via"]],
+    ["HOWEVER, Ann rides Uber [1].", "Ann rides Uber.", ["HOWEVER"]],
+    ["Indeed, Ann rides Uber [1].", "Ann rides Uber.", []],
+  ] as const) {
+    const found = checkCitations(answer, [{ n: 1, kind: "passage", id: "p1", text }]);
+    expect(found.unsupported.flatMap((u) => u.missing)).toEqual(missing);
+  }
 });
 
 it("supports with the best entity record in any order, and keeps clitics whole", () => {

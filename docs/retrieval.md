@@ -291,7 +291,8 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 | `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing}`. A sentence whose cited numbers are all unknown is left out. |
 
 - Evidence with no numbered records, such as the result of a retrieve without
-  `numbered`, raises a `ValidationError` on `evidence`.
+  `numbered`, raises a `ValidationError` on `evidence`, and so does evidence
+  with two records under one number.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
 - The terms checked are every word other than common ones such as `the`,
@@ -300,6 +301,13 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `stored in mysql [1]` fails against a record that says Postgres, and so
   does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
   while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+  English discourse markers and plain prepositions such as `however`,
+  `therefore`, `under`, or `within` count as common words in lowercase, or
+  capitalized as the first word, so the name `Indeed` in mid-sentence is
+  still checked.
+- A number with `.` or `,` between digits is one term, such as `3.5`, `1,250`,
+  or `250,1`, and must appear whole, so `5.3%` fails against a record that says
+  `3.5%`, and so does a lone `3`. A minus sign is not checked.
 - An entity record holds only a name and type. When every cited record is an
   entity record, only the cited one holding the most checked words supports
   the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
@@ -434,7 +442,10 @@ found.hits[0].id  # "function:billing.chargecard"
   score. `types` keeps only those types, ignoring case, a schema alias matching
   its type. `kinds` takes `entity`, `passage`, or both (the default).
 - Passages are the chunks of every source version `retrieve` could quote,
-  scored by BM25 against the chunk text. A text in several versions is listed
+  scored by BM25 against the chunk text. A passage that holds two query words
+  next to each other, in the query's order, gets a bonus for each such pair, so
+  a short note with the exact phrase ranks above long notes that use the words
+  apart. A text in several versions is listed
   once. Its `id` is the chunk id, and `passage` holds `source_id`,
   `source_version`, and `text`.
 - Matching ignores letter case and accents on Latin letters, so `cafe` finds
@@ -471,6 +482,15 @@ Python, a `date` as midnight UTC), ISO 8601 text (no offset means UTC, and `2021
 or `2021-06` is the start of that year or month; CLI `--as-of`), or a
 [relative time](inserting.md#relative-times) such as `7d`. A record's effective time is its
 `event_time` if set, else its `created_at`.
+
+`relations.list` takes `as_of` and `known_at` too (CLI `relation list --as-of`,
+MCP `list_relations`), so listing the relations of one entity at a past date
+needs no walk. A list cursor carries both times, so pass the same ones on every
+page. `relations.iterate` takes them as well and reads every page at that time.
+
+```python
+await graph.relations.list(from_entity="person:ann", as_of="2025-06-01")
+```
 
 | Record | Visible at T when |
 |--------|-------------------|

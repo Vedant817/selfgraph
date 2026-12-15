@@ -348,6 +348,47 @@ def _recorded(store):
         store._execute = execute
 
 
+def test_sqlite_check_answerable_reuses_vocabulary_until_the_database_changes(tmp_path):
+    async def scenario():
+        path = str(tmp_path / "graph.sqlite")
+        store = SQLiteStore(path)
+        async with SelfGraph(store=store, namespace="sq") as graph:
+            await graph.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"team": "A"}}]})
+            question = "Is region recorded?"
+            with _recorded(store) as seen:
+                first = await graph.check_answerable(question, terms=["region"])
+                assert await graph.check_answerable(question, terms=["region"]) == first
+            assert sum("json_each" in sql for sql, _ in seen) == 2
+            assert first.missing == ["region"]
+
+            await graph.insert.facts({"entities": [{"type": "Person", "name": "Bob", "properties": {"role": "B"}}]})
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role"}
+
+            async with SelfGraph(store=SQLiteStore(path), namespace="sq") as writer:
+                await writer.insert.facts(
+                    {"entities": [{"type": "Person", "name": "Cam", "properties": {"region": "C"}}]}
+                )
+            with _recorded(store) as seen:
+                updated = await graph.check_answerable(question, terms=["region"])
+                assert await graph.check_answerable(question, terms=["region"]) == updated
+            assert sum("json_each" in sql for sql, _ in seen) == 2
+            assert updated.missing == []
+            assert updated.verdict == "answerable"
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role", "region"}
+
+            with pytest.raises(RuntimeError, match="^rollback$"):
+                async with store.transaction() as tx:
+                    await tx.upsert_node(
+                        "sq", "Entity", "person:dev", {"type": "Person", "properties_json": '{"temporary":true}'}
+                    )
+                    assert "temporary" in (await store.answer_vocabulary("sq"))["keys"]
+                    raise RuntimeError("rollback")
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role", "region"}
+            assert (await store.answer_vocabulary("other"))["keys"] == []
+
+    run(scenario())
+
+
 def _assert_indexed(store, seen):
     keys = {"$.target_id", "$.source_id"}
     keyed = [(sql, params) for sql, params in seen if "FROM nodes n" in sql and keys & {*params, *sql.split("'")}]
@@ -512,4 +553,28 @@ def test_sqlite_store_reads_the_edges_of_one_entity_through_the_endpoint_indexes
     for sql, params in reads:
         plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
         assert re.search(r"INDEX edges_(from|to) ", plan), (sql, plan)
+    run(g.close())
+
+
+def test_sqlite_label_scans_read_the_label_index():
+    store = SQLiteStore(":memory:")
+    g = SelfGraph(store=store, namespace="sq", llm=extracting_llm([("Company", "Acme"), ("Person", "Ann")]))
+    run(g.initialize())
+    run(g.insert.sync({"a": "Ann works at Acme.", "b": "Ann joined Acme."}))
+    with _recorded(store) as seen:
+        run(g.search("Ann", k=3))
+        run(g.entities.list())
+    scans = [
+        (sql, params)
+        for sql, params in seen
+        if "FROM nodes n" in sql
+        and "n.label = ?" in sql
+        and "n.id IN" not in sql
+        and "nodes_target_id" not in sql
+        and "nodes_source_id" not in sql
+    ]
+    assert scans
+    for sql, params in scans:
+        plan = " ".join(row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+        assert "INDEX nodes_label" in plan, (sql, plan)
     run(g.close())

@@ -294,6 +294,50 @@ function suite(spec: StoreSpec): void {
     expect(found.evidence![0].text).toBe(short);
   });
 
+  it("a passage with the query words together ranks above long passages with them apart", async () => {
+    const g = open();
+    const long =
+      "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. ".repeat(5);
+    const phrase = "The Linear API key is in the vault.";
+    for (let i = 0; i < 8; i++) await g.insert.text(`Note ${i}. ${long}`, { source_id: `long-${i}` });
+    await g.insert.text(phrase, { source_id: "phrase" });
+    const found = (await g.search("linear api key", { kinds: ["passage"] })).hits;
+    expect(found[0].passage!.source_id).toBe("phrase");
+    expect(found[0].score).toBeGreaterThan(found[1].score);
+    expect((await g.search("api docs wiki", { kinds: ["passage"] })).hits[0].passage!.source_id).toMatch(/^long-/);
+    expect((await g.retrieve("where is the linear api key")).context).toContain(phrase);
+  });
+
+  it("phrase bonus needs the words next to each other in one sentence as written", async () => {
+    const g = open();
+    const texts: Record<string, string> = {
+      phrase: "Rotate the API key monthly.",
+      break: "API. Key rotation.",
+      ordered: "API key rotation.",
+      reversed: "Rotation API key.",
+      camel: "apiKey unrelated vaultToken.",
+      twin: "vaultToken unrelated apiKey.",
+    };
+    for (const [source, text] of Object.entries(texts)) await g.insert.text(text, { source_id: source });
+    const scoresOf = async (query: string): Promise<Record<string, number>> =>
+      Object.fromEntries(
+        (await g.search(query, { kinds: ["passage"] })).hits.map((h) => [h.passage!.source_id, h.score]),
+      );
+    const plain = await scoresOf("api key");
+    expect(plain.phrase).toBeGreaterThan(plain.break);
+    const camel = await scoresOf("apiKey rotation");
+    expect(camel.ordered).toBeGreaterThan(camel.reversed);
+    const split = open();
+    await split.insert.text("api key rotation.", { source_id: "b" });
+    await split.insert.text("rotation api key.", { source_id: "a" });
+    expect((await split.retrieve("apiKey rotation")).context.split("\n")[0]).toBe("SOURCE | api key rotation.");
+    const vault = await scoresOf("key vault");
+    expect(vault.camel).toBe(vault.twin);
+    await g.insert.text("alpha\u00adBeta notes.", { source_id: "soft" });
+    const soft = (await g.search("alpha beta", { kinds: ["passage"] })).hits;
+    expect(soft.map((h) => [h.passage!.source_id, h.matched])).toEqual([["soft", ["alpha", "beta"]]]);
+  });
+
   it("duplicate passage ties choose the lowest chunk id", async () => {
     const g = open();
     const text = "Ann works at Acme.";

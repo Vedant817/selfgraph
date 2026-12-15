@@ -21,7 +21,7 @@ selfgraph --version
 ```
 
 With no `--store` and no `--uri`, it uses [a local HydraDB node per project](backends.md#the-local-hydradb-node),
-which `--start-local` starts with `graph-node` or Docker when none runs. A project with a
+which SelfGraph starts with `graph-node` or Docker when none runs (`--no-start-local` turns that off). A project with a
 graph from an earlier release in its default SQLite file keeps using that file,
 and one with only its default Kuzu file fails with `store_migration_required`,
 until you run `selfgraph migrate` or pass `--store`
@@ -69,7 +69,7 @@ When both forms come from the same place, `--llm-api-key-env` wins.
 | `--resolver` | [Entity resolution](resolution.md) on insert: `exact`, `default`, `fuzzy`, or `llm`. Default: by level. |
 | `--contradiction` | `warn`, `supersede`, `llm`, or `off`. Default: by level. See [contradictions](schema.md#contradictions). |
 | `--redact` | Mask secrets and `<private>` blocks in inserted and synced text before it is stored or sent to the LLM: `true` (default), `false`, or a JSON list of extra regular expressions ([redacting secrets](inserting.md#redacting-secrets)). `SELFGRAPH_REDACT` takes the same values; an empty one keeps the default. |
-| `--start-local` | Start this project's [local HydraDB node](backends.md#the-local-hydradb-node) with `graph-node` or Docker when the store is HydraDB with no `--uri` and no node answers. Off by default. `SELFGRAPH_START_LOCAL` takes the same words as `SELFGRAPH_READ_ONLY`. |
+| `--start-local`, `--no-start-local` | Start this project's [local HydraDB node](backends.md#the-local-hydradb-node) with `graph-node` or Docker when the store is HydraDB with no `--uri` and no node answers, with one line on stderr. On by default. `SELFGRAPH_START_LOCAL` takes the same words as `SELFGRAPH_READ_ONLY`. |
 | `--read-only` | After `mcp` only: serve only the read tools ([read-only mode](mcp.md#read-only-mode)). `SELFGRAPH_READ_ONLY` takes `1`, `true`, `yes`, or `on`, and `0`, `false`, `no`, or `off`, in any letter case. |
 | `--pin-namespace`, `--no-pin-namespace` | After `mcp` only: keep every session in `--namespace`, listing only it and serving neither `use_namespace` nor `run_cypher` ([pinning](mcp.md#pinning-the-namespace)). Default: `$SELFGRAPH_PIN_NAMESPACE`, else on with `--read-only`. The variable takes the same words as `SELFGRAPH_READ_ONLY`. |
 | `--allow-remote-code` | After `mcp` only: let `index_code` fetch remote git URLs as the server's user ([indexing code](mcp.md#indexing-code)). Off by default. `SELFGRAPH_ALLOW_REMOTE_CODE` takes the same words as `SELFGRAPH_READ_ONLY`. |
@@ -208,7 +208,7 @@ instructions file.
 | `--force` | Overwrite Claude Code skill files you edited since install wrote them. Without it, a rerun keeps them. |
 
 The connection flags you pass go into the entry's `env` as `SELFGRAPH_*`
-variables, and `--start-local` as `SELFGRAPH_START_LOCAL=1`. It prints one line
+variables, `--start-local` as `SELFGRAPH_START_LOCAL=1`, and `--no-start-local` as `SELFGRAPH_START_LOCAL=0`. It prints one line
 per file, such as `claude: wrote .mcp.json`, and
 one per skill file it writes or keeps, then
 a reminder to restart or reload the agent. A file that does not parse fails
@@ -365,8 +365,11 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   that run, since the files under it cannot be checked.
 - A file that is empty, or holds only whitespace, retires its source, so the
   relations only it stated are invalidated and it reports `removed`.
-- Without `--watch`, it prints the sync result as JSON and each warning on
-  stderr as `selfgraph: CODE: message`, like the inserts. Each source's insert
+- Without `--watch`, it prints the sync result as JSON and each distinct warning
+  once on stderr as `selfgraph: CODE: message`, like the inserts. A warning that
+  more than one file gave prints once with the file count, such as
+  `selfgraph: basic_extraction: 203 files: extracted without an LLM ...`, and
+  each file's insert result keeps its own copy. Each source's insert
   result is bounded as the MCP tool bounds it ([result size](mcp.md#result-size)):
   the first 50 ids of each list, the first warnings, `counts`, and `truncated`.
   `--full-result` prints every record instead, which can be many times the size
@@ -380,7 +383,8 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   size every `--watch-interval` seconds and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
   source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
-  and runs until interrupted. A source that fails prints `failed notes/a.md` and
+  and runs until interrupted. It prints the warnings of each pass as a sync
+  without `--watch` does. A source that fails prints `failed notes/a.md` and
   its `source_failed` warning, and is synced again when its file changes; a file
   deleted in that poll is retired at the next one. A sync that fails as a whole
   logs `selfgraph: sync failed: ...` on stderr and is tried again at the next
@@ -607,6 +611,8 @@ global flag for one call.
 
 **Retired relations.** `relation list --include-invalidated` adds relations a
 [contradiction](schema.md#contradictions) retired.
+`relation list --as-of T` lists the versions valid at T, and `--known-at T`
+only what the graph held at T.
 `relation list --valid-from T --valid-to T` lists the versions valid over a range
 of event time instead, with `--valid-mode starts` for those that took effect in
 it (see [Over a range of event time](retrieval.md#over-a-range-of-event-time)).
@@ -677,6 +683,7 @@ methods (`runCypher`) and options in a trailing object
 | `entities.retype(id, type)` | `entity retype ID TYPE` | `retype_entity` `id`, `type` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |
+| `relations.list(as_of=, known_at=)` | `relation list --as-of --known-at` | `list_relations` `as_of`, `known_at` |
 | `relations.list(valid_from=, valid_to=, valid_mode=)`, also `search`, `retrieve`, `neighbors` | `--valid-from`, `--valid-to`, `--valid-mode` | `valid_from`, `valid_to`, `valid_mode` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
 | `relations.update(id, set_properties=, remove_properties=, event_time=, evidence=)` | `relation update ID --set KEY=VALUE --remove KEY --event-time T --evidence JSON` | `update_relation` `set_properties`, `remove_properties`, `event_time`, `evidence` |

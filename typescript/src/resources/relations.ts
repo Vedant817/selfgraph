@@ -49,6 +49,8 @@ export interface RelationListOptions {
   cursor?: string | null;
   limit?: number;
   include_invalidated?: boolean;
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
   valid_from?: DateTimeInput | null;
   valid_to?: DateTimeInput | null;
   valid_mode?: ops.ValidMode;
@@ -77,6 +79,8 @@ const LIST_KEYS = keysOf<RelationListOptions>({
   cursor: true,
   limit: true,
   include_invalidated: true,
+  as_of: true,
+  known_at: true,
   valid_from: true,
   valid_to: true,
   valid_mode: true,
@@ -174,20 +178,26 @@ export class Relations extends Resource {
     ops.validateOwnId("relation", id);
     const asOf = ops.parseAsOf(options.as_of, options.known_at);
     return this.graph.read(async (store, ns) =>
-      ops.getRelationCurrent(store, ns, id, await ops.readAt(store, ns, asOf)),
+      ops.getRelationCurrent(store, ns, id, await ops.readAtHeld(store, ns, asOf, this.graph.heldSchedule())),
     );
   }
 
   /**
    * List current relations, optionally filtered by endpoints and type.
    *
-   * @param options (RelationListOptions): from_entity, type, to_entity, cursor, limit, and include_invalidated; with a schema, a type or alias matches the type and every alias of it, so relations stored under a type that later became an alias are listed too. valid_from (inclusive) and valid_to (exclusive) list instead the versions valid at some time in that event-time range, either bound alone open on the other side; valid_mode "starts" keeps only those that took effect in it.
+   * @param options (RelationListOptions): from_entity, type, to_entity, cursor, limit, and include_invalidated; with a schema, a type or alias matches the type and every alias of it, so relations stored under a type that later became an alias are listed too. as_of lists instead the versions valid at that time, and known_at only what the graph held then. valid_from (inclusive) and valid_to (exclusive) list instead the versions valid at some time in that event-time range, either bound alone open on the other side; valid_mode "starts" keeps only those that took effect in it.
    * @return (Page<Relation>): relations ordered by id.
    */
   async list(options: RelationListOptions = {}): Promise<Page<Relation>> {
     checkOptions("relations.list", options, LIST_KEYS);
     requireBool("include_invalidated", options.include_invalidated ?? false);
-    const given = ops.parseAsOf(null, null, options.valid_from, options.valid_to, options.valid_mode);
+    const given = ops.parseAsOf(
+      options.as_of,
+      options.known_at,
+      options.valid_from,
+      options.valid_to,
+      options.valid_mode,
+    );
     await this.graph.ensureReady();
     const named = typeof options.type === "string" && pyStrip(options.type) ? options.type : null;
     const rtype = named === null ? options.type : normalizeRelType(canonicalRelationType(named, this.graph.schema));
@@ -199,6 +209,9 @@ export class Relations extends Resource {
       options.include_invalidated ?? false,
       ...[options.valid_from, options.valid_to].map((v) => (typeof v === "string" ? v : toIso(v))),
       options.valid_mode ?? "overlaps",
+      ...((options.as_of ?? options.known_at ?? null) === null
+        ? []
+        : [options.as_of, options.known_at].map((v) => (typeof v === "string" ? v : toIso(v)))),
     ];
     return this.pageById("relation", options, scope, async (store, ns, window) =>
       ops.listRelations(store, ns, {
@@ -207,7 +220,7 @@ export class Relations extends Resource {
         aliases: forms,
         to_entity: options.to_entity,
         include_invalidated: options.include_invalidated,
-        at: await ops.readAt(store, ns, given),
+        at: await ops.readAtHeld(store, ns, given, this.graph.heldSchedule()),
         ...window,
       }),
     );
@@ -216,7 +229,7 @@ export class Relations extends Resource {
   /**
    * Yield every match across pages, following the list cursor.
    *
-   * @param options (object): the list filters, and limit: the page size per fetch, not a cap; iteration yields every match; with a schema, an alias matches its type.
+   * @param options (object): the list filters, and limit: the page size per fetch, not a cap; iteration yields every match; with a schema, an alias matches its type. as_of and known_at read the graph at that time, as list does.
    * @return (AsyncGenerator<Relation>): every matching relation.
    */
   iterate(

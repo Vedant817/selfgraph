@@ -26,7 +26,7 @@ const AS_SPACE = /[\u0085\ufeff]/g;
 const REPLACED = /^(?:\ufffd|[\ud800-\udfff])$/;
 const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/s;
 const CLOSING = /(?:^|[ \t]+)#+$/;
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const LIST = /^( {0,3})(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/;
 
@@ -525,7 +525,7 @@ function lowerBound(values: number[], target: number): number {
 }
 
 /** Find the first boundary strictly beyond an offset. @param values (number[]): boundaries. @param target (number): offset. @return (number): index. */
-function upperBound(values: number[], target: number): number {
+export function upperBound(values: number[], target: number): number {
   let low = 0;
   let high = values.length;
   while (low < high) {
