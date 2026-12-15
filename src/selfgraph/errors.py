@@ -5,7 +5,6 @@ import functools
 import json
 import os
 import re
-import shutil
 import socket
 import sys
 import unicodedata
@@ -667,6 +666,22 @@ def on_path(name: str) -> str | None:
     return None
 
 
+def _isolated_uv() -> str | None:
+    """Find uv in the absolute entries of the path only, applying Windows executable suffixes explicitly.
+
+    @return (str | None): the uv executable path, or None when no absolute entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for part in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(part):
+            continue
+        for suffix in suffixes:
+            path = os.path.join(part, f"uv{suffix}")
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
 def pip_command(*, isolated: bool = False) -> list[str]:
     """The command that installs packages into this interpreter, through uv when it is on the path.
 
@@ -674,18 +689,7 @@ def pip_command(*, isolated: bool = False) -> list[str]:
         pip's safe path flag where available, so a cloned repo's planted files cannot steer the install.
     @return (list[str]): the command, before the package specs.
     """
-    uv = (
-        next(
-            (
-                found
-                for part in os.environ.get("PATH", "").split(os.pathsep)
-                if os.path.isabs(part) and (found := shutil.which(os.path.join(part, "uv")))
-            ),
-            None,
-        )
-        if isolated
-        else on_path("uv")
-    )
+    uv = _isolated_uv() if isolated else on_path("uv")
     if uv:
         return [uv, *(["--no-config"] if isolated else []), "pip", "install", "--python", sys.executable]
     safe = ["-P"] if isolated and sys.version_info >= (3, 11) else []

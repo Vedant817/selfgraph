@@ -302,21 +302,27 @@ def test_an_unset_or_empty_key_reference_names_the_variable(capsys, monkeypatch,
 
 def test_llm_extra_targets_the_running_interpreter(monkeypatch, tmp_path):
     calls = []
+    name = "uv.exe" if os.name == "nt" else "uv"
+    executable = tmp_path / name
+    executable.write_text("")
+    executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
-    uv = str(tmp_path / "uv")
-    monkeypatch.setattr(errors.shutil, "which", lambda name: name if name == uv else None)
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
-    assert calls == [[uv, "--no-config", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
+    assert Path(calls[0][0]) == executable
+    assert calls[0][1:] == ["--no-config", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]
 
 
 def test_llm_install_skips_relative_path_entries(monkeypatch, tmp_path):
+    name = "uv.exe" if os.name == "nt" else "uv"
+    executable = tmp_path / name
+    executable.write_text("")
+    executable.chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "relative", str(tmp_path)]))
-    checked = []
-    monkeypatch.setattr(errors.shutil, "which", lambda name: checked.append(name) or None)
+    if os.name == "nt":
+        monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
     command = errors.pip_command(isolated=True)
-    assert checked == [str(tmp_path / "uv")]
-    assert command[0] == sys.executable
+    assert Path(command[0]) == executable
 
 
 def test_llm_install_uses_absolute_path_not_working_directory(monkeypatch, tmp_path):
@@ -346,7 +352,6 @@ def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):
         seen["contents"] = sorted(Path(kwargs["cwd"]).iterdir()) if kwargs.get("cwd") else None
         seen["args"] = args
 
-    monkeypatch.setattr(errors.shutil, "which", lambda _: "uv")
     monkeypatch.setattr(_install.subprocess, "run", run)
     monkeypatch.chdir(tmp_path)
     _install.install_llm()
@@ -355,8 +360,8 @@ def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):
     assert not Path(seen["cwd"]).exists()
 
 
-def test_pip_command_uses_safe_path_where_available(monkeypatch):
-    monkeypatch.setattr(errors.shutil, "which", lambda _: None)
+def test_pip_command_uses_safe_path_where_available(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
     command = errors.pip_command(isolated=True)
     if sys.version_info >= (3, 11):
         assert command[:3] == [sys.executable, "-P", "-m"]
