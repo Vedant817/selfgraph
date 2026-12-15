@@ -12,6 +12,7 @@ for _grammar in ("python", "typescript", "java", "go"):
     pytest.importorskip(f"tree_sitter_{_grammar}")
 
 ENDPOINTS = Path(__file__).parent / "fixtures" / "code-endpoints"
+SPRING = Path(__file__).parent / "fixtures" / "code-spring" / "Mappings.java"
 EXPOSED = {
     "function:py/users.py:user endpoint:get-/users/{user_id} ",
     "function:py/users.py:user endpoint:put-/users/{user_id} ",
@@ -274,6 +275,55 @@ def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_rou
         ("DELETE", "/c"),
         ("PATCH", "/d"),
         ("PUT", "/e"),
+    ]
+
+
+def test_spring_comments_before_a_path_array_keep_their_routes():
+    java = """package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(/* prefix */ {"/api", "/v1"})
+class Api {
+  @GetMapping(/* paths */ {"/a", "/b"})
+  String a() { return ""; }
+  @PostMapping(/* p */ "/c")
+  String c() { return ""; }
+}
+"""
+    model = parse_file(SourceFile(0, "Api.java", "Api.java", "java", java))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/api/a"),
+        ("GET", "/api/b"),
+        ("GET", "/v1/a"),
+        ("GET", "/v1/b"),
+        ("POST", "/api/c"),
+        ("POST", "/v1/c"),
+    ]
+
+
+def test_spring_mappings_with_no_path_or_a_list_of_paths_give_their_routes():
+    text = SPRING.read_text(encoding="utf-8")
+    model = parse_file(SourceFile(0, "Mappings.java", "Mappings.java", "java", text))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/items/{id}"),
+        ("GET", "/api"),
+        ("POST", "/api"),
+        ("PUT", "/api"),
+        ("GET", "/v1/orders/"),
+        ("GET", "/v1/orders/home"),
+        ("GET", "/v2/orders/"),
+        ("GET", "/v2/orders/home"),
+        ("POST", "/v1/orders/a"),
+        ("POST", "/v1/orders/b"),
+        ("POST", "/v2/orders/a"),
+        ("POST", "/v2/orders/b"),
+        ("DELETE", "/v1/orders"),
+        ("DELETE", "/v2/orders"),
+        ("GET", "/shop"),
+        ("GET", "/store"),
+        ("GET", "/cm/a"),
+        ("GET", "/cm/b"),
+        ("POST", "/cm/c"),
     ]
 
 

@@ -3,7 +3,17 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, DASHES, digitGroups, FILLER, fold, groupSearch, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import {
+  CLITIC,
+  DASHES,
+  digitGroups,
+  FILLER,
+  figureRuns,
+  fold,
+  groupSearch,
+  IRREGULAR,
+  STOPWORDS,
+} from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
@@ -53,6 +63,12 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
     if (typeof n !== "number" || !Number.isInteger(n) || typeof text !== "string") {
       throw new ValidationError(BAD_EVIDENCE, { field: "evidence" });
     }
+    if (texts.has(n)) {
+      throw new ValidationError(
+        `evidence has more than one record numbered ${n}; give each record its own number, as a numbered retrieve does`,
+        { field: "evidence" },
+      );
+    }
     texts.set(n, [kind === "entity", text]);
   }
   return texts;
@@ -89,7 +105,7 @@ function sentences(answer: string): string[] {
 function terms(sentence: string): string[] {
   const found = new Set<string>();
   const text = normalizeText(sentence.replace(MARKERS, " "));
-  for (const word of wordRuns(text.replace(SPLIT, " ").replace(ENDING, ""))) {
+  for (const word of figureRuns(text.replace(SPLIT, " ").replace(ENDING, ""))) {
     if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
   }
   for (const group of digitGroups(text)) found.add(group);
@@ -129,7 +145,7 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
         ? [
             {
               entity: record[0],
-              words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)),
+              words: new Set(figureRuns(fold(record[1]).replace(CLITIC, "")).map(stem)),
               text: fold(record[1]).replace(DASHES, "-"),
             },
           ]

@@ -466,6 +466,163 @@ def test_empty_list_filters_succeed_against_hydradb():
     assert run(go()) == ([[], [], [], [], [], []], [0, 0], True, True)
 
 
+def test_create_edges_scopes_unset_probe_and_handles_over_1024_relations():
+    store, ns = make_store(), unique_ns("unset_batch")
+
+    async def go():
+        await store.initialize()
+        removes = []
+        real = store._exec
+
+        async def spy(query, params=None):
+            if " REMOVE " in query:
+                removes.append(len(params["rows"]))
+            return await real(query, params)
+
+        try:
+            store._exec = spy
+            await store.upsert_node(ns, "Source", "x:a", _props(ns, "x:a"))
+            await store.upsert_node(ns, "Source", "x:b", _props(ns, "x:b"))
+            await store.create_edge(
+                ns,
+                "LINK",
+                "Source",
+                "x:a",
+                "Source",
+                "x:b",
+                {
+                    "id": "r:dated",
+                    "ns": ns,
+                    "revision": 1,
+                    "is_current": True,
+                    "event_time": "2024-01-01T00:00:00+00:00",
+                },
+            )
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": "r:plain", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                ],
+            )
+            scoped = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": f"r:{i}",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": "2024-01-01T00:00:00+00:00",
+                        },
+                    )
+                    for i in range(1050)
+                ],
+            )
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": f"r:{i}", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                    for i in range(1050)
+                ],
+            )
+            first = (await store.get_current_edge(ns, "r:0"))["props"].get("event_time")
+            last = (await store.get_current_edge(ns, "r:1049"))["props"].get("event_time")
+            dated = (await store.get_current_edge(ns, "r:dated"))["props"].get("event_time")
+            over_1024 = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": "r:dated",
+                            "ns": ns,
+                            "revision": 2,
+                            "is_current": True,
+                            "event_time": None,
+                        },
+                    )
+                ],
+            )
+            rev2_removes = list(removes)
+            removes.clear()
+            revs = await store.list_edge_versions(ns, "r:dated")
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": "r:dated",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": None,
+                        },
+                    )
+                ],
+            )
+            rev1 = [v for v in await store.list_edge_versions(ns, "r:dated") if v["props"].get("revision") == 1][0]
+            return (
+                scoped,
+                over_1024,
+                first,
+                last,
+                dated,
+                rev2_removes,
+                revs,
+                list(removes),
+                rev1["props"].get("event_time"),
+            )
+        finally:
+            await store.close()
+
+    scoped, over_1024, first, last, dated, rev2_removes, revs, rev1_removes, rev1_time = run(go())
+    assert scoped == []
+    assert over_1024 == [1000, 50]
+    assert first is None and last is None
+    assert dated == "2024-01-01T00:00:00+00:00"
+    assert rev2_removes == []
+    assert [v["props"].get("event_time") for v in sorted(revs, key=lambda v: v["props"]["revision"])] == [
+        "2024-01-01T00:00:00+00:00",
+        None,
+    ]
+    assert rev1_removes == [1]
+    assert rev1_time is None
+
+
 def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
     target, other = fresh_graph("drop-grouped"), fresh_graph("drop-unrelated")
     for graph in (target, other):

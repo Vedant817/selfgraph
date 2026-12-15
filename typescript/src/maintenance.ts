@@ -330,12 +330,13 @@ export async function mergeRelations(
     evidence,
   });
   const gone = found.map((rel) => ({
-    props: { id: rel.id },
+    props: { id: rel.id, created_at: toIso(rel.created_at) },
     type: rel.type,
     from_id: rel.from_entity,
     to_id: rel.to_entity,
   }));
   const rids = found.map((rel) => rel.id);
+  await ops.bury(runner, ns, "dedupe", [], gone);
   const tids = await ops.tracesTouchingRelations(runner, ns, rids);
   await ops.repointSteps(runner, ns, tids.keys(), new Map(rids.map((rid) => [rid, survivor])));
   const versionsLost: Record<string, number> = {};
@@ -345,7 +346,6 @@ export async function mergeRelations(
     await ops.deleteEvidence(runner, ns, rid);
   }
   await ops.repointRetired(runner, ns, gone, new Map(rids.map((rid) => [rid, survivor])));
-  await ops.bury(runner, ns, "dedupe", [], gone);
   const group: DedupeGroup = {
     from_entity: ends[0],
     type: ends[1],
@@ -966,6 +966,18 @@ async function retype(
   for (const did of [...tids].sort(comparePy)) {
     if (dids.get(did) !== did) await ops.deleteMovedTrace(runner, ns, did, touching.get(did));
   }
+  await ops.clearPendingTombstones(
+    runner,
+    ns,
+    "entity",
+    new Map(entities.filter((e) => moved.has(e.id)).map((e) => [e.id, e.created_at])),
+  );
+  await ops.clearPendingTombstones(
+    runner,
+    ns,
+    "relation",
+    new Map([...ops.firstCreated(edges)].filter(([rid]) => rids.get(rid) !== rid)),
+  );
   const types = [...new Set(edges.map((e) => e.type))].sort(comparePy);
   for (const eid of eids) for (const rtype of types) await runner.deleteEdgesTouchingByType(ns, L_ENTITY, eid, rtype);
   await moveTraces(runner, ns, (await ops.tracesTouchingEntities(runner, ns, eids)).keys(), swap, rids);
@@ -1115,6 +1127,13 @@ export async function renameRelationType(
   if (!apply) return result;
   if (result.conflicts.length) throw new ConflictError("Relation", result.conflicts[0]!);
   await ops.repointSteps(runner, ns, tids.keys(), await moveRelations(runner, ns, edges, new Map(), type));
+  const dropped = new Set(changed);
+  await ops.clearPendingTombstones(
+    runner,
+    ns,
+    "relation",
+    new Map([...ops.firstCreated(edges)].filter(([rid]) => dropped.has(rid))),
+  );
   for (const source of sources) await runner.deleteEdgesTouchingByType(ns, L_ENTITY, source, rtype);
   return result;
 }

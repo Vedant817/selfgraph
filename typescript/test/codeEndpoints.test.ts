@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -9,6 +10,7 @@ import { resolve } from "../src/code/resolve.js";
 import { freshGraphs, KUZU_SPEC } from "./helpers.js";
 
 const ENDPOINTS = fileURLToPath(new URL("../../tests/fixtures/code-endpoints", import.meta.url));
+const SPRING = fileURLToPath(new URL("../../tests/fixtures/code-spring/Mappings.java", import.meta.url));
 const ROUTERS = `from fastapi import APIRouter
 import flask
 
@@ -157,6 +159,68 @@ describe.skipIf(!["python", "typescript", "java", "go"].every((l) => available(l
       "GET /known/a",
       "GET /private/body",
       "GET /public/status",
+    ]);
+  });
+
+  it("gives Spring mappings with no path or a list of paths their routes", async () => {
+    const text = readFileSync(SPRING, "utf8");
+    const model = await parseFile({
+      root: 0,
+      path: "Mappings.java",
+      source_id: "Mappings.java",
+      language: "java",
+      text,
+    });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/items/{id}"],
+      ["GET", "/api"],
+      ["POST", "/api"],
+      ["PUT", "/api"],
+      ["GET", "/v1/orders/"],
+      ["GET", "/v1/orders/home"],
+      ["GET", "/v2/orders/"],
+      ["GET", "/v2/orders/home"],
+      ["POST", "/v1/orders/a"],
+      ["POST", "/v1/orders/b"],
+      ["POST", "/v2/orders/a"],
+      ["POST", "/v2/orders/b"],
+      ["DELETE", "/v1/orders"],
+      ["DELETE", "/v2/orders"],
+      ["GET", "/shop"],
+      ["GET", "/store"],
+      ["GET", "/cm/a"],
+      ["GET", "/cm/b"],
+      ["POST", "/cm/c"],
+    ]);
+  });
+
+  it("keeps Spring routes whose path array follows a comment", async () => {
+    const text = [
+      "package demo;",
+      "import org.springframework.web.bind.annotation.*;",
+      "@RestController",
+      '@RequestMapping(/* prefix */ {"/api", "/v1"})',
+      "class Api {",
+      '  @GetMapping(/* paths */ {"/a", "/b"})',
+      '  String a() { return ""; }',
+      '  @PostMapping(/* p */ "/c")',
+      '  String c() { return ""; }',
+      "}",
+    ].join("\n");
+    const model = await parseFile({
+      root: 0,
+      path: "Api.java",
+      source_id: "Api.java",
+      language: "java",
+      text,
+    });
+    expect(model.routes.map((r) => [r.method, r.path])).toEqual([
+      ["GET", "/api/a"],
+      ["GET", "/api/b"],
+      ["GET", "/v1/a"],
+      ["GET", "/v1/b"],
+      ["POST", "/api/c"],
+      ["POST", "/v1/c"],
     ]);
   });
 
