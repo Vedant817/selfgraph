@@ -94,6 +94,55 @@ it("does not make a home folder that is a git repo every folder's project", () =
 });
 
 describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
+  it("reuses vocabulary on checkAnswerable until the database changes", async () => {
+    const path = join(dir, "vocabulary.sqlite");
+    const store = new SQLiteStore(path);
+    const graph = new SelfGraph(store, { namespace: "sq" });
+    await graph.initialize();
+    try {
+      await graph.insert.facts({ entities: [{ type: "Person", name: "Ann", properties: { team: "A" } }] });
+      const question = "Is region recorded?";
+      const terms = ["region"];
+      const seen = await recorded(store, async () => {
+        const first = await graph.checkAnswerable(question, { terms });
+        expect(first.missing).toEqual(["region"]);
+        expect(await graph.checkAnswerable(question, { terms })).toEqual(first);
+      });
+      expect(seen.filter(([sql]) => sql.includes("json_each"))).toHaveLength(2);
+
+      await graph.insert.facts({ entities: [{ type: "Person", name: "Bob", properties: { role: "B" } }] });
+      expect(new Set((await store.answerVocabulary("sq")).keys)).toEqual(new Set(["team", "role"]));
+
+      const writer = new SelfGraph(new SQLiteStore(path), { namespace: "sq" });
+      try {
+        await writer.insert.facts({ entities: [{ type: "Person", name: "Cam", properties: { region: "C" } }] });
+      } finally {
+        await writer.close();
+      }
+      const refreshed = await recorded(store, async () => {
+        const updated = await graph.checkAnswerable(question, { terms });
+        expect(updated.missing).toEqual([]);
+        expect(updated.verdict).toBe("answerable");
+        expect(await graph.checkAnswerable(question, { terms })).toEqual(updated);
+      });
+      expect(refreshed.filter(([sql]) => sql.includes("json_each"))).toHaveLength(2);
+      const expected = new Set(["team", "role", "region"]);
+      expect(new Set((await store.answerVocabulary("sq")).keys)).toEqual(expected);
+
+      await expect(
+        store.transaction(async (tx) => {
+          await tx.upsertNode("sq", "Entity", "person:dev", { type: "Person", properties_json: '{"temporary":true}' });
+          expect(new Set((await store.answerVocabulary("sq")).keys)).toEqual(new Set([...expected, "temporary"]));
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow(/^rollback$/);
+      expect(new Set((await store.answerVocabulary("sq")).keys)).toEqual(expected);
+      expect((await store.answerVocabulary("other")).keys).toEqual([]);
+    } finally {
+      await graph.close();
+    }
+  });
+
   it("reads the write generation through the label index", async () => {
     const store = new SQLiteStore(":memory:");
     const g = new SelfGraph(store, { namespace: "sq" });
@@ -658,6 +707,35 @@ describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
     spy.mockRestore();
     expect(found.items.map((e) => e.id)).toEqual(["rare:rare-0", "rare:rare-1", "rare:rare-2"]);
     expect(skips).toEqual([]);
+    await g.close();
+  });
+
+  it("reads each version's chunks once in collectPassages per retrieve", async () => {
+    const path = join(dir, "collect-once.sqlite");
+    const store = new SQLiteStore(path);
+    const chunkReads: string[] = [];
+    const original = SQLiteStore.prototype.matchNodes;
+    const spy = vi.spyOn(SQLiteStore.prototype, "matchNodes").mockImplementation(async function (
+      this: SQLiteStore,
+      ns: string,
+      label: string,
+      options: Parameters<typeof original>[2] = {},
+    ) {
+      if (label === "Chunk") chunkReads.push(label);
+      return original.call(this, ns, label, options);
+    });
+    const g = new SelfGraph(store, { namespace: "sq" });
+    const text = Array.from(
+      { length: 400 },
+      (_, i) =>
+        `Paragraph ${i} discusses Person${i} and their work at Company${i} in detail with several words about Topic${i}.`,
+    ).join("\n\n");
+    await g.insert.text(text, { source_id: "doc" });
+    chunkReads.length = 0;
+    const found = await g.retrieve("Person150 Company150 Topic150", { max_nodes: 50 });
+    spy.mockRestore();
+    expect(chunkReads).toEqual(["Chunk", "Chunk"]);
+    expect(found.context.length).toBeGreaterThan(0);
     await g.close();
   });
 

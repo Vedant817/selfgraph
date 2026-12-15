@@ -2026,6 +2026,8 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--type")
     rl.add_argument("--to", dest="to_entity")
     rl.add_argument("--include-invalidated", action="store_true", help="also list relations a contradiction retired")
+    rl.add_argument("--as-of", type=_time("as_of"), help=f"list the relations valid at this time ({_ISO})")
+    rl.add_argument("--known-at", type=_time("known_at"), help=f"list only what the graph held at this time ({_ISO})")
     _add_window(rl)
     _add_list_paging(rl)
     rl.set_defaults(
@@ -2036,6 +2038,8 @@ def build_parser() -> argparse.ArgumentParser:
             cursor=a.cursor,
             limit=a.limit,
             include_invalidated=a.include_invalidated,
+            as_of=a.as_of,
+            known_at=a.known_at,
             **_window(a),
         )
     )

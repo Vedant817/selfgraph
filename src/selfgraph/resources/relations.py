@@ -117,6 +117,8 @@ class Relations(Resource):
         cursor: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
         include_invalidated: bool = False,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
         valid_from: date | str | None = None,
         valid_to: date | str | None = None,
         valid_mode: Literal["overlaps", "starts"] = "overlaps",
@@ -131,6 +133,8 @@ class Relations(Resource):
         @param cursor (str | None): the cursor from a previous page, or None to start.
         @param limit (int): page size.
         @param include_invalidated (bool): also list relations a contradiction invalidated.
+        @param as_of (date | str | None): list instead the versions valid at this time.
+        @param known_at (date | str | None): list only what the graph held at this time.
         @param valid_from (date | str | None): list instead the versions valid at some time from here, inclusive, to
             valid_to, exclusive; either bound alone is open on the other side.
         @param valid_to (date | str | None): the exclusive end of that range.
@@ -148,13 +152,15 @@ class Relations(Resource):
                 "cursor",
                 "limit",
                 "include_invalidated",
+                "as_of",
+                "known_at",
                 "valid_from",
                 "valid_to",
                 "valid_mode",
             ],
         )
         _ops._require_bool("include_invalidated", include_invalidated)
-        at = await self._c._read_at(None, None, valid_from, valid_to, valid_mode)
+        at = await self._c._read_at(as_of, known_at, valid_from, valid_to, valid_mode)
         rtype, forms = type, frozenset[str]()
         if isinstance(type, str) and type.strip():
             rtype = normalize_rel_type(canonical_relation_type(type, self._c.schema))
@@ -175,6 +181,11 @@ class Relations(Resource):
                 include_invalidated,
                 *(v if isinstance(v, str) else to_iso(_ops.parse_time(v, "")) for v in (valid_from, valid_to)),
                 valid_mode or "overlaps",
+                *(
+                    (v if isinstance(v, str) else to_iso(_ops.parse_time(v, "")) for v in (as_of, known_at))
+                    if as_of is not None or known_at is not None
+                    else ()
+                ),
             ],
             include_invalidated=include_invalidated,
             at=at,
@@ -188,6 +199,8 @@ class Relations(Resource):
         to_entity: str | None = None,
         limit: int = DEFAULT_PAGE_LIMIT,
         include_invalidated: bool = False,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
         **options: Unpack[_NoOptions],
     ) -> AsyncIterator[Relation]:
         """Yield every relation across pages, following the list cursor.
@@ -197,10 +210,14 @@ class Relations(Resource):
         @param to_entity (str | None): filter by target entity.
         @param limit (int): the page size per fetch, not a cap; iteration yields every match.
         @param include_invalidated (bool): also yield relations a contradiction invalidated.
+        @param as_of (date | str | None): yield instead the versions valid at this time.
+        @param known_at (date | str | None): yield only what the graph held at this time.
         @return (AsyncIterator[Relation]): every matching relation.
         """
         check_options(
-            "relations.iterate", options, ["from_entity", "type", "to_entity", "limit", "include_invalidated"]
+            "relations.iterate",
+            options,
+            ["from_entity", "type", "to_entity", "limit", "include_invalidated", "as_of", "known_at"],
         )
         return paginate(
             self.list,
@@ -209,6 +226,8 @@ class Relations(Resource):
             to_entity=to_entity,
             limit=limit,
             include_invalidated=include_invalidated,
+            as_of=as_of,
+            known_at=known_at,
         )
 
     async def update(
