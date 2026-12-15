@@ -1,5 +1,7 @@
 import argparse
 import errno
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -30,7 +32,7 @@ import selfgraph
 import selfgraph.cli as cli_module
 from selfgraph._serde import from_iso
 from selfgraph.cli import _USAGE_CODES, _metadata, build_parser, main
-from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError
+from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError, install_command
 from selfgraph.runtime import parse_time, read_json
 
 
@@ -142,6 +144,8 @@ def _subcommands(parser):
             "error[invalid_setting]: llm_concurrency must be a positive integer, got '++5'",
         ),
         ([], {"SELFGRAPH_LLM_CONCURRENCY": "++5"}, "llm_concurrency must be a positive integer, got '++5'"),
+        (["--llm-max-tokens", "0"], {}, "error[invalid_setting]: llm_max_tokens must be a positive integer, got '0'"),
+        ([], {"SELFGRAPH_LLM_MAX_TOKENS": "lots"}, "llm_max_tokens must be a positive integer, got 'lots'"),
         (["--llm-concurrency", "\u0665"], {}, "llm_concurrency must be a positive integer"),
         ([], {"SELFGRAPH_LLM_CONCURRENCY": "99999999999999999999"}, "llm_concurrency must be a positive integer"),
         (["--llm-timeout", "1_0"], {}, "llm_timeout must be a positive number"),
@@ -173,6 +177,9 @@ def _subcommands(parser):
         (["--instructions", "{nope"], {}, "invalid JSON in the inline instructions"),
         (["--instructions", "/nonexistent/instructions.json"], {}, "cannot read"),
         (["--uri", "graph.kuzu"], {}, "this looks like a Kuzu path; pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
+        (["--uri", "./g.sqlite"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
+        (["--uri", "g.db"], {}, "'g.db' is not a URI for the 'hydradb' store; this looks like a SQLite path"),
+        (["--uri", ":memory:"], {}, "this looks like a SQLite path; pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
         (["--store", "falkordb", "--uri", "bolt://h:6379"], {}, "the 'falkordb' store expects host:port or a redis://"),
     ],
 )
@@ -213,13 +220,23 @@ def test_unexpected_cli_errors_are_coded_and_mask_credentials(capsys, monkeypatc
     assert "bolt://***@db.example:7687" in err and "https://***@llm.example/v1" in err
 
 
-def test_init_prints_the_inferred_store(capsys, monkeypatch, tmp_path):
-    pytest.importorskip("kuzu")
+def test_init_without_a_local_node_names_the_command_that_starts_it(capsys, monkeypatch, tmp_path):
     for var in ("SELFGRAPH_STORE", "SELFGRAPH_URI", "SELFGRAPH_NAMESPACE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert main(["init"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"ok": True, "store": "kuzu", "namespace": "default"}
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert main(["init"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error[store_not_started]: no HydraDB node is running for this project at bolt://127.0.0.1:")
+    assert (
+        "neither graph-node nor docker is on PATH" in err and "pass --store sqlite (or SELFGRAPH_STORE=sqlite)" in err
+    )
+    assert main(["--no-start-local", "init"]) == 1
+    err = capsys.readouterr().err
+    assert "start_local is off; start it with: docker run -d --rm --name selfgraph-hydradb-" in err
+    assert (
+        "or turn on --start-local (or SELFGRAPH_START_LOCAL) to let SelfGraph start it" in err and "field: store" in err
+    )
 
 
 def test_closed_stdout_pipe_exits_141(capsys, tmp_path):
@@ -277,6 +294,241 @@ def test_setting_and_runtime_codes_take_their_own_exit_codes(capsys, tmp_path):
     assert NotFoundError("Entity", "person:none").code not in _USAGE_CODES
 
 
+def test_sqlite_is_a_store_name_with_a_per_project_default_file(capsys, monkeypatch, tmp_path):
+    from selfgraph import SQLiteStore, runtime
+    from selfgraph._install import missing_store_package
+
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(app)
+    store = runtime._build_store(runtime.check_settings(runtime.GraphSettings(store="SQLite")))
+    digest = hashlib.sha256(os.path.realpath(app).encode()).hexdigest()[:12]
+    assert isinstance(store, SQLiteStore)
+    assert store.path == str(tmp_path / ".selfgraph" / "projects" / f"app-{digest}.sqlite")
+    run(store.close())
+    assert missing_store_package("sqlite") is None
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    monkeypatch.setenv("SELFGRAPH_URI", str(tmp_path / "cli.sqlite"))
+    assert main(["--auth", "u:p", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    assert "warning: --auth is ignored by store sqlite" in capsys.readouterr().err
+    assert main(["--store", "sqlite", "entity", "get", "person:ann"]) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == "person:ann"
+    assert main(["query", "MATCH (n) RETURN n"]) == 1
+    assert "error[unsupported_read]: the sqlite store cannot run Cypher" in capsys.readouterr().err
+
+
+def test_misspelt_env_warns_and_drop_namespace_refuses(capsys, monkeypatch, tmp_path):
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    monkeypatch.setenv("SELFGRAPH_URI", str(tmp_path / "typo.sqlite"))
+    monkeypatch.setenv("SELFGRAPH_LLM_KEY", "fake")
+    for ns, name in (("default", "Ann"), ("work", "Bob")):
+        assert main(["--namespace", ns, "entity", "create", "--name", name, "--type", "Person"]) == 0
+    capsys.readouterr()
+    monkeypatch.setenv("SELFGRAPH_NAMESPAC", "work")
+    assert main(["drop-namespace", "--yes"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "error[invalid_setting]: not dropping a namespace: SELFGRAPH_NAMESPAC is not a selfgraph setting and is "
+        "ignored; did you mean 'SELFGRAPH_NAMESPACE'?\n"
+    )
+    assert "field: namespace" in err
+    monkeypatch.delenv("SELFGRAPH_NAMESPAC")
+    monkeypatch.setenv("SELFGRAPH_READONLY", "1")
+    monkeypatch.setenv("SELFGRAPH_API_KEY", "fake")
+    monkeypatch.setenv("SELFGRAPH_LLM_API_KEY_ENV", "SELFGRAPH_API_KEY")
+    assert main(["namespaces"]) == 0
+    listing = capsys.readouterr()
+    assert [n["namespace"] for n in json.loads(listing.out)["namespaces"]] == ["default", "work"]
+    assert listing.err == (
+        "warning: SELFGRAPH_READONLY is not a selfgraph setting and is ignored; did you mean 'SELFGRAPH_READ_ONLY'?\n"
+    )
+
+
+def test_the_migration_message_names_the_kuzu_install_for_a_uv_tool_install_first(capsys, monkeypatch, tmp_path):
+    import importlib.util
+
+    pytest.importorskip("kuzu")
+    app, tool = tmp_path / "app", tmp_path / "tool"
+    (app / ".git").mkdir(parents=True)
+    tool.mkdir()
+    (tool / "uv-receipt.toml").write_text('[tool]\nrequirements = [{ name = "selfgraph", extras = ["mcp"] }]\n')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(app)
+    assert main(["--store", "kuzu", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    capsys.readouterr()
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "kuzu" else real(name, *a))
+    monkeypatch.setattr(sys, "prefix", str(tool))
+    assert main(["entity", "get", "person:ann"]) == 2
+    assert (
+        '; to copy it into HydraDB run uv tool install "selfgraph[mcp,kuzu]" --force, then selfgraph migrate, then '
+        "selfgraph install again for the agents you set up, such as selfgraph install claude; or pass --store kuzu"
+    ) in capsys.readouterr().err
+
+
+def test_no_store_refuses_while_only_the_project_kuzu_file_exists_and_keeps_its_sqlite_file(
+    capsys, monkeypatch, tmp_path
+):
+    from selfgraph import SQLiteStore, runtime
+    from selfgraph.stores._local import LocalHydraDBStore
+
+    pytest.importorskip("kuzu")
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(app)
+    kuzu, sqlite = runtime._default_store_path(), runtime._default_store_path("sqlite")
+    assert main(["--store", "kuzu", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(
+        f"error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph "
+        f"is in the Kuzu file {kuzu!r}; to copy it into HydraDB run selfgraph migrate, then selfgraph install again for "
+        "the agents you set up, such as selfgraph install claude; or pass --store kuzu (or SELFGRAPH_STORE=kuzu)\n"
+    )
+    assert "field: store" in err and not os.path.exists(sqlite)
+    assert main(["migrate", "--to", sqlite]) == 0
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["id"] == "person:ann"
+    assert (
+        f"this project's graph is in the SQLite file {sqlite!r}, so SelfGraph keeps using it; run selfgraph migrate "
+        "to copy it into HydraDB, the default store"
+    ) in err
+    store = runtime._build_store(runtime.GraphSettings())
+    assert isinstance(store, SQLiteStore) and store.path == sqlite
+    run(store.close())
+    os.makedirs(runtime._default_store_path("hydradb"))
+    with open(os.path.join(runtime._default_store_path("hydradb"), "migrated"), "w") as marker:
+        marker.write(sqlite)
+    store = runtime._build_store(runtime.GraphSettings())
+    assert isinstance(store, LocalHydraDBStore)
+    run(store.close())
+
+
+def test_no_store_finds_the_shared_kuzu_file_from_any_project(capsys, monkeypatch, tmp_path):
+    from selfgraph import runtime
+
+    pytest.importorskip("kuzu")
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    shared = str(tmp_path / ".selfgraph" / "default.kuzu")
+    assert main(["--store", "kuzu", "--uri", shared, "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    monkeypatch.chdir(app)
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 2
+    assert capsys.readouterr().err.startswith(
+        f"error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph "
+        f"is in the Kuzu file {shared!r}; to copy it into HydraDB run selfgraph migrate"
+    )
+    assert not os.path.exists(runtime._default_store_path("hydradb"))
+    assert main(["--store", "kuzu", "entity", "get", "person:ann"]) == 0
+    out, err = capsys.readouterr()
+    assert (
+        json.loads(out)["id"] == "person:ann" and f"this project has no Kuzu file, so SelfGraph opens {shared!r}" in err
+    )
+    assert not os.path.exists(runtime._default_store_path())
+    assert main(["migrate", "--to", str(tmp_path / "out.sqlite")]) == 0
+    assert json.loads(capsys.readouterr().out)["from"] == shared
+
+
+def _file_node(folder, **_):
+    """Stand in for the project's local node with a SQLite file in the node's folder.
+
+    @param folder (str): the project's HydraDB folder.
+    @return (SQLiteStore): the store holding the node's graph.
+    """
+    from selfgraph import SQLiteStore
+
+    os.makedirs(folder, exist_ok=True)
+    return SQLiteStore(os.path.join(folder, "node.sqlite"))
+
+
+def test_a_project_started_with_store_hydradb_opens_its_node_beside_the_shared_kuzu_file(capsys, monkeypatch, tmp_path):
+    from selfgraph.stores import _local
+
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    shared = tmp_path / ".selfgraph" / "default.kuzu"
+    shared.parent.mkdir()
+    shared.touch()
+    monkeypatch.setattr(_local, "LocalHydraDBStore", _file_node)
+    for name in ("app", "new"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "app")
+    capsys.readouterr()
+    kuzu = "" if importlib.util.find_spec("kuzu") else f"{install_command('kuzu')}, then "
+    assert main(["entity", "get", "person:ann"]) == 2
+    assert capsys.readouterr().err.startswith(
+        f"error[store_migration_required]: no store is set, so SelfGraph now uses HydraDB, but this project's graph "
+        f"is in the Kuzu file {str(shared)!r}; to copy it into HydraDB run {kuzu}selfgraph migrate, then selfgraph install "
+        "again for the agents you set up, such as selfgraph install claude; or pass --store kuzu (or "
+        "SELFGRAPH_STORE=kuzu); it is the file every project shared in earlier releases, so migrate copies all of it "
+        "into this project, or pass --store hydradb (or SELFGRAPH_STORE=hydradb) to start this project empty\n"
+    )
+    assert main(["--store", "hydradb", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == "person:ann"
+    monkeypatch.chdir(tmp_path / "new")
+    assert main(["entity", "get", "person:ann"]) == 2
+    assert "error[store_migration_required]" in capsys.readouterr().err
+
+
+def test_a_project_that_started_on_its_node_stays_there_when_its_sqlite_file_appears(capsys, monkeypatch, tmp_path):
+    from selfgraph import runtime
+    from selfgraph.stores import _local
+
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(app)
+    monkeypatch.setattr(_local, "LocalHydraDBStore", _file_node)
+    assert main(["entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    assert os.path.exists(os.path.join(runtime._default_store_path("hydradb"), "migrated"))
+    assert main(["--store", "sqlite", "entity", "create", "--name", "Zed", "--type", "Person"]) == 0
+    assert os.path.exists(runtime._default_store_path("sqlite"))
+    capsys.readouterr()
+    assert main(["entity", "get", "person:ann"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["id"] == "person:ann" and "keeps using it" not in err
+
+
+def test_init_names_the_projects_sqlite_file_and_warns_that_database_is_ignored(capsys, monkeypatch, tmp_path):
+    app = tmp_path / "app"
+    (app / ".git").mkdir(parents=True)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key in ("SELFGRAPH_STORE", "SELFGRAPH_URI", "SELFGRAPH_DATABASE", "SELFGRAPH_NAMESPACE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(app)
+    assert main(["--store", "sqlite", "entity", "create", "--name", "Ann", "--type", "Person"]) == 0
+    capsys.readouterr()
+    assert main(["--database", "other", "init"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"ok": True, "store": "sqlite", "namespace": "default"}
+    assert err.startswith("warning: --database is ignored by store sqlite\n") and "so SelfGraph keeps using it" in err
+
+
 def test_global_flags_after_the_subcommand(capsys, tmp_path):
     pytest.importorskip("kuzu")
     uri = str(tmp_path / "late.kuzu")
@@ -298,6 +550,14 @@ def test_a_subcommand_parse_error_names_the_full_command(capsys):
     err = capsys.readouterr().err
     assert "command: selfgraph entity list" in err
     assert "--limit expects an integer, got 'x'" in err
+
+
+def test_an_empty_relation_type_filter_is_rejected_instead_of_listing_every_relation(capsys):
+    g = new_graph()
+    run(g.insert.facts(AB_FACTS))
+    assert len(cli(g, ["relation", "list"], capsys)["items"]) == 1
+    with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+        cli(g, ["relation", "list", "--type", ""], capsys)
 
 
 def test_time_flags_share_one_parser(capsys):
@@ -448,15 +708,13 @@ def test_null_facts_file_fails_cleanly(capsys, tmp_path):
     assert capsys.readouterr().err == expected
 
 
-def test_facts_file_with_a_bare_year_or_a_text_strength_fails_like_typescript(capsys, tmp_path):
+def test_facts_file_reads_a_text_year_and_rejects_a_text_strength_like_typescript(capsys, tmp_path):
     rel = {"from_entity": "person:ann", "type": "JOINED", "to_entity": "company:acme", "event_time": "2021"}
     pref = {"subject_entity": "person:ann", "key": "k", "value_entity": "company:acme", "strength": "0.9"}
     bad = json_file(tmp_path, "bad.json", {"relations": [rel], "preferences": [pref]})
     assert kuzu_main(tmp_path, "insert", "facts", bad) == 2
     err = capsys.readouterr().err
-    assert "error[invalid_argument]: invalid facts:\n" in err
-    assert '  relations[0].event_time: invalid ISO 8601 string: "2021"\n' in err
-    assert "  preferences[0].strength: expected number\n" in err
+    assert err.startswith("error[invalid_argument]: invalid facts: preferences[0].strength: expected number\n")
 
 
 def test_relation_update_aliases_and_dry_run_plans_omit_deleted(capsys):
@@ -536,6 +794,83 @@ def test_export_obsidian_names_a_file_parent_not_a_directory_when_the_os_reports
     with pytest.raises(SelfGraphError) as raised:
         cli(g, ["export", "obsidian", str(parent)], capsys)
     assert str(raised.value) == f"cannot write the vault to {str(parent)!r}: file exists"
+
+
+def test_export_obsidian_refuses_a_non_empty_directory_and_force_removes_only_its_own_stale_notes(capsys, tmp_path):
+    g = fresh_graph("export-force")
+    run(g.entities.create("Ann", "Person"))
+    run(g.entities.create("Bob", "Person"))
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "Ann.md").write_text("my notes")
+    capsys.readouterr()
+
+    with pytest.raises(SelfGraphError) as raised:
+        cli(g, ["export", "obsidian", str(vault)], capsys)
+    assert (raised.value.code, raised.value.field) == ("invalid_argument", "directory")
+    assert str(raised.value) == (
+        f"cannot write the vault to {str(vault)!r}: the directory is not empty; pass --force to write into it"
+    )
+    assert (vault / "Ann.md").read_text() == "my notes"
+
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys) == {
+        "directory": str(vault),
+        "notes": 2,
+        "removed": 0,
+    }
+    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": ["Ann.md", "Bob.md"]}
+    (vault / "Mine.md").write_text("hand written")
+    (tmp_path / "outside.md").write_text("outside")
+    (vault / ".selfgraph-export.json").write_text('{"notes": ["Ann.md", "Bob.md", "Mine2.md", "../outside.md"]}')
+    run(g.entities.delete("person:bob"))
+
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 1
+    assert sorted(p.name for p in vault.iterdir()) == [".selfgraph-export.json", "Ann.md", "Mine.md"]
+    assert (tmp_path / "outside.md").read_text() == "outside"
+
+
+def test_export_obsidian_creates_a_missing_directory_for_an_empty_namespace(capsys, tmp_path):
+    vault = tmp_path / "new" / "vault"
+
+    assert cli(fresh_graph("export-empty"), ["export", "obsidian", str(vault)], capsys) == {
+        "directory": str(vault),
+        "notes": 0,
+        "removed": 0,
+    }
+    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": []}
+
+
+def test_export_obsidian_force_skips_recorded_notes_behind_a_symlinked_folder(capsys, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("secret")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "link").symlink_to(outside, target_is_directory=True)
+    (vault / ".selfgraph-export.json").write_text('{"notes": ["link/secret.md"]}')
+
+    assert cli(fresh_graph("export-symlink"), ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 0
+    assert (outside / "secret.md").read_text() == "secret"
+
+
+@pytest.mark.parametrize("planted", ["Ann.md", ".selfgraph-export.json", "dangling"])
+def test_export_obsidian_force_refuses_a_note_whose_link_points_outside_the_vault(capsys, tmp_path, planted):
+    g = fresh_graph(f"export-escape-{planted}")
+    run(g.entities.create("Ann", "Person"))
+    outside = tmp_path / "outside.txt"
+    outside.write_text("precious")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    name, target = ("Ann.md", tmp_path / "missing.md") if planted == "dangling" else (planted, outside)
+    (vault / name).symlink_to(target)
+    capsys.readouterr()
+
+    with pytest.raises(SelfGraphError) as raised:
+        cli(g, ["export", "obsidian", str(vault), "--force"], capsys)
+    assert (raised.value.code, raised.value.field) == ("invalid_argument", "directory")
+    assert str(raised.value) == f"cannot write the vault to {str(vault)!r}: {name!r} resolves outside it"
+    assert outside.read_text() == "precious"
+    assert not (tmp_path / "missing.md").exists()
 
 
 def test_a_non_utf8_input_file_reports_a_coded_error(capsys, tmp_path):
@@ -647,7 +982,7 @@ def test_typed_and_choice_flags_report_the_same_coded_error_as_typescript(capsys
     assert "usage:" not in err
 
 
-ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unmerge, update"
+ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, retype, unmerge, update"
 
 
 @pytest.mark.parametrize(
@@ -661,6 +996,13 @@ ENTITY_ACTIONS = "create, delete, evidence, find, get, list, merge, merges, unme
         ),
         (["entity", "list", "--limt", "5"], "unknown option '--limt'; did you mean '--limit'?", "entity list", "limt"),
         (["--bogus=1", "entity", "list"], "unknown option '--bogus'", "entity list", "bogus"),
+        (["entity", "find", "Ada", "--nam", "other"], "unknown option '--nam'", "entity find", "nam"),
+        (
+            ["entity", "find", "Ada", "--lim", "1"],
+            "unknown option '--lim'; did you mean '--limit'?",
+            "entity find",
+            "lim",
+        ),
         (["relation", "list", "extra"], "unexpected argument 'extra'", "relation list", None),
         (["relation", "list", "--", "extra"], "unexpected argument 'extra'", "relation list", None),
         (
@@ -679,6 +1021,20 @@ def test_unknown_flags_arguments_and_commands_report_the_same_coded_error_as_typ
     assert main(argv) == 2
     out, err = capsys.readouterr()
     assert (out, err) == ("", cli_error("invalid_argument", text, f"selfgraph {command}", field))
+
+
+def test_arguments_that_are_not_utf8_are_rejected_before_the_command_runs(capsys, tmp_path):
+    base = ["--store", "sqlite", "--uri", str(tmp_path / "g.sqlite")]
+    for argv, field, command in (
+        (["retrieve", "caf\udce9"], "query", "retrieve"),
+        (["entity", "list", "--type", "caf\udce9"], "type", "entity list"),
+    ):
+        assert main([*base, *argv]) == 2
+        out, err = capsys.readouterr()
+        assert (out, err) == (
+            "",
+            cli_error("invalid_argument", f"{field} is not valid UTF-8", f"selfgraph {command}", field),
+        )
 
 
 def test_version_and_help_text(capsys):
@@ -705,7 +1061,7 @@ def test_version_and_help_text(capsys):
 
     assert flag_help("entity", "list", "--name") == "exact, case-sensitive match on the current name"
     assert flag_help("entity", "update", "--type") == (
-        "change the type's case or spacing only (the type is part of the id)"
+        "change the type's case or spacing only; use entity retype for a new type"
     )
     assert "ignored if absent" in flag_help("relation", "update", "--remove")
     assert "KEY=VALUE, VALUE parsed as JSON" in flag_help("entity", "create", "--prop")
@@ -737,6 +1093,20 @@ def test_multi_chunk_llm_insert_prints_progress_on_stderr(capsys, tmp_path, monk
     assert kuzu_main(tmp_path, "insert", "text", text) == 0
     err = capsys.readouterr().err
     assert "selfgraph: extracting chunk 1/" in err and "selfgraph: extracting chunk 2/" in err
+
+
+def test_a_failed_extraction_call_is_printed_once(capsys, tmp_path, monkeypatch):
+    llm = extracting_llm([("Person", "Ann")])
+    llm.responses["_RelationsOut"] = TimeoutError("relations call timed out")
+    monkeypatch.setattr(selfgraph.runtime, "_build_llm", lambda settings: llm)
+    assert kuzu_main(tmp_path, "insert", "text", "Ann prefers HydraDB.") == 0
+    assert capsys.readouterr().err.count("extraction_partial_failure: relations extraction failed") == 1
+
+
+def test_a_dropped_basic_extraction_item_is_printed_once(capsys, tmp_path):
+    text = "The United States Department Of Health And Human Services Office sent Ann a letter."
+    assert kuzu_main(tmp_path, "insert", "text", text) == 0
+    assert capsys.readouterr().err.count("extraction_partial_failure: dropped an extracted entity") == 1
 
 
 def test_evidence_commands_and_parity_flags(capsys, tmp_path):
@@ -775,3 +1145,12 @@ def test_evidence_commands_and_parity_flags(capsys, tmp_path):
 def test_cli_rejects_proto_keys(capsys, tmp_path, flags):
     assert kuzu_main(tmp_path, "entity", "create", "--name", "Proto", "--type", "Person", *flags) == 2
     assert "property and external id keys cannot be '__proto__'" in capsys.readouterr().err
+
+
+def test_issue_1296_insert_text_skips_a_source_that_already_holds_the_text_unless_forced(capsys):
+    g = new_graph()
+    args = ["insert", "text", "Acme Corp hired Jane Doe.", "--source-id", "note"]
+    assert cli(g, args, capsys)["relations"]
+    again = cli(g, args, capsys)
+    assert again["relations"] == [] and [w["code"] for w in again["warnings"]] == ["source_unchanged"]
+    assert cli(g, [*args, "--force"], capsys)["relations"]

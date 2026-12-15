@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -9,7 +10,7 @@ from .._ops import _require_int
 from .._unicode import lower
 from ..errors import ValidationError
 from ..ids import _has_control, type_name
-from ..models import Page
+from ..models import InsertWarning, Page
 
 if TYPE_CHECKING:
     from ..client import SelfGraph
@@ -46,6 +47,15 @@ def encode_cursor(position: int | str) -> str:
     return base64.urlsafe_b64encode(str(position).encode("utf-8")).decode("ascii")
 
 
+def cursor_json(value: list[Any]) -> str:
+    """Write a cursor position as compact JSON, the same text in both SDKs.
+
+    @param value (list[Any]): the position.
+    @return (str): the JSON text.
+    """
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=repr)
+
+
 def cursor_text(cursor: str | None, valid: Callable[[str], bool]) -> str | None:
     """Decode a cursor's text, requiring the exact encoding encode_cursor writes and a position valid accepts.
 
@@ -76,28 +86,49 @@ def decode_cursor(cursor: str | None) -> int:
     return 0 if text is None else int(text)
 
 
-def decode_key_cursor(cursor: str | None, kind: str) -> str | None:
-    """Decode an opaque keyset cursor into the last id the previous page returned.
+def decode_key_cursor(cursor: str | None, kind: str, scope: list[Any]) -> str | None:
+    """Decode an opaque keyset cursor into the last id the previous page returned, requiring the same filters.
 
     @param cursor (str | None): the opaque cursor from a previous page, or None to start.
     @param kind (str): the id kind the list pages by; entity accepts any 'type:name' id, others need their own prefix.
+    @param scope (list[Any]): the listing's filters, which the cursor must carry unchanged.
     @return (str | None): the id to resume after, or None to start.
     """
 
     def valid(text: str) -> bool:
-        prefix, colon, name = text.partition(":")
+        try:
+            value = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(value, list) or len(value) != len(scope) + 1 or cursor_json(value) != text:
+            return False
+        last = value[-1]
+        if not isinstance(last, str):
+            return False
+        prefix, colon, name = last.partition(":")
         return bool(
             colon
             and prefix.strip()
             and name.strip()
-            and not _has_control(text)
+            and not _has_control(last)
             and (kind == "entity" or lower(prefix) == kind)
         )
 
-    return cursor_text(cursor, valid)
+    text = cursor_text(cursor, valid)
+    if text is None:
+        return None
+    *filters, after = json.loads(text)
+    if cursor_json(filters) != cursor_json(scope):
+        raise ValidationError(
+            f"invalid cursor {cursor!r} was returned for other filters; "
+            "pass the filters of the listing that returned it",
+            code="invalid_cursor",
+            field="cursor",
+        )
+    return after
 
 
-_MAX_LIMIT = 1000
+MAX_PAGE_LIMIT = 1000
 DEFAULT_PAGE_LIMIT = 50
 
 
@@ -111,14 +142,30 @@ def page_limit(limit: Any) -> int:
     limit = int(limit)
     if limit < 1:
         raise ValidationError(f"limit must be >= 1, got {limit}", field="limit")
-    if limit > _MAX_LIMIT:
-        raise ValidationError(f"limit must be <= {_MAX_LIMIT}, got {limit}", field="limit")
+    if limit > MAX_PAGE_LIMIT:
+        raise ValidationError(f"limit must be <= {MAX_PAGE_LIMIT}, got {limit}", field="limit")
     return limit
 
 
 class Resource:
     def __init__(self, client: SelfGraph) -> None:
         self._c = client
+
+    def _type_warnings(self, kind: str, new: str, declared: bool, field: str) -> list[InsertWarning]:
+        """Check a new type against the schema: warn when it is not declared, or fail in strict mode.
+
+        @param kind (str): "entity" or "relation".
+        @param new (str): the new type.
+        @param declared (bool): whether the schema declares it.
+        @param field (str): the argument at fault in strict mode.
+        @return (list[InsertWarning]): an unknown_entity_type or unknown_relation_type warning, or none.
+        """
+        if declared or self._c._schema_mode == "off":
+            return []
+        message = f"{kind} type {new!r} is not in the schema"
+        if self._c._schema_mode == "strict":
+            raise ValidationError(message, code="schema_violation", field=field)
+        return [InsertWarning(code=f"unknown_{kind}_type", message=message)]
 
     async def _page(
         self,
@@ -127,6 +174,7 @@ class Resource:
         cursor: str | None,
         limit: int,
         by_id: str | None = None,
+        scope: list[Any] | None = None,
         **filters: Any,
     ) -> Page[T]:
         """Fetch one page: validate the limit and cursor, read limit + 1 rows, and set the next cursor.
@@ -139,15 +187,17 @@ class Resource:
         @param cursor (str | None): the opaque cursor from a previous page, or None to start.
         @param limit (int): the page size.
         @param by_id (str | None): the id kind to page by id (op takes after), or None to page by offset.
+        @param scope (list[Any] | None): the filters a keyset cursor carries, so another listing rejects it.
         @param filters (Any): filter keyword arguments forwarded to op.
         @return (Page[T]): the page; the extra row only signals a next page.
         """
         limit = page_limit(limit)
         reader, ns = await self._c._reader(), self._c.namespace
         if by_id is not None:
-            after = decode_key_cursor(cursor, by_id)
+            scope = scope or []
+            after = decode_key_cursor(cursor, by_id, scope)
             rows = await op(reader, ns, *args, skip=0, limit=limit + 1, after=after, **filters)
-            next_cursor = encode_cursor(rows[limit - 1].id) if len(rows) > limit else None
+            next_cursor = encode_cursor(cursor_json([*scope, rows[limit - 1].id])) if len(rows) > limit else None
         else:
             offset = decode_cursor(cursor)
             rows = await op(reader, ns, *args, skip=offset, limit=limit + 1, **filters)

@@ -45,6 +45,18 @@ def test_chunk_markdown_splits_on_headings_outside_fences_and_keeps_each_section
         chunk_markdown("", max_tokens=0)
 
 
+def test_markdown_backtick_fence_line_with_a_later_backtick_is_text():
+    cases = [
+        ("```npm install``` installs it.", ["Setup", "Pricing"]),
+        ("  ````a``b````", ["Setup", "Pricing"]),
+        ("``` a`", ["Setup", "Pricing"]),
+        ("```sh title", ["Setup"]),
+        ("~~~ a`b", ["Setup"]),
+    ]
+    text = "# Setup\nRun this:\n{}\n\n# Pricing\nThe plan costs $5.\n"
+    assert [(line, [c.section for c in chunk_markdown(text.format(line))]) for line, _ in cases] == cases
+
+
 def test_markdown_chunking_stores_sections_and_shows_them_above_passages():
     g = fresh_graph("md")
     plain = run(g.insert.text(DOC, source_id="plain"))
@@ -65,7 +77,7 @@ def test_numbered_retrieve_numbers_the_section_line_with_its_passage():
     result = run(g.retrieve("Ann widget install", numbered=True))
     install = next(r for r in result.evidence if r.id == f"{sv}:chunk:2")
     assert install.kind == "passage"
-    assert install.text == "[section: Guide > Install]\n## Install\r\nAnn installs the Widget."
+    assert install.text == "[section: Guide > Install]\n## Install\nAnn installs the Widget."
     lines = result.context.split("\n")
     at = lines.index(f"SOURCE #{install.n} | [section: Guide > Install]")
     assert lines[at + 1 : at + 3] == [
@@ -189,6 +201,35 @@ def test_markdown_keeps_a_fenced_block_whole_when_its_edge_fits_the_budget(monke
     assert "".join(c.text for c in chunks) == doc
 
 
+ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n"
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (
+            20,
+            [
+                "مقدمة قصيرة هنا\n",
+                "١. البند الأول في ",
+                "القائمة\nسطر آخر بعد ",
+                "القائمة\n٢. البند الثاني\n",
+            ],
+        ),
+        (
+            40,
+            [
+                "مقدمة قصيرة هنا\n١. البند الأول في ",
+                "القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n",
+            ],
+        ),
+    ],
+)
+def test_markdown_list_numbers_are_ascii_digits_as_in_typescript(size, expected):
+    pytest.importorskip("tiktoken")
+    assert [c.text for c in chunk_markdown(ARABIC_LIST, max_tokens=size, overlap_tokens=0)] == expected
+
+
 def test_markdown_keeps_a_list_item_whole_when_its_edge_fits_the_budget(monkeypatch):
     from selfgraph.extraction import chunking
 
@@ -220,3 +261,62 @@ def test_markdown_front_matter_does_not_pollute_nested_breadcrumbs():
     assert chunks[0].text.startswith("---\r\n# metadata")
     assert chunks[1].text == "#### Deep\nbody\n"
     assert all(text[c.start_offset : c.end_offset] == c.text for c in chunks)
+
+
+def test_markdown_repeats_table_labels_in_retrieved_continuations():
+    header = "| Region | FY2024 | FY2023 |\n|---|---|---|\n"
+    table = header + "".join(f"| Unit {i} | 42 | 31 |\n" for i in range(60)) + "| Aurora | 917 | 608 |"
+    g = fresh_graph("table-labels")
+    sv = run(g.insert.text(table, source_id="sales", chunking="markdown", facts={})).source_version
+    chunks = chunk_markdown(table)
+    assert len(chunks) > 1
+    assert all(c.text.startswith(header + "| ") for c in chunks)
+    result = run(g.retrieve("Aurora", numbered=True, budget_tokens=4096))
+    passage = next(e for e in result.evidence if "Aurora" in e.text)
+    assert passage.id == f"{sv}:chunk:{chunks[-1].index}"
+    assert passage.text.startswith(header)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_markdown_keeps_table_headers_local_and_bounded(monkeypatch, fallback):
+    from selfgraph.extraction import chunking
+
+    if fallback:
+        monkeypatch.setattr(chunking, "_encoder", lambda: None)
+    a = "| West \\| East | Sales |\n|:---|---:|\n"
+    b = "Place | Costs\n--- | ---\n"
+    small = a + "| Paris | 2 |\n"
+    assert [c.text for c in chunk_markdown(small)] == [small]
+    text = "# Sales 🚀\n" + a + "| Paris | 2 |\n" * 40 + "\n" + b + "Rome | 3\n" * 40
+    chunks = chunk_markdown(text, max_tokens=48, overlap_tokens=0)
+    assert all(chunking.count_tokens(c.text) <= 48 for c in chunks)
+    for name, header in (("Paris", a), ("Rome", b)):
+        pieces = [c for c in chunks if name in c.text]
+        assert len(pieces) > 1
+        assert all(c.text.startswith(header) and c.section == "Sales 🚀" for c in pieces)
+        assert all(c.text == header + text[c.start_offset : c.end_offset] for c in pieces[1:])
+    wide = "A | B\r\n---|---\r\n" + "A | 💵\r\n" * 10
+    assert all(chunking.count_tokens(c.text) <= 8 for c in chunk_markdown(wide, max_tokens=8))
+    fenced = "~~~md\n" + small * 8 + "~~~"
+    for doc, size in ((fenced, 48), (small, 2)):
+        parts = chunk_markdown(doc, max_tokens=size, overlap_tokens=0)
+        assert all(
+            c.text == doc[c.start_offset : c.end_offset] and chunking.count_tokens(c.text) <= size for c in parts
+        )
+
+
+def test_markdown_table_scan_stays_linear_on_long_tab_runs(monkeypatch):
+    import time
+
+    from selfgraph.extraction import chunking
+
+    monkeypatch.setattr(chunking, "_encoder", lambda: None)
+    tabs = "\t" * 50_000
+    header = "| a | b |\n|---|---|\n"
+    rows = "".join(f"| {i} | {i * 7} |\n" for i in range(60))
+    doc = f"#{tabs}Sales\n{header}{rows}| big |{tabs}x |\n#{tabs}|\n"
+    began = time.perf_counter()
+    chunks = chunk_markdown(doc, max_tokens=64, overlap_tokens=0)
+    assert time.perf_counter() - began < 5
+    assert next(c for c in chunks if "| 59 | 413 |" in c.text).text.startswith(header)
+    assert all(doc[c.start_offset : c.end_offset] in c.text for c in chunks)

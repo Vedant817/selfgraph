@@ -7,7 +7,16 @@ from typing import NamedTuple
 from .ids import normalize_rel_type
 from .schema import Schema, _entity_index, _lineage, canonical_entity_type, canonical_relation_type
 
-__all__ = ["DefinitionIndex", "definition_index", "expand_tokens", "grounded_terms", "schema_forms", "stem"]
+__all__ = [
+    "DefinitionIndex",
+    "definition_index",
+    "expand_tokens",
+    "grounded_terms",
+    "relation_phrases",
+    "schema_forms",
+    "spells",
+    "stem",
+]
 
 Tokenize = Callable[[str], set[str]]
 
@@ -26,14 +35,38 @@ _SINGULARS = {
     "tomatoes": "tomato",
     "vetoes": "veto",
     "buses": "bus",
-    "statuses": "status",
-    "status": "status",
-    "analysis": "analysis",
+    "crises": "crisis",
     "news": "news",
     "series": "series",
     "species": "species",
 }
+_KEEP_S = frozenset({"alias", "atlas", "bias", "canvas", "gas", "iris"})
+_NOT_US = frozenset(
+    {
+        "gurus",
+        "bemuses",
+        "haikus",
+        "hypotenuses",
+        "recuses",
+        "sudokus",
+        "menus",
+        "accuses",
+        "confuses",
+        "diffuses",
+        "disuses",
+        "enthuses",
+        "excuses",
+        "infuses",
+        "misuses",
+        "overuses",
+        "peruses",
+        "recluses",
+        "refuses",
+    }
+)
+_NOT_US_ENDINGS = ("menus", "fuses")
 _ES_AFTER = ("ss", "sh", "x", "zz", "tz")
+_SIS_PLURALS = ("yses", "theses", "gnoses")
 _VOWELS = "aeiou"
 
 
@@ -48,14 +81,49 @@ def _takes_es(base: str) -> bool:
     return base.endswith("ch") and len(base) > 2 and base[-3] not in _VOWELS
 
 
+def _keeps_s(token: str) -> bool:
+    """Report whether a token is a singular whose final s belongs to the word, such as "class", "analysis", or "virus".
+
+    @param token (str): a casefolded token.
+    @return (bool): True for -ss and -sis, for -us in a word of five or more letters with a vowel before the -us and
+        no "a" right before it, so not "cpus" or "bureaus", and for the -as and -is words in _KEEP_S. _NOT_US holds the
+        -u plurals, such as "menus", and the -use plurals, such as "excuses", that the -us rule would misread.
+    """
+    if token in _KEEP_S or token.endswith(("ss", "sis")):
+        return True
+    return (
+        token.endswith("us")
+        and not token.endswith("aus")
+        and len(token) > 4
+        and any(c in _VOWELS for c in token[:-2])
+        and token not in _NOT_US
+        and not token.endswith(_NOT_US_ENDINGS)
+    )
+
+
 def stem(token: str) -> str:
     """Strip a plural ending so "customers" and "customer", or "addresses" and "address", compare equal.
+
+    A singular whose final s belongs to the word, as _keeps_s finds, keeps it, and its -es plural loses the es, so
+    "viruses" and "virus" or "aliases" and "alias" compare equal, but not -ouses and -euses, which are plurals of -use
+    words such as "houses". The -yses, -theses, and -gnoses plurals of -sis words, such as "analyses", end in -sis.
 
     @param token (str): a casefolded token.
     @return (str): the token in its singular form.
     """
     if token in _SINGULARS:
         return _SINGULARS[token]
+    if _keeps_s(token):
+        return token
+    if token.endswith(_SIS_PLURALS):
+        return token[:-2] + "is"
+    if (
+        token.endswith("es")
+        and _keeps_s(token[:-2])
+        and token not in _NOT_US
+        and not token.endswith(("ouses", "euses", "fuses"))
+    ):
+        return token[:-2]
     if token.endswith("ies") and len(token) > 4:
         return token[:-3] + "y"
     if token.endswith("es") and len(token) > 4 and _takes_es(token[:-2]):
@@ -175,6 +243,24 @@ def grounded_terms(
     return held
 
 
+def relation_phrases(schema: Schema | None, split: Callable[[str], list[str]]) -> dict[str, list[str]]:
+    """Map each surface form of a relation synonym of more than one word to its words in order, stopwords kept."""
+    synonyms = _forms(s for r in (schema.relations if schema is not None else ()) for s in r.synonyms)
+    return {form: words for form in synonyms if len(words := split(form)) > 1}
+
+
+def spells(form: str, stems: set[str], tokenize: Tokenize) -> bool:
+    """Report whether a question holds every word of a schema form, ignoring a plain plural ending.
+
+    @param form (str): the name, alias, or synonym.
+    @param stems (set[str]): the question's content tokens, each stemmed.
+    @param tokenize (Tokenize): splits text into content tokens.
+    @return (bool): True when the form has words and each is among the stems.
+    """
+    words = {stem(t) for t in tokenize(form)}
+    return bool(words) and words <= stems
+
+
 def expand_tokens(tokens: set[str], schema: Schema | None, tokenize: Tokenize) -> set[str]:
     """Add the words of each entity type and its subtypes when a question names the type or a definition.
 
@@ -196,8 +282,7 @@ def expand_tokens(tokens: set[str], schema: Schema | None, tokenize: Tokenize) -
     for form, names in definition_index(schema).owners.items():
         named.setdefault(form, set()).update(owner for owners in names.values() for owner in owners)
     for form, types in named.items():
-        words = {stem(t) for t in tokenize(form)}
-        if words and words <= stems:
+        if spells(form, stems, tokenize):
             for entity in schema.entities:
                 if any(t.name in types for t in _lineage(entity, index)):
                     out |= tokenize(entity.name)

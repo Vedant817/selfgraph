@@ -2,9 +2,10 @@ import { blake2b } from "@noble/hashes/blake2.js";
 import { bytesToHex, concatBytes } from "@noble/hashes/utils.js";
 
 import { ValidationError } from "./errors.js";
+import { casefold } from "./internal/casefold.js";
 import { FORMAT_CLASS, MARK_CLASS } from "./internal/marks.js";
 import { cpLen, PY_WS_CLASS, pyCollapseWs, pyRepr, pySplit, pyStrip, utf8 } from "./internal/py.js";
-import { lower, upper, WORD_CLASS } from "./internal/unicode.js";
+import { ALNUM_CLASS, lower, SYMBOL_CLASS, upper, WORD_CLASS } from "./internal/unicode.js";
 import type { Evidence } from "./models.js";
 import { requireStr } from "./validate.js";
 
@@ -18,23 +19,59 @@ const ID_PREFIXES = [
   "sv",
   "evidence",
   "entitymerge",
+  "tombstone",
+  "entityembedding",
 ] as const;
 
 export const RESERVED_ID_PREFIXES: ReadonlySet<string> = new Set(ID_PREFIXES);
 
 const tagged = (prefix: (typeof ID_PREFIXES)[number], rest: string): string => `${prefix}:${rest}`;
 
+const ID_CACHE_SIZE = 1 << 16;
+const ENTITY_IDS = new Map<string, string>();
+const CANONICAL_IDS = new Map<string, string>();
+const REL_TYPES = new Map<string, string>();
+const RELATION_IDS = new Map<string, string>();
+
+/**
+ * Derive a pure id once per set of string arguments, deriving it directly for any other argument.
+ *
+ * @param cache (Map<string, string>): the bounded cache for this derivation; a thrown error is never cached.
+ * @param args (readonly unknown[]): the arguments the id derives from.
+ * @param derive (() => string): computes the id.
+ * @return (string): the derived id.
+ */
+function memo(cache: Map<string, string>, args: readonly unknown[], derive: () => string): string {
+  if (!args.every((arg) => typeof arg === "string")) return derive();
+  const key = JSON.stringify(args);
+  let id = cache.get(key);
+  if (id === undefined) {
+    id = derive();
+    if (cache.size >= ID_CACHE_SIZE) cache.delete(cache.keys().next().value!);
+    cache.set(key, id);
+  }
+  return id;
+}
+
 const MARK = new RegExp(`^[${MARK_CLASS}]$`, "u");
 const FORMAT = new RegExp(`[${FORMAT_CLASS}]`, "gu");
-const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}]+`, "gu");
+const PUNCT = new RegExp(`[^${WORD_CLASS}${PY_WS_CLASS}${MARK_CLASS}${SYMBOL_CLASS}]+`, "gu");
+const SYMBOL = new RegExp(`[${SYMBOL_CLASS}]+`, "gu");
+const TRADE_MARKS = /[\u00a9\u00ae\u2120\u2122]/gu;
 const NON_IDENT = new RegExp(`[^${WORD_CLASS}${MARK_CLASS}]+`, "gu");
+const DOTTED = new RegExp(
+  `(?:(?<![${WORD_CLASS}${MARK_CLASS}])(?<![a-z]\\.)|(?<=[${WORD_CLASS}${MARK_CLASS}][a-z]\\.))(?:[a-z]\\.)+[a-z]\\.?$`,
+  "gu",
+);
 export const SYMBOL_WORDS: readonly (readonly [string, string])[] = [
   ["+", " plus "],
   ["#", " sharp "],
 ];
+const LEADING_DOT = new RegExp(`(?<![${WORD_CLASS}${MARK_CLASS}.])\\.(?=[${ALNUM_CLASS}])`, "gu");
+export const DOT_WORD = " dot ";
 const CAMEL = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g;
 const DIGIT_LETTER = /(?<=[0-9])(?=[A-Z])/g;
-const ENTITY_SUFFIXES = new Set([
+export const ENTITY_SUFFIXES = new Set([
   "inc",
   "incorporated",
   "corp",
@@ -102,11 +139,15 @@ export function isMark(ch: string): boolean {
 /**
  * Split text into its runs of letters and digits, each with the combining marks written on them.
  *
+ * Invisible format characters, such as a soft hyphen or a word joiner, are dropped first, so a word they sit inside stays one run. A zero-width space separates runs, as it does words in Thai, Lao, Khmer, and Burmese.
+ *
  * @param text (string): the text to split.
  * @return (string[]): the runs, in order; underscore, whitespace, punctuation, and symbols separate them.
  */
 export function wordRuns(text: string): string[] {
   return text
+    .replaceAll("\u200b", " ")
+    .replace(FORMAT, "")
     .replace(NON_IDENT, "_")
     .split("_")
     .filter((run) => run.length > 0);
@@ -120,6 +161,46 @@ export function wordRuns(text: string): string[] {
  */
 export function normalizeText(value: string): string {
   return value.normalize("NFC");
+}
+
+/**
+ * Turn CRLF and lone CR into LF and drop one leading U+FEFF, so line endings and a BOM never make a new version.
+ *
+ * @param text (string): the source text.
+ * @return (string): the text as it is hashed and stored.
+ */
+export function normalizeSourceText(text: string): string {
+  return (text.startsWith("\uFEFF") ? text.slice(1) : text).replace(/\r\n?/g, "\n");
+}
+
+/**
+ * NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
+ *
+ * @param value (string): the text to fold.
+ * @return (string): the NFKC-normalized, casefolded text.
+ */
+function foldName(value: string): string {
+  return casefold(value.normalize("NFKC").replaceAll("\u0130", "i")).normalize("NFKC");
+}
+
+/**
+ * Fold a preference key like a name, so case and width variants of one key match.
+ *
+ * @param key (string): the preference key.
+ * @return (string): the NFKC-normalized, casefolded key.
+ */
+export function preferenceKey(key: string): string {
+  return foldName(key);
+}
+
+/**
+ * Fold a name with foldName, strip it, and turn runs of whitespace into single hyphens.
+ *
+ * @param text (string): the name to slugify.
+ * @return (string): the folded, hyphenated name.
+ */
+function nameSlug(text: string): string {
+  return pyCollapseWs(pyStrip(foldName(text)), "-");
 }
 
 /**
@@ -143,13 +224,27 @@ export function isOrgType(type: string): boolean {
 }
 
 /**
- * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names.
+ * Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
  *
  * @param text (string): the text to spell out.
- * @return (string): the text with each of those symbols replaced by its word, set apart by spaces.
+ * @return (string): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word, replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
  */
 export function spellSymbols(text: string): string {
-  return SYMBOL_WORDS.reduce((out, [symbol, word]) => out.replaceAll(symbol, word), text);
+  return SYMBOL_WORDS.reduce(
+    (out, [symbol, word]) => out.replaceAll(symbol, word),
+    text.replace(TRADE_MARKS, "").normalize("NFKC").replace(LEADING_DOT, DOT_WORD),
+  );
+}
+
+/**
+ * Join a dotted abbreviation that ends a name and spells a corporate suffix, so S.A. folds like SA.
+ *
+ * @param run (string): a run of single letters, each followed by a dot, at the end of the name.
+ * @return (string): the joined suffix, or the run unchanged when it spells no suffix.
+ */
+function undotSuffix(run: string): string {
+  const joined = run.replaceAll(".", "");
+  return ENTITY_SUFFIXES.has(joined) ? joined : run;
 }
 
 /**
@@ -157,15 +252,24 @@ export function spellSymbols(text: string): string {
  *
  * @param type (string): the entity type, which scopes suffix and article stripping.
  * @param rawName (string): the raw entity name.
- * @return (string): the canonical hyphenated form.
+ * @return (string): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it, so suffix stripping keeps .Co as dot-co.
  */
 export function canonicalName(type: string, rawName: string): string {
-  let words = pySplit(spellSymbols(normalizeText(lower(pyStrip(rawName.replace(FORMAT, ""))))).replace(PUNCT, " "));
-  if (isOrgType(type)) {
+  const name = rawName.replace(FORMAT, "");
+  const org = isOrgType(type);
+  let folded = foldName(pyStrip(name.replace(TRADE_MARKS, "")));
+  if (org) folded = folded.replace(DOTTED, undotSuffix);
+  let words: string[] = [];
+  folded.split(LEADING_DOT).forEach((part, i) => {
+    const partWords = pySplit(spellSymbols(part).replace(SYMBOL, " $& ").replace(PUNCT, " "));
+    if (i > 0 && partWords.length > 0) partWords[0] = `${DOT_WORD.trim()}-${partWords[0]}`;
+    words.push(...partWords);
+  });
+  if (org) {
     if (words.length > 0 && words[0] === "the") words = words.slice(1);
     while (words.length > 1 && ENTITY_SUFFIXES.has(words[words.length - 1]!)) words = words.slice(0, -1);
   }
-  return words.length > 0 ? words.join("-") : slug(rawName);
+  return words.length > 0 ? words.join("-") : nameSlug(name);
 }
 
 /** Reject the id separator in a type. @param type (string): entity type. @return (void): nothing. */
@@ -179,30 +283,32 @@ export function rejectTypeColon(type: string): void {
 }
 
 /**
- * Derive an entity id "<type>:<canonical-name>", dropping punctuation but spelling out + and #, keeping combining marks, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
+ * Derive an entity id "<type>:<canonical-name>", NFKC-normalizing and casefolding the name, dropping punctuation but spelling out + and # and a dot that starts a word, keeping combining marks and symbol runs, and, for organisation-like types, dropping a leading article and trailing corporate suffixes.
  *
  * @param type (string): the entity type.
  * @param name (string): the entity name.
  * @return (string): the derived entity id.
  */
 export function entityId(type: string, name: string): string {
-  requireStr("entity type", type);
-  requireStr("entity name", name);
-  rejectTypeColon(type);
-  const t = normalizeText(type);
-  return `${slug(t)}:${canonicalName(t, name)}`;
+  return memo(ENTITY_IDS, [type, name], () => {
+    requireStr("entity type", type);
+    requireStr("entity name", name);
+    rejectTypeColon(type);
+    const t = normalizeText(type);
+    return `${slug(t)}:${canonicalName(t, name)}`;
+  });
 }
 
 /**
  * Canonicalise an entity id without validating it.
  *
  * @param eid (T): the entity id as given; text without a colon, or a non-string, is returned as is.
- * @return (T): the type prefix and the name part, each NFC-normalized and slugified.
+ * @return (T): the slugified type prefix and the NFKC-normalized, casefolded, hyphenated name part.
  */
 export function canonicalId<T>(eid: T): T {
   if (typeof eid !== "string" || !eid.includes(":")) return eid;
   const at = eid.indexOf(":");
-  return `${slug(eid.slice(0, at))}:${slug(eid.slice(at + 1))}` as T;
+  return memo(CANONICAL_IDS, [eid], () => `${slug(eid.slice(0, at))}:${nameSlug(eid.slice(at + 1))}`) as T;
 }
 
 /**
@@ -223,8 +329,8 @@ export function requireEntityShape(eid: string): void {
  * Canonicalise an explicit entity id the way entityId shapes a derived one, so case and spacing variants match.
  *
  * @param eid (unknown): the entity id as given.
- * @return (string): the type prefix and the name part, each NFC-normalized and slugified; throws ValidationError when
- *   it is not a "type:name" string with a non-empty type and name.
+ * @return (string): the slugified type prefix and the NFKC-normalized, casefolded, hyphenated name part; throws
+ *   ValidationError when it is not a "type:name" string with a non-empty type and name.
  */
 export function canonicalEntityId(eid: unknown): string {
   requireStr("entity id", eid);
@@ -240,15 +346,17 @@ export function canonicalEntityId(eid: unknown): string {
  * @return (string): the canonical relation type.
  */
 export function normalizeRelType(type: string): string {
-  requireStr("relation type", type);
-  const split = pyStrip(normalizeText(type)).replace(CAMEL, "_");
-  const normalized = normalizeText(
-    upper(pyStrip(lower(split).replace(NON_IDENT, "_"), "_")).replace(DIGIT_LETTER, "_"),
-  );
-  if (!normalized) {
-    throw new ValidationError("relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'");
-  }
-  return normalized;
+  return memo(REL_TYPES, [type], () => {
+    requireStr("relation type", type);
+    const split = pyStrip(normalizeText(type)).replace(CAMEL, "_");
+    const normalized = normalizeText(
+      upper(pyStrip(lower(split).replace(NON_IDENT, "_"), "_")).replace(DIGIT_LETTER, "_"),
+    );
+    if (!normalized) {
+      throw new ValidationError("relation type cannot be empty; use a verb phrase, e.g. 'works at' or 'WORKS_AT'");
+    }
+    return normalized;
+  });
 }
 
 /**
@@ -260,13 +368,15 @@ export function normalizeRelType(type: string): string {
  * @return (string): the derived relation id.
  */
 export function relationId(fromEntity: string, type: string, toEntity: string): string {
-  requireStr("from_entity", fromEntity);
-  requireStr("to_entity", toEntity);
-  return tagged("relation", hashParts(canonicalId(fromEntity), normalizeRelType(type), canonicalId(toEntity)));
+  return memo(RELATION_IDS, [fromEntity, type, toEntity], () => {
+    requireStr("from_entity", fromEntity);
+    requireStr("to_entity", toEntity);
+    return tagged("relation", hashParts(canonicalId(fromEntity), normalizeRelType(type), canonicalId(toEntity)));
+  });
 }
 
 /**
- * A hash of the canonical entity ids, stance, and NFC-normalized key.
+ * A hash of the canonical entity ids, stance, and folded key.
  *
  * @param subjectEntity (string): the subject entity id.
  * @param stance (string): the preference stance.
@@ -281,7 +391,7 @@ export function preferenceId(subjectEntity: string, stance: string, key: string,
   requireStr("value_entity", valueEntity);
   return tagged(
     "preference",
-    hashParts(canonicalId(subjectEntity), stance, normalizeText(key), canonicalId(valueEntity)),
+    hashParts(canonicalId(subjectEntity), stance, preferenceKey(key), canonicalId(valueEntity)),
   );
 }
 
@@ -387,6 +497,39 @@ export function entityMergeId(survivorId: string, absorbedId: string): string {
   requireStr("survivor_id", survivorId);
   requireStr("absorbed_id", absorbedId);
   return tagged("entitymerge", hashParts(survivorId, absorbedId));
+}
+
+/**
+ * The id of the record of one delete: a hash of the deleted kind and id and the time it was deleted.
+ *
+ * @param kind (string): "entity" or "relation".
+ * @param targetId (string): the deleted id.
+ * @param deletedAt (string): the delete time as stored ISO text.
+ * @return (string): the derived tombstone id.
+ */
+export function tombstoneId(kind: string, targetId: string, deletedAt: string): string {
+  return tagged("tombstone", hashParts(kind, targetId, deletedAt));
+}
+
+/**
+ * The id of the node that stores an entity's embedding vector.
+ *
+ * @param entityId (string): the entity id.
+ * @return (string): the embedding node id.
+ */
+export function embeddingId(entityId: string): string {
+  return tagged("entityembedding", entityId);
+}
+
+/**
+ * A digest of the embedder model and the embedded text, so a stored vector is reused only for both unchanged.
+ *
+ * @param model (string | null): the embedder's model name, or null when it names none.
+ * @param text (string): the embedded text.
+ * @return (string): the digest.
+ */
+export function embeddingKey(model: string | null, text: string): string {
+  return hashParts(model, text);
 }
 
 /**

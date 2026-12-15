@@ -1,12 +1,12 @@
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import { available, parseFile } from "../src/code/parse.js";
-import type { Relation, SelfGraph } from "../src/index.js";
-import { freshGraphs, KUZU_SPEC, tempDir } from "./helpers.js";
+import { KuzuStore, type Relation, type SelfGraph } from "../src/index.js";
+import { freshGraphs, KUZU_SPEC, type StoreSpec, tempDir, tempKuzu } from "./helpers.js";
 
 const RESOLVE = fileURLToPath(new URL("../../tests/fixtures/code-resolve", import.meta.url));
 const SELF = fileURLToPath(new URL("../../tests/fixtures/code-self", import.meta.url));
@@ -27,6 +27,16 @@ const NESTED =
 const TYPED =
   "function helper(): number {\n  return 1;\n}\nclass Box {}\nexport function make(run: () => void): Box {\n" +
   "  const inner = () => helper();\n  run();\n  inner();\n  return new Box();\n}\n";
+const SHADOWED = {
+  "a.py":
+    "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\ndef inner_import():\n    from json import load\n\n    return load()\n\n\ndef comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\ndef variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\ndef lambdas():\n    return lambda load: load()\n\n\ndef matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\ndef nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\ndef in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
+  "b.ts":
+    "export function save() {}\nexport function used() {\n  save();\n}\nexport function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\nexport const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\nexport function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
+  "c.go":
+    "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\nfunc picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
+  "d.rs":
+    "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\nfn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\nfn closure() { let z = |load| load(); }\n",
+};
 const RESOLVED = [
   ["CALLS", "method:py/basic/a.py:widget.run", "function:py/basic/a.py:helper"],
   ["CONSTRUCTS", "method:py/basic/a.py:service.__init__", "class:py/basic/a.py:widget"],
@@ -178,8 +188,18 @@ async function resolved(g: SelfGraph): Promise<string[]> {
     .map((r) => [r.type, r.from_entity, r.to_entity, r.properties.resolution].join(" "));
 }
 
+/**
+ * A Kuzu spec on a database of its own, so one block's graphs do not fill the buffer pool of the next.
+ *
+ * @return (StoreSpec): the spec, with the database closed and removed after the block.
+ */
+function ownKuzu(): StoreSpec {
+  const path = tempKuzu("sg-code-resolve-");
+  return { ...KUZU_SPEC, make: () => new KuzuStore(path, { buffer_pool_size: 128 << 20 }) };
+}
+
 describe.skipIf(!available("go"))("Go call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_go");
+  const open = freshGraphs(ownKuzu(), "code_go");
 
   it("resolves calls through versioned modules, literals, assertions, and embedding", async () => {
     const g = open();
@@ -201,11 +221,14 @@ describe.skipIf(!available("go"))("Go call resolution", () => {
 });
 
 describe.skipIf(!available("rust"))("Rust call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_rust");
+  const open = freshGraphs(ownKuzu(), "code_rust");
 
   it("resolves calls through the crate name, modules, and trait bounds", async () => {
     const g = open();
     await g.code.index(RUST);
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      ["IMPORTS file:src/lib.rs file:src/buf.rs path", "IMPORTS file:tests/parse.rs file:src/parse.rs path"].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
@@ -224,13 +247,20 @@ describe.skipIf(!available("rust"))("Rust call resolution", () => {
 });
 
 describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_jvm");
+  const open = freshGraphs(ownKuzu(), "code_jvm");
 
   it("resolves Kotlin calls through extension functions and local functions", async () => {
     const g = open();
     await g.code.index(JVM);
     const java = "java/src/main/java/shop";
     const kotlin = "kotlin/src/main/kotlin/app";
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      [
+        `IMPORTS file:${java}/store.java file:${java}/model/element.java path`,
+        `IMPORTS file:${kotlin}/main.kt file:${kotlin}/util/helper.kt path`,
+        `IMPORTS file:${kotlin}/main.kt file:${kotlin}/util/limits.kt path`,
+      ].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         `CONSTRUCTS class:${java}/store.java:store class:${java}/model/element.java:element import`,
@@ -258,7 +288,7 @@ describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
 });
 
 describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_scala_csharp");
+  const open = freshGraphs(ownKuzu(), "code_scala_csharp");
 
   it("resolves calls through packages, namespaces, usings, and traits", async () => {
     const g = open();
@@ -266,17 +296,17 @@ describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
     const scala = "scala/src/main/scala/shop";
     const test = "method:scala/src/test/scala/shop/xmltest.scala:xmltest.run";
     const render = "method:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer.render";
-    const text = "class:csharp/renderers/textrendererbase.cs:textrendererbase";
+    const text = "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase";
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         `EXTENDS class:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer ${text}#2 scope`,
-        `EXTENDS ${text} class:csharp/renderers/rendererbase.cs:rendererbase scope`,
+        `EXTENDS ${text} class:csharp/renderers/rendererbase.cs:shop.renderers.rendererbase scope`,
         `EXTENDS ${text}#2 ${text} scope`,
-        `CALLS ${render} method:csharp/renderers/textrendererbase.cs:textrendererbase.write member`,
-        `CALLS ${render} method:csharp/syntax/document.cs:document.setdata member`,
-        `CALLS ${render} method:csharp/renderers/html/links.cs:links.escape import`,
+        `CALLS ${render} method:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase.write member`,
+        `CALLS ${render} method:csharp/syntax/document.cs:shop.syntax.document.setdata member`,
+        `CALLS ${render} method:csharp/renderers/html/links.cs:shop.renderers.html.links.escape import`,
         `CALLS ${render} method:csharp/helpers/documentextensions.cs:shop.helpers.documentextensions.countlinks import`,
-        `CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render method:csharp/helpers/text/escaper.cs:escaper.escape import`,
+        `CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render method:csharp/helpers/text/escaper.cs:shop.helpers.text.escaper.escape import`,
         `IMPLEMENTS class:${scala}/page.scala:page interface:${scala}/page.scala:fancy scope`,
         `IMPLEMENTS class:${scala}/page.scala:page interface:${scala}/page.scala:plain scope`,
         `CALLS method:${scala}/page.scala:page.show method:${scala}/page.scala:fancy.render member`,
@@ -293,11 +323,17 @@ describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
 });
 
 describe.skipIf(!available("ruby") || !available("php"))("Ruby and PHP call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_ruby_php");
+  const open = freshGraphs(ownKuzu(), "code_ruby_php");
 
   it("resolves calls through modules, mixins, and namespaces", async () => {
     const g = open();
     await g.code.index(SCRIPTS);
+    expect((await resolved(g)).filter((line) => line.startsWith("IMPORTS")).sort()).toEqual(
+      [
+        "IMPORTS file:php/src/shop/formatter/lineformatter.php file:php/src/shop/utils.php path",
+        "IMPORTS file:php/tests/shop/lineformattertest.php file:php/src/shop/formatter/lineformatter.php path",
+      ].sort(),
+    );
     expect((await resolved(g)).filter((line) => !line.startsWith("IMPORTS")).sort()).toEqual(
       [
         "CALLS method:ruby/lib/shop.rb:shop.helpers.price method:ruby/lib/shop/tax.rb:shop.helpers.tax member",
@@ -327,7 +363,7 @@ describe.skipIf(!available("ruby") || !available("php"))("Ruby and PHP call reso
 });
 
 describe.skipIf(!available("cpp") || !available("c"))("C++ call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_cpp");
+  const open = freshGraphs(ownKuzu(), "code_cpp");
   const roots = tempDir("sg-code-cpp-headers-");
 
   it("resolves calls through headers, macros, out-of-line members, and split namespaces", async () => {
@@ -368,7 +404,7 @@ describe.skipIf(!available("cpp") || !available("c"))("C++ call resolution", () 
 });
 
 describe.skipIf(!available("python") || !available("typescript"))("code call resolution in scope", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_scope");
+  const open = freshGraphs(ownKuzu(), "code_scope");
   const dir = tempDir("sg-code-scope-");
   const copy = tempDir("sg-code-reresolve-");
   const inline = tempDir("sg-code-members-");
@@ -584,6 +620,131 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     });
   });
 
+  it("skips a same-named sibling for a stdlib import and calls a bare decorator", async () => {
+    const stdlib = tempDir("sg-code-stdlib-");
+    const files: Record<string, string> = {
+      "pk/__init__.py": "",
+      "pk/json.py": "def dumps(x):\n    return x\n",
+      "pk/imp.py": "def reload(x):\n    return x\n",
+      "pk/helpers.py": "def dumps(x):\n    return x\n",
+      "pk/a.py":
+        "import json\nimport imp\nimport helpers\n\n\ndef only_stdlib():\n    return json.dumps({}), helpers.dumps(1)\n",
+      "decorators.py": "def logged(f):\n    return f\n\n\ndef deco_arg(n):\n    return n\n",
+      "tasks.py":
+        "from decorators import logged, deco_arg\n\n\n@logged\ndef task():\n    return 1\n\n\n" +
+        "@deco_arg(3)\ndef task2():\n    return 2\n",
+    };
+    mkdirSync(join(stdlib, "pk"), { recursive: true });
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(stdlib, name), text);
+    const g = open();
+    await g.code.index(stdlib);
+    expect((await resolved(g)).sort()).toEqual([
+      "CALLS file:tasks.py function:decorators.py:deco_arg import",
+      "CALLS file:tasks.py function:decorators.py:logged import",
+      "CALLS function:pk/a.py:only_stdlib function:pk/helpers.py:dumps import",
+      "IMPORTS file:pk/a.py file:pk/helpers.py path",
+      "IMPORTS file:tasks.py file:decorators.py path",
+    ]);
+  });
+
+  it("reaches a src layout package from tests under one module id", async () => {
+    const root = tempDir("sg-code-src-layout-");
+    const files: Record<string, string> = {
+      "src/pkg/__init__.py": "from .core import helper\n",
+      "src/pkg/core.py": "def helper(x):\n    return x\n",
+      "src/pkg/api.py": "from pkg.core import helper\n\n\ndef run(x):\n    return helper(x)\n",
+      "tests/test_core.py": "from pkg.core import helper\n\n\ndef test_helper():\n    helper(1)\n",
+      "tests/test_pkg.py": "import pkg\n\n\ndef test_reexport():\n    pkg.helper(1)\n",
+      "tests/test_mod.py": "import pkg.core\n\n\ndef test_module_attr():\n    pkg.core.helper(1)\n",
+      "tests/test_api.py": "from pkg.api import run\n\n\ndef test_run():\n    run(1)\n",
+      "tools/extra/__init__.py": "def f():\n    return 1\n",
+      "tests/test_extra.py": "import extra\n\n\ndef test_f():\n    extra.f()\n",
+      "src/pkg/plugins/__init__.py": "",
+      "tests/test_plugins.py": "import plugins.web\n",
+      "src/acme/api/__init__.py": "from .models import X\n",
+      "src/acme/api/models.py": "X = 1\n",
+      "src/beta/api/__init__.py": "from .models import Y\n",
+      "src/beta/api/models.py": "Y = 1\n",
+      "typings/requests/__init__.pyi": "def get(url: str) -> str: ...\n",
+      "tests/test_http.py": "import requests\nfrom requests.auth import HTTPBasicAuth\n",
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(join(root, name, ".."), { recursive: true });
+      writeFileSync(join(root, name), text);
+    }
+    const g = open();
+    const result = await g.code.index(root);
+    const reached = (await g.code.impact("function:src/pkg/core.py:helper")).reached.map((r) => r.entity.id);
+    expect(reached.sort()).toEqual([
+      "function:src/pkg/api.py:run",
+      "function:tests/test_api.py:test_run",
+      "function:tests/test_core.py:test_helper",
+      "function:tests/test_mod.py:test_module_attr",
+      "function:tests/test_pkg.py:test_reexport",
+    ]);
+    const modules = (await g.entities.list({ limit: 500 })).items.filter((e) => e.type === "Module").map((e) => e.id);
+    expect(modules.sort()).toEqual([
+      "module:python:extra",
+      "module:python:pkg",
+      "module:python:pkg.api",
+      "module:python:pkg.core",
+      "module:python:plugins.web",
+      "module:python:requests",
+      "module:python:requests.auth",
+      "module:python:src/acme/api/models",
+      "module:python:src/beta/api/models",
+    ]);
+    expect(result.notices.map((n) => [n.path, n.line, n.code])).toEqual([
+      ["tests/test_extra.py", 1, "unresolved_import"],
+    ]);
+  });
+
+  it("keeps the plain id and the calls on an overload implementation", async () => {
+    const root = tempDir("sg-code-overloads-");
+    writeFileSync(
+      join(root, "m.py"),
+      "from typing import overload\n\n\nclass C:\n    @overload\n    def m(self, x: int) -> int: ...\n" +
+        "    @overload\n    def m(self, x: str) -> str: ...\n    def m(self, x):\n        return x\n\n\n" +
+        "def use():\n    return C().m(1)\n\n\n@overload\ndef f(x: int) -> int: ...\n@overload\ndef f(x: str) -> str: ...\n" +
+        "def f(x):\n    return x\n\n\ndef call():\n    return f(1)\n",
+    );
+    writeFileSync(join(root, "b.py"), "from m import f\n\n\ndef far():\n    return f(1)\n");
+    const g = open();
+    await g.code.index(root);
+    expect((await g.entities.get("method:m.py:c.m"))?.properties.signature).toBe("def m(self, x):");
+    const reached = (await g.code.impact("method:m.py:c.m")).reached.map((r) => r.entity.id);
+    expect(reached).toEqual(["function:m.py:use"]);
+    const callers = (await g.code.impact("function:m.py:f")).reached.map((r) => r.entity.id);
+    expect(callers.sort()).toEqual(["function:b.py:far", "function:m.py:call"]);
+  });
+
+  it("indexes star import cycles and a field set from its own method", async () => {
+    const cycles = tempDir("sg-code-cycles-");
+    const files = {
+      "app.py": "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+      "client.py":
+        "class Client:\n    def __init__(self):\n        self.token = self.token()\n\n" +
+        "    def login(self):\n        return self.token()\n",
+      "pkg/__init__.py": "from .api import *\nfrom .util import *\n",
+      "pkg/api.py": "from . import helper, util\n\n\ndef get():\n    return helper(), util.helper()\n",
+      "pkg/util.py": "def helper():\n    return 1\n",
+      "a.ts": 'export * from "./b";\nexport function one() {}\n',
+      "b.ts": 'export * from "./a";\nexport function two() {}\n',
+      "c.ts": 'import { missing, one } from "./b";\nexport function use() {\n  missing();\n  one();\n}\n',
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(cycles, name)), { recursive: true });
+      writeFileSync(join(cycles, name), text);
+    }
+    const g = open();
+    await g.code.index(cycles);
+    expect((await resolved(g)).filter((edge) => edge.startsWith("CALLS")).sort()).toEqual([
+      "CALLS function:app.py:run function:pkg/util.py:helper import",
+      "CALLS function:c.ts:use function:a.ts:one import",
+      "CALLS function:pkg/api.py:get function:pkg/util.py:helper import",
+    ]);
+  });
+
   it("keeps a call on a variable whose bindings disagree as a call site", async () => {
     writeFileSync(join(flow, "m.py"), AMBIGUOUS);
     const g = open();
@@ -609,6 +770,32 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
     const g = open();
     await g.code.index(selfcopy);
     expect(await resolved(g)).toEqual(["CALLS function:m.ts:use function:m.ts:helper scope"]);
+  });
+
+  it("follows a re-exported default from a default import", async () => {
+    const defaults = tempDir("sg-code-default-");
+    const files = {
+      "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+      "index.ts": 'export { default } from "./Button";\n',
+      "star.ts": 'export * from "./Button";\n',
+      "named.ts": 'export { Panel as default } from "./Button";\n',
+      "local.ts": "function make() {}\nexport { make as default };\n",
+      "use.ts":
+        'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n' +
+        'import Missing from "./star";\n' +
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+      "enc.py": "def default(value):\n    return value\n",
+      "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    };
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(defaults, name), text);
+    const g = open();
+    await g.code.index(defaults);
+    expect((await resolved(g)).filter((edge) => edge.startsWith("C")).sort()).toEqual([
+      "CALLS function:use.py:dump function:enc.py:default import",
+      "CALLS function:use.ts:use function:button.ts:button import",
+      "CALLS function:use.ts:use function:local.ts:make import",
+      "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+    ]);
   });
 
   it("follows class bases for super calls and never the interfaces a class implements", async () => {
@@ -661,6 +848,27 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "EXTENDS class:box.java:box class:box.java:base scope",
       "EXTENDS class:sup.ts:b class:sup.ts:a scope",
     ]);
+  });
+
+  it("keeps calls on a local name that hides a function as call sites", async () => {
+    const shadowed = tempDir("sg-code-shadowed-");
+    for (const [name, text] of Object.entries(SHADOWED)) writeFileSync(join(shadowed, name), text);
+    const g = open();
+    await g.code.index(shadowed);
+    expect((await resolved(g)).sort()).toEqual([
+      "CALLS function:a.py:in_lambda function:a.py:load scope",
+      "CALLS function:a.py:used function:a.py:load scope",
+      "CALLS function:b.ts:caught function:b.ts:save scope",
+      "CALLS function:b.ts:used function:b.ts:save scope",
+      "CALLS function:c.go:assigned method:c.go:worker.run member",
+      "CALLS function:c.go:used function:c.go:load scope",
+      "CALLS function:d.rs:used function:d.rs:load scope",
+    ]);
+    for (const rebound of ["if router := make():", "if [(router := r) for r in made]:"]) {
+      const text = `router = APIRouter(prefix="/a")\n${rebound}\n    @router.get("/b")\n    def b(): ...\n`;
+      const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text });
+      expect(model.routes.map((r) => r.path)).toEqual(["/b"]);
+    }
   });
 
   it("re-resolves callers when a callee changes and retires their edges when it is deleted", async () => {

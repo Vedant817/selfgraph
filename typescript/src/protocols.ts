@@ -1,5 +1,5 @@
 import type { z } from "zod";
-
+import type { CypherLimits } from "./internal/cypherGuard.js";
 import type { CypherResult, Extraction, InsertWarning, JsonValue, ParsedDocument } from "./models.js";
 
 export type Props = Record<string, unknown>;
@@ -75,6 +75,7 @@ export type EmbeddingVectors = number[][];
 export type RerankScores = number[];
 
 export interface Embedder {
+  model?: string;
   /**
    * Return one vector per text, in order, all of one length.
    *
@@ -106,9 +107,23 @@ export interface Provider extends LLMClient, Embedder {
   rerank(query: string, texts: string[]): Promise<RerankScores>;
 }
 
+export interface AnswerVocabulary {
+  types: Array<[string, unknown]>;
+  relation_types: string[];
+  keys: string[];
+}
+
 export interface GraphPrimitives {
   readonly parallelReads?: number;
-  runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult>;
+  /**
+   * Run a single Cypher statement and return its rows, stopping it at the timeout or row cap the store supports.
+   *
+   * @param query (string): the Cypher statement.
+   * @param params (Record<string, JsonValue> | null): the query parameters.
+   * @param limits (CypherLimits): timeout, the seconds it may run, and max_rows, the most rows it may return.
+   * @return (Promise<CypherResult>): the rows.
+   */
+  runCypher(query: string, params?: Record<string, JsonValue> | null, limits?: CypherLimits): Promise<CypherResult>;
   getNode(ns: string, label: string, id: string): Promise<Props | null>;
   nodeExists(ns: string, label: string, id: string): Promise<boolean>;
   /**
@@ -121,7 +136,10 @@ export interface GraphPrimitives {
   lockNode(ns: string, label: string, id: string): Promise<void>;
   lockAndGetNode?(ns: string, label: string, id: string): Promise<Props | null>;
   lockNodes?(ns: string, label: string, ids: readonly string[]): Promise<void>;
+  lockKeys?(ns: string, keys: readonly string[]): Promise<void>;
   readonly lockRefreshesReads?: boolean;
+  readonly isolatesProcesses?: boolean;
+  readonly waitsForWriters?: boolean;
   upsertNode(ns: string, label: string, id: string, props: Props, options?: UpsertNodeOptions): Promise<void>;
   /**
    * Merge many nodes of one label by id and set their properties, optionally adding a second label to each.
@@ -142,6 +160,8 @@ export interface GraphPrimitives {
   upsertNewNodes?(ns: string, label: string, rows: readonly NodeRow[], options?: UpsertNodeOptions): Promise<void>;
   removeNodeLabel(ns: string, label: string, id: string, dropLabel: string): Promise<void>;
   matchNodes(ns: string, label: string, options?: MatchNodesOptions): Promise<Props[]>;
+  countNodesInNs(ns: string, label: string): Promise<number>;
+  countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]>;
   /**
    * Count the nodes of a label in each namespace.
    *
@@ -188,9 +208,32 @@ export interface GraphPrimitives {
   getCurrentEdge(ns: string, id: string): Promise<EdgeRow | null>;
   listEdgeVersions(ns: string, id: string): Promise<EdgeRow[]>;
   updateCurrentEdge(ns: string, id: string, props: Props): Promise<void>;
-  deleteEdges(ns: string, id: string): Promise<number>;
+  /** Delete every version of an edge by id, or only the given revisions, which keeps its key. */
+  deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number>;
   deleteEdgesFrom?(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number>;
   matchEdges(ns: string, options: MatchEdgesOptions): Promise<EdgeRow[]>;
+  /**
+   * Yield every node of one label in id order, for a store that reads them in one query instead of one per page.
+   *
+   * @param ns (string): the namespace.
+   * @param label (string): the node label.
+   * @param page (number): the most rows per page.
+   * @return (AsyncIterable<Props[]>): each non-empty page of node properties.
+   */
+  iterNodes?(ns: string, label: string, page?: number): AsyncIterable<Props[]>;
+  /**
+   * Yield every edge between two labels in matchEdges id order, for a store that reads them in one query.
+   *
+   * @param ns (string): the namespace.
+   * @param options (Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">): the labels, and true for current versions only.
+   * @param page (number): the most rows per page.
+   * @return (AsyncIterable<EdgeRow[]>): each non-empty page of edge rows.
+   */
+  iterEdges?(
+    ns: string,
+    options: Pick<MatchEdgesOptions, "from_label" | "to_label" | "current_only">,
+    page?: number,
+  ): AsyncIterable<EdgeRow[]>;
   /**
    * Count the edges between two node labels in each namespace.
    *
@@ -223,7 +266,7 @@ export interface GraphPrimitives {
    * Read the entities sharing a match key with some keys from a key index, for a store that keeps one.
    *
    * @param ns (string): the namespace.
-   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @param keys (Iterable<string>): the match keys, as lookupKeys derives them.
    * @return (Props[]): the matching entities' properties.
    */
   entitiesMatching?(ns: string, keys: Iterable<string>): Promise<Props[]>;
@@ -235,6 +278,22 @@ export interface GraphPrimitives {
    * @return (Props[]): the candidate entities' properties, which retrieve and search rank with BM25.
    */
   seedCandidates?(ns: string, terms: readonly string[]): Promise<Props[]>;
+  /**
+   * Read the entities holding any, or every, of some answerKeys keys from an answer-key index, for a store that keeps one.
+   *
+   * @param ns (string): the namespace.
+   * @param keys (string[]): the keys.
+   * @param every (boolean): keep only the entities holding every key.
+   * @return (Props[]): the entities' properties.
+   */
+  answerCandidates?(ns: string, keys: string[], every: boolean): Promise<Props[]>;
+  /**
+   * Read the distinct entity types, current relation types, and property keys of a namespace, for a store that has answerCandidates.
+   *
+   * @param ns (string): the namespace.
+   * @return (AnswerVocabulary): the types with their placeholder flag, the relation types, and the property keys.
+   */
+  answerVocabulary?(ns: string): Promise<AnswerVocabulary>;
   /**
    * List the CREATE INDEX that each display column a name lookup reads needs, for a store whose lookups scan without one.
    *
@@ -297,3 +356,36 @@ export interface GraphStore extends GraphPrimitives {
   releaseRead?(): void;
   close?(): Promise<void>;
 }
+
+type RequiredStoreMethod = {
+  [K in keyof GraphStore]-?: Record<string, never> extends Pick<GraphStore, K> ? never : K;
+}[keyof GraphStore];
+
+export const STORE_METHODS = Object.keys({
+  runCypher: true,
+  getNode: true,
+  nodeExists: true,
+  lockNode: true,
+  upsertNode: true,
+  upsertNodes: true,
+  removeNodeLabel: true,
+  matchNodes: true,
+  countNodesInNs: true,
+  countEdgeVersionsInNs: true,
+  countNodesByNs: true,
+  deleteNode: true,
+  deleteNodes: true,
+  deleteNodesBy: true,
+  createEdge: true,
+  createEdges: true,
+  getCurrentEdge: true,
+  listEdgeVersions: true,
+  updateCurrentEdge: true,
+  deleteEdges: true,
+  matchEdges: true,
+  countEdgesByNs: true,
+  childNodes: true,
+  deleteEdgesTouchingByType: true,
+  initialize: true,
+  transaction: true,
+} satisfies Record<RequiredStoreMethod, true>) as RequiredStoreMethod[];

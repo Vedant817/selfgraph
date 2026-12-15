@@ -1,5 +1,5 @@
 import pytest
-from helpers import AUTO_COMMIT, create_entities, cut_store_write, fresh_graph, new_graph, run, skip_on_generic
+from helpers import AUTO_COMMIT, as_read, create_entities, cut_store_write, fresh_graph, new_graph, run, skip_on_generic
 
 from selfgraph import ConflictError, NotFoundError, ValidationError, ids
 from selfgraph._serde import L_ENTITY, L_STEP, L_TRACE
@@ -106,6 +106,19 @@ def test_conflict_notfound_validation():
         run(g.decisions.create("Bad", steps=["relation:ghost"], id="decision:bad"))
     with pytest.raises(ValidationError):
         run(g.decisions.create("Bad2", steps=[r1.id], id="decision:bad2", actor_entity="person:ghost"))
+
+
+def test_decision_summary_and_rationale_keep_tabs_and_line_breaks():
+    g = new_graph()
+    text = "Line one.\n\tLine two.\r\nLine three."
+    made = run(g.decisions.create("D", id="decision:d", summary=text, rationale=text))
+    assert (made.summary, made.rationale) == (text, text)
+    run(g.decisions.update("decision:d", rationale="a\nb"))
+    run(g.insert.facts({"decisions": [{"id": "decision:e", "title": "E", "summary": "c\nd"}]}))
+    assert [(d.summary, d.rationale) for d in run(g.decisions.list()).items] == [(text, "a\nb"), ("c\nd", None)]
+    for bad in ("a\x00b", "a\x0bb", "a\x1bb", "a\x85b"):
+        with pytest.raises(ValidationError, match="decision rationale cannot contain control or surrogate characters"):
+            run(g.decisions.update("decision:d", rationale=bad))
 
 
 def test_list_filters():
@@ -231,7 +244,7 @@ def test_insert_restating_a_decision_keeps_what_it_leaves_out():
     }
     run(g.insert.facts({"decisions": [full]}, source_id="design"))
     [kept] = run(g.insert.facts({"decisions": [title]}, source_id="notes")).decisions
-    assert kept == run(g.decisions.get(kept.id))
+    assert as_read(kept) == run(g.decisions.get(kept.id))
     assert (kept.summary, kept.rationale, kept.outcome_entity, kept.alternative_entities, kept.status) == (
         "embedded wins",
         "needs temporal history",

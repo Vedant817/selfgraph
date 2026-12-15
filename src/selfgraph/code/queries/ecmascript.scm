@@ -1,3 +1,9 @@
+[(catch_clause) (generator_function) (generator_function_declaration)] @local.scope
+
+(catch_clause parameter: (identifier) @local.definition)
+(shorthand_property_identifier_pattern) @local.definition
+(rest_pattern (identifier) @local.definition)
+(arrow_function parameter: (identifier) @local.definition)
 (method_definition "get" name: (property_identifier) @local.definition.field)
 
 (variable_declarator name: (identifier) @local.definition value: (_) @local.value)
@@ -36,15 +42,28 @@
 ((variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @import.name)
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string (string_fragment) @import.module))))
   (#eq? @_require "require"))
-((call_expression function: (member_expression object: (identifier) @_app property: (property_identifier) @route.verb)
-  arguments: (arguments . (string) @route.path (_) @route.handler .))
-  (#any-of? @_app "app" "router")
+((call_expression function: (member_expression object: (identifier) @route.named property: (property_identifier) @route.verb)
+  arguments: (arguments . [(string) (template_string)] @route.path (_) @route.handler .))
+  (#any-of? @route.named "app" "router")
   (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
+((call_expression function: (member_expression object: (identifier) @route.receiver property: (property_identifier) @route.verb)
+  arguments: (arguments . [(string) (template_string)] @route.path (_) @route.handler .))
+  (#any-of? @route.verb "get" "post" "put" "patch" "delete"))
+((call_expression function: (member_expression object: (identifier) @route.receiver property: (property_identifier) @_route)
+  arguments: (arguments . [(string) (template_string)] @route.path .)) @route.chain
+  (#eq? @_route "route"))
+((call_expression function: (member_expression object: (identifier) @mount.receiver property: (property_identifier) @_use)
+  arguments: (arguments) @mount.args)
+  (#eq? @_use "use"))
+(variable_declarator name: (identifier) @route.app value: (call_expression function: (identifier) @route.factory))
+((variable_declarator name: (identifier) @route.app
+  value: (call_expression function: (member_expression object: (identifier) @route.factory property: (property_identifier) @_router)))
+  (#eq? @_router "Router"))
 ((call_expression function: (identifier) @request.verb arguments: (arguments . [(string) (template_string)] @request.url))
   (#eq? @request.verb "fetch"))
 ((call_expression function: (identifier) @request.verb
   arguments: (arguments . [(string) (template_string)]
-    . (object (pair key: (property_identifier) @_key value: (_) @request.method))))
+    . (object (pair key: [(property_identifier) @_key (string (string_fragment) @_key)] value: (_) @request.method))))
   (#eq? @request.verb "fetch")
   (#eq? @_key "method"))
 ((call_expression function: (identifier) @request.verb
@@ -54,6 +73,14 @@
 ((call_expression function: (identifier) @request.verb
   arguments: (arguments . [(string) (template_string)] . (object (spread_element) @request.unknown)))
   (#eq? @request.verb "fetch"))
+((call_expression function: (identifier) @request.verb
+  arguments: (arguments . [(string) (template_string)]
+    . (object (pair key: [(computed_property_name) (string (escape_sequence))] @request.unknown))))
+  (#eq? @request.verb "fetch"))
+((call_expression function: (identifier) @request.verb
+  arguments: (arguments . [(string) (template_string)] . (object (shorthand_property_identifier) @request.unknown)))
+  (#eq? @request.verb "fetch")
+  (#eq? @request.unknown "method"))
 ((call_expression function: (member_expression object: (identifier) @_axios property: (property_identifier) @request.verb)
   arguments: (arguments . [(string) (template_string)] @request.url))
   (#eq? @_axios "axios")

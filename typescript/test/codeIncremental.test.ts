@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { watchCode } from "../src/cli.js";
 import { available } from "../src/code/parse.js";
 import type { CodeIndexResult } from "../src/index.js";
+import { epochMicros } from "../src/internal/time.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
@@ -49,10 +50,12 @@ describe.skipIf(!available("python"))("incremental code index", () => {
   it("writes nothing on a second run over unchanged files", async () => {
     const g = open();
     await g.code.index(FIXTURE);
-    const since = Math.max(...(await g.relations.list({ limit: 1000 })).items.map((r) => r.created_at.getTime()));
+    const since = (await g.relations.list({ limit: 1000 })).items
+      .map((r) => r.created_at)
+      .reduce((a, b) => (epochMicros(b) > epochMicros(a) ? b : a));
     const again = await g.code.index(FIXTURE);
     expect([statuses(again), again.files.length > 0]).toEqual([{}, true]);
-    const diff = await g.diff(new Date(since));
+    const diff = await g.diff(since);
     expect([diff.entities_created, diff.relations_added, diff.relations_retired, diff.relations_revised]).toEqual([
       [],
       [],
@@ -82,6 +85,8 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     expect(contains.sort()).toEqual(["function:a.py:new", "function:d.py:keep"]);
     const old = (await g.relations.list({ to_entity: "function:a.py:old", include_invalidated: true })).items;
     expect(old.map((r) => r.invalidated_at !== null)).toEqual([true]);
+    const hits = (await g.search("old keep", { kinds: ["entity"] })).hits.map((h) => h.id);
+    expect(hits).toEqual(["function:d.py:keep"]);
     rmSync(join(root, "d.py"));
     const kept = await g.code.index(root, { remove_missing: false });
     expect(statuses(kept)).toEqual({});
@@ -91,13 +96,45 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     );
   });
 
+  it("warns once per file that retired relations and totals the run", async () => {
+    const root = tree(join(dir, "retired"), {
+      "a.py": "def f():\n    pass\n\n\ndef g():\n    f()\n\n\ndef h():\n    g()\n",
+      "b.py": "def b():\n    pass\n",
+    });
+    const g = open();
+    await g.code.index(root);
+    writeFileSync(join(root, "a.py"), "def h():\n    pass\n");
+    rmSync(join(root, "b.py"));
+    writeFileSync(join(root, "c.py"), "def c():\n    pass\n");
+    const result = await g.code.index(root);
+    expect(result.warnings.map((w) => [w.code, w.source_id, w.message])).toEqual([
+      [
+        "fact_retired_by_source",
+        "a.py",
+        "6 relations were retired: source a.py no longer states them; its source_diff.retired lists them",
+      ],
+      [
+        "fact_retired_by_source",
+        "b.py",
+        "1 relation was retired: source b.py was removed; its source_diff.retired lists them",
+      ],
+    ]);
+    expect(result.totals).toEqual({
+      files: { added: 1, updated: 1, unchanged: 0, removed: 1 },
+      skipped: 0,
+      entities: 4,
+      relations: 2,
+      retired: 7,
+    });
+  });
+
   it("runs the code index command once, watches, and rejects a bad limit", async () => {
     const root = tree(join(dir, "cli"), { "a.py": "def a():\n    pass\n", "b.py": "def b():\n    pass\n" });
     const kuzu = ["--store", "kuzu", "--uri", join(dir, "cli.kuzu"), "--namespace", "cli_code"];
     const env = { env: { SELFGRAPH_STORE: "", SELFGRAPH_URI: undefined } };
     const once = runCli([...kuzu, "code", "index", root, "--language", "python"], env);
     expect([once.code, (once.out as CodeIndexResult).files.map((f) => f.status)]).toEqual([0, ["added", "added"]]);
-    const lines = watchCode(open(), [root], { language: [], ignore: [], watch: 0.01 });
+    const lines = watchCode(open(), [root], { language: [], ignore: [], watch: true, watchInterval: 0.01 });
     try {
       expect([(await lines.next()).value, (await lines.next()).value]).toEqual([
         "added a.py (1 added, 0 kept, 0 retired)",
@@ -114,7 +151,6 @@ describe.skipIf(!available("python"))("incremental code index", () => {
       cliError("invalid_argument", "--limit-files expects an integer, got 'x'", "selfgraph code index", "limit_files"),
     ]);
   });
-
   it("reads only inside the MCP server's working directory", async () => {
     const root = realpathSync(tree(join(dir, "project"), { "src/a.py": "def a():\n    pass\n" }));
     await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri, namespace: uniqueNs("mcp_code") });

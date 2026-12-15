@@ -1,5 +1,6 @@
 import { ValidationError } from "./errors.js";
-import { isMissing } from "./internal/optional.js";
+import { log } from "./internal/log.js";
+import { isMissing, runtimeImport } from "./internal/optional.js";
 import { cpLen, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
 import { requireInt } from "./validate.js";
 
@@ -25,7 +26,7 @@ const AS_SPACE = /[\u0085\ufeff]/g;
 const REPLACED = /^(?:\ufffd|[\ud800-\udfff])$/;
 const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/s;
 const CLOSING = /(?:^|[ \t]+)#+$/;
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const LIST = /^( {0,3})(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)/;
 
@@ -35,16 +36,18 @@ let loading: Promise<void> | null = null;
 export interface Tokenizer {
   countTokens: typeof countTokens;
   chunkText: typeof chunkText;
+  /** False when counts and chunks use the character estimate in place of a tokenizer. */
+  exact: boolean;
 }
 
 /**
- * The token counter and chunker, after loading the cl100k_base tokenizer from js-tiktoken once; both estimate when it is absent.
+ * The token counter and chunker, after loading the cl100k_base tokenizer from js-tiktoken once; both estimate when it is absent, with one warning.
  *
- * @return (Tokenizer): countTokens and chunkText bound to the loaded tokenizer or the character fallback.
+ * @return (Tokenizer): countTokens and chunkText bound to the loaded tokenizer or the character fallback, and whether they are exact.
  */
 export async function loadTokenizer(): Promise<Tokenizer> {
   if (encoder === undefined) {
-    loading ??= import(/* webpackIgnore: true */ /* @vite-ignore */ "js-tiktoken").then(
+    loading ??= runtimeImport<{ getEncoding(name: string): Encoder }>("js-tiktoken").then(
       (mod: { getEncoding(name: string): Encoder }) => {
         encoder = mod.getEncoding("cl100k_base");
       },
@@ -54,11 +57,14 @@ export async function loadTokenizer(): Promise<Tokenizer> {
           throw exc;
         }
         encoder = null;
+        log(
+          "js-tiktoken is not installed; token counts and chunks fall back to a length estimate that differs from tiktoken; install js-tiktoken for exact counts",
+        );
       },
     );
     await loading;
   }
-  return { countTokens, chunkText };
+  return { countTokens, chunkText, exact: Boolean(encoder) };
 }
 
 /**
@@ -158,6 +164,7 @@ export function chunkBy(text: string, chunking: Chunking): Chunk[] {
 export function chunkMarkdown(text: string, options: ChunkSizes = {}): Chunk[] {
   const [maxTokens, overlapTokens] = sizes(options);
   const sections: Array<[number, number, string]> = [[0, 0, ""]];
+  const tables = new Map<number, TableSpan[]>();
   let path: Array<[number, string]> = [];
   let fence = "";
   let offset = 0;
@@ -181,6 +188,14 @@ export function chunkMarkdown(text: string, options: ChunkSizes = {}): Chunk[] {
       path.push([level, (heading[2] ?? "").replace(CLOSING, "").replace(/^[ \t]+|[ \t]+$/g, "")]);
       const names = path.map(([, title]) => title).filter((title) => title);
       sections.push([offset, offset + length, names.join(" > ")]);
+    } else if (number && row.includes("|") && row.includes("-")) {
+      const span = pipeTable(rows, number, offset);
+      if (span) {
+        const start = sections[sections.length - 1]![0];
+        const list = tables.get(start) ?? [];
+        list.push(span);
+        tables.set(start, list);
+      }
     }
     offset += length;
   }
@@ -190,7 +205,17 @@ export function chunkMarkdown(text: string, options: ChunkSizes = {}): Chunk[] {
     const end = sections[i + 1]?.[0] ?? cps.length;
     if (!pyStrip(cps.slice(body, end).join(""))) return;
     const part = cps.slice(start, end).join("");
-    for (const piece of markdownWindows(part, maxTokens, overlapTokens)) {
+    let pieces = markdownWindows(part, maxTokens, overlapTokens);
+    const spans = tables.get(start);
+    if (
+      spans &&
+      pieces.length > 1 &&
+      spans.some(
+        ([first, , stop]) => !pieces.some((c) => start + c.start_offset <= first && start + c.end_offset >= stop),
+      )
+    )
+      pieces = tableWindows(cps, start, end, spans, maxTokens, overlapTokens);
+    for (const piece of pieces) {
       chunks.push({
         index: chunks.length,
         text: piece.text,
@@ -200,6 +225,101 @@ export function chunkMarkdown(text: string, options: ChunkSizes = {}): Chunk[] {
       });
     }
   });
+  return chunks;
+}
+
+type TableSpan = [number, number, number];
+
+/** Split a pipe row on unescaped delimiters. @param row (string): one markdown line. @return (string[]): cells without optional outer pipes. */
+function pipeCells(row: string): string[] {
+  const cells = pyStrip(row).replace(/\\./gu, "x").split("|");
+  if (cells.length < 2) return [];
+  return cells.slice(Number(!cells[0]), cells.length - Number(!cells[cells.length - 1]));
+}
+
+/** Tell whether a line opens an ATX heading without a backtracking regex. @param row (string): one markdown line. @return (boolean): whether the line is a heading. */
+function isHeading(row: string): boolean {
+  let i = 0;
+  while (row[i] === " ") i++;
+  let j = i;
+  while (row[j] === "#") j++;
+  return i <= 3 && j - i >= 1 && j - i <= 6 && (j === row.length || row[j] === " " || row[j] === "\t");
+}
+
+/**
+ * Find the source span of a table at a possible delimiter row.
+ *
+ * @param rows (string[]): document lines.
+ * @param i (number): delimiter line index.
+ * @param offset (number): delimiter start.
+ * @return (TableSpan | undefined): header start, body start and table end.
+ */
+function pipeTable(rows: string[], i: number, offset: number): TableSpan | undefined {
+  const cells = pipeCells(rows[i]!);
+  if (!cells.length || !cells.every((cell) => /^:?-+:?$/.test(pyStrip(cell)))) return;
+  if (pipeCells(rows[i - 1]!).length !== cells.length || isHeading(rows[i - 1]!)) return;
+  const body = offset + cpLen(rows[i]!) + 1;
+  let end = body;
+  for (let j = i + 1; j < rows.length; j++) {
+    const row = rows[j]!;
+    if (FENCE.test(row) || isHeading(row) || !pipeCells(row).length) break;
+    const next = rows[j + 1];
+    if (next && /^[ \t:|\-\r]+$/.test(next) && next.includes("|") && next.includes("-")) break;
+    end += cpLen(row) + Number(j + 1 < rows.length);
+  }
+  return end > body ? [offset - cpLen(rows[i - 1]!) - 1, body, end] : undefined;
+}
+
+/**
+ * Reserve header space in split tables and keep offsets relative to the original section.
+ *
+ * @param cps (string[]): source code points.
+ * @param start (number): section start.
+ * @param end (number): section end.
+ * @param tables (TableSpan[]): table spans.
+ * @param size (number): token budget.
+ * @param overlap (number): overlap within windows.
+ * @return (Chunk[]): section windows with labels on each continuation.
+ */
+function tableWindows(
+  cps: string[],
+  start: number,
+  end: number,
+  tables: TableSpan[],
+  size: number,
+  overlap: number,
+): Chunk[] {
+  const chunks: Chunk[] = [];
+  let cursor = start;
+  const prose = (until: number) => {
+    for (const c of markdownWindows(cps.slice(cursor, until).join(""), size, overlap)) {
+      chunks.push({
+        index: chunks.length,
+        text: c.text,
+        start_offset: cursor - start + c.start_offset,
+        end_offset: cursor - start + c.end_offset,
+      });
+    }
+  };
+  for (const [first, body, stop] of tables) {
+    const header = cps.slice(first, body).join("");
+    const room = size - (encoder ? countTokens(header) : Math.ceil((body - first) / CHARS_PER_TOKEN));
+    if (room < 1) continue;
+    const pieces = markdownWindows(cps.slice(body, stop).join(""), room, Math.min(overlap, room - 1), true);
+    if (pieces.some((c) => countTokens(header + c.text) > size)) continue;
+    prose(first);
+    for (const c of pieces) {
+      const begin = c.index === 0 ? first : body + c.start_offset;
+      chunks.push({
+        index: chunks.length,
+        text: header + c.text,
+        start_offset: begin - start,
+        end_offset: body - start + c.end_offset,
+      });
+    }
+    cursor = stop;
+  }
+  prose(end);
   return chunks;
 }
 
@@ -336,7 +456,23 @@ function overlapBegin(begin: number, end: number, ranges: [number, number][], op
   }
 }
 
-function markdownWindows(text: string, size: number, overlap: number): Chunk[] {
+/**
+ * Advance the overlap start to a row boundary in a table or a word boundary in prose.
+ *
+ * @param cps (string[]): section code points.
+ * @param begin (number): proposed start.
+ * @param end (number): previous window end.
+ * @param rows (number[] | undefined): table line ends.
+ * @return (number): next start.
+ */
+function windowStart(cps: string[], begin: number, end: number, rows?: number[]): number {
+  if (rows) return Math.min(end, rows[lowerBound(rows, begin)] ?? end);
+  while (begin < end && begin > 0 && !WS_CHAR.test(cps[begin - 1]!)) begin++;
+  while (begin < end && WS_CHAR.test(cps[begin]!)) begin++;
+  return begin;
+}
+
+function markdownWindows(text: string, size: number, overlap: number, table = false): Chunk[] {
   const cps = Array.from(text);
   const bounds = encoder
     ? charBounds(encoder, encode(encoder, text), cps)
@@ -344,6 +480,7 @@ function markdownWindows(text: string, size: number, overlap: number): Chunk[] {
   const limit = encoder ? size : size * 4;
   const shared = encoder ? overlap : overlap * 4;
   const { blocks, lines, items, ranges } = markdownMarks(text);
+  const rowEnds = table ? lines : undefined;
   const opens = ranges.map((r) => r[0]);
   const chunks: Chunk[] = [];
   let start = 0;
@@ -357,7 +494,8 @@ function markdownWindows(text: string, size: number, overlap: number): Chunk[] {
     if (remaining > limit) {
       const low = bounds[start + Math.max(1, Math.floor(target / 2))]!;
       const cap = bounds[Math.min(start + limit, n)]!;
-      end = chooseBoundary(cps, blocks, items, lines, low, end, cap);
+      const edge = rowEnds?.[upperBound(lines, cap) - 1];
+      end = edge !== undefined && edge > begin ? edge : chooseBoundary(cps, blocks, items, lines, low, end, cap);
     }
     while (encoder && end > begin + 1 && encode(encoder, cps.slice(begin, end).join("")).length > size) {
       end = Math.max(begin + 1, bounds[lowerBound(bounds, end) - 1]!);
@@ -368,8 +506,7 @@ function markdownWindows(text: string, size: number, overlap: number): Chunk[] {
     const stop = lowerBound(bounds, end);
     begin = !shared ? end : Math.max(begin + 1, bounds[Math.min(n, Math.max(start + 1, stop - shared))]!);
     if (shared && ranges.length) begin = overlapBegin(begin, end, ranges, opens);
-    while (begin < end && begin > 0 && !WS_CHAR.test(cps[begin - 1]!)) begin++;
-    while (begin < end && WS_CHAR.test(cps[begin]!)) begin++;
+    begin = windowStart(cps, begin, end, rowEnds);
     start = lowerBound(bounds, begin);
   }
   return chunks;
@@ -388,7 +525,7 @@ function lowerBound(values: number[], target: number): number {
 }
 
 /** Find the first boundary strictly beyond an offset. @param values (number[]): boundaries. @param target (number): offset. @return (number): index. */
-function upperBound(values: number[], target: number): number {
+export function upperBound(values: number[], target: number): number {
   let low = 0;
   let high = values.length;
   while (low < high) {

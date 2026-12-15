@@ -1,8 +1,12 @@
 import CASE_IGNORABLE from "@unicode/unicode-15.0.0/Binary_Property/Case_Ignorable/ranges.mjs";
 import CASED from "@unicode/unicode-15.0.0/Binary_Property/Cased/ranges.mjs";
+import IGNORABLE from "@unicode/unicode-15.0.0/Binary_Property/Default_Ignorable_Code_Point/ranges.mjs";
+import PICTOGRAPHIC from "@unicode/unicode-15.0.0/Binary_Property/Extended_Pictographic/ranges.mjs";
+import UPPERCASE from "@unicode/unicode-15.0.0/Binary_Property/Uppercase/code-points.mjs";
 import DECIMAL from "@unicode/unicode-15.0.0/General_Category/Decimal_Number/ranges.mjs";
 import LETTER from "@unicode/unicode-15.0.0/General_Category/Letter/ranges.mjs";
 import NUMBER from "@unicode/unicode-15.0.0/General_Category/Number/ranges.mjs";
+import SYMBOL from "@unicode/unicode-15.0.0/General_Category/Symbol/ranges.mjs";
 import SIMPLE_LOWER from "@unicode/unicode-15.0.0/Simple_Case_Mapping/Lowercase/symbols.mjs";
 import SIMPLE_UPPER from "@unicode/unicode-15.0.0/Simple_Case_Mapping/Uppercase/symbols.mjs";
 import SPECIAL_LOWER from "@unicode/unicode-15.0.0/Special_Casing/Lowercase/symbols.mjs";
@@ -22,6 +26,10 @@ export const LETTER_CLASS = charClass(LETTER);
 export const ALNUM_CLASS = LETTER_CLASS + charClass(NUMBER);
 export const WORD_CLASS = `${ALNUM_CLASS}_`;
 export const DECIMAL_CLASS = charClass(DECIMAL);
+export const SYMBOL_CLASS = charClass(SYMBOL);
+export const IGNORABLE_CLASS = charClass(IGNORABLE);
+export const PICTOGRAPHIC_CLASS = charClass(PICTOGRAPHIC);
+export const UPPERCASE_CLASS = UPPERCASE.map((cp) => `\\u{${cp.toString(16)}}`).join("");
 export const CASELESS_LETTER = `(?![${charClass(CASED)}${charClass(CASE_IGNORABLE)}])[${LETTER_CLASS}]`;
 
 const CASED_CHAR = new RegExp(`^[${charClass(CASED)}]$`, "u");

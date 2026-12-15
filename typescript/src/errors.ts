@@ -1,9 +1,13 @@
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { version } from "../package.json";
+import { moduleUrl } from "./internal/optional.js";
 import { pyRepr } from "./internal/py.js";
 
 export const HINTS = {
   invalid_argument:
-    "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.",
+    "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.",
   unknown_key:
     "The call does not accept the key or option named in the message. Rename it to the `did you mean` suggestion when present; otherwise check the accepted keys for that call. Preserve the intended value.",
   credential_in_project:
@@ -15,9 +19,11 @@ export const HINTS = {
   embedder_required:
     "The `embeddings` seeds or rerank tier needs an embedder. Pass one with the SDK's `embedder` option. Do not switch to another tier unless the user asks.",
   schema_required:
-    "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the `schema` option, or `--schema`. Do not switch to schema mode `warn` unless the user asks.",
+    "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the `schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` unless the user asks.",
   schema_violation:
     "The write contains facts that do not match the strict schema. Correct the types, properties, endpoints, or relation counts identified in the message and retry the write. Ask the user before changing the schema or its mode.",
+  schema_outdated:
+    "A newer schema version is stored in the namespace, and this graph's older schema would replace it, so the write was refused. Open the graph with the stored schema or a newer version of it, or without a schema to use the stored one. Ask the user before lowering the stored schema's version.",
   immutable_identity:
     "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints and type, or a preference's subject, stance, key, and value. Create a new object instead of updating this one.",
   external_id_conflict:
@@ -28,16 +34,30 @@ export const HINTS = {
     "A certified relation blocks the change. Certification is a person's sign-off, so ask the user before uncertifying it. Do not uncertify it yourself to make the call pass.",
   relation_invalidated:
     "The relation was invalidated (superseded or retired). Act on its current version. Create it again only when the facts say it holds again.",
+  preference_invalidated:
+    "The preference was superseded by its opposite stance. Act on the current preference. Create it again only when the facts say it holds again.",
   merge_reverted: "The merge was already reverted. There is nothing left to undo.",
+  merge_order:
+    "A later merge moved what this merge wrote. Unmerge the later merge named in the message first, then this one.",
   invalid_cursor:
     "The cursor is malformed or does not match this listing. Restart the listing without a cursor, then pass its returned `next_cursor` unchanged with the same filters.",
   invalid_resolver_decision:
     "A custom entity resolver returned a bad decision. Return a `ResolutionDecision` whose target is one of the offered entities, with a confidence and a reason.",
   read_only_query:
     "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to get a write past the guard.",
+  remote_code_disabled:
+    "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`.",
+  profile_required:
+    "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`.",
+  tool_not_served:
+    "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart the server with the flag the message names.",
   cypher_query_limit: "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
+  cypher_run_limit:
+    "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it again. Ask the user before you raise `timeout` or `max_rows`.",
   scan_too_large:
-    "The duplicate scan would compare more same-type entity pairs than `max_comparisons` allows, so it did not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise `max_comparisons`: the scan time grows with the square of the largest type's size.",
+    "The duplicate scan would compare more same-type name and alias pairs than `max_comparisons` allows, so it did not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise `max_comparisons`: the scan time grows with the square of the largest type's size.",
+  delete_limit:
+    "The prune would remove more entities and relations than `max_delete` allows, so it removed nothing. Review its dry run and narrow the criteria, such as an earlier `older_than` or `types`. Ask the user before you raise `max_delete`.",
   missing_package: "An optional package is not installed. Run the install command in the message, or ask the user to.",
   outdated_package:
     "An optional package is older than SelfGraph needs. Run the upgrade command in the message, or ask the user to.",
@@ -50,7 +70,7 @@ export const HINTS = {
     "The LLM provider got no API key, or rejected it. Pass `api_key` in the LLM config, or set `SELFGRAPH_LLM_API_KEY` or the provider's own variable. Do not write the key into source code.",
   llm_model_not_found: "The provider does not know the model. Check the model name and the provider.",
   invalid_llm_output:
-    "The model, or a custom LLM client, returned output that does not match the pass's schema. Use another model, or fix the client.",
+    "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client.",
   invalid_prompt_template:
     "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than `{text}` and `{instructions}`.",
   query_failed:
@@ -62,22 +82,26 @@ export const HINTS = {
   graph_closed:
     "This graph instance has been closed and cannot be reused. Create a new store and graph instance before making another call.",
   store_closed:
-    "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+    "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
   store_unreachable:
     "The connection to the backend failed. Check the host, port, and reason in the message, verify the server is running and reachable from this process, and correct the address or network access before retrying.",
   store_locked:
     "Another process has the embedded database open. Stop the process holding that database, or use a different database path, then open the store again. Do not delete database files to release the lock.",
+  store_migration_required:
+    "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
+  store_not_started:
+    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
   store_auth_failed:
     "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.",
   unsupported_store_version: "Upgrade HydraDB to at least the version named in the error, then reconnect.",
   database_not_found:
-    "The database named in the connection settings does not exist on the server. Correct the database name, or ask the user to create that database, then reconnect.",
+    "The database named in the connection settings does not exist: the server has no database of that name, or read-only mode found no store file or graph to open. Correct the database name or path, or ask the user to create that database, then reconnect.",
   wrong_engine:
     "The server does not match the configured store backend. Check which engine is running at the configured host and port, then correct the `store` setting or server address before reconnecting.",
   read_only_store:
-    "This store reads tables that the application owns, so it refuses every write. Change the rows through the application; the next read sees them.",
+    "This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: change the rows through the application. A Kuzu or SQLite database opens read-only when `read_only` is set, and a Kuzu one also when another process holds it: drop `read_only` or stop that process, then open the store again to write.",
   unsupported_read:
-    "This store reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
+    "This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher.",
   graph_unavailable:
     "The pg_hydradb graph is not registered, is paused, or this login cannot read its tables. Do what the message says, or ask the database owner to register the graph, refresh it, or grant SELECT.",
   write_too_large:
@@ -85,6 +109,8 @@ export const HINTS = {
   write_conflict:
     "A concurrent write conflicted and the SDK's own retries ran out. Run the same call again: ids are deterministic and inserts are upserts, so a retry does not duplicate anything.",
   store_busy: "The server timed out or was too busy to take the query. Run the same call again after a moment.",
+  connection_lost:
+    "The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an idle connection or the server restarts. Run the same call again; it opens a new connection.",
   internal_error:
     "An unexpected error reached the CLI or MCP boundary and was not mapped to a specific code. The message keeps the original error with any credentials masked. Report it with the message if it persists.",
 } as const;
@@ -108,6 +134,10 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "In `supersede` mode, a newer relation retired this one. The message names both ids. Nothing to fix unless the older fact still holds.",
   relation_reasserted:
     "`relations.create` recreated a relation a contradiction retired, as its next revision. Nothing to fix if the fact holds again.",
+  preference_superseded:
+    "An opposite stance on the same subject, key, and value retired a preference. The message names both ids. Nothing to fix unless the older stance still holds.",
+  preference_value_changed:
+    "A preference gave a subject's key a new value, and the preferences with other values stay current. Decide which holds; delete the older preference if the new value replaces it.",
   dropped_off_schema:
     "In strict mode, `insert.text` dropped an extracted item that breaks the schema or references a dropped one. The item was not stored; insert it as facts that match the schema if it matters.",
   entity_merged:
@@ -118,10 +148,16 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A certified relation stayed current where a contradiction or a replaced source would have retired it. Ask the user whether the certification still holds.",
   certified_dropped:
     "A write changed a certified relation, so its new revision is not certified. Ask the user to certify it again if it should be.",
+  certified_deleted:
+    "A delete removed a certified relation. Ask the user whether the fact still holds, and create and certify it again if it does.",
   fact_retired_by_source:
-    "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the source changed on purpose.",
+    "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked reversed for a decision. Nothing to fix if the source changed on purpose.",
   placeholder_created:
     "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under that id. Insert or create the entity with that id to fill it in.",
+  duplicate_name:
+    "An entity was renamed to a name another entity of the same type already has, so a lookup by that name finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name.",
+  rows_folded:
+    "Differing entity or relation rows in one insert share an id, so they were stored as one and later properties won. Give each row its own `id` to keep them apart, or merge the rows yourself.",
   extraction_partial_failure:
     "Some extraction calls or items failed, and the rest was inserted. The message names the failure, the source, and the chunk. Insert that chunk again once the cause is fixed.",
   dropped_reserved_relation:
@@ -135,12 +171,40 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
   caseless_script:
     "The built-in regex extractor finds names by their capital letters, so it skipped text in a script without them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text.",
   source_skipped:
-    "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out.",
+    "`sync` skipped a directory or file that cannot be read, a file that is not valid UTF-8 or holds a NUL character, or a directory or file whose name is not valid UTF-8 or holds a control character, and left its sources as they are. Fix its permissions, save the file as UTF-8 text, or rename it, or narrow `--glob` to leave a file out.",
+  source_failed:
+    "`insert.sync` could not sync a source, so it was left as it is and `remove_missing` retired nothing in that call. The message names the source and the failure. Sync again once the cause is fixed.",
+  folder_conflict:
+    "`remove_missing` retired nothing, because the folder's sources were synced from another directory with the same name that still exists, and two folders with the same name share their source ids. Sync one of them into its own namespace, or rename it. If you copied the folder rather than moved it, delete or rename the old copy first.",
+  extraction_settings_changed:
+    "`insert.sync` extracted sources whose text had not changed again, because they were last extracted with other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, since spaCy runs only in Python. After a change you made on purpose, this shows once.",
+  source_unchanged:
+    "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction settings. Pass `force` to extract it again.",
+  grammar_missing:
+    '`code.index` parsed no file, because no grammar is installed for the languages of the files it found. Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages of your languages in TypeScript.',
   credential_file_readable:
     "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on the file the warning names.",
+  redacted:
+    "Text that looked like a secret, or a `<private>` block, was masked before it was stored or sent to the LLM. The message counts the masks; the values are not kept anywhere. If a masked span was not secret, ask the user whether to insert that text with `redact` off.",
 };
-const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/ts-v${version}/docs/errors.md`;
-const AGENT_GUIDE = "node_modules/@hydradb/selfgraph/errors.md";
+/** Only a dev build is unreleased; a release candidate links to its own tag, as in Python. */
+const DOCS_REF = version.includes("-dev") ? "main" : `ts-v${version}`;
+const DOCS_URL = `https://github.com/hydra-db/selfgraph/blob/${DOCS_REF}/docs/errors.md`;
+let agentGuide: string | undefined;
+
+/**
+ * Find the copy of the errors page installed with the package, or the checkout's when running from source.
+ *
+ * @return (string): the absolute path of errors.md.
+ */
+function agentGuideFile(): string {
+  if (agentGuide === undefined) {
+    const root = dirname(dirname(fileURLToPath(moduleUrl(import.meta.url))));
+    const paths = [join(root, "errors.md"), join(root, "..", "docs", "errors.md")];
+    agentGuide = paths.find((path) => existsSync(path)) ?? paths[0]!;
+  }
+  return agentGuide;
+}
 
 type ErrorFields = {
   error: string;
@@ -201,10 +265,10 @@ export class SelfGraphError extends Error {
   /**
    * The same docs section in the copy installed with the package, readable without a network.
    *
-   * @return (string): the path, relative to the project root.
+   * @return (string): the absolute path, with the code's section.
    */
   get agentGuide(): string {
-    return `${AGENT_GUIDE}#${this.code}`;
+    return `${agentGuideFile()}#${this.code}`;
   }
 
   /**
@@ -313,11 +377,15 @@ export class InternalError extends SelfGraphError {
 export const LLM_HINT = "pass llm in the SelfGraph options (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)";
 export const EMBEDDER_HINT = "pass embedder= to SelfGraph";
 export const RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings";
-export const STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph";
+export const STORE_CLOSED_MESSAGE =
+  "this store is closed because its last SelfGraph closed or close() was called on it; open a new store";
 export const TOKEN_HINT = "pass auth: TOKEN in the HydraDBStore options (or set SELFGRAPH_AUTH)";
 export const STORE_KUZU_HINT = 'pass store: "kuzu" (or SELFGRAPH_STORE=kuzu)';
+export const STORE_HYDRADB_HINT = 'pass store: "hydradb" (or SELFGRAPH_STORE=hydradb)';
+export const STORE_SQLITE_HINT = 'pass store: "sqlite" (or SELFGRAPH_STORE=sqlite)';
 export const OTHER_ENGINE_HINT = 'pass store: "neo4j" (or store: "memgraph")';
 export const DECAY_HINT = "run maintenance.decay({ dry_run: false }) first";
+export const RETYPE_HINT = "use entities.retype to change its type";
 export const KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)";
 
 /**
@@ -328,6 +396,20 @@ export const KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)
  */
 export function readOnlyStore(call: string): StoreError {
   return new StoreError(`the postgres store is read-only and refuses ${call}`, { code: "read_only_store" });
+}
+
+/**
+ * The error for a read-only open of a store that does not exist, which read-only mode never creates.
+ *
+ * @param where (string): what is missing, such as "no store exists at '/data/g.kuzu'".
+ * @param field (string): the setting that names the store, uri or database.
+ * @return (StoreError): the error, with code database_not_found.
+ */
+export function missingStore(where: string, field: string): StoreError {
+  return new StoreError(`${where}; read-only mode opens an existing store and never creates one`, {
+    code: "database_not_found",
+    field,
+  });
 }
 
 /**
@@ -380,12 +462,18 @@ const SURFACE_HINTS: ReadonlyArray<readonly [string, string]> = [
   [EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"],
   [TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"],
   [STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"],
+  [STORE_HYDRADB_HINT, "pass --store hydradb (or SELFGRAPH_STORE=hydradb)"],
+  [STORE_SQLITE_HINT, "pass --store sqlite (or SELFGRAPH_STORE=sqlite)"],
   [OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"],
   [DECAY_HINT, "run maintenance decay --apply first"],
   [KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"],
-  ...["uri", "llm_provider", "llm_model"].map(
+  ...["uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local"].map(
     (key) => [settingHint(key), `--${key.replaceAll("_", "-")} (or SELFGRAPH_${key.toUpperCase()})`] as const,
   ),
+];
+const MCP_HINTS: ReadonlyArray<readonly [string, string]> = [
+  [DECAY_HINT, "call maintenance_decay with dry_run false first"],
+  [RETYPE_HINT, "call retype_entity to change its type"],
 ];
 const DRIVER_BOILERPLATE =
   /(?:Connection Failed\. )?Please ensure that your database is listening on the correct host and port[^.]*\. Note that the default encryption setting has changed in Neo4j 4\.0\.(?: See the docs for more information\.)?\s*/g;
@@ -394,10 +482,12 @@ const DRIVER_BOILERPLATE =
  * Reword a library message for the CLI and MCP server, which take the LLM from flags or the environment.
  *
  * @param message (string): the library message.
+ * @param mcp (boolean): word the SDK calls that have an MCP tool as that tool, for the MCP server.
  * @return (string): the message with the library setting hints (llm, auth, store, uri, llm_model, and the like) replaced by the flag hints.
  */
-export function surfaceHint(message: string): string {
-  return SURFACE_HINTS.reduce((text, [library, surface]) => text.replaceAll(library, surface), message);
+export function surfaceHint(message: string, mcp = false): string {
+  const hints = mcp ? [...MCP_HINTS, ...SURFACE_HINTS] : SURFACE_HINTS;
+  return hints.reduce((text, [library, surface]) => text.replaceAll(library, surface), message);
 }
 
 /**
@@ -413,7 +503,7 @@ export function splitScheme(uri: string): [string, string] {
 
 const AT_SIGNS = ["@", "\uff20", "\ufe6b"];
 
-export const UNENCODED_USERINFO =
+const UNENCODED_USERINFO =
   "the store URI has an unencoded character in its user or password; " +
   "percent-encode it (/ as %2F, ? as %3F, # as %23, @ as %40, [ as %5B, ] as %5D)";
 export const MALFORMED_USERINFO_ESCAPE =
@@ -588,6 +678,15 @@ const CONNECT_CODES: Readonly<Record<string, string>> = {
 };
 
 const CAUSED_BY = /Caused by: \w+ (E[A-Z_]+)\b/;
+const LOST_MARKERS = [
+  "defunct connection",
+  "closed by server",
+  "connection reset",
+  "socket closed unexpectedly",
+  "broken pipe",
+];
+const CONNECT_MARKERS = ["couldn't connect", "failed to connect", "failed to establish", "connecting to"];
+const DROPPED_MARKERS = ["read econnreset", "write econnreset", "write epipe"];
 
 type ErrorLinks = {
   code?: unknown;
@@ -646,6 +745,18 @@ export function connectionFailure(exc: unknown): string {
 export function connectionReason(exc: unknown): string {
   const code = connectError(exc)?.code ?? CAUSED_BY.exec(errorMessage(exc))?.[1];
   return CONNECT_CODES[code as string] ?? errorReason(exc);
+}
+
+/**
+ * Report whether a driver error says an open connection dropped, rather than that a connection could not be made.
+ *
+ * @param exc (unknown): the driver error.
+ * @return (boolean): true when the server or the network closed a connection that was already open.
+ */
+export function connectionLost(exc: unknown): boolean {
+  const lowered = errorMessage(exc).toLowerCase();
+  if (DROPPED_MARKERS.some((k) => lowered.includes(k))) return true;
+  return LOST_MARKERS.some((k) => lowered.includes(k)) && !CONNECT_MARKERS.some((k) => lowered.includes(k));
 }
 
 /**

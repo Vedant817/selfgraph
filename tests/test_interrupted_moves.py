@@ -1,0 +1,132 @@
+import pytest
+from helpers import fresh_graph, run
+
+from selfgraph import ConflictError
+from selfgraph._serde import L_WRITE_GENERATION
+
+ACME, WIDGETS, ADA, GLOBEX = "company:acme", "company:acme-widgets", "person:ada", "company:globex"
+WRITES = [
+    "create_edge",
+    "create_edges",
+    "delete_edges",
+    "delete_edges_touching_by_type",
+    "delete_node",
+    "delete_nodes",
+    "delete_nodes_by",
+    "update_current_edge",
+    "upsert_node",
+    "upsert_nodes",
+    "remove_node_label",
+]
+OPS = {
+    "merge": lambda g: g.entities.merge(ACME, WIDGETS),
+    "retype": lambda g: g.entities.retype(WIDGETS, "Vendor"),
+    "rename_type": lambda g: g.maintenance.rename_type("PARTNER_OF", "ALLIED_WITH", kind="relation", dry_run=False),
+}
+
+
+def _graph():
+    g = fresh_graph("moves")
+    entities = [
+        {"type": t, "name": n} for t, n in (("Company", "Acme"), ("Company", "Acme Widgets"), ("Person", "Ada"))
+    ]
+    works = {
+        "from_entity": ADA,
+        "type": "WORKS_AT",
+        "to_entity": WIDGETS,
+        "evidence": [{"source_id": "s1", "quote": "q"}],
+    }
+    facts = {"entities": [*entities, {"type": "Company", "name": "Globex"}], "relations": [works]}
+    wid = run(g.insert.facts(facts, source_id="s1")).relations[0].id
+    supply = {"id": "relation:supply", "from_entity": GLOBEX, "type": "PARTNER_OF", "to_entity": WIDGETS}
+    partner = {"from_entity": WIDGETS, "type": "PARTNER_OF", "to_entity": GLOBEX, "properties": {"since": 2020}}
+    facts = {
+        "relations": [supply, partner, {"from_entity": WIDGETS, "type": "OWNS", "to_entity": ACME}],
+        "preferences": [{"subject_entity": ADA, "key": "vendor", "value_entity": WIDGETS}],
+        "decisions": [{"title": "pick", "actor_entity": ADA, "outcome_entity": WIDGETS, "steps": [wid, supply["id"]]}],
+    }
+    run(g.insert.facts(facts, source_id="s2"))
+    run(g.insert.facts({"relations": [{**partner, "properties": {"since": 2021}}]}, source_id="s3"))
+    return g
+
+
+def _state(g):
+    relations = []
+    for r in run(g.relations.list(include_invalidated=True, limit=1000)).items:
+        found = run(g.relations.get(r.id))
+        evidence = sorted((e.source_id, e.quote) for e in run(g.relations.evidence(r.id)).items)
+        relations.append((r.id, r.from_entity, r.type, r.to_entity, r.revision, r.is_current, r.properties, evidence))
+        relations.append((r.id, None if found is None else (found.from_entity, found.to_entity, found.revision)))
+    entities = [(e.id, e.type, sorted(e.aliases)) for e in run(g.entities.list(limit=1000)).items]
+    merges = [
+        (m.id, [(rw.kind, rw.id, rw.existed, rw.dropped) for rw in m.rewrites])
+        for e in entities
+        for m in run(g.entities.merges(e[0])).items
+    ]
+    prefs = [(p.id, p.subject_entity, p.value_entity) for p in run(g.preferences.list(limit=1000)).items]
+    decisions = [
+        (d.id, d.actor_entity, d.outcome_entity, [(s.relation_id, s.from_entity, s.to_entity) for s in d.steps])
+        for d in run(g.decisions.list(limit=1000)).items
+    ]
+    evidence = run(g.store.match_nodes(g.namespace, "Evidence", limit=1000))
+    via = sorted((e["target_id"], e["source_id"], e.get("via")) for e in evidence)
+    return sorted(relations, key=repr), sorted(entities), merges, sorted(prefs), sorted(decisions), via
+
+
+def _cut_at(g, monkeypatch, k):
+    count = [0]
+    for name in WRITES:
+        real = getattr(g.store, name)
+
+        async def write(*args, real=real, **kwargs):
+            if args[1:2] == (L_WRITE_GENERATION,):
+                return await real(*args, **kwargs)
+            count[0] += 1
+            if count[0] == k:
+                raise RuntimeError("connection lost")
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(g.store, name, write)
+    return count
+
+
+@pytest.mark.parametrize("op", sorted(OPS))
+def test_a_move_cut_off_at_any_write_is_finished_by_running_it_again(op, monkeypatch):
+    g = _graph()
+    with monkeypatch.context() as m:
+        writes = _cut_at(g, m, 0)
+        run(OPS[op](g))
+    want = _state(g)
+    for k in range(1, writes[0] + 1):
+        g = _graph()
+        with monkeypatch.context() as m:
+            _cut_at(g, m, k)
+            with pytest.raises(RuntimeError):
+                run(OPS[op](g))
+        run(OPS[op](g))
+        assert _state(g) == want, f"cut at write {k} of {writes[0]}"
+
+
+def _people():
+    g = fresh_graph("moves")
+    people = [{"type": "Person", "name": "Ann"}, {"type": "Employee", "name": "Ann"}, {"type": "Person", "name": "Bo"}]
+    run(g.insert.facts({"entities": people}))
+    return g
+
+
+def test_a_cut_off_retype_finishes_while_an_identical_entity_it_did_not_write_conflicts(monkeypatch):
+    probe = _people()
+    with monkeypatch.context() as m:
+        writes = _cut_at(probe, m, 0)
+        run(probe.entities.retype("person:bo", "Employee"))
+    if writes[0] < 3:
+        pytest.skip("this store commits a retype in one transaction")
+    g = _people()
+    with monkeypatch.context() as m:
+        _cut_at(g, m, 3)
+        with pytest.raises(RuntimeError):
+            run(g.entities.retype("person:bo", "Employee"))
+    assert run(g.entities.retype("person:bo", "Employee")).old_id == "person:bo"
+    with pytest.raises(ConflictError, match="employee:ann"):
+        run(g.entities.retype("person:ann", "Employee"))
+    assert run(g.entities.get("person:ann")) is not None

@@ -1,13 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping
-from datetime import datetime
+from datetime import date
+from typing import Any
 
 from typing_extensions import Unpack
 
 from .. import _ops
 from ..errors import NotFoundError
-from ..models import DeleteResult, JsonValue, Page, Preference, Stance, _NoOptions, check_options
+from ..ids import _canonical_id, preference_key
+from ..models import (
+    CorrectedPreference,
+    DeleteResult,
+    InsertWarning,
+    JsonValue,
+    Page,
+    Preference,
+    Stance,
+    _NoOptions,
+    check_options,
+)
+from ..schema import log_schema_warnings
 from ._common import DEFAULT_PAGE_LIMIT, Resource, paginate
 
 __all__ = ["Preferences"]
@@ -25,10 +38,14 @@ class Preferences(Resource):
         about_entity: str | None = None,
         strength: float | None = None,
         properties: Mapping[str, JsonValue] | None = None,
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         **options: Unpack[_NoOptions],
     ) -> Preference:
-        """Create a preference; fail if its id exists. Use content.upsert_facts for idempotent upserts.
+        """Create a preference; fail if its id exists, except one its opposite stance retired is reasserted.
+
+        The preference retires its current opposite stance on the same subject, key, and value with a
+        "preference_superseded" warning, and gets a "preference_value_changed" warning when the subject's key holds
+        other values with the same stance. Use content.upsert_facts for idempotent upserts.
 
         @param options (Any): extra option names to reject.
         @return (Preference): the created preference.
@@ -36,22 +53,50 @@ class Preferences(Resource):
         check_options(
             "preferences.create", options, ["id", "stance", "about_entity", "strength", "properties", "event_time"]
         )
-        return await self._c._write(
-            _ops.create_preference,
-            subject_entity=subject_entity,
-            key=key,
-            value_entity=value_entity,
-            id=id,
-            stance=stance,
-            about_entity=about_entity,
-            strength=strength,
-            properties=properties,
-            event_time=event_time,
-        )
+        found: list[InsertWarning] = []
 
-    async def get(self, id: str) -> Preference | None:
+        async def create(tx: Any, ns: str) -> Preference:
+            """Create the preference in one write attempt. @param tx (Any): transaction. @return (Preference): it."""
+            found.clear()
+            return await _ops.create_preference(
+                tx,
+                ns,
+                subject_entity=subject_entity,
+                key=key,
+                value_entity=value_entity,
+                id=id,
+                stance=stance,
+                about_entity=about_entity,
+                strength=strength,
+                properties=properties,
+                event_time=event_time,
+                warnings=found,
+            )
+
+        pref = await self._c._write(create)
+        pref.warnings.extend(found)
+        log_schema_warnings(found)
+        return pref
+
+    async def get(
+        self,
+        id: str,
+        *,
+        as_of: date | str | None = None,
+        known_at: date | str | None = None,
+        **options: Unpack[_NoOptions],
+    ) -> Preference | None:
+        """Look up the current version of a preference by its id, or the version valid at a point in time.
+
+        @param id (str): the preference id.
+        @param as_of (date | str | None): fetch the version valid at this time, as retrieve reads it, or None for now.
+        @param known_at (date | str | None): read only what the graph held at this time; alone, it also sets as_of.
+        @return (Preference | None): the version, or None when there is none.
+        """
+        check_options("preferences.get", options, ["as_of", "known_at"])
         _ops._validate_own_id("preference", id)
-        return await _ops.get_preference(await self._c._reader(), self._c.namespace, id)
+        at = await self._c._read_at(as_of, known_at)
+        return await _ops.get_preference(await self._c._reader(), self._c.namespace, id, at)
 
     async def list(
         self,
@@ -77,6 +122,8 @@ class Preferences(Resource):
             cursor=cursor,
             limit=limit,
             by_id="preference",
+            scope=[_canonical_id(subject_entity), preference_key(key) if isinstance(key, str) else key, stance],
+            at=await self._c._read_at(),
         )
 
     def iterate(
@@ -122,7 +169,7 @@ class Preferences(Resource):
         strength: float | None = None,
         properties: Mapping[str, JsonValue] | None = None,
         remove_properties: Iterable[str] = (),
-        event_time: datetime | str | None = None,
+        event_time: date | str | None = None,
         clear: Iterable[str] = (),
         **extra: object,
     ) -> Preference:
@@ -139,7 +186,7 @@ class Preferences(Resource):
         @param strength (float | None): the new strength.
         @param properties (Mapping[str, JsonValue] | None): properties to merge.
         @param remove_properties (Iterable[str]): property keys to drop.
-        @param event_time (datetime | str | None): the new valid time.
+        @param event_time (date | str | None): the new valid time.
         @param clear (Iterable[str]): fields to clear: strength, about_entity, or event_time.
         @return (Preference): the new current version.
         """
@@ -157,6 +204,31 @@ class Preferences(Resource):
             clear=clear,
         )
 
-    async def delete(self, id: str) -> DeleteResult:
+    async def correct(
+        self, id: str, *, event_time: date | str, revision: int | None = None, **options: Unpack[_NoOptions]
+    ) -> CorrectedPreference:
+        """Correct when a revision of a preference took effect, in place, instead of adding a later version.
+
+        Moving the current revision also moves the retirement of the opposite stance it retired, or brings that one
+        back as current when it now took effect later. A read with known_at before the correction still sees the old
+        time. See relations.correct.
+
+        @param id (str): the preference id.
+        @param event_time (date | str): when the revision really took effect.
+        @param revision (int | None): the revision to correct, or None for the current one.
+        @return (CorrectedPreference): the corrected revision, and the ids of the preferences whose validity changed;
+            raises ValidationError for a retired preference or an unknown revision.
+        """
+        check_options("preferences.correct", options, ["event_time", "revision"])
+        _ops._validate_own_id("preference", id)
+        return await self._c._write(_ops.correct_preference, id, event_time, revision)
+
+    async def delete(self, id: str, **options: Unpack[_NoOptions]) -> DeleteResult:
+        """Delete a preference and every version of it.
+
+        @param id (str): the preference id.
+        @return (DeleteResult): the count of preference versions removed; raises NotFoundError when the id is unknown.
+        """
+        check_options("preferences.delete", options, [])
         _ops._validate_own_id("preference", id)
         return DeleteResult(**await self._c._write(_ops.delete_preference, id))

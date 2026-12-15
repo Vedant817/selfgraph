@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import importlib.util
 import inspect
 import json
 import os
 import re
+import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -16,14 +20,24 @@ from decimal import InvalidOperation
 from functools import partial
 from typing import Any
 
+from .._cypher_guard import cypher_rows_error, cypher_timeout_error, timeout_ms
 from .._execution import _ACTIVE
-from .._ops import _batches
+from .._ops import _PAGE, _batches
 from .._serde import L_ENTITY
-from ..errors import SelfGraphError, StoreError, ValidationError, escape_controls, mask_uri, split_scheme
+from ..errors import (
+    SelfGraphError,
+    StoreError,
+    ValidationError,
+    escape_controls,
+    install_command,
+    mask_uri,
+    split_scheme,
+)
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue, check_options
 from ._cypher import (
     AutoCommitStore,
+    QueueLock,
     count_of,
     counts_by_ns,
     entity_keys,
@@ -42,63 +56,23 @@ _SCHEMA = (
     "CREATE REL TABLE IF NOT EXISTS R(FROM N TO N, sid STRING, ns STRING, etype STRING, "
     "is_current BOOLEAN, revision INT64, doc STRING)",
     "CREATE NODE TABLE IF NOT EXISTS K(pk STRING, ns STRING, key STRING, eid STRING, PRIMARY KEY(pk))",
+    "CREATE NODE TABLE IF NOT EXISTS E(pk STRING, src STRING, PRIMARY KEY(pk))",
+)
+_EDGE_KEYS_DONE = ""
+_BACKFILL_EDGE_KEYS = (
+    "MATCH (a:N)-[r:R]->(:N) WHERE r.sid IS NOT NULL AND r.ns IS NOT NULL "
+    "WITH DISTINCT concat(r.ns, $sep, r.sid) AS k, a.pk AS src MERGE (e:E {pk: k}) ON CREATE SET e.src = src"
 )
 _SEEK_BATCH = 256
 _DATABASES: dict[object, Any] = {}
 _DATABASE_OPTIONS: dict[object, dict[str, Any]] = {}
-
-
-_PENDING: ContextVar[tuple[Future[None], ...]] = ContextVar("selfgraph_kuzu_locks", default=())
-
-
-class _PathLock:
-    def __init__(self) -> None:
-        released: Future[None] = Future()
-        released.set_result(None)
-        self._tail = released
-        self._claim = threading.Lock()
-
-    def _join(self) -> tuple[Future[None], Future[None]]:
-        """Take the next place in the queue.
-
-        @return (tuple[Future[None], Future[None]]): the future to wait on, and this waiter's own token.
-        """
-        with self._claim:
-            previous = self._tail
-            mine: Future[None] = Future()
-            self._tail = mine
-        return previous, mine
-
-    async def __aenter__(self) -> None:
-        """Wait for the store ahead in the queue to release.
-
-        @return (None): nothing.
-        """
-        previous, mine = self._join()
-        _PENDING.set((*_PENDING.get(), mine))
-        try:
-            if not previous.done():
-                await asyncio.shield(asyncio.wrap_future(previous))
-        except BaseException:
-            _PENDING.set(_PENDING.get()[:-1])
-            previous.add_done_callback(lambda _done, _mine=mine: _mine.set_result(None))
-            raise
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        """Release the lock and hand the queue to the next waiter.
-
-        @param exc_info (object): the exception triple, ignored.
-        @return (None): nothing.
-        """
-        pending = _PENDING.get()
-        token = pending[-1]
-        _PENDING.set(pending[:-1])
-        token.set_result(None)
+_HOLDS: dict[object, Any] = {}
 
 
 _CACHE_LOCK = threading.Lock()
-_LOCKS: dict[object, _PathLock] = {}
-_WRITE_LOCKS: dict[object, _PathLock] = {}
+_LIVE: weakref.WeakSet[KuzuStore] = weakref.WeakSet()
+_LOCKS: dict[object, QueueLock] = {}
+_WRITE_LOCKS: dict[object, QueueLock] = {}
 _OPEN_STORES: dict[object, int] = {}
 _SCHEMA_GEN: dict[object, int] = {}
 _MAX_SKIP = 10_000_000
@@ -108,7 +82,9 @@ _DEFAULT_CHECKPOINT_THRESHOLD = 16 * 1024**2
 _CHECKPOINT_POOL_DIVISOR = 512
 _NOW = "RETURN current_timestamp()"
 _CLOCK_TICK = 0.02
-_MULTI_STATEMENT = "Kuzu runs one statement per query; pass one statement, not several joined by ';'"
+_MULTI_STATEMENT = "{} runs one statement per query; pass one statement, not several joined by ';'"
+_NATIVE = {"kuzu": "kuzu._kuzu", "ladybug": "ladybug._lbug"}
+_ENGINE_DEFAULTS = {"buffer_pool_size": 0, "compression": True, "read_only": False, "max_db_size": 1 << 43}
 
 
 def _non_empty_statements(query: str) -> int:
@@ -122,10 +98,11 @@ def _non_empty_statements(query: str) -> int:
     return sum(1 for part in blank_lexical_tokens(query).split(";") if part.replace("\x00", "").split())
 
 
-def _require_typed_params(params: Mapping[str, Any] | None) -> None:
+def _require_typed_params(params: Mapping[str, Any] | None, engine: str = "Kuzu") -> None:
     """Reject empty lists and maps in Kuzu parameters, which it cannot give a type.
 
     @param params (Mapping[str, Any] | None): the query parameters.
+    @param engine (str): the engine name for the message, Kuzu or LadybugDB.
     @return (None): nothing; raises ValidationError naming the parameter.
     """
     for name, value in (params or {}).items():
@@ -133,7 +110,7 @@ def _require_typed_params(params: Mapping[str, Any] | None) -> None:
         if found is not None:
             kind, path = found
             raise ValidationError(
-                f"parameter {path!r} is an empty {kind}, which Kuzu cannot type; pass a non-empty {kind}",
+                f"parameter {path!r} is an empty {kind}, which {engine} cannot type; pass a non-empty {kind}",
                 field=name,
             )
 
@@ -169,39 +146,135 @@ def _empty_container(value: Any, path: str) -> tuple[str, str] | None:
 
 _MIN_KUZU = (0, 11, 3)
 _VERSION = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
+_DENIED = re.compile(r"Cannot open file (.+?): (Permission denied|Read-only file system)")
+_DENIED_ERRNO = {"Permission denied": "EACCES", "Read-only file system": "EROFS"}
 _WS_RUN = re.compile("[ \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+")
 
 
-def _kuzu_error(exc: BaseException, prefix: str) -> StoreError:
-    """Map a Kuzu error to a StoreError, adding what to do for the lock and mmap failures.
+def _locked_error(prefix: str, engine: str) -> StoreError:
+    """Build the error for a database file another process holds.
+
+    @param prefix (str): what failed, for the message.
+    @param engine (str): the engine name for the message, Kuzu or LadybugDB.
+    @return (StoreError): the error to raise, with code store_locked.
+    """
+    return StoreError(
+        f"{prefix}: another process (an MCP server or script) has this {engine} database open; {engine} allows one "
+        "process at a time",
+        code="store_locked",
+    )
+
+
+def _kuzu_error(
+    exc: BaseException, prefix: str, path: str = "", read_only: bool = False, engine: str = "Kuzu"
+) -> StoreError:
+    """Map a Kuzu error to a StoreError, adding what to do for the lock, file access and mmap failures.
 
     @param exc (BaseException): the Kuzu exception.
     @param prefix (str): what failed, for the message.
+    @param path (str): the database path; a denied file maps to invalid_setting only when it is this path or path.*.
+    @param read_only (bool): whether the database is opened read-only, which changes the file access hint.
+    @param engine (str): the engine name for the message, Kuzu or LadybugDB.
     @return (StoreError): the error to raise.
     """
     if "Could not set lock on file" in str(exc):
+        return _locked_error(prefix, engine)
+    if "Cannot execute write operations in a read-only database" in str(exc):
         return StoreError(
-            f"{prefix}: another process (an MCP server or script) has this Kuzu database open; Kuzu allows one "
-            "process at a time",
-            code="store_locked",
+            f"{prefix}: this {engine} database is open read-only and refuses writes", code="read_only_store"
+        )
+    denied = _DENIED.search(str(exc))
+    if denied and path and (denied[1] == path or denied[1].startswith(f"{path}.")):
+        fix = (
+            "make the file readable by this process"
+            if read_only
+            else "make the file and its directory writable by this process, pass a path it can write, or set "
+            "read_only to read an existing database"
+        )
+        return StoreError(
+            f"{prefix}: cannot open file {denied[1]!r} ({_DENIED_ERRNO[denied[2]]}); {fix}",
+            code="invalid_setting",
+            field="uri",
         )
     message = f"{prefix}: {_WS_RUN.sub(' ', escape_controls(str(exc))).strip()}"
     if "Buffer manager exception: Mmap for size" in str(exc):
-        message += "; too many Kuzu databases open in this process or max_db_size too large; pass a smaller max_db_size"
+        message += (
+            f"; too many {engine} databases open in this process or max_db_size too large; pass a smaller max_db_size"
+        )
     return StoreError(message)
 
 
-def _check_kuzu_version(version: object) -> None:
-    """Refuse a kuzu older than 0.11.3, the first release whose JSON functions are built in.
+def _open_database(kuzu: Any, path: str, options: dict[str, Any], *, fallback: bool, engine: str = "Kuzu") -> Any:
+    """Open a Kuzu database, read-only when another process holds it and the caller left read_only unset.
 
-    @param version (object): the kuzu package's __version__, or None when it has none.
-    @return (None): nothing; raises StoreError with code outdated_package for an older kuzu.
+    @param kuzu (Any): the loaded kuzu module.
+    @param path (str): the database path.
+    @param options (dict[str, Any]): the kuzu.Database options; read_only is set to True on a fallback.
+    @param fallback (bool): whether a locked database may be opened read-only.
+    @param engine (str): the engine name for the message, Kuzu or LadybugDB.
+    @return (Any): the database; raises StoreError with code store_locked when no open succeeds.
+    """
+    try:
+        return kuzu.Database(path, **options)
+    except Exception as exc:  # noqa: BLE001
+        error = _kuzu_error(
+            exc, f"could not open {engine} database {path!r}", path, bool(options.get("read_only")), engine
+        )
+        if not fallback or error.code != "store_locked":
+            raise error from exc
+    options["read_only"] = True
+    try:
+        return kuzu.Database(path, **options)
+    except Exception as exc:  # noqa: BLE001
+        raise _kuzu_error(exc, f"could not open {engine} database {path!r}", path, True, engine) from exc
+
+
+def _make_parent(path: str, engine: str = "Kuzu") -> None:
+    """Create the directory a Kuzu database path sits in.
+
+    @param path (str): the database path.
+    @param engine (str): the engine name for the message, Kuzu or LadybugDB.
+    @return (None): nothing; raises StoreError with code invalid_setting when the directory cannot be created.
+    """
+    parent = os.path.dirname(path) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        reason = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+        raise StoreError(
+            f"could not open {engine} database {path!r}: cannot create directory {parent!r} ({reason})",
+            code="invalid_setting",
+            field="uri",
+        ) from exc
+
+
+def _open_here(path: str) -> bool:
+    """Report whether this process already holds the Kuzu database at a path.
+
+    @param path (str): the database path.
+    @return (bool): True when a store in this process has it open.
+    """
+    with _CACHE_LOCK:
+        return os.path.abspath(os.path.expanduser(path)) in _DATABASES
+
+
+def _check_kuzu_version(
+    version: object, minimum: tuple[int, int, int] = _MIN_KUZU, store: str = "KuzuStore", package: str = "kuzu"
+) -> None:
+    """Refuse a package older than a store needs, kuzu 0.11.3 being the first whose JSON functions are built in.
+
+    @param version (object): the package's __version__, or None when it has none.
+    @param minimum (tuple[int, int, int]): the oldest version the store takes.
+    @param store (str): the store class name, for the message.
+    @param package (str): the package name, for the message.
+    @return (None): nothing; raises StoreError with code outdated_package for an older package.
     """
     match = _VERSION.match(version) if isinstance(version, str) else None
-    if match is None or tuple(int(part or 0) for part in match.groups()) >= _MIN_KUZU:
+    if match is None or tuple(int(part or 0) for part in match.groups()) >= minimum:
         return
+    least = ".".join(map(str, minimum))
     raise StoreError(
-        f'KuzuStore needs kuzu 0.11.3 or later, found {escape_controls(version)}; pip install "kuzu>=0.11.3"',
+        f'{store} needs {package} {least} or later, found {escape_controls(version)}; pip install "{package}>={least}"',
         code="outdated_package",
     )
 
@@ -229,6 +302,9 @@ def _release_store(key: object) -> None:
         if _OPEN_STORES[key] == 0:
             del _OPEN_STORES[key]
             _DATABASES.pop(key).close()
+            hold = _HOLDS.pop(key, None)
+            if hold is not None:
+                hold.close()
             _DATABASE_OPTIONS.pop(key, None)
             _LOCKS.pop(key, None)
             _WRITE_LOCKS.pop(key, None)
@@ -256,7 +332,7 @@ def _bump_schema_gen(key: object) -> None:
 
 
 def _db_options(kuzu: Any, db_kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Resolve Kuzu database kwargs against the kuzu.Database defaults.
+    """Resolve database kwargs against the Database defaults, reading a None default as the engine's own value.
 
     @param kuzu (Any): the lazily imported kuzu module.
     @param db_kwargs (dict[str, Any]): options a store was constructed with.
@@ -264,7 +340,8 @@ def _db_options(kuzu: Any, db_kwargs: dict[str, Any]) -> dict[str, Any]:
     """
     params = inspect.signature(kuzu.Database.__init__).parameters
     defaults = {n: p.default for n, p in params.items() if p.default is not inspect.Parameter.empty}
-    return {**defaults, **db_kwargs}
+    unset = {key: value for key, value in _ENGINE_DEFAULTS.items() if defaults.get(key) is None}
+    return {**defaults, **unset, **db_kwargs}
 
 
 def _pk(ns: str, id: str) -> str:
@@ -292,7 +369,8 @@ def _jv(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-_BY_SID = "MATCH (a:N)-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid"
+_BY_SID = "MATCH (a:N {pk:$src})-[r:R]->(b:N) WHERE r.ns = $ns AND r.sid = $sid"
+_MERGE_EDGE_KEY = " WITH a, row, row.k AS k MERGE (e:E {pk: k}) SET e.src = a.pk"
 _UPSERT_NODES = (
     "UNWIND $rows AS row WITH row, row.pk AS k MERGE (n:N {pk: k}) "
     "SET n.id = row.id, n.ns = $ns, n.label = $label, n.doc = row.doc"
@@ -357,7 +435,14 @@ def _where_doc_any_of(ns: str, any_of: dict | None, where: list[str], params: di
             params[f"in{i}"] = [_jv(v) for v in values]
 
 
-_WRITES = (_UPSERT_NODES, _UPSERT_NEW_NODES, _MERGE_KEYS, _EDGE_ROWS + _MERGE_EDGES, _EDGE_ROWS + _CREATE_EDGES)
+_WRITES = (
+    _UPSERT_NODES,
+    _UPSERT_NEW_NODES,
+    _MERGE_KEYS,
+    _EDGE_ROWS + _MERGE_EDGES + _MERGE_EDGE_KEY,
+    _EDGE_ROWS + _CREATE_EDGES + _MERGE_EDGE_KEY,
+    _EDGE_ROWS + _CREATE_EDGES,
+)
 
 
 _SCHEME_STORES = {
@@ -373,6 +458,15 @@ _SCHEME_STORES = {
 
 class KuzuStore(AutoCommitStore):
     query_labels = ("N", "R")
+    relation_edge = "R"
+    type_match = "match (n:N) and filter on json_extract(n.doc, 'type') = '\"{}\"'"
+    isolates_processes = True
+    _forked = False
+    engine = "Kuzu"
+    package = "kuzu"
+    extra = "kuzu"
+    minimum = _MIN_KUZU
+    python = (3, 10)
 
     def __init__(self, path: str = "selfgraph_kuzu", **db_kwargs: Any) -> None:
         """Open a Kuzu store on a path, sharing one cached database per path in this process.
@@ -382,15 +476,30 @@ class KuzuStore(AutoCommitStore):
             a second store on the path must not pass different values.
         @return (None): nothing.
         """
-        try:
-            import kuzu
-        except ImportError as exc:  # pragma: no cover
+        name = type(self).__name__
+        installed = self.package not in sys.modules and importlib.util.find_spec(self.package) is not None
+        loaded = next((p for p, native in _NATIVE.items() if p != self.package and native in sys.modules), None)
+        if installed and loaded:
             raise StoreError(
-                "the 'kuzu' package is required for KuzuStore; pip install \"selfgraph[kuzu]\"", code="missing_package"
+                f"{name} cannot load the {self.package!r} package into a Python process that already loaded "
+                f"{loaded!r}; open it in another process",
+                code="invalid_setting",
+                field="store",
+            )
+        try:
+            kuzu = importlib.import_module(self.package)
+        except ImportError as exc:  # pragma: no cover
+            fix = install_command(self.extra)
+            if sys.version_info[:2] < self.python:
+                fix = "it needs Python {}.{} or newer, and this is Python {}.{}".format(
+                    *self.python, *sys.version_info[:2]
+                )
+            raise StoreError(
+                f"the {self.package!r} package is required for {name}; {fix}", code="missing_package"
             ) from exc
-        _check_kuzu_version(_kuzu_version(kuzu))
+        _check_kuzu_version(_kuzu_version(kuzu), self.minimum, name, self.package)
         check_options(
-            "KuzuStore",
+            name,
             (key for key in db_kwargs if key not in inspect.signature(kuzu.Database).parameters),
             ("buffer_pool_size", "max_db_size", "compression", "read_only"),
         )
@@ -401,8 +510,8 @@ class KuzuStore(AutoCommitStore):
         if scheme:
             store = _SCHEME_STORES.get(scheme.lower(), "a server store")
             raise StoreError(
-                f"KuzuStore takes a local path, not the server URI {mask_uri(path)!r}; use {store} for that "
-                "scheme, or pass a file path for Kuzu",
+                f"{name} takes a local path, not the server URI {mask_uri(path)!r}; use {store} for that "
+                f"scheme, or pass a file path for {self.engine}",
                 code="invalid_setting",
                 field="uri",
             )
@@ -414,7 +523,7 @@ class KuzuStore(AutoCommitStore):
         with _CACHE_LOCK:
             db = _DATABASES.get(key)
             if db is None:
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                _make_parent(path, self.engine)
                 options = dict(db_kwargs)
                 pool_size = options.get("buffer_pool_size", 0)
                 if path not in ("", ":memory:") and type(pool_size) is int and pool_size > 0:
@@ -422,10 +531,18 @@ class KuzuStore(AutoCommitStore):
                         "checkpoint_threshold",
                         min(_DEFAULT_CHECKPOINT_THRESHOLD, max(1, pool_size // _CHECKPOINT_POOL_DIVISOR)),
                     )
+                hold = self._hold(path)
+                db = _open_database(kuzu, path, options, fallback="read_only" not in db_kwargs, engine=self.engine)
                 try:
-                    db = _DATABASES[key] = kuzu.Database(path, **options)
-                except Exception as exc:  # noqa: BLE001
-                    raise _kuzu_error(exc, f"could not open Kuzu database {path!r}") from exc
+                    self._load_extensions(kuzu, db)
+                    if hold is not None:
+                        hold = hold.lock() if options.get("read_only", False) else None
+                except BaseException:
+                    db.close()
+                    raise
+                if hold is not None:
+                    _HOLDS[key] = hold
+                _DATABASES[key] = db
                 _DATABASE_OPTIONS[key] = _db_options(kuzu, options)
             else:
                 open_options = _DATABASE_OPTIONS[key]
@@ -435,12 +552,14 @@ class KuzuStore(AutoCommitStore):
                     if v != open_options.get(k)
                 )
                 if diffs:
-                    raise ValidationError(f"KuzuStore({path!r}) is already open with different options: {diffs}")
+                    raise ValidationError(f"{name}({path!r}) is already open with different options: {diffs}")
             _OPEN_STORES[key] = _OPEN_STORES.get(key, 0) + 1
-            self._lock = _LOCKS.setdefault(key, _PathLock())
-            self._write_lock = _WRITE_LOCKS.setdefault(key, _PathLock())
+            self._lock = _LOCKS.setdefault(key, QueueLock())
+            self._write_lock = _WRITE_LOCKS.setdefault(key, QueueLock())
         self._cache_key = key
+        self._path = path
         self._read_only = _DATABASE_OPTIONS[key]["read_only"]
+        self._edge_keys = True
         self._db = db
         self._connect = partial(kuzu.Connection, db)
         try:
@@ -454,6 +573,36 @@ class KuzuStore(AutoCommitStore):
         self._plans: OrderedDict[str, Any] = OrderedDict()
         self._plans_conn = self._conn
         self._plans_gen = _schema_gen(key)
+        _LIVE.add(self)
+
+    def _require_open(self) -> None:
+        """Fail with store_locked in a forked child, whose copy of the parent's database cannot run queries.
+
+        @return (None): nothing; raises StoreError when forked or closed.
+        """
+        if self._forked:
+            raise StoreError(
+                f"this {self.engine} store was opened before os.fork(), and the parent process holds its database; "
+                f"open the store in the child instead, since {self.engine} allows one process at a time",
+                code="store_locked",
+            )
+        super()._require_open()
+
+    def _load_extensions(self, kuzu: Any, db: Any) -> None:
+        """Load the extensions the store's queries need into a newly opened database; Kuzu builds its JSON functions in.
+
+        @param kuzu (Any): the loaded package.
+        @param db (Any): the database.
+        @return (None): nothing.
+        """
+
+    def _hold(self, path: str) -> Any:
+        """Start guarding a database about to open against writes from other processes; Kuzu's file lock does that.
+
+        @param path (str): the database path, or "" or ":memory:" in memory.
+        @return (Any): an object whose lock() returns one with check() and close() once it opened read-only, or None.
+        """
+        return None
 
     async def _in_thread(self, fn: Any, conn: Any, token: Future[None], state: dict[str, bool]) -> Any:
         """Run a Kuzu call in a worker thread, holding the path lock until the thread leaves the native call.
@@ -528,8 +677,24 @@ class KuzuStore(AutoCommitStore):
         """
         self._leases -= 1
 
-    async def _execute(self, query: str, params: Mapping[str, Any] | None = None, *, raw: bool = False) -> CypherResult:
-        """Execute one statement on the shared connection and normalize its result."""
+    async def _execute(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        raw: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Execute one statement on the shared connection and normalize its result, within any timeout and row cap.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, Any] | None): its parameters.
+        @param raw (bool): the statement is a caller's raw Cypher.
+        @param timeout (float | None): seconds the statement may run, set on the connection for it alone.
+        @param max_rows (int | None): most rows it may return, checked before any row is read.
+        @return (CypherResult): the rows.
+        """
 
         def _exec(conn: Any) -> tuple[list[str], list[dict]]:
             if raw:
@@ -541,9 +706,21 @@ class KuzuStore(AutoCommitStore):
             else:
                 target = query
             try:
-                qr = conn.execute(target, parameters=dict(params or {}))
+                if timeout is not None:
+                    conn.set_query_timeout(timeout_ms(timeout))
+                try:
+                    qr = conn.execute(target, parameters=dict(params or {}))
+                except RuntimeError as exc:
+                    if timeout is not None and str(exc) == "Interrupted.":
+                        raise cypher_timeout_error(timeout) from exc
+                    raise
+                finally:
+                    if timeout is not None:
+                        conn.set_query_timeout(0)
                 if isinstance(qr, list):
-                    raise StoreError(_MULTI_STATEMENT)
+                    raise StoreError(_MULTI_STATEMENT.format(self.engine))
+                if max_rows is not None and qr.get_num_tuples() > max_rows:
+                    raise cypher_rows_error(max_rows)
                 columns = qr.get_column_names()
                 rows = []
                 while qr.has_next():
@@ -584,12 +761,19 @@ class KuzuStore(AutoCommitStore):
                 self._leases += 1
             self._raw = self._raw or raw
             conn = self._conn
-            columns, rows = await self._in_thread(lambda: _exec(conn), conn, token, state)
+            hold = _HOLDS.get(self._cache_key)
+            if hold is not None:
+                hold.check()
+            try:
+                columns, rows = await self._in_thread(lambda: _exec(conn), conn, token, state)
+            finally:
+                if hold is not None:
+                    hold.check()
             return CypherResult(columns=columns, rows=rows)
         except SelfGraphError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise _kuzu_error(exc, "Kuzu query failed") from exc
+            raise _kuzu_error(exc, f"{self.engine} query failed", self._path, self._read_only, self.engine) from exc
         finally:
             if not state["deferred"]:
                 token.set_result(None)
@@ -648,20 +832,38 @@ class KuzuStore(AutoCommitStore):
         time.sleep(_CLOCK_TICK)
         return conn.execute(_NOW).get_next() == first
 
-    async def run_cypher(self, query: str, params: Mapping[str, JsonValue] | None = None) -> CypherResult:
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw statement, stopping it at the Kuzu query timeout and checking the row cap before reading rows.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, JsonValue] | None): its parameters.
+        @param timeout (float | None): seconds it may run, or None for no limit.
+        @param max_rows (int | None): most rows it may return, or None for no cap.
+        @return (CypherResult): the rows.
+        """
         if _non_empty_statements(query) > 1:
-            raise StoreError(_MULTI_STATEMENT)
-        _require_typed_params(params)
-        return await self._run(query, params, raw=True)
+            raise StoreError(_MULTI_STATEMENT.format(self.engine))
+        _require_typed_params(params, self.engine)
+        await self._flush_writes()
+        return await self._execute(query, params, raw=True, timeout=timeout, max_rows=max_rows)
 
     async def initialize(self) -> None:
         """Create the node, relationship, and entity key tables if they do not exist, and index entities stored
-        before the key table; a read-only store writes nothing, so it does neither.
+        before the key table; a read-only store writes nothing, so it only checks whether its edge keys are there.
         """
         if self._read_only:
+            self._edge_keys = await self._edge_keys_done()
             return
         for stmt in _SCHEMA:
             await self._run(stmt)
+        await self._backfill_edge_keys()
         if count_of((await self._run("MATCH (k:K) RETURN count(*) AS n")).rows):
             return
         after = ""
@@ -676,6 +878,25 @@ class KuzuStore(AutoCommitStore):
             after = page.rows[-1]["pk"]
             for ns in sorted({r["ns"] for r in page.rows}):
                 await self._merge_keys(ns, _readable(r for r in page.rows if r["ns"] == ns))
+
+    async def _edge_keys_done(self) -> bool:
+        """Tell whether the edge key table exists and holds the marker that every stored edge has its key.
+
+        @return (bool): True when edge keys can be trusted.
+        """
+        if "E" not in {r["name"] for r in (await self._run("CALL show_tables() RETURN name")).rows}:
+            return False
+        return bool((await self._run("MATCH (e:E {pk:$pk}) RETURN e.pk AS pk", {"pk": _EDGE_KEYS_DONE})).rows)
+
+    async def _backfill_edge_keys(self) -> None:
+        """Write the missing edge keys of edges stored before the key table once, then a marker so later opens skip it.
+
+        @return (None): nothing.
+        """
+        if await self._edge_keys_done():
+            return
+        await self._run(_BACKFILL_EDGE_KEYS, {"sep": "\x00"})
+        await self._run("MERGE (e:E {pk:$pk}) SET e.src = $pk", {"pk": _EDGE_KEYS_DONE})
 
     async def _merge_keys(self, ns: str, rows: list[tuple[str, dict]]) -> None:
         """Write the key rows of some entities, one per entity and match key, so a rewrite merges in place.
@@ -709,7 +930,7 @@ class KuzuStore(AutoCommitStore):
         deleted on the way, so the index never grows stale.
 
         @param ns (str): namespace.
-        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @param keys (Iterable[str]): the match keys, as resolution.lookup_keys derives them.
         @return (list[dict]): the matching entities' properties.
         """
         hits: list[tuple[str, str, str]] = []
@@ -782,15 +1003,12 @@ class KuzuStore(AutoCommitStore):
         """
         found: set[str] = set()
         for batch in _batches(list(dict.fromkeys(ids)), _SEEK_BATCH):
-            params = {"label": label}
-            for i, id in enumerate(batch):
-                params[f"pk{i}"] = _pk(ns, id)
-                params[f"id{i}"] = id
-            query = " UNION ALL ".join(
-                f"MATCH (n:N {{pk:$pk{i}}}) WHERE n.label = $label RETURN $id{i} AS id" for i in range(len(batch))
+            res = await self._run(
+                "MATCH (n:N) WHERE n.pk IN $pks AND n.label = $label RETURN n.pk AS pk",
+                {"pks": [_pk(ns, id) for id in batch], "label": label},
             )
-            res = await self._run(query, params)
-            found.update(row["id"] for row in res.rows)
+            hits = {row["pk"] for row in res.rows}
+            found.update(id for id in batch if _pk(ns, id) in hits)
         return found
 
     async def upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None:
@@ -868,6 +1086,7 @@ class KuzuStore(AutoCommitStore):
                 "f": _pk(ns, from_id),
                 "t": _pk(ns, to_id),
                 "sid": props.get("id"),
+                "k": None if props.get("id") is None else _pk(ns, props["id"]),
                 "et": type,
                 "isc": props.get("is_current"),
                 "rev": props.get("revision"),
@@ -877,49 +1096,11 @@ class KuzuStore(AutoCommitStore):
         ]
         keyed = (((r["sid"] is None, r["rev"] is None, r["isc"] is None), r) for r in edge_rows)
         for (no_sid, no_rev, _), batch in write_batches(keyed):
-            write = _CREATE_EDGES if no_sid or no_rev else _MERGE_EDGES
+            write = (_CREATE_EDGES if no_sid or no_rev else _MERGE_EDGES) + ("" if no_sid else _MERGE_EDGE_KEY)
             await self._run(_EDGE_ROWS + write, {"rows": batch, "ns": ns, "fl": from_label, "tl": to_label})
 
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
         return None
-
-    async def _seek_rows(
-        self,
-        pattern: str,
-        keys: list[str],
-        where: list[str],
-        projection: str,
-        order: list[str],
-        params: dict,
-        skip: int,
-        limit: int,
-    ) -> list[dict]:
-        """Merge bounded primary-key seeks before applying global ordering and pagination."""
-        rows = []
-        keys = list(dict.fromkeys(keys))
-        single = len(keys) == 1
-        anchor = re.search(r"\((\w+):N \{pk:\$seek\}", pattern)[1]
-        where = [clause for clause in where if not clause.startswith(f"{anchor}.pk IN $")]
-        columns = [f"sort{i}" for i in range(len(order))]
-        if not single:
-            projection += ", " + ", ".join(f"{value} AS {column}" for value, column in zip(order, columns, strict=True))
-        for batch in _batches(keys, 32):
-            values = dict(params)
-            parts = []
-            for i, key in enumerate(batch):
-                values[f"seek{i}"] = key
-                parts.append(
-                    f"{pattern.replace('$seek', f'$seek{i}')} WHERE {' AND '.join(where)} RETURN {projection} "
-                    f"ORDER BY {', '.join(order if single else columns)} "
-                    f"SKIP {int(skip) if single else 0} LIMIT {int(limit) if single else int(skip + limit)}"
-                )
-            query = " UNION ALL ".join(parts)
-            used = set(re.findall(r"\$(\w+)", query))
-            rows.extend((await self._run(query, {key: value for key, value in values.items() if key in used})).rows)
-        if single:
-            return rows
-        rows.sort(key=lambda row: tuple((row[column] is None, row[column]) for column in columns))
-        return rows[skip : skip + limit]
 
     async def match_nodes(
         self,
@@ -943,20 +1124,11 @@ class KuzuStore(AutoCommitStore):
         ob = "n.id" if order_by == "id" else f"json_extract(n.doc, '{require_identifier(order_by, 'order_by')}')"
         match = "MATCH (n:N)"
         ids = (any_of or {}).get("id")
-        if order_by == "id" and ids and len(ids) <= 32 and len(any_of) == 1:
-            rows = await self._seek_rows(
-                "MATCH (n:N {pk:$seek})",
-                [_pk(ns, id) for id in ids],
-                where,
-                "n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns",
-                ["n.id"],
-                params,
-                skip,
-                limit,
-            )
-            return docs(rows)
         if isinstance((equals or {}).get("id"), str):
             params["seek"] = _pk(ns, equals["id"])
+            match = "MATCH (n:N {pk:$seek})"
+        elif ids and len(set(ids)) == 1:
+            params["seek"] = _pk(ns, ids[0])
             match = "MATCH (n:N {pk:$seek})"
         res = await self._run(
             f"{match} WHERE {' AND '.join(where)} "
@@ -965,6 +1137,76 @@ class KuzuStore(AutoCommitStore):
             params,
         )
         return docs(res.rows)
+
+    async def iter_nodes(self, ns: str, label: str, *, page: int = _PAGE) -> AsyncIterator[list[dict]]:
+        """Yield every node of one label in id order, read by one query instead of one query per page.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param page (int): the most rows per page.
+        @return (AsyncIterator[list[dict]]): each non-empty page of node properties.
+        """
+        res = await self._run(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label "
+            "RETURN n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns ORDER BY n.id",
+            {"ns": ns, "label": label},
+        )
+        for rows in _batches(docs(res.rows), page):
+            yield rows
+
+    async def iter_edges(
+        self, ns: str, *, from_label: str, to_label: str | None = None, current_only: bool = False, page: int = _PAGE
+    ) -> AsyncIterator[list[dict]]:
+        """Yield every edge between two labels in id order, read by one query instead of one query per page.
+
+        @param ns (str): namespace.
+        @param from_label (str): source node label.
+        @param to_label (str | None): destination node label, or None for any.
+        @param current_only (bool): read only current versions.
+        @param page (int): the most rows per page.
+        @return (AsyncIterator[list[dict]]): each non-empty page of edge rows, ordered as match_edges orders them.
+        """
+        where = ["r.ns = $ns", "a.label = $fl"]
+        params: dict[str, Any] = {"ns": ns, "fl": from_label}
+        if to_label is not None:
+            where.append("b.label = $tl")
+            params["tl"] = to_label
+        if current_only:
+            where.append("r.is_current = true")
+        res = await self._run(
+            f"MATCH (a:N)-[r:R]->(b:N) WHERE {' AND '.join(where)} "
+            "RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et "
+            "ORDER BY r.sid, r.revision, a.id, b.id, r.etype",
+            params,
+        )
+        for rows in _batches([edge_row(r) for r in res.rows], page):
+            yield rows
+
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
+        res = await self._run(
+            "MATCH (n:N) WHERE n.ns = $ns AND n.label = $label RETURN count(*) AS n", {"ns": ns, "label": label}
+        )
+        return count_of(res.rows)
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
+        res = await self._run(
+            "MATCH (a:N)-[r:R]->(b:N) WHERE r.ns = $ns "
+            "RETURN a.label AS fl, b.label AS tl, "
+            "coalesce(r.is_current, false) AS active, count(*) AS n",
+            {"ns": ns},
+        )
+        return {(r["fl"], r["tl"], r["active"] is True): r["n"] for r in res.rows}
 
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         """Count the nodes of a label in each namespace.
@@ -993,9 +1235,42 @@ class KuzuStore(AutoCommitStore):
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self.delete_nodes(ns, label, [id])
 
+    async def _detach_delete(self, ns: str, pks: list[str]) -> None:
+        """Detach-delete nodes by primary key, then the edge keys of the edges they touched.
+
+        @param ns (str): namespace.
+        @param pks (list[str]): the node primary keys.
+        @return (None): nothing.
+        """
+        edges = await self._run(
+            "MATCH (n:N)-[r:R]-(:N) WHERE n.pk IN $pks AND r.sid IS NOT NULL RETURN DISTINCT r.sid AS sid", {"pks": pks}
+        )
+        await self._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", {"pks": pks})
+        await self._drop_edge_keys(ns, {r["sid"] for r in edges.rows})
+
+    async def _drop_edge_keys(self, ns: str, sids: set[str]) -> None:
+        """Delete the edge keys of deleted edges, keeping each one whose source still has an edge with its id.
+
+        @param ns (str): namespace.
+        @param sids (set[str]): the deleted edge ids.
+        @return (None): nothing.
+        """
+        if not sids:
+            return
+        rows = [{"pk": _pk(ns, sid), "sid": sid} for sid in sorted(sids)]
+        live = await self._run(
+            "UNWIND $rows AS row MATCH (e:E {pk: row.pk}) WITH row, e.src AS src MATCH (a:N {pk: src})-[r:R]->(:N) "
+            "WHERE r.ns = $ns AND r.sid = row.sid RETURN DISTINCT row.pk AS pk",
+            {"rows": rows, "ns": ns},
+        )
+        kept = {r["pk"] for r in live.rows}
+        doomed = [row["pk"] for row in rows if row["pk"] not in kept]
+        if doomed:
+            await self._run("MATCH (e:E) WHERE e.pk IN $pks DELETE e", {"pks": doomed})
+
     async def delete_nodes(self, ns: str, label: str, ids: list[str]) -> None:
         if ids:
-            await self._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", {"pks": [_pk(ns, i) for i in ids]})
+            await self._detach_delete(ns, [_pk(ns, i) for i in ids])
             if label == L_ENTITY:
                 await self._drop_keys(ns, ids)
 
@@ -1006,7 +1281,7 @@ class KuzuStore(AutoCommitStore):
         res = await self._run(f"MATCH (n:N) WHERE {' AND '.join(where)} RETURN n.pk AS pk, n.id AS id", params)
         pks = [r["pk"] for r in res.rows]
         if pks:
-            await self._run("MATCH (n:N) WHERE n.pk IN $pks DETACH DELETE n", {"pks": pks})
+            await self._detach_delete(ns, pks)
             if label == L_ENTITY:
                 await self._drop_keys(ns, [r["id"] for r in res.rows])
         return len(pks)
@@ -1019,19 +1294,41 @@ class KuzuStore(AutoCommitStore):
         await self.create_edges(ns, from_label, to_label, [(type, from_id, to_id, props)])
         return True
 
+    async def _by_sid(self, ns: str, id: str) -> dict | None:
+        """Read an edge id's source node from the edge key table, or by a scan on a read-only file stored before it.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @return (dict | None): the parameters of a _BY_SID statement, or None when no edge has that id.
+        """
+        if self._edge_keys:
+            res = await self._run("MATCH (e:E {pk:$pk}) RETURN e.src AS src", {"pk": _pk(ns, id)})
+        else:
+            res = await self._run(
+                "MATCH (a:N)-[r:R]->(:N) WHERE r.ns = $ns AND r.sid = $sid RETURN a.pk AS src LIMIT 1",
+                {"ns": ns, "sid": id},
+            )
+        return {"ns": ns, "sid": id, "src": res.rows[0]["src"]} if res.rows else None
+
     async def get_current_edge(self, ns: str, id: str) -> dict | None:
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return None
         res = await self._run(
             f"{_BY_SID} AND r.is_current = true "
             f"RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et",
-            {"ns": ns, "sid": id},
+            params,
         )
         return edge_row(res.rows[0]) if res.rows else None
 
     async def list_edge_versions(self, ns: str, id: str) -> list[dict]:
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return []
         res = await self._run(
             f"{_BY_SID} RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, "
             "a.id AS fa, b.id AS tb, r.etype AS et, r.revision AS rev ORDER BY rev",
-            {"ns": ns, "sid": id},
+            params,
         )
         return [edge_row(r) for r in res.rows]
 
@@ -1068,10 +1365,11 @@ class KuzuStore(AutoCommitStore):
     async def update_current_edge(self, ns: str, id: str, props: dict) -> None:
         require_keys(props)
         merged = await merged_current_edge(self, ns, id, props)
-        if merged is None:
+        params = await self._by_sid(ns, id)
+        if merged is None or params is None:
             return
         assignments = ["r.doc = $doc"]
-        params: dict[str, Any] = {"ns": ns, "sid": id, "doc": _jv(merged)}
+        params["doc"] = _jv(merged)
         for field in ("is_current", "revision"):
             if field in props:
                 assignments.append(f"r.{field} = ${field}")
@@ -1079,13 +1377,31 @@ class KuzuStore(AutoCommitStore):
         await self._run(f"{_BY_SID} AND r.is_current = true SET {', '.join(assignments)}", params)
 
     async def count_edges(self, ns: str, id: str) -> int:
-        res = await self._run(f"{_BY_SID} RETURN count(*) AS n", {"ns": ns, "sid": id})
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return 0
+        res = await self._run(f"{_BY_SID} RETURN count(*) AS n", params)
         return count_of(res.rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
-        n = await self.count_edges(ns, id)
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions, which keeps its key.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
+        params = await self._by_sid(ns, id)
+        if params is None:
+            return 0
+        match = _BY_SID if revisions is None else f"{_BY_SID} AND r.revision IN $revs"
+        if revisions is not None:
+            params["revs"] = [int(r) for r in revisions]
+        n = count_of((await self._run(f"{match} RETURN count(*) AS n", params)).rows)
         if n:
-            await self._run(f"{_BY_SID} DELETE r", {"ns": ns, "sid": id})
+            await self._run(f"{match} DELETE r", params)
+        if revisions is None:
+            await self._run("MATCH (e:E {pk:$pk}) DELETE e", {"pk": _pk(ns, id)})
         return n
 
     async def match_edges(
@@ -1143,25 +1459,12 @@ class KuzuStore(AutoCommitStore):
             match = "MATCH (a:N {pk:$fpk})-[r:R]->(b:N)"
         elif to_id is not None:
             match = "MATCH (a:N)-[r:R]->(b:N {pk:$tpk})"
-        elif (
-            (from_in or to_in)
-            and len(from_in or to_in) <= 32
-            and (from_in is None or to_in is None)
-            and order_by in ("id", "revision")
-        ):
-            outgoing = bool(from_in)
-            pattern = "MATCH (a:N {pk:$seek})-[r:R]->(b:N)" if outgoing else "MATCH (a:N)-[r:R]->(b:N {pk:$seek})"
-            rows = await self._seek_rows(
-                pattern,
-                params["fpks" if outgoing else "tpks"],
-                where,
-                "r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et",
-                [*(["r.sid", "r.revision"] if order_by == "id" else ["r.revision"]), "a.id", "b.id", "r.etype"],
-                params,
-                skip,
-                limit,
-            )
-            return [edge_row(r) for r in rows]
+        elif from_in and to_in is None and len(set(from_in)) == 1:
+            params["seek"] = params["fpks"][0]
+            match = "MATCH (a:N {pk:$seek})-[r:R]->(b:N)"
+        elif to_in and from_in is None and len(set(to_in)) == 1:
+            params["seek"] = params["tpks"][0]
+            match = "MATCH (a:N)-[r:R]->(b:N {pk:$seek})"
         res = await self._run(
             f"{match} WHERE {' AND '.join(where)} "
             f"RETURN r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, a.id AS fa, b.id AS tb, r.etype AS et "
@@ -1192,8 +1495,42 @@ class KuzuStore(AutoCommitStore):
         return docs(res.rows)
 
     async def delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None:
+        params = {"pk": _pk(ns, id), "ns": ns, "et": type}
+        sids: set[str] = set()
         for pattern in _BOTH_WAYS:
-            await self._run(
-                f"MATCH {pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r",
-                {"pk": _pk(ns, id), "ns": ns, "et": type},
+            res = await self._run(
+                f"MATCH {pattern} WHERE r.ns = $ns AND r.etype = $et AND r.sid IS NOT NULL "
+                "RETURN DISTINCT r.sid AS sid",
+                params,
             )
+            sids |= {r["sid"] for r in res.rows}
+            await self._run(f"MATCH {pattern} WHERE r.ns = $ns AND r.etype = $et DELETE r", params)
+        await self._drop_edge_keys(ns, sids)
+
+
+def _reset_after_fork() -> None:
+    """Retire every store and database a forked child inherited, whose engine threads stayed in the parent.
+
+    Closing or freeing an inherited database waits on those threads forever, so each one is kept alive to the end.
+
+    @return (None): nothing.
+    """
+    global _CACHE_LOCK
+    _CACHE_LOCK = threading.Lock()
+    stores = list(_LIVE)
+    inherited = [*_DATABASES.values(), *(store._conn for store in stores)]
+    for table in (_DATABASES, _DATABASE_OPTIONS, _HOLDS, _LOCKS, _WRITE_LOCKS, _OPEN_STORES, _SCHEMA_GEN):
+        table.clear()
+    for store in stores:
+        store._forked = store._closed = True
+        store._lock, store._write_lock = QueueLock(), QueueLock()
+    try:
+        import ctypes
+    except ImportError:  # pragma: no cover
+        return
+    for native in inherited:
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(native))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)

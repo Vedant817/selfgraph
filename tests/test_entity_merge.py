@@ -115,6 +115,132 @@ def test_merge_follows_schema_type_compatibility():
     assert run(g.entities.merge("org:acme", ACME_INC)).merges[0].survivor_id == "org:acme"
 
 
+def test_unmerge_retires_a_survivor_relation_the_merge_reasserted():
+    schema = {
+        "entities": [{"name": "Person"}, {"name": "Company"}],
+        "relations": [
+            {"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}
+        ],
+    }
+    g = fresh_graph("merge", schema=schema, contradiction="supersede")
+    run(g.insert.facts({"entities": FACTS["entities"][:3]}))
+    run(g.relations.create(ADA, "WORKS_AT", ACME, event_time="2020-01-01", properties={"title": "engineer"}))
+    run(g.relations.create(ADA, "WORKS_AT", ACME_INC, event_time="2023-01-01", properties={"title": "CTO"}))
+    before = _state(g)
+    run(g.entities.merge(ACME, ACME_INC))
+    assert [(r.to_entity, r.properties) for r in run(g.relations.list()).items] == [(ACME, {"title": "CTO"})]
+    run(g.entities.unmerge(run(g.entities.merges(ACME)).items[0].id))
+    assert [(r.to_entity, r.properties) for r in run(g.relations.list()).items] == [(ACME_INC, {"title": "CTO"})]
+    assert _state(g) == before
+
+
+class _Judge:
+    async def generate(self, *, system, user, output):
+        return output(retired=[1])
+
+
+@pytest.mark.parametrize(("rival", "restated"), [("WORKS_AT", False), ("ADVISES", False), ("WORKS_AT", True)])
+def test_unmerge_restores_a_survivor_relation_the_judge_retired_for_the_merge(rival, restated):
+    capped = {"type": "ADVISES", "from": {"types": ["Person"], "max_count": 1}}
+    rivals = [{"type": "WORKS_AT"}, *([capped] if rival == "ADVISES" else [])]
+    schema = {"entities": [{"name": "Person"}, {"name": "Company"}], "relations": rivals}
+    g = fresh_graph("merge", schema=schema, contradiction="llm", llm=_Judge(), extraction="regex")
+    ann, kept = "person:ann-smith", relation_id("person:ann-smith", rival, GLOBEX)
+    people = [{"type": "Person", "name": "Ann Smith", "aliases": ["Annie"]}, FACTS["entities"][0], FACTS["entities"][3]]
+    old = {"from_entity": ann, "type": rival, "to_entity": GLOBEX, "event_time": "2020-01-01"}
+    own = [{**old, "type": "WORKS_AT", "to_entity": ACME}] if restated else []
+    run(g.insert.facts({"entities": people, "relations": [old, *own]}, source_id="a"))
+    new = {"from_entity": "person:annie", "type": "WORKS_AT", "to_entity": ACME, "event_time": "2022-01-01"}
+    if rival == "ADVISES":
+        new["to_entity"] = GLOBEX
+    res = run(g.insert.facts({"entities": [{"type": "Person", "name": "Annie"}], "relations": [new]}, source_id="b"))
+    assert [w.code for w in res.warnings] == ["entity_merged", "relation_superseded"]
+    assert not run(g.relations.versions(kept))[0].is_current
+    run(g.entities.unmerge(res.merges[0].id))
+    [back] = run(g.relations.versions(kept))
+    assert (back.revision, back.is_current, back.invalidated_by, back.invalidated_at) == (1, True, None, None)
+    assert {r.from_entity for r in run(g.relations.list()).items} == {ann, "person:annie"}
+    if restated:
+        assert [v.revision for v in run(g.relations.versions(relation_id(ann, "WORKS_AT", ACME)))] == [1]
+
+
+def test_merge_keeps_the_survivors_own_preference_and_decision_and_unmerge_restores_both():
+    g = fresh_graph("merge", resolver="exact")
+    pref = {"key": "partner", "value_entity": GLOBEX, "properties": {"tier": "gold"}}
+    dec = {"title": "pick a supplier", "steps": []}
+    facts = {
+        "entities": FACTS["entities"],
+        "preferences": [
+            {**pref, "subject_entity": ACME, "strength": 0.9},
+            {**pref, "subject_entity": ACME_INC, "strength": 0.1, "properties": {"tier": "bronze", "since": 2020}},
+        ],
+        "decisions": [
+            {**dec, "actor_entity": ACME, "outcome_entity": GLOBEX, "status": "active"},
+            {
+                **dec,
+                "actor_entity": ACME_INC,
+                "outcome_entity": ADA,
+                "alternative_entities": [GLOBEX],
+                "status": "reversed",
+                "summary": "dropped",
+            },
+        ],
+    }
+    run(g.insert.facts(facts))
+    before = _state(g)
+    run(g.entities.merge(ACME, ACME_INC))
+    [p] = run(g.preferences.list()).items
+    assert (p.subject_entity, p.strength, p.properties, p.revision) == (ACME, 0.9, {"tier": "gold"}, 1)
+    [d] = run(g.decisions.list()).items
+    assert (d.actor_entity, d.outcome_entity, d.status, d.summary) == (ACME, GLOBEX, "active", None)
+    run(g.entities.unmerge(run(g.entities.merges(ACME)).items[0].id))
+    assert _state(g)[2:] == before[2:]
+    prefs = {(p.subject_entity, p.strength, p.revision): p.properties for p in run(g.preferences.list()).items}
+    assert prefs == {(ACME, 0.9, 1): {"tier": "gold"}, (ACME_INC, 0.1, 1): {"tier": "bronze", "since": 2020}}
+    decisions = {
+        (d.actor_entity, d.outcome_entity, tuple(d.alternative_entities), d.status, d.summary)
+        for d in run(g.decisions.list()).items
+    }
+    assert decisions == {(ACME, GLOBEX, (), "active", None), (ACME_INC, ADA, (GLOBEX,), "reversed", "dropped")}
+
+
+def test_unmerge_keeps_the_values_of_an_entity_created_since_under_the_absorbed_id():
+    g = _graph()
+    merge = run(g.entities.merge(ACME, ACME_INC)).merges[0]
+    run(g.entities.create("Acme Widgets", "Company", external_ids={"ticker": "AW"}, properties={"hq": "LA"}))
+    run(g.entities.unmerge(merge.id))
+    ent = run(g.entities.get(ACME_INC))
+    assert (ent.external_ids, ent.properties) == ({"ticker": "AW"}, {"hq": "LA", "size": 5})
+
+
+def _undo_chain(g, pairs):
+    start = _state(g)
+    ids = [run(g.entities.merge(survivor, absorbed)).merges[0].id for survivor, absorbed in pairs]
+    merged = _state(g)
+    for mid in ids[:-1]:
+        with pytest.raises(ValidationError) as exc:
+            run(g.entities.unmerge(mid))
+        assert (exc.value.code, exc.value.field) == ("merge_order", "merge_id")
+        assert str(exc.value).endswith(f"moved what it wrote; unmerge {ids[-1]!r} first")
+        assert _state(g) == merged
+    for mid in reversed(ids):
+        run(g.entities.unmerge(mid))
+    assert _state(g) == start
+
+
+@pytest.mark.parametrize("second", [("person:ada-l", ADA), (GLOBEX, ACME)], ids=["other-endpoint", "survivor"])
+def test_chained_merges_unmerge_newest_first_and_refuse_oldest_first(second):
+    g = _graph()
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ada L"}]}, source_id="s3"))
+    _undo_chain(g, [(ACME, ACME_INC), second])
+
+
+def test_a_chain_of_three_merges_unmerges_newest_first():
+    g = _graph()
+    run(g.insert.facts({"entities": [{"type": "Company", "name": "Initech"}]}, source_id="s3"))
+    _undo_chain(g, [(ACME, ACME_INC), (GLOBEX, ACME), ("company:initech", GLOBEX)])
+
+
 def test_cli_and_mcp_merge_entities(capsys):
     g = _graph()
     out = cli(g, ["entity", "merge", ACME, ACME_INC], capsys)

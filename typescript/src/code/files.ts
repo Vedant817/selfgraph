@@ -1,7 +1,19 @@
-import { constants, type Stats } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { basename, join, sep } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  type Stats,
+  statSync,
+} from "node:fs";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { maskUri, ValidationError } from "../errors.js";
+import { normalizeSourceText } from "../ids.js";
 import { comparePy, isPlainObject, pyRepr } from "../internal/py.js";
 import { CODE_LIMITS, type CodeLimits, type CodeNotice, type CodeSkip } from "../models.js";
 import { checkOptions, requireInt, typeName } from "../validate.js";
@@ -29,9 +41,12 @@ export const SKIPPED_NAMES: ReadonlySet<string> = new Set([
   ".turbo",
   "__pycache__",
 ]);
-export const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
+const IGNORE_FILES = [".gitignore", ".selfgraphignore"] as const;
+export const SKIPPED_RULES = parseRules([...SKIPPED_NAMES].join("\n"), "");
+const NESTED_CONFIGS: Record<string, string> = { "go.mod": "go", "Cargo.toml": "rust" };
 const GENERATED = /(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$/i;
 const IGNORE_FILE_BYTES = 65_536;
+const GIT_CONFIG_BYTES = 4 << 20;
 const LIMIT_KEYS = Object.keys(CODE_LIMITS);
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const LENIENT = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -116,25 +131,158 @@ export function limitsOf(value: unknown): CodeLimits {
  *
  * @param path (string): the file path.
  * @param limit (number): the most bytes to read.
- * @return (Promise<Uint8Array | null>): the content, or null when the file holds more than limit bytes.
+ * @return (Uint8Array | null): the content, or null when the file holds more than limit bytes.
  */
-async function readBounded(path: string, limit: number): Promise<Uint8Array | null> {
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+function readBounded(path: string, limit: number): Uint8Array | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const info = await handle.stat();
+    const info = fstatSync(fd);
     if (!info.isFile()) throw new Error("not a regular file");
     if (info.size > limit) return null;
     const buffer = Buffer.alloc(limit + 1);
     let size = 0;
     while (size <= limit) {
-      const { bytesRead } = await handle.read(buffer, size, limit + 1 - size, size);
+      const bytesRead = readSync(fd, buffer, size, limit + 1 - size, null);
       if (!bytesRead) break;
       size += bytesRead;
     }
     return size > limit ? null : buffer.subarray(0, size);
   } finally {
-    await handle.close();
+    closeSync(fd);
   }
+}
+
+/**
+ * Read the .gitignore and .selfgraphignore files a directory holds into rules, naming each one that cannot be read.
+ *
+ * @param directory (string): the directory path.
+ * @param rel (string): the directory's path relative to the root, "" for the root.
+ * @param names (Iterable<string>): the names in the directory.
+ * @return ([Rule[], string[]]): the rules in file order, and the ignore files that could not be read.
+ */
+export function ignoreRules(directory: string, rel: string, names: Iterable<string>): [Rule[], string[]] {
+  const present = new Set(names);
+  const rules: Rule[] = [];
+  const failed: string[] = [];
+  for (const name of IGNORE_FILES) {
+    if (!present.has(name)) continue;
+    try {
+      const data = readBounded(join(directory, name), IGNORE_FILE_BYTES);
+      if (data === null) throw new Error("too large");
+      rules.push(...parseRules(LENIENT.decode(data), rel));
+    } catch {
+      failed.push(name);
+    }
+  }
+  return [rules, failed];
+}
+
+/**
+ * Tell whether a path exists, without following a link.
+ *
+ * @param path (string): the path.
+ * @return (boolean): true when an entry, even a dangling link, is there.
+ */
+function lexists(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
+/**
+ * Read a file git reads, following a link, or null when it or its link target does not exist.
+ *
+ * @param path (string): the file path.
+ * @param limit (number): the most bytes to read, 64 KiB unless given.
+ * @return (string | null): the text; throws when it exists but cannot be read or is over the limit.
+ */
+function gitFile(path: string, limit: number = IGNORE_FILE_BYTES): string | null {
+  let data: Uint8Array | null;
+  try {
+    data = readBounded(realpathSync(path), limit);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw err;
+  }
+  if (data === null) throw new Error("too large");
+  return LENIENT.decode(data);
+}
+
+/**
+ * Read a repository's global excludes file (core.excludesFile, else git's default) and info/exclude into rules.
+ *
+ * @param root (string): the repository root.
+ * @return (Rule[]): the rules, the global ones first; throws when a file git reads cannot be read.
+ */
+function gitRules(root: string): Rule[] {
+  let gitdir = join(root, ".git");
+  if (!statSync(gitdir, { throwIfNoEntry: false })?.isDirectory()) {
+    gitdir = resolve(
+      root,
+      (gitFile(gitdir) ?? "")
+        .trim()
+        .replace(/^gitdir:/, "")
+        .trim(),
+    );
+  }
+  const common = resolve(gitdir, (gitFile(join(gitdir, "commondir")) ?? ".").trim());
+  const home = homedir();
+  const xdg = process.env.XDG_CONFIG_HOME || join(home, ".config");
+  let excludes = join(xdg, "git", "ignore");
+  for (const config of [join(xdg, "git", "config"), join(home, ".gitconfig"), join(common, "config")]) {
+    let section = "";
+    for (const raw of (gitFile(config, GIT_CONFIG_BYTES) ?? "").split("\n")) {
+      const line = raw.trim();
+      if (line.startsWith("[")) section = line.slice(1, line.indexOf("]")).trim().toLowerCase();
+      const eq = line.indexOf("=");
+      if (section !== "core" || eq < 0 || line.slice(0, eq).trim().toLowerCase() !== "excludesfile") continue;
+      let value = line.slice(eq + 1).trim();
+      value = value.startsWith('"') ? value.slice(1).split('"')[0]! : value.split(/[#;]/)[0]!.trim();
+      value = value.startsWith("~/") ? join(home, value.slice(2)) : value;
+      excludes = value || excludes;
+    }
+  }
+  return [
+    ...parseRules(gitFile(excludes) ?? "", ""),
+    ...parseRules(gitFile(join(common, "info", "exclude")) ?? "", ""),
+  ];
+}
+
+/**
+ * Read the ignore rules git applies to a folder from above it, up to its repository root and git's own files.
+ *
+ * @param folder (string): the folder.
+ * @return ([string, Rule[], boolean, string[]]): the folder's path relative to the repository root ("" outside a repository or at its root); the global excludes, info/exclude, and ancestor ignore file rules with bases relative to that root; whether the folder or a directory above it is ignored; and the ignore files that could not be read.
+ */
+export function outerRules(folder: string): [string, Rule[], boolean, string[]] {
+  const real = realpathSync(folder);
+  let root = real;
+  while (!lexists(join(root, ".git"))) {
+    if (dirname(root) === root) return ["", [], false, []];
+    root = dirname(root);
+  }
+  const lead = real === root ? "" : relative(root, real).split(sep).join("/");
+  const failed: string[] = [];
+  let rules: Rule[];
+  try {
+    rules = gitRules(root);
+  } catch {
+    rules = [];
+    failed.push("a git exclude or config file");
+  }
+  let rel = "";
+  for (const part of lead ? lead.split("/") : []) {
+    const directory = join(root, rel);
+    const [found, bad] = ignoreRules(
+      directory,
+      rel,
+      IGNORE_FILES.filter((name) => lexists(join(directory, name))),
+    );
+    rules.push(...found);
+    failed.push(...bad.map((name) => (rel ? `${rel}/${name}` : name)));
+    rel = rel ? `${rel}/${part}` : part;
+    if (ignored(rules, rel, true)) return [lead, rules, true, failed];
+  }
+  return [lead, rules, false, failed];
 }
 
 export interface WalkOptions {
@@ -167,17 +315,11 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       notice(prefix + rel, "unreadable_directory", "the directory cannot be read");
       return;
     }
-    const local = [...rules];
-    for (const name of IGNORE_FILES) {
-      if (!names.includes(name)) continue;
-      try {
-        const data = await readBounded(join(directory, name), IGNORE_FILE_BYTES);
-        if (data === null) throw new Error("too large");
-        local.splice(local.length - extra.length, extra.length, ...parseRules(LENIENT.decode(data), rel), ...extra);
-      } catch {
-        const path = prefix + (rel ? `${rel}/` : "") + name;
-        notice(path, "unreadable_ignore_file", "the ignore file cannot be read; its rules are not applied");
-      }
+    const [found, failed] = ignoreRules(directory, rel, names);
+    const local = [...rules.slice(0, rules.length - extra.length), ...found, ...extra];
+    for (const name of failed) {
+      const path = prefix + (rel ? `${rel}/` : "") + name;
+      notice(path, "unreadable_ignore_file", "the ignore file cannot be read; its rules are not applied");
     }
     for (const name of names) {
       out.entries++;
@@ -196,7 +338,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
         continue;
       }
       const isDir = info.isDirectory();
-      if (info.isSymbolicLink() || name.startsWith(".") || SKIPPED_NAMES.has(name) || ignored(local, child, isDir)) {
+      if (info.isSymbolicLink() || name.startsWith(".") || ignored(local, child, isDir)) {
         out.ignored++;
         continue;
       }
@@ -206,6 +348,15 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       }
       if (!info.isFile()) continue;
       const sourceId = prefix + child;
+      const reader = Object.hasOwn(NESTED_CONFIGS, name) ? NESTED_CONFIGS[name]! : null;
+      if (rel && reader !== null && (languages === null || languages.includes(reader))) {
+        notice(
+          sourceId,
+          "nested_project_file",
+          `${name} is read only at the top of a root, so imports through it are not resolved; ` +
+            `index ${prefix + rel} as a root of its own`,
+        );
+      }
       const lang = languageFor(name);
       if (lang === null) {
         skip(sourceId, "unsupported", "no language is indexed for this file type");
@@ -215,7 +366,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
         skip(sourceId, "generated", "minified, generated, or declaration file");
         continue;
       }
-      if (languages !== null && !languages.includes(lang.id)) {
+      if (languages !== null && !languages.includes(lang.id) && !languages.includes(lang.tables ?? "")) {
         skip(sourceId, "not_selected", `${lang.name} is not among the selected languages`);
         continue;
       }
@@ -239,7 +390,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       }
       let data: Uint8Array | null;
       try {
-        data = await readBounded(path, limits.file_bytes);
+        data = readBounded(path, limits.file_bytes);
       } catch {
         skip(sourceId, "unreadable", "the file cannot be read");
         continue;
@@ -254,7 +405,7 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       }
       let text: string;
       try {
-        text = UTF8.decode(data);
+        text = normalizeSourceText(UTF8.decode(data));
       } catch {
         skip(sourceId, "not_utf8", "the file is not valid UTF-8 text");
         continue;
@@ -269,7 +420,8 @@ export async function walk(roots: string[], prefixes: string[], options: WalkOpt
       out.files.push({ root: index, path: child, source_id: sourceId, language: lang.id, text });
     }
   };
-  for (let index = 0; index < roots.length; index++) await visit(index, roots[index]!, "", [...extra]);
+  for (let index = 0; index < roots.length; index++)
+    await visit(index, roots[index]!, "", [...SKIPPED_RULES, ...extra]);
   headers(out.files, available);
   return out;
 }

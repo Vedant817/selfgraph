@@ -34,7 +34,11 @@ trace.setGlobalTracerProvider(
 ```
 
 The CLI and the MCP server run the same code, so they emit the same spans once a
-provider is set, for example by `opentelemetry-instrument selfgraph mcp` in Python.
+provider is set, for example by `opentelemetry-instrument selfgraph mcp` in Python,
+or in Node by putting the setup above in `tracing.mjs` and running
+`NODE_OPTIONS=--import=./tracing.mjs selfgraph mcp`. Both flush the spans a batch
+processor still holds before they exit; the Node CLI waits at most two seconds for
+the exporter.
 
 ## Spans
 
@@ -62,7 +66,8 @@ Span names and attribute keys are the same in both SDKs.
 
 A call that fails sets the span status to error with the [error code](errors.md)
 as its description, and sets `selfgraph.error.code` and `error.type` to that code.
-An error without a SelfGraph code is `internal_error`. The error is raised
+An error without a SelfGraph code is `internal_error`, and so is a call that is
+cancelled or times out, such as under `asyncio.wait_for`. The error is raised
 unchanged.
 
 ## What is never recorded

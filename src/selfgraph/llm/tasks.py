@@ -4,18 +4,22 @@ from collections.abc import Mapping
 from typing import TypedDict
 
 from ..errors import ValidationError, needs_llm
+from ..ids import MAX_SAFE_INTEGER
+from ..models import LLMConfig, as_input
 from ..protocols import LLMClient
 from ..tiers import clamp
-from .base import EmbedderArg, LLMArg, resolve_llm
+from .base import EmbedderArg, LLMArg, model_shorthand, resolve_llm, with_max_tokens
 
 __all__ = ["LLMTasks", "LLMTask", "EmbeddingTask"]
 
 PASSES = ("entities", "relations", "preferences", "decisions")
+_EMBEDDING_TASKS = ("seeds", "rerank")
 
 
 class LLMTask(TypedDict, total=False):
     enabled: bool
     model: LLMArg | None
+    max_tokens: int
 
 
 class EmbeddingTask(TypedDict, total=False):
@@ -47,17 +51,43 @@ def check_llm_tasks(tasks: LLMTasks | None) -> LLMTasks:
     for name, task in tasks.items():
         if name not in LLMTasks.__annotations__:
             raise ValidationError("llm_tasks contains an unknown task", code="invalid_setting", field="llm_tasks")
+        embedding = name in _EMBEDDING_TASKS
+        limit = task.get("max_tokens", 1) if isinstance(task, Mapping) else 1
         if (
             not isinstance(task, Mapping)
-            or task.keys() - {"enabled", "model"}
+            or task.keys() - ({"enabled", "model"} if embedding else {"enabled", "model", "max_tokens"})
             or ("enabled" in task and type(task["enabled"]) is not bool)
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_SAFE_INTEGER
         ):
+            fields = (
+                "enabled (boolean) and model"
+                if embedding
+                else "enabled (boolean), model, and max_tokens (positive integer)"
+            )
             raise ValidationError(
-                f"llm_tasks.{name} must be an object with optional enabled (boolean) and model fields",
+                f"llm_tasks.{name} must be an object with optional {fields} fields",
                 code="invalid_setting",
                 field=f"llm_tasks.{name}",
             )
     return tasks
+
+
+def task_client(tasks: LLMTasks, name: str, model: LLMClient | None, fallback: LLMClient | None) -> LLMClient | None:
+    """Apply a task's max_tokens, or the graph's when the task's own model leaves it unset.
+
+    @param tasks (LLMTasks): the task settings.
+    @param name (str): the task.
+    @param model (LLMClient | None): the task's resolved model.
+    @param fallback (LLMClient | None): the graph LLM.
+    @return (LLMClient | None): the model with its output token limit.
+    """
+    if model is None:
+        return None
+    limit = tasks.get(name, {}).get("max_tokens")
+    if limit is None and model is not fallback and getattr(model, "max_tokens", 0) is None:
+        limit = getattr(fallback, "max_tokens", None)
+    return with_max_tokens(model, limit, f"llm_tasks.{name}.max_tokens")
 
 
 def task_tier(name: str, requested: str, enabled: bool | None, cap: str) -> str:
@@ -74,11 +104,44 @@ def task_tier(name: str, requested: str, enabled: bool | None, cap: str) -> str:
     return clamp(name, requested, cap)
 
 
-def extraction_models(tasks: LLMTasks, fallback: LLMClient | None) -> dict[str, LLMClient | None]:
+def _llm_config(llm: LLMArg | None) -> LLMConfig | None:
+    """Read an llm argument as settings.
+
+    @param llm (LLMArg | None): a shorthand, an LLMConfig, a mapping of its fields, or a client.
+    @return (LLMConfig | None): its settings, or None for a client or no LLM.
+    """
+    if isinstance(llm, str):
+        return model_shorthand(llm)
+    if isinstance(llm, LLMConfig):
+        return llm
+    if isinstance(llm, Mapping) and ("provider" in llm or "model" in llm):
+        return as_input(LLMConfig, llm, "llm config")
+    return None
+
+
+def task_llm(model: LLMArg | None, graph: LLMArg | None) -> LLMClient | None:
+    """Resolve a task model, filling its unset api_key and base_url from a graph LLM of the same provider.
+
+    @param model (LLMArg | None): the task model.
+    @param graph (LLMArg | None): the graph llm argument.
+    @return (LLMClient | None): the task client, or None when the task names no model.
+    """
+    own = _llm_config(model)
+    base = _llm_config(graph) if own is not None else None
+    if own is None or base is None or own.provider.lower() != base.provider.lower():
+        return resolve_llm(model)
+    inherited = {key: getattr(base, key) for key in ("api_key", "base_url") if getattr(own, key) is None}
+    return resolve_llm(LLMConfig.model_validate({**dict(own), **inherited}))
+
+
+def extraction_models(
+    tasks: LLMTasks, fallback: LLMClient | None, graph: LLMArg | None = None
+) -> dict[str, LLMClient | None]:
     """Resolve enabled extraction passes.
 
     @param tasks (LLMTasks): the task settings.
     @param fallback (LLMClient | None): the graph LLM.
+    @param graph (LLMArg | None): the graph llm argument whose api_key and base_url task models inherit.
     @return (dict): each pass model, or None for a disabled pass.
     """
     models = {}
@@ -86,16 +149,16 @@ def extraction_models(tasks: LLMTasks, fallback: LLMClient | None) -> dict[str, 
         task = tasks.get(name, {})
         model = None
         if task.get("enabled") is not False:
-            override = resolve_llm(task.get("model"))
-            model = fallback if override is None else override
+            override = task_llm(task.get("model"), graph)
+            model = task_client(tasks, name, fallback if override is None else override, fallback)
             if model is None:
                 raise needs_llm("extraction 'llm'")
         models[name] = model
     return models
 
 
-def resolved_passes(tasks: LLMTasks, fallback: LLMClient | None) -> LLMTasks:
+def resolved_passes(tasks: LLMTasks, fallback: LLMClient | None, graph: LLMArg | None = None) -> LLMTasks:
     return {
         name: {"enabled": model is not None, "model": model}
-        for name, model in extraction_models(tasks, fallback).items()
+        for name, model in extraction_models(tasks, fallback, graph).items()
     }

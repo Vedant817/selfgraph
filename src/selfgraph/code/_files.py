@@ -9,13 +9,24 @@ from typing import Any
 
 from .._ops import _require_int
 from ..errors import ValidationError, mask_uri
-from ..ids import type_name
+from ..ids import normalize_source_text, type_name
 from ..models import CodeLimits, CodeNotice, CodeSkip, check_options
 from ._ignore import Rule, ignored, parse_rules
 from ._languages import DATA, language_for
 from ._model import SourceFile
 
-__all__ = ["MAX_ROOTS", "SKIPPED_NAMES", "IGNORE_FILES", "Walk", "check_roots", "check_limits", "walk"]
+__all__ = [
+    "MAX_ROOTS",
+    "SKIPPED_NAMES",
+    "SKIPPED_RULES",
+    "IGNORE_FILES",
+    "Walk",
+    "check_roots",
+    "check_limits",
+    "ignore_rules",
+    "outer_rules",
+    "walk",
+]
 
 MAX_ROOTS = 8
 SKIPPED_NAMES = frozenset(
@@ -40,8 +51,11 @@ SKIPPED_NAMES = frozenset(
     }
 )
 IGNORE_FILES = (".gitignore", ".selfgraphignore")
+SKIPPED_RULES = parse_rules("\n".join(SKIPPED_NAMES), "")
+_NESTED_CONFIGS = {"go.mod": "go", "Cargo.toml": "rust"}
 _GENERATED = re.compile(r"(?:\.min\.[cm]?js|\.d\.[cm]?ts|\.generated\.[jt]sx?)$", re.IGNORECASE)
 _IGNORE_FILE_BYTES = 65_536
+_GIT_CONFIG_BYTES = 4 << 20
 _LIMIT_KEYS = tuple(CodeLimits.model_fields)
 
 
@@ -136,6 +150,112 @@ def _read(path: str, limit: int) -> bytes | None:
         os.close(fd)
 
 
+def ignore_rules(directory: str, rel: str, names: Collection[str]) -> tuple[list[Rule], list[str]]:
+    """Read the .gitignore and .selfgraphignore files a directory holds into rules, naming each one that cannot be read.
+
+    @param directory (str): the directory path.
+    @param rel (str): the directory's path relative to the root, "" for the root.
+    @param names (Collection[str]): the names in the directory.
+    @return (tuple[list[Rule], list[str]]): the rules in file order, and the ignore files that could not be read.
+    """
+    rules: list[Rule] = []
+    failed: list[str] = []
+    for name in IGNORE_FILES:
+        if name not in names:
+            continue
+        try:
+            data = _read(os.path.join(directory, name), _IGNORE_FILE_BYTES)
+            if data is None:
+                raise OSError("too large")
+            rules += parse_rules(data.decode("utf-8", "replace"), rel)
+        except OSError:
+            failed.append(name)
+    return rules, failed
+
+
+def _git_file(path: str, limit: int = _IGNORE_FILE_BYTES) -> str | None:
+    """Read a file git reads, following a link, or None when it or its link target does not exist.
+
+    @param path (str): the file path.
+    @param limit (int): the most bytes to read, 64 KiB unless given.
+    @return (str | None): the text; raises OSError when it exists but cannot be read or is over the limit.
+    """
+    try:
+        data = _read(os.path.realpath(path), limit)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if data is None:
+        raise OSError("too large")
+    return data.decode("utf-8", "replace")
+
+
+def _git_rules(root: str) -> list[Rule]:
+    """Read a repository's global excludes file (core.excludesFile, else git's default) and info/exclude into rules.
+
+    @param root (str): the repository root.
+    @return (list[Rule]): the rules, the global ones first; raises OSError when a file git reads cannot be read.
+    """
+    gitdir = os.path.join(root, ".git")
+    if not os.path.isdir(gitdir):
+        gitdir = os.path.join(root, (_git_file(gitdir) or "").strip().removeprefix("gitdir:").strip())
+    common = os.path.join(gitdir, (_git_file(os.path.join(gitdir, "commondir")) or ".").strip())
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    excludes = os.path.join(xdg, "git", "ignore")
+    configs = (os.path.join(xdg, "git", "config"), os.path.join(home, ".gitconfig"), os.path.join(common, "config"))
+    for config in configs:
+        section = ""
+        for raw in (_git_file(config, _GIT_CONFIG_BYTES) or "").split("\n"):
+            line = raw.strip()
+            if line.startswith("["):
+                section = line[1 : line.find("]")].strip().lower()
+            key, eq, value = line.partition("=")
+            if section == "core" and eq and key.strip().lower() == "excludesfile":
+                value = value.strip()
+                value = value[1:].partition('"')[0] if value.startswith('"') else re.split("[#;]", value)[0].strip()
+                value = os.path.join(home, value[2:]) if value.startswith("~/") else value
+                excludes = value or excludes
+    return [
+        *parse_rules(_git_file(excludes) or "", ""),
+        *parse_rules(_git_file(os.path.join(common, "info", "exclude")) or "", ""),
+    ]
+
+
+def outer_rules(folder: str) -> tuple[str, list[Rule], bool, list[str]]:
+    """Read the ignore rules git applies to a folder from above it, up to its repository root and git's own files.
+
+    @param folder (str): the folder.
+    @return (tuple[str, list[Rule], bool, list[str]]): the folder's path relative to the repository root ("" outside a
+        repository or at its root); the global excludes, info/exclude, and ancestor ignore file rules with bases
+        relative to that root; whether the folder or a directory above it is ignored; and the ignore files that could
+        not be read.
+    """
+    real = os.path.realpath(folder)
+    root = real
+    while not os.path.lexists(os.path.join(root, ".git")):
+        if os.path.dirname(root) == root:
+            return "", [], False, []
+        root = os.path.dirname(root)
+    lead = os.path.relpath(real, root).replace(os.sep, "/") if real != root else ""
+    failed: list[str] = []
+    try:
+        rules = _git_rules(root)
+    except OSError:
+        rules = []
+        failed.append("a git exclude or config file")
+    rel = ""
+    for part in lead.split("/") if lead else []:
+        directory = os.path.join(root, rel)
+        names = [name for name in IGNORE_FILES if os.path.lexists(os.path.join(directory, name))]
+        found, bad = ignore_rules(directory, rel, names)
+        rules += found
+        failed += [os.path.join(rel, name).replace(os.sep, "/") for name in bad]
+        rel = f"{rel}/{part}" if rel else part
+        if ignored(rules, rel, True):
+            return lead, rules, True, failed
+    return lead, rules, False, failed
+
+
 def _skip(out: Walk, path: str, reason: str, message: str) -> None:
     """Record a file that is not indexed.
 
@@ -186,24 +306,16 @@ def walk(
                 CodeNotice(path=prefix + rel, code="unreadable_directory", message="the directory cannot be read")
             )
             return
-        local = list(rules)
-        for name in IGNORE_FILES:
-            if name not in names:
-                continue
-            path = os.path.join(directory, name)
-            try:
-                data = _read(path, _IGNORE_FILE_BYTES)
-                if data is None:
-                    raise OSError("too large")
-                local[len(local) - len(extra) :] = [*parse_rules(data.decode("utf-8", "replace"), rel), *extra]
-            except OSError:
-                out.notices.append(
-                    CodeNotice(
-                        path=prefix + (rel + "/" if rel else "") + name,
-                        code="unreadable_ignore_file",
-                        message="the ignore file cannot be read; its rules are not applied",
-                    )
+        found, failed = ignore_rules(directory, rel, names)
+        local = [*rules[: len(rules) - len(extra)], *found, *extra]
+        for name in failed:
+            out.notices.append(
+                CodeNotice(
+                    path=prefix + (rel + "/" if rel else "") + name,
+                    code="unreadable_ignore_file",
+                    message="the ignore file cannot be read; its rules are not applied",
                 )
+            )
         for name in names:
             out.entries += 1
             if out.entries > limits.entries:
@@ -218,12 +330,7 @@ def walk(
             except OSError:
                 continue
             is_dir = stat.S_ISDIR(info.st_mode)
-            if (
-                stat.S_ISLNK(info.st_mode)
-                or name.startswith(".")
-                or name in SKIPPED_NAMES
-                or ignored(local, child, is_dir)
-            ):
+            if stat.S_ISLNK(info.st_mode) or name.startswith(".") or ignored(local, child, is_dir):
                 out.ignored += 1
                 continue
             if is_dir:
@@ -232,6 +339,16 @@ def walk(
             if not stat.S_ISREG(info.st_mode):
                 continue
             source_id = prefix + child
+            reader = _NESTED_CONFIGS.get(name)
+            if rel and reader is not None and (languages is None or reader in languages):
+                out.notices.append(
+                    CodeNotice(
+                        path=source_id,
+                        code="nested_project_file",
+                        message=f"{name} is read only at the top of a root, so imports through it are not resolved; "
+                        f"index {prefix + rel} as a root of its own",
+                    )
+                )
             lang = language_for(name)
             if lang is None:
                 _skip(out, source_id, "unsupported", "no language is indexed for this file type")
@@ -239,7 +356,7 @@ def walk(
             if _GENERATED.search(name):
                 _skip(out, source_id, "generated", "minified, generated, or declaration file")
                 continue
-            if languages is not None and lang["id"] not in languages:
+            if languages is not None and lang["id"] not in languages and lang.get("tables") not in languages:
                 _skip(out, source_id, "not_selected", f"{lang['name']} is not among the selected languages")
                 continue
             if lang["grammar"] is None:
@@ -271,7 +388,7 @@ def walk(
                 _skip(out, source_id, "binary", "binary file")
                 continue
             try:
-                text = data.decode("utf-8")
+                text = normalize_source_text(data.decode("utf-8"))
             except UnicodeDecodeError:
                 _skip(out, source_id, "not_utf8", "the file is not valid UTF-8 text")
                 continue
@@ -284,7 +401,7 @@ def walk(
             out.files.append(SourceFile(root=index, path=child, source_id=source_id, language=lang["id"], text=text))
 
     for index, root in enumerate(roots):
-        visit(index, root, "", list(extra))
+        visit(index, root, "", [*SKIPPED_RULES, *extra])
     _headers(out.files, available)
     return out
 

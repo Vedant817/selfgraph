@@ -87,7 +87,7 @@ def test_update_rejects_unknown_options_and_type_changes_but_keeps_a_case_only_t
         ValidationError, match=r"^unknown option 'nmae' for entities.update; did you mean 'name'\? \(valid options: "
     ):
         run(g.entities.update("person:jane-doe", nmae="Jane"))
-    with pytest.raises(ValidationError, match=r"^type is part of the id 'person:jane-doe'; create a new entity"):
+    with pytest.raises(ValidationError, match=r"^type is part of the id 'person:jane-doe'; use entities.retype"):
         run(g.entities.update("person:jane-doe", type="Human"))
     assert run(g.entities.update("person:jane-doe", type="person")).type == "Person"
     assert run(g.entities.update("person:jane-doe", type=" PERSON ")).type == "Person"
@@ -290,7 +290,7 @@ def test_aliases_are_trimmed_and_an_alias_equal_to_the_name_is_dropped():
     e = run(g.entities.create("Jane Doe", "Person", aliases=["jane doe", " JANE DOE ", "JD"]))
     assert e.aliases == ["JD"]
     assert run(g.entities.update(e.id, aliases=["Jane Doe", "Janie"])).aliases == ["JD", "Janie"]
-    assert run(g.entities.update(e.id, name="JD")).aliases == ["Janie"]
+    assert run(g.entities.update(e.id, name="JD")).aliases == ["Janie", "Jane Doe"]
     ent = run(g.entities.create("Ann", "Person", aliases=[" Other", "Other ", "\u0041nnie\u0301 ", "  ", " ann "]))
     assert ent.aliases == ["Other", "Annié"]
     assert run(g.entities.update(ent.id, aliases=[" More "], remove_aliases=[" Other "])).aliases == ["Annié", "More"]
@@ -342,6 +342,52 @@ def test_every_list_rejects_a_cursor_it_did_not_write():
         for bad in ("", "AAAA", "garbage", "MQ", "MQ==\n", "cGVyc29uOmFubg", foreign):
             with pytest.raises(ValidationError, match="^invalid cursor "):
                 run(list_fn(bad))
+
+
+def test_a_cursor_reused_with_other_filters_is_rejected():
+    g = fresh_graph("cur-filters")
+    for i in range(3):
+        create_entities(g, f"Company:Co{i}", f"Person:P{i}")
+    run(g.relations.create("person:p0", "KNOWS", "person:p1"))
+    run(g.relations.create("person:p1", "KNOWS", "person:p2"))
+    people = run(g.entities.list(limit=1, type="Person"))
+    assert people.next_cursor == encode_cursor('["person",null,null,"person:p0"]')
+    for same in ("Person", "person"):
+        assert [e.id for e in run(g.entities.list(limit=1, type=same, cursor=people.next_cursor)).items] == [
+            "person:p1"
+        ]
+    run(g.relations.create("person:p0", "KNOWS", "person:p2"))
+    for i in (1, 2):
+        run(g.preferences.create("person:p0", "employer", f"company:co{i}"))
+        run(g.decisions.create(f"D{i}", actor_entity="person:p0"))
+    known = run(g.relations.list(limit=1, type="KNOWS"))
+    from_p0 = run(g.relations.list(limit=1, from_entity="person:p0"))
+    prefs = run(g.preferences.list("person:p0", key="employer", stance="preference", limit=1))
+    decided = run(g.decisions.list(actor_entity="person:p0", limit=1))
+    create_entities(g, "Team:P0")
+    named = run(g.entities.list(limit=1, name="P0"))
+    equivalent = (
+        lambda: g.entities.list(limit=1, name=" P0 ", cursor=named.next_cursor),
+        lambda: g.relations.list(limit=1, type="knows", cursor=known.next_cursor),
+        lambda: g.relations.list(limit=1, from_entity=" Person:P0", cursor=from_p0.next_cursor),
+        lambda: g.preferences.list("Person:P0", key="employer", stance="preference", cursor=prefs.next_cursor),
+        lambda: g.decisions.list(actor_entity="Person:P0", cursor=decided.next_cursor),
+    )
+    for call in equivalent:
+        assert len(run(call()).items) == 1
+    mismatched = (
+        lambda: g.entities.list(type="Company", cursor=people.next_cursor),
+        lambda: g.entities.list(type="Person", name="P2", cursor=people.next_cursor),
+        lambda: g.entities.list(cursor=people.next_cursor),
+        lambda: g.relations.list(type="KNOWS", include_invalidated=True, cursor=known.next_cursor),
+        lambda: g.relations.list(from_entity="person:p0", type="KNOWS", cursor=known.next_cursor),
+        lambda: g.preferences.list("person:p0", key="employer", stance="disinterest", cursor=prefs.next_cursor),
+        lambda: g.decisions.list(actor_entity="person:p0", status="reversed", cursor=decided.next_cursor),
+    )
+    for call in mismatched:
+        with pytest.raises(ValidationError, match=r"was returned for other filters; pass the filters of") as exc:
+            run(call())
+        assert (exc.value.code, exc.value.field) == ("invalid_cursor", "cursor")
 
 
 def test_names_that_differ_only_in_vowel_signs_stay_separate():
@@ -540,3 +586,84 @@ def test_a_missing_entity_still_raises_not_found_when_the_merge_read_beside_it_f
     with pytest.raises(StoreError, match="merge read failed"):
         run(g.entities.update("person:ann", name="Anna"))
     assert run(g.entities.get("person:ann")).name == "Ann"
+
+
+def test_1437_a_rename_keeps_the_old_name_as_an_alias_and_warns_on_a_taken_name():
+    g = fresh_graph("ent")
+    run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Company", "name": "Twitter"},
+                    {"type": "Person", "name": "Jack"},
+                    {"type": "Person", "name": "Ann"},
+                    {"type": "Person", "name": "Bob"},
+                ],
+                "relations": [{"from_entity": "person:jack", "type": "FOUNDED", "to_entity": "company:twitter"}],
+            }
+        )
+    )
+    x = run(g.entities.update("company:twitter", name="X"))
+    assert (x.name, x.aliases, x.warnings) == ("X", ["Twitter"], [])
+    assert run(g.retrieve("who founded Twitter")).reason is None
+    assert [h.id for h in run(g.search("Twitter")).hits] == ["company:twitter"]
+    assert run(g.entities.update("company:twitter", name="Twitter", remove_aliases=["X"])).aliases == []
+    ann = run(g.entities.update("person:ann", name="Bob"))
+    assert ann.aliases == ["Ann"]
+    assert [(w.code, w.message) for w in ann.warnings] == [
+        (
+            "duplicate_name",
+            "entity 'person:ann' was renamed to 'Bob', the name of 'person:bob' of the same type; a lookup by that "
+            "name finds both",
+        )
+    ]
+    assert run(g.entities.update("person:ann", properties={"age": 30})).warnings == []
+    [jack] = run(g.entities.update_many([{"id": "person:jack", "name": "Ann"}]))
+    assert (jack.aliases, jack.warnings) == (["Jack"], [])
+    holder = run(
+        g.insert.facts(
+            {"relations": [{"from_entity": "person:ann", "type": "KNOWS", "to_entity": "person:zoe"}]},
+            placeholders=True,
+        )
+    )
+    assert [w.code for w in holder.warnings] == ["placeholder_created"]
+    assert run(g.entities.update("person:zoe", name="Zoe Lee")).aliases == []
+
+
+def test_1479_swapping_names_does_not_warn_and_the_callers_alias_spelling_wins():
+    g = fresh_graph("ent")
+    run(
+        g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Person", "name": "Ann"},
+                    {"type": "Person", "name": "Bob"},
+                    {"type": "Company", "name": "Twitter"},
+                ]
+            }
+        )
+    )
+    swapped = run(g.entities.update_many([{"id": "person:ann", "name": "Bob"}, {"id": "person:bob", "name": "Ann"}]))
+    assert [(e.name, e.aliases, e.warnings) for e in swapped] == [("Bob", ["Ann"], []), ("Ann", ["Bob"], [])]
+    assert run(g.entities.update("company:twitter", name="X", aliases=["twitter"])).aliases == ["twitter"]
+    with pytest.raises(ValidationError, match="unknown option 'renamed'"):
+        run(g.entities.update("person:ann", name="Zed", renamed={}))
+
+
+def test_1479_a_name_clash_warns_when_alias_holders_sort_first():
+    g = fresh_graph("ent", resolver="exact")
+    people = [
+        {"type": "Person", "name": "Ann"},
+        {"type": "Person", "name": "Bob"},
+        {"type": "Person", "name": "Abe", "aliases": ["Bob"]},
+        {"type": "Person", "name": "Abby", "aliases": ["Bob"]},
+    ]
+    run(g.insert.facts({"entities": people}))
+    ann = run(g.entities.update("person:ann", name="Bob"))
+    assert [(w.code, w.message) for w in ann.warnings] == [
+        (
+            "duplicate_name",
+            "entity 'person:ann' was renamed to 'Bob', the name of 'person:bob' of the same type;"
+            " a lookup by that name finds both",
+        )
+    ]

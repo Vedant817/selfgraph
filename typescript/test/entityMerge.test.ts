@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { NotFoundError, relationId, type SelfGraph, ValidationError } from "../src/index.js";
+import { type LLMClient, NotFoundError, relationId, type SelfGraph, ValidationError } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const [ACME, ACME_W, ADA, GLOBEX] = ["company:acme", "company:acme-widgets", "person:ada", "company:globex"];
@@ -65,6 +65,63 @@ function suite(spec: StoreSpec) {
     return g;
   };
 
+  it("retires a survivor relation the merge reasserted when it unmerges", async () => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+    };
+    const g = open({ schema, contradiction: "supersede" });
+    await g.insert.facts({ entities: ENTITIES.slice(0, 3) });
+    await g.relations.create(ADA, "WORKS_AT", ACME, { event_time: "2020-01-01", properties: { title: "engineer" } });
+    await g.relations.create(ADA, "WORKS_AT", ACME_W, { event_time: "2023-01-01", properties: { title: "CTO" } });
+    const before = await state(g);
+    await g.entities.merge(ACME, ACME_W);
+    const current = async () => (await g.relations.list()).items.map((r) => [r.to_entity, r.properties]);
+    expect(await current()).toEqual([[ACME, { title: "CTO" }]]);
+    await g.entities.unmerge((await g.entities.merges(ACME)).items[0]!.id);
+    expect(await current()).toEqual([[ACME_W, { title: "CTO" }]]);
+    expect(await state(g)).toEqual(before);
+  });
+
+  for (const [rival, restated] of [
+    ["WORKS_AT", false],
+    ["ADVISES", false],
+    ["WORKS_AT", true],
+  ] as const) {
+    it(`restores a survivor relation the judge retired for the merge when it unmerges (${rival}, ${restated})`, async () => {
+      const capped = { type: "ADVISES", from: { types: ["Person"], max_count: 1 } };
+      const relations = [{ type: "WORKS_AT" }, ...(rival === "ADVISES" ? [capped] : [])];
+      const schema = { entities: [{ name: "Person" }, { name: "Company" }], relations };
+      const llm: LLMClient = { generate: async ({ output }) => output.parse({ retired: [1] }) };
+      const g = open({ schema, contradiction: "llm", llm, extraction: "regex" });
+      const [ann, kept] = ["person:ann-smith", relationId("person:ann-smith", rival, GLOBEX)];
+      const people = [{ type: "Person", name: "Ann Smith", aliases: ["Annie"] }, ENTITIES[0]!, ENTITIES[3]!];
+      const old = { from_entity: ann, type: rival, to_entity: GLOBEX, event_time: "2020-01-01" };
+      const own = restated ? [{ ...old, type: "WORKS_AT", to_entity: ACME }] : [];
+      await g.insert.facts({ entities: people, relations: [old, ...own] }, { source_id: "a" });
+      const to = rival === "ADVISES" ? GLOBEX : ACME;
+      const fresh = { from_entity: "person:annie", type: "WORKS_AT", to_entity: to, event_time: "2022-01-01" };
+      const annie = [{ type: "Person", name: "Annie" }];
+      const res = await g.insert.facts({ entities: annie, relations: [fresh] }, { source_id: "b" });
+      expect(res.warnings.map((w) => w.code)).toEqual(["entity_merged", "relation_superseded"]);
+      expect((await g.relations.versions(kept))[0]!.is_current).toBe(false);
+      await g.entities.unmerge(res.merges[0]!.id);
+      const [back] = await g.relations.versions(kept);
+      expect([back!.revision, back!.is_current, back!.invalidated_by, back!.invalidated_at]).toEqual([
+        1,
+        true,
+        null,
+        null,
+      ]);
+      const sources = new Set((await g.relations.list()).items.map((r) => r.from_entity));
+      expect(sources).toEqual(new Set([ann, "person:annie"]));
+      if (restated) {
+        const acme = await g.relations.versions(relationId(ann, "WORKS_AT", ACME));
+        expect(acme.map((v) => v.revision)).toEqual([1]);
+      }
+    });
+  }
+
   it("moves everything to the survivor and unmerge restores it", async () => {
     const g = await graph();
     const before = (await state(g)) as [unknown, Record<string, unknown[]>];
@@ -93,6 +150,63 @@ function suite(spec: StoreSpec) {
     expect(await state(g)).toEqual(before);
   });
 
+  it("keeps the survivor's own preference and decision and unmerge restores both", async () => {
+    const g = open({ resolver: "exact" });
+    const pref = { key: "partner", value_entity: GLOBEX, properties: { tier: "gold" } };
+    const dec = { title: "pick a supplier", steps: [] };
+    await g.insert.facts({
+      entities: ENTITIES,
+      preferences: [
+        { ...pref, subject_entity: ACME, strength: 0.9 },
+        { ...pref, subject_entity: ACME_W, strength: 0.1, properties: { tier: "bronze", since: 2020 } },
+      ],
+      decisions: [
+        { ...dec, actor_entity: ACME, outcome_entity: GLOBEX, status: "active" },
+        {
+          ...dec,
+          actor_entity: ACME_W,
+          outcome_entity: ADA,
+          alternative_entities: [GLOBEX],
+          status: "reversed",
+          summary: "dropped",
+        },
+      ],
+    });
+    const before = (await state(g)) as unknown[];
+    await g.entities.merge(ACME, ACME_W);
+    const [p] = (await g.preferences.list()).items;
+    expect([p!.subject_entity, p!.strength, p!.properties, p!.revision]).toEqual([ACME, 0.9, { tier: "gold" }, 1]);
+    const [d] = (await g.decisions.list()).items;
+    expect([d!.actor_entity, d!.outcome_entity, d!.status, d!.summary]).toEqual([ACME, GLOBEX, "active", null]);
+    await g.entities.unmerge((await g.entities.merges(ACME)).items[0]!.id);
+    expect(((await state(g)) as unknown[]).slice(2)).toEqual(before.slice(2));
+    const prefs = (await g.preferences.list()).items.map((x) => [
+      x.subject_entity,
+      x.strength,
+      x.revision,
+      x.properties,
+    ]);
+    expect(sorted(prefs)).toEqual(
+      sorted([
+        [ACME, 0.9, 1, { tier: "gold" }],
+        [ACME_W, 0.1, 1, { tier: "bronze", since: 2020 }],
+      ]),
+    );
+    const decisions = (await g.decisions.list()).items.map((x) => [
+      x.actor_entity,
+      x.outcome_entity,
+      x.alternative_entities,
+      x.status,
+      x.summary,
+    ]);
+    expect(sorted(decisions)).toEqual(
+      sorted([
+        [ACME, GLOBEX, [], "active", null],
+        [ACME_W, ADA, [GLOBEX], "reversed", "dropped"],
+      ]),
+    );
+  });
+
   it.each([
     [ACME, "company:nope", NotFoundError, undefined],
     ["company:nope", ACME, NotFoundError, undefined],
@@ -106,6 +220,54 @@ function suite(spec: StoreSpec) {
     const err = await g.entities.merge(survivor, absorbed).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(error);
     expect((err as { field?: string }).field).toBe(field);
+  });
+
+  it("keeps the values of an entity created since under the absorbed id when it unmerges", async () => {
+    const g = await graph();
+    const merge = (await g.entities.merge(ACME, ACME_W)).merges[0]!;
+    await g.entities.create("Acme Widgets", "Company", { external_ids: { ticker: "AW" }, properties: { hq: "LA" } });
+    await g.entities.unmerge(merge.id);
+    const ent = (await g.entities.get(ACME_W))!;
+    expect([ent.external_ids, ent.properties]).toEqual([{ ticker: "AW" }, { hq: "LA", size: 5 }]);
+  });
+
+  const undoChain = async (g: SelfGraph, pairs: Array<[string, string]>): Promise<void> => {
+    const start = await state(g);
+    const ids: string[] = [];
+    for (const [survivor, absorbed] of pairs) ids.push((await g.entities.merge(survivor, absorbed)).merges[0]!.id);
+    const merged = await state(g);
+    for (const mid of ids.slice(0, -1)) {
+      const err = await g.entities.unmerge(mid).catch((e: ValidationError) => e);
+      expect(err).toBeInstanceOf(ValidationError);
+      expect([(err as ValidationError).code, (err as ValidationError).field]).toEqual(["merge_order", "merge_id"]);
+      expect((err as ValidationError).message).toMatch(
+        new RegExp(`moved what it wrote; unmerge '${ids.at(-1)}' first$`),
+      );
+      expect(await state(g)).toEqual(merged);
+    }
+    for (const mid of [...ids].reverse()) await g.entities.unmerge(mid);
+    expect(await state(g)).toEqual(start);
+  };
+
+  for (const [name, second] of [
+    ["other-endpoint", ["person:ada-l", ADA]],
+    ["survivor", [GLOBEX, ACME]],
+  ] as Array<[string, [string, string]]>) {
+    it(`unmerges chained merges newest first and refuses oldest first (${name})`, async () => {
+      const g = await graph();
+      await g.insert.facts({ entities: [{ type: "Person", name: "Ada L" }] }, { source_id: "s3" });
+      await undoChain(g, [[ACME, ACME_W], second]);
+    });
+  }
+
+  it("unmerges a chain of three merges newest first", async () => {
+    const g = await graph();
+    await g.insert.facts({ entities: [{ type: "Company", name: "Initech" }] }, { source_id: "s3" });
+    await undoChain(g, [
+      [ACME, ACME_W],
+      [GLOBEX, ACME],
+      ["company:initech", GLOBEX],
+    ]);
   });
 
   it("follows schema type compatibility", async () => {

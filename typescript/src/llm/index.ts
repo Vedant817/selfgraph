@@ -1,5 +1,3 @@
-import { createRequire } from "node:module";
-
 import type { z } from "zod";
 
 import {
@@ -14,7 +12,7 @@ import {
   ValidationError,
 } from "../errors.js";
 import { Lazy } from "../internal/lazy.js";
-import { isMissing, loadOptional } from "../internal/optional.js";
+import { isMissing, loadOptional, packageRequire } from "../internal/optional.js";
 import { pyRepr } from "../internal/py.js";
 import { LLM_DEFAULTS, LLMConfig, type ParsedLLMConfig, parseOrThrow } from "../models.js";
 import type { Embedder, LLMClient, Provider, Reranker } from "../protocols.js";
@@ -24,7 +22,13 @@ type Factory = (settings: Record<string, unknown>) => (modelId: string) => unkno
 
 type ProviderEntry = readonly [pkg: string, factory: string];
 
-type ErrorContext = { provider: string; model: string; base_url?: string | null; prebuilt?: boolean };
+type ErrorContext = {
+  provider: string;
+  model: string;
+  base_url?: string | null;
+  max_tokens?: number | null;
+  prebuilt?: boolean;
+};
 
 const PROVIDERS: Record<string, ProviderEntry> = {
   anthropic: ["@ai-sdk/anthropic", "createAnthropic"],
@@ -146,6 +150,13 @@ export function fatalError(exc: unknown, config: ErrorContext): ExtractionError 
   const status = err?.statusCode;
   const message = `${String(err?.message ?? "")} ${String(err?.responseBody ?? "")}`;
   const provider = config.provider;
+  if ((err as { finishReason?: unknown } | null)?.finishReason === "length") {
+    return new ExtractionError(
+      `LLM model ${pyRepr(config.model)} stopped at max_tokens ${config.max_tokens ?? LLM_DEFAULTS.max_tokens} before ` +
+        `finishing its reply; raise max_tokens in the LLM config or llm_tasks, or pass ${settingHint("llm_max_tokens")}`,
+      { cause: exc, code: "invalid_llm_output" },
+    );
+  }
   if (name === "AI_LoadAPIKeyError" || MISSING_KEY.test(message)) {
     const envVar = KEY_VAR.exec(message)?.[0];
     if (config.prebuilt) {
@@ -236,7 +247,7 @@ async function resolveModel(
   const prefix = `${config.provider}/`;
   const modelId = config.model.startsWith(prefix) ? config.model.slice(prefix.length) : config.model;
   const settings: Record<string, unknown> = { fetch: recordingFetch(record) };
-  if (config.api_key != null) settings.apiKey = config.api_key;
+  if (config.api_key != null) settings.apiKey = config.api_key.getSecretValue();
   else if (provider === "google" || provider === "gemini") {
     const fallback = GOOGLE_KEY_ENV.map((name) => process.env[name]).find(Boolean);
     if (fallback) settings.apiKey = fallback;
@@ -329,16 +340,17 @@ class AISDKClient implements LLMClient {
         }),
   );
 
-  /** Check required packages before constructing a client. @param source (object): a config or prebuilt model. @param temperature (number): sampling temperature. @param maxRetries (number): retry limit. @param timeout (number | null): call timeout. @param concurrency (number): chunk concurrency. */
+  /** Check required packages before constructing a client. @param source (object): a config or prebuilt model. @param temperature (number): sampling temperature. @param maxRetries (number): retry limit. @param timeout (number | null): call timeout. @param concurrency (number): chunk concurrency. @param max_tokens (number | null): output token limit, or null for the default. */
   constructor(
     private readonly source: { config: ParsedLLMConfig } | { model: unknown; provider: string; modelId: string },
     private readonly temperature: number,
     private readonly maxRetries: number,
     private readonly timeout: number | null,
     readonly concurrency: number = LLM_DEFAULTS.concurrency,
+    readonly max_tokens: number | null = null,
   ) {
     const packages = "config" in this.source ? ["ai", providerEntry(this.source.config)[0]] : ["ai"];
-    const require = createRequire(import.meta.url);
+    const require = packageRequire();
     for (const name of packages) {
       try {
         require.resolve(name);
@@ -347,6 +359,27 @@ class AISDKClient implements LLMClient {
         throw new SetupError(`LLM setup needs '${name}'; npm install ${packages.join(" ")}`, { cause });
       }
     }
+  }
+
+  /**
+   * A copy of this client with another output token limit.
+   *
+   * @param limit (number): the output token limit.
+   * @return (AISDKClient): the copy.
+   */
+  withMaxTokens(limit: number): AISDKClient {
+    return new AISDKClient(this.source, this.temperature, this.maxRetries, this.timeout, this.concurrency, limit);
+  }
+
+  /**
+   * The provider and model this client calls, which the extraction fingerprint records.
+   *
+   * @return (string): the provider/model id.
+   */
+  get model_id(): string {
+    if (!("config" in this.source)) return `${this.source.provider}/${this.source.modelId}`;
+    const { provider, model } = this.source.config;
+    return model.toLowerCase().startsWith(`${provider.toLowerCase()}/`) ? model : `${provider}/${model}`;
   }
 
   /**
@@ -396,8 +429,8 @@ class AISDKClient implements LLMClient {
     const model = await this.model.get();
     const config: ErrorContext =
       "config" in this.source
-        ? this.source.config
-        : { provider: this.source.provider, model: this.source.modelId, prebuilt: true };
+        ? { ...this.source.config, max_tokens: this.max_tokens }
+        : { provider: this.source.provider, model: this.source.modelId, max_tokens: this.max_tokens, prebuilt: true };
     for (let attempt = 0; ; attempt++) {
       try {
         const result = await ai.generateText({
@@ -406,14 +439,16 @@ class AISDKClient implements LLMClient {
           prompt: args.user,
           output: ai.Output.object({ schema: args.output }),
           temperature: sendsTemperature(config.model) ? this.temperature : undefined,
+          maxOutputTokens: this.max_tokens ?? LLM_DEFAULTS.max_tokens,
           maxRetries: this.maxRetries,
           abortSignal: this.timeout === null ? undefined : AbortSignal.timeout(this.timeout * 1000),
         });
         return args.output.parse(result.output);
       } catch (exc) {
-        if (attempt < this.maxRetries && isOutputError(exc)) continue;
         const cause = this.rootCause(exc);
-        throw fatalError(cause, config) ?? cause;
+        const fatal = fatalError(cause, config);
+        if (fatal === null && attempt < this.maxRetries && isOutputError(exc)) continue;
+        throw fatal ?? cause;
       }
     }
   }
@@ -456,6 +491,7 @@ export function buildEmbedder(model: EmbedderArg): Embedder {
   const config = checkLlmConfig(typeof model === "string" ? modelShorthand(model) : (model as LLMConfig));
   const embedding = new Lazy(() => resolveModel(config, () => undefined, true));
   return {
+    model: config.model,
     async embed(texts: string[]): Promise<number[][]> {
       const { embedMany } = await loadOptional<{
         embedMany: (options: Record<string, unknown>) => Promise<{ embeddings: number[][] }>;
@@ -492,7 +528,27 @@ export function buildLlmClient(config: LLMConfig | string): LLMClient {
     parsed.max_retries,
     parsed.timeout,
     parsed.concurrency,
+    parsed.max_tokens,
   );
+}
+
+/**
+ * Give a client built from LLM settings another max_tokens.
+ *
+ * @param client (LLMClient): the client.
+ * @param limit (number | undefined): the output token limit, or undefined to keep the client's own.
+ * @param field (string): the setting that asks for the limit, for the error.
+ * @return (LLMClient): the client with that limit; throws ValidationError for a client object SelfGraph did not build.
+ */
+export function withMaxTokens(client: LLMClient, limit: number | undefined, field: string): LLMClient {
+  if (limit === undefined || (client as { max_tokens?: unknown }).max_tokens === limit) return client;
+  if (!(client instanceof AISDKClient)) {
+    throw new ValidationError(`${field} needs a model given as provider/model or LLM settings, not a client object`, {
+      code: "invalid_setting",
+      field,
+    });
+  }
+  return client.withMaxTokens(limit);
 }
 
 /**
@@ -542,6 +598,13 @@ export function resolveLlm(llm: LLMArg): LLMClient | null {
     "llm must be an LLMConfig ({ provider, model, api_key?, base_url?, timeout? }), an AI SDK language model, or an " +
       `LLMClient with a generate({ system, user, output }) function; got ${typeName(llm)}`,
   );
+}
+
+/** Read an llm argument as settings. @param llm (LLMArg) The argument. @return (LLMConfig | null) Its settings, or null for a client, model object or no LLM. */
+export function llmConfig(llm: LLMArg): LLMConfig | null {
+  if (typeof llm === "string") return modelShorthand(llm);
+  if (llm == null || typeof llm !== "object" || isLlmClient(llm) || isLanguageModel(llm)) return null;
+  return "provider" in llm || "model" in llm ? (llm as LLMConfig) : null;
 }
 
 /** List LLM dependencies. @param config (LLMConfig): settings. @return (string[]): packages to install. */

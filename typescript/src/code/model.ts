@@ -18,6 +18,7 @@ export interface Declaration {
   span: Span;
   signature: string;
   excerpt: string;
+  stub: boolean;
   id: string;
 }
 
@@ -30,7 +31,7 @@ export interface ModuleRef {
   id: string;
 }
 
-export interface CallSite {
+interface CallSite {
   callee: string;
   caller: number | null;
   span: Span;
@@ -81,6 +82,7 @@ export interface FileModel {
   calls: CallSite[];
   bindings: Binding[];
   scopes: [number, number][];
+  comprehensions?: [number, number][];
   routes: Route[];
   requests: Request[];
   notices: CodeNotice[];

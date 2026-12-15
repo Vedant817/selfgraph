@@ -1,14 +1,15 @@
 ## Ingesting data
 
 ```python
+text = "Ann works at Acme."
 res = await graph.insert.text(text, source_id="doc1", metadata={"url": "..."}, event_time=None)
 ```
 
 To keep a set of texts in step, such as a folder of notes, `await graph.insert.sync({"notes/a.md": text, ...},
-remove_missing=True)` extracts only the sources whose text changed. Each entry in `result.sources` is
-`unchanged`, `added`, `updated`, or `removed`; a removed source's relations are retired as `replace_source`
-retires them, and nothing is deleted. CLI `selfgraph sync DIR [--watch]`, MCP `sync_folder` (only inside the
-server's working directory). See `docs/inserting.md`. Pass `chunking="markdown"` to either call to split
+remove_missing=True)` extracts only the sources whose text or extraction settings changed (`force=True`
+extracts them all again). Each entry in `result.sources` is
+`unchanged`, `added`, `updated`, or `removed`; a removed source's relations and preferences are retired and its decisions
+marked reversed as `replace_source` retires them (`source_diff.retired` lists relations only), and nothing is deleted. CLI `selfgraph sync DIR [--watch]`. See `docs/inserting.md`. Pass `chunking="markdown"` to either call to split
 markdown on its headings: each chunk keeps its heading path as `section`, and `retrieve()` shows it as a
 `SOURCE | [section: ...]` line atop the passage.
 
@@ -89,6 +90,7 @@ schema = Schema(
     ],
     relations=[{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}, "to": {"types": ["Company"]}}],
 )
+facts = {"entities": [{"type": "user", "name": "Ann"}, {"type": "org", "name": "Acme"}]}
 res = await graph.insert.facts(facts, schema=schema)
 for w in res.warnings:
     print(w.code, w.message)
@@ -108,7 +110,7 @@ keeps both with a `contradiction` warning, `"supersede"` retires the oldest curr
 `invalidated_at`, and `invalidated_by`; `relations.get` returns `None` for it and `relations.list` hides it
 unless `include_invalidated=True`; creating it again reasserts it (ranking details in `docs/schema.md`).
 
-`await graph.suggest_schema(extend=False, min_count=1)` (CLI `selfgraph schema suggest`, MCP `suggest_schema`)
+`await graph.suggest_schema(extend=False, min_count=1)` (CLI `selfgraph schema suggest`)
 drafts a schema from the stored entity types, their properties with inferred types and `required` flags, and
 each relation type's endpoint types, leaving out placeholders. `extend=True` returns only what the graph
 schema does not declare yet.
@@ -190,6 +192,8 @@ or `"disinterest"`. In `update`, `None` keeps a field; `clear` removes `strength
 ## Decision traces
 
 ```python
+r1 = await graph.relations.create("person:jane", "EVALUATED", "company:acme")
+r2 = await graph.relations.create("person:jane", "EVALUATED", "company:other")
 await graph.decisions.create(
     "Pick the database",
     steps=[r1.id, r2.id],

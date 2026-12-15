@@ -1,0 +1,1025 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pathlib
+import random
+import re
+import sqlite3
+import time
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager, suppress
+from functools import partial
+from typing import Any
+
+from .._serde import L_ENTITY
+from ..errors import StoreError, TransientError, mask_uri, split_scheme
+from ..ids import quote_label, require_identifier
+from ..models import CypherResult, JsonValue
+from ..retrieval import answer_keys
+from ._cypher import AutoCommitStore, entity_keys, require_keys
+from ._docrows import docs, edge_row, first_doc, merged_current_edge
+
+__all__ = ["SQLiteStore"]
+
+_LIVE: weakref.WeakSet[SQLiteStore] = weakref.WeakSet()
+
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS nodes(ns TEXT NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL, doc TEXT NOT NULL, "
+    "PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS nodes_label ON nodes(label, ns, id)",
+    "CREATE TABLE IF NOT EXISTS edges(seq INTEGER PRIMARY KEY, ns TEXT NOT NULL, sid TEXT, etype TEXT NOT NULL, "
+    "from_id TEXT NOT NULL, to_id TEXT NOT NULL, is_current INTEGER, revision INTEGER, doc TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS edges_sid ON edges(ns, sid, revision)",
+    "CREATE INDEX IF NOT EXISTS edges_from ON edges(ns, from_id, etype)",
+    "CREATE INDEX IF NOT EXISTS edges_to ON edges(ns, to_id, etype)",
+)
+_KEY_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS entity_keys(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, "
+    "PRIMARY KEY(ns, key, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS entity_keys_id ON entity_keys(ns, id)",
+    "CREATE TRIGGER IF NOT EXISTS nodes_drop_keys AFTER DELETE ON nodes "
+    "BEGIN DELETE FROM entity_keys WHERE ns = old.ns AND id = old.id; END",
+)
+_DIRTY = (
+    "INSERT INTO entity_terms_v3_dirty(ns, id) SELECT {0}.ns, {0}.id WHERE NOT EXISTS "
+    "(SELECT 1 FROM entity_terms_v3_dirty WHERE ns = {0}.ns AND id = {0}.id);"
+)
+_TERMS = (
+    *(
+        f"DROP TABLE IF EXISTS {name}{part}"
+        for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3")
+        for part in ("", "_dirty")
+    ),
+    *(
+        f"DROP TRIGGER IF EXISTS {name}_{event}"
+        for name in ("entity_terms", "entity_terms_v2", "entity_terms_v3")
+        for event in ("insert", "update", "delete")
+    ),
+    "CREATE TABLE entity_terms_v3(ns TEXT NOT NULL, key TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, key, id)) "
+    "WITHOUT ROWID",
+    "CREATE INDEX entity_terms_v3_id ON entity_terms_v3(ns, id)",
+    "CREATE TABLE entity_terms_v3_dirty(ns TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    f"CREATE TRIGGER entity_terms_v3_insert AFTER INSERT ON nodes WHEN NEW.label = '{L_ENTITY}' "
+    f"BEGIN {_DIRTY.format('NEW')} END",
+    f"CREATE TRIGGER entity_terms_v3_update AFTER UPDATE ON nodes WHEN OLD.label = '{L_ENTITY}' OR NEW.label = "
+    f"'{L_ENTITY}' BEGIN {_DIRTY.format('OLD')} {_DIRTY.format('NEW')} END",
+    f"CREATE TRIGGER entity_terms_v3_delete AFTER DELETE ON nodes WHEN OLD.label = '{L_ENTITY}' "
+    f"BEGIN {_DIRTY.format('OLD')} END",
+)
+_TERM_NAMES = frozenset(
+    {
+        "entity_terms_v3",
+        "entity_terms_v3_dirty",
+        "entity_terms_v3_insert",
+        "entity_terms_v3_update",
+        "entity_terms_v3_delete",
+    }
+)
+_KEYS_OF = (
+    "SELECT DISTINCT {} j.key AS key FROM ({}) s LEFT JOIN json_each(CASE WHEN s.p <> '{{}}' AND json_valid(s.p) "
+    "AND json_type(s.p) = 'object' THEN s.p ELSE '{{}}' END) j ON 1"
+)
+_EDGES = "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et"
+_NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns"
+_JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id"
+_INDEXED = ("source_id", "target_id")
+_PROPERTY_INDEXES = tuple(
+    f"CREATE INDEX IF NOT EXISTS nodes_{key} ON nodes(label, json_extract(doc, '$.{key}'))" for key in _INDEXED
+)
+_SCHEMA_NAMES = frozenset(re.findall(r"EXISTS (\w+)", " ".join((*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA))))
+_READONLY = "attempt to write a readonly database"
+_BATCH = 500
+_BUSY_MS = 5000
+_NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls"
+
+
+def _jv(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _path(key: str, what: str = "property name") -> str:
+    return "$." + require_identifier(key, what)
+
+
+def _prop(alias: str, key: str, what: str = "property name") -> str:
+    return f"json_extract({alias}.doc, '{_path(key, what)}')"
+
+
+def _marks(values: list[Any]) -> str:
+    return ", ".join("?" * len(values))
+
+
+def _flag(value: Any) -> int | None:
+    return None if value is None else int(bool(value))
+
+
+def _where_equals(alias: str, equals: dict | None, where: list[str], params: list[Any]) -> None:
+    """Add one JSON equality clause per filter entry, in sorted key order.
+
+    @param alias (str): the table alias whose doc column is filtered.
+    @param equals (dict | None): the property filter.
+    @param where (list[str]): the clauses to extend.
+    @param params (list[Any]): the parameters to extend.
+    @return (None): nothing.
+    """
+    for key, value in sorted((equals or {}).items()):
+        if value is None:
+            where.append(f"json_type({alias}.doc, ?) = 'null'")
+            params.append(_path(key))
+        elif isinstance(value, dict | list):
+            where.append(f"{_prop(alias, key)} = json(?)")
+            params.append(_jv(value))
+        else:
+            where.append(f"{_prop(alias, key)} = ?")
+            params.append(value)
+
+
+def _nodes_from(indexed: frozenset[str], equals: dict | None, any_of: dict | None) -> str:
+    """The FROM clause of a node read, pinned to the property index of the first indexed key it filters on,
+    else to the label index unless it filters on ids.
+
+    @param indexed (frozenset[str]): the keys whose property index exists in the file.
+    @param equals (dict | None): property name to required value.
+    @param any_of (dict | None): property name to accepted values.
+    @return (str): the clause.
+    """
+    filtered = {k for k, v in (equals or {}).items() if v is not None and not isinstance(v, dict | list)}
+    filtered.update(k for k, v in (any_of or {}).items() if v)
+    key = next((k for k in _INDEXED if k in filtered and k in indexed), None)
+    if key is not None:
+        return f"nodes n INDEXED BY nodes_{key}"
+    if "id" in filtered:
+        return "nodes n"
+    return "nodes n INDEXED BY nodes_label"
+
+
+def _while_locked(call: Callable[[], Any]) -> Any:
+    """Run a call, retrying it after a short random pause while the file is locked, until the busy timeout runs out.
+
+    @param call (Callable[[], Any]): the work, which may raise a locked error at once instead of waiting.
+    @return (Any): its result.
+    """
+    deadline = time.monotonic() + _BUSY_MS / 1000
+    while True:
+        try:
+            return call()
+        except (sqlite3.OperationalError, TransientError) as exc:
+            locked = isinstance(exc, TransientError) or "database is locked" in str(exc)
+            if not locked or time.monotonic() >= deadline:
+                raise
+        time.sleep(random.uniform(0.001, 0.02))
+
+
+def _connect(path: str, read_only: bool = False) -> sqlite3.Connection:
+    """Open the store's one connection, on the worker thread that runs all its statements.
+
+    @param path (str): the database file, or ":memory:".
+    @param read_only (bool): open an existing file read-only, so SQLite refuses every write.
+    @return (sqlite3.Connection): the connection, in WAL mode for a file opened to write.
+    """
+    target = pathlib.Path(path).as_uri() + "?mode=ro" if read_only else path
+    conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
+    conn.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+    if path != ":memory:" and not read_only:
+        _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"))
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _order(alias: str, column: str, order_by: str) -> str:
+    """The ORDER BY term for an id column or a document property, nulls last as Cypher sorts them.
+
+    @param alias (str): the table alias.
+    @param column (str): the column that order_by "id" sorts on.
+    @param order_by (str): "id" or a property name.
+    @return (str): the term.
+    """
+    if order_by == "id":
+        return f"{alias}.{column}"
+    term = _prop(alias, order_by, "order_by")
+    return f"{term} IS NULL, {term}"
+
+
+class SQLiteStore(AutoCommitStore):
+    query_labels = ()
+    isolates_processes = True
+    waits_for_writers = True
+    _worker: ThreadPoolExecutor | None = None
+    _conn: Any = None
+
+    def __init__(self, path: str = "selfgraph.sqlite", *, read_only: bool = False) -> None:
+        """Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
+
+        @param path (str): the database file, created with its folder when missing unless read_only is set.
+        @param read_only (bool): open an existing file read-only, so every write raises read_only_store.
+        @return (None): nothing.
+        """
+        if split_scheme(path)[0]:
+            raise StoreError(
+                f"SQLiteStore takes a local path, not the server URI {mask_uri(path)!r}; pass a file path for SQLite",
+                code="invalid_setting",
+                field="uri",
+            )
+        path = os.path.expanduser(path) or ":memory:"
+        self._read_only = read_only and path != ":memory:"
+        self.path = path if path == ":memory:" else os.path.abspath(path)
+        self._indexed: frozenset[str] = frozenset()
+        self._keyed = False
+        self._termed = False
+        self._pool()
+        _LIVE.add(self)
+
+    def _pool(self) -> ThreadPoolExecutor:
+        """Return the store's one worker thread, starting it and opening the connection on it when there is none.
+
+        @return (ThreadPoolExecutor): the worker.
+        """
+        if self._worker is None:
+            worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="selfgraph-sqlite")
+            try:
+                if self._conn is None:
+                    if self.path != ":memory:" and not self._read_only:
+                        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                    self._conn = worker.submit(_connect, self.path, self._read_only).result()
+            except (OSError, sqlite3.Error) as exc:
+                worker.shutdown(wait=False)
+                raise StoreError(f"could not open SQLite database {self.path!r}", code="store_unreachable") from exc
+            self._worker = worker
+        return self._worker
+
+    def _after_fork(self) -> None:
+        """Drop the worker thread and write queue a fork left behind, and a file's connection, which the child reopens.
+
+        @return (None): nothing.
+        """
+        self._worker = None
+        self.__dict__.pop("_write_lock", None)
+        if self.path != ":memory:":
+            self._conn = None
+
+    async def _off(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run SQLite work on this store's one worker thread, so a long write never blocks the event loop.
+
+        @param fn (Callable[..., Any]): the synchronous work.
+        @param args (Any): its arguments.
+        @return (Any): its result.
+        """
+        self._require_open()
+        return await asyncio.get_running_loop().run_in_executor(self._pool(), partial(fn, *args))
+
+    async def _settle(self, fn: Callable[..., Any], *args: Any, undo: Callable[[], Any] | None = None) -> Any:
+        """Run SQLite work on the worker so a cancel cannot drop it, undoing it if a cancel came after it returned True.
+
+        @param fn (Callable[..., Any]): the synchronous work.
+        @param args (Any): its arguments.
+        @param undo (Callable[[], Any] | None): work that reverses fn, run when a cancel arrives after fn returned True.
+        @return (Any): its result.
+        """
+        self._require_open()
+        work = asyncio.get_running_loop().run_in_executor(self._pool(), partial(fn, *args))
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait([work])
+            if undo is not None and work.exception() is None and work.result() is True:
+                await self._settle(undo)
+            raise
+
+    def _execute(self, sql: str, params: list[Any] | tuple = ()) -> sqlite3.Cursor:
+        """Run one statement, turning a SQLite failure into a StoreError.
+
+        @param sql (str): the statement.
+        @param params (list[Any] | tuple): positional parameters.
+        @return (sqlite3.Cursor): the cursor, with rowcount for a write.
+        """
+        self._require_open()
+        return self._sqlite(self._conn.execute, sql, params)
+
+    def _sqlite(self, call: Callable[..., Any], *args: Any) -> Any:
+        """Run one sqlite3 call, raising TransientError for a locked database and StoreError for any other failure."""
+        try:
+            return call(*args)
+        except sqlite3.Error as exc:
+            if "database is locked" in str(exc):
+                raise TransientError(
+                    f"SQLite database {self.path!r} is locked by another writer", code="write_conflict"
+                ) from None
+            if _READONLY in str(exc):
+                raise StoreError(
+                    "SQLite statement failed: this SQLite database is open read-only and refuses writes",
+                    code="read_only_store",
+                ) from None
+            raise StoreError(f"SQLite statement failed: {exc}") from None
+
+    def _fetch(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
+        return [dict(row) for row in self._execute(sql, params).fetchall()]
+
+    async def _rows(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
+        return await self._off(self._fetch, sql, params)
+
+    async def _write(self, sql: str, params: list[Any] | tuple = ()) -> int:
+        return await self._off(lambda: self._execute(sql, params).rowcount)
+
+    def _has(self, ns: str, label: str, id: str) -> bool:
+        return bool(self._fetch("SELECT 1 AS x FROM nodes WHERE ns = ? AND id = ? AND label = ?", (ns, id, label)))
+
+    def _begin(self) -> bool:
+        """Open a SQLite transaction unless one is already open, which the caller then joins.
+
+        @return (bool): True when this call opened it.
+        """
+        self._require_open()
+        if self._conn.in_transaction:
+            return False
+        self._sqlite(self._conn.execute, "BEGIN IMMEDIATE")
+        return True
+
+    def _end(self, commit: bool) -> None:
+        """Commit or roll back the open transaction unless the store was closed meanwhile.
+
+        @param commit (bool): True to commit, False to roll back.
+        @return (None): nothing.
+        """
+        if not self._closed:
+            self._sqlite(self._conn.commit if commit else self._conn.rollback)
+
+    @contextmanager
+    def _atomic(self) -> Iterator[None]:
+        """Run the statements inside as one SQLite transaction, joining one that is already open.
+
+        @return (Iterator[None]): a context that commits on clean exit and rolls back on error.
+        """
+        began = self._begin()
+        try:
+            yield
+        except BaseException:
+            if began:
+                self._end(False)
+            raise
+        if began:
+            self._end(True)
+
+    @asynccontextmanager
+    async def transaction(self):
+        """Run one write group at a time as a SQLite transaction, so an insert is all-or-nothing.
+
+        @return (AsyncIterator[SQLiteStore]): this store, committed on clean exit and rolled back on error.
+        """
+        async with super().transaction():
+            began = await self._settle(self._begin, undo=partial(self._end, False))
+            try:
+                yield self
+            except BaseException:
+                if began:
+                    await self._settle(self._end, False)
+                raise
+            if began:
+                await self._settle(self._end, True)
+
+    async def run_cypher(
+        self, query: str, params: Mapping[str, JsonValue] | None = None, **limits: Any
+    ) -> CypherResult:
+        raise StoreError(_NO_CYPHER, code="unsupported_read")
+
+    def _schema_names(self) -> set[str]:
+        return {r["name"] for r in self._fetch("SELECT name FROM sqlite_master")}
+
+    def _ensure_schema(self) -> set[str]:
+        """Create any missing tables and indexes, skipping optional ones on a read-only file, and key earlier entities.
+
+        @return (set[str]): the table and index names, read without the write lock when none is missing.
+        """
+        names = self._schema_names()
+        if names >= _SCHEMA_NAMES | _TERM_NAMES:
+            return names
+        with self._atomic():
+            for stmt in _SCHEMA:
+                self._execute(stmt)
+            for stmt in (*_PROPERTY_INDEXES, *_KEY_SCHEMA):
+                try:
+                    self._execute(stmt)
+                except StoreError as exc:
+                    if exc.code != "read_only_store":
+                        raise
+            if "entity_keys" not in names and "nodes_drop_keys" in self._schema_names():
+                for ns, id, doc in self._execute(
+                    "SELECT ns, id, doc FROM nodes WHERE label = ?", (L_ENTITY,)
+                ).fetchall():
+                    with suppress(ValueError):
+                        self._write_keys(ns, id, json.loads(doc))
+            if _TERM_NAMES - self._schema_names():
+                try:
+                    self._create_terms()
+                except StoreError as exc:
+                    if exc.code != "read_only_store":
+                        raise
+        return self._schema_names()
+
+    def _write_keys(self, ns: str, id: str, props: dict) -> None:
+        """Replace the key rows of one entity, one per lookup key, so entities_matching reads it without a scan.
+
+        @param ns (str): namespace.
+        @param id (str): the entity id.
+        @param props (dict): the encoded entity properties.
+        @return (None): nothing.
+        """
+        self._execute("DELETE FROM entity_keys WHERE ns = ? AND id = ?", (ns, id))
+        rows = [(ns, key, id) for key in sorted(entity_keys(props))]
+        self._sqlite(self._conn.executemany, "INSERT INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", rows)
+
+    def _create_schema(self) -> None:
+        """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
+        self._execute("PRAGMA busy_timeout = 0")
+        try:
+            names = _while_locked(self._ensure_schema)
+        finally:
+            self._execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+        self._indexed = frozenset(key for key in _INDEXED if f"nodes_{key}" in names)
+        self._keyed = "nodes_drop_keys" in names
+        self._termed = names >= _TERM_NAMES
+
+    def _create_terms(self) -> None:
+        """Create the answer-key table, filled from the stored entities, and the triggers that mark changed entities."""
+        for stmt in _TERMS:
+            self._execute(stmt)
+        for row in self._fetch("SELECT ns, id, doc FROM nodes WHERE label = ?", (L_ENTITY,)):
+            self._write_terms(row["ns"], row["id"], json.loads(row["doc"]))
+
+    def _write_terms(self, ns: str, id: str, props: dict) -> None:
+        """Replace an entity's rows in the answer-key table with the keys of its names.
+
+        @param ns (str): namespace.
+        @param id (str): entity id.
+        @param props (dict): the entity's encoded properties.
+        @return (None): nothing.
+        """
+        self._drop_terms(ns, [id])
+        names = [props.get("name"), *(props.get("aliases") or [])]
+        for key in sorted(answer_keys(n for n in names if isinstance(n, str))):
+            self._execute("INSERT INTO entity_terms_v3(ns, key, id) VALUES (?, ?, ?)", (ns, key, id))
+
+    def _drop_terms(self, ns: str, ids: list[str]) -> None:
+        """Delete some entities' rows from the answer-key table and its table of changed entities.
+
+        @param ns (str): namespace.
+        @param ids (list[str]): entity ids, at most one batch.
+        @return (None): nothing.
+        """
+        for table in ("entity_terms_v3", "entity_terms_v3_dirty"):
+            self._execute(f"DELETE FROM {table} WHERE ns = ? AND id IN ({_marks(ids)})", [ns, *ids])
+
+    def _refresh_terms(self, ns: str) -> bool:
+        """Re-key the entities of a namespace that a writer changed without updating the answer-key and key tables.
+
+        @param ns (str): namespace.
+        @return (bool): False when changed entities remain because the file is read-only or locked.
+        """
+        if not self._fetch("SELECT 1 AS x FROM entity_terms_v3_dirty WHERE ns = ? LIMIT 1", (ns,)):
+            return True
+        try:
+            with self._atomic():
+                for row in self._fetch(
+                    "SELECT d.id AS id, n.doc AS doc FROM entity_terms_v3_dirty d LEFT JOIN nodes n "
+                    "ON n.ns = d.ns AND n.id = d.id AND n.label = ? WHERE d.ns = ?",
+                    (L_ENTITY, ns),
+                ):
+                    props = {} if row["doc"] is None else json.loads(row["doc"])
+                    if self._keyed:
+                        self._write_keys(ns, row["id"], props)
+                    if row["doc"] is None:
+                        self._drop_terms(ns, [row["id"]])
+                    else:
+                        self._write_terms(ns, row["id"], props)
+        except StoreError as exc:
+            if isinstance(exc, TransientError) or exc.code == "read_only_store":
+                return False
+            raise
+        return True
+
+    async def initialize(self) -> None:
+        await self._off(self._create_schema)
+
+    async def close(self) -> None:
+        """Close the connection on the worker, or directly once interpreter shutdown has stopped the worker.
+
+        @return (None): nothing.
+        """
+        if self._closed:
+            return
+        if self._conn is not None:
+            try:
+                await self._off(self._conn.close)
+            except RuntimeError:
+                self._conn.close()
+        self._closed = True
+        if self._worker is not None:
+            self._worker.shutdown(wait=False)
+
+    async def get_node(self, ns: str, label: str, id: str) -> dict | None:
+        return first_doc(
+            await self._rows(f"{_NODES} FROM nodes n WHERE ns = ? AND id = ? AND label = ?", (ns, id, label))
+        )
+
+    async def node_exists(self, ns: str, label: str, id: str) -> bool:
+        return await self._off(self._has, ns, label, id)
+
+    async def nodes_exist(self, ns: str, label: str, ids: list[str]) -> set[str]:
+        """Return which of the given ids exist as nodes with this label.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param ids (list[str]): candidate node ids.
+        @return (set[str]): the ids that exist.
+        """
+        ids = list(dict.fromkeys(ids))
+        found: set[str] = set()
+        for i in range(0, len(ids), _BATCH):
+            batch = ids[i : i + _BATCH]
+            sql = f"SELECT id FROM nodes WHERE ns = ? AND label = ? AND id IN ({_marks(batch)})"
+            rows = await self._rows(sql, [ns, label, *batch])
+            found.update(r["id"] for r in rows)
+        return found
+
+    async def upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None:
+        await self.upsert_nodes(ns, label, [(id, props)], extra_label=extra_label)
+
+    async def upsert_nodes(
+        self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None
+    ) -> None:
+        """Merge many nodes by namespace and id in one transaction, replacing each stored document.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param rows (list[tuple[str, dict]]): (node id, properties) pairs.
+        @param extra_label (str | None): validated only; the node table has no second label.
+        @return (None): nothing.
+        """
+        if extra_label is not None:
+            quote_label(extra_label)
+        for _, props in rows:
+            require_keys(props)
+
+        def write() -> None:
+            with self._atomic():
+                for id, props in rows:
+                    self._execute(
+                        "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
+                        (ns, id, label, _jv(props)),
+                    )
+                    if self._keyed and label == L_ENTITY:
+                        self._write_keys(ns, id, props)
+                    if label == L_ENTITY and self._termed:
+                        self._write_terms(ns, id, props)
+
+        await self._off(write)
+
+    async def create_edges(
+        self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]
+    ) -> None:
+        """Write edges between existing nodes; a row with an id and a revision replaces that version in place.
+
+        @param ns (str): namespace.
+        @param from_label (str): source node label.
+        @param to_label (str): destination node label.
+        @param rows (list[tuple[str, str, str, dict]]): (edge type, source id, destination id, properties) rows.
+        @return (None): nothing.
+        """
+        for *_, props in rows:
+            require_keys(props)
+        await self._off(self._write_edges, ns, from_label, to_label, rows)
+
+    def _write_edges(self, ns: str, from_label: str, to_label: str, rows: list[tuple[str, str, str, dict]]) -> None:
+        with self._atomic():
+            for type, from_id, to_id, props in rows:
+                if not self._has(ns, from_label, from_id) or not self._has(ns, to_label, to_id):
+                    continue
+                sid, rev, isc, doc = props.get("id"), props.get("revision"), _flag(props.get("is_current")), _jv(props)
+                if (
+                    sid is not None
+                    and rev is not None
+                    and self._execute(
+                        "UPDATE edges SET etype = ?, is_current = ?, doc = ? "
+                        "WHERE ns = ? AND sid = ? AND revision = ? AND from_id = ? AND to_id = ?",
+                        (type, isc, doc, ns, sid, rev, from_id, to_id),
+                    ).rowcount
+                ):
+                    continue
+                self._execute(
+                    "INSERT INTO edges(ns, sid, etype, from_id, to_id, is_current, revision, doc) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (ns, sid, type, from_id, to_id, isc, rev, doc),
+                )
+
+    async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:
+        return None
+
+    async def match_nodes(
+        self,
+        ns: str,
+        label: str,
+        *,
+        equals: dict | None = None,
+        any_of: dict | None = None,
+        order_by: str = "id",
+        skip: int = 0,
+        limit: int = 1000,
+        id_gt: str | None = None,
+    ) -> list[dict]:
+        """Read the nodes of a label matching the filters, in order and one page at a time.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param equals (dict | None): property name to required value.
+        @param any_of (dict | None): property name to accepted values.
+        @param order_by (str): "id" or a property name.
+        @param skip (int): rows to skip.
+        @param limit (int): most rows to return.
+        @param id_gt (str | None): the id to resume after.
+        @return (list[dict]): the node properties.
+        """
+        where = ["n.ns = ?", "n.label = ?"]
+        params: list[Any] = [ns, label]
+        _where_equals("n", equals, where, params)
+        any_of = {key: list(values) for key, values in (any_of or {}).items()}
+        for key, values in sorted(any_of.items()):
+            if not values:
+                where.append("0")
+            elif require_identifier(key) == "id":
+                where.append(f"n.id IN ({_marks(values)})")
+                params += values
+            else:
+                where.append(f"{_prop('n', key)} IN ({_marks(values)})")
+                params += values
+        if id_gt is not None:
+            where.append("n.id > ?")
+            params.append(id_gt)
+        sql = f"{_NODES} FROM {_nodes_from(self._indexed, equals, any_of)} WHERE {' AND '.join(where)}"
+        sql += f" ORDER BY {_order('n', 'id', order_by)}, n.id LIMIT ? OFFSET ?"
+        return docs(await self._rows(sql, [*params, int(limit), int(skip)]))
+
+    async def entities_matching(self, ns: str, keys: Iterable[str]) -> list[dict]:
+        """Read the entities sharing a lookup key with some keys, through the key table instead of a scan.
+
+        @param ns (str): namespace.
+        @param keys (Iterable[str]): the keys, as resolution.lookup_keys derives them.
+        @return (list[dict]): the matching entities' properties, or every entity when the key table is missing or stale.
+        """
+        if not self._keyed or (self._termed and not await self._off(self._refresh_terms, ns)):
+            return docs(await self._rows(f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ?", (ns, L_ENTITY)))
+        keys = sorted(set(keys))
+        found: dict[str, dict] = {}
+        for i in range(0, len(keys), _BATCH):
+            batch = keys[i : i + _BATCH]
+            sql = (
+                f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN "
+                f"(SELECT k.id FROM entity_keys k WHERE k.ns = ? AND k.key IN ({_marks(batch)}))"
+            )
+            found.update((d["id"], d) for d in docs(await self._rows(sql, [ns, L_ENTITY, ns, *batch])))
+        return list(found.values())
+
+    async def answer_candidates(self, ns: str, keys: list[str], every: bool) -> list[dict]:
+        """Read the entities holding any, or every, of some retrieval.answer_keys keys, through the answer-key table.
+
+        @param ns (str): namespace.
+        @param keys (list[str]): the keys.
+        @param every (bool): keep only the entities holding every key, which then fit in one batch.
+        @return (list[dict]): the entities' properties, every entity when the answer-key table is missing or stale.
+        """
+        if not self._termed or not await self._off(self._refresh_terms, ns):
+            return await self.match_nodes(ns, L_ENTITY, limit=-1)
+        found: list[dict] = []
+        for i in range(0, len(keys), _BATCH):
+            batch = keys[i : i + _BATCH]
+            held = f" GROUP BY t.id HAVING count(DISTINCT t.key) = {len(set(batch))}" if every else ""
+            sql = (
+                f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND n.id IN "
+                f"(SELECT t.id FROM entity_terms_v3 t WHERE t.ns = ? AND t.key IN ({_marks(batch)}){held})"
+            )
+            found += docs(await self._rows(sql, [ns, L_ENTITY, ns, *batch]))
+        return found
+
+    async def answer_vocabulary(self, ns: str) -> dict[str, list]:
+        """Read the distinct entity types, current relation types, and property keys of a namespace in SQL.
+
+        @param ns (str): namespace.
+        @return (dict[str, list]): types as [type, placeholder] pairs, relation_types between entities, and the
+            property keys of every entity and current relation between entities.
+        """
+        nodes = await self._rows(
+            _KEYS_OF.format(
+                "s.type AS type, s.placeholder AS placeholder,",
+                "SELECT json_extract(doc, '$.type') AS type, json_extract(doc, '$.placeholder') AS placeholder, "
+                "json_extract(doc, '$.properties_json') AS p FROM nodes WHERE ns = ? AND label = ?",
+            ),
+            (ns, L_ENTITY),
+        )
+        edges = await self._rows(
+            _KEYS_OF.format(
+                "s.type AS type,",
+                f"SELECT r.etype AS type, json_extract(r.doc, '$.properties_json') AS p FROM {_JOIN} "
+                "WHERE r.ns = ? AND a.label = ? AND b.label = ? AND r.is_current = 1",
+            ),
+            (ns, L_ENTITY, L_ENTITY),
+        )
+        return {
+            "types": list(dict.fromkeys((r["type"], r["placeholder"]) for r in nodes)),
+            "relation_types": list(dict.fromkeys(r["type"] for r in edges)),
+            "keys": list(dict.fromkeys(r["key"] for r in (*nodes, *edges) if r["key"] is not None)),
+        }
+
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
+        rows = await self._rows("SELECT count(*) AS n FROM nodes WHERE ns = ? AND label = ?", (ns, label))
+        return rows[0]["n"]
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
+        rows = await self._rows(
+            f"SELECT a.label AS fl, b.label AS tl, r.is_current IS 1 AS active, count(*) AS n FROM {_JOIN} "
+            "WHERE r.ns = ? GROUP BY a.label, b.label, active",
+            (ns,),
+        )
+        return {(r["fl"], r["tl"], bool(r["active"])): r["n"] for r in rows}
+
+    async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
+        """Count the nodes of a label in each namespace.
+
+        @param label (str): node label.
+        @return (dict[str, int]): the count per namespace that holds any.
+        """
+        rows = await self._rows("SELECT ns, count(*) AS n FROM nodes WHERE label = ? GROUP BY ns", (label,))
+        return {r["ns"]: r["n"] for r in rows}
+
+    async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
+        """Count the edges between two node labels in each namespace.
+
+        @param from_label (str): source node label.
+        @param to_label (str): destination node label.
+        @param current_only (bool): count only current versions.
+        @return (dict[str, int]): the count per namespace that holds any.
+        """
+        current = " AND r.is_current = 1" if current_only else ""
+        rows = await self._rows(
+            f"SELECT r.ns AS ns, count(*) AS n FROM {_JOIN} WHERE a.label = ? AND b.label = ?{current} GROUP BY r.ns",
+            (from_label, to_label),
+        )
+        return {r["ns"]: r["n"] for r in rows}
+
+    async def delete_node(self, ns: str, label: str, id: str) -> None:
+        await self.delete_nodes(ns, label, [id])
+
+    async def delete_nodes(self, ns: str, label: str, ids: list[str]) -> None:
+        def delete() -> None:
+            with self._atomic():
+                for i in range(0, len(ids), _BATCH):
+                    batch = ids[i : i + _BATCH]
+                    marks = _marks(batch)
+                    self._execute(
+                        f"DELETE FROM edges WHERE ns = ? AND (from_id IN ({marks}) OR to_id IN ({marks}))",
+                        [ns, *batch, *batch],
+                    )
+                    self._execute(f"DELETE FROM nodes WHERE ns = ? AND id IN ({marks})", [ns, *batch])
+                    if self._termed:
+                        self._drop_terms(ns, batch)
+
+        await self._off(delete)
+
+    async def delete_nodes_by(self, ns: str, label: str, *, equals: dict) -> int:
+        """Delete the nodes of a label matching exact property values, with their edges.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param equals (dict): property name to required value.
+        @return (int): the number of nodes deleted.
+        """
+        where = ["n.ns = ?", "n.label = ?"]
+        params: list[Any] = [ns, label]
+        _where_equals("n", equals, where, params)
+        sql = f"SELECT n.id AS id FROM {_nodes_from(self._indexed, equals, None)} WHERE {' AND '.join(where)}"
+        ids = [r["id"] for r in await self._rows(sql, params)]
+        await self.delete_nodes(ns, label, ids)
+        return len(ids)
+
+    async def create_edge(
+        self, ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict
+    ) -> bool:
+        """Write one edge when both endpoints exist with their labels.
+
+        @param ns (str): namespace.
+        @param type (str): edge type.
+        @param from_label (str): source node label.
+        @param from_id (str): source node id.
+        @param to_label (str): destination node label.
+        @param to_id (str): destination node id.
+        @param props (dict): edge properties.
+        @return (bool): whether both endpoints existed.
+        """
+        if not await self._off(lambda: self._has(ns, from_label, from_id) and self._has(ns, to_label, to_id)):
+            return False
+        await self.create_edges(ns, from_label, to_label, [(type, from_id, to_id, props)])
+        return True
+
+    async def get_current_edge(self, ns: str, id: str) -> dict | None:
+        """Read the current version of an edge.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @return (dict | None): the edge, or None when no version is current.
+        """
+        rows = await self._rows(
+            f"{_EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? AND r.is_current = 1 LIMIT 1", (ns, id)
+        )
+        return edge_row(rows[0]) if rows else None
+
+    async def list_edge_versions(self, ns: str, id: str) -> list[dict]:
+        """Read every version of an edge in revision order.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @return (list[dict]): the versions.
+        """
+        rows = await self._rows(
+            f"{_EDGES} FROM edges r WHERE r.ns = ? AND r.sid = ? ORDER BY r.revision, r.seq", (ns, id)
+        )
+        return [edge_row(r) for r in rows]
+
+    async def edge_versions(
+        self, ns: str, from_label: str | None, to_label: str | None, ids: list[str]
+    ) -> list[dict] | None:
+        """Read edge versions for a bounded list of ids in one query.
+
+        @param ns (str): namespace.
+        @param from_label (str | None): source label, or None for any.
+        @param to_label (str | None): target label, or None for any.
+        @param ids (list[str]): edge ids.
+        @return (list[dict] | None): rows grouped by requested id in revision order, or None for more than 256 ids.
+        """
+        if len(ids) > 256:
+            return None
+        if not ids:
+            return []
+        where, params = [f"r.ns = ? AND r.sid IN ({_marks(ids)})"], [ns, *ids]
+        for clause, label in (("a.label = ?", from_label), ("b.label = ?", to_label)):
+            if label is not None:
+                where.append(clause)
+                params.append(label)
+        rows = await self._rows(f"{_EDGES} FROM {_JOIN} WHERE {' AND '.join(where)} ORDER BY r.revision, r.seq", params)
+        order = {rid: i for i, rid in enumerate(ids)}
+        return sorted((edge_row(r) for r in rows), key=lambda row: order[row["props"]["id"]])
+
+    async def update_current_edge(self, ns: str, id: str, props: dict) -> None:
+        """Merge properties into the current version of an edge.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param props (dict): the properties to set.
+        @return (None): nothing.
+        """
+        require_keys(props)
+        merged = await merged_current_edge(self, ns, id, props)
+        if merged is None:
+            return
+        sets, params = ["doc = ?"], [_jv(merged)]
+        for field, value in (("is_current", _flag(merged.get("is_current"))), ("revision", merged.get("revision"))):
+            if field in props:
+                sets.append(f"{field} = ?")
+                params.append(value)
+        sql = f"UPDATE edges SET {', '.join(sets)} WHERE ns = ? AND sid = ? AND is_current = 1"
+        await self._write(sql, [*params, ns, id])
+
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
+        if revisions is None:
+            return await self._write("DELETE FROM edges WHERE ns = ? AND sid = ?", (ns, id))
+        revs = [int(r) for r in revisions]
+        marks = ", ".join("?" * len(revs))
+        return await self._write(
+            f"DELETE FROM edges WHERE ns = ? AND sid = ? AND revision IN ({marks})", (ns, id, *revs)
+        )
+
+    async def match_edges(
+        self,
+        ns: str,
+        *,
+        from_label: str,
+        to_label: str | None = None,
+        type: str | None = None,
+        from_id: str | None = None,
+        to_id: str | None = None,
+        from_in: list[str] | None = None,
+        to_in: list[str] | None = None,
+        current_only: bool = False,
+        equals: dict | None = None,
+        order_by: str = "id",
+        skip: int = 0,
+        limit: int = 1000,
+        id_gt: str | None = None,
+    ) -> list[dict]:
+        """Read the edges matching the filters, in order and one page at a time.
+
+        @param ns (str): namespace.
+        @param from_label (str): source node label.
+        @param to_label (str | None): destination node label, or None for any.
+        @param type (str | None): edge type, or None for any.
+        @param from_id (str | None): source node id.
+        @param to_id (str | None): destination node id.
+        @param from_in (list[str] | None): accepted source node ids.
+        @param to_in (list[str] | None): accepted destination node ids.
+        @param current_only (bool): read only current versions.
+        @param equals (dict | None): property name to required value.
+        @param order_by (str): "id", "revision", or a property name.
+        @param skip (int): rows to skip.
+        @param limit (int): most rows to return.
+        @param id_gt (str | None): the edge id to resume after.
+        @return (list[dict]): the edges.
+        """
+        where = ["r.ns = ?", "a.label = ?"]
+        params: list[Any] = [ns, from_label]
+        for clause, value in (
+            ("b.label = ?", to_label),
+            ("r.etype = ?", type),
+            ("r.from_id = ?", from_id),
+            ("r.to_id = ?", to_id),
+            ("r.sid > ?", id_gt),
+        ):
+            if value is not None:
+                where.append(clause)
+                params.append(value)
+        for column, values in (("r.from_id", from_in), ("r.to_id", to_in)):
+            if values is not None:
+                where.append(f"{column} IN ({_marks(values)})" if values else "0")
+                params += values
+        if current_only:
+            where.append("r.is_current = 1")
+        _where_equals("r", equals, where, params)
+        sid = "+r.sid" if any(v is not None for v in (from_id, to_id, from_in, to_in)) else "r.sid"
+        ob = {"id": f"{sid}, r.revision", "revision": "r.revision"}.get(order_by) or _order("r", "sid", order_by)
+        sql = f"{_EDGES} FROM {_JOIN} WHERE {' AND '.join(where)} ORDER BY {ob}, r.from_id, r.to_id, r.etype, r.seq"
+        rows = await self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)])
+        return [edge_row(r) for r in rows]
+
+    async def child_nodes(
+        self,
+        ns: str,
+        parent_label: str,
+        parent_id: str,
+        edge_type: str,
+        child_label: str,
+        *,
+        order_by: str | None = None,
+    ) -> list[dict]:
+        """Read the nodes an edge type points to from one parent node.
+
+        @param ns (str): namespace.
+        @param parent_label (str): parent node label, unused since ids are unique per namespace.
+        @param parent_id (str): parent node id.
+        @param edge_type (str): edge type.
+        @param child_label (str): child node label.
+        @param order_by (str | None): a property to sort children by, or None.
+        @return (list[dict]): the child node properties.
+        """
+        order = "" if order_by is None else f" ORDER BY {_order('n', 'id', order_by)}"
+        rows = await self._rows(
+            f"{_NODES} FROM edges r JOIN nodes n ON n.ns = r.ns AND n.id = r.to_id "
+            f"WHERE r.ns = ? AND r.from_id = ? AND r.etype = ? AND n.label = ?{order}",
+            (ns, parent_id, edge_type, child_label),
+        )
+        return docs(rows)
+
+    async def delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None:
+        await self._write(
+            "DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", (ns, type, id, id)
+        )
+
+
+def _reset_after_fork() -> None:
+    """Give every open store in a forked child its own worker thread and connection.
+
+    @return (None): nothing.
+    """
+    for store in list(_LIVE):
+        store._after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)

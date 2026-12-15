@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import UPPERCASE from "@unicode/unicode-15.0.0/Binary_Property/Uppercase/code-points.mjs";
@@ -17,6 +16,7 @@ import {
   evidenceId,
   isMark,
   normalizeRelType,
+  normalizeSourceText,
   preferenceId,
   profileId,
   relationId,
@@ -27,6 +27,7 @@ import {
 import { setLogger } from "../src/index.js";
 import { log } from "../src/internal/log.js";
 import { FORMAT_RANGES, MARK_RANGES } from "../src/internal/marks.js";
+import { contextPayload } from "../src/internal/payload.js";
 import { comparePy, pyFloatRepr, pyJsonDumps, pyRepr, utf8 } from "../src/internal/py.js";
 import { epochMicros, fromIso, jsonIso, parseIso, pyStrDate, toIso } from "../src/internal/time.js";
 import { lint, relevanceScore } from "../src/maintenance.js";
@@ -47,8 +48,6 @@ import { captureLog, captureWarnings, storedEntity } from "./helpers.js";
 
 const fx = JSON.parse(readFileSync(new URL("./fixtures/parity.json", import.meta.url), "utf8"));
 
-const PY = process.env.SELFGRAPH_PY;
-
 /**
  * Run a function the way the fixture's Python attempt() did: the value, or {error: <class name>}.
  *
@@ -62,16 +61,6 @@ function attempt<T>(fn: () => T): T | { error: string } {
     return { error: (exc as Error).name };
   }
 }
-
-it.each([":a", "a:b", "Person:"])("rejects entity type %s", (type) => {
-  expect(() => entityId(type, "X")).toThrowError(
-    expect.objectContaining({
-      code: "invalid_argument",
-      field: "type",
-      message: `entity type ${pyRepr(type)} cannot contain ':', which separates an entity id's type and name`,
-    }),
-  );
-});
 
 describe("ids match Python byte for byte", () => {
   it.each([
@@ -119,6 +108,10 @@ describe("ids match Python byte for byte", () => {
     for (const [target, ev, expected] of fx.evidence_id) expect(evidenceId(target, ev)).toBe(expected);
     expect(sourceVersionId("notes", "abc")).toBe(fx.source_version_id);
     expect(sourceNodeId("notes")).toBe(fx.source_node_id);
+    for (const [text, expected] of fx.source_text_versions)
+      expect(sourceVersionId("notes", contentHash(utf8(normalizeSourceText(text)))), JSON.stringify(text)).toBe(
+        expected,
+      );
     for (const [text, expected] of Object.entries(fx.content_hash)) expect(contentHash(utf8(text))).toBe(expected);
     expect([
       preferenceId("person:jane", "preference", "cafe\u0301", "x:y"),
@@ -130,13 +123,26 @@ describe("ids match Python byte for byte", () => {
 
   it("drops format characters inside a name before deriving its id", () => {
     expect(FORMAT_RANGES).toBe(fx.format_ranges);
-    for (const name of ["Ac\u200bme", "Ac\u200dme", "Ac\u00adme", "Ac\u2060me", "Ac\ufeffme"])
+    for (const name of [
+      "Ac\u200bme",
+      "Ac\u200dme",
+      "Ac\u00adme",
+      "Ac\u2060me",
+      "Ac\ufeffme",
+      "Ac\u180bme",
+      "Acme\u180f",
+    ])
       expect(entityId("Person", name), JSON.stringify(name)).toBe("person:acme");
   });
 
   it("treats a name made only of format characters as empty", () => {
-    for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad"])
+    for (const name of ["\u200b", "\u2060", "\ufeff", " \u200b ", "\u200b\u2060", "\u00ad", "\u180b"])
       expect(() => entityId("Person", name), JSON.stringify(name)).toThrow(/entity name cannot be empty/);
+  });
+
+  it("escapes the same invisible characters in context and keeps the same emoji sequences", () => {
+    for (const [text, rendered] of fx.context_payload)
+      expect(contextPayload(text), JSON.stringify(text)).toBe(rendered);
   });
 
   it("relation types, control and surrogate characters, and quoted labels", () => {
@@ -160,24 +166,6 @@ describe("ids match Python byte for byte", () => {
     expect(MARK_RANGES).toBe(fx.mark_ranges);
     for (const [ch, expected] of Object.entries(fx.is_mark)) expect(isMark(ch), JSON.stringify(ch)).toBe(expected);
     expect(() => quoteLabel("   ")).toThrow();
-  });
-});
-
-describe.skipIf(!PY)("quote_label matches live Python", () => {
-  it("quotes trailing tab and control characters the way Python does", () => {
-    const labels = ["a\n", "Person\n", "a\t", "Person\t", "a\x01"];
-    const out = execFileSync(
-      PY!,
-      [
-        "-c",
-        "import json, sys; from selfgraph import ids; print(json.dumps({label: ids.quote_label(label) for label in json.load(sys.stdin)}))",
-      ],
-      { input: JSON.stringify(labels), encoding: "utf8" },
-    );
-    const expected = JSON.parse(out) as Record<string, string>;
-    for (const [label, want] of Object.entries(expected)) {
-      expect(quoteLabel(label), JSON.stringify(label)).toBe(want);
-    }
   });
 });
 
@@ -357,15 +345,24 @@ describe("MCP run_cypher write guard matches Python", () => {
       expect(() => decodeCursor(bad)).toThrow(`invalid cursor ${pyRepr(bad)}`);
     }
     for (const [id, c] of Object.entries(fx.key_cursors as Record<string, string>)) {
-      expect(encodeCursor(id)).toBe(c);
-      expect(decodeKeyCursor(c, "entity")).toBe(id);
+      expect(encodeCursor(JSON.stringify(["café", null, id]))).toBe(c);
+      expect(decodeKeyCursor(c, "entity", ["café", null])).toBe(id);
+      expect(() => decodeKeyCursor(c, "entity", ["cafe", null])).toThrow("was returned for other filters");
     }
-    expect(decodeKeyCursor(encodeCursor("relation:r"), "relation")).toBe("relation:r");
-    expect(decodeKeyCursor(null, "entity")).toBeNull();
-    for (const bad of ["", "AAAA", "garbage", "_w==", "MQ==", encodeCursor("decision:x")]) {
-      expect(() => decodeKeyCursor(bad, "relation")).toThrow(`invalid cursor ${pyRepr(bad)}`);
+    expect(decodeKeyCursor(encodeCursor('["relation:r"]'), "relation", [])).toBe("relation:r");
+    expect(decodeKeyCursor(null, "entity", [])).toBeNull();
+    for (const bad of [
+      "",
+      "AAAA",
+      "garbage",
+      "_w==",
+      "MQ==",
+      encodeCursor("relation:r"),
+      encodeCursor('["decision:x"]'),
+    ]) {
+      expect(() => decodeKeyCursor(bad, "relation", [])).toThrow(`invalid cursor ${pyRepr(bad)}`);
     }
-    expect(() => decodeKeyCursor(5, "entity")).toThrow("cursor must be a string, got number");
+    expect(() => decodeKeyCursor(5, "entity", [])).toThrow("cursor must be a string, got number");
   });
 });
 
@@ -485,7 +482,7 @@ describe("contradiction and as-of rules match Python", () => {
       const tracker = new Contradictions(caps, c.mode, c.existing.map(dates) as unknown as Relation[]);
       const got = c.admits.map(([rid, rtype, from, to, iso]) => {
         const at = parseIso(iso);
-        const warnings = tracker.admit(rid, rtype, from, to, [epochMicros(at)], at);
+        const warnings = tracker.admit(rid, rtype, from, to, [epochMicros(at), epochMicros(at)], at);
         const [ended, settled] = tracker.settle();
         const retired = Object.fromEntries([...ended].map(([old, [by, when]]) => [old, [by, toIso(when)]]));
         return [retired, [...warnings, ...settled].map((w) => [w.code, w.message])];

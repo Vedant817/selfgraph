@@ -1,14 +1,14 @@
 import { z } from "zod";
 
 import { ValidationError } from "./errors.js";
-import { canonicalEntityId, normalizeRelType } from "./ids.js";
+import { canonicalEntityId, entityId, normalizeRelType } from "./ids.js";
 import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
 import {
   didYouMean,
-  hasSurrogate,
   isBlank,
+  isUnstorable,
   keyHint,
   rejectProtoKeys,
   requireCleanJson,
@@ -44,10 +44,12 @@ export type Stance = z.infer<typeof Stance>;
 export const Status = z.enum(["active", "completed", "reversed"]);
 export type Status = z.infer<typeof Status>;
 
+export type Outcome = "created" | "updated" | "unchanged";
+
 export const DEFAULT_STANCE: Stance = "preference";
 export const DEFAULT_STATUS: Status = "completed";
 
-export const LLM_DEFAULTS = { temperature: 0, max_retries: 3, timeout: 120, concurrency: 4 } as const;
+export const LLM_DEFAULTS = { temperature: 0, max_retries: 3, timeout: 120, concurrency: 4, max_tokens: 8192 } as const;
 
 export const DateTimeInput = z.union([z.date(), z.string()]).transform((value, ctx) => {
   if (value instanceof Date) {
@@ -70,7 +72,7 @@ export type DateTimeInput = z.input<typeof DateTimeInput>;
 
 const nullable = <T extends z.ZodType>(schema: T) => schema.nullish().transform((v) => v ?? null);
 export const optString = nullable(z.string());
-export const optNumber = nullable(z.number());
+const optNumber = nullable(z.number());
 export const optInt = nullable(z.number().int());
 const optDate = nullable(DateTimeInput);
 const props = <V extends z.ZodType<JsonValue>>(label: string, values?: V) =>
@@ -105,12 +107,19 @@ const noControl = (label: string) =>
   });
 
 export interface Evidence {
+  /** The source the fact was read from. */
   source_id: string;
+  /** The source version the fact was read from. */
   source_version: string;
+  /** The chunk of that source version, when it was split. */
   chunk_id: string | null;
+  /** The text that states the fact. */
   quote: string | null;
+  /** Where the quote starts, in characters into the source text. */
   start_offset: number | null;
+  /** Where the quote ends, in characters into the source text. */
   end_offset: number | null;
+  /** How sure the extractor was, from 0 to 1. */
   confidence: number | null;
 }
 
@@ -125,94 +134,204 @@ export const EvidenceSchema = z.object({
 });
 
 export interface Entity {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
+  /** The deterministic id, type:name in slug form. */
   id: string;
+  /** The entity type, the schema's name when one matches. */
   type: string;
+  /** The display name. */
   name: string;
+  /** Other names the entity is known by. */
   aliases: string[];
+  /** Ids in other systems, by system name. */
   external_ids: Record<string, string>;
+  /** Stored properties, as JSON values. */
   properties: JsonObject;
+  /** How many distinct sources mention the entity. */
   source_count: number;
+  /** When the entity was first stored. */
   created_at: Date;
+  /** When the entity was last written. */
   updated_at: Date;
+  /** The last stored relevance score; null until maintenance decay runs. */
   relevance: number | null;
+  /** When relevance was stored. */
   relevance_at: Date | null;
+  /** True when stored only because a fact referenced it. */
   placeholder: boolean;
 }
 
 export interface Certification {
+  /** Who certified the relation. */
   by: string;
+  /** When the certification took effect. */
   at: Date;
+  /** When the certification ended; null while it is in force. */
   until: Date | null;
 }
 
-export interface Relation {
-  warnings: InsertWarning[];
-  id: string;
-  revision: number;
-  from_entity: string;
-  type: string;
-  to_entity: string;
-  properties: JsonObject;
+export interface Correction {
+  /** The event time the version had before. */
   event_time: Date | null;
+  /** When the correction was written. */
+  at: Date;
+}
+
+export interface Relation {
+  /** Warnings this write call raised; empty when the record is read back. */
+  warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
+  /** The deterministic id, the same for every version. */
+  id: string;
+  /** The version number, from 1. */
+  revision: number;
+  /** The id of the entity the relation starts at. */
+  from_entity: string;
+  /** The relation type in UPPER_SNAKE form. */
+  type: string;
+  /** The id of the entity the relation ends at. */
+  to_entity: string;
+  /** Stored properties, as JSON values. */
+  properties: JsonObject;
+  /** When the fact became true in the world, if known. */
+  event_time: Date | null;
+  /** When this version was stored. */
   created_at: Date;
+  /** True for the version in force now. */
   is_current: boolean;
+  /** How many distinct sources state the relation. */
   source_count: number;
+  /** When this version stopped being true; null while current. */
   invalidated_at: Date | null;
+  /** The version id that replaced this one. */
   invalidated_by: string | null;
+  /** When the retirement was written. */
   invalidated_known_at: Date | null;
+  /** The last stored relevance score; null until maintenance decay runs. */
   relevance: number | null;
+  /** When relevance was stored. */
   relevance_at: Date | null;
+  /** When the version was last certified as verified. */
   certified_at: Date | null;
+  /** Who last certified the version. */
   certified_by: string | null;
+  /** Every certification of this version, oldest first. */
   certifications: Certification[];
+  /** Earlier event times this version had, oldest first. */
+  corrections: Correction[];
+}
+
+export interface CorrectedRelation {
+  /** The corrected version. */
+  relation: Relation;
+  /** The ids of relations whose validity the correction changed. */
+  changed: string[];
 }
 
 export interface Preference {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
+  /** The deterministic id, the same for every version. */
   id: string;
+  /** The version number, from 1. */
   revision: number;
+  /** The id of the subject's preference profile. */
   profile_id: string;
+  /** The id of the entity that holds the preference. */
   subject_entity: string;
+  /** preference or disinterest. */
   stance: Stance;
+  /** What the preference is about, such as database. */
   key: string;
+  /** The id of the entity preferred or not. */
   value_entity: string;
+  /** The id of an entity that scopes the preference, if any. */
   about_entity: string | null;
+  /** How strong the preference is, from 0 to 1. */
   strength: number | null;
+  /** Stored properties, as JSON values. */
   properties: JsonObject;
+  /** When the preference became true in the world, if known. */
   event_time: Date | null;
+  /** When this version was stored. */
   created_at: Date;
+  /** True for the version in force now. */
   is_current: boolean;
+  /** When this version stopped being true; null while current. */
+  invalidated_at: Date | null;
+  /** The version id that replaced this one. */
+  invalidated_by: string | null;
+  /** When the retirement was written. */
+  invalidated_known_at: Date | null;
+  /** Earlier event times this version had, oldest first. */
+  corrections: Correction[];
+}
+
+export interface CorrectedPreference {
+  /** The corrected version. */
+  preference: Preference;
+  /** The ids of preferences whose validity the correction changed. */
+  changed: string[];
 }
 
 export interface DecisionStep {
+  /** The step's position in the trace, from 0. */
   order: number;
+  /** The id of the relation the step follows. */
   relation_id: string;
+  /** The id of the relation's start entity. */
   from_entity: string;
+  /** The id of the relation's end entity. */
   to_entity: string;
 }
 
 export interface DecisionTrace {
+  /** Warnings this write call raised; empty when the record is read back. */
   warnings: InsertWarning[];
+  /** What this write did to the record; null when the record is read back. */
+  outcome: Outcome | null;
+  /** The deterministic id, from the actor and title. */
   id: string;
+  /** The id of the entity that made the decision. */
   actor_entity: string | null;
+  /** A short name for the decision. */
   title: string;
+  /** What was decided. */
   summary: string | null;
+  /** Why it was decided. */
   rationale: string | null;
+  /** active, completed, or reversed. */
   status: Status;
+  /** The id of the entity the decision chose. */
   outcome_entity: string | null;
+  /** The ids of the entities it considered and passed over. */
   alternative_entities: string[];
+  /** The relations the reasoning followed, in order. */
   steps: DecisionStep[];
+  /** When the decision was made, if known. */
   event_time: Date | null;
+  /** When the decision was first stored. */
   created_at: Date;
+  /** When the decision was last written. */
   updated_at: Date;
 }
 
 export interface InsertWarning {
+  /** The warning code; docs/errors.md has a section for each. */
   code: string;
+  /** What happened, naming the ids involved. */
   message: string;
+  /** The source the warning is about, if any. */
   source_id: string | null;
+  /** The chunk the warning is about, if any. */
   chunk_id: string | null;
+  /** The merge record to pass to unmerge, for entity_merged. */
   merge_id: string | null;
 }
 
@@ -228,35 +347,61 @@ export function insertWarning(code: string, message: string): InsertWarning {
 }
 
 export interface MergeRewrite {
+  /** relation, preference, or decision. */
   kind: "relation" | "preference" | "decision";
+  /** The id of the record after the rewrite. */
   id: string;
+  /** The record before the merge. */
   original: JsonObject;
+  /** The record as the merge wrote it. */
   rewritten: JsonObject;
+  /** True when the rewritten id was already stored before the merge. */
   existed: boolean;
+  /** True when the relation became a self-loop and was dropped. */
   dropped: boolean;
+  /** The evidence of a dropped relation, kept so unmerge restores it. */
   evidence: Evidence[];
+  /** For each evidence row, the merges that carried it; empty when all were direct. */
+  evidence_via: string[][];
 }
 
 export interface MergeRecord {
+  /** The merge id to pass to unmerge. */
   id: string;
+  /** The id of the entity that was kept. */
   survivor_id: string;
+  /** The id of the entity merged into it. */
   absorbed_id: string;
+  /** The absorbed entity's input, restored by unmerge. */
   absorbed: JsonObject;
+  /** Why the entities matched, such as alias. */
   reason: string;
+  /** How sure the resolver was, from 0 to 1. */
   confidence: number;
+  /** The first source that caused the merge. */
   source_id: string | null;
+  /** Every source that caused the merge. */
   source_ids: string[];
+  /** The aliases the merge added to the survivor. */
   added_aliases: string[];
+  /** The external id keys the merge added to the survivor. */
   added_external_ids: string[];
+  /** The property keys the merge added to the survivor. */
   added_properties: string[];
+  /** Each relation, preference, and decision the merge moved. */
   rewrites: MergeRewrite[];
+  /** When the merge was stored. */
   created_at: Date;
+  /** When the merge was undone; null while it is live. */
   reverted_at: Date | null;
 }
 
 export interface SourceDiff {
+  /** Relation ids both the old and new source text state. */
   kept: string[];
+  /** Relation ids only the new source text states. */
   added: string[];
+  /** Relation ids only older versions stated, now retired. */
   retired: string[];
 }
 
@@ -269,6 +414,35 @@ export interface SourceVersion {
   created_at: Date;
 }
 
+export interface SourceInfo {
+  id: string;
+  source_id: string;
+  source_version: string | null;
+  versions: SourceVersion[];
+  created_at: Date | null;
+  retired_at: Date | null;
+  entities: number;
+  relations: number;
+  preferences: number;
+  decisions: number;
+}
+
+export interface SourceRetireResult {
+  source_id: string;
+  source_diff: SourceDiff;
+  warnings: InsertWarning[];
+}
+
+export interface Tombstone {
+  id: string;
+  kind: "entity" | "relation";
+  type: string;
+  cause: "delete" | "prune" | "dedupe";
+  deleted_at: Date;
+  from_entity: string | null;
+  to_entity: string | null;
+}
+
 export const TIMELINE_CHANGES = [
   "entity_created",
   "relation_added",
@@ -278,18 +452,21 @@ export const TIMELINE_CHANGES = [
   "relation_uncertified",
   "preference_added",
   "preference_revised",
+  "preference_retired",
   "decision_created",
   "decision_updated",
   "entity_merged",
   "entity_unmerged",
   "source_version_added",
+  "entity_deleted",
+  "relation_deleted",
 ] as const;
 export type TimelineChange = (typeof TIMELINE_CHANGES)[number];
 
 export interface TimelineEvent {
   at: Date;
   change: TimelineChange;
-  record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion;
+  record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion | Tombstone;
 }
 
 export interface GraphDiff {
@@ -303,30 +480,62 @@ export interface GraphDiff {
   relations_uncertified: Relation[];
   preferences_added: Preference[];
   preferences_revised: Preference[];
+  preferences_retired: Preference[];
   decisions_created: DecisionTrace[];
   decisions_updated: DecisionTrace[];
   entities_merged: MergeRecord[];
   entities_unmerged: MergeRecord[];
   source_versions_added: SourceVersion[];
+  entities_deleted: Tombstone[];
+  relations_deleted: Tombstone[];
   limitations: string[];
   next_cursor: string | null;
 }
 
-export interface InsertResult {
-  source_id: string | null;
-  source_version: string | null;
-  created_at: Date;
-  entities: Entity[];
-  relations: Relation[];
-  preferences: Preference[];
-  decisions: DecisionTrace[];
-  warnings: InsertWarning[];
-  merges: MergeRecord[];
-  tiers: Record<string, string>;
-  source_diff: SourceDiff | null;
+/**
+ * Count no record of any kind as created, updated, or unchanged.
+ *
+ * @return (Record<string, Record<Outcome, number>>): zero of each outcome for entities, relations, preferences, and decisions.
+ */
+export function noOutcomes(): Record<string, Record<Outcome, number>> {
+  return Object.fromEntries(
+    ["entities", "relations", "preferences", "decisions"].map((kind) => [
+      kind,
+      { created: 0, updated: 0, unchanged: 0 },
+    ]),
+  );
 }
 
-export type SyncStatus = "unchanged" | "added" | "updated" | "removed";
+export interface InsertResult {
+  /** The source the facts were read from, if any. */
+  source_id: string | null;
+  /** The version of the source text this insert stored. */
+  source_version: string | null;
+  /** When the insert ran. */
+  created_at: Date;
+  /** The entities written. */
+  entities: Entity[];
+  /** The relation versions written. */
+  relations: Relation[];
+  /** The preference versions written. */
+  preferences: Preference[];
+  /** The decision traces written. */
+  decisions: DecisionTrace[];
+  /** What went wrong or was changed, with a code each. */
+  warnings: InsertWarning[];
+  /** The entity merges entity resolution made. */
+  merges: MergeRecord[];
+  /** The engine that ran, by capability, such as extraction. */
+  tiers: Record<string, string>;
+  /** With replace_source, the relations kept, added, and retired. */
+  source_diff: SourceDiff | null;
+  /** Whether the insert created, updated, or left unchanged the source. */
+  status: Outcome;
+  /** Per record kind, how many records were created, updated, or unchanged. */
+  outcomes: Record<string, Record<Outcome, number>>;
+}
+
+export type SyncStatus = "unchanged" | "added" | "updated" | "removed" | "failed";
 
 export interface SyncedSource {
   source_id: string;
@@ -382,6 +591,14 @@ export interface CodeFile {
   source_diff: SourceDiff | null;
 }
 
+export interface CodeTotals {
+  files: Record<string, number>;
+  skipped: number;
+  entities: number;
+  relations: number;
+  retired: number;
+}
+
 export interface CodeIndexResult {
   roots: string[];
   files: CodeFile[];
@@ -389,6 +606,7 @@ export interface CodeIndexResult {
   notices: CodeNotice[];
   ignored: number;
   warnings: InsertWarning[];
+  totals: CodeTotals;
 }
 
 export interface UnmergeResult {
@@ -432,6 +650,8 @@ export interface PruneResult {
   certified: string[];
   /** The live merge records a removed entity takes with it, whose unmerge is then lost. */
   merge_ids: string[];
+  /** Each relation that keeps its newest version with how many older versions retired_before removes. */
+  retired_versions: Record<string, number>;
   /** The delete counts; absent on a dry run. */
   deleted?: DeleteResult;
   note: string | null;
@@ -476,6 +696,16 @@ export interface RenameTypeResult {
   warnings: InsertWarning[];
 }
 
+export interface RetypeResult {
+  entity: Entity;
+  old_id: string;
+  old_type: string;
+  relations: number;
+  preferences: number;
+  decisions: number;
+  warnings: InsertWarning[];
+}
+
 export interface DuplicateEntityGroup {
   entities: string[];
   reason: "external_id" | "alias" | "similarity";
@@ -517,8 +747,8 @@ export const EvidenceInput = z.strictObject({
   source_id: noControl("evidence source_id"),
   chunk_id: nullable(noControl("evidence chunk_id")),
   quote: nullable(z.string()).transform((value) => {
-    if (value !== null && hasSurrogate(value)) {
-      throw new ValidationError("evidence quote cannot contain unpaired surrogate characters");
+    if (value !== null && isUnstorable(value)) {
+      throw new ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters");
     }
     return value;
   }),
@@ -544,16 +774,25 @@ export const CertificationInput = z
   })
   .transform((value) => {
     if (value.at === null) throw new ValidationError("certification at must be a datetime or ISO 8601 text");
+    if (value.at.getTime() > Date.now()) throw new ValidationError("certification at must not be in the future");
     return value as typeof value & { at: Date };
   });
 export type CertificationInput = DeepReadonly<z.input<typeof CertificationInput>>;
 export type ParsedCertificationInput = z.output<typeof CertificationInput>;
 
+const EntityRefInput = z.strictObject({ type: z.string(), name: z.string() });
+export type EntityRef = string | DeepReadonly<z.input<typeof EntityRefInput>>;
+const entityRef = z.preprocess((value: EntityRef) => {
+  if (!isPlainObject(value)) return value;
+  const ref = parseOrThrow(EntityRefInput, value, "entity reference");
+  return entityId(ref.type, ref.name);
+}, z.string());
+
 export const RelationInput = z.strictObject({
   id: optString,
-  from_entity: z.string(),
+  from_entity: entityRef,
   type: z.string().transform(normalizeRelType),
-  to_entity: z.string(),
+  to_entity: entityRef,
   properties: props("relation property"),
   event_time: optDate,
   evidence: z.array(EvidenceInput).default([]),
@@ -567,11 +806,11 @@ export type ParsedRelationInput = z.output<typeof RelationInput>;
 
 export const PreferenceInput = z.strictObject({
   id: optString,
-  subject_entity: z.string(),
+  subject_entity: entityRef,
   stance: Stance.default(DEFAULT_STANCE),
   key: noControl("preference key"),
-  value_entity: z.string(),
-  about_entity: optString,
+  value_entity: entityRef,
+  about_entity: nullable(entityRef),
   strength: optNumber,
   properties: props("preference property"),
   event_time: optDate,
@@ -583,11 +822,11 @@ export const DecisionTraceInput = z.strictObject({
   id: optString,
   title: z.string(),
   steps: z.array(z.string()).default([]),
-  actor_entity: optString,
+  actor_entity: nullable(entityRef),
   summary: optString,
   rationale: optString,
-  outcome_entity: optString,
-  alternative_entities: z.array(z.string()).default([]),
+  outcome_entity: nullable(entityRef),
+  alternative_entities: z.array(entityRef).default([]),
   status: nullable(Status),
   event_time: optDate,
 });
@@ -602,6 +841,7 @@ export const Extraction = z.strictObject({
 });
 export type Extraction = DeepReadonly<z.input<typeof Extraction>>;
 export type ParsedExtraction = z.output<typeof Extraction>;
+export type ExportFacts = Extraction;
 export type FactsInput = Omit<Extraction, "relations"> & {
   readonly relations?: ReadonlyArray<
     Omit<RelationInput, "evidence"> & {
@@ -663,7 +903,7 @@ export function conflictingPrefix(provider: string, model: string, baseUrl: stri
  * @param model (string): the configured model.
  * @param baseUrl (string | null | undefined): the configured base URL.
  */
-export function requireMatchingPrefix(provider: string, model: string, baseUrl: string | null | undefined): void {
+function requireMatchingPrefix(provider: string, model: string, baseUrl: string | null | undefined): void {
   const prefix = conflictingPrefix(provider, model, baseUrl);
   if (prefix !== null) {
     throw new ValidationError(`provider ${pyRepr(provider)} conflicts with model prefix ${pyRepr(prefix)}`, {
@@ -688,16 +928,52 @@ function requireProvider(config: { provider: string; base_url?: string | null })
   });
 }
 
+const MASK = "**********";
+const inspectCustom = Symbol.for("nodejs.util.inspect.custom");
+
+export class SecretStr {
+  readonly #value: string;
+
+  constructor(value: string) {
+    this.#value = value;
+  }
+
+  /** Read the secret in clear. @return (string): the secret. */
+  getSecretValue(): string {
+    return this.#value;
+  }
+
+  toString(): string {
+    return MASK;
+  }
+
+  toJSON(): string {
+    return MASK;
+  }
+
+  [inspectCustom](): string {
+    return `SecretStr('${MASK}')`;
+  }
+}
+
+const optSecret = nullable(
+  z
+    .preprocess((v: string | SecretStr) => (v instanceof SecretStr ? v.getSecretValue() : v), z.string())
+    .refine((v) => v !== MASK, "the masked placeholder is not a key; pass the real key")
+    .transform((v) => new SecretStr(v)),
+);
+
 export const LLMConfig = z
   .strictObject({
     provider: z.string(),
     model: z.string(),
-    api_key: optString,
+    api_key: optSecret,
     base_url: optString,
     temperature: z.number().default(LLM_DEFAULTS.temperature),
     max_retries: z.number().int().min(0).default(LLM_DEFAULTS.max_retries),
     timeout: z.number().positive().nullable().default(LLM_DEFAULTS.timeout),
     concurrency: z.number().int().min(1).default(LLM_DEFAULTS.concurrency),
+    max_tokens: z.number().int().min(1).nullable().default(null),
   })
   .superRefine((config) => {
     requireMatchingPrefix(config.provider, config.model, config.base_url);
@@ -753,6 +1029,9 @@ export interface ContextEvidence {
   kind: "passage" | "relation" | "preference" | "decision" | "entity";
   id: string;
   text: string;
+  source_id: string | null;
+  source_version: string | null;
+  source_ids: string[];
 }
 
 export type CitationEvidence =
@@ -763,7 +1042,7 @@ export type CitationEvidence =
 
 type CitationRecord = Pick<ContextEvidence, "n" | "text"> & Partial<Pick<ContextEvidence, "kind" | "id">>;
 
-export type ContextLabel = "certified" | "via_hub";
+export type ContextLabel = "certified" | "conflict" | "via_hub" | "reversed";
 
 export interface ContextRecord {
   kind: ContextEvidence["kind"];
@@ -771,11 +1050,21 @@ export interface ContextRecord {
   text: string;
   labels: ContextLabel[];
   n: number | null;
+  source_id: string | null;
+  source_version: string | null;
+  source_ids: string[];
 }
 
 export interface ContextData {
   subgraph: Subgraph;
   records: ContextRecord[];
+}
+
+export interface RelationConflict {
+  endpoint: string;
+  side: "from" | "to";
+  type: string;
+  relations: string[];
 }
 
 export interface RetrievalResult {
@@ -789,6 +1078,7 @@ export interface RetrievalResult {
   hubs: string[];
   evidence?: ContextEvidence[];
   context_records: ContextRecord[];
+  conflicts: RelationConflict[];
   truncated?: boolean;
 }
 
@@ -858,6 +1148,14 @@ export interface ImpactResult {
   truncated: boolean;
 }
 
+export interface ChangeImpactResult {
+  changed: Entity[];
+  reached: ImpactedEntity[];
+  deleted: string[];
+  notices: CodeNotice[];
+  truncated: boolean;
+}
+
 export interface PathStep {
   relation: Relation;
   direction: "out" | "in";
@@ -874,7 +1172,7 @@ export interface PathResult {
 
 export interface TermCoverage {
   term: string;
-  status: "entity" | "type" | "definition" | "relation" | "property" | "schema_only" | "missing";
+  status: "entity" | "type" | "definition" | "relation" | "property" | "passage" | "schema_only" | "missing";
   matches: string[];
   certified: boolean;
 }
@@ -928,6 +1226,23 @@ export interface NamespaceInfo {
   namespace: string;
   entities: number;
   relations: number;
+}
+
+export interface DropNamespaceResult {
+  namespace: string;
+  dry_run: boolean;
+  nodes: number;
+  entities: number;
+  relations: number;
+  relation_history: number;
+  preferences: number;
+  preference_history: number;
+  decisions: number;
+  sources: number;
+  source_versions: number;
+  passages: number;
+  tombstones: number;
+  has_schema: boolean;
 }
 
 /**
@@ -1058,13 +1373,11 @@ function choices(values: readonly unknown[]): string {
  * @return (string): the message, such as "field required" or "expected string".
  */
 function issueMessage(issue: z.core.$ZodIssue, value: unknown): string {
-  if (issue.code === "invalid_type") {
-    let at: unknown = value;
-    for (const part of issue.path)
-      at = isPlainObject(at) || Array.isArray(at) ? (at as Record<PropertyKey, unknown>)[part as string] : undefined;
-    if (at === undefined && issue.path.length) return "field required";
-    return `expected ${JSON_TYPES[issue.expected] ?? issue.expected}`;
-  }
+  let at: unknown = value;
+  for (const part of issue.path)
+    at = isPlainObject(at) || Array.isArray(at) ? (at as Record<PropertyKey, unknown>)[part as string] : undefined;
+  if (at === undefined && issue.path.length && issue.code !== "custom") return "field required";
+  if (issue.code === "invalid_type") return `expected ${JSON_TYPES[issue.expected] ?? issue.expected}`;
   if (issue.code === "invalid_value") return `expected ${choices(issue.values)}`;
   if (
     (issue.code === "too_small" || issue.code === "too_big") &&

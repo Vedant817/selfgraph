@@ -6,15 +6,13 @@ import time
 
 import pytest
 
+from selfgraph import _install
 from selfgraph.cli import main
 from selfgraph.runtime import SETTING_KEYS
 
 HOOKS = ("post-commit", "post-merge", "post-checkout")
-BLOCK = (
-    "# >>> selfgraph code hook >>>\n"
-    "(selfgraph code index .) </dev/null >/dev/null 2>&1 &\n"
-    "# <<< selfgraph code hook <<<\n"
-)
+LOG = '>"$(git rev-parse --git-dir)/selfgraph-hook.log" 2>&1 &'
+BLOCK = f"# >>> selfgraph code hook >>>\n(selfgraph code index .) </dev/null {LOG}\n# <<< selfgraph code hook <<<\n"
 
 
 def git(*argv):
@@ -37,7 +35,7 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     for key in SETTING_KEYS:
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}", raising=False)
-    monkeypatch.setattr("selfgraph.cli.server_command", lambda: ("selfgraph", ["mcp"]))
+    monkeypatch.setattr("selfgraph.cli.server_command", lambda bare=True: ("selfgraph", ["mcp"]))
     root = tmp_path / "repo"
     root.mkdir()
     monkeypatch.chdir(root)
@@ -69,11 +67,18 @@ def test_passes_flags_roots_and_folder_and_replaces_on_reinstall(capsys, repo):
     assert code == 0
     assert out[0] == "post-commit: wrote ../.git/hooks/post-commit"
     run = "(cd app && selfgraph --store kuzu --uri 'code db.kuzu' --namespace 'it'\"'\"'s' code index src .)"
-    assert (repo / ".git/hooks/post-merge").read_text().splitlines()[2] == f"{run} </dev/null >/dev/null 2>&1 &"
-    hook(capsys, "--namespace", "other", "--auth", "ignored")
+    assert (repo / ".git/hooks/post-merge").read_text().splitlines()[2] == f"{run} </dev/null {LOG}"
+    code, _, err = hook(capsys, "--namespace", "other", "--auth", "u:p")
+    assert (code, "--auth holds a credential" in err) == (2, True)
+    hook(capsys, "--store", "sqlite", "--namespace", "other", "--auth", "ignored", "--start-local")
     text = (repo / ".git/hooks/post-merge").read_text()
     assert text.count("selfgraph code hook >>>") == 1
-    assert "(cd app && selfgraph --namespace other code index .)" in text
+    assert "(cd app && selfgraph --store sqlite --namespace other --start-local code index .)" in text
+    hook(capsys, "--store", "sqlite", "--no-start-local")
+    assert (
+        "(cd app && selfgraph --store sqlite --no-start-local code index .)"
+        in (repo / ".git/hooks/post-merge").read_text()
+    )
 
 
 def test_keeps_other_hook_lines_and_removes_only_its_own(capsys, repo):
@@ -91,6 +96,21 @@ def test_keeps_other_hook_lines_and_removes_only_its_own(capsys, repo):
     assert (hooks / "post-commit").read_text() == "#!/bin/sh\necho mine\n"
     assert not (hooks / "post-merge").exists()
     assert hook(capsys, "--remove")[1] == ["post-commit: unchanged .git/hooks/post-commit"]
+
+
+def test_refuses_a_hook_whose_block_lost_its_end_marker(capsys, repo):
+    hooks = repo / ".git/hooks"
+    text = "#!/bin/sh\n# >>> selfgraph code hook >>>\nold\necho mine\n"
+    (hooks / "post-merge").write_text(text)
+    message = (
+        "error[invalid_argument]: cannot update '.git/hooks/post-merge': line 2 has '# >>> selfgraph code hook >>>' "
+        "with no matching '# <<< selfgraph code hook <<<'; add the missing marker or delete line 2, "
+        "then run install again"
+    )
+    for flags in ((), ("--remove",)):
+        code, out, err = hook(capsys, *flags)
+        assert (code, out, err.splitlines()[0]) == (2, [], message)
+        assert (hooks / "post-merge").read_text() == text and not (hooks / "post-commit").exists()
 
 
 def test_honours_core_hooks_path(capsys, repo):
@@ -115,6 +135,41 @@ def test_refuses_credentials_and_missing_roots(capsys, repo, argv, message, fiel
     assert not (repo / ".git/hooks/post-commit").exists()
 
 
+def test_refuses_hooks_the_block_cannot_run_in_and_appends_to_sh_compatible_ones(capsys, repo):
+    hooks = repo / ".git/hooks"
+    for text, message in [
+        ('#!/usr/bin/env python3\nprint("mine")\n', "runs with python3, not sh"),
+        ("#!/usr/bin/env -S node --no-warnings\nconsole.log(1)\n", "runs with node, not sh"),
+        ('#!/bin/sh\nexec npx lefthook run post-commit "$@"\n', "can stop at exec or exit"),
+        ('#!/bin/sh\nif true; then\n  exec pre-commit "$@"\nfi\n', "can stop at exec or exit"),
+        ("#!/bin/bash\necho mine\nexit 0\n\n# done\n", "can stop at exec or exit"),
+    ]:
+        (hooks / "post-merge").write_text(text)
+        code, out, err = hook(capsys)
+        assert (code, out) == (2, [])
+        assert f"error[invalid_argument]: .git/hooks/post-merge {message}" in err
+        assert (hooks / "post-merge").read_text() == text
+        assert not (hooks / "post-commit").exists()
+    text = "#!/usr/bin/env bash\nexec >&2\necho mine\n"
+    (hooks / "post-merge").write_text(text)
+    assert hook(capsys)[0] == 0
+    assert (hooks / "post-merge").read_text() == text + BLOCK
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need extra rights on Windows")
+@pytest.mark.parametrize("dangling", [False, True])
+def test_never_writes_through_a_symlinked_hook(capsys, repo, dangling):
+    script = repo / "scripts/post-commit.sh"
+    script.parent.mkdir()
+    if not dangling:
+        script.write_text("#!/bin/sh\necho team\n")
+    (repo / ".git/hooks/post-commit").symlink_to(script)
+    code, out, err = hook(capsys)
+    assert (code, out) == (2, [])
+    assert "error[invalid_argument]: .git/hooks/post-commit is a symlink" in err
+    assert (script.read_text() if script.exists() else None) == (None if dangling else "#!/bin/sh\necho team\n")
+
+
 def test_refuses_outside_a_git_repository(capsys, repo, tmp_path):
     os.chdir(tmp_path)
     code, _, err = hook(capsys)
@@ -125,9 +180,9 @@ def test_refuses_outside_a_git_repository(capsys, repo, tmp_path):
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake CLI is a shell script")
 def test_commit_runs_the_index_without_waiting_or_failing(capsys, repo, tmp_path, monkeypatch):
     fake, ran = tmp_path / "fake-selfgraph", tmp_path / "ran"
-    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$PWD" "$@" > "{ran}"\nexit 1\n')
+    fake.write_text(f'#!/bin/sh\necho index failed >&2\nprintf "%s\\n" "$PWD" "$@" > "{ran}"\nexit 1\n')
     fake.chmod(0o755)
-    monkeypatch.setattr("selfgraph.cli.server_command", lambda: (str(fake), ["mcp"]))
+    monkeypatch.setattr("selfgraph.cli.server_command", lambda bare=True: (str(fake), ["mcp"]))
     (repo / "lib").mkdir()
     os.chdir(repo / "lib")
     hook(capsys, "--namespace", "app")
@@ -141,3 +196,36 @@ def test_commit_runs_the_index_without_waiting_or_failing(capsys, repo, tmp_path
     lines = ran.read_text().splitlines()
     assert os.path.realpath(lines[0]) == os.path.realpath(repo / "lib")
     assert lines[1:] == ["--namespace", "app", "code", "index", "."]
+    log = repo / ".git/selfgraph-hook.log"
+    while not (log.exists() and log.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert log.read_text() == "index failed\n"
+
+
+def test_hook_runs_this_install_and_the_store_set_in_the_environment(capsys, repo, tmp_path, monkeypatch):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "selfgraph").write_text("#!/bin/sh\n")
+    (scripts / "selfgraph").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{scripts}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("selfgraph._install.sysconfig.get_path", lambda name: str(scripts))
+    monkeypatch.setattr("selfgraph.cli.server_command", _install.server_command)
+    monkeypatch.setenv("SELFGRAPH_STORE", "sqlite")
+    monkeypatch.setenv("SELFGRAPH_URI", "/data/code.sqlite")
+    assert hook(capsys, "--namespace", "app")[0] == 0
+    run = (repo / ".git/hooks/post-commit").read_text().splitlines()[2]
+    flag = "-P" if sys.version_info >= (3, 11) else "-I"
+    command = f"{sys.executable} {flag} -m selfgraph --store sqlite --uri /data/code.sqlite --namespace app"
+    assert run.startswith(f"({command} code index .)")
+
+
+def test_hook_leaves_a_credential_set_in_the_environment_to_git(capsys, repo, monkeypatch):
+    monkeypatch.setenv("SELFGRAPH_STORE", "neo4j")
+    monkeypatch.setenv("SELFGRAPH_URI", "bolt://neo4j:s3cret@127.0.0.1:7687")
+    assert hook(capsys)[0] == 0
+    assert (
+        (repo / ".git/hooks/post-commit")
+        .read_text()
+        .splitlines()[2]
+        .startswith("(selfgraph --store neo4j code index .)")
+    )

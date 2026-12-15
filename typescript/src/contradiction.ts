@@ -1,10 +1,11 @@
 import { z } from "zod";
-import { ExtractionError } from "./errors.js";
+import { ExtractionError, SelfGraphError } from "./errors.js";
 
 import { contextPayload } from "./internal/payload.js";
 import { comparePy, pyStr } from "./internal/py.js";
 import { traced } from "./internal/tracing.js";
 import { L_ENTITY } from "./labels.js";
+import { summarizeError } from "./llm/index.js";
 import { type InsertWarning, insertWarning, type JsonObject, type Relation } from "./models.js";
 import * as ops from "./ops.js";
 import type { EdgeRow, GraphPrimitives, LLMClient } from "./protocols.js";
@@ -93,7 +94,11 @@ export async function judgeContradictions(
       const run = () => llm.generate({ system: SYSTEM, user, output: Verdict });
       verdict = Verdict.parse(await traced("selfgraph.llm", { "selfgraph.llm.task": "contradiction" }, run));
     } catch (error) {
-      if (!(error instanceof z.ZodError)) throw error;
+      if (error instanceof SelfGraphError) throw error;
+      if (!(error instanceof z.ZodError)) {
+        const reason = summarizeError(error, (llm as { base_url?: string | null }).base_url);
+        throw new ExtractionError(`LLM contradiction judge failed: ${reason}`, { cause: error });
+      }
       throw new ExtractionError("LLM client returned an invalid contradiction verdict", {
         code: "invalid_llm_output",
         field: "retired",

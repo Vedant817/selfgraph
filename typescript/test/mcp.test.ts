@@ -5,7 +5,7 @@ import {
   buildGraph,
   DEFAULT_SETTINGS,
   type GraphSettings,
-  type GraphStore,
+  KuzuStore,
   SelfGraph,
   toNeo4jOntology,
 } from "../src/index.js";
@@ -14,13 +14,16 @@ import {
   buildServer,
   callTool,
   close,
+  compact,
   configure as configureServer,
   isBlockedQuery,
   runStdio,
   TOOLS,
 } from "../src/mcp.js";
+import { DecisionTraceInput, EntityInput, PreferenceInput, RelationInput } from "../src/models.js";
 import { DEFAULT_PAGE_LIMIT } from "../src/resources/common.js";
-import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, tempKuzu, uniqueNs } from "./helpers.js";
+import { checkSettings } from "../src/runtime.js";
+import { A_KNOWS_B, ANN_AT_ACME, errorLinks, SINGLE_EMPLOYER, stubStore, tempKuzu, uniqueNs } from "./helpers.js";
 
 const BYPASSES = [
   "WITH 1 AS x insert (m:X) RETURN 1",
@@ -31,11 +34,11 @@ const BYPASSES = [
 const READS = ["MATCH (n) RETURN n.set AS x;", "RETURN 1; MATCH (n) RETURN n"];
 
 const TOOL_NAMES =
-  `certify_relation check_answerable check_citations check_readiness code_impact create_decision create_entity create_preference
+  `certify_relation check_answerable check_citations check_readiness code_impact correct_relation create_decision create_entity create_preference
   create_relation delete_decision delete_entity delete_preference delete_relation draft_schema_from_tables entity_evidence entity_merges
   find_entities find_path get_decision get_entity get_preference get_relation get_schema graph_diff index_code insert_facts insert_text
   list_decisions list_entities list_namespaces list_preferences list_relations maintenance_decay maintenance_dedupe_relations maintenance_duplicate_entities
-  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
+  maintenance_migrate_attributes maintenance_prune maintenance_rename_type merge_entities neighbors preference_versions relation_evidence relation_versions retrieve retype_entity run_cypher search suggest_schema sync_folder uncertify_relation unmerge_entity
   update_decision update_entity update_preference update_relation upsert_facts upsert_text use_namespace`.split(/\s+/);
 
 const uri = tempKuzu("selfgraph-mcp-");
@@ -48,7 +51,7 @@ afterAll(close);
  * @return (Promise<void>): resolves once the server is configured.
  */
 function configure(settings: Partial<GraphSettings> = {}): Promise<void> {
-  return configureServer({ ...DEFAULT_SETTINGS, store: "kuzu", uri, ...settings });
+  return configureServer({ ...DEFAULT_SETTINGS, store: "kuzu", uri, tools: "all", ...settings });
 }
 
 /**
@@ -138,7 +141,10 @@ it("list_namespaces and use_namespace switch every tool to another graph on the 
     { namespace: first, entities: 2, relations: 1 },
     { namespace: second, entities: 1, relations: 0 },
   ]);
+  const closeStore = vi.spyOn(KuzuStore.prototype, "close");
   await close();
+  expect(closeStore).toHaveBeenCalled();
+  closeStore.mockRestore();
   expect(await mcpOk<{ items: { id: string }[] }>("list_entities", {})).toMatchObject({
     items: [{ id: "person:solo" }],
   });
@@ -201,7 +207,7 @@ it("graph_diff returns stored changes and validates the window", async () => {
     until: "2100-01-01",
   });
   expect(result.entities_created.map((e) => e.id)).toEqual(["person:ann"]);
-  expect(result.limitations).toEqual(["Deletes and entity edits are not visible."]);
+  expect(result.limitations).toEqual(["Entity edits are not visible.", "Event time corrections are not visible."]);
   expect((await callTool("graph_diff", { since: "2100-01-01", until: "1900-01-01" })).isError).toBe(true);
   await mcpOk("create_entity", { name: "Anvil", type: "Tool" });
   const anvil = await mcpOk<{ entities_created: { id: string }[] }>("graph_diff", {
@@ -228,7 +234,7 @@ it("retrieve sends context and seed ids, and the subgraph only on request", asyn
     subgraph: { relations: { id: string }[] };
     context_records: unknown[];
   }>("retrieve", { ...args, include_subgraph: true });
-  expect(Object.keys(lean)).toEqual(["reason", "query", "strategy", "seeds", "context", "tiers", "hubs"]);
+  expect(Object.keys(lean)).toEqual(["reason", "query", "strategy", "seeds", "context", "tiers", "hubs", "conflicts"]);
   const { subgraph: _subgraph, context_records: _records, ...rest } = full;
   expect(lean).toEqual({ ...rest, seeds: full.seeds.map(({ id, score }) => ({ id, score })) });
   expect(full.subgraph.relations.map((r) => r.id)).toEqual(["relation:ab"]);
@@ -250,14 +256,14 @@ it("graph_diff pages by default", async () => {
   expect(rest.next_cursor).toBeNull();
 });
 
-it("insert tools send one page of each list with counts", async () => {
+it("insert tools send ids and counts unless full_result", async () => {
   await configure({ namespace: uniqueNs("mcp_insert_page") });
   const small = await mcpOk<InsertReply>("insert_facts", { facts: A_KNOWS_B });
   expect([small.counts, small.truncated]).toEqual([
     { entities: 2, relations: 1, preferences: 0, decisions: 0, warnings: 0, merges: 0 },
     false,
   ]);
-  expect(small.relations.map((r) => r.id)).toEqual(["relation:ab"]);
+  expect([small.entities, small.relations]).toEqual([["t:a", "t:b"], ["relation:ab"]]);
   const count = DEFAULT_PAGE_LIMIT + 5;
   for (const tool of ["insert_facts", "upsert_facts"]) {
     const args = { facts: peopleAtMissingCompanies(count, tool), placeholders: true };
@@ -268,7 +274,7 @@ it("insert tools send one page of each list with counts", async () => {
     for (const key of ["entities", "relations"] as const) {
       expect(lean.counts[key]).toBe(full[key].length);
       expect(full[key].length).toBeGreaterThanOrEqual(count);
-      expect(lean[key].map((r) => r.id)).toEqual(full[key].slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id));
+      expect(lean[key]).toEqual(full[key].slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id));
     }
     expect([lean.counts.warnings, lean.warnings.length]).toEqual([count, DEFAULT_PAGE_LIMIT]);
     expect(new Set(lean.warnings.map((w) => w.code))).toEqual(new Set(["placeholder_created"]));
@@ -286,6 +292,16 @@ it("insert_text cuts the source diff and counts it", async () => {
   const replaced = await mcpOk<InsertReply>("insert_text", args);
   expect(replaced.counts.source_diff).toEqual({ kept: 0, added: 0, retired: DEFAULT_PAGE_LIMIT + 5 });
   expect([replaced.source_diff!.retired.length, replaced.truncated]).toEqual([DEFAULT_PAGE_LIMIT, true]);
+});
+
+it("1296 insert_text skips a source that already holds the text unless forced", async () => {
+  await configure({ namespace: uniqueNs("mcp_insert_same") });
+  const args = { text: "Acme Corp hired Jane Doe.", source_id: "note" };
+  expect((await mcpOk<InsertReply>("insert_text", args)).counts.relations).toBeGreaterThan(0);
+  const again = await mcpOk<InsertReply>("insert_text", args);
+  expect([again.counts.relations, again.warnings.map((w) => w.code)]).toEqual([0, ["source_unchanged"]]);
+  const forced = await mcpOk<InsertReply>("insert_text", { ...args, force: true });
+  expect(forced.counts.relations).toBeGreaterThan(0);
 });
 
 it("insert reply keeps one warning of each code", () => {
@@ -317,6 +333,24 @@ describe("MCP run_cypher guard", () => {
     }
   });
 
+  it("rejects SHOW statements", async () => {
+    for (const query of [
+      "SHOW TRANSACTIONS",
+      "SHOW TRANSACTIONS YIELD currentQuery, parameters RETURN currentQuery, parameters",
+      "SHOW DATABASE SETTINGS",
+      "show users",
+      "SHOW PRIVILEGES",
+      "EXPLAIN SHOW SETTINGS",
+      "RETURN 1; SHOW CONFIG",
+    ]) {
+      expect(isBlockedQuery(query), query).toBe(true);
+      expect(await mcpError("run_cypher", { query })).toMatchObject({ code: "read_only_query" });
+    }
+    for (const query of ["MATCH (n) RETURN n.show AS x", "MATCH (n) RETURN n AS `show`", "RETURN 'SHOW USERS' AS x"]) {
+      expect(isBlockedQuery(query), query).toBe(false);
+    }
+  });
+
   it("rejects INSERT, unicode escapes, bare keyword aliases, and chained admin statements", async () => {
     for (const q of BYPASSES) expect(isBlockedQuery(q), q).toBe(true);
     for (const q of READS) expect(isBlockedQuery(q), q).toBe(false);
@@ -340,8 +374,12 @@ describe("MCP run_cypher guard", () => {
 
 it("enforces raw Cypher limits before store dispatch", async () => {
   const result = { columns: [], rows: [], counters: {}, warnings: [] };
-  const store = { initialize: vi.fn().mockResolvedValue(undefined), runCypher: vi.fn().mockResolvedValue(result) };
-  const graph = new SelfGraph(store as unknown as GraphStore);
+  const store = stubStore({
+    initialize: vi.fn().mockResolvedValue(undefined),
+    getNode: vi.fn().mockResolvedValue(null),
+    runCypher: vi.fn().mockResolvedValue(result),
+  });
+  const graph = new SelfGraph(store);
   const prefix = "RETURN 1 // ";
   const exactBytes = prefix + "é".repeat((65_536 - prefix.length) / 2);
   for (const [query, limit] of [
@@ -363,8 +401,9 @@ it("enforces raw Cypher limits before store dispatch", async () => {
     `RETURN '${ignored}' AS \`${ignored}\` /* ${ignored} */`,
   ]) {
     await expect(graph.runCypher(query)).resolves.toEqual(result);
-    expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined);
+    expect(store.runCypher).toHaveBeenLastCalledWith(query, undefined, { timeout: 30, max_rows: 10_000 });
   }
+  expect(store.getNode).toHaveBeenCalledWith("default", "GraphSchema", "GraphSchema");
 });
 
 /**
@@ -424,6 +463,53 @@ describe("MCP hints per session", () => {
 });
 
 describe("MCP tools over Kuzu", () => {
+  it("1317 types insert_facts and takes endpoints by type and name", async () => {
+    await configure({ namespace: "mcp_1317" });
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    type Item = { properties: Record<string, { description?: string; anyOf?: Item[] }>; required?: string[] };
+    type Facts = { additionalProperties: boolean; properties: Record<string, { items: Item }> };
+    try {
+      const tools = Object.fromEntries(
+        (await client.listTools()).tools.map((t) => [t.name, t.inputSchema.properties as { facts: Facts }]),
+      );
+      const facts = tools.insert_facts!.facts;
+      expect(tools.upsert_facts!.facts).toEqual(facts);
+      expect(facts.additionalProperties).toBe(false);
+      const models = {
+        entities: EntityInput.out.shape,
+        relations: RelationInput.shape,
+        preferences: PreferenceInput.shape,
+        decisions: DecisionTraceInput.shape,
+      };
+      for (const [key, shape] of Object.entries(models)) {
+        const item = facts.properties[key]!.items;
+        expect(Object.keys(item.properties)).toEqual(Object.keys(shape));
+        expect(Object.values(item.properties).every((prop) => prop.description)).toBe(true);
+      }
+      expect(facts.properties.relations!.items.properties.from_entity!.anyOf![1]!.required).toEqual(["type", "name"]);
+    } finally {
+      await client.close();
+    }
+    const entities = [
+      { type: "Person", name: "Ann" },
+      { type: "Company", name: "Acme" },
+    ];
+    const byName = { from_entity: { type: "Person", name: "Ann" }, type: "WORKS_AT", to_entity: entities[1] };
+    await mcpOk("insert_facts", { facts: { entities, relations: [byName] } });
+    const listed = await mcpOk<{ items: Array<{ from_entity: string }> }>("list_relations", {});
+    expect(listed.items[0]!.from_entity).toBe("person:ann");
+    const bare = { from_entity: "Ann", type: "WORKS_AT", to_entity: "Acme" };
+    expect((await mcpError("insert_facts", { facts: { relations: [bare] } })).error).toBe(
+      "relation endpoints not found (from='Ann', to='Acme'); endpoints must be entity ids ('type:name') or " +
+        "{type, name} objects naming an entity in these facts or already in the graph",
+    );
+  });
+
   it("ranks entities with search", async () => {
     await configure({ namespace: "mcp_search" });
     const entities = [
@@ -459,22 +545,28 @@ describe("MCP tools over Kuzu", () => {
     await configure();
     const keys = (name: string) => Object.keys(mcpTool(name).input).sort();
     expect(keys("insert_text")).toEqual(
-      "chunking contradiction event_time facts full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
+      "chunking contradiction event_time facts force full_result instructions metadata prompts replace_source resolver schema schema_mode source_id text".split(
         " ",
       ),
     );
     const dated = "insert_facts create_relation update_relation create_preference update_preference create_decision";
     for (const name of [...dated.split(" "), "update_decision"]) expect(keys(name), name).toContain("event_time");
-    const inserted = await mcpOk<{ relations: Array<{ event_time: string }> }>("insert_facts", {
+    const inserted = await mcpOk<{ relations: string[] }>("insert_facts", {
       facts: A_KNOWS_B,
       event_time: "2020-05-01",
     });
-    expect(inserted.relations[0]!.event_time).toBe("2020-05-01T00:00:00Z");
+    const stored = await mcpOk("get_relation", { id: inserted.relations[0]! });
+    expect(stored.event_time).toBe("2020-05-01T00:00:00Z");
     const at = { event_time: "2020-01-02T03:04:05+00:00" };
     const rel = await mcpOk("create_relation", { from_entity: "t:b", type: "WORKS_AT", to_entity: "t:a", ...at });
     expect(rel.event_time).toMatch(/^2020-01-02T03:04:05/);
     const updated = await mcpOk("update_relation", { id: rel.id, set_properties: { w: 1 }, event_time: "2021-01-01" });
     expect(updated.event_time).toMatch(/^2021-01-01/);
+    const corrected = await mcpOk<{ relation: { event_time: string }; changed: string[] }>("correct_relation", {
+      id: rel.id,
+      event_time: "2021-06-01",
+    });
+    expect([corrected.relation.event_time, corrected.changed]).toEqual(["2021-06-01T00:00:00Z", []]);
     const prefArgs = { subject_entity: "t:b", key: "employer", value_entity: "t:a", event_time: "2019-05-05" };
     let pref = await mcpOk("create_preference", prefArgs);
     expect(pref.event_time).toMatch(/^2019-05-05/);
@@ -545,6 +637,16 @@ describe("MCP tools over Kuzu", () => {
     );
   });
 
+  it("starts a strict server without a schema and fails its first tool call with schema_required", async () => {
+    const settings = { ...DEFAULT_SETTINGS, store: "kuzu", uri, tools: "all", schema_mode: "strict" } as const;
+    checkSettings(settings);
+    await configureServer({ ...settings, namespace: uniqueNs("mcp_strict_none") });
+    expect(await mcpError("list_entities", {})).toMatchObject({
+      error: "schema_mode 'strict' needs a schema",
+      code: "schema_required",
+    });
+  });
+
   it("validates arguments with the library messages, binds every parameter, and returns null for a missing get", async () => {
     await configure({ namespace: "mcp_strict" });
     await mcpOk("create_entity", { name: "A", type: "T" });
@@ -561,12 +663,12 @@ describe("MCP tools over Kuzu", () => {
       expect(await invalid(name, { id })).toContain("nothing to update");
     }
     expect(await invalid("insert_text", { text: "  " })).toBe("text cannot be empty or whitespace");
-    expect(await invalid("list_entities", { limit: 0 })).toBe("limit must be >= 1, got 0");
+    expect(await invalid("list_entities", { limit: 0 })).toBe("invalid arguments: limit: must be >= 1");
     for (const flag of ["no", "false", "0", 0, null]) {
       for (const name of ["maintenance_decay", "maintenance_dedupe_relations"]) {
         expect(await invalid(name, { dry_run: flag })).toContain("dry_run");
       }
-      expect(await invalid("maintenance_prune", { min_relevance: 2, dry_run: flag })).toContain("dry_run");
+      expect(await invalid("maintenance_prune", { min_relevance: 0.5, dry_run: flag })).toContain("dry_run");
       expect(await invalid("list_relations", { include_invalidated: flag })).toContain("include_invalidated");
       expect(await invalid("relation_versions", { id: rel.id, newest_first: flag })).toContain("newest_first");
     }
@@ -619,6 +721,71 @@ describe("MCP tools over Kuzu", () => {
     );
   });
 
+  it("937: advertises the runtime bounds and enums and rejects arguments outside them like the Python server", async () => {
+    await configure({ namespace: "mcp_bounds" });
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ["list_entities", { limit: 5000 }, "limit: must be <= 1000"],
+      ["graph_diff", { since: "1d", limit: 0 }, "limit: must be >= 1"],
+      ["neighbors", { entity_id: "person:x", depth: 9 }, "depth: must be <= 4"],
+      ["find_path", { from_id: "t:a", to_id: "t:b", direction: "up" }, "direction: expected 'out', 'in' or 'both'"],
+      ["retrieve", { query: "x", strategy: "bogus" }, "strategy: expected 'bfs', 'dfs' or 'ppr'"],
+      ["retrieve", { query: "x", seeds: "vectors" }, "seeds: expected 'bm25', 'synonyms' or 'embeddings'"],
+      [
+        "retrieve",
+        { query: "x", context_format: "html" },
+        "context_format: expected 'prompt', 'compact', 'markdown' or 'json'",
+      ],
+      ["search", { query: "x", kinds: ["edge"] }, "kinds[0]: expected 'entity' or 'passage'"],
+      ["code_impact", { entity_id: "function:a", max_depth: 0 }, "max_depth: must be >= 1"],
+      [
+        "code_impact",
+        { entity_id: "function:a", max_depth: -9007199254740992 },
+        "max_depth: must be >= -9007199254740991",
+      ],
+      ["code_impact", { entity_id: "function:a", max_depth: 1e300 }, "max_depth: must be <= 9007199254740991"],
+      ["retrieve", { query: "x", k: -9007199254740992 }, "k: must be >= -9007199254740991"],
+      ["retrieve", { query: "x", depth: -9007199254740992 }, "depth: must be >= -9007199254740991"],
+      ["neighbors", { entity_id: "person:x", limit: 1e300 }, "limit: must be <= 9007199254740991"],
+      ["maintenance_migrate_attributes", { type: "T" }, "action: field required"],
+      ["maintenance_rename_type", { old: "A", new: "B", kind: "edge" }, "kind: expected 'entity' or 'relation'"],
+      ["maintenance_duplicate_entities", { threshold: 0 }, "threshold: must be > 0"],
+      ["maintenance_decay", { half_life_days: 0 }, "half_life_days: must be > 0"],
+      ["maintenance_prune", { min_relevance: 2 }, "min_relevance: must be <= 1"],
+    ];
+    for (const [name, args, message] of cases) {
+      const { result } = await callTool(name, args);
+      expect(result, name).toMatchObject({ error: `invalid arguments: ${message}`, field: message.split(":")[0] });
+    }
+    await mcpOk("create_entity", { name: "A", type: "Person" });
+    const view = await mcpOk<{ since: string; events: Array<{ change: string }> }>("graph_diff", {
+      since: "1d",
+      timeline: true,
+    });
+    expect(view.since).toMatch(/Z$/);
+    expect(view.events.map((e) => e.change)).toEqual(["entity_created"]);
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const [server, client] = [await buildServer(), new Client({ name: "test", version: "0" })];
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      type Prop = { minimum?: number; maximum?: number; enum?: string[]; anyOf?: Prop[] };
+      const tools = Object.fromEntries(
+        (await client.listTools()).tools.map((t) => [t.name, t.inputSchema.properties as Record<string, Prop>]),
+      );
+      expect([tools.list_entities!.limit!.minimum, tools.list_entities!.limit!.maximum]).toEqual([1, 1000]);
+      expect([tools.neighbors!.depth!.minimum, tools.neighbors!.depth!.maximum]).toEqual([1, 4]);
+      expect(tools.find_path!.max_depth!.maximum).toBe(4);
+      expect(tools.neighbors!.direction!.enum).toEqual(["out", "in", "both"]);
+      const strategy = tools.retrieve!.strategy!;
+      expect(strategy.enum ?? strategy.anyOf?.[0]?.enum).toEqual(["bfs", "dfs", "ppr"]);
+      expect(tools.retrieve!.context_format!.enum).toEqual(["prompt", "compact", "markdown", "json"]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("names who retired a relation, fails versions of an unknown one, and supersedes from now", async () => {
     await configure({ namespace: "mcp_retired", contradiction: "supersede", schema: SINGLE_EMPLOYER });
     await mcpOk("insert_facts", { facts: ANN_AT_ACME });
@@ -634,7 +801,10 @@ describe("MCP tools over Kuzu", () => {
     });
     const acme = items.find((r) => r.invalidated_by !== null)!;
     const retired = await mcpError("get_relation", { id: acme.id });
-    expect(retired.error_type).toBe("NotFoundError");
+    expect([retired.error_type, (retired as { code?: string }).code]).toEqual([
+      "ValidationError",
+      "relation_invalidated",
+    ]);
     expect(retired.error).toContain(`relation ${acme.id} was invalidated by ${made.id}`);
     for (const name of ["relation_versions", "preference_versions"]) {
       expect((await mcpError(name, { id: `${name.split("_")[0]}:ghost` })).error_type).toBe("NotFoundError");
@@ -689,7 +859,7 @@ describe("MCP tools over Kuzu", () => {
     expect(await invalid("find_entities", { name: "ann", limit: 0 })).toContain("limit");
   });
 
-  it("lists 57 tools over a transport and reports bad arguments as path: message lines", async () => {
+  it("lists 58 tools over a transport and reports bad arguments as path: message lines", async () => {
     await configure();
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -766,7 +936,12 @@ describe("MCP tools over Kuzu", () => {
       dry_run: true,
       entity_ids: ["t:a"],
     });
-    expect(await mcpOk("maintenance_prune", { min_relevance: 0.5 })).not.toHaveProperty("deleted");
+    const unscored = await mcpOk("maintenance_prune", { min_relevance: 0.5 });
+    expect(unscored).not.toHaveProperty("deleted");
+    expect(unscored.note).toBe("no items have a relevance score yet; call maintenance_decay with dry_run false first");
+    expect((await mcpError("update_entity", { id: "t:a", type: "Company" })).error).toBe(
+      "type is part of the id 't:a'; call retype_entity to change its type",
+    );
     const plan = await mcpOk("maintenance_dedupe_relations", {});
     expect(plan).toMatchObject({ dry_run: true });
     expect(plan).not.toHaveProperty("deleted");
@@ -780,18 +955,29 @@ describe("MCP tools over Kuzu", () => {
     expect(await mcpOk("get_entity", { id: "t:a" })).not.toBeNull();
   });
 
+  it("reads one entity or relation as of a time", async () => {
+    await configure({ namespace: "mcp_point_as_of" });
+    await mcpOk("insert_facts", { facts: A_KNOWS_B });
+    expect(await mcpOk("get_entity", { id: "t:a", as_of: "2000-01-01" })).toBeNull();
+    expect((await mcpOk("get_entity", { id: "t:a" })).id).toBe("t:a");
+    const [rel] = (await mcpOk<{ items: Array<{ id: string }> }>("list_relations", {})).items;
+    expect(await mcpOk("get_relation", { id: rel!.id, as_of: "2000-01-01" })).toBeNull();
+  });
+
   it("takes a resolver on insert and unmerges by id", async () => {
     await configure({ namespace: "mcp_resolution" });
     await mcpOk("insert_facts", { facts: { entities: [{ type: "Person", name: "Robert", aliases: ["Bob"] }] } });
-    const res = await mcpOk<{ merges: Array<{ id: string }>; warnings: Array<{ code: string }> }>("insert_facts", {
+    const res = await mcpOk<{ merges: string[]; warnings: Array<{ code: string }> }>("insert_facts", {
       facts: { entities: [{ type: "Person", name: "Bob" }] },
       resolver: "default",
     });
     expect(res.warnings.map((w) => w.code)).toEqual(["entity_merged"]);
     const merges = await mcpOk<{ items: Array<{ id: string }> }>("entity_merges", { id: "person:robert" });
-    expect(merges.items.map((m) => m.id)).toEqual([res.merges[0]!.id]);
-    const out = await mcpOk<{ entity: { id: string } }>("unmerge_entity", { merge_id: res.merges[0]!.id });
+    expect(merges.items.map((m) => m.id)).toEqual(res.merges);
+    const out = await mcpOk<{ entity: { id: string } }>("unmerge_entity", { merge_id: res.merges[0]! });
     expect(out.entity.id).toBe("person:bob");
+    const moved = await mcpOk<{ entity: { id: string } }>("retype_entity", { id: "person:bob", type: "City" });
+    expect(moved.entity.id).toBe("city:bob");
   });
 
   it("puts the object in result for the tools that can return null, found or not, as the Python server does", async () => {
@@ -844,6 +1030,34 @@ describe("MCP tools over Kuzu", () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it("sends compact JSON without null or empty fields", async () => {
+    await configure({ namespace: uniqueNs("mcp_compact") });
+    await mcpOk("insert_facts", { facts: A_KNOWS_B });
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const server = await buildServer();
+    const client = new Client({ name: "test", version: "0" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    await client.connect(clientSide);
+    try {
+      const res = await client.callTool({ name: "get_entity", arguments: { id: "t:a" } });
+      const text = (res.content as Array<{ text: string }>)[0]!.text;
+      for (const part of ["\n", ": ", "null", "[]", "{}"]) expect(text).not.toContain(part);
+      expect(res.structuredContent).toEqual({ result: JSON.parse(text) });
+      expect(JSON.parse(text)).toMatchObject({ id: "t:a" });
+      expect("aliases" in JSON.parse(text)).toBe(false);
+      const cypher = await client.callTool({ name: "run_cypher", arguments: { query: "RETURN null AS x" } });
+      const rows = JSON.parse((cypher.content as Array<{ text: string }>)[0]!.text).rows;
+      expect([(cypher.structuredContent as { rows: unknown }).rows, rows]).toEqual([[{ x: null }], [{ x: null }]]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+    const value = { a: null, b: [], c: {}, d: { e: null, f: [{}] }, g: [null, 0, false, ""], h: { i: {} } };
+    expect(compact(value)).toEqual({ d: { f: [{}] }, g: [null, 0, false, ""] });
   });
 
   it("serves the schema through get_schema in either format, and null without one", async () => {

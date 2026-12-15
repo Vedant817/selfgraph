@@ -5,7 +5,7 @@
 | Operation | Does |
 |-----------|------|
 | [`decay`](#decay) | Scores how relevant each entity and relation still is. |
-| [`prune`](#prune) | Removes what falls below a bar. |
+| [`prune`](#prune) | Removes what falls below a bar, orphaned entities, and old history. |
 | [`dedupe_relations`](#dedupe_relations) | Merges duplicate relations. |
 | [`migrate_attributes`](#migrate_attributes) | Renames, drops, or defaults entity properties. |
 | [`rename_type`](#rename_type) | Renames an entity or relation type and moves its ids. |
@@ -58,16 +58,18 @@ scores.
 
 ## prune
 
-`prune(min_relevance=None, older_than=None, types=None, relation_types=None, include_certified=False, dry_run=True)`
-removes entities and current relations that match every criterion given. At
-least one of `min_relevance` or `older_than` is required.
+`prune(min_relevance=None, older_than=None, types=None, relation_types=None, orphaned=False, retired_before=None, include_certified=False, max_delete=None, dry_run=True)`
+removes entities and current relations that match every criterion given, and
+compacts history with `retired_before`. At least one of `min_relevance`,
+`older_than`, `orphaned`, or `retired_before` is required.
 
 | Argument | Matches |
 |----------|---------|
-| `min_relevance` | Items whose `relevance` is below this, a number in `[0, 1]`. Items never scored do not match. |
-| `older_than` | Items whose latest timestamp is before this time. A time more than one minute ahead raises `ValidationError`. |
+| `min_relevance` | Items whose `relevance` is below this, a number in `[0, 1]`. Items never scored, or written since `decay` scored them, do not match. A current relation like that keeps both its endpoints. |
+| `older_than` | Items whose latest timestamp is before this time. A relation, current or retired, whose latest timestamp is not before it keeps both its endpoints. A time more than one minute ahead raises `ValidationError`. |
+| `orphaned` | Entities that no current relation, current preference, decision, live merge record, or evidence record references. No relation matches. With `retired_before`, a relation version retired at or after that time keeps both its endpoints. |
 | `types` | Narrows the entities to these entity types, ignoring letter case; with a schema, an alias matches its type. Not a criterion on its own. |
-| `relation_types` | Narrows the relations to these relation types, normalized like any relation type. Not a criterion on its own. |
+| `relation_types` | Narrows the relations to these relation types, normalized like any relation type; with a schema, a type or alias matches the type and every alias of it. Not a criterion on its own. |
 
 Each narrowing filter applies only to its own kind:
 
@@ -82,25 +84,88 @@ The relations of a pruned entity always go with it. So `types=["Tool"],
 relation_types=["NOPE"]` still lists the matching `Tool` entities and their
 relations.
 
+An entity's age reads only its own timestamps, so with `older_than` a relation
+version that is not older than the cutoff keeps both its endpoints, whether it
+is current or a [contradiction](schema.md#contradictions) retired it. An old
+entity that a new relation touches stays, and so does the new relation. The
+check runs again under the locks of an applied prune, so a relation created
+since the scan keeps its endpoints too.
+
+A score is a snapshot from the last `decay`. An entity updated after its
+`relevance_at`, say by a new mention, and a relation version created after its
+`relevance_at` count as unscored until the next `decay`. With `min_relevance`, a
+current relation like that keeps both its endpoints, so a fact added since the
+last `decay` never goes with an entity that `decay` scored low.
+
+This covers relations only. A preference or decision created after the cutoff
+does not keep its old subject, value, or actor entity, so it goes with that
+entity like any other cascade. A
+[scheduled](retrieval.md#scheduled-facts) preference is the exception, as below.
+
 Removal goes through the normal deletes, so a pruned entity takes what
 [`entities.delete`](resources.md#updating-and-deleting) takes. A relation a
 [contradiction](schema.md#contradictions) retired is never matched or scored. It
-stays as history until an endpoint is pruned. Pruning a relation settles its
-`max_count` endpoints again as a delete does, and `deleted.restored_relations`
-counts the relations that came back.
+stays as history until an endpoint is pruned or `retired_before` passes it.
+Pruning a relation settles its `max_count` endpoints again as a delete does, and
+`deleted.restored_relations` counts the relations that came back. Each pruned
+entity and relation leaves a tombstone with cause `prune`, which
+[`diff`](retrieval.md#changes-between-known-times) lists. A relation version
+that takes effect, or is retired, later than now is never pruned and keeps both
+its endpoints, so a [scheduled](retrieval.md#scheduled-facts) relation and the
+one it displaces stay. A preference version that takes effect, or is retired,
+later than now keeps its subject, value, and `about_entity`.
+
+`retired_before` compacts relation history and needs no other criterion.
+`min_relevance`, `older_than`, and `orphaned` do not apply to it, and
+`relation_types` narrows it as it narrows current relations. A time more than
+one minute ahead raises `ValidationError`.
+
+- A relation whose newest version a contradiction retired before the time is
+  deleted with every version, through the normal delete, and listed in
+  `relation_ids`. The time is the later of `invalidated_known_at`, when the graph
+  learned of the retirement, and `invalidated_at`, when it took effect.
+- Every other relation loses each older version whose next version was written,
+  and took effect, before the time. Its newest version always stays, so a
+  current relation keeps its state, evidence, and certification. `retired_versions` maps each such
+  relation id to the number of versions it loses. Only the versions it loses are
+  deleted, so a run cut off part way, on any store, never touches a version that
+  stays, and running the same prune again removes the rest.
+- `relations.versions` and `as_of` reads no longer see a removed version.
+
+With `orphaned` and `retired_before`, a relation version a contradiction
+retired at or after that time keeps both its endpoints, so the history the
+compaction keeps stays readable through `relations.versions` and `as_of`. If
+Ann moves from Acme to Globex today, the scheduled `--orphaned --retired-before 30d`
+keeps Acme and the retired `WORKS_AT` until that retirement is 30 days old, and
+then removes both in one run. Without `retired_before`, only current references
+count, so `orphaned` alone removes Acme and its retired relation at once.
+
+An applied prune with `orphaned` reads each entity again under its lock and
+keeps it when a current relation or an evidence record now references it, or a
+relation version retired at or after `retired_before` touches it.
 
 A [certified](trust.md#certification) relation is kept, and so is each entity it
 connects, since removing the entity would take the relation with it. The plan
 lists the certified relations it kept in `certified`. Pass
-`include_certified=True` to remove them too.
+`include_certified=True` to remove them too; `deleted.warnings` then has a
+`certified_deleted` warning for each certified relation removed.
 
 Removing a merge survivor deletes its [merge records](resolution.md#merge-records-and-unmerge),
 so the merge can no longer be undone. The plan lists those records in
 `merge_ids`; review them in the dry run.
 
 The `PruneResult` lists `entity_ids` and `relation_ids`, including relations
-removed with an endpoint. Once applied, it adds `deleted` counts, and one line is
+removed with an endpoint, current or retired. Once applied, it adds `deleted` counts, and one line is
 logged at INFO on the `selfgraph` logger.
+
+`max_delete` bounds an applied prune. When the plan's `entity_ids` and
+`relation_ids` together number more than it, the prune raises `ValidationError`
+with code [`delete_limit`](errors.md#delete_limit) before it deletes anything,
+and the CLI exits 1. A dry run never raises it. It counts relations, not the
+versions that `retired_versions` trims, and it does not count the preference
+versions, decisions, or evidence records that the planned entities take with
+them. Set it on a scheduled prune so a run
+that would remove far more than usual fails instead.
 
 An applied prune checks its plan again in each write transaction, under the
 entities' locks. An item that a concurrent write changed so it no longer
@@ -111,8 +176,9 @@ endpoint, and the merge records the removed entities took with them.
 
 With `min_relevance` and nothing scored yet, the plan is empty and its `note`
 says `no items have a relevance score yet; run maintenance.decay(dry_run=False) first`.
-The CLI and MCP word it `run maintenance decay --apply first` and show it only in
-the JSON.
+The CLI words it `run maintenance decay --apply first` and MCP
+`call maintenance_decay with dry_run false first`, and both show it only in the
+JSON.
 
 ## dedupe_relations
 
@@ -149,17 +215,24 @@ duplicates it folded, the keys each lost, and the versions it deleted.
 The `DedupeResult` lists each group's `survivor`, `duplicates`, `conflicts`,
 and `versions_lost` (each duplicate's version count, all deleted). It also has a
 `note` stating the survivor rule. Once applied, it adds `deleted` counts and logs
-one INFO line. Review `versions_lost` in the dry run before applying.
+one INFO line. Each deleted duplicate leaves a tombstone with cause `dedupe`, which
+[`diff`](retrieval.md#changes-between-known-times) lists. Review `versions_lost` in the dry run before applying.
 
 ## migrate_attributes
 
 `migrate_attributes(type, action, from_key=None, to_key=None, key=None, value=None, dry_run=True)`
 changes entity properties only, within the graph namespace. Type matching ignores
-case and accepts schema aliases. A type absent from a configured schema raises
-`schema_violation`; without a schema an unmatched type returns an empty plan.
+case and matches the entities `entities.list(type=...)` does: with a schema, the
+type or any of its aliases matches entities stored under either. A type absent
+from a configured schema raises `schema_violation`; without a schema an unmatched
+type returns an empty plan. The changed entities are checked against the schema
+as `entities.update` checks them, in a dry run too: only violations the migration
+introduces count, such as dropping a required property or defaulting a `datetime`
+to a number. Strict mode raises `schema_violation` and writes nothing.
 
 - **Rename:** `action="rename", from_key="old", to_key="new"` moves each value
-  unchanged. If both keys exist, both remain and the entity id appears in `conflicts`.
+  unchanged. If both keys exist, the entity id appears in `conflicts`; applying while
+  any conflict remains fails with `already_exists` and writes nothing.
   Source and target keys must differ.
 - **Drop:** `action="drop", key="old"` removes the key wherever present.
 - **Default:** `action="default", key="status", value="active"` fills missing keys.
@@ -207,11 +280,22 @@ of the id is kept as it is. Everything that names the old id moves with it:
   steps follow their relations.
 - **Evidence** moves to the new id, and so do the entity's profile and the
   merge records it survived. A merge record keeps its id, so `entities.unmerge`
-  still takes it.
+  still takes it, and each live merge record's rewrites point at the moved
+  relations, preferences, and decisions, so unmerging after a rename undoes them
+  at their new ids.
 
 A new id that is already stored is a conflict: the dry run lists it in
 `conflicts`, and the apply raises `ConflictError` before writing anything. A
 rename that changes only letter case keeps every id.
+
+The rename rewrites history. Past versions of the moved relations,
+preferences, and decisions take the new ids too, so a `known_at` read from
+before the rename finds `organization:acme`, not `company:acme`, the old
+relation ids no longer resolve, and `diff` across the rename reports no change.
+Export a [snapshot](retrieval.md#snapshot-backup-and-restore) first to keep the
+old ids.
+
+To retype one entity, use [`entities.retype`](resources.md#changing-an-entitys-type).
 
 `rename_type(old, new, kind="relation")` renames a relation type instead.
 Every version of every relation of type `old`, matched after normalizing it
@@ -239,21 +323,21 @@ would merge one into the other.
 |----------|------|--------------|
 | `external_id` | They share an external id. | 1.0 |
 | `alias` | A name or alias of one equals a name or alias of the other, ignoring case. | 0.95 |
-| `similarity` | Same type, the name similarity reaches `threshold`, and `distinct_names` keeps them together. | the similarity |
+| `similarity` | Same type, the similarity of a name or alias of one and a name or alias of the other reaches `threshold`, and `distinct_names` keeps that pair together. | the similarity |
 
 - Only entities whose types may merge pair: the same type ignoring case, or
   types related through the schema's `parent` or aliases, as in resolution.
 - `distinct_names` keeps names with different numbers, generational suffixes,
-  `+` or `#` symbols, or single letters apart, so `Project 12` and `Project 13` never pair at any
-  threshold.
+  `+` or `#` symbols, or single letters apart, so `Project 12` and `Project 13`,
+  or `CompanyA` and `CompanyB`, never pair at any threshold.
 - [Placeholders](inserting.md#references-to-entities-not-yet-inserted) are
   skipped, since the resolver never offers them.
 - `type` keeps entities of that type and of the types it may merge with,
   ignoring case; with a schema, an alias matches its type.
 - `threshold` is in `(0, 1]` and applies only to `similarity`. `limit` is the
   most groups to return, at least 1. `limit` does not reduce the work.
-- `max_comparisons` is the most same-type pairs the similarity pass may
-  compare, at least 1, or `None` (the default) for no bound. When the pass
+- `max_comparisons` is the most same-type name and alias pairs the similarity
+  pass may compare, at least 1, or `None` (the default) for no bound. When the pass
   would compare more, the call fails with
   [`scan_too_large`](errors.md#scan_too_large) before it compares any pair.
   The error names the pair count and the largest type.
@@ -267,22 +351,31 @@ Groups come highest confidence first, then by their first id.
 
 Nothing is merged. Review a group, then pass two of its ids to
 [`entities.merge`](resolution.md#merging-stored-entities-by-hand), once per
-entity to fold in:
+entity to fold in. Similarity is a guess from spelling alone, and a group is a
+connected set, so any group can hold a member joined only by spelling. This loop
+merges only pairs backed by a shared external id or name (`threshold=1.0`), then
+prints what is left for review:
 
 ```python
-for group in await graph.maintenance.duplicate_entities():
+for group in await graph.maintenance.duplicate_entities(threshold=1.0):
     survivor, *rest = group.entities
     for absorbed in rest:
         await graph.entities.merge(survivor, absorbed)
+for group in await graph.maintenance.duplicate_entities():
+    print("review:", group.entities, group.reason, group.confidence)
 ```
 
 The finder reads every entity in the namespace once, in id order, and keeps the
 ones it considers in memory. It finds shared external ids and names through an
-index of each entity's keys, and compares every pair of entities of the same
-type for similarity, so that part grows with the square of the largest type's
-size: 1,000 entities of one type are about 500,000 pairs, and 20,000 are about
-200 million. Narrow it with `type` on large graphs, and set `max_comparisons`
-to fail fast instead of running a long scan. The pairs are scored off the event
+index of each entity's keys. For similarity it compares only same-type names
+that share a rare word or enough rare characters to reach `threshold` and have
+the same numbers and suffixes, and it scores only those whose word or character
+overlap can reach it; the groups are the same as when every pair is scored.
+Names drawn from a small alphabet still share many characters, so in the worst
+case that part grows with the square of the largest type's size: 1,000 entities
+of one type are about 500,000 pairs, and 20,000 are about 200 million.
+`max_comparisons` bounds that worst case. Narrow it with `type` on large graphs,
+and set `max_comparisons` to fail fast instead of running a long scan. The pairs are scored off the event
 loop (a daemon thread per call in Python; in TypeScript the loop yields every
 10 ms), so other calls on the same process go on during a scan. A cancelled
 call stops scoring at once: in Python, cancel the task (for example with
@@ -290,6 +383,34 @@ call stops scoring at once: in Python, cancel the task (for example with
 rejects with the signal's reason. The MCP servers stop a scan when the client
 cancels the request. In Python, at most two scans score at once in a process;
 a third waits, and its wait can be cancelled.
+
+## Schedule
+
+`selfgraph maintenance run --every INTERVAL` prunes now and then once per
+interval until interrupted. The interval is a whole number of minutes (`m`),
+hours (`h`), days (`d`), or weeks (`w`), from `1m` to `2w`. It takes the `prune`
+flags. With no criterion (`--min-relevance`, `--older-than`, `--orphaned`, or
+`--retired-before`) each run prunes orphaned entities and relation versions
+retired over 30 days ago, as `--orphaned --retired-before 30d`. A relative time
+counts back from the start of each run. Every run is a dry run unless `--apply`
+is given, so nothing is deleted unless you ask.
+
+```bash
+selfgraph maintenance run --every 6h
+selfgraph maintenance run --every 1d --retired-before 90d --apply
+selfgraph maintenance run --every 1d --older-than 180d --max-delete 500 --apply
+```
+
+Each run prints one line on stdout, such as
+`prune dry_run=true entities=2 relations=1 retired_versions=4`, with a prune
+`note` after a `;`. A run that fails prints `selfgraph: maintenance failed: <error>`
+on stderr, and the next run goes ahead on time. A run past `--max-delete` fails
+this way with `delete_limit` and deletes nothing.
+
+The MCP server runs the same schedule in the background with
+`--maintenance-every INTERVAL` (or `SELFGRAPH_MAINTENANCE_EVERY`), taking the
+`maintenance_prune` arguments as a JSON object in `--maintenance-prune` (or
+`SELFGRAPH_MAINTENANCE_PRUNE`). See [MCP](mcp.md#background-maintenance).
 
 ## Scale
 
@@ -304,7 +425,8 @@ worker rather than a request path.
 selfgraph maintenance decay --half-life-days 14 --apply
 selfgraph maintenance prune --older-than 2025-01-01 --type Session
 selfgraph maintenance prune --older-than 2025-01-01 --relation-type VISITED
-selfgraph maintenance prune --min-relevance 0.05 --apply
+selfgraph maintenance prune --min-relevance 0.05 --max-delete 1000 --apply
+selfgraph maintenance prune --orphaned --retired-before 2025-01-01 --apply
 selfgraph maintenance dedupe-relations --apply
 selfgraph maintenance rename-type Company Organization --apply
 selfgraph maintenance rename-type WORKS_AT EMPLOYED_BY --relation --apply
@@ -324,6 +446,7 @@ selfgraph maintenance duplicate-entities --type Company --threshold 0.95 --limit
 ```ts
 await graph.maintenance.decay({ half_life_days: 30, dry_run: false });
 await graph.maintenance.prune({ older_than: "2025-01-01", dry_run: false });
+await graph.maintenance.prune({ orphaned: true, retired_before: "2025-01-01", dry_run: false });
 await graph.maintenance.dedupeRelations({ dry_run: false });
 await graph.maintenance.renameType("WORKS_AT", "EMPLOYED_BY", { kind: "relation", dry_run: false });
 await graph.maintenance.duplicateEntities({ type: "Company", threshold: 0.95 });

@@ -1,8 +1,11 @@
-import pytest
-from helpers import KUZU, make_store, run
+import inspect
 
-from selfgraph import CypherStore, HydraDBStore, KuzuStore, Neo4jStore, SelfGraph, SyncSelfGraph
+import pytest
+from helpers import KUZU, EmbeddedStore, make_store, run, skip_without_cypher
+
+from selfgraph import CypherStore, HydraDBStore, Neo4jStore, SelfGraph, StoreError, SyncSelfGraph
 from selfgraph.errors import HINTS, ValidationError
+from selfgraph.ids import _has_control, _has_surrogate, _unstorable
 
 
 @pytest.mark.parametrize("value", ["false", 0, 1])
@@ -89,7 +92,7 @@ def test_376_evidence_rejects_coerced_offsets(offset, value):
         (
             lambda g: g.insert.facts({}, sourse_id="s"),
             "sourse_id",
-            "unknown option 'sourse_id' for insert.facts; did you mean 'source_id'? (valid options: source_id, event_time, schema, schema_mode, resolver, contradiction, placeholders)",
+            "unknown option 'sourse_id' for insert.facts; did you mean 'source_id'? (valid options: source_id, event_time, schema, schema_mode, resolver, contradiction, placeholders, redact)",
         ),
         (
             lambda g: g.entities.create("A", "T", evidence=[]),
@@ -104,7 +107,7 @@ def test_376_evidence_rejects_coerced_offsets(offset, value):
         (
             lambda g: g.maintenance.prune(apply=True),
             "apply",
-            "unknown option 'apply' for maintenance.prune (valid options: min_relevance, older_than, types, relation_types, include_certified, dry_run)",
+            "unknown option 'apply' for maintenance.prune",
         ),
     ],
 )
@@ -119,10 +122,10 @@ def test_399_unknown_options_are_coded(call, key, message):
 @pytest.mark.skipif(not KUZU, reason="KuzuStore option validation is backend specific")
 def test_399_unknown_store_option_is_coded():
     with pytest.raises(ValidationError) as exc:
-        KuzuStore(":memory:", max_db_sise=1)
+        EmbeddedStore(":memory:", max_db_sise=1)
     assert (exc.value.code, exc.value.field, exc.value.hint) == ("unknown_key", "max_db_sise", HINTS["unknown_key"])
     assert str(exc.value) == (
-        "unknown option 'max_db_sise' for KuzuStore; did you mean 'max_db_size'? "
+        f"unknown option 'max_db_sise' for {EmbeddedStore.__name__}; did you mean 'max_db_size'? "
         "(valid options: buffer_pool_size, max_db_size, compression, read_only)"
     )
 
@@ -141,6 +144,95 @@ def test_398_unknown_bolt_store_option_is_coded(store_cls):
     )
 
 
+_ARGS = {"id": "decision:x", "by": "x"}
+
+
+def _public_calls():
+    """List every public method of the client and its resources that takes an argument, with its required arguments.
+
+    @return (list): (resource or None, method name, positional args, keyword args) per method.
+    """
+    from selfgraph.code._index import Code
+    from selfgraph.insert import Insert
+    from selfgraph.resources import Decisions, Entities, Maintenance, Preferences, Relations
+
+    owners = [
+        (None, SelfGraph),
+        ("entities", Entities),
+        ("relations", Relations),
+        ("preferences", Preferences),
+        ("decisions", Decisions),
+        ("maintenance", Maintenance),
+        ("insert", Insert),
+        ("code", Code),
+    ]
+    calls = []
+    for owner, cls in owners:
+        for name, fn in sorted(vars(cls).items()):
+            if name.startswith("_") or not inspect.isfunction(fn):
+                continue
+            params = list(inspect.signature(fn).parameters.values())[1:]
+            if not params:
+                continue
+            required = [p for p in params if p.default is p.empty and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)]
+            args = [_ARGS.get(p.name, "x") for p in required if p.kind is not p.KEYWORD_ONLY]
+            kwargs = {p.name: _ARGS.get(p.name, "x") for p in required if p.kind is p.KEYWORD_ONLY}
+            calls.append((owner, name, args, kwargs))
+    return calls
+
+
+def test_unknown_option_is_coded_on_every_public_method():
+    wrong = {}
+    with SyncSelfGraph(make_store()) as graph:
+        for owner, name, args, kwargs in _public_calls():
+            method = getattr(graph if owner is None else getattr(graph, owner), name)
+            try:
+                result = method(*args, **kwargs, bogus_option=1)
+                if inspect.isgenerator(result):
+                    next(result)
+            except (ValidationError, TypeError) as exc:
+                got = (getattr(exc, "code", None) or str(exc), getattr(exc, "field", None), getattr(exc, "hint", None))
+            else:
+                got = ("no error", None, None)
+            if got != ("unknown_key", "bogus_option", HINTS["unknown_key"]):
+                wrong[f"{owner or 'graph'}.{name}"] = got
+    assert wrong == {}
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        (
+            lambda g: g.search("x", kind=["entity"]),
+            "unknown option 'kind' for search; did you mean 'kinds'?",
+        ),
+        (
+            lambda g: g.run_cypher("RETURN 1", timeot=1),
+            "unknown option 'timeot' for run_cypher; did you mean 'timeout'? (valid options: timeout, max_rows)",
+        ),
+        (
+            lambda g: g.diff("2020-01-01", entty="a:b"),
+            "unknown option 'entty' for diff; did you mean 'entity'? (valid options: entity, cursor, limit)",
+        ),
+        (
+            lambda g: g.entities.get("a:b", valid_from="2020-01-01"),
+            "unknown option 'valid_from' for entities.get (valid options: as_of, known_at)",
+        ),
+        (lambda g: g.relations.delete_many([], dry_run=True), "unknown option 'dry_run' for relations.deleteMany"),
+        (
+            lambda g: g.import_snapshot([], replace=True),
+            "unknown option 'replace' for import_snapshot",
+        ),
+    ],
+    ids=["search", "run_cypher", "diff", "entities.get", "relations.deleteMany", "import_snapshot"],
+)
+def test_unknown_option_names_the_method_like_typescript(call, message):
+    with SyncSelfGraph(make_store()) as graph:
+        with pytest.raises(ValidationError) as exc:
+            call(graph)
+        assert str(exc.value) == message
+
+
 @pytest.mark.parametrize(("value", "rendered"), [(10**400, "inf"), (-(10**400), "-inf"), (2.0, "2")])
 def test_330_range_errors_render_numbers_like_typescript(value, rendered):
     with SyncSelfGraph(make_store()) as graph:
@@ -149,3 +241,90 @@ def test_330_range_errors_render_numbers_like_typescript(value, rendered):
         with pytest.raises(ValidationError) as exc:
             graph.preferences.create(a.id, "k", b.id, strength=value)
         assert str(exc.value) == f"preference strength must be between 0 and 1, got {rendered}"
+
+
+_CHAR_CASES = [
+    ("", False, False, False),
+    ("plain id", False, False, False),
+    ("\x00", True, False, True),
+    ("a\x00b", True, False, True),
+    ("\t", True, False, False),
+    ("line\nbreak", True, False, False),
+    ("\x1f", True, False, False),
+    ("\x20", False, False, False),
+    ("\x7e", False, False, False),
+    ("\x7f", True, False, False),
+    ("\x85", True, False, False),
+    ("\x9f", True, False, False),
+    ("\xa0", False, False, False),
+    ("\u2028\u2029", False, False, False),
+    ("\u200b\ufeff", False, False, False),
+    ("\ud7ff", False, False, False),
+    ("\ud800", True, True, True),
+    ("x\udbff", True, True, True),
+    ("\udc00y", True, True, True),
+    ("\udfff", True, True, True),
+    ("\ue000", False, False, False),
+    ("\ufffd\uffff", False, False, False),
+    ("\U0001f600", False, False, False),
+    ("\U0010ffff", False, False, False),
+    ("caf\u00e9 \u65e5\u672c", False, False, False),
+    ("ok" * 500 + "\x85", True, False, False),
+]
+
+
+@pytest.mark.parametrize(("text", "control", "surrogate", "unstorable"), _CHAR_CASES)
+def test_866_character_checks_keep_their_verdicts(text, control, surrogate, unstorable):
+    assert (_has_control(text), _has_surrogate(text), _unstorable(text)) == (control, surrogate, unstorable)
+
+
+def test_866_character_checks_match_code_point_ranges():
+    for cp in range(0x110000):
+        ch = chr(cp)
+        assert _has_control(ch) is (cp < 0x20 or 0x7F <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF), hex(cp)
+        assert _has_surrogate(ch) is (0xD800 <= cp <= 0xDFFF), hex(cp)
+        assert _unstorable(ch) is (cp == 0 or 0xD800 <= cp <= 0xDFFF), hex(cp)
+
+
+@pytest.mark.parametrize("name", ["a\x85b", "a\ud800b", "a\x7f"])
+def test_866_entity_names_with_control_characters_are_rejected(name):
+    with SyncSelfGraph(make_store()) as graph:
+        with pytest.raises(ValidationError) as exc:
+            graph.entities.create(name, "T")
+        assert str(exc.value) == "entity name cannot contain control or surrogate characters"
+
+
+def test_run_cypher_accepts_a_whole_float_row_cap_like_typescript():
+    from selfgraph._cypher_guard import check_run_limits
+
+    check_run_limits(1, 1.0)
+    check_run_limits(1, 10)
+    for bad in (True, False, 0, 0.0, 1.5, float("inf"), float("nan"), 2**53):
+        with pytest.raises(ValidationError):
+            check_run_limits(1, bad)
+
+
+@skip_without_cypher
+def test_run_cypher_accepts_a_whole_float_row_cap():
+    store = make_store()
+    run(store.initialize())
+    graph = SelfGraph(store)
+    assert len(run(graph.run_cypher("UNWIND range(1, 3) AS n RETURN n", max_rows=3.0)).rows) == 3
+
+
+@skip_without_cypher
+def test_a_whole_float_row_cap_reports_an_integer_cap():
+    from selfgraph._cypher_guard import cypher_rows_error
+
+    assert str(cypher_rows_error(2.0)) == "run_cypher stopped the query at its max_rows cap of 2 rows"
+    store = make_store()
+    run(store.initialize())
+    graph = SelfGraph(store)
+    with pytest.raises(StoreError) as caught:
+        run(graph.run_cypher("UNWIND range(1, 3) AS n RETURN n", max_rows=2.0))
+    assert str(caught.value) == "run_cypher stopped the query at its max_rows cap of 2 rows"
+    defaulted = SelfGraph(store, cypher_max_rows=2.0)
+    assert type(defaulted._cypher_limits[1]) is int
+    with pytest.raises(StoreError) as caught:
+        run(defaulted.run_cypher("UNWIND range(1, 3) AS n RETURN n"))
+    assert str(caught.value) == "run_cypher stopped the query at its max_rows cap of 2 rows"

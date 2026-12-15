@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 
 import { blake2b } from "@noble/hashes/blake2.js";
 import type { Driver, Session } from "neo4j-driver";
 
-import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT } from "../errors.js";
+import { errorMessage, OTHER_ENGINE_HINT, SelfGraphError, StoreError, TOKEN_HINT, TransientError } from "../errors.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr, utf8 } from "../internal/py.js";
+import { sleep } from "../internal/time.js";
 import { L_ENTITY, L_EVIDENCE, L_MERGE } from "../labels.js";
-import type { CypherResult } from "../models.js";
+import { type CypherResult, SecretStr } from "../models.js";
 import { batches } from "../ops.js";
 import {
   type CountEdgesOptions,
@@ -21,14 +23,15 @@ import {
   type Props,
   type UpsertNodeOptions,
 } from "../protocols.js";
-import { matchKeys } from "../resolution.js";
+import { lookupKeys } from "../resolution.js";
 import { decodeEntity } from "../serde.js";
 import { hasSurrogate } from "../validate.js";
 import {
   type BoltStoreOptions,
   boltFailure,
+  confirmLost,
   errorCode,
-  openDriver,
+  hiddenDriver,
   queryError,
   recordsToResult,
   toBoltParams,
@@ -52,6 +55,14 @@ const queuing = new AsyncLocalStorage<object>();
 const HANDSHAKE_RETRIES = 50;
 const HANDSHAKE_JITTER_MS = 25;
 const MIN_VERSION = [0, 5, 0] as const;
+const WRITE_LEASE_MS = 10_000;
+const WRITE_WAIT_MS = 5_000;
+const LEASE_READ = "MATCH (n:_SgWriteLock {id: $id}) RETURN n.fence AS fence, n.holder AS holder";
+const LEASE_WRITE =
+  "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgWriteLock, n.fence = row.fence, n.holder = row.holder, " +
+  "n.__hydradb_update_if_newer_by = row.fence";
+const INIT_WRITE = "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgInit";
+const WRITES = /\b(?:CREATE|MERGE|SET|DELETE|REMOVE)\b/;
 const SERVER_VERSION =
   /(?:^| )SlateDBGraph\/(([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -246,6 +257,21 @@ function nodeWriteRow(ns: string, label: string, id: string, props: Props): Prop
 }
 
 /**
+ * The surrogate id an edge write creates, derivable from its stored identity columns.
+ *
+ * @param ns (string): namespace.
+ * @param fromId (string): the source node id.
+ * @param type (string): the edge type.
+ * @param toId (string): the destination node id.
+ * @param sid (unknown): the stored relation id, or null/undefined for unversioned edges.
+ * @param revision (unknown): the stored revision, or null/undefined for unversioned edges.
+ * @return (bigint): the edge's surrogate id.
+ */
+function edgeId(ns: string, fromId: string, type: string, toId: string, sid: unknown, revision: unknown): bigint {
+  return surrogateKey(ns, `${fromId}|${type}|${toId}|${pyStr(sid ?? null)}|${pyStr(revision ?? null)}`);
+}
+
+/**
  * The row an edge write creates.
  *
  * @param ns (string): the namespace.
@@ -274,7 +300,7 @@ function edgeWriteRow(
     tb: toId,
     fl: fromLabel,
     tl: toLabel,
-    id: surrogateKey(ns, `${fromId}|${type}|${toId}|${pyStr(sid ?? null)}|${pyStr(props.revision ?? null)}`),
+    id: edgeId(ns, fromId, type, toId, sid, props.revision),
     ns,
     etype: type,
     doc: docOf(props),
@@ -335,7 +361,7 @@ const sets = (alias: string, row: Props, skip: readonly string[]): string =>
  */
 function keysOf(props: Props): Set<string> {
   const ent = decodeEntity(props);
-  return matchKeys(ent.name, ent.aliases, ent.external_ids);
+  return lookupKeys(ent.id, ent.name, ent.aliases, ent.external_ids);
 }
 
 /**
@@ -378,14 +404,14 @@ const sidKey = (ns: string, sid: string): bigint => surrogateKey(ns, `\x00sid\x0
 const labelKey = (label: string): bigint => surrogateKey("", `\x00label\x00${label}`);
 
 /**
- * Count the rows of each ns value.
+ * Read the rows of a grouped count into a count per namespace.
  *
- * @param rows (CypherResult["rows"]): rows with an ns column.
- * @return (Map<string, number>): the number of rows per namespace.
+ * @param rows (CypherResult["rows"]): rows with an ns column and a c count.
+ * @return (Map<string, number>): the count per namespace.
  */
-function tally(rows: CypherResult["rows"]): Map<string, number> {
+function perNamespace(rows: CypherResult["rows"]): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const { ns } of rows) if (ns != null) counts.set(ns as string, (counts.get(ns as string) ?? 0) + 1);
+  for (const { ns, c } of rows) if (ns != null) counts.set(ns as string, Number(c));
   return counts;
 }
 
@@ -403,12 +429,35 @@ interface QueuedWrite {
 
 const overlap = (a: ReadonlySet<bigint>, b: ReadonlySet<bigint>): boolean => [...a].some((x) => b.has(x));
 
+const LEASE_ID = surrogateKey("", "selfgraph:write-lock");
+const INIT_ID = surrogateKey("", "selfgraph:init");
+
+interface Lease {
+  fence: number;
+  holder: string;
+}
+
 export type HydraDBStoreOptions = BoltStoreOptions;
 
+/**
+ * Whether a match_edges list filter can match nothing, so the call skips its query.
+ *
+ * @param from_in (readonly string[] | undefined): the from_in filter.
+ * @param to_in (readonly string[] | undefined): the to_in filter.
+ * @return (boolean): true when either filter was given empty.
+ */
+const emptyEdgeFilter = (from_in?: readonly string[] | null, to_in?: readonly string[] | null): boolean =>
+  (from_in != null && from_in.length === 0) || (to_in != null && to_in.length === 0);
+
 export class HydraDBStore extends AutoCommitStore implements GraphStore {
+  override readonly isolatesProcesses = true;
   readonly parallelReads = 4;
+  readonly queryLabels: readonly string[] = [EDGE];
+  readonly relationEdge = EDGE;
+  readonly typeMatch = "match (n:Entity) and filter on n.type = '{}'";
+  readonly typeLabel = LABEL_KEY;
   private readonly driver: Driver;
-  private readonly uri: string;
+  private readonly uri: SecretStr;
   private readonly database: string;
   private readonly hasAuth: boolean;
   private queued: QueuedWrite[] = [];
@@ -417,6 +466,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   private readonly pendingNodes = new Set<string>();
   private failure: unknown = null;
   private draining: Promise<void> | null = null;
+  private readonly leaseMs = WRITE_LEASE_MS;
+  private leaseSeen: { fence: number; holder: string; since: number } | null = null;
+  private leaseLost = false;
+  private leaseUntil: number | null = null;
 
   /**
    * A store for HydraDB over Bolt, using integer surrogate keys and auto-commit writes.
@@ -427,8 +480,8 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
     const { auth, database, ...config } = options;
-    this.driver = openDriver(uri, auth, config);
-    this.uri = uri;
+    this.driver = hiddenDriver(this, uri, auth, config);
+    this.uri = new SecretStr(uri);
     this.database = database || "default";
     this.hasAuth = Boolean(auth);
   }
@@ -553,6 +606,116 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Read the database's write lease.
+   *
+   * @return (Lease | null): its fence and holder, or null before any writer took it.
+   */
+  private async lease(): Promise<Lease | null> {
+    const row = (await this.exec(LEASE_READ, { id: LEASE_ID })).rows[0];
+    return row ? { fence: Number(row.fence), holder: String(row.holder ?? "") } : null;
+  }
+
+  /**
+   * Write the lease when fence is newer than the stored one, which HydraDB checks and writes atomically.
+   *
+   * @param fence (number): the stored fence plus one, so only one of several writers that read the same lease wins.
+   * @param holder (string): the new holder's token, or "" to free the lease.
+   * @return (boolean): whether the write won, so holder now holds the lease at fence.
+   */
+  private async setLease(fence: number, holder: string): Promise<boolean> {
+    await this.exec(LEASE_WRITE, { rows: [{ id: LEASE_ID, fence, holder }] });
+    const lease = await this.lease();
+    return lease !== null && lease.fence === fence && lease.holder === holder;
+  }
+
+  /**
+   * Run one idempotent internal write to check that the node accepts writes.
+   *
+   * @return (Promise<void>): resolves once the write lands; throws StoreError when the node refuses writes.
+   */
+  protected async probeWrite(): Promise<void> {
+    await this.exec(INIT_WRITE, { rows: [{ id: INIT_ID }] });
+  }
+
+  /**
+   * Renew or free the lease this write holds, unless another writer has taken it over.
+   *
+   * @param token (string): this write's token.
+   * @param holder (string): the holder to pass it to, token to renew or "" to free it.
+   * @return (boolean): whether the lease was passed on.
+   */
+  private async passLease(token: string, holder: string): Promise<boolean> {
+    const lease = await this.lease();
+    if (lease === null || lease.holder !== token) return false;
+    return this.setLease(lease.fence + 1, holder);
+  }
+
+  /**
+   * Whether a writer may take the lease: nobody holds it, or its holder has not renewed it for a lease term. Each renewal bumps the fence, so an unchanged fence and holder for a whole term on this store's own monotonic clock means the holder died, whatever the writers' wall clocks say.
+   *
+   * @param lease (Lease | null): the lease as read.
+   * @param now (number): this store's monotonic clock in milliseconds.
+   * @return (boolean): whether the lease is free or dead.
+   */
+  private leaseFree(lease: Lease | null, now: number): boolean {
+    if (lease === null || !lease.holder) return true;
+    const seen = this.leaseSeen;
+    if (seen === null || seen.fence !== lease.fence || seen.holder !== lease.holder) {
+      this.leaseSeen = { fence: lease.fence, holder: lease.holder, since: now };
+      return false;
+    }
+    return now - seen.since >= this.leaseMs;
+  }
+
+  /**
+   * Hold the database's write lease for one write, so writers in other processes or store objects wait their turn.
+   *
+   * @param fn (() => Promise<T>): the write.
+   * @return (Promise<T>): its result, once the lease is released.
+   */
+  override async holdWriters<T>(fn: () => Promise<T>): Promise<T> {
+    const token = randomBytes(16).toString("hex");
+    const deadline = performance.now() + WRITE_WAIT_MS;
+    this.leaseLost = false;
+    for (;;) {
+      const started = performance.now();
+      const lease = await this.lease();
+      if (this.leaseFree(lease, performance.now()) && (await this.setLease((lease?.fence ?? 0) + 1, token))) {
+        this.leaseUntil = started + this.leaseMs;
+        break;
+      }
+      if (performance.now() >= deadline) {
+        throw new TransientError(`HydraDB database ${this.database} is locked by another writer`, {
+          code: "write_conflict",
+        });
+      }
+      await sleep(20);
+    }
+    this.leaseSeen = null;
+    let renewing: Promise<unknown> = Promise.resolve();
+    const renew = setInterval(() => {
+      renewing = renewing
+        .then(async () => {
+          if (this.leaseLost) return;
+          const started = performance.now();
+          if (await this.passLease(token, token)) this.leaseUntil = started + this.leaseMs;
+          else this.leaseLost = true;
+        })
+        .catch(() => undefined);
+    }, this.leaseMs / 3);
+    renew.unref();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(renew);
+      await renewing;
+      await this.passLease(token, "").catch(() => undefined);
+      this.leaseLost = false;
+      this.leaseUntil = null;
+    }
+  }
+
+  /**
    * Run one write at a time on this store, running its queued writes before it ends, even when it fails.
    *
    * @param fn ((tx: GraphPrimitives) => Promise<T>): the writes to run.
@@ -589,6 +752,12 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    */
   private async exec(query: string, params?: Record<string, unknown> | null): Promise<CypherResult> {
     this.requireOpen();
+    const expired = this.leaseUntil !== null && performance.now() >= this.leaseUntil;
+    if ((this.leaseLost || expired) && query !== LEASE_WRITE && WRITES.test(query)) {
+      throw new TransientError(`HydraDB database ${this.database} write lease was taken over by another writer`, {
+        code: "write_conflict",
+      });
+    }
     const boltParams = toBoltParams(params);
     try {
       return await withHandshakeRetry(async () => {
@@ -601,7 +770,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       });
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
-      throw this.error(exc);
+      throw await confirmLost(this.error(exc), this.driver, this.uri.getSecretValue(), this.database);
     }
   }
 
@@ -617,7 +786,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const failure = boltFailure(exc);
     if (failure === "auth" && !this.hasAuth)
       return new StoreError(`HydraDB needs a token: ${TOKEN_HINT}`, { cause: exc, code: "store_auth_failed" });
-    const err = queryError(exc, this.uri, this.database, "HydraDB", (lowered) =>
+    const err = queryError(exc, this.uri.getSecretValue(), this.database, "HydraDB", (lowered) =>
       TRANSIENT_MARKERS.some((k) => lowered.includes(k)),
     );
     const lowered = `${errorCode(exc)} ${errorMessage(exc)}`.toLowerCase();
@@ -649,7 +818,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       });
     } catch (exc) {
       if (exc instanceof SelfGraphError) throw exc;
-      throw this.error(exc);
+      throw await confirmLost(this.error(exc), this.driver, this.uri.getSecretValue(), this.database);
     }
     const version = typeof agent === "string" ? SERVER_VERSION.exec(agent) : null;
     if (version === null) return;
@@ -893,7 +1062,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * Read the entities sharing a match key with some keys, through the key index instead of a scan. A key row whose entity is gone or no longer has that key, after an alias or external id was removed, is deleted on the way, so the index never grows stale.
    *
    * @param ns (string): the namespace.
-   * @param keys (Iterable<string>): the match keys, as matchKeys derives them.
+   * @param keys (Iterable<string>): the match keys, as lookupKeys derives them.
    * @return (Props[]): the matching entities' properties.
    */
   async entitiesMatching(ns: string, keys: Iterable<string>): Promise<Props[]> {
@@ -955,7 +1124,9 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   async matchNodes(ns: string, label: string, options: MatchNodesOptions = {}): Promise<Props[]> {
     const { equals, any_of, skip = 0, limit = DEFAULT_MATCH_LIMIT, id_gt } = options;
-    if (!sortedEntries(equals).length && !sortedEntries(any_of).length) {
+    const anyOfEntries = sortedEntries(any_of);
+    if (anyOfEntries.some(([, values]) => !(values as readonly unknown[]).length)) return [];
+    if (!sortedEntries(equals).length && !anyOfEntries.length) {
       const key = sortKey(ns, label);
       const params: Props = { skip, limit };
       const where = [`n.\`${key}\` STARTS WITH ''`];
@@ -984,7 +1155,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       pattern = keyed("n", label, equals, params);
       where = [same("n", "ns", "ns")];
     }
-    sortedEntries(any_of).forEach(([key, values], i) => {
+    anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
       where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
       params[`in${i}`] = [...(values as unknown[])];
@@ -1000,18 +1171,18 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
-   * Count the nodes of a label in each namespace, reading one row per node and tallying them.
+   * Count the nodes of a label in each namespace with one grouped count.
    *
    * @param label (string): the node label.
    * @return (Map<string, number>): the count per namespace, for namespaces holding any.
    */
   async countNodesByNs(label: string): Promise<Map<string, number>> {
-    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns`, null, [labelKey(label)]);
-    return tally(res.rows);
+    const res = await this._run(`MATCH (n:${label}) RETURN n.ns AS ns, count(*) AS c`, null, [labelKey(label)]);
+    return perNamespace(res.rows);
   }
 
   /**
-   * Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+   * Count the edges between two node labels in each namespace with one grouped count.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1023,9 +1194,32 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = options.current_only ? " WHERE r.is_current = true" : "";
-    const res = await this._run(`MATCH (a:${fromLabel})-[r:${EDGE}]->(b:${toLabel})${where} RETURN r.ns AS ns`);
-    return tally(res.rows);
+    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
+    const params: Props = { from_label: fromLabel, to_label: toLabel };
+    if (options.current_only) {
+      where.push(same("r", "is_current", "current"));
+      params.current = true;
+    }
+    const res = await this._run(
+      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      params,
+    );
+    return perNamespace(res.rows);
+  }
+
+  /** Count nodes of one label in a namespace. */
+  async countNodesInNs(ns: string, label: string): Promise<number> {
+    const res = await this._run(`MATCH (n:${label}) WHERE n.ns = $ns RETURN count(*) AS c`, { ns }, [labelKey(label)]);
+    return Number(res.rows[0]?.c ?? 0);
+  }
+
+  /** Count edges in a namespace by endpoint labels and current status. */
+  async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
+    const res = await this._run(
+      `MATCH (a)-[r:${EDGE}]->() WHERE a.ns = $ns AND ${same("r", "ns", "ns")} RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      { ns },
+    );
+    return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
   }
 
   async deleteNode(ns: string, label: string, id: string): Promise<void> {
@@ -1123,27 +1317,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       const keys = unset(props);
       if (!keys.length) return;
       const row = out[i]!;
+      const entry: Props = { f: row.f, t: row.t, id: row.id };
+      if ("sid" in row) entry.sid = row.sid;
+      if ("revision" in row) entry.revision = row.revision;
       const group = cleared.get(keys.join("\u0000")) ?? [];
-      group.push({ f: row.f, t: row.t, id: row.id });
+      group.push(entry);
       cleared.set(keys.join("\u0000"), group);
     });
     for (const [joined, ends] of cleared) {
-      const ids = ends.map((row) => row.id as bigint);
-      const have = joined
-        .split("\u0000")
-        .map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`)
-        .join(" OR ");
-      const found = await this._run(
-        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources ` + `AND (${have}) RETURN r.sid AS sid LIMIT 1`,
-        { ids, sources: [...new Set(ends.map((row) => row.f as bigint))] },
-        [...ids, ...ends.map((row) => row.f as bigint)],
-      );
-      if (!found.rows.length) continue;
-      await this._run(
-        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
-          `(b:${toLabel} {id: row.t}) REMOVE ${removes("r", joined.split("\u0000"))}`,
-        { rows: ends },
-      );
+      await this.clearUnsetEdgeKeys(ns, fromLabel, toLabel, joined.split("\u0000"), ends);
     }
     const retiring = out.filter((r) => r.is_current === false);
     for (const batch of [...byColumns(retiring), ...byColumns(out.filter((r) => r.is_current !== false))]) {
@@ -1161,6 +1343,65 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         retires,
         retires,
         batch.some((r) => r.is_current === true),
+      );
+    }
+  }
+
+  /**
+   * Probe for stored copies of the edges about to lose properties, then remove those columns, batched like MERGE.
+   *
+   * @param ns (string): namespace.
+   * @param fromLabel (string): source node label.
+   * @param toLabel (string): destination node label.
+   * @param keys (readonly string[]): the properties being unset.
+   * @param ends (Props[]): the f, t, id, sid, and revision (when known) of each edge being written.
+   * @return (Promise<void>): nothing.
+   */
+  private async clearUnsetEdgeKeys(
+    ns: string,
+    fromLabel: string,
+    toLabel: string,
+    keys: readonly string[],
+    ends: Props[],
+  ): Promise<void> {
+    const have = keys.map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`).join(" OR ");
+    const remove = removes("r", keys);
+    for (const batch of byColumns(ends)) {
+      const ids = batch.map((row) => row.id as bigint);
+      const sources = [...new Set(batch.map((row) => row.f as bigint))];
+      const params: Props = { sources, ns };
+      const reads: bigint[] = [...ids, ...sources];
+      let scoped = ` AND ${same("r", "ns", "ns")}`;
+      if ("sid" in batch[0]!) {
+        const sids = [...new Set(batch.map((row) => row.sid as string))];
+        scoped += " AND NOT (NOT r.sid IN $sids)";
+        params.sids = sids;
+        reads.push(...sids.map((sid) => sidKey(ns, sid)));
+      }
+      if ("revision" in batch[0]!) {
+        const revs = [...new Set(batch.map((row) => row.revision as number))];
+        scoped += " AND NOT (NOT r.revision IN $revs)";
+        params.revs = revs;
+      }
+      const found = await this._run(
+        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources${scoped} ` +
+          `AND (${have}) RETURN r.fa AS fa, r.etype AS etype, r.tb AS tb, r.sid AS sid, r.revision AS revision`,
+        params,
+        reads,
+      );
+      const hits = new Set(
+        found.rows.map((row) =>
+          edgeId(ns, row.fa as string, row.etype as string, row.tb as string, row.sid, row.revision),
+        ),
+      );
+      const removeRows = batch
+        .filter((row) => hits.has(row.id as bigint))
+        .map((row) => ({ f: row.f, t: row.t, id: row.id }));
+      if (!removeRows.length) continue;
+      await this._run(
+        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
+          `(b:${toLabel} {id: row.t}) REMOVE ${remove}`,
+        { rows: removeRows },
       );
     }
   }
@@ -1257,10 +1498,11 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     await this._run(`${SET_BY_SID} AND r.is_current = true${remove} SET ${assignments.join(", ")}`, params);
   }
 
-  async deleteEdges(ns: string, id: string): Promise<number> {
+  async deleteEdges(ns: string, id: string, revisions?: readonly number[]): Promise<number> {
+    const only = revisions === undefined ? "" : " AND r.revision IN $revs";
     const res = await this._run(
-      `MATCH (a)-[r:${EDGE} {sid: $sid}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} DELETE r RETURN count(r) AS n`,
-      await this.sidSources(ns, id),
+      `MATCH (a)-[r:${EDGE} {sid: $sid}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")}${only} DELETE r RETURN count(r) AS n`,
+      { ...(await this.sidSources(ns, id)), ...(revisions === undefined ? {} : { revs: revisions.map(Number) }) },
     );
     return toCount(res.rows);
   }
@@ -1274,6 +1516,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    * @return (number): the number of deleted versions.
    */
   async deleteEdgesFrom(ns: string, ids: readonly string[], sources: readonly string[]): Promise<number> {
+    if (!ids.length || !sources.length) return 0;
     const res = await this._run(
       `MATCH (a)-[r:${EDGE}]->() WHERE a.id IN $sources AND ${same("r", "ns", "ns")} AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n`,
       { ns, sids: [...ids], sources: [...new Set(sources)].map((s) => surrogateKey(ns, s)) },
@@ -1296,6 +1539,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       limit = DEFAULT_MATCH_LIMIT,
       id_gt,
     } = options;
+    if (emptyEdgeFilter(from_in, to_in)) return [];
     const params: Props = { ns, skip, limit };
     let apat = `a:${from_label}`;
     let bpat = to_label ? `b:${to_label}` : "b";

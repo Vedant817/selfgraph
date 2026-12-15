@@ -3,16 +3,18 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import unquote, unquote_to_bytes
 
 from .._serde import EDGE_TYPES, L_ENTITY, encode_entity_props, encode_relation_props
 from .._tables import _words, from_tables
+from .._unicode import casefold
 from ..errors import (
     STORE_CLOSED_MESSAGE,
     SetupError,
@@ -23,6 +25,7 @@ from ..errors import (
     error_reason,
     escape_controls,
     graph_unavailable,
+    install_command,
     mask_uri,
     read_only_store,
     redact_uri,
@@ -37,6 +40,7 @@ from ..schema import Schema
 __all__ = ["PgHydraDBStore"]
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MAX_TIMEOUT_MS = 2**31 - 1
 _NAME_COLUMNS = ("name", "full_name", "display_name", "title", "label", "login", "username")
 _CASTS = {"smallint": "bigint", "integer": "bigint", "bigint": "bigint", "uuid": "uuid"}
 _SEEDS_PER_WALK = 128
@@ -82,20 +86,6 @@ _READS = (
     "match_edges",
     "get_current_edge",
     "list_edge_versions",
-)
-_WRITES = (
-    "lock_node",
-    "upsert_node",
-    "upsert_nodes",
-    "create_edge",
-    "create_edges",
-    "update_current_edge",
-    "remove_node_label",
-    "delete_node",
-    "delete_nodes",
-    "delete_nodes_by",
-    "delete_edges",
-    "delete_edges_touching_by_type",
 )
 
 
@@ -189,6 +179,21 @@ class _Table:
         return f"{self.key} = ANY(ARRAY(SELECT jsonb_array_elements_text($1::jsonb)::{self.cast}))"
 
 
+def _refuse(name: str):
+    """Build a write primitive that refuses with read_only_store.
+
+    @param name (str): the primitive name.
+    @return (Callable[..., Awaitable[NoReturn]]): the refusing method.
+    """
+
+    async def refuse(self: PgHydraDBStore, *args: Any, **kwargs: Any) -> NoReturn:
+        """Refuse the write."""
+        raise read_only_store(name)
+
+    refuse.__name__ = name
+    return refuse
+
+
 class PgHydraDBStore:
     def __init__(
         self,
@@ -208,7 +213,8 @@ class PgHydraDBStore:
         @param names (Mapping[str, str] | None): the display-name column per vertex label; a label left out uses
             its first text column called name, full_name, display_name, title, label, login, or username, else
             its first text column.
-        @param statement_timeout (float): seconds each statement may run before Postgres cancels it.
+        @param statement_timeout (float): seconds each statement may run before Postgres cancels it, at most Postgres's
+            cap of 2**31 - 1 milliseconds.
         @param seed_limit (int): the most rows one name lookup returns per table and query word.
         @param pool_size (int): the most connections the store opens.
         @param namespace (str): the one namespace the rows are read under; a read for another raises ValidationError.
@@ -216,8 +222,19 @@ class PgHydraDBStore:
         require_encoded_userinfo(uri)
         if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size < 1:
             raise ValidationError(f"pool_size must be an integer >= 1, got {pool_size!r}", field="pool_size")
+        if (
+            isinstance(statement_timeout, bool)
+            or not isinstance(statement_timeout, (int, float))
+            or not 0 < statement_timeout < math.inf
+        ):
+            raise ValidationError(
+                f"statement_timeout must be a positive number of seconds, got {statement_timeout!r}",
+                field="statement_timeout",
+            )
+        if isinstance(seed_limit, bool) or not isinstance(seed_limit, int) or seed_limit < 1:
+            raise ValidationError(f"seed_limit must be an integer >= 1, got {seed_limit!r}", field="seed_limit")
         self._uri, self._graph, self._names = uri, graph, dict(names or {})
-        self._timeout_ms = str(max(1, int(statement_timeout * 1000)))
+        self._timeout_ms = str(max(1, int(min(statement_timeout * 1000, _MAX_TIMEOUT_MS))))
         self._seed_limit, self._pool_size, self._namespace = seed_limit, pool_size, namespace
         self._pool: Any = None
         self._closed = self._ready = self._changed = self._loading = False
@@ -242,7 +259,7 @@ class PgHydraDBStore:
             try:
                 import asyncpg
             except ImportError as exc:
-                raise SetupError('the postgres store needs asyncpg: pip install "selfgraph[postgres]"') from exc
+                raise SetupError(f"the postgres store needs asyncpg: {install_command('postgres')}") from exc
             settings = {"default_transaction_read_only": "on", "statement_timeout": self._timeout_ms}
             try:
                 pool = self._pool = await asyncpg.create_pool(
@@ -290,8 +307,18 @@ class PgHydraDBStore:
         if unknown:
             raise ValidationError(f"names: {unknown[0]!r} is not a vertex label of {self._graph!r}", field="names")
         draft = from_tables([{"name": row["label"]} for row in vertex_rows], self._graph)
-        for row, entity in zip(vertex_rows, draft["entities"], strict=True):
-            entity["synonyms"] = list(dict.fromkeys([*entity["synonyms"], " ".join(_words(row["relname"]))]))
+        plain = [" ".join(_words(row["relname"])) for row in vertex_rows]
+        entities = draft["entities"]
+        drafted = [{casefold(f) for f in (e["name"], *e["synonyms"])} for e in entities]
+        chosen: set[str] = set()
+        for i, (row, entity) in enumerate(zip(vertex_rows, entities, strict=True)):
+            others = chosen.union(*(forms for j, forms in enumerate(drafted) if j != i))
+            shared = others | {casefold(p) for j, p in enumerate(plain) if j != i}
+            qualified = " ".join(_words(f"{row['nspname']}_{row['relname']}"))
+            phrase = plain[i] if casefold(plain[i]) not in shared else qualified
+            if casefold(phrase) not in others:
+                chosen.add(casefold(phrase))
+                entity["synonyms"] = list(dict.fromkeys([*entity["synonyms"], phrase]))
             entity["mappings"] = [{"table": f"{row['nspname']}.{row['relname']}"}]
             texts = row["text_columns"]
             name = self._names.get(row["label"]) or next((c for c in _NAME_COLUMNS if c in texts), None)
@@ -338,7 +365,9 @@ class PgHydraDBStore:
         """Draft a schema from the graph's registration: an entity type per vertex label, a relation per edge label.
 
         Types are named from the labels as Schema.from_tables names tables, with the table as a synonym and a
-        mapping. An edge table with a kind column adds no relation type, since its types are values in its rows.
+        mapping. A table name another type also uses is qualified by its schema, as in hr people, and left out when
+        that clashes too. An edge table with a kind column adds no relation type, since its types are values in its
+        rows.
 
         @return (Schema): the draft schema.
         """
@@ -764,13 +793,19 @@ class PgHydraDBStore:
     async def child_nodes(self, ns: str, *args: Any, **kwargs: Any) -> list[dict]:
         return []
 
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        raise unsupported_read("count every row")
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        raise unsupported_read("count every row")
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
         raise unsupported_read("count every row")
 
     async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
         raise unsupported_read("count every row")
 
-    async def run_cypher(self, query: str, params: Mapping[str, Any] | None = None) -> Any:
+    async def run_cypher(self, query: str, params: Mapping[str, Any] | None = None, **limits: Any) -> Any:
         raise unsupported_read("run Cypher")
 
     @asynccontextmanager
@@ -782,20 +817,18 @@ class PgHydraDBStore:
         raise read_only_store("a write transaction")
         yield self
 
-
-def _refuse(name: str):
-    """Build a write primitive that refuses with read_only_store.
-
-    @param name (str): the primitive name.
-    @return (Callable[..., Awaitable[None]]): the refusing method.
-    """
-
-    async def refuse(self: PgHydraDBStore, *args: Any, **kwargs: Any) -> None:
-        """Refuse the write."""
-        raise read_only_store(name)
-
-    refuse.__name__ = name
-    return refuse
+    lock_node = _refuse("lock_node")
+    upsert_node = _refuse("upsert_node")
+    upsert_nodes = _refuse("upsert_nodes")
+    create_edge = _refuse("create_edge")
+    create_edges = _refuse("create_edges")
+    update_current_edge = _refuse("update_current_edge")
+    remove_node_label = _refuse("remove_node_label")
+    delete_node = _refuse("delete_node")
+    delete_nodes = _refuse("delete_nodes")
+    delete_nodes_by = _refuse("delete_nodes_by")
+    delete_edges = _refuse("delete_edges")
+    delete_edges_touching_by_type = _refuse("delete_edges_touching_by_type")
 
 
 def _reloading(read):
@@ -833,8 +866,6 @@ def _reusable(value: Any) -> Any:
     return value
 
 
-for _name in _WRITES:
-    setattr(PgHydraDBStore, _name, _refuse(_name))
 for _name in _READS:
     setattr(PgHydraDBStore, _name, _reloading(getattr(PgHydraDBStore, _name)))
 

@@ -4,18 +4,18 @@ import asyncio
 import hashlib
 import json
 import re
-from collections import Counter
+import secrets
 from collections.abc import AsyncIterator, Iterable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import Any
 
 from .._ops import _batches
 from .._serde import L_ENTITY, L_EVIDENCE, L_MERGE, decode_entity
-from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError
+from ..errors import OTHER_ENGINE_HINT, TOKEN_HINT, SelfGraphError, StoreError, TransientError
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult
-from ..resolution import match_keys
+from ..resolution import lookup_keys
 from ._cypher import (
     AutoCommitStore,
     bolt_auth,
@@ -48,6 +48,15 @@ _OTHER_ENGINE_HINT = f"; if this is Neo4j or Memgraph, {OTHER_ENGINE_HINT}"
 _NO_TOKEN = f"HydraDB needs a token: {TOKEN_HINT}"
 _LABEL_KEY = re.compile(r"[A-Za-z0-9_.-]+")
 _MIN_VERSION = (0, 5, 0)
+_WRITE_LEASE_MS = 10_000
+_WRITE_WAIT = 5.0
+_LEASE_READ = "MATCH (n:_SgWriteLock {id: $id}) RETURN n.fence AS fence, n.holder AS holder"
+_LEASE_WRITE = (
+    "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgWriteLock, n.fence = row.fence, n.holder = row.holder, "
+    "n.__hydradb_update_if_newer_by = row.fence"
+)
+_INIT_WRITE = "UNWIND $rows AS row MERGE (n {id: row.id}) SET n:_SgInit"
+_WRITES = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE|REMOVE)\b")
 _SERVER_VERSION = re.compile(
     r"(?:^| )SlateDBGraph/(([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[0-9A-Za-z.-]+)?)(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -195,6 +204,20 @@ def _node_write_row(ns: str, label: str, id: str, props: dict) -> dict:
     }
 
 
+def _edge_id(ns: str, from_id: str, type: str, to_id: str, sid: Any, revision: Any) -> int:
+    """The surrogate id an edge write creates, derivable from its stored identity columns.
+
+    @param ns (str): namespace.
+    @param from_id (str): the source node id.
+    @param type (str): the edge type.
+    @param to_id (str): the destination node id.
+    @param sid (Any): the stored relation id, or None for unversioned edges.
+    @param revision (Any): the stored revision, or None for unversioned edges.
+    @return (int): the edge's surrogate id.
+    """
+    return _sk(ns, f"{from_id}|{type}|{to_id}|{sid}|{revision}")
+
+
 def _edge_write_row(ns: str, type: str, from_label: str, from_id: str, to_label: str, to_id: str, props: dict) -> dict:
     """The row an edge write creates.
 
@@ -215,7 +238,7 @@ def _edge_write_row(ns: str, type: str, from_label: str, from_id: str, to_label:
         "tb": to_id,
         "fl": from_label,
         "tl": to_label,
-        "id": _sk(ns, f"{from_id}|{type}|{to_id}|{sid}|{props.get('revision')}"),
+        "id": _edge_id(ns, from_id, type, to_id, sid, props.get("revision")),
         "ns": ns,
         "etype": type,
         "doc": _doc(props),
@@ -260,10 +283,10 @@ def _keys_of(props: Mapping[str, Any]) -> frozenset[str]:
     """The match keys of a stored entity.
 
     @param props (Mapping[str, Any]): the encoded entity properties.
-    @return (frozenset[str]): its keys, as resolution.match_keys derives them.
+    @return (frozenset[str]): its keys, as resolution.lookup_keys derives them.
     """
     ent = decode_entity(dict(props))
-    return match_keys(ent.name, ent.aliases, ent.external_ids)
+    return lookup_keys(ent.id, ent.name, ent.aliases, ent.external_ids)
 
 
 def _key_rows(ns: str, rows: Iterable[tuple[str, Mapping[str, Any]]]) -> list[dict]:
@@ -308,8 +331,17 @@ def _engine_label(label: str | None) -> str | None:
     return label if label is not None and _LABEL_KEY.fullmatch(label) else None
 
 
+_LEASE_ID = _sk("", "selfgraph:write-lock")
+_INIT_ID = _sk("", "selfgraph:init")
+
+
 class HydraDBStore(AutoCommitStore):
+    isolates_processes = True
     parallel_reads = 4
+    query_labels = (_EDGE,)
+    relation_edge = _EDGE
+    type_match = "match (n:Entity) and filter on n.type = '{}'"
+    type_label = _LABEL_KEY
 
     def __init__(
         self,
@@ -330,6 +362,9 @@ class HydraDBStore(AutoCommitStore):
         self._pending_nodes: set[tuple[str, int]] = set()
         self._failure: BaseException | None = None
         self._draining = asyncio.Lock()
+        self._lease_seen: tuple[tuple[int, str], float] | None = None
+        self._lease_lost = False
+        self._lease_until: float | None = None
 
     def _session(self):
         self._require_open()
@@ -361,6 +396,12 @@ class HydraDBStore(AutoCommitStore):
         @param params (Mapping[str, Any] | None): its parameters.
         @return (CypherResult): the rows.
         """
+        expired = self._lease_until is not None and asyncio.get_running_loop().time() >= self._lease_until
+        if (self._lease_lost or expired) and query is not _LEASE_WRITE and _WRITES.search(query):
+            raise TransientError(
+                f"HydraDB database {self._database} write lease was taken over by another writer",
+                code="write_conflict",
+            )
         async with self._session() as session:
             try:
                 result = await session.run(query, dict(params or {}))
@@ -456,6 +497,116 @@ class HydraDBStore(AutoCommitStore):
                         if isinstance(res, BaseException):
                             self._failure = self._failure or res
                             raise res
+
+    async def _lease(self) -> dict | None:
+        """Read the database's write lease.
+
+        @return (dict | None): its fence and holder, or None before any writer took it.
+        """
+        rows = (await self._exec(_LEASE_READ, {"id": _LEASE_ID})).rows
+        return rows[0] if rows else None
+
+    async def _set_lease(self, fence: int, holder: str) -> bool:
+        """Write the lease when fence is newer than the stored one, which HydraDB checks and writes atomically.
+
+        @param fence (int): the stored fence plus one, so only one of several writers that read the same lease wins.
+        @param holder (str): the new holder's token, or "" to free the lease.
+        @return (bool): whether the write won, so holder now holds the lease at fence.
+        """
+        await self._exec(_LEASE_WRITE, {"rows": [{"id": _LEASE_ID, "fence": fence, "holder": holder}]})
+        lease = await self._lease()
+        return lease is not None and lease["fence"] == fence and lease["holder"] == holder
+
+    async def _probe_write(self) -> None:
+        """Run one idempotent internal write to check that the node accepts writes.
+
+        @return (None): nothing; raises StoreError when the node refuses writes.
+        """
+        await self._exec(_INIT_WRITE, {"rows": [{"id": _INIT_ID}]})
+
+    async def _pass_lease(self, token: str, holder: str) -> bool:
+        """Renew or free the lease this write holds, unless another writer has taken it over.
+
+        @param token (str): this write's token.
+        @param holder (str): the holder to pass it to, token to renew or "" to free it.
+        @return (bool): whether the lease was passed on.
+        """
+        lease = await self._lease()
+        if lease is None or lease["holder"] != token:
+            return False
+        return await self._set_lease(lease["fence"] + 1, holder)
+
+    def _lease_free(self, lease: dict | None, now: float) -> bool:
+        """Whether a writer may take the lease: nobody holds it, or its holder has not renewed it for a lease term.
+
+        Each renewal bumps the fence, so an unchanged fence and holder for a whole term on this store's own monotonic
+        clock means the holder died, whatever the writers' wall clocks say.
+
+        @param lease (dict | None): the lease as read.
+        @param now (float): this store's monotonic clock in seconds.
+        @return (bool): whether the lease is free or dead.
+        """
+        if lease is None or not lease["holder"]:
+            return True
+        seen = (lease["fence"], lease["holder"])
+        if self._lease_seen is None or self._lease_seen[0] != seen:
+            self._lease_seen = (seen, now)
+            return False
+        return now - self._lease_seen[1] >= _WRITE_LEASE_MS / 1000
+
+    @asynccontextmanager
+    async def _hold_writers(self) -> AsyncIterator[None]:
+        """Hold the database's write lease for one write, so writers in other processes or stores wait their turn.
+
+        @return (AsyncIterator[None]): held, and renewed, until the write finishes.
+        """
+        token, loop = secrets.token_hex(16), asyncio.get_running_loop()
+        deadline = loop.time() + _WRITE_WAIT
+        self._lease_lost = False
+        while True:
+            started = loop.time()
+            lease = await self._lease()
+            if self._lease_free(lease, loop.time()) and await self._set_lease(
+                (lease["fence"] if lease else 0) + 1, token
+            ):
+                break
+            if loop.time() >= deadline:
+                raise TransientError(
+                    f"HydraDB database {self._database} is locked by another writer", code="write_conflict"
+                )
+            await asyncio.sleep(0.02)
+        self._lease_seen = None
+        self._lease_until = started + _WRITE_LEASE_MS / 1000
+        done = asyncio.Event()
+        renew = asyncio.create_task(self._renew_lease(token, done))
+        try:
+            yield
+        finally:
+            done.set()
+            with suppress(Exception):
+                await renew
+            with suppress(Exception):
+                await self._pass_lease(token, "")
+            self._lease_lost = False
+            self._lease_until = None
+
+    async def _renew_lease(self, token: str, done: asyncio.Event) -> None:
+        """Bump the write lease's fence while this write runs, so waiters see its holder is alive.
+
+        @param token (str): this write's token.
+        @param done (asyncio.Event): set when the write finishes.
+        @return (None): nothing; returns once done is set, or once the lease was lost, which stops later writes.
+        """
+        while True:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(done.wait(), _WRITE_LEASE_MS / 3000)
+                return
+            started = asyncio.get_running_loop().time()
+            with suppress(StoreError):
+                if not await self._pass_lease(token, token):
+                    self._lease_lost = True
+                    return
+                self._lease_until = started + _WRITE_LEASE_MS / 1000
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[HydraDBStore]:
@@ -694,7 +845,7 @@ class HydraDBStore(AutoCommitStore):
         deleted on the way, so the index never grows stale.
 
         @param ns (str): namespace.
-        @param keys (Iterable[str]): the match keys, as resolution.match_keys derives them.
+        @param keys (Iterable[str]): the match keys, as resolution.lookup_keys derives them.
         @return (list[dict]): the matching entities' properties.
         """
         wanted = {_sk(ns, k): k for k in keys}
@@ -747,6 +898,10 @@ class HydraDBStore(AutoCommitStore):
         limit: int = 1000,
         id_gt: str | None = None,
     ) -> list[dict]:
+        if any_of:
+            any_of = {key: list(values) for key, values in any_of.items()}
+            if any(not values for values in any_of.values()):
+                return []
         if order_by == "id" and not equals and not any_of:
             key = _sort_key(ns, label)
             params: dict[str, Any] = {"skip": skip, "limit": limit}
@@ -787,26 +942,63 @@ class HydraDBStore(AutoCommitStore):
         )
         return docs(res.rows)
 
+    async def count_nodes_in_ns(self, ns: str, label: str) -> int:
+        """Count nodes of one label in a namespace.
+
+        @param ns (str): namespace to read.
+        @param label (str): node label.
+        @return (int): node count.
+        """
+        res = await self._run(
+            f"MATCH (n:{label}) WHERE n.ns = $ns RETURN count(*) AS c", {"ns": ns}, reads=[_label_key(label)]
+        )
+        return res.rows[0]["c"]
+
+    async def count_edge_versions_in_ns(self, ns: str) -> dict[tuple[str, str, bool], int]:
+        """Group one namespace's edges by endpoint labels and current status.
+
+        @param ns (str): namespace to read.
+        @return (dict): counts keyed by source label, target label and whether the version is current.
+        """
+        res = await self._run(
+            f"MATCH (a)-[r:{_EDGE}]->() WHERE a.ns = $ns AND {_same('r', 'ns', 'ns')} "
+            "RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n",
+            {"ns": ns},
+        )
+        counts: dict[tuple[str, str, bool], int] = {}
+        for row in res.rows:
+            key = (row["fl"], row["tl"], row["active"] is True)
+            counts[key] = counts.get(key, 0) + row["n"]
+        return counts
+
     async def count_nodes_by_ns(self, label: str) -> dict[str, int]:
-        """Count the nodes of a label in each namespace, reading one row per node and tallying them.
+        """Count the nodes of a label in each namespace with one grouped count.
 
         @param label (str): node label.
         @return (dict[str, int]): the count per namespace, for namespaces holding any.
         """
-        res = await self._run(f"MATCH (n:{label}) RETURN n.ns AS ns", reads=[_label_key(label)])
-        return dict(Counter(r["ns"] for r in res.rows if r["ns"] is not None))
+        res = await self._run(f"MATCH (n:{label}) RETURN n.ns AS ns, count(*) AS c", reads=[_label_key(label)])
+        return {r["ns"]: r["c"] for r in res.rows if r["ns"] is not None}
 
     async def count_edges_by_ns(self, from_label: str, to_label: str, *, current_only: bool = False) -> dict[str, int]:
-        """Count the edges between two node labels in each namespace, reading one row per edge and tallying them.
+        """Count the edges between two node labels in each namespace with one grouped count.
 
         @param from_label (str): source node label.
         @param to_label (str): destination node label.
         @param current_only (bool): count only current versions.
         @return (dict[str, int]): the count per namespace, for namespaces holding any.
         """
-        where = " WHERE r.is_current = true" if current_only else ""
-        res = await self._run(f"MATCH (a:{from_label})-[r:{_EDGE}]->(b:{to_label}){where} RETURN r.ns AS ns")
-        return dict(Counter(r["ns"] for r in res.rows if r["ns"] is not None))
+        where = [_same("r", "fl", "from_label"), _same("r", "tl", "to_label")]
+        params: dict[str, Any] = {"from_label": from_label, "to_label": to_label}
+        if current_only:
+            where.append(_same("r", "is_current", "current"))
+            params["current"] = True
+        res = await self._run(
+            f"MATCH (:{from_label})-[r:{_EDGE}]->(:{to_label}) WHERE {' AND '.join(where)}"
+            " RETURN r.ns AS ns, count(*) AS c",
+            params,
+        )
+        return {r["ns"]: r["c"] for r in res.rows if r["ns"] is not None}
 
     async def delete_node(self, ns: str, label: str, id: str) -> None:
         await self._run(f"MATCH (n:{label} {{id: $iid}}) DETACH DELETE n", {"iid": _sk(ns, id)})
@@ -878,23 +1070,14 @@ class HydraDBStore(AutoCommitStore):
             _guard_sizes(row)
             out.append(row)
             if keys := _unset(props):
-                cleared.setdefault(keys, []).append({"f": row["f"], "t": row["t"], "id": row["id"]})
+                entry: dict[str, Any] = {"f": row["f"], "t": row["t"], "id": row["id"]}
+                if "sid" in row:
+                    entry["sid"] = row["sid"]
+                if "revision" in row:
+                    entry["revision"] = row["revision"]
+                cleared.setdefault(keys, []).append(entry)
         for keys, ends in cleared.items():
-            ids = [row["id"] for row in ends]
-            have = " OR ".join(f"r.`{require_identifier(k)}` IS NOT NULL" for k in keys)
-            found = await self._run(
-                f"MATCH (a:{from_label})-[r:{_EDGE}]->() WHERE a.id IN $sources "
-                f"AND ({have}) RETURN r.sid AS sid LIMIT 1",
-                {"ids": ids, "sources": list(dict.fromkeys(row["f"] for row in ends))},
-                reads=[*ids, *(row["f"] for row in ends)],
-            )
-            if not found.rows:
-                continue
-            await self._run(
-                f"UNWIND $rows AS row MATCH (a:{from_label} {{id: row.f}})-[r:{_EDGE} {{id: row.id}}]->"
-                f"(b:{to_label} {{id: row.t}}) REMOVE {_removes('r', keys)}",
-                {"rows": ends},
-            )
+            await self._clear_unset_edge_keys(ns, from_label, to_label, keys, ends)
         retiring = [r for r in out if r.get("is_current") is False]
         for batch in [*_by_columns(retiring), *_by_columns([r for r in out if r.get("is_current") is not False])]:
             await self._write(
@@ -906,6 +1089,51 @@ class HydraDBStore(AutoCommitStore):
                 after_all=(retires := any(r.get("is_current") is False and r.get("invalidated_by") for r in batch)),
                 retires=retires,
                 current=any(r.get("is_current") is True for r in batch),
+            )
+
+    async def _clear_unset_edge_keys(
+        self, ns: str, from_label: str, to_label: str, keys: tuple[str, ...], ends: list[dict[str, Any]]
+    ) -> None:
+        """Probe for stored copies of the edges about to lose properties, then remove those columns, batched like MERGE.
+
+        @param ns (str): namespace.
+        @param from_label (str): source node label.
+        @param to_label (str): destination node label.
+        @param keys (tuple[str, ...]): the properties being unset.
+        @param ends (list[dict[str, Any]]): the f, t, id, sid, and revision (when known) of each edge being written.
+        @return (None): nothing.
+        """
+        have = " OR ".join(f"r.`{require_identifier(k)}` IS NOT NULL" for k in keys)
+        remove = _removes("r", keys)
+        for batch in _by_columns(ends):
+            ids = [row["id"] for row in batch]
+            sources = list(dict.fromkeys(row["f"] for row in batch))
+            params: dict[str, Any] = {"sources": sources, "ns": ns}
+            reads: list[int] = [*ids, *sources]
+            scoped = f" AND {_same('r', 'ns', 'ns')}"
+            if "sid" in batch[0]:
+                sids = list(dict.fromkeys(row["sid"] for row in batch))
+                scoped += " AND NOT (NOT r.sid IN $sids)"
+                params["sids"] = sids
+                reads.extend(_sid_key(ns, sid) for sid in sids)
+            if "revision" in batch[0]:
+                revs = list(dict.fromkeys(row["revision"] for row in batch))
+                scoped += " AND NOT (NOT r.revision IN $revs)"
+                params["revs"] = revs
+            found = await self._run(
+                f"MATCH (a:{from_label})-[r:{_EDGE}]->() WHERE a.id IN $sources{scoped} "
+                f"AND ({have}) RETURN r.fa AS fa, r.etype AS etype, r.tb AS tb, r.sid AS sid, r.revision AS revision",
+                params,
+                reads=reads,
+            )
+            hits = {_edge_id(ns, r["fa"], r["etype"], r["tb"], r.get("sid"), r.get("revision")) for r in found.rows}
+            remove_rows = [{"f": row["f"], "t": row["t"], "id": row["id"]} for row in batch if row["id"] in hits]
+            if not remove_rows:
+                continue
+            await self._run(
+                f"UNWIND $rows AS row MATCH (a:{from_label} {{id: row.f}})-[r:{_EDGE} {{id: row.id}}]->"
+                f"(b:{to_label} {{id: row.t}}) REMOVE {remove}",
+                {"rows": remove_rows},
             )
 
     async def _sid_sources(self, ns: str, id: str) -> dict:
@@ -1002,11 +1230,23 @@ class HydraDBStore(AutoCommitStore):
         res = await self._run(f"{_READ_BY_SID} RETURN count(*) AS n", await self._sid_sources(ns, id))
         return count_of(res.rows)
 
-    async def delete_edges(self, ns: str, id: str) -> int:
+    async def delete_edges(self, ns: str, id: str, revisions: list[int] | None = None) -> int:
+        """Delete every version of an edge by id, or only some revisions.
+
+        @param ns (str): namespace.
+        @param id (str): edge id.
+        @param revisions (list[int] | None): the revisions to delete, or None for every version.
+        @return (int): the number deleted.
+        """
+        params = await self._sid_sources(ns, id)
+        only = ""
+        if revisions is not None:
+            only = " AND r.revision IN $revs"
+            params = {**params, "revs": [int(r) for r in revisions]}
         res = await self._run(
-            f"MATCH (a)-[r:{_EDGE} {{sid: $sid}}]->() WHERE a.id IN $sources AND {_same('r', 'ns', 'ns')} "
+            f"MATCH (a)-[r:{_EDGE} {{sid: $sid}}]->() WHERE a.id IN $sources AND {_same('r', 'ns', 'ns')}{only} "
             "DELETE r RETURN count(r) AS n",
-            await self._sid_sources(ns, id),
+            params,
         )
         return count_of(res.rows)
 
@@ -1018,6 +1258,8 @@ class HydraDBStore(AutoCommitStore):
         @param sources (list[str]): the source node ids of every version of those edges.
         @return (int): the number deleted.
         """
+        if not ids or not sources:
+            return 0
         res = await self._run(
             f"MATCH (a)-[r:{_EDGE}]->() WHERE a.id IN $sources AND {_same('r', 'ns', 'ns')} "
             "AND NOT (NOT r.sid IN $sids) DELETE r RETURN count(r) AS n",
@@ -1043,6 +1285,8 @@ class HydraDBStore(AutoCommitStore):
         limit: int = 1000,
         id_gt: str | None = None,
     ) -> list[dict]:
+        if (from_in is not None and not from_in) or (to_in is not None and not to_in):
+            return []
         params: dict[str, Any] = {"ns": ns, "skip": skip, "limit": limit}
         apat = f"a:{from_label}"
         bpat = f"b:{to_label}" if to_label else "b"

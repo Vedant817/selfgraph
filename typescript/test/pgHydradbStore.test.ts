@@ -6,6 +6,7 @@ import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PgHydraDBStore, SelfGraph, StoreError, type ValidationError } from "../src/index.js";
+import { loadOptional } from "../src/internal/optional.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { buildStore, checkSettings, settingsFromEnv } from "../src/runtime.js";
 
@@ -57,6 +58,14 @@ it("a malformed escape in a uri password keeps errors coded", () => {
   expect([rejected.code, rejected.message]).toEqual(["store_auth_failed", "Postgres rejected the login: password ***"]);
 });
 
+it("a seed limit below one is refused with its field", () => {
+  for (const seedLimit of [0, -1, 1.5]) {
+    expect(() => new PgHydraDBStore("postgresql://reader:pw@h/db", { graph: "work", seedLimit })).toThrow(
+      expect.objectContaining({ field: "seed_limit", message: `seed_limit must be an integer >= 1, got ${seedLimit}` }),
+    );
+  }
+});
+
 it("a pool size below one is refused with its field", () => {
   for (const poolSize of [0, -1, 1.5]) {
     expect(() => new PgHydraDBStore("postgresql://reader:pw@h/db", { graph: "work", poolSize })).toThrow(
@@ -65,10 +74,39 @@ it("a pool size below one is refused with its field", () => {
   }
 });
 
+it("a statement timeout that is not a positive number of seconds is refused with its field", () => {
+  const cases: [unknown, string][] = [
+    [0, "0"],
+    [-5, "-5"],
+    [true, "True"],
+    ["10", "'10'"],
+    [Number.POSITIVE_INFINITY, "inf"],
+    [Number.NaN, "nan"],
+  ];
+  for (const [statementTimeout, shown] of cases) {
+    const options = { graph: "work", statementTimeout: statementTimeout as number };
+    expect(() => new PgHydraDBStore("postgresql://reader:pw@h/db", options)).toThrow(
+      expect.objectContaining({
+        field: "statement_timeout",
+        message: `statement_timeout must be a positive number of seconds, got ${shown}`,
+      }),
+    );
+  }
+});
+
+it("a statement timeout past the Postgres cap is clamped to it", () => {
+  const stored = [0.0001, 2.5, 3e6, 1e306].map((statementTimeout) => {
+    const store = new PgHydraDBStore("postgresql://reader:pw@h/db", { graph: "work", statementTimeout });
+    return (store as unknown as { timeoutMs: number }).timeoutMs;
+  });
+  expect(stored).toEqual([1, 2500, 2147483647, 2147483647]);
+});
+
 it("a host that accepts the connection but never answers fails initialize at the connect timeout", async () => {
   const silent = createServer(() => {});
   await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
   const port = (silent.address() as { port: number }).port;
+  await loadOptional("pg", "pg is a dev dependency", StoreError);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const store = new PgHydraDBStore(`postgresql://reader:pw@127.0.0.1:${port}/db`, { graph: "work" });
@@ -142,6 +180,39 @@ it("readiness lints each display column without a trigram index with the index t
         'CREATE INDEX "people_full_name_trgm" ON "s"."people" USING gin ("full_name" gin_trgm_ops);',
       ],
     },
+  ]);
+  await store.close();
+});
+
+it("a table name two schemas share is a synonym only with its schema", async () => {
+  const vertices = [
+    { label: "employee", nspname: "hr", relname: "people", key: "id", key_type: "bigint", text_columns: [] },
+    { label: "customer", nspname: "sales", relname: "people", key: "id", key_type: "bigint", text_columns: [] },
+    { label: "project", relname: "projects", key: "id", key_type: "uuid", text_columns: [] },
+    { label: "x", nspname: "public", relname: "hr_people", key: "id", key_type: "bigint", text_columns: [] },
+  ];
+  const answer = (query: string): Record<string, unknown>[] => {
+    if (query.includes("FROM hydradb.graphs")) return [{ needs_refresh: null }];
+    if (query.includes("graph_vertex_tables")) return vertices.map((r) => ({ nspname: "s", readable: true, ...r }));
+    return [];
+  };
+  const store = new PgHydraDBStore("postgresql://reader:secret@127.0.0.1:1/app", { graph: "work" });
+  const internals = store as unknown as {
+    pool: unknown;
+    ready: boolean;
+    starting: Promise<void>;
+    loadRegistry: () => Promise<void>;
+  };
+  internals.pool = { query: async (query: string) => ({ rows: answer(query) }), end: async () => {} };
+  await internals.loadRegistry();
+  internals.ready = true;
+  internals.starting = Promise.resolve();
+  const schema = await store.draftSchema();
+  expect(schema.entities.map((e) => [e.name, e.synonyms])).toEqual([
+    ["Employee", ["employee", "hr people"]],
+    ["Customer", ["customer", "sales people"]],
+    ["Project", ["project", "projects"]],
+    ["X", ["x", "public hr people"]],
   ]);
   await store.close();
 });
@@ -231,6 +302,9 @@ describe.skipIf(!OWNER_URI)("PgHydraDBStore", () => {
     expect(await codeOf(() => g.entities.create("Eve", "Person"))).toBe("read_only_store");
     expect(await codeOf(() => g.insert.facts({ entities: [{ type: "Person", name: "Eve" }] }))).toBe("read_only_store");
     expect(await codeOf(() => g.store.upsertNode("default", "Entity", "person:9", {}))).toBe("read_only_store");
+    expect(await codeOf(() => g.dropNamespace())).toBe("read_only_store");
+    expect(await codeOf(() => g.store.countNodesInNs("default", "Entity"))).toBe("unsupported_read");
+    expect(await codeOf(() => g.store.countEdgeVersionsInNs("default"))).toBe("unsupported_read");
     expect(await codeOf(() => g.entities.list())).toBe("unsupported_read");
     expect(await codeOf(() => g.runCypher("MATCH (n) RETURN n"))).toBe("unsupported_read");
     const grants = await owner(

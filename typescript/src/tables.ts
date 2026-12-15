@@ -6,13 +6,26 @@ import { type ParsedSchema, Schema } from "./schema.js";
 import { spaced, stem } from "./terms.js";
 import { checkOptions, typeName } from "./validate.js";
 
+const QUOTED = /'[^']*'?/g;
+const TYPE_NAMES = [
+  [String.raw`bool(?:ean|8)?`, "boolean"],
+  [String.raw`jsonb?`, "json"],
+  [
+    String.raw`(?:small|second)?date(?:time)?(?:offset|v?\d+)?|time(?:stamp)?(?:_?(?:[ln]?tz|[mnu]?s|sec|millis|micros|nanos)|\d+)?`,
+    "datetime",
+  ],
+  [
+    String.raw`(?:binary_|pls_|simple_)?u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)|(?:big|small)?serial\d*`,
+    "integer",
+  ],
+  [
+    String.raw`(?:binary_|simple_|half_|scaled_|small|dec|b)?float\d*|(?:binary_|simple_)?double(?:_precision|\d*)|real|(?:big|small)?(?:numeric|decimal)(?:v?\d+)?|(?:small)?money|number`,
+    "float",
+  ],
+] as const;
 const TYPES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^_|\[|array|range/, "string"],
-  [/bool/, "boolean"],
-  [/json/, "json"],
-  [/date|time/, "datetime"],
-  [/(?<![a-z])u?(?:tiny|small|medium|big|huge|byte|var)?int(?:eger|\d*)(?![a-z])|serial/, "integer"],
-  [/float|double|real|numeric|decimal|money/, "float"],
+  ...TYPE_NAMES.map(([names, mapped]) => [new RegExp(`(?<![a-z0-9_])(?:${names})(?![a-z0-9_])`), mapped] as const),
 ];
 const WORD = new RegExp(`[${ALNUM_CLASS}]+`, "gu");
 
@@ -63,13 +76,13 @@ function typeNameOf(table: string): string {
 }
 
 /**
- * Map a SQL column type to the nearest SelfGraph property type.
+ * Map a SQL column type to the nearest SelfGraph property type by whole words, ignoring quoted values.
  *
  * @param sqlType (unknown): the column type text, or null.
  * @return (string): the property type, string when nothing closer fits.
  */
 function propertyType(sqlType: unknown): string {
-  const text = sqlType ? pyStr(sqlType).toLowerCase() : "";
+  const text = sqlType ? pyStr(sqlType).replace(QUOTED, "").toLowerCase() : "";
   for (const [pattern, mapped] of TYPES) if (pattern.test(text)) return mapped;
   return "string";
 }
@@ -133,6 +146,7 @@ export function draftTables(
   for (const [i, table] of (tables as Array<Record<string, unknown>>).entries()) {
     const tableName = table.name as string;
     const etype = names.get(tableName)!;
+    const qualified = etype === typeNameOf(tableName) ? tableName : tableName.replaceAll(".", "_");
     const properties: unknown[] = [];
     const columns = table.columns;
     if (columns != null && !Array.isArray(columns)) {
@@ -179,7 +193,7 @@ export function draftTables(
     entities.push({
       name: etype,
       description: table.description ?? null,
-      synonyms: [...new Set([words(tableName).join(" "), words(etype).join(" ")])],
+      synonyms: [...new Set([words(qualified).join(" "), words(etype).join(" ")])],
       properties,
       mappings: [{ table: tableName }],
     });

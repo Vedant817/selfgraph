@@ -12,7 +12,14 @@ import pytest
 from selfgraph import SelfGraph, SyncSelfGraph, ValidationError
 from selfgraph._telemetry import UsageReporter, telemetry_url
 from selfgraph.cli import build_parser
+from selfgraph.protocols import STORE_METHODS
 from selfgraph.runtime import build_graph, settings_from_env
+
+
+def _fake_store(**overrides):
+    """A stand-in store with every method SelfGraph requires, for telemetry checks."""
+    methods = {name: AsyncMock() for name in STORE_METHODS}
+    return SimpleNamespace(**{**methods, **overrides})
 
 
 @pytest.fixture
@@ -47,7 +54,7 @@ def test_telemetry_disabled_creates_no_worker_or_requests(receiver, enabled):
 
     async def check():
         before = asyncio.all_tasks()
-        store = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
+        store = _fake_store()
         options = {} if enabled is None else {"telemetry": enabled}
         graph = SelfGraph(store, telemetry_url=url, **options)
         with pytest.raises(ValidationError):
@@ -65,7 +72,7 @@ def test_telemetry_api_sends_only_allowlisted_counts(receiver):
     private = "PRIVATE_NAME_QUERY_PROMPT_PARAMETER_PATH_PASSWORD"
 
     async def check():
-        store = SimpleNamespace(initialize=AsyncMock(side_effect=RuntimeError(private)), close=AsyncMock())
+        store = _fake_store(initialize=AsyncMock(side_effect=RuntimeError(private)))
         graph = SelfGraph(store, namespace=private, telemetry=True, telemetry_url=url)
         with pytest.raises(ValidationError):
             await graph.search("")
@@ -121,7 +128,7 @@ def test_telemetry_cli_env_mcp_and_sync_settings(receiver, monkeypatch):
     monkeypatch.setenv("SELFGRAPH_TELEMETRY_URL", url)
     parsed = build_parser().parse_args(["--telemetry", "false", "mcp"])
     assert parsed.telemetry == "false"
-    store = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
+    store = _fake_store()
     graph = build_graph(settings_from_env(telemetry=parsed.telemetry), store)
     assert graph._telemetry is None
     asyncio.run(graph.close())

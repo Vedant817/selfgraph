@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pytest
 from helpers import KUZU, fresh_graph, new_graph, run, t_entities
 
@@ -213,6 +215,37 @@ def test_missing_relation_endpoints_are_named():
         run(g.relations.create("t:y", "R", "t:a"))
 
 
+def test_1317_endpoints_given_by_type_and_name_resolve_like_entities_in_the_facts():
+    g = new_graph()
+    ann, acme, initech = {"type": "Human", "name": " Ann "}, {"type": "Company", "name": "Acme"}, "company:initech"
+    facts = {
+        "entities": [
+            {"type": "Person", "name": "Ann"},
+            {"type": "Company", "name": "Acme"},
+            {"type": "Company", "name": "Initech"},
+        ],
+        "relations": [{"from_entity": ann, "type": "WORKS_AT", "to_entity": acme}],
+        "preferences": [{"subject_entity": ann, "key": "employer", "value_entity": acme, "about_entity": acme}],
+        "decisions": [
+            {"title": "Join", "actor_entity": ann, "outcome_entity": acme, "alternative_entities": [initech]}
+        ],
+    }
+    schema = {"entities": [{"name": "Person", "aliases": ["Human"]}, {"name": "Company"}]}
+    res = run(g.insert.facts(facts, schema=schema))
+    assert (res.relations[0].from_entity, res.relations[0].to_entity) == ("person:ann", "company:acme")
+    pref = res.preferences[0]
+    assert (pref.subject_entity, pref.value_entity, pref.about_entity) == ("person:ann", "company:acme", "company:acme")
+    assert (res.decisions[0].actor_entity, res.decisions[0].outcome_entity) == ("person:ann", "company:acme")
+    stored = {"from_entity": {"type": "Person", "name": "ANN"}, "type": "KNOWS", "to_entity": acme}
+    assert run(g.insert.facts({"relations": [stored]})).relations[0].from_entity == "person:ann"
+    missing = {**stored, "from_entity": {"type": "Person", "name": "Zed"}}
+    with pytest.raises(
+        ValidationError, match=r"^relation endpoint not found \(from='person:zed'\); .* or \{type, name\}"
+    ):
+        run(g.insert.facts({"relations": [missing]}))
+    run(g.close())
+
+
 def test_insert_facts_event_time_accepts_iso_text():
     g = new_graph()
     res = run(g.insert.facts(PAYLOAD, event_time="2024-03-01T00:00:00Z"))
@@ -317,13 +350,16 @@ def test_matching_preference_ids_still_merge():
         assert len(run(g.preferences.versions(pid))) == versions
 
 
-def test_facts_bare_years_and_string_strengths_are_rejected():
+def test_facts_number_years_and_string_strengths_are_rejected_and_a_text_year_is_its_start():
     g = new_graph()
     t_entities(g, "a", "b")
     joined = {"from_entity": "t:a", "type": "R", "to_entity": "t:b"}
     likes = {"subject_entity": "t:a", "key": "k", "value_entity": "t:b"}
     cases = [
-        ({"relations": [{**joined, "event_time": "2021"}]}, 'relations[0].event_time: invalid ISO 8601 string: "2021"'),
+        (
+            {"relations": [{**joined, "event_time": "2021-13"}]},
+            'relations[0].event_time: invalid ISO 8601 string: "2021-13"',
+        ),
         ({"relations": [{**joined, "event_time": 2021}]}, "relations[0].event_time: invalid input"),
         ({"relations": [{**joined, "event_time": True}]}, "relations[0].event_time: invalid input"),
         (
@@ -351,6 +387,8 @@ def test_facts_bare_years_and_string_strengths_are_rejected():
             run(g.insert.facts(facts))
         assert str(exc.value) == f"invalid facts: {message}"
     assert run(g.relations.list()).items == []
+    year = run(g.insert.facts({"relations": [{**joined, "event_time": "2021"}]})).relations[0]
+    assert year.event_time == datetime(2021, 1, 1, tzinfo=timezone.utc)
     run(g.close())
 
 
@@ -474,6 +512,41 @@ def test_repeated_relation_id_joins_the_evidence_of_every_input():
             ("doc-1", "quote 1"),
             ("doc-2", "quote 2"),
         }
+
+
+FOLD_TYPED = [("Flag", True), ("Flag", 1), ("Nest", [True]), ("Nest", [1])]
+
+
+def test_924_rows_folded_in_one_call_are_reported():
+    g = fresh_graph("fold")
+    dups = [
+        {"type": "Person", "name": "Dup", "properties": {"a": 1}},
+        {"type": "Person", "name": "Dup", "properties": {"a": 2}},
+        {"type": "Person", "name": "dup"},
+        *({"type": "Person", "name": name, "properties": {"x": x}} for name, x in FOLD_TYPED),
+    ]
+    stints = [{**FOLD_RELATION, "event_time": when} for when in (EARLY, LATE)]
+    res = run(g.insert.facts({"entities": [*FOLD_ENTITIES["entities"], *dups], "relations": stints}))
+    rid = relation_id("person:ann", "LIKES", "food:pasta")
+    assert [(w.code, w.message) for w in res.warnings] == [
+        ("rows_folded", "3 entity rows share id 'person:dup' and were stored as one; later properties win"),
+        *(
+            ("rows_folded", f"2 entity rows share id {eid!r} and were stored as one; later properties win")
+            for eid in ("person:flag", "person:nest")
+        ),
+        (
+            "rows_folded",
+            f"2 relation rows share id {rid!r} and were stored as one; give each row its own id to keep them apart",
+        ),
+    ]
+    split = [{**stint, "id": f"relation:stint-{n}"} for n, stint in enumerate(stints)]
+    cited = [
+        {**FOLD_RELATION, "id": rid, "evidence": [{"source_id": "doc-0", "quote": "q 0"}]},
+        {**FOLD_RELATION, "evidence": [{"source_id": "doc-1", "quote": "q 1"}]},
+    ]
+    anns = [{"type": "Person", "name": "Ann", "id": "person:ann"}, {"type": "Person", "name": "Ann"}]
+    res = run(g.insert.facts({"entities": anns, "relations": [*split, *cited]}))
+    assert (res.warnings, len(res.relations)) == ([], 3)
 
 
 REPEATED_PREFERENCES = [

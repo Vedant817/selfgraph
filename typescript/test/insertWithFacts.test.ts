@@ -19,6 +19,25 @@ const FACTS: FactsInput = {
   ],
 };
 
+const NUL_QUOTE_MESSAGE = "evidence quote cannot contain NUL or unpaired surrogate characters";
+
+const MEMORY: FactsInput = {
+  entities: [
+    { type: "Person", name: "Ann Lee" },
+    { type: "Tool", name: "Stripe" },
+    { type: "Tool", name: "Adyen" },
+    { type: "Practice", name: "Mocks" },
+  ],
+  preferences: [
+    { subject_entity: "person:ann-lee", key: "practice", value_entity: "practice:mocks", stance: "disinterest" },
+  ],
+  decisions: [{ title: "Use Stripe", outcome_entity: "tool:stripe", status: "active" }],
+};
+const ADYEN: FactsInput = {
+  entities: [{ type: "Tool", name: "Adyen" }],
+  decisions: [{ title: "Use Adyen", outcome_entity: "tool:adyen", status: "active" }],
+};
+
 /** List a relation's evidence as tuples. @param g (SelfGraph): the graph. @param id (string): the relation id. @return (Promise<Array<Array<string | null>>>): source id, version, and quote per record. */
 async function evidenceOf(g: SelfGraph, id: string): Promise<Array<Array<string | null>>> {
   return (await g.relations.evidence(id)).items.map((ev) => [ev.source_id, ev.source_version, ev.quote ?? null]);
@@ -26,6 +45,20 @@ async function evidenceOf(g: SelfGraph, id: string): Promise<Array<Array<string 
 
 await forEachStore("insert.text with facts", (spec) => {
   const open = freshGraphs(spec, "withfacts");
+
+  it("keeps text without a source_id as a source under its digest", async () => {
+    const g = open();
+    const text = "Priya Shah leads the payments team at Acme.";
+    const first = await g.insert.text(text);
+    expect(first.source_id).toBe("text:3025acfb3ad7c4261025cb9e");
+    expect((await g.retrieve("who leads payments")).context.split("\n")[0]).toBe(`SOURCE | ${text}`);
+    const again = await g.insert.text(text);
+    expect([again.source_id, again.source_version, again.status]).toEqual([
+      first.source_id,
+      first.source_version,
+      "unchanged",
+    ]);
+  });
 
   it("stores the source without extracting", async () => {
     const g = open();
@@ -72,6 +105,223 @@ await forEachStore("insert.text with facts", (spec) => {
     expect(second.relations.map((relation) => relation.type)).toEqual(["JOINED"]);
   });
 
+  it("retires what the facts no longer state on replace_source with the same text", async () => {
+    const g = open();
+    const joined = { from_entity: "person:bob-diaz", type: "JOINED", to_entity: "team:payments" };
+    const both = {
+      entities: [...FACTS.entities!, { type: "Person", name: "Bob Diaz" }],
+      relations: [...FACTS.relations!, joined],
+    } as FactsInput;
+    const first = await g.insert.text(TEXT, { source_id: "doc1", facts: both });
+    const [leads, bob] = ["LEADS", "JOINED"].map((kind) => first.relations.find((r) => r.type === kind)!.id);
+    const second = await g.insert.text(TEXT, { source_id: "doc1", replace_source: true, facts: FACTS });
+    expect(second.source_version).toBe(first.source_version);
+    expect(second.source_diff).toEqual({ kept: [leads], added: [], retired: [bob] });
+    expect(second.warnings.map((w) => [w.code, w.message])).toEqual([
+      ["fact_retired_by_source", `relation ${bob} was retired: source doc1 no longer states it`],
+    ]);
+    const versions = await g.relations.versions(bob!);
+    expect(versions.map((v) => [v.is_current, v.invalidated_by])).toEqual([[false, second.source_version]]);
+  });
+
+  it("retires what the facts no longer state on replace_source back to an older text", async () => {
+    const g = open();
+    const uses = (...tools: string[]): FactsInput => ({
+      entities: [{ type: "Person", name: "Ann Lee" }, ...tools.map((t) => ({ type: "Tool", name: t }))],
+      relations: tools.map((t) => ({ from_entity: "person:ann-lee", type: "USES", to_entity: `tool:${t}` })),
+    });
+    const first = await g.insert.text("Ann uses x, y and z.", { source_id: "a", facts: uses("x", "y", "z") });
+    const [x, y] = ["x", "y"].map((t) => first.relations.find((r) => r.to_entity === `tool:${t}`)!.id);
+    const second = await g.insert.text("Ann uses x, y and w.", {
+      source_id: "a",
+      replace_source: true,
+      facts: uses("x", "y", "w"),
+    });
+    const w = second.relations.find((r) => r.to_entity === "tool:w")!.id;
+    await g.insert.text("Ann uses w.", { source_id: "b", facts: uses("w") });
+    const third = await g.insert.text("Ann uses x, y and z.", {
+      source_id: "a",
+      replace_source: true,
+      facts: uses("x"),
+    });
+    expect(third.source_version).toBe(first.source_version);
+    expect(third.source_diff!.retired).toEqual([y]);
+    expect(third.warnings.map((wr) => [wr.code, wr.message])).toEqual([
+      ["fact_retired_by_source", `relation ${y} was retired: source a no longer states it`],
+    ]);
+    expect(await g.relations.get(y!)).toBeNull();
+    expect([(await g.relations.get(x!))!.source_count, (await g.relations.get(w))!.source_count]).toEqual([1, 1]);
+  });
+
+  it("retires preferences and reverses decisions only older versions stated on replace_source", async () => {
+    const g = open();
+    const first = await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: MEMORY });
+    const [pref, dec] = [first.preferences[0]!, first.decisions[0]!];
+    const replace = { source_id: "note", replace_source: true, facts: ADYEN };
+    const second = await g.insert.text("Use Adyen.", replace);
+    const reason = "only older versions of source note stated it";
+    expect(second.warnings.map((w) => [w.code, w.message]).sort()).toEqual([
+      ["fact_retired_by_source", `decision ${dec.id} was marked reversed: ${reason}`],
+      ["fact_retired_by_source", `preference ${pref.id} was retired: ${reason}`],
+    ]);
+    const decisions = (await g.decisions.list()).items.map((d) => [d.title, d.status]).sort();
+    expect(decisions).toEqual([
+      ["Use Adyen", "active"],
+      ["Use Stripe", "reversed"],
+    ]);
+    const [retired] = await g.preferences.versions(pref.id);
+    expect([retired!.is_current, retired!.invalidated_by]).toEqual([false, second.source_version]);
+    expect((await g.retrieve("what does Ann think of mocks")).context).not.toContain("Mocks");
+    expect((await g.insert.text("Use Adyen.", replace)).warnings).toEqual([]);
+  });
+
+  it("keeps preferences and decisions another source states on replace_source", async () => {
+    const g = open();
+    const first = await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: MEMORY });
+    await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "other", facts: MEMORY });
+    const second = await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+    expect(second.warnings).toEqual([]);
+    expect((await g.preferences.get(first.preferences[0]!.id))!.is_current).toBe(true);
+    expect((await g.decisions.get(first.decisions[0]!.id))!.status).toBe("active");
+    const third = await g.insert.text("Use Adyen.", { source_id: "other", replace_source: true, facts: ADYEN });
+    expect(third.warnings.map((w) => w.code)).toEqual(["fact_retired_by_source", "fact_retired_by_source"]);
+    expect(await g.preferences.get(first.preferences[0]!.id)).toBeNull();
+    expect((await g.decisions.get(first.decisions[0]!.id))!.status).toBe("reversed");
+  });
+
+  it("leaves a hand-written preference or decision current when a source drops it", async () => {
+    const g = open();
+    await g.entities.create("Ann Lee", "Person");
+    await g.entities.create("Mocks", "Practice");
+    const pref = await g.preferences.create("person:ann-lee", "practice", "practice:mocks", { stance: "disinterest" });
+    const dec = await g.decisions.create("Use Stripe", { status: "active" });
+    const stated = { ...MEMORY, decisions: [{ title: "Use Stripe", status: "active" as const }] };
+    await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: stated });
+    const second = await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+    expect(second.warnings).toEqual([]);
+    expect((await g.preferences.get(pref.id))!.is_current).toBe(true);
+    expect((await g.decisions.get(dec.id))!.status).toBe("active");
+  });
+
+  it("keeps a preference written by hand after a source retired it", async () => {
+    const stated = { entities: MEMORY.entities, preferences: MEMORY.preferences };
+    const drop = { source_id: "note", replace_source: true, facts: ADYEN };
+    for (const byHand of [true, false]) {
+      const g = open();
+      const [pref] = (await g.insert.text("Ann avoids mocks.", { source_id: "note", facts: stated })).preferences;
+      await g.insert.text("Use Adyen.", drop);
+      if (byHand) await g.preferences.create("person:ann-lee", "practice", "practice:mocks", { stance: "disinterest" });
+      await g.insert.text("Ann avoids mocks.", { source_id: "note", replace_source: true, facts: stated });
+      const last = await g.insert.text("Use Adyen.", drop);
+      const retired = `preference ${pref!.id} was retired: source note no longer states it`;
+      expect(last.warnings.map((w) => w.message).includes(retired)).toBe(!byHand);
+      expect((await g.preferences.get(pref!.id)) !== null).toBe(byHand);
+    }
+  });
+
+  it.each([true, false])(
+    "brings back the preference another source states when its opposite stance is withdrawn (removed %s)",
+    async (removed) => {
+      const g = open();
+      const avoids = MEMORY.preferences![0]!;
+      const likes = { entities: MEMORY.entities, preferences: [{ ...avoids, stance: "preference" as const }] };
+      const [pref] = (await g.insert.text("Ann likes mocks.", { source_id: "likes", facts: likes })).preferences;
+      await g.insert.text("Ann avoids mocks.", { source_id: "avoids", facts: { ...MEMORY, decisions: [] } });
+      expect(await g.preferences.get(pref!.id)).toBeNull();
+      if (removed) await g.insert.sync({ avoids: "" });
+      else await g.insert.text("Use Adyen.", { source_id: "avoids", replace_source: true, facts: ADYEN });
+      const items = (await g.preferences.list("person:ann-lee")).items;
+      expect(items.map((p) => [p.id, p.stance])).toEqual([[pref!.id, "preference"]]);
+    },
+  );
+
+  it("brings back a preference the text states again on replace_source", async () => {
+    const g = open();
+    const first = await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts: MEMORY });
+    const second = await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+    const back = { source_id: "note", replace_source: true, facts: MEMORY };
+    const third = await g.insert.text("Ann avoids mocks. Use Stripe.", back);
+    expect(third.preferences.map((p) => p.is_current)).toEqual([true]);
+    const versions = await g.preferences.versions(first.preferences[0]!.id);
+    expect(versions.map((v) => [v.is_current, v.invalidated_by ?? null]).sort()).toEqual([
+      [false, second.source_version],
+      [true, null],
+    ]);
+    expect((await g.preferences.get(first.preferences[0]!.id))!.is_current).toBe(true);
+    expect((await g.decisions.get(first.decisions[0]!.id))!.status).toBe("active");
+  });
+
+  const STATED: FactsInput = { ...MEMORY, decisions: [{ title: "Use Stripe", outcome_entity: "tool:stripe" }] };
+
+  it.each([false, true])(
+    "brings back a decision its source reversed, not one reversed by hand, when the text states it again (removed %s)",
+    async (removed) => {
+      const g = open();
+      const [dec] = (await g.insert.text("Use Stripe.", { source_id: "note", facts: STATED })).decisions;
+      if (removed) await g.insert.sync({ note: "" });
+      else await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+      expect((await g.decisions.get(dec!.id))!.status).toBe("reversed");
+      await g.insert.text("Use Stripe.", { source_id: "note", replace_source: true, facts: STATED });
+      expect((await g.decisions.get(dec!.id))!.status).toBe("completed");
+      await g.decisions.update(dec!.id, { status: "reversed" });
+      await g.insert.text("Use Stripe. Fees are low.", { source_id: "note", replace_source: true, facts: STATED });
+      expect((await g.decisions.get(dec!.id))!.status).toBe("reversed");
+    },
+  );
+
+  it("keeps a reversal the replacing text states when a later version gives no status", async () => {
+    const g = open();
+    const [dec] = (await g.insert.text("Use Stripe.", { source_id: "note", facts: STATED })).decisions;
+    const reversed: FactsInput = { ...MEMORY, decisions: [{ ...STATED.decisions![0]!, status: "reversed" }] };
+    await g.insert.text("Stripe was dropped.", { source_id: "note", replace_source: true, facts: reversed });
+    expect((await g.decisions.get(dec!.id))!.status).toBe("reversed");
+    await g.insert.text("Use Stripe, dropped.", { source_id: "note", replace_source: true, facts: STATED });
+    expect((await g.decisions.get(dec!.id))!.status).toBe("reversed");
+  });
+
+  it.each([false, true])("retires preferences and decisions an entity merge moved (unmerge %s)", async (unmerge) => {
+    const g = open();
+    const relations = [{ from_entity: "person:ann-lee", type: "USES", to_entity: "tool:stripe" }];
+    const decisions = [{ ...MEMORY.decisions![0]!, actor_entity: "person:ann-lee" }];
+    const facts = { ...MEMORY, relations, decisions };
+    const first = await g.insert.text("Ann avoids mocks. Ann uses Stripe.", { source_id: "note", facts });
+    await g.entities.create("Annie", "Person");
+    const moved = await g.entities.merge("person:annie", "person:ann-lee");
+    if (unmerge) await g.entities.unmerge(moved.merges[0]!.id);
+    const held = unmerge ? first : moved;
+    const [rel, pref, dec] = [held.relations[0]!, held.preferences[0]!, held.decisions[0]!];
+    const second = await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+    const reason = "only older versions of source note stated it";
+    expect(second.warnings.map((w) => w.message).sort()).toEqual([
+      `decision ${dec.id} was marked reversed: ${reason}`,
+      `preference ${pref.id} was retired: ${reason}`,
+      `relation ${rel.id} was retired: ${reason}`,
+    ]);
+    expect(await g.preferences.get(pref.id)).toBeNull();
+    expect((await g.decisions.get(dec.id))!.status).toBe("reversed");
+  });
+
+  it("drops the source evidence of the preferences and decisions an entity delete removes", async () => {
+    const g = open();
+    const adyen = { subject_entity: "person:ann-lee", key: "tool", value_entity: "tool:adyen" };
+    const facts = { ...MEMORY, preferences: [...MEMORY.preferences!, adyen] };
+    const first = await g.insert.text("Ann avoids mocks. Use Stripe.", { source_id: "note", facts });
+    const kept = first.preferences.find((p) => p.value_entity === "tool:adyen")!.id;
+    await g.entities.delete("practice:mocks");
+    await g.entities.delete("tool:stripe");
+    await g.entities.create("Mocks", "Practice");
+    await g.entities.create("Stripe", "Tool");
+    const pref = await g.preferences.create("person:ann-lee", "practice", "practice:mocks", { stance: "disinterest" });
+    const dec = await g.decisions.create("Use Stripe", { outcome_entity: "tool:stripe", status: "active" });
+    expect([pref.id, kept].sort()).toEqual(first.preferences.map((p) => p.id).sort());
+    expect(dec.id).toBe(first.decisions[0]!.id);
+    const second = await g.insert.text("Use Adyen.", { source_id: "note", replace_source: true, facts: ADYEN });
+    const reason = "only older versions of source note stated it";
+    expect(second.warnings.map((w) => w.message)).toEqual([`preference ${kept} was retired: ${reason}`]);
+    expect((await g.preferences.get(pref.id))!.is_current).toBe(true);
+    expect((await g.decisions.get(dec.id))!.status).toBe("active");
+  });
+
   it("rejects caller facts outside the schema in strict mode", async () => {
     const g = open({ schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" });
     const error = await g.insert.text(TEXT, { source_id: "doc1", facts: FACTS }).catch((exc: unknown) => exc);
@@ -89,6 +339,40 @@ await forEachStore("insert.text with facts", (spec) => {
       "instructions and prompts guide extraction, which facts skip; pass one or the other",
     );
     expect((await g.entities.list()).items).toEqual([]);
+  });
+
+  it.each(["a\x00b", "a\ud800b"])(
+    "refuses an evidence quote with NUL or a lone surrogate before any write",
+    async (quote) => {
+      const g = open();
+      const relation = { ...FACTS.relations![0]!, evidence: [{ quote }] };
+      const facts = { ...FACTS, relations: [relation] } as FactsInput;
+      for (const call of [
+        () => g.insert.text(TEXT, { source_id: "doc1", facts }),
+        () => g.insert.facts(facts, { source_id: "doc2" }),
+      ]) {
+        const error = await call().catch((exc: unknown) => exc);
+        expect(error).toBeInstanceOf(ValidationError);
+        expect((error as ValidationError).message).toBe(NUL_QUOTE_MESSAGE);
+        expect((error as ValidationError).code).toBe("invalid_argument");
+      }
+      expect((await g.entities.list()).items).toEqual([]);
+      expect((await g.relations.list()).items).toEqual([]);
+    },
+  );
+
+  it("refuses a NUL quote on a relation created by hand but keeps a control character", async () => {
+    const g = open();
+    await g.insert.facts({ entities: FACTS.entities });
+    const error = await g.relations
+      .create("person:ann-lee", "LEADS", "team:payments", { evidence: [{ source_id: "s", quote: "a\x00b" }] })
+      .catch((exc: unknown) => exc);
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).message).toBe(NUL_QUOTE_MESSAGE);
+    const kept = await g.relations.create("person:ann-lee", "LEADS", "team:payments", {
+      evidence: [{ source_id: "s", quote: "a\x07b" }],
+    });
+    expect((await g.relations.evidence(kept.id)).items.map((ev) => ev.quote)).toEqual(["a\x07b"]);
   });
 });
 
@@ -114,9 +398,8 @@ it("takes facts with the text through the CLI and MCP", async () => {
   try {
     const { result, isError } = await callTool("insert_text", { text: TEXT, source_id: "doc1", facts: FACTS });
     expect(isError).toBe(false);
-    expect((result as { relations: Array<{ type: string }> }).relations.map((relation) => relation.type)).toEqual([
-      "LEADS",
-    ]);
+    const [relationId] = (result as { relations: string[] }).relations;
+    expect(((await callTool("get_relation", { id: relationId })).result as { type: string }).type).toBe("LEADS");
   } finally {
     await close();
   }

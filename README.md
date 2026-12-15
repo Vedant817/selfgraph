@@ -17,10 +17,45 @@
   <a href="https://discord.gg/HcBKJHXmnu"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
 </p>
 
+## Before you start
+
+You need Python 3.10 or newer (`python3 --version`). TypeScript needs Node 20 or newer; see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
+Install into an isolated environment, not the system Python. On Ubuntu and Debian, a bare `pip install` fails with `externally-managed-environment` (PEP 668).
+
+## Use as memory for your coding agent
+
+<!-- mcp-name: io.github.hydra-db/selfgraph-memory -->
+
+Install the command with [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/), which give it its own environment and put `selfgraph` on your `PATH`, so the agent can start the server:
+
+```bash
+uv tool install "selfgraph[mcp]"   # or: pipx install "selfgraph[mcp]"
+selfgraph install                  # or name agents: selfgraph install claude cursor codex
+```
+
+The graph lives in a local HydraDB node per project, which SelfGraph starts with HydraDB's `graph-node` or Docker (without either, install picks embedded SQLite). Upgrading from 0.3? See [Upgrading from 0.3](#upgrading-from-03).
+
+When it ends with `Restart or reload the agent to pick up the change.`, restart the agent. Install adds the MCP server and a short block that tells the agent when to recall and what to save. See [MCP quick setup](https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md#quick-setup).
+
+## Upgrading from 0.3
+
+SelfGraph 0.3 kept every project's graph in one Kuzu file, `~/.selfgraph/default.kuzu`. Now each project has its own HydraDB node, and a project refuses to open with `store_migration_required` until you copy the graph into it. In each project where your agent uses SelfGraph, run:
+
+```bash
+uv tool install "selfgraph[mcp,kuzu]" --force   # or: pipx install --force "selfgraph[mcp,kuzu]"
+cd path/to/your/project
+selfgraph migrate                               # copy the 0.3 graph into this project's node
+selfgraph install claude                        # name the agents you set up before
+```
+
+Then restart the agent. In a virtual environment, use `pip install -U "selfgraph[mcp,kuzu]"` for the first line. The `kuzu` extra is needed only to read the old file. `selfgraph install` again is needed because the agent's MCP entry from 0.3 does not start this release's node.
+
+`selfgraph migrate` copies all of `~/.selfgraph/default.kuzu`, every namespace, into the project where you run it. Each project you migrate gets its own copy. To start a project empty instead, run `selfgraph --store hydradb init` there once. Keep `~/.selfgraph/default.kuzu` until every project is migrated. [Switching from Kuzu or SQLite](https://github.com/hydra-db/selfgraph/blob/main/docs/backends.md#switching-from-kuzu-or-sqlite) has the details.
+
 ## Why SelfGraph
 
 - **Text in, graph out.** Extract entities and relations with any LLM, or without one.
-- **Any graph database.** Neo4j, Memgraph, FalkorDB, HydraDB, or embedded Kuzu, behind one API.
+- **Any graph database.** Neo4j, Memgraph, FalkorDB, HydraDB, or embedded SQLite or Kuzu, behind one API.
 - **Facts that change.** Every change is versioned, newer facts retire older ones, and you can read the graph as of any past time, or as it was known then.
 - **An ontology, not just a graph.** Types, synonyms, and definitions ground a question, so the answerability check knows a firm is a `Company`.
 - **Light by default, powerful on request.** One `level` option moves every capability from free and deterministic to LLM-backed.
@@ -31,30 +66,35 @@
 
 ## Install
 
+Make a virtual environment first, then install the SDK into it:
+
 ```bash
-pip install selfgraph            # Neo4j, Memgraph, and HydraDB
-pip install "selfgraph[all]"     # plus LLM extraction, Kuzu, FalkorDB, spaCy, tiktoken, MCP, OpenTelemetry, and code parsing
+uv venv && . .venv/bin/activate    # on Windows: .venv\Scripts\activate
+uv pip install selfgraph           # HydraDB (the default), embedded SQLite, Neo4j, and Memgraph
+uv pip install "selfgraph[llm]"    # plus LLM extraction
 ```
 
-Every extra is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
+Without uv, run `python3 -m venv .venv`, activate it, and use `pip install` in place of `uv pip install`. On Debian and Ubuntu, `python3 -m venv` needs the `python3-venv` package first.
+
+Every extra, `all` included, is listed in [install](https://github.com/hydra-db/selfgraph/blob/main/docs/install.md). For TypeScript, see [typescript/README.md](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
 
 ## Quickstart
 
-Start with `SelfGraph` (or `SyncSelfGraph`) and a store such as `KuzuStore`, `HydraDBStore`,
+Start with `SelfGraph` (or `SyncSelfGraph`) and a store such as `SQLiteStore`, `HydraDBStore`,
 or `Neo4jStore`. Use `Schema` when you want to define entity and relation types, and
 `Extraction` when you want to construct structured facts as a model. Resource methods
 return typed results. Import the other models, protocols, and helpers directly when you need them.
 
-No server and no LLM, with `pip install "selfgraph[kuzu]"`:
+No server and no LLM, with `uv pip install selfgraph` (or `pip install selfgraph`):
 
 ```python
 import asyncio
 
-from selfgraph import KuzuStore, SelfGraph
+from selfgraph import SelfGraph, SQLiteStore
 
 
 async def main() -> None:
-    async with SelfGraph(store=KuzuStore("graph.kuzu")) as graph:
+    async with SelfGraph(store=SQLiteStore("graph.sqlite")) as graph:
         await graph.insert.facts(
             {
                 "entities": [
@@ -75,6 +115,8 @@ asyncio.run(main())
 
 These entities derive the ids `person:jane-doe` and `company:acme` from their
 `type` and `name`. See [Ids](https://github.com/hydra-db/selfgraph/blob/main/docs/resources.md#ids) for the id contract and explicit ids.
+
+Shorter snippets after the quickstart assume `graph`, an open `SelfGraph` as in the quickstart, and an async context such as `python -m asyncio`, so top-level `await` works. Every other name is imported or defined in the snippet or in an earlier one on the same page.
 
 With an LLM and a server:
 
@@ -105,6 +147,10 @@ Every capability is a ladder of tiers, and `level` sets them all. The default, `
 | Traversal | BFS | BFS | PageRank |
 
 ```python
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
 graph = SelfGraph(store=store, llm=llm, level="max")  # everything on
 graph = SelfGraph(store=store, llm=llm, contradiction="llm")  # one capability
 graph = SelfGraph(store=store, llm=llm, level="max", max_tier="balanced")  # cap: no LLM calls
@@ -121,12 +167,12 @@ See [tiers](https://github.com/hydra-db/selfgraph/blob/main/docs/tiers.md).
 ## Facts that change
 
 A newer fact can retire an older one. Set `from.max_count: 1` on `WORKS_AT` in the schema
-to keep one employer per person with `supersede`. This runs with `pip install "selfgraph[kuzu]"`:
+to keep one employer per person with `supersede`. This runs with `pip install selfgraph`:
 
 ```python
 import asyncio
 
-from selfgraph import KuzuStore, SelfGraph
+from selfgraph import SelfGraph, SQLiteStore
 
 schema = {
     "relations": [
@@ -136,7 +182,7 @@ schema = {
 
 
 async def main() -> None:
-    async with SelfGraph(store=KuzuStore(":memory:"), schema=schema, contradiction="supersede") as graph:
+    async with SelfGraph(store=SQLiteStore(":memory:"), schema=schema, contradiction="supersede") as graph:
         await graph.entities.create("Ann", "Person")
         await graph.entities.create("Acme", "Company")
         await graph.entities.create("Globex", "Company")
@@ -183,12 +229,13 @@ await graph.retrieve("which employers")  # seeds Company entities through the sy
 HydraDB requires version 0.5.0 or later. See [Run HydraDB locally](docs/quickstart.md#run-hydradb-locally).
 
 ```python
-from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore
+from selfgraph import CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore, SQLiteStore
 
 Neo4jStore("bolt://localhost:7687", auth=("neo4j", "password"))
 CypherStore("bolt://localhost:7687", auth=("user", "password"))  # Memgraph and other Bolt engines
-FalkorDBStore(host="localhost", port=6379)
-KuzuStore("graph.kuzu")  # embedded
+FalkorDBStore(host="localhost", port=6379)  # needs the falkordb extra
+SQLiteStore("graph.sqlite")  # embedded, needs no extra
+KuzuStore("graph.kuzu")  # embedded, needs the kuzu extra
 HydraDBStore("bolt://127.0.0.1:7687", auth=("neo4j", "<token>"))
 ```
 

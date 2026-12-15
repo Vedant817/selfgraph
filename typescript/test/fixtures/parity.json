@@ -55,7 +55,41 @@
   "\uff21\uff43\uff4d\uff45": "\uff41\uff43\uff4d\uff45"
  },
  "mark_ranges": "300-36f 483-487 591-5bd 5bf 5c1-5c2 5c4-5c5 5c7 610-61a 64b-65f 670 6d6-6dc 6df-6e4 6e7-6e8 6ea-6ed 711 730-74a 7a6-7b0 7eb-7f3 7fd 816-819 81b-823 825-827 829-82d 859-85b 898-89f 8ca-8e1 8e3-903 93a-93c 93e-94f 951-957 962-963 981-983 9bc 9be-9c4 9c7-9c8 9cb-9cd 9d7 9e2-9e3 9fe a01-a03 a3c a3e-a42 a47-a48 a4b-a4d a51 a70-a71 a75 a81-a83 abc abe-ac5 ac7-ac9 acb-acd ae2-ae3 afa-aff b01-b03 b3c b3e-b44 b47-b48 b4b-b4d b55-b57 b62-b63 b82 bbe-bc2 bc6-bc8 bca-bcd bd7 c00-c04 c3c c3e-c44 c46-c48 c4a-c4d c55-c56 c62-c63 c81-c83 cbc cbe-cc4 cc6-cc8 cca-ccd cd5-cd6 ce2-ce3 cf3 d00-d03 d3b-d3c d3e-d44 d46-d48 d4a-d4d d57 d62-d63 d81-d83 dca dcf-dd4 dd6 dd8-ddf df2-df3 e31 e34-e3a e47-e4e eb1 eb4-ebc ec8-ece f18-f19 f35 f37 f39 f3e-f3f f71-f84 f86-f87 f8d-f97 f99-fbc fc6 102b-103e 1056-1059 105e-1060 1062-1064 1067-106d 1071-1074 1082-108d 108f 109a-109d 135d-135f 1712-1715 1732-1734 1752-1753 1772-1773 17b4-17d3 17dd 180b-180d 180f 1885-1886 18a9 1920-192b 1930-193b 1a17-1a1b 1a55-1a5e 1a60-1a7c 1a7f 1ab0-1abd 1abf-1ace 1b00-1b04 1b34-1b44 1b6b-1b73 1b80-1b82 1ba1-1bad 1be6-1bf3 1c24-1c37 1cd0-1cd2 1cd4-1ce8 1ced 1cf4 1cf7-1cf9 1dc0-1dff 20d0-20dc 20e1 20e5-20f0 2cef-2cf1 2d7f 2de0-2dff 302a-302f 3099-309a a66f a674-a67d a69e-a69f a6f0-a6f1 a802 a806 a80b a823-a827 a82c a880-a881 a8b4-a8c5 a8e0-a8f1 a8ff a926-a92d a947-a953 a980-a983 a9b3-a9c0 a9e5 aa29-aa36 aa43 aa4c-aa4d aa7b-aa7d aab0 aab2-aab4 aab7-aab8 aabe-aabf aac1 aaeb-aaef aaf5-aaf6 abe3-abea abec-abed fb1e fe20-fe2f 101fd 102e0 10376-1037a 10a01-10a03 10a05-10a06 10a0c-10a0f 10a38-10a3a 10a3f 10ae5-10ae6 10d24-10d27 10eab-10eac 10efd-10eff 10f46-10f50 10f82-10f85 11000-11002 11038-11046 11070 11073-11074 1107f-11082 110b0-110ba 110c2 11100-11102 11127-11134 11145-11146 11173 11180-11182 111b3-111c0 111c9-111cc 111ce-111cf 1122c-11237 1123e 11241 112df-112ea 11300-11303 1133b-1133c 1133e-11344 11347-11348 1134b-1134d 11357 11362-11363 11366-1136c 11370-11374 11435-11446 1145e 114b0-114c3 115af-115b5 115b8-115c0 115dc-115dd 11630-11640 116ab-116b7 1171d-1172b 1182c-1183a 11930-11935 11937-11938 1193b-1193e 11940 11942-11943 119d1-119d7 119da-119e0 119e4 11a01-11a0a 11a33-11a39 11a3b-11a3e 11a47 11a51-11a5b 11a8a-11a99 11c2f-11c36 11c38-11c3f 11c92-11ca7 11ca9-11cb6 11d31-11d36 11d3a 11d3c-11d3d 11d3f-11d45 11d47 11d8a-11d8e 11d90-11d91 11d93-11d97 11ef3-11ef6 11f00-11f01 11f03 11f34-11f3a 11f3e-11f42 13440 13447-13455 16af0-16af4 16b30-16b36 16f4f 16f51-16f87 16f8f-16f92 16fe4 16ff0-16ff1 1bc9d-1bc9e 1cf00-1cf2d 1cf30-1cf46 1d165-1d169 1d16d-1d172 1d17b-1d182 1d185-1d18b 1d1aa-1d1ad 1d242-1d244 1da00-1da36 1da3b-1da6c 1da75 1da84 1da9b-1da9f 1daa1-1daaf 1e000-1e006 1e008-1e018 1e01b-1e021 1e023-1e024 1e026-1e02a 1e08f 1e130-1e136 1e2ae 1e2ec-1e2ef 1e4ec-1e4ef 1e8d0-1e8d6 1e944-1e94a",
- "format_ranges": "ad 600-605 61c 6dd 70f 890-891 8e2 180e 200b-200f 202a-202e 2060-2064 2066-206f feff fff9-fffb 110bd 110cd 13430-1343f 1bca0-1bca3 1d173-1d17a e0001 e0020-e007f",
+ "format_ranges": "ad 600-605 61c 6dd 70f 890-891 8e2 180b-180f 200b-200f 202a-202e 2060-2064 2066-206f feff fff9-fffb 110bd 110cd 13430-1343f 1bca0-1bca3 1d173-1d17a e0001 e0020-e007f",
+ "context_payload": [
+  [
+   "A\u2061\u2062\u2063\u2064\u206a\u206fB",
+   "A\\u2061\\u2062\\u2063\\u2064\\u206a\\u206fB"
+  ],
+  [
+   "\u00ad\u034f\u115f\u17b4\u180b\u180e\u200d\u3164\uffa0\ufff0\ud834\udd73\udb40\udc00\udb40\udc80\udb43\udfff",
+   "\\u00ad\\u034f\\u115f\\u17b4\\u180b\\u180e\\u200d\\u3164\\uffa0\\ufff0\\u1d173\\ue0000\\ue0080\\ue0fff"
+  ],
+  [
+   "\u2764\ufe0f \u2603\ufe0e x\ufe00 \u8fbb\udb40\udd00",
+   "\u2764\ufe0f \u2603\ufe0e x\\ufe00 \u8fbb\\ue0100"
+  ],
+  [
+   "0\ufe0e1\ufe0f2\ufe0e 3\ufe0f\ufe0f\u20e3 1\ufe0f\u20e3 #\ufe0f\u20e3 *\ufe0e a\ufe0f \u2764\ufe0f\ufe0f \u2764\ufe0e\ufe0e \ufe0f \ud83d\ude00\ufe00",
+   "0\\ufe0e1\\ufe0f2\\ufe0e 3\\ufe0f\\ufe0f\u20e3 1\ufe0f\u20e3 #\ufe0f\u20e3 *\\ufe0e a\\ufe0f \u2764\ufe0f\\ufe0f \u2764\ufe0e\\ufe0e \\ufe0f \ud83d\ude00\\ufe00"
+  ],
+  [
+   "Ann\udb40\udd53\udb40\udd59 Cy\ufe00\ufe01\ufe0d \u2764\ufe0f\u200d\ud83d\udd25\ufe0f\ufe0e",
+   "Ann\\ue0153\\ue0159 Cy\\ufe00\\ufe01\\ufe0d \u2764\ufe0f\u200d\ud83d\udd25\ufe0f\\ufe0e"
+  ],
+  [
+   "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 \u2764\ufe0f\u200d\ud83d\udd25 \ud83d\udc69\ud83c\udffd\u200d\ud83d\udcbb",
+   "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 \u2764\ufe0f\u200d\ud83d\udd25 \ud83d\udc69\ud83c\udffd\u200d\ud83d\udcbb"
+  ],
+  [
+   "a\u200d\ud83d\ude00 \ud83d\ude00\u200d \u200d\u200d \ud83d\ude00\u200d\u2063\ud83d\ude00",
+   "a\\u200d\ud83d\ude00 \ud83d\ude00\\u200d \\u200d\\u200d \ud83d\ude00\\u200d\\u2063\ud83d\ude00"
+  ],
+  [
+   "line\r\none\u000btwo\tthree\u0000\u009f\u0600\ufff9",
+   "line\\none\\ntwo\tthree\\u0000\\u009f\\u0600\\ufff9"
+  ]
+ ],
  "is_mark": {
   "a": false,
   " ": false,
@@ -104,7 +138,7 @@
   [
    "Person",
    "\ud83d\ude80 Rocket Co",
-   "person:rocket-co"
+   "person:\ud83d\ude80-rocket-co"
   ],
   [
    "Person",
@@ -168,22 +202,22 @@
   [
    "Person",
    "\u0130stanbul",
-   "person:i\u0307stanbul"
+   "person:istanbul"
   ],
   [
    "Person",
    "\u0130\u0327",
-   "person:i\u0327\u0307"
+   "person:i\u0327"
   ],
   [
    "Person",
    "\u0130\u0327stanbul Holdings Ltd",
-   "person:i\u0327\u0307stanbul-holdings-ltd"
+   "person:i\u0327stanbul-holdings-ltd"
   ],
   [
    "Person",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "person:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "person:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "Person",
@@ -257,7 +291,7 @@
   [
    "Person",
    "Bob \u2764\ufe0f",
-   "person:bob"
+   "person:bob-\u2764"
   ],
   [
    "Person",
@@ -292,7 +326,7 @@
   [
    "Person",
    "\uff21\uff43\uff4d\uff45",
-   "person:\uff41\uff43\uff4d\uff45"
+   "person:acme"
   ],
   [
    "Big Company",
@@ -327,7 +361,7 @@
   [
    "Big Company",
    "\ud83d\ude80 Rocket Co",
-   "big-company:rocket-co"
+   "big-company:\ud83d\ude80-rocket-co"
   ],
   [
    "Big Company",
@@ -391,22 +425,22 @@
   [
    "Big Company",
    "\u0130stanbul",
-   "big-company:i\u0307stanbul"
+   "big-company:istanbul"
   ],
   [
    "Big Company",
    "\u0130\u0327",
-   "big-company:i\u0327\u0307"
+   "big-company:i\u0327"
   ],
   [
    "Big Company",
    "\u0130\u0327stanbul Holdings Ltd",
-   "big-company:i\u0327\u0307stanbul-holdings-ltd"
+   "big-company:i\u0327stanbul-holdings-ltd"
   ],
   [
    "Big Company",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "big-company:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "big-company:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "Big Company",
@@ -480,7 +514,7 @@
   [
    "Big Company",
    "Bob \u2764\ufe0f",
-   "big-company:bob"
+   "big-company:bob-\u2764"
   ],
   [
    "Big Company",
@@ -515,7 +549,7 @@
   [
    "Big Company",
    "\uff21\uff43\uff4d\uff45",
-   "big-company:\uff41\uff43\uff4d\uff45"
+   "big-company:acme"
   ],
   [
    "  Org ",
@@ -550,7 +584,7 @@
   [
    "  Org ",
    "\ud83d\ude80 Rocket Co",
-   "org:rocket"
+   "org:\ud83d\ude80-rocket"
   ],
   [
    "  Org ",
@@ -614,22 +648,22 @@
   [
    "  Org ",
    "\u0130stanbul",
-   "org:i\u0307stanbul"
+   "org:istanbul"
   ],
   [
    "  Org ",
    "\u0130\u0327",
-   "org:i\u0327\u0307"
+   "org:i\u0327"
   ],
   [
    "  Org ",
    "\u0130\u0327stanbul Holdings Ltd",
-   "org:i\u0327\u0307stanbul"
+   "org:i\u0327stanbul"
   ],
   [
    "  Org ",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "org:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "org:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "  Org ",
@@ -703,7 +737,7 @@
   [
    "  Org ",
    "Bob \u2764\ufe0f",
-   "org:bob"
+   "org:bob-\u2764"
   ],
   [
    "  Org ",
@@ -738,7 +772,7 @@
   [
    "  Org ",
    "\uff21\uff43\uff4d\uff45",
-   "org:\uff41\uff43\uff4d\uff45"
+   "org:acme"
   ],
   [
    "\u00dcberType",
@@ -773,7 +807,7 @@
   [
    "\u00dcberType",
    "\ud83d\ude80 Rocket Co",
-   "\u00fcbertype:rocket-co"
+   "\u00fcbertype:\ud83d\ude80-rocket-co"
   ],
   [
    "\u00dcberType",
@@ -837,22 +871,22 @@
   [
    "\u00dcberType",
    "\u0130stanbul",
-   "\u00fcbertype:i\u0307stanbul"
+   "\u00fcbertype:istanbul"
   ],
   [
    "\u00dcberType",
    "\u0130\u0327",
-   "\u00fcbertype:i\u0327\u0307"
+   "\u00fcbertype:i\u0327"
   ],
   [
    "\u00dcberType",
    "\u0130\u0327stanbul Holdings Ltd",
-   "\u00fcbertype:i\u0327\u0307stanbul-holdings-ltd"
+   "\u00fcbertype:i\u0327stanbul-holdings-ltd"
   ],
   [
    "\u00dcberType",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "\u00fcbertype:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "\u00fcbertype:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "\u00dcberType",
@@ -926,7 +960,7 @@
   [
    "\u00dcberType",
    "Bob \u2764\ufe0f",
-   "\u00fcbertype:bob"
+   "\u00fcbertype:bob-\u2764"
   ],
   [
    "\u00dcberType",
@@ -961,7 +995,7 @@
   [
    "\u00dcberType",
    "\uff21\uff43\uff4d\uff45",
-   "\u00fcbertype:\uff41\uff43\uff4d\uff45"
+   "\u00fcbertype:acme"
   ],
   [
    "a\u3000b",
@@ -996,7 +1030,7 @@
   [
    "a\u3000b",
    "\ud83d\ude80 Rocket Co",
-   "a-b:rocket-co"
+   "a-b:\ud83d\ude80-rocket-co"
   ],
   [
    "a\u3000b",
@@ -1060,22 +1094,22 @@
   [
    "a\u3000b",
    "\u0130stanbul",
-   "a-b:i\u0307stanbul"
+   "a-b:istanbul"
   ],
   [
    "a\u3000b",
    "\u0130\u0327",
-   "a-b:i\u0327\u0307"
+   "a-b:i\u0327"
   ],
   [
    "a\u3000b",
    "\u0130\u0327stanbul Holdings Ltd",
-   "a-b:i\u0327\u0307stanbul-holdings-ltd"
+   "a-b:i\u0327stanbul-holdings-ltd"
   ],
   [
    "a\u3000b",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "a-b:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "a-b:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "a\u3000b",
@@ -1149,7 +1183,7 @@
   [
    "a\u3000b",
    "Bob \u2764\ufe0f",
-   "a-b:bob"
+   "a-b:bob-\u2764"
   ],
   [
    "a\u3000b",
@@ -1184,7 +1218,7 @@
   [
    "a\u3000b",
    "\uff21\uff43\uff4d\uff45",
-   "a-b:\uff41\uff43\uff4d\uff45"
+   "a-b:acme"
   ],
   [
    "Company",
@@ -1219,7 +1253,7 @@
   [
    "Company",
    "\ud83d\ude80 Rocket Co",
-   "company:rocket"
+   "company:\ud83d\ude80-rocket"
   ],
   [
    "Company",
@@ -1283,22 +1317,22 @@
   [
    "Company",
    "\u0130stanbul",
-   "company:i\u0307stanbul"
+   "company:istanbul"
   ],
   [
    "Company",
    "\u0130\u0327",
-   "company:i\u0327\u0307"
+   "company:i\u0327"
   ],
   [
    "Company",
    "\u0130\u0327stanbul Holdings Ltd",
-   "company:i\u0327\u0307stanbul"
+   "company:i\u0327stanbul"
   ],
   [
    "Company",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "company:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "company:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "Company",
@@ -1372,7 +1406,7 @@
   [
    "Company",
    "Bob \u2764\ufe0f",
-   "company:bob"
+   "company:bob-\u2764"
   ],
   [
    "Company",
@@ -1407,7 +1441,7 @@
   [
    "Company",
    "\uff21\uff43\uff4d\uff45",
-   "company:\uff41\uff43\uff4d\uff45"
+   "company:acme"
   ],
   [
    "Organization",
@@ -1442,7 +1476,7 @@
   [
    "Organization",
    "\ud83d\ude80 Rocket Co",
-   "organization:rocket"
+   "organization:\ud83d\ude80-rocket"
   ],
   [
    "Organization",
@@ -1506,22 +1540,22 @@
   [
    "Organization",
    "\u0130stanbul",
-   "organization:i\u0307stanbul"
+   "organization:istanbul"
   ],
   [
    "Organization",
    "\u0130\u0327",
-   "organization:i\u0327\u0307"
+   "organization:i\u0327"
   ],
   [
    "Organization",
    "\u0130\u0327stanbul Holdings Ltd",
-   "organization:i\u0327\u0307stanbul"
+   "organization:i\u0327stanbul"
   ],
   [
    "Organization",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "organization:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "organization:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "Organization",
@@ -1595,7 +1629,7 @@
   [
    "Organization",
    "Bob \u2764\ufe0f",
-   "organization:bob"
+   "organization:bob-\u2764"
   ],
   [
    "Organization",
@@ -1630,7 +1664,7 @@
   [
    "Organization",
    "\uff21\uff43\uff4d\uff45",
-   "organization:\uff41\uff43\uff4d\uff45"
+   "organization:acme"
   ],
   [
    "Work",
@@ -1665,7 +1699,7 @@
   [
    "Work",
    "\ud83d\ude80 Rocket Co",
-   "work:rocket-co"
+   "work:\ud83d\ude80-rocket-co"
   ],
   [
    "Work",
@@ -1729,22 +1763,22 @@
   [
    "Work",
    "\u0130stanbul",
-   "work:i\u0307stanbul"
+   "work:istanbul"
   ],
   [
    "Work",
    "\u0130\u0327",
-   "work:i\u0327\u0307"
+   "work:i\u0327"
   ],
   [
    "Work",
    "\u0130\u0327stanbul Holdings Ltd",
-   "work:i\u0327\u0307stanbul-holdings-ltd"
+   "work:i\u0327stanbul-holdings-ltd"
   ],
   [
    "Work",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "work:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "work:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "Work",
@@ -1818,7 +1852,7 @@
   [
    "Work",
    "Bob \u2764\ufe0f",
-   "work:bob"
+   "work:bob-\u2764"
   ],
   [
    "Work",
@@ -1853,7 +1887,7 @@
   [
    "Work",
    "\uff21\uff43\uff4d\uff45",
-   "work:\uff41\uff43\uff4d\uff45"
+   "work:acme"
   ],
   [
    " Bank ",
@@ -1888,7 +1922,7 @@
   [
    " Bank ",
    "\ud83d\ude80 Rocket Co",
-   "bank:rocket"
+   "bank:\ud83d\ude80-rocket"
   ],
   [
    " Bank ",
@@ -1952,22 +1986,22 @@
   [
    " Bank ",
    "\u0130stanbul",
-   "bank:i\u0307stanbul"
+   "bank:istanbul"
   ],
   [
    " Bank ",
    "\u0130\u0327",
-   "bank:i\u0327\u0307"
+   "bank:i\u0327"
   ],
   [
    " Bank ",
    "\u0130\u0327stanbul Holdings Ltd",
-   "bank:i\u0327\u0307stanbul"
+   "bank:i\u0327stanbul"
   ],
   [
    " Bank ",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "bank:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "bank:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    " Bank ",
@@ -2041,7 +2075,7 @@
   [
    " Bank ",
    "Bob \u2764\ufe0f",
-   "bank:bob"
+   "bank:bob-\u2764"
   ],
   [
    " Bank ",
@@ -2076,7 +2110,7 @@
   [
    " Bank ",
    "\uff21\uff43\uff4d\uff45",
-   "bank:\uff41\uff43\uff4d\uff45"
+   "bank:acme"
   ],
   [
    "U\u0308ber",
@@ -2111,7 +2145,7 @@
   [
    "U\u0308ber",
    "\ud83d\ude80 Rocket Co",
-   "\u00fcber:rocket-co"
+   "\u00fcber:\ud83d\ude80-rocket-co"
   ],
   [
    "U\u0308ber",
@@ -2175,22 +2209,22 @@
   [
    "U\u0308ber",
    "\u0130stanbul",
-   "\u00fcber:i\u0307stanbul"
+   "\u00fcber:istanbul"
   ],
   [
    "U\u0308ber",
    "\u0130\u0327",
-   "\u00fcber:i\u0327\u0307"
+   "\u00fcber:i\u0327"
   ],
   [
    "U\u0308ber",
    "\u0130\u0327stanbul Holdings Ltd",
-   "\u00fcber:i\u0327\u0307stanbul-holdings-ltd"
+   "\u00fcber:i\u0327stanbul-holdings-ltd"
   ],
   [
    "U\u0308ber",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "\u00fcber:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "\u00fcber:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "U\u0308ber",
@@ -2264,7 +2298,7 @@
   [
    "U\u0308ber",
    "Bob \u2764\ufe0f",
-   "\u00fcber:bob"
+   "\u00fcber:bob-\u2764"
   ],
   [
    "U\u0308ber",
@@ -2299,7 +2333,7 @@
   [
    "U\u0308ber",
    "\uff21\uff43\uff4d\uff45",
-   "\u00fcber:\uff41\uff43\uff4d\uff45"
+   "\u00fcber:acme"
   ],
   [
    "\u0130\u0327",
@@ -2334,7 +2368,7 @@
   [
    "\u0130\u0327",
    "\ud83d\ude80 Rocket Co",
-   "i\u0327\u0307:rocket-co"
+   "i\u0327\u0307:\ud83d\ude80-rocket-co"
   ],
   [
    "\u0130\u0327",
@@ -2398,22 +2432,22 @@
   [
    "\u0130\u0327",
    "\u0130stanbul",
-   "i\u0327\u0307:i\u0307stanbul"
+   "i\u0327\u0307:istanbul"
   ],
   [
    "\u0130\u0327",
    "\u0130\u0327",
-   "i\u0327\u0307:i\u0327\u0307"
+   "i\u0327\u0307:i\u0327"
   ],
   [
    "\u0130\u0327",
    "\u0130\u0327stanbul Holdings Ltd",
-   "i\u0327\u0307:i\u0327\u0307stanbul-holdings-ltd"
+   "i\u0327\u0307:i\u0327stanbul-holdings-ltd"
   ],
   [
    "\u0130\u0327",
    "\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "i\u0327\u0307:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "i\u0327\u0307:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "\u0130\u0327",
@@ -2487,7 +2521,7 @@
   [
    "\u0130\u0327",
    "Bob \u2764\ufe0f",
-   "i\u0327\u0307:bob"
+   "i\u0327\u0307:bob-\u2764"
   ],
   [
    "\u0130\u0327",
@@ -2522,7 +2556,7 @@
   [
    "\u0130\u0327",
    "\uff21\uff43\uff4d\uff45",
-   "i\u0327\u0307:\uff41\uff43\uff4d\uff45"
+   "i\u0327\u0307:acme"
   ],
   [
    "Person",
@@ -2557,7 +2591,7 @@
   [
    "Person",
    "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3 \u03a3",
-   "person:\u03bf\u03b4\u03c5\u03c3\u03c3\u03b5\u03c5\u03c2-\u03c3"
+   "person:\u03bf\u03b4\u03c5\u03c3\u03c3\u03b5\u03c5\u03c3-\u03c3"
   ]
  ],
  "normalize_rel_type": {
@@ -2627,11 +2661,11 @@
   ],
   [
    "\u0130stanbul:\u03a3\u038a\u03a3\u03a5\u03a6\u039f\u03a3",
-   "i\u0307stanbul:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c2"
+   "i\u0307stanbul:\u03c3\u03af\u03c3\u03c5\u03c6\u03bf\u03c3"
   ],
   [
    "PERSON:\u0130\u0327",
-   "person:i\u0327\u0307"
+   "person:i\u0327"
   ],
   [
    "\u0130\u0327:Ada",
@@ -2875,6 +2909,36 @@
  ],
  "source_version_id": "sv:14f0f9279680f2fcb6760808",
  "source_node_id": "source:notes",
+ "source_text_versions": [
+  [
+   "a\nb\n",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "a\r\nb\r\n",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "a\rb\r",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "\ufeffa\r\nb\n",
+   "sv:c2bfa4dd30582de99c2fcb3a"
+  ],
+  [
+   "\ufeff\ufeffa\n\r\n",
+   "sv:324de499cb195124015c0827"
+  ],
+  [
+   "a\u2028b\u0085c\r\r\n",
+   "sv:2f6bd6e5acfdfd00f1c1cb97"
+  ],
+  [
+   "\ufeff",
+   "sv:ed24b804163790fd0233be3b"
+  ]
+ ],
  "bad_strings": {
   "tab\there": [
    {
@@ -2966,10 +3030,10 @@
   "123456789": "MTIzNDU2Nzg5"
  },
  "key_cursors": {
-  "person:ada": "cGVyc29uOmFkYQ==",
-  "company:caf\u00e9 \ud83d\ude80": "Y29tcGFueTpjYWbDqSDwn5qA",
-  "relation:a>b?c~d": "cmVsYXRpb246YT5iP2N-ZA==",
-  "x:??>>>": "eDo_Pz4-Pg=="
+  "person:ada": "WyJjYWbDqSIsbnVsbCwicGVyc29uOmFkYSJd",
+  "company:caf\u00e9 \ud83d\ude80": "WyJjYWbDqSIsbnVsbCwiY29tcGFueTpjYWbDqSDwn5qAIl0=",
+  "relation:a>b?c~d": "WyJjYWbDqSIsbnVsbCwicmVsYXRpb246YT5iP2N-ZCJd",
+  "x:??>>>": "WyJjYWbDqSIsbnVsbCwieDo_Pz4-PiJd"
  },
  "cypher_blocked": {
   "MATCH (n) RETURN n": false,
@@ -2979,7 +3043,10 @@
   "UNWIND [1,2] AS x RETURN x": false,
   "RETURN 1": false,
   "  \n RETURN 1": false,
-  "SHOW INDEXES": false,
+  "SHOW INDEXES": true,
+  "SHOW DATABASE SETTINGS": true,
+  "EXPLAIN SHOW SETTINGS": true,
+  "MATCH (n) RETURN n.show AS x": false,
   "EXPLAIN MATCH (n) RETURN n": false,
   "PROFILE MATCH (n) RETURN n": false,
   "CREATE (n) RETURN n": true,
@@ -3508,7 +3575,7 @@
   " \n": false,
   " CrEaTe \u0000 SET`bt``x`": true,
   "  \"DELETE\"": false,
-  " SHOW{create: 1} PROFILE  `bt``x`": false,
+  " SHOW{create: 1} PROFILE  `bt``x`": true,
   "(`CREATE`)  OPTIONAL (`CREATE`)TERMINATE \"DELETE\"": true,
   " BEGIN'unterminated  -->": true,
   " \u017fet TERMINATE'unterminatedCREATE": true,
@@ -3900,7 +3967,7 @@
   "MATCHSHOW CALL  RETURN  -->\"unterm CALL": true,
   " PROFILE  TERMINATE  UNWIND  as createCOPY": true,
   " LOAD UNION CALL  (`CREATE`) CALLn.x = 1;  LOAD": true,
-  "  SHOW AS": false,
+  "  SHOW AS": true,
   "  \t": false,
   "(n)CrEaTe": true,
   " UNWIND TERMINATEINSERT": false,
@@ -3922,7 +3989,7 @@
   "\\  \u0000 $create \\  MERGE[1,2] SETUSE": true,
   " /* CREATE */  \u212aeep n.x = 1\u212aeepCREATE\u00e9  // DELETE\n \\u0043REATE as": true,
   "n.set  UNION UNION  EXPLAIN \u0085'CREATE'ASINSERT": true,
-  "  \u001c\"DELETE\"SHOW  xMERGEOPTIONAL": false,
+  "  \u001c\"DELETE\"SHOW  xMERGEOPTIONAL": true,
   " UNION {a:1, set: 2}  ; 'it\\'s' {a:1, set: 2}LOAD  `bt``x`": true,
   "  FOREACH  CALL-->OPTIONAL  DETACH CREATE\u00e9": true,
   "\n": false,
@@ -3979,7 +4046,7 @@
   "  INSERT CREATE\u00e9'CREATE'{create: 1}": true,
   "  \\u0043REATE TERMINATE  /* CREATE */'CREATE'  'CREATE'": true,
   " \u00e9CREATE  (n) \\  SET\\u0043REATE  WHERE \\\\u": true,
-  " /* CREATE */ SHOW INSERTn.x = 1 \n": false,
+  " /* CREATE */ SHOW INSERTn.x = 1 \n": true,
   "  as(n:Label)  // x\u2029CREATE\\\\u  ": true,
   "\u212aeepUNION": true,
   "\u212aeepas{create: 1}USE SET": true,
@@ -4004,7 +4071,7 @@
   " {a:1, set: 2} DETACH  CREATEOPTIONAL \\u0043REATE": true,
   "CREATE  n.x = 1[1,2]\\  TERMINATE": true,
   "CALLas CREATE\u00e9  // DELETE\nmatchSET  :Create 'it\\'s' n.set": true,
-  "SHOW  AS": false,
+  "SHOW  AS": true,
   " UNION": true,
   " COPY create \t(n) MERGE \\\\u\\  \u212aeep UNION": true,
   "{a:1, set: 2}FOREACHn.x = 1": true,
@@ -4340,15 +4407,15 @@
    "works"
   ],
   "Zo\u00eb \u00c5ngstr\u00f6m visited S\u00e3o Paulo. \u00c9mile Zola wrote books.": [
+   "angstrom",
    "books",
+   "emile",
    "paulo",
-   "s\u00e3o",
+   "sao",
    "visited",
    "wrote",
-   "zola",
-   "zo\u00eb",
-   "\u00e5ngstr\u00f6m",
-   "\u00e9mile"
+   "zoe",
+   "zola"
   ],
   "no capitals here at all": [
    "all",
@@ -4406,10 +4473,10 @@
    "storm"
   ],
   "\u0141ukasz Nowak joined \u00d8rsted in \u00c5rhus. \u0418\u0432\u0430\u043d \u041f\u0435\u0442\u0440\u043e\u0432 met \u03a3\u03c9\u03ba\u03c1\u03ac\u03c4\u03b7\u03c2.": [
+   "arhus",
    "joined",
    "met",
    "nowak",
-   "\u00e5rhus",
    "\u00f8rsted",
    "\u0142ukasz",
    "\u03c3\u03c9\u03ba\u03c1\u03ac\u03c4\u03b7\u03c3",
@@ -4436,21 +4503,21 @@
    "smith"
   ],
   "Zoe\u0308 met Jose\u0301 Garci\u0301a at Cafe\u0301 Socie\u0301te\u0301 in Sa\u0303o Paulo. E\u0301mile Zola met Bo\u0302b Lee. Q\u1acfing Fox.": [
-   "b\u00f4b",
-   "caf\u00e9",
+   "bob",
+   "cafe",
+   "emile",
    "fox",
-   "garc\u00eda",
+   "garcia",
    "ing",
-   "jos\u00e9",
+   "jose",
    "lee",
    "met",
    "paulo",
    "q",
-   "soci\u00e9t\u00e9",
-   "s\u00e3o",
-   "zola",
-   "zo\u00eb",
-   "\u00e9mile"
+   "sao",
+   "societe",
+   "zoe",
+   "zola"
   ],
   "Attendees:\r\nAnn Smith\r\nBob  Lee\fCarol\tKing": [
    "ann",
@@ -4491,7 +4558,7 @@
    "\u13f0"
   ],
   "\u0130stanbul \u0131": [
-   "i\u0307stanbul",
+   "istanbul",
    "\u0131"
   ],
   "\ufb03 \ufb01 \ufb00": [
@@ -4500,19 +4567,24 @@
    "fi"
   ],
   "Caf\u00e9 Cafe\u0301": [
-   "caf\u00e9"
+   "cafe"
   ],
   "\u4e16\u754c \u6771\u4eac\u30bf\u30ef\u30fc": [
+   "\u30bf\u30ef",
+   "\u30ef\u30fc",
    "\u4e16\u754c",
-   "\u6771\u4eac\u30bf\u30ef\u30fc"
+   "\u4eac\u30bf",
+   "\u6771\u4eac"
   ],
   "\u0930\u0940\u092e\u093e \u0915\u0939\u093e\u0901 \u0930\u0939\u0924\u0940 \u0939\u0948? \u0e01\u0e34\u0e19_\u0e01\u0e31\u0e19 \u2764\ufe0f": [
    "\u0915\u0939\u093e\u0901",
    "\u0930\u0939\u0924\u0940",
    "\u0930\u0940\u092e\u093e",
    "\u0939\u0948",
-   "\u0e01\u0e31\u0e19",
-   "\u0e01\u0e34\u0e19"
+   "\u0e01\u0e31",
+   "\u0e01\u0e34",
+   "\u0e31\u0e19",
+   "\u0e34\u0e19"
   ],
   "\uff26\uff55\uff4c\uff4c": [
    "\uff46\uff55\uff4c\uff4c"
@@ -4531,12 +4603,12 @@
    "z"
   ],
   "K Kelvin\u212a \u00c5\u212b": [
+   "aa",
    "k",
-   "kelvink",
-   "\u00e5\u00e5"
+   "kelvink"
   ],
   "\u0149 \u01f0 \u0390": [
-   "\u01f0",
+   "j",
    "\u02bcn",
    "\u0390"
   ],
@@ -4649,21 +4721,21 @@
   ],
   [
    [
-    "caf\u00e9"
+    "cafe"
    ],
    "acme labs inc",
    0
   ],
   [
    [
-    "caf\u00e9"
+    "cafe"
    ],
    "\u6771\u4eac\u30bf\u30ef\u30fc",
    0
   ],
   [
    [
-    "caf\u00e9"
+    "cafe"
    ],
    "n",
    0
@@ -4841,45 +4913,45 @@
   "acme": [
    [
     "t:acme-labs",
-    1.524805930175
+    1.554523478758
    ],
    [
     "t:acme",
-    1.022016445894
+    1.036869587957
    ]
   ],
   "acme labs": [
    [
     "t:acme-labs",
-    3.42832966102
+    3.502508540923
    ],
    [
     "t:acme",
-    1.022016445894
+    1.036869587957
    ]
   ],
   "\u6771\u4eac": [
    [
     "t:tokyo",
-    0.761462859615
+    1.803715799763
    ]
   ],
   "caf\u00e9": [
    [
     "t:cafe",
-    2.389875225
+    2.787386612
    ]
   ],
   "n": [
    [
     "t:n",
-    1.240167420918
+    1.274747876155
    ]
   ],
   "STRASSE berlin": [
    [
     "t:strasse",
-    3.499824786
+    3.55821415
    ]
   ],
   "a": [],
@@ -7001,7 +7073,7 @@
       "id": null,
       "from_entity": "thing:\u0438\u0432\u0430\u043d-\u043f\u0435\u0442\u0440\u043e\u0432",
       "type": "RELATED_TO",
-      "to_entity": "thing:\u03c3\u03c9\u03ba\u03c1\u03ac\u03c4\u03b7\u03c2",
+      "to_entity": "thing:\u03c3\u03c9\u03ba\u03c1\u03ac\u03c4\u03b7\u03c3",
       "properties": {},
       "event_time": null,
       "evidence": []
@@ -9816,7 +9888,7 @@
    [
     "\u216b Legion",
     "XII Legion",
-    true
+    false
    ],
    [
     "Route \u0663",
@@ -9842,6 +9914,31 @@
     "John Smith Sr",
     "John Smith IV",
     true
+   ],
+   [
+    "Henry VII",
+    "Henry VIII",
+    true
+   ],
+   [
+    "Louis XV",
+    "Louis XVI",
+    true
+   ],
+   [
+    "Pope Pius XI",
+    "Pope Pius XII",
+    true
+   ],
+   [
+    "Henry V",
+    "Henry VI",
+    true
+   ],
+   [
+    "Henry VIII",
+    "henry viii",
+    false
    ],
    [
     "C",
@@ -9978,7 +10075,7 @@
    [
     "\u216b Legion",
     "XII Legion",
-    true
+    false
    ],
    [
     "Route \u0663",
@@ -10004,6 +10101,31 @@
     "John Smith Sr",
     "John Smith IV",
     true
+   ],
+   [
+    "Henry VII",
+    "Henry VIII",
+    true
+   ],
+   [
+    "Louis XV",
+    "Louis XVI",
+    true
+   ],
+   [
+    "Pope Pius XI",
+    "Pope Pius XII",
+    true
+   ],
+   [
+    "Henry V",
+    "Henry VI",
+    true
+   ],
+   [
+    "Henry VIII",
+    "henry viii",
+    false
    ],
    [
     "C",
@@ -13463,7 +13585,7 @@
      "verdict": "not_answerable",
      "terms": [
       {
-       "term": "\u00e9cole",
+       "term": "ecole",
        "status": "missing",
        "matches": [],
        "certified": false
@@ -13482,7 +13604,7 @@
       }
      ],
      "missing": [
-      "\u00e9cole",
+      "ecole",
       "strasse",
       "\u5317\u4eac"
      ],

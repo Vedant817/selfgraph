@@ -12,7 +12,7 @@ jobs:
     if: ${{ !github.event.issue.pull_request && startsWith(github.event.comment.body, '/approved') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const LABEL = 'approved-for-pr';
@@ -48,4 +48,4 @@ jobs:
             }
             await github.rest.issues.addLabels({ owner: context.repo.owner, repo: context.repo.repo, issue_number, labels: [LABEL] });
             await react('+1');
-            await reply(`Approved by @${commenter}. @${author} or an assignee of this issue can now open a PR that links it with \`Closes #${issue_number}\` (max 10 open PRs at a time). Anyone else can comment \`/take\` on this issue to be assigned.`);
+            await reply(`Approved by @${commenter}. @${author} or an assignee of this issue can now open a PR that links it with \`Closes #${issue_number}\` (max 10 open PRs at a time). To work on it as someone else, ask here and a maintainer will \`/assign\` you.`);

@@ -1,13 +1,61 @@
-import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 
-import { type GraphStore, HydraDBStore, SelfGraph, StoreError } from "../src/index.js";
+import { type GraphStore, HydraDBStore, SelfGraph, StoreError, TransientError } from "../src/index.js";
+import { pyStr } from "../src/internal/py.js";
 import { independentReads, preferencesAbout } from "../src/ops.js";
-import type { GraphPrimitives } from "../src/protocols.js";
-import { ANN_AT_ACME, forEachStore, SINGLE_EMPLOYER, type StoreSpec, uniqueNs, worksAt } from "./helpers.js";
+import type { GraphPrimitives, Props } from "../src/protocols.js";
+import { surrogateKey } from "../src/stores/hydradb.js";
+import {
+  ANN_AT_ACME,
+  forEachStore,
+  HYDRADB_TOKEN,
+  HYDRADB_URI,
+  SINGLE_EMPLOYER,
+  type StoreSpec,
+  uniqueNs,
+  worksAt,
+} from "./helpers.js";
 
 const props = (ns: string, id: string) => ({ id, ns, name: id });
 
 function suite(spec: StoreSpec) {
+  it.runIf(spec.name === "hydradb")("counts only the requested namespace in one edge read per drop", async () => {
+    const store = spec.make() as HydraDBStore;
+    const graph = new SelfGraph(store, { namespace: uniqueNs("drop_grouped") });
+    const other = new SelfGraph(store, { namespace: uniqueNs("drop_other") });
+    try {
+      for (const g of [graph, other]) {
+        const { relations } = await g.insert.facts(ANN_AT_ACME);
+        await g.relations.update(relations[0]!.id, { set_properties: { role: "editor" } });
+        const pref = await g.preferences.create("person:ann", "employer", "company:acme");
+        await g.preferences.update(pref.id, { strength: 0.5 });
+      }
+      const queue = store as unknown as { exec: (query: string, params?: Record<string, unknown>) => Promise<unknown> };
+      const execute = queue.exec.bind(store);
+      const statements: string[] = [];
+      queue.exec = (query, params) => {
+        if (query.includes("count(*)") && query.includes("MATCH")) {
+          statements.push(query);
+          expect(query).toContain(".ns = $ns");
+          expect(params?.ns).toBe(graph.namespace);
+        }
+        return execute(query, params);
+      };
+      const counts = { relations: 1, relation_history: 1, preferences: 1, preference_history: 1 };
+      const preview = await graph.dropNamespace({ dry_run: true, confirm: graph.namespace });
+      expect(preview).toMatchObject(counts);
+      expect(await graph.dropNamespace()).toEqual({ ...preview, dry_run: false });
+      expect((await graph.dropNamespace({ dry_run: true, confirm: graph.namespace })).nodes).toBe(0);
+      expect(statements.filter((q) => q.includes("RELATES"))).toHaveLength(3);
+      queue.exec = execute;
+      expect(await other.dropNamespace()).toMatchObject(counts);
+    } finally {
+      await store.close();
+    }
+  });
   it.runIf(spec.name === "hydradb")("deletes every version of a batch of edges from each source", async () => {
     const store = spec.make() as HydraDBStore;
     const ns = uniqueNs("batched_delete");
@@ -42,6 +90,60 @@ function suite(spec: StoreSpec) {
       expect(await store.listEdgeVersions(ns, "relation:kept")).toHaveLength(1);
     } finally {
       for (const node of nodes) await store.deleteNode(ns, "Entity", node);
+      await store.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("counts per namespace reading one row per namespace, not per node", async () => {
+    const store = spec.make() as HydraDBStore;
+    const [first, second] = [uniqueNs("count"), uniqueNs("count_other")];
+    const nodes: Record<string, string[]> = { [first]: ["x:a", "x:b", "x:c"], [second]: ["x:a", "x:b"] };
+    const edges: Record<string, Array<[string, string, string, boolean]>> = {
+      [first]: [
+        ["r1", "x:a", "x:b", true],
+        ["r2", "x:a", "x:c", false],
+      ],
+      [second]: [["r1", "x:a", "x:b", true]],
+    };
+    const raw = store as unknown as { _run: (...args: unknown[]) => Promise<{ rows: unknown[] }> };
+    const runQuery = raw._run;
+    const rowsRead: number[] = [];
+    try {
+      await store.initialize();
+      for (const [ns, names] of Object.entries(nodes)) {
+        for (const node of names) await store.upsertNode(ns, "Source", node, props(ns, node));
+        await store.upsertNode(ns, "Profile", "p:one", props(ns, "p:one"));
+      }
+      for (const [ns, rows] of Object.entries(edges)) {
+        for (const [id, source, target, current] of rows) {
+          const edge = { id, ns, revision: 1, is_current: current };
+          expect(await store.createEdge(ns, "LINK", "Source", source, "Source", target, edge)).toBe(true);
+        }
+      }
+      const linked = { id: "r3", ns: first, revision: 1, is_current: true };
+      expect(await store.createEdge(first, "LINK", "Profile", "p:one", "Source", "x:a", linked)).toBe(true);
+
+      raw._run = async function (...args) {
+        const res = await runQuery.apply(this, args);
+        rowsRead.push(res.rows.length);
+        return res;
+      };
+      const sources = await store.countNodesByNs("Source");
+      const every = await store.countEdgesByNs("Source", "Source");
+      raw._run = runQuery;
+      expect([sources.get(first), sources.get(second)]).toEqual([3, 2]);
+      expect([every.get(first), every.get(second)]).toEqual([2, 1]);
+      expect(rowsRead).toEqual([sources.size, every.size]);
+      const current = await store.countEdgesByNs("Source", "Source", { current_only: true });
+      expect([current.get(first), current.get(second)]).toEqual([1, 1]);
+      expect((await store.countNodesByNs("Profile")).get(first)).toBe(1);
+      expect((await store.countEdgesByNs("Profile", "Source")).get(first)).toBe(1);
+    } finally {
+      raw._run = runQuery;
+      for (const [ns, names] of Object.entries(nodes)) {
+        for (const node of names) await store.deleteNode(ns, "Source", node);
+        await store.deleteNode(ns, "Profile", "p:one");
+      }
       await store.close();
     }
   });
@@ -349,9 +451,303 @@ function suite(spec: StoreSpec) {
       await graph.close();
     }
   });
+  it.runIf(spec.name === "hydradb")("keeps the lease for a write longer than the lease until it ends", async () => {
+    const [first, second] = [spec.make() as HydraDBStore, spec.make() as HydraDBStore];
+    for (const store of [first, second]) (store as unknown as { leaseMs: number }).leaseMs = 300;
+    try {
+      let held!: () => void;
+      const holding = new Promise<void>((r) => {
+        held = r;
+      });
+      let ended = 0;
+      const holder = first.transaction(async () => {
+        held();
+        await new Promise((r) => setTimeout(r, 1000));
+        ended = performance.now();
+      });
+      await holding;
+      let taken = 0;
+      await second.transaction(async () => {
+        taken = performance.now();
+      });
+      await holder;
+      expect(taken).toBeGreaterThan(ended);
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("refuses the remaining writes of a write that lost its lease", async () => {
+    const [store, thief] = [spec.make() as HydraDBStore, spec.make() as HydraDBStore];
+    (store as unknown as { leaseMs: number }).leaseMs = 300;
+    const lease = thief as unknown as {
+      lease(): Promise<{ fence: number }>;
+      setLease(fence: number, holder: string): Promise<boolean>;
+      passLease(token: string, holder: string): Promise<boolean>;
+    };
+    const ns = uniqueNs("lease");
+    try {
+      const write = store.transaction(async (tx) => {
+        await lease.setLease((await lease.lease()).fence + 1, "thief");
+        await new Promise((r) => setTimeout(r, 300));
+        await tx.upsertNode(ns, "Source", "x:late", props(ns, "x:late"));
+      });
+      await expect(write).rejects.toBeInstanceOf(TransientError);
+      await expect(write).rejects.toMatchObject({ code: "write_conflict" });
+      await lease.passLease("thief", "");
+      expect(await store.getNode(ns, "Source", "x:late")).toBeNull();
+    } finally {
+      await store.close();
+      await thief.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("refuses the writes of a write stalled past its lease", async () => {
+    const store = spec.make() as HydraDBStore;
+    (store as unknown as { leaseMs: number }).leaseMs = 300;
+    const ns = uniqueNs("lease");
+    const index = pathToFileURL(join(import.meta.dirname, "../dist/index.js")).href;
+    const takeOver = `const { HydraDBStore } = await import(${JSON.stringify(index)});
+const other = new HydraDBStore(process.env.SG_HYDRADB_URI, { auth: ["neo4j", process.env.SG_HYDRADB_TOKEN] });
+other.leaseMs = 300;
+await other.transaction((tx) => tx.upsertNode(${JSON.stringify(ns)}, "Source", "x:other", ${JSON.stringify(props(ns, "x:other"))}));
+await other.close();`;
+    try {
+      const write = store.transaction(async (tx) => {
+        const stall = spawnSync(process.execPath, ["--input-type=module", "-e", takeOver], {
+          encoding: "utf8",
+          env: { ...process.env, SG_HYDRADB_URI: HYDRADB_URI, SG_HYDRADB_TOKEN: HYDRADB_TOKEN },
+        });
+        expect(stall.stderr).toBe("");
+        await tx.upsertNode(ns, "Source", "x:late", props(ns, "x:late"));
+      });
+      await expect(write).rejects.toMatchObject({ code: "write_conflict" });
+      expect(await store.getNode(ns, "Source", "x:other")).not.toBeNull();
+      expect(await store.getNode(ns, "Source", "x:late")).toBeNull();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("handles empty list filters against HydraDB without query_failed", async () => {
+    const ns = uniqueNs("empty");
+    const g = new SelfGraph(spec.make(), { namespace: ns });
+    try {
+      await g.initialize();
+      await g.entities.create("Ann", "Person");
+      const rel = await g.relations.create("person:ann", "LINKS", "person:ann");
+      const store = g.store as HydraDBStore;
+      expect(await store.matchNodes(ns, "Entity", { any_of: { id: [] } })).toEqual([]);
+      expect(await store.matchNodes(ns, "Entity", { any_of: { type: [] } })).toEqual([]);
+      expect(await store.matchNodes(ns, "Entity", { any_of: { id: ["person:ann"], type: [] } })).toEqual([]);
+      expect(await store.matchEdges(ns, { from_label: "Entity", from_in: [] })).toEqual([]);
+      expect(await store.matchEdges(ns, { from_label: "Entity", to_in: [] })).toEqual([]);
+      expect(await store.matchEdges(ns, { from_label: "Entity", from_id: "person:ann", to_in: [] })).toEqual([]);
+      expect(await store.deleteEdgesFrom(ns, [], ["person:ann"])).toBe(0);
+      expect(await store.deleteEdgesFrom(ns, ["r:1"], [])).toBe(0);
+      expect((await g.entities.get("person:ann"))?.id).toBe("person:ann");
+      expect((await g.relations.get(rel.id))?.id).toBe(rel.id);
+    } finally {
+      await g.close();
+    }
+  });
+
+  it.runIf(spec.name === "hydradb")("scopes the unset probe and handles over 1024 relations", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns = uniqueNs("unset_batch");
+    const removes: number[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: { rows?: unknown[] }) => Promise<{ rows: unknown[] }>;
+    };
+    const real = driver.exec.bind(store);
+    driver.exec = async (query, params) => {
+      if (query.includes(" REMOVE ")) removes.push(params!.rows!.length);
+      return real(query, params);
+    };
+    try {
+      await store.initialize();
+      await store.upsertNode(ns, "Source", "x:a", props(ns, "x:a"));
+      await store.upsertNode(ns, "Source", "x:b", props(ns, "x:b"));
+      await store.createEdge(ns, "LINK", "Source", "x:a", "Source", "x:b", {
+        id: "r:dated",
+        ns,
+        revision: 1,
+        is_current: true,
+        event_time: "2024-01-01T00:00:00+00:00",
+      });
+      await store.createEdges(ns, "Source", "Source", [
+        ["LINK", "x:a", "x:b", { id: "r:plain", ns, revision: 1, is_current: true, event_time: null }],
+      ]);
+      const scoped = removes.length;
+      removes.length = 0;
+      await store.createEdges(
+        ns,
+        "Source",
+        "Source",
+        Array.from({ length: 1050 }, (_, i): [string, string, string, Props] => [
+          "LINK",
+          "x:a",
+          "x:b",
+          { id: `r:${i}`, ns, revision: 1, is_current: true, event_time: "2024-01-01T00:00:00+00:00" },
+        ]),
+      );
+      removes.length = 0;
+      await store.createEdges(
+        ns,
+        "Source",
+        "Source",
+        Array.from({ length: 1050 }, (_, i): [string, string, string, Props] => [
+          "LINK",
+          "x:a",
+          "x:b",
+          { id: `r:${i}`, ns, revision: 1, is_current: true, event_time: null },
+        ]),
+      );
+      const first = (await store.getCurrentEdge(ns, "r:0"))!.props as Props;
+      const last = (await store.getCurrentEdge(ns, "r:1049"))!.props as Props;
+      const dated = (await store.getCurrentEdge(ns, "r:dated"))!.props as Props;
+      expect(scoped).toBe(0);
+      expect(removes).toEqual([1000, 50]);
+      expect(first.event_time).toBeNull();
+      expect(last.event_time).toBeNull();
+      expect(dated.event_time).toBe("2024-01-01T00:00:00+00:00");
+
+      removes.length = 0;
+      await store.createEdges(ns, "Source", "Source", [
+        ["LINK", "x:a", "x:b", { id: "r:dated", ns, revision: 2, is_current: true, event_time: null }],
+      ]);
+      expect(removes).toEqual([]);
+      const revs = (await store.listEdgeVersions(ns, "r:dated")).map((r) => r.props as Props);
+      expect(revs.sort((a, b) => (a.revision as number) - (b.revision as number)).map((r) => r.event_time)).toEqual([
+        "2024-01-01T00:00:00+00:00",
+        null,
+      ]);
+
+      removes.length = 0;
+      await store.createEdges(ns, "Source", "Source", [
+        ["LINK", "x:a", "x:b", { id: "r:dated", ns, revision: 1, is_current: true, event_time: null }],
+      ]);
+      expect(removes).toEqual([1]);
+      const rev1 = (await store.listEdgeVersions(ns, "r:dated"))
+        .map((r) => r.props as Props)
+        .find((r) => r.revision === 1)!;
+      expect(rev1.event_time).toBeNull();
+    } finally {
+      await store.close();
+    }
+  });
+  it.runIf(spec.name === "hydradb")("drops a namespace holding a thousand parallel edge versions", async () => {
+    const store = spec.make() as HydraDBStore;
+    const g = new SelfGraph(store, { namespace: uniqueNs("drop1005") });
+    const rest = new SelfGraph(store, { namespace: uniqueNs("drop1005_other") });
+    const entities = [
+      { name: "A", type: "T", id: "t:a" },
+      { name: "B", type: "T", id: "t:b" },
+    ];
+    try {
+      await g.insert.facts({ entities });
+      await rest.insert.facts({
+        entities,
+        relations: [{ id: "relation:o", from_entity: "t:a", type: "KNOWS", to_entity: "t:b" }],
+      });
+      await store.createEdges(
+        g.namespace,
+        "Entity",
+        "Entity",
+        Array.from({ length: 1005 }, (_, i): [string, string, string, Props] => [
+          "KNOWS",
+          "t:a",
+          "t:b",
+          { id: "relation:p", ns: g.namespace, revision: i + 1, is_current: i + 1 === 1005 },
+        ]),
+      );
+      const listed = new Map((await g.namespaces()).map((info) => [info.namespace, info]));
+      expect(listed.get(g.namespace)).toMatchObject({ entities: 2, relations: 1 });
+      expect((await store.countEdgesByNs("Entity", "Entity")).get(g.namespace)).toBe(1005);
+      expect((await store.countEdgesByNs("Entity", "Entity", { current_only: true })).get(g.namespace)).toBe(1);
+      const preview = await g.dropNamespace({ dry_run: true, confirm: g.namespace });
+      expect(preview).toMatchObject({ entities: 2, relations: 1, relation_history: 1004 });
+      expect(await g.dropNamespace()).toMatchObject({ relations: 1, relation_history: 1004 });
+      expect(await g.dropNamespace({ dry_run: true, confirm: g.namespace })).toMatchObject({
+        nodes: 0,
+        entities: 0,
+        relations: 0,
+        relation_history: 0,
+      });
+      expect(await rest.dropNamespace({ dry_run: true, confirm: rest.namespace })).toMatchObject({
+        entities: 2,
+        relations: 1,
+        relation_history: 0,
+      });
+    } finally {
+      for (const graph of [g, rest]) {
+        await graph.dropNamespace().catch(() => undefined);
+      }
+      await store.close();
+    }
+  });
 }
 
 await forEachStore("HydraDB write queue", suite);
+
+describe("namespace edge counts", () => {
+  it("use filter predicates and labelled endpoints, never edge property equality", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const results = [
+      {
+        rows: [
+          { ns: "work", c: 5 },
+          { ns: null, c: 9 },
+        ],
+      },
+      { rows: [{ ns: "work", c: 2 }] },
+      {
+        rows: [
+          { fl: "Entity", tl: "Entity", active: true, n: 1 },
+          { fl: "Entity", tl: "Entity", active: null, n: 4 },
+        ],
+      },
+    ];
+    const calls: { query: string; params?: Record<string, unknown> }[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+    };
+    let next = 0;
+    driver.exec = async (query, params) => {
+      calls.push({ query, params });
+      return results[next++]!;
+    };
+    try {
+      const every = await store.countEdgesByNs("Entity", "Entity");
+      const current = await store.countEdgesByNs("Entity", "Entity", { current_only: true });
+      const versions = await store.countEdgeVersionsInNs("work");
+      expect(every.get("work")).toBe(5);
+      expect(every.size).toBe(1);
+      expect(current.get("work")).toBe(2);
+      expect(versions).toEqual([
+        ["Entity", "Entity", true, 1],
+        ["Entity", "Entity", false, 4],
+      ]);
+    } finally {
+      await store.close();
+    }
+    const relPropEquality = /\br\.`?[A-Za-z_][A-Za-z0-9_]*`?\s*=/;
+    for (const { query } of calls) expect(query).not.toMatch(relPropEquality);
+    const [every, current, versions] = calls.map((call) => call.query);
+    expect(every).toContain("MATCH (:Entity)-[r:RELATES]->(:Entity)");
+    expect(every).toContain("NOT r.`fl` <> $from_label");
+    expect(every).toContain("NOT r.`tl` <> $to_label");
+    expect(every).not.toContain("is_current");
+    expect(calls[0]!.params).toEqual({ from_label: "Entity", to_label: "Entity" });
+    expect(current).toContain("NOT r.`is_current` <> $current");
+    expect(calls[1]!.params?.current).toBe(true);
+    expect(versions).toContain("MATCH (a)-[r:RELATES]->()");
+    expect(versions).toContain("a.ns = $ns");
+    expect(versions).toContain("NOT r.`ns` <> $ns");
+    expect(calls[2]!.params).toEqual({ ns: "work" });
+  });
+});
 
 it("filters version reads after selecting sources", async () => {
   const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
@@ -483,7 +879,11 @@ describe("parallel reads", () => {
 describe("HydraDB write queue failure", () => {
   it("rejects the transaction without an unhandled rejection when a queued write fails", async () => {
     const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
-    const queue = store as unknown as { exec: (query: string, params?: unknown) => Promise<unknown> };
+    const queue = store as unknown as {
+      exec: (query: string, params?: unknown) => Promise<unknown>;
+      holdWriters: (fn: () => Promise<unknown>) => Promise<unknown>;
+    };
+    queue.holdWriters = (fn) => fn();
     queue.exec = (query) =>
       query.includes("SET n:Source") ? Promise.reject(new StoreError("write failed")) : Promise.resolve({ rows: [] });
     const unhandled: unknown[] = [];
@@ -499,5 +899,139 @@ describe("HydraDB write queue failure", () => {
       process.off("unhandledRejection", record);
       await store.close();
     }
+  });
+});
+describe("empty list filters", () => {
+  it("returns without running a query when a list filter is empty", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const queries: string[] = [];
+    const queue = store as unknown as { exec: (query: string, params?: unknown) => Promise<unknown> };
+    queue.exec = (query) => {
+      queries.push(query);
+      return Promise.resolve({ rows: [] });
+    };
+    try {
+      expect(await store.matchNodes("ns", "Entity", { any_of: { id: [] } })).toEqual([]);
+      expect(await store.matchNodes("ns", "Entity", { any_of: { type: [] } })).toEqual([]);
+      expect(await store.matchNodes("ns", "Entity", { any_of: { id: ["x:a"], type: [] } })).toEqual([]);
+      expect(await store.matchEdges("ns", { from_label: "Entity", from_in: [] })).toEqual([]);
+      expect(await store.matchEdges("ns", { from_label: "Entity", to_in: [] })).toEqual([]);
+      expect(await store.matchEdges("ns", { from_label: "Entity", from_id: "x:a", to_in: [] })).toEqual([]);
+      expect(await store.deleteEdgesFrom("ns", [], ["x:a"])).toBe(0);
+      expect(await store.deleteEdgesFrom("ns", ["r:1"], [])).toBe(0);
+    } finally {
+      await store.close();
+    }
+    expect(queries).toEqual([]);
+  });
+});
+describe("createEdges unset batching", () => {
+  it("scopes and batches the unset probes and removes", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const calls: [string, Record<string, unknown>][] = [];
+    const exec = vi
+      .spyOn(store as unknown as { exec: (q: string, p?: unknown) => Promise<unknown> }, "exec")
+      .mockImplementation((q, p) => {
+        calls.push([q, (p ?? {}) as Record<string, unknown>]);
+        return Promise.resolve(
+          q.includes("IS NOT NULL")
+            ? {
+                rows: [
+                  ...Array.from({ length: 1050 }, (_, i) => ({
+                    fa: "x:a",
+                    etype: "LINKS",
+                    tb: "x:b",
+                    sid: `relation:${i}`,
+                    revision: 1,
+                  })),
+                  { fa: "x:c", etype: "LINKS", tb: "x:d", sid: null, revision: null },
+                ],
+              }
+            : { rows: [] },
+        );
+      });
+    const rows: [string, string, string, Props][] = Array.from({ length: 1050 }, (_, i) => [
+      "LINKS",
+      "x:a",
+      "x:b",
+      { id: `relation:${i}`, ns: "edges", revision: 1, event_time: null },
+    ]);
+    rows.push(["LINKS", "x:c", "x:d", { ns: "edges", event_time: null }]);
+    try {
+      await store.createEdges("edges", "Entity", "Entity", rows);
+    } finally {
+      await store.close();
+    }
+    const probes = calls.filter(([q]) => q.includes("IS NOT NULL"));
+    const scoped = probes.filter(([q]) => q.includes("r.sid IN $sids"));
+    expect(scoped.map(([, p]) => (p.sids as unknown[]).length)).toEqual([1000, 50]);
+    for (const [q, p] of scoped) {
+      expect(q).toContain("NOT (NOT r.sid IN $sids)");
+      expect(q).toContain("NOT (NOT r.revision IN $revs)");
+      expect(p.ns).toBe("edges");
+      expect(p.revs).toEqual([1]);
+      expect("ids" in p).toBe(false);
+    }
+    const unscoped = probes.filter(([q]) => !q.includes("r.sid IN $sids"));
+    expect(unscoped).toHaveLength(1);
+    expect((unscoped[0]![1].sources as unknown[]).length).toBe(1);
+    expect(unscoped[0]![1].ns).toBe("edges");
+    expect("sids" in unscoped[0]![1]).toBe(false);
+    expect("revs" in unscoped[0]![1]).toBe(false);
+    const removes = calls.filter(([q]) => q.includes(" REMOVE "));
+    expect(removes.map(([, p]) => (p.rows as unknown[]).length)).toEqual([1000, 50, 1]);
+    exec.mockRestore();
+  });
+
+  it("removes unset keys only for the edges that exist", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const stored: Props[] = [];
+    const probes: [string, Record<string, unknown>][] = [];
+    const removes: Props[][] = [];
+    const exec = vi
+      .spyOn(store as unknown as { exec: (q: string, p?: unknown) => Promise<unknown> }, "exec")
+      .mockImplementation((q, p) => {
+        if (q.includes("IS NOT NULL")) {
+          probes.push([q, (p ?? {}) as Record<string, unknown>]);
+          return Promise.resolve({ rows: [...stored] });
+        }
+        if (q.includes(" REMOVE ")) removes.push((p as { rows: Props[] }).rows);
+        return Promise.resolve({ rows: [] });
+      });
+    const rel = (id: string, revision: number): [string, string, string, Props] => [
+      "LINKS",
+      "x:a",
+      "x:b",
+      { id, ns: "edges", revision, event_time: null },
+    ];
+    try {
+      await store.createEdges("edges", "Entity", "Entity", [rel("rel:1", 2)]);
+      const [query, params] = probes.at(-1)!;
+      expect(query).toContain("NOT (NOT r.sid IN $sids)");
+      expect(query).toContain("NOT (NOT r.revision IN $revs)");
+      expect(params.ns).toBe("edges");
+      expect(params.sids).toEqual(["rel:1"]);
+      expect(params.revs).toEqual([2]);
+      expect(removes).toEqual([]);
+
+      stored.push({ fa: "x:a", etype: "LINKS", tb: "x:b", sid: "rel:1", revision: 1 });
+      await store.createEdges("edges", "Entity", "Entity", [rel("rel:1", 2), rel("rel:2", 1)]);
+      expect(removes).toEqual([]);
+
+      stored.push({ fa: "x:a", etype: "LINKS", tb: "x:b", sid: "rel:2", revision: 1 });
+      await store.createEdges("edges", "Entity", "Entity", [rel("rel:1", 2), rel("rel:2", 1), rel("rel:3", 1)]);
+      expect(removes).toEqual([
+        [
+          {
+            f: surrogateKey("edges", "x:a"),
+            t: surrogateKey("edges", "x:b"),
+            id: surrogateKey("edges", `x:a|LINKS|x:b|rel:2|${pyStr(1)}`),
+          },
+        ],
+      ]);
+    } finally {
+      await store.close();
+    }
+    exec.mockRestore();
   });
 });

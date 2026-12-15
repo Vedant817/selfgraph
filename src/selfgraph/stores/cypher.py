@@ -7,10 +7,24 @@ from contextlib import asynccontextmanager, suppress
 from functools import partial
 from typing import Any
 
-from .._serde import LABELS
-from ..errors import SelfGraphError, StoreError, TransientError
-from ..models import CypherResult
-from ._cypher import CypherPrimitives, bolt_driver, bolt_error, query_error, records_to_result, syntax_detail
+from neo4j import Query
+
+from .._cypher_guard import cypher_timeout_error, timeout_ms
+from .._serde import L_EDGE_KEY, LABELS
+from ..errors import SelfGraphError, StoreError, TransientError, mask_uri
+from ..ids import content_hash
+from ..models import CypherResult, JsonValue
+from ._cypher import (
+    READ_TIMEOUT,
+    CypherPrimitives,
+    bolt_driver,
+    bolt_error,
+    check_read_timeout,
+    query_error,
+    records_to_result,
+    syntax_detail,
+    within,
+)
 
 __all__ = ["CypherStore", "Neo4jStore"]
 
@@ -26,25 +40,47 @@ _log = logging.getLogger("selfgraph")
 _SYNTAX_MARKERS = ("syntaxerror", "parsing error")
 _HYDRADB_HINT = "; if this is a HydraDB server use store 'hydradb'"
 _CONFLICT_MARKERS = ("constraintvalidationfailed", "unique constraint violation")
+_OWN_KEY_MARKERS = ("(id, ns)", "(ns, id)")
+
+
+def _lost_schema_race(exc: BaseException) -> bool:
+    """Report whether index DDL failed only because another client created the same index first.
+
+    Neo4j's IF NOT EXISTS does not cover two clients creating the same rule at the same time.
+
+    @param exc (BaseException): the raw driver error, or a store error raised from it.
+    @return (bool): True when the rule now exists.
+    """
+    code = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists"
+    return any(getattr(e, "code", None) == code for e in (exc, exc.__cause__))
+
+
+def _own_key_conflict(lowered: str) -> bool:
+    """Report whether a lowercased uniqueness violation is on SelfGraph's own (id, ns) key in Neo4j or Memgraph words.
+
+    @param lowered (str): the lowercased error code and message.
+    @return (bool): True when the violated constraint is the (id, ns) key.
+    """
+    return any(k in lowered for k in _OWN_KEY_MARKERS) or ("`id` = " in lowered and "`ns` = " in lowered)
 
 
 def _cypher_transient(lowered: str) -> bool:
     """Report whether a lowercased Cypher error is a retryable race.
 
-    A uniqueness violation surfaces only after a managed write has already passed its
-    pre-existence check, so it is always a lost race the retry loop resolves: either the
-    retry's check reports the real conflict, or the race has cleared. A syntax error is
-    never retried, even when Memgraph's message lists CONSTRAINT and UNIQUE among the keywords it expected.
+    A violation of SelfGraph's own (id, ns) key surfaces only after a managed write has already
+    passed its pre-existence check, so it is a lost race the retry loop resolves. Any other
+    constraint, such as one the user added, fails the same way on every attempt, so it is not
+    retried, and neither is a syntax error that lists CONSTRAINT and UNIQUE as expected keywords.
 
     @param lowered (str): the lowercased error code and message.
     @return (bool): True when the error is a lost race or a transient conflict.
     """
     if any(k in lowered for k in _SYNTAX_MARKERS):
         return False
-    return (
-        any(k in lowered for k in _CONFLICT_MARKERS)
-        or ("constraint" in lowered and "already exists" in lowered)
-        or any(k in lowered for k in ("transient", "serializ", "conflicting transactions", "cannot get"))
+    if any(k in lowered for k in _CONFLICT_MARKERS):
+        return _own_key_conflict(lowered)
+    return ("constraint" in lowered and "already exists" in lowered) or any(
+        k in lowered for k in ("transient", "serializ", "conflicting transactions", "cannot get")
     )
 
 
@@ -71,10 +107,12 @@ class _CypherWriter(CypherPrimitives):
     _node_page_maps = True
     _counted_node_delete = True
 
-    def __init__(self, tx, uri: str, database: str | None) -> None:
+    def __init__(self, tx, uri: str, database: str | None, read_timeout: float | None) -> None:
         self._tx = tx
         self._uri = uri
         self._database = database
+        self._read_timeout = read_timeout
+        self._keys: dict[str, set[str]] = {}
 
     async def lock_and_get_node(self, ns: str, label: str, id: str) -> dict | None:
         """Acquire a write lock and return the refreshed node properties.
@@ -106,14 +144,39 @@ class _CypherWriter(CypherPrimitives):
                 {"ns": ns, "rows": rows},
             )
 
+    async def lock_keys(self, ns: str, keys: list[str]) -> None:
+        """Hold each key until commit as an EdgeKey row under its uniqueness constraint, so a writer of one waits.
+
+        @param ns (str): namespace.
+        @param keys (list[str]): the keys to hold.
+        @return (None): nothing.
+        """
+        ids = sorted({f"lock:{content_hash(key.encode())}" for key in keys} - self._keys.get(ns, set()))
+        query = f"UNWIND $ids AS id MERGE (:{L_EDGE_KEY} {{id: id, ns: $ns}})"
+        for start in range(0, len(ids), 256):
+            await self._run(query, {"ns": ns, "ids": ids[start : start + 256]})
+        self._keys.setdefault(ns, set()).update(ids)
+
+    async def release_keys(self) -> None:
+        """Delete the rows lock_keys wrote, before the commit, so none is ever stored.
+
+        @return (None): nothing.
+        """
+        for ns, ids in self._keys.items():
+            await self._run(
+                f"MATCH (k:{L_EDGE_KEY}) WHERE k.ns = $ns AND k.id IN $ids DELETE k", {"ns": ns, "ids": sorted(ids)}
+            )
+
     async def _run(self, query: str, params: Mapping[str, Any] | None = None) -> CypherResult:
         try:
-            result = await self._tx.run(query, dict(params or {}))
-            return await records_to_result(result)
+            return await within(self._fetch(query, params), self._deadline(), mask_uri(self._uri))
         except SelfGraphError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise _translate_cypher_error(exc, self._uri, self._database) from exc
+
+    async def _fetch(self, query: str, params: Mapping[str, Any] | None) -> CypherResult:
+        return await records_to_result(await self._tx.run(query, dict(params or {})))
 
 
 class CypherStore(CypherPrimitives):
@@ -126,6 +189,8 @@ class CypherStore(CypherPrimitives):
         *,
         auth: str | tuple[str, str] | None = None,
         database: str | None = None,
+        read_only: bool = False,
+        read_timeout: float | None = READ_TIMEOUT,
         **driver_kwargs: Any,
     ) -> None:
         """Open a Bolt driver with server notifications off.
@@ -137,8 +202,12 @@ class CypherStore(CypherPrimitives):
         @param uri (str): the Bolt URI.
         @param auth (str | tuple[str, str] | None): the auth, as bolt_auth takes it.
         @param database (str | None): the database name, or None for the server default.
+        @param read_only (bool): skip schema setup and backfill in initialize, checking only that the server answers.
+        @param read_timeout (float | None): seconds a call waits for a reply past its own query timeout, 30 by
+            default; None waits for ever.
         @param driver_kwargs (Any): extra keyword arguments for the neo4j driver.
         """
+        self._read_timeout = check_read_timeout(read_timeout)
         logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
         kwargs = dict(driver_kwargs)
         kwargs.setdefault("notifications_min_severity", "OFF")
@@ -149,22 +218,61 @@ class CypherStore(CypherPrimitives):
             self._driver = bolt_driver(uri, auth, store=type(self).__name__, **kwargs)
         self._uri = uri
         self._database = database
+        self._read_only = read_only
 
     def _session(self):
         if self._database:
             return self._driver.session(database=self._database)
         return self._driver.session()
 
-    async def _run(self, query: str, params: Mapping[str, Any] | None = None) -> CypherResult:
+    async def _run(self, query: str | Query, params: Mapping[str, Any] | None = None) -> CypherResult:
+        """Run one statement in an auto-commit transaction; a Query carries its own transaction timeout.
+
+        @param query (str | Query): the statement, or a Query with a timeout.
+        @param params (Mapping[str, Any] | None): its parameters.
+        @return (CypherResult): the rows.
+        """
         self._require_open()
+        deadline = self._deadline(query.timeout if isinstance(query, Query) else None)
         try:
-            async with self._session() as session:
-                result = await session.run(query, dict(params or {}))
-                return await records_to_result(result)
+            return await within(self._fetch(query, params), deadline, mask_uri(self._uri))
         except SelfGraphError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise _translate_cypher_error(exc, self._uri, self._database) from exc
+
+    async def _fetch(self, query: str | Query, params: Mapping[str, Any] | None) -> CypherResult:
+        async with self._session() as session:
+            return await records_to_result(await session.run(query, dict(params or {})))
+
+    async def run_cypher(
+        self,
+        query: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> CypherResult:
+        """Run one raw statement in an auto-commit transaction with the Bolt transaction timeout.
+
+        @param query (str): the statement.
+        @param params (Mapping[str, JsonValue] | None): its parameters.
+        @param timeout (float | None): seconds the transaction may run, or None for the server default.
+        @param max_rows (int | None): most rows it may return, which the graph checks on the result.
+        @return (CypherResult): the rows.
+        """
+        if timeout is None:
+            return await self._run(query, params)
+        try:
+            return await self._run(Query(query, timeout=timeout_ms(timeout) / 1000), params)
+        except StoreError as exc:
+            cause = exc.__cause__
+            if (
+                "TransactionTimedOut" in str(getattr(cause, "code", "") or "")
+                or "transaction timeout" in str(cause).lower()
+            ):
+                raise cypher_timeout_error(timeout) from exc
+            raise
 
     async def _list_constraints(self) -> list[dict]:
         """List the existing constraints in the engine's own dialect, trying each SHOW form the engines accept.
@@ -208,9 +316,12 @@ class CypherStore(CypherPrimitives):
         return None
 
     async def initialize(self) -> None:
-        """Create the id and namespace uniqueness constraints on the versioned node labels unless they exist."""
+        """Create constraints, indexes, and missing edge keys; a read-only store checks only that the server answers."""
         self._require_open()
         self._memgraph = False
+        if self._read_only:
+            await self._run("RETURN 1")
+            return
         constraints_exist = await self._constraints_exist()
         if constraints_exist is None:
             return
@@ -246,10 +357,20 @@ class CypherStore(CypherPrimitives):
                         "FOR (n:Evidence) ON (n.ns, n.target_id)"
                     )
                     break
-                except TransientError:
-                    if attempt == _INIT_RETRIES - 1:
+                except StoreError as exc:
+                    if _lost_schema_race(exc):
+                        break
+                    if not isinstance(exc, TransientError) or attempt == _INIT_RETRIES - 1:
                         raise
                     await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
+        for attempt in range(_INIT_RETRIES):
+            try:
+                await self._backfill_edge_keys()
+                break
+            except TransientError:
+                if attempt == _INIT_RETRIES - 1:
+                    raise
+                await asyncio.sleep(_INIT_BASE_DELAY * 2**attempt)
 
     async def _initialize_indexes(self) -> None:
         """Create missing Memgraph lookup indexes, retrying exclusive-access conflicts.
@@ -307,20 +428,27 @@ class CypherStore(CypherPrimitives):
     @asynccontextmanager
     async def transaction(self):
         self._require_open()
+        server, deadline = mask_uri(self._uri), self._deadline()
         async with self._session() as session:
             try:
-                tx = await session.begin_transaction()
+                tx = await within(session.begin_transaction(), deadline, server)
+            except SelfGraphError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 raise _translate_cypher_error(exc, self._uri, self._database) from exc
             try:
-                yield _CypherWriter(tx, self._uri, self._database)
+                writer = _CypherWriter(tx, self._uri, self._database, deadline)
+                yield writer
+                await writer.release_keys()
             except BaseException:
                 with suppress(Exception):
-                    await tx.rollback()
+                    await within(tx.rollback(), deadline, server)
                 raise
             else:
                 try:
-                    await tx.commit()
+                    await within(tx.commit(), deadline, server)
+                except SelfGraphError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     raise _translate_cypher_error(exc, self._uri, self._database) from exc
 

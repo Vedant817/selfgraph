@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ids } from "../src/index.js";
-import { bySource, live, mask, PY, py, roundFloats, specs, ts } from "./conformance/helpers.js";
+import { bySource, live, mask, py, roundFloats, specs, ts } from "./conformance/helpers.js";
 import { dump, write } from "./conformance/ts_side.js";
 import { uniqueNs } from "./helpers.js";
 
-describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
+describe.skipIf(!specs.length)("cross-language conformance with the Python SDK", () => {
   for (const { name: store } of specs) {
     it.skipIf(!live.get(store))(
       `${store}: Python and TypeScript read, write, and agree on the same graph`,
@@ -60,7 +60,13 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
             "language:sharp-1",
             "language:plus",
             "language:c-plus-plus",
+            "language:dot-net",
+            "language:net",
+            "language:asp-net",
           ]);
+          expect(
+            (snapshot as { canonical_fact_ids: { decision_context: string } }).canonical_fact_ids.decision_context,
+          ).toContain("Decision: Pick employer");
         }
         if (store === "kuzu") {
           for (const snapshot of [pyReadsPy, tsReadsPy, tsReadsTs, pyReadsTs]) {
@@ -123,6 +129,15 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
               { namespace: "<ns>:listed:a", entities: 2, relations: 1 },
               { namespace: "<ns>:listed:b", entities: 0, relations: 0 },
             ],
+          });
+        }
+        for (const ops of [pyOps, tsOps]) {
+          const folded = (ops as { rows_folded: Record<string, string[][]> }).rows_folded;
+          expect(Object.fromEntries(Object.entries(folded).map(([name, ws]) => [name, ws.length]))).toEqual({
+            bool_int: 1,
+            nested: 1,
+            evidence_only: 0,
+            explicit_id: 0,
           });
         }
         for (const ops of [pyOps, tsOps]) {

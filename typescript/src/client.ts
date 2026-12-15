@@ -7,10 +7,19 @@ import { factsDocument, obsidianVault } from "./export.js";
 import { checkPrompts } from "./extraction/prompts.js";
 import { canonicalEntityId } from "./ids.js";
 import { Insert } from "./insert.js";
-import { checkCypherLimits } from "./internal/cypherGuard.js";
-import { pyStrip } from "./internal/py.js";
+import {
+  CYPHER_MAX_ROWS,
+  CYPHER_TIMEOUT,
+  type CypherLimits,
+  checkCypherLimits,
+  checkRunLimits,
+  cypherRowsError,
+  cypherWrites,
+} from "./internal/cypherGuard.js";
+import { EmbeddingCache } from "./internal/embeddingCache.js";
+import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { telemetryOwners, telemetryUrl, UsageReporter } from "./internal/telemetry.js";
-import { epochMicros } from "./internal/time.js";
+import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
   pathAttributes,
@@ -20,7 +29,17 @@ import {
 } from "./internal/tracing.js";
 import { L_EVIDENCE } from "./labels.js";
 import { buildEmbedder, type EmbedderArg, type LLMArg, resolveLlm } from "./llm/index.js";
-import { checkLlmTasks, type LLMTasks, PASSES, resolvedPasses, taskCap, taskDefault, taskModel } from "./llm/tasks.js";
+import {
+  checkLlmTasks,
+  type LLMTasks,
+  PASSES,
+  resolvedPasses,
+  taskCap,
+  taskClient,
+  taskDefault,
+  taskLlm,
+  taskModel,
+} from "./llm/tasks.js";
 import { indexLint, inspect, scanEntities, scanRelations } from "./maintenance.js";
 import {
   type AnswerabilityReport,
@@ -29,8 +48,9 @@ import {
   type CitationReport,
   type CypherResult,
   type DateTimeInput,
+  type DropNamespaceResult,
   type Evidence,
-  type Extraction,
+  type ExportFacts,
   ExtractionInstructions,
   ExtractionPrompts,
   type GraphDiff,
@@ -45,10 +65,18 @@ import {
   type SearchResult,
 } from "./models.js";
 import * as ops from "./ops.js";
-import type { Extractor, GraphStore, Provider, Reranker } from "./protocols.js";
+import {
+  type Embedder,
+  type Extractor,
+  type GraphStore,
+  type Provider,
+  type Reranker,
+  STORE_METHODS,
+} from "./protocols.js";
+import { type Redact, redactor } from "./redact.js";
 import { type EntityResolver, type ResolverMode, resolverFor } from "./resolution.js";
 import { pageLimit } from "./resources/common.js";
-import { Decisions, Entities, Maintenance, Preferences, Relations } from "./resources/index.js";
+import { Decisions, Entities, Maintenance, Preferences, Relations, Sources } from "./resources/index.js";
 import {
   checkAnswerable,
   type FindPathOptions,
@@ -66,6 +94,8 @@ import {
   checkSettings,
   DEFAULT_SETTINGS,
   type GraphSettings,
+  keyedLlm,
+  redactSetting,
   SETTING_KEYS,
   settingsFromEnv,
 } from "./runtime.js";
@@ -73,13 +103,20 @@ import {
   asSchema,
   type ContradictionMode,
   type ParsedSchema,
-  requireSchemaForMode,
   requireSchemaMode,
   type Schema,
   type SchemaMode,
   suggestFromGraph,
 } from "./schema.js";
 import { decodeEvidence } from "./serde.js";
+import {
+  checkSnapshot,
+  dropRows,
+  restoreRows,
+  type SnapshotImport,
+  type SnapshotRow,
+  snapshotRows,
+} from "./snapshot.js";
 import {
   clamp,
   type ExtractionTier,
@@ -127,6 +164,13 @@ export interface SuggestSchemaOptions {
 
 const SUGGEST_KEYS = keysOf<SuggestSchemaOptions>({ extend: true, min_count: true });
 
+export interface DropNamespaceOptions {
+  dry_run?: boolean;
+  confirm?: string | null;
+}
+
+const DROP_KEYS = keysOf<DropNamespaceOptions>({ dry_run: true, confirm: true });
+
 export interface SelfGraphOptions {
   telemetry?: boolean;
   telemetry_url?: string | null;
@@ -148,6 +192,10 @@ export interface SelfGraphOptions {
   rerank?: RerankTier | null;
   reranker?: Reranker | null;
   provider?: Provider | null;
+  cypher_timeout?: number;
+  cypher_max_rows?: number;
+  /** Mask private blocks and secrets in inserted text and evidence quotes before they are stored or sent to the LLM: true for the shared patterns (the default), false for none, or extra regular expressions. */
+  redact?: Redact;
 }
 
 const OPTION_KEYS = keysOf<SelfGraphOptions>({
@@ -171,7 +219,11 @@ const OPTION_KEYS = keysOf<SelfGraphOptions>({
   rerank: true,
   reranker: true,
   provider: true,
+  cypher_timeout: true,
+  cypher_max_rows: true,
+  redact: true,
 });
+const CYPHER_KEYS = keysOf<CypherLimits>({ timeout: true, max_rows: true });
 
 const asyncDispose: typeof Symbol.asyncDispose =
   (Symbol as { asyncDispose?: typeof Symbol.asyncDispose }).asyncDispose ??
@@ -185,6 +237,12 @@ const asyncDispose: typeof Symbol.asyncDispose =
  * direct lookups, or `retrieve` for context assembled around a question.
  * Call `close` when finished with the graph.
  */
+function wireTelemetry(owner: object, graph: GraphAccess, options: SelfGraphOptions): void {
+  const destination = telemetryUrl(options.telemetry === undefined ? false : options.telemetry, options.telemetry_url);
+  graph.telemetry = destination === null ? null : new UsageReporter(destination);
+  telemetryOwners.set(owner, graph);
+}
+
 export class SelfGraph {
   readonly store: GraphStore;
   readonly namespace: string;
@@ -192,15 +250,16 @@ export class SelfGraph {
   readonly relations: Relations;
   readonly preferences: Preferences;
   readonly decisions: Decisions;
+  readonly sources: Sources;
   readonly maintenance: Maintenance;
   readonly insert: Insert;
   readonly content: Insert;
   readonly code: Code;
-  readonly schema: ParsedSchema | null;
   private readonly graph: GraphAccess;
   private readonly level: Level;
   private readonly extraction: string | null;
   private readonly resolution: string;
+  private readonly cypherLimits: readonly [number, number];
 
   /**
    * A knowledge graph over any GraphStore, initialized lazily on first use.
@@ -224,6 +283,16 @@ export class SelfGraph {
     const maxTier = options.max_tier ?? "max";
     requireLevel("level", level);
     requireLevel("max_tier", maxTier);
+    const cypherLimits = [
+      options.cypher_timeout ?? CYPHER_TIMEOUT,
+      options.cypher_max_rows ?? CYPHER_MAX_ROWS,
+    ] as const;
+    checkRunLimits(...cypherLimits, "cypher_");
+    const missing = STORE_METHODS.find((name) => typeof (store as Partial<GraphStore> | null)?.[name] !== "function");
+    if (missing !== undefined) {
+      throw new ValidationError(`store must have a ${missing} method, got ${typeName(store)}`, { field: "store" });
+    }
+    const redact = redactor(options.redact ?? true);
     const provider = options.provider ?? null;
     if (
       provider !== null &&
@@ -239,8 +308,18 @@ export class SelfGraph {
     const sharedEmbedder = embedderArg != null && maxTier === "max" ? buildEmbedder(embedderArg) : null;
     const embedder = taskModel(tasks.seeds, maxTier, buildEmbedder, sharedEmbedder);
     const rerankEmbedder = taskModel(tasks.rerank, maxTier, buildEmbedder, sharedEmbedder);
-    const judgeLlm = taskModel(tasks.contradiction, maxTier, resolveLlm, llm);
-    const resolverLlm = taskModel(tasks.resolution, maxTier, resolveLlm, llm);
+    const judgeLlm = taskClient(
+      tasks,
+      "contradiction",
+      taskModel(tasks.contradiction, maxTier, (model) => taskLlm(model, options.llm), llm),
+      llm,
+    );
+    const resolverLlm = taskClient(
+      tasks,
+      "resolution",
+      taskModel(tasks.resolution, maxTier, (model) => taskLlm(model, options.llm), llm),
+      llm,
+    );
     const reranker = options.reranker ?? null;
     if (reranker !== null && typeof (reranker as { score?: unknown }).score !== "function") {
       throw new ValidationError(`reranker must have a score method, got ${typeName(reranker)}`);
@@ -253,7 +332,7 @@ export class SelfGraph {
       extraction = llm !== null || PASSES.some((name) => tasks[name]?.enabled === true) ? "llm" : preset.extraction;
     }
     if (extraction !== null) extraction = clamp("extraction", extraction, maxTier);
-    const models = extraction === "llm" && extractor === null ? resolvedPasses(tasks, llm) : undefined;
+    const models = extraction === "llm" && extractor === null ? resolvedPasses(tasks, llm, options.llm) : undefined;
     if (extraction === "llm" && extractor !== null && llm === null && !Object.keys(tasks).length) {
       throw needsLlm("extraction 'llm'");
     }
@@ -266,7 +345,9 @@ export class SelfGraph {
       taskCap(tasks.seeds, maxTier),
     );
     const rerank =
-      options.rerank == null && (reranker !== null || (provider !== null && maxTier === "max"))
+      options.rerank == null &&
+      (reranker !== null ||
+        (provider !== null && rerankEmbedder !== null && taskDefault(tasks, "rerank", preset.rerank) === "embeddings"))
         ? "custom"
         : rerankTier(
             options.rerank ?? taskDefault(tasks, "rerank", rerankDefault),
@@ -288,12 +369,12 @@ export class SelfGraph {
     const prompts = asInput(ExtractionPrompts, options.prompts, "prompts");
     checkPrompts(prompts);
     this.level = level;
+    this.cypherLimits = cypherLimits;
     this.resolution = resolution;
     this.store = store;
     this.namespace = namespace;
-    this.schema = asSchema(options.schema);
-    requireSchemaForMode(schemaMode, this.schema);
-    this.graph = new GraphAccess(store, namespace, this.schema, schemaMode, contradiction, {
+    const schema = asSchema(options.schema);
+    this.graph = new GraphAccess(store, namespace, schema, schemaMode, contradiction, {
       llm: judgeLlm,
       llm_tasks: tasks,
       max_tier: maxTier,
@@ -301,20 +382,16 @@ export class SelfGraph {
       strategy: preset.traversal,
       embedder,
       rerank_embedder: rerankEmbedder,
-      embeddings: new Map(),
+      embeddings: new EmbeddingCache(),
       rerank,
       reranker: reranker ?? (provider === null ? null : { score: provider.rerank.bind(provider) }),
     });
-    const destination = telemetryUrl(
-      options.telemetry === undefined ? false : options.telemetry,
-      options.telemetry_url,
-    );
-    this.graph.telemetry = destination === null ? null : new UsageReporter(destination);
-    telemetryOwners.set(this, this.graph);
+    wireTelemetry(this, this.graph, options);
     this.entities = new Entities(this.graph);
-    this.relations = new Relations(this.graph);
+    this.relations = new Relations(this.graph, redact);
     this.preferences = new Preferences(this.graph);
     this.decisions = new Decisions(this.graph);
+    this.sources = new Sources(this.graph);
     this.maintenance = new Maintenance(this.graph);
     this.insert = new Insert(this.graph, {
       llm,
@@ -326,9 +403,19 @@ export class SelfGraph {
       instructions,
       prompts,
       extractor,
+      redact,
     });
     this.content = this.insert;
-    this.code = new Code(this.graph, this.insert);
+    this.code = new Code(this.graph, this.insert, redact);
+  }
+
+  /**
+   * The graph-level schema: the one passed, else the namespace's stored schema once the graph has touched the store.
+   *
+   * @return (ParsedSchema | null): the schema, or null when none is set.
+   */
+  get schema(): ParsedSchema | null {
+    return this.graph.schema;
   }
 
   /**
@@ -378,7 +465,7 @@ export class SelfGraph {
   }
 
   /**
-   * Close the store connection; later calls fail with StoreError rather than reopening it.
+   * Wait for running writes, then close the store unless another open SelfGraph uses it; later calls fail with StoreError.
    */
   async close(): Promise<void> {
     await this.graph.close();
@@ -389,18 +476,39 @@ export class SelfGraph {
   }
 
   /**
-   * Run one raw Cypher statement subject to size and nesting limits, without restricting writes or namespaces.
+   * Run one raw Cypher statement subject to size, nesting, time, and row limits, without restricting writes or namespaces; a query that runs past timeout or returns more than max_rows rows throws StoreError with code cypher_run_limit. A query that writes stores a new write token for this graph's namespace, so other graphs on the store drop what they cached.
    *
    * @param query (string): the Cypher statement.
    * @param params (Record<string, JsonValue> | null): the query parameters.
+   * @param options (CypherLimits): timeout, the seconds the query may run, and max_rows, the most rows it may return; each defaults to the graph's cypher_timeout or cypher_max_rows.
    * @return (CypherResult): the rows and counters.
    */
-  async runCypher(query: string, params?: Record<string, JsonValue> | null): Promise<CypherResult> {
+  async runCypher(
+    query: string,
+    params?: Record<string, JsonValue> | null,
+    options: CypherLimits = {},
+  ): Promise<CypherResult> {
     if (typeof query !== "string") throw new ValidationError(`query must be a string, got ${typeName(query)}`);
     checkCypherLimits(query);
     if (!pyStrip(query)) throw new ValidationError("query cannot be empty");
     requireJsonMapping("params", params, false);
-    return this.graph.read((store) => store.runCypher(query, params));
+    checkOptions("run_cypher", options, CYPHER_KEYS);
+    const timeout = options.timeout ?? this.cypherLimits[0];
+    const max_rows = options.max_rows ?? this.cypherLimits[1];
+    checkRunLimits(timeout, max_rows);
+    let result: CypherResult;
+    let writes = cypherWrites(query);
+    try {
+      result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
+      writes ||= Object.keys(result.counters).length > 0;
+    } finally {
+      this.graph.seedIndex.clear();
+      this.graph.answerIndex.clear();
+      this.graph.schedule.clear();
+      if (writes) await this.graph.write(async () => undefined);
+    }
+    if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
+    return result;
   }
 
   /**
@@ -409,11 +517,11 @@ export class SelfGraph {
    * @param since (DateTimeInput): exclusive lower bound, with no offset read as UTC.
    * @param until (DateTimeInput | null): inclusive upper bound, or now.
    * @param options (DiffOptions): entity, to keep only the changes that involve this entity id; limit, the most changes in one page (1 to 1000) in timeline order; cursor, the next_cursor of a previous page of the same window and entity, whose until applies when until is null, and whose since and until replace a relative since or until so every page keeps one window.
-   * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added and revised; decisions created and updated; merges and unmerges; source versions added; next_cursor when a later page holds more.
+   * @return (GraphDiff): entities created; relations added, revised, retired, certified, and uncertified; preferences added, revised, and retired; decisions created and updated; merges and unmerges; source versions added; entities and relations deleted; next_cursor when a later page holds more.
    */
   async diff(since: DateTimeInput, until?: DateTimeInput | null, options: DiffOptions = {}): Promise<GraphDiff> {
     checkOptions("diff", options, DIFF_KEYS);
-    const at = new Date();
+    const at = now();
     const start = parseTime(since, "since", at);
     const given = options.cursor != null && isRelativeTime(until) ? null : parseTime(until, "until", at);
     if (start === null) throw new ValidationError("since is required");
@@ -461,7 +569,7 @@ export class SelfGraph {
    * Judge, without an LLM, whether the graph holds what a question asks about, before answering from it.
    * See also search for ranked relevance; this checks term coverage and connectivity rather than ranking hits.
    *
-   * Each term of the question (or each given term) is matched against entity names and aliases, then entity types, definitions, relation types, and property and preference keys; a schema term covers a word only when the graph holds something of it. Entities matched by different terms must connect within depth hops, and not only through a hub. The verdict is answerable, partial (some terms missing), uncertain (all covered but not connected, or only through a hub), or not_answerable (nothing covered). With embedding seeds, a report with missing terms carries a note that the check is lexical.
+   * Each term of the question (or each given term) is matched against entity names and aliases, then entity types, definitions, relation types, and property and preference keys, then the quotable source passages; a schema term covers a word only when the graph holds something of it, and once a term matches an entity only a passage that names a matched entity covers a term. Entities matched by different terms must connect within depth hops, and not only through a hub, and the terms passages cover must share one passage. The verdict is answerable, partial (some terms missing), uncertain (all covered but not connected, only through a hub, or over passages that share none), or not_answerable (no term covered by the graph or a passage). With embedding seeds, a report with missing terms carries a note that the check is lexical.
    *
    * @param question (string): the question.
    * @param options (CheckAnswerableOptions): terms, the phrases to check (else each run of question words that spells a stored name, and every other content word); as_of, judge the graph as it stood then (no offset means UTC); known_at, judge only what the graph held at that time (alone, it also sets as_of); depth, the most hops between matched entities (default 3).
@@ -484,8 +592,16 @@ export class SelfGraph {
     requireInt("depth", depth);
     if (depth < 1) throw new ValidationError(`depth must be >= 1, got ${depth}`, { field: "depth" });
     const asOf = ops.parseAsOf(options.as_of, options.known_at);
-    const report = await this.graph.read((store, ns) =>
-      checkAnswerable(this.graph, store, ns, question, terms, asOf, depth),
+    const report = await this.graph.read(async (store, ns) =>
+      checkAnswerable(
+        this.graph,
+        store,
+        ns,
+        question,
+        terms,
+        await ops.readAtHeld(store, ns, asOf, this.graph.heldSchedule()),
+        depth,
+      ),
     );
     if (report.missing.length && this.graph.tiers.seeds === "embeddings") report.note = LEXICAL_NOTE;
     return report;
@@ -496,7 +612,7 @@ export class SelfGraph {
    * See also entities.find for identity lookup, retrieve for context, and checkAnswerable for coverage rather than ranked relevance.
    *
    * @param query (string): the query.
-   * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of and known_at, read as retrieve reads them.
+   * @param options (SearchOptions): types (keep only these entity types; a schema alias matches its type), kinds ("entity", "passage", or both by default), k (the most hits, 20 by default), seeds and rerank (the graph's tiers when null), and as_of, known_at, valid_from, valid_to, and valid_mode, read as retrieve reads them.
    * @return (SearchResult): the hits as {kind, id, score, matched, entity, passage}, best first, ties by id, and the tiers that ran.
    */
   async search(query: string, options: SearchOptions = {}): Promise<SearchResult> {
@@ -514,7 +630,7 @@ export class SelfGraph {
    * See also retrieve(null, { entity_ids }) for budgeted context; this walks from a known entity with direction and relation filters.
    *
    * @param entityId (string): the entity to start from.
-   * @param options (NeighborsOptions): depth (1 to 4, default 1), direction ("out" for what it points at, "in" for what points at it, or "both", the default), types (follow only relations of these types; with a schema, an alias matches its type), limit (the most entities to return, nearest first, then by id; default 100), as_of (walk the relations valid then, as retrieve does), and known_at (walk only what the graph held at that time; alone, it also sets as_of).
+   * @param options (NeighborsOptions): depth (1 to 4, default 1), direction ("out" for what it points at, "in" for what points at it, or "both", the default), types (follow only relations of these types; with a schema, an alias matches its type), limit (the most entities to return, nearest first, then by id; default 100), as_of (walk the relations valid then, as retrieve does), known_at (walk only what the graph held at that time; alone, it also sets as_of), valid_from, valid_to, and valid_mode (walk the relations valid over a range of event time, as retrieve does), and at_commit (walk the code graph as of a git commit, as retrieve reads it).
    * @return (NeighborsResult): the start, each entity reached with its distance, the relations walked, and whether limit cut the list; throws NotFoundError when the entity does not exist.
    */
   async neighbors(entityId: string, options: NeighborsOptions = {}): Promise<NeighborsResult> {
@@ -555,12 +671,13 @@ export class SelfGraph {
    */
   async readiness(): Promise<Readiness> {
     const base = { store: this.store.constructor.name, namespace: this.namespace };
-    const hasSchema = this.schema !== null;
+    let hasSchema = this.schema !== null;
     let counts: ReadinessCounts;
     let lint: LintIssue[];
     let indexes: LintIssue[] = [];
     try {
       [counts, lint] = await this.graph.read(async (store, ns) => {
+        hasSchema = this.schema !== null;
         indexes = await indexLint(store);
         return inspect(store, ns, this.schema);
       });
@@ -603,11 +720,18 @@ export class SelfGraph {
     requireBool("extend", extend);
     requireInt("min_count", minCount);
     if (minCount < 1) throw new ValidationError(`min_count must be >= 1, got ${minCount}`, { field: "min_count" });
+    await this.graph.ensureReady();
     if (extend && this.schema === null) {
       throw new ValidationError("extend needs a graph schema to compare against", { code: "schema_required" });
     }
     return this.graph.read(async (store, ns) =>
-      suggestFromGraph(await scanEntities(store, ns), await scanRelations(store, ns), this.schema, extend, minCount),
+      suggestFromGraph(
+        await scanEntities(store, ns),
+        await scanRelations(store, ns, await ops.readAtHeld(store, ns, null, this.graph.heldSchedule())),
+        this.schema,
+        extend,
+        minCount,
+      ),
     );
   }
 
@@ -627,9 +751,9 @@ export class SelfGraph {
    *
    * Entities come with aliases, external ids, and properties; current relations with properties, evidence, and certifications; then current preferences, and decisions with their steps. Ids are kept, and retired versions and source history are left out, so inserting the export into an empty namespace and exporting again gives the same JSON.
    *
-   * @return (Extraction): the facts, as JSON-ready data.
+   * @return (ExportFacts): the facts, as JSON-ready data.
    */
-  async exportFacts(): Promise<Extraction> {
+  async exportFacts(): Promise<ExportFacts> {
     return this.graph.read(async (store, ns) => {
       const evidence = new Map<string, Evidence[]>();
       for (const row of await ops.scan(ops.nodeListing(store, ns, L_EVIDENCE, {}))) {
@@ -645,6 +769,63 @@ export class SelfGraph {
         await ops.scan((skip, limit) => ops.listTraces(store, ns, { skip, limit })),
       );
     });
+  }
+
+  /**
+   * Export every stored row of the namespace, for a backup that importSnapshot restores in full.
+   *
+   * Unlike exportFacts, the snapshot keeps retired relation versions, sources with their versions and passages, evidence, merge records, profiles, and decisions, each with its stored timestamps, so a restored graph answers as_of, known_at, and passage search as the original did.
+   *
+   * @return (SnapshotRow[]): the header row, node and edge rows, then the end row with their counts.
+   */
+  async exportSnapshot(): Promise<SnapshotRow[]> {
+    return this.graph.read((store, ns) => snapshotRows(store, ns));
+  }
+
+  /**
+   * Restore an exportSnapshot into this graph's namespace, which must hold no data.
+   *
+   * Rows are written as stored, with their ids, versions, and timestamps; nothing is extracted, merged, or validated against the schema. The namespace may differ from the one the snapshot was exported from. The snapshot's stored schema is restored and adopted only when this graph has none. Rows cut off before the end row, whose end row counts differ, or that a read would reject as malformed throw ValidationError before anything is written.
+   *
+   * @param rows (readonly (SnapshotRow | Record<string, unknown>)[]): the rows exportSnapshot returned, or their JSON objects.
+   * @return (SnapshotImport): the nodes and edges written.
+   */
+  async importSnapshot(rows: readonly (SnapshotRow | Record<string, unknown>)[]): Promise<SnapshotImport> {
+    const checked = checkSnapshot(rows);
+    const written = await this.graph.write((tx, ns) => restoreRows(tx, ns, checked));
+    if (this.schema === null) await this.graph.loadSchema();
+    return written;
+  }
+
+  /**
+   * Delete all rows of the namespace, tombstones and schema included, in one transaction on transactional stores.
+   *
+   * @param options (DropNamespaceOptions): dry_run counts what the drop would delete and writes nothing; confirm, when given, must equal this graph's namespace.
+   * @return (DropNamespaceResult): the nodes deleted, or that would be, with the counts by kind.
+   */
+  async dropNamespace(options: DropNamespaceOptions = {}): Promise<DropNamespaceResult> {
+    if (!isPlainObject(options)) {
+      throw new ValidationError(`drop_namespace options must be an object, got ${typeName(options)}`, {
+        field: "options",
+      });
+    }
+    checkOptions("drop_namespace", options, DROP_KEYS);
+    const dryRun = options.dry_run === undefined ? false : options.dry_run;
+    const confirm = options.confirm ?? null;
+    requireBool("dry_run", dryRun);
+    if (confirm !== null && typeof confirm !== "string") {
+      throw new ValidationError(`confirm must be a string, got ${typeName(confirm)}`, { field: "confirm" });
+    }
+    if (confirm !== null && confirm !== this.namespace) {
+      throw new ValidationError(
+        `confirm ${pyRepr(confirm)} does not match the active namespace ${pyRepr(this.namespace)}; nothing was dropped`,
+        { field: "confirm" },
+      );
+    }
+    const counts = dryRun
+      ? await this.graph.read((store, ns) => dropRows(store, ns, true))
+      : await this.graph.write((tx, ns) => dropRows(tx, ns), false);
+    return { namespace: this.namespace, ...counts };
   }
 
   /**
@@ -679,7 +860,7 @@ export function buildGraph(value: GraphSettings, reuse: GraphStore | null = null
   const store = reuse ?? buildStore(settings);
   try {
     return new SelfGraph(store, {
-      llm: buildLlm(settings),
+      llm: keyedLlm(settings, buildLlm(settings)),
       llm_tasks: settings.llm_tasks as LLMTasks,
       instructions: settings.instructions as ExtractionInstructions | null,
       prompts: settings.prompts as ExtractionPrompts | null,
@@ -692,6 +873,7 @@ export function buildGraph(value: GraphSettings, reuse: GraphStore | null = null
       max_tier: (settings.max_tier || "max") as Level,
       telemetry: Boolean(settings.telemetry),
       telemetry_url: settings.telemetry_url,
+      redact: redactSetting(settings.redact),
     });
   } catch (error) {
     if (reuse === null) store.close?.().catch(() => undefined);

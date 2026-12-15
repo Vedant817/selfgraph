@@ -1,41 +1,111 @@
-import { execFile } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { ValidationError } from "../errors.js";
 import { MAX_ROOTS } from "./files.js";
 
-const git = promisify(execFile);
 const HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "init.templateDir="];
+const LOW_SPEED = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"];
+export const GIT_TIMEOUT = 300;
+
+class GitTimeout extends Error {}
 
 /** Build a git environment that ignores external config and transport rewrites. @return (NodeJS.ProcessEnv): the process environment with system and global config disabled. */
-function gitEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+export function gitEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+}
+
+/** Kill a git process on Windows together with the helpers it started, since killing only the parent leaves them running. @param child (ChildProcess): the git process that outlived its timeout. */
+function killWindowsTree(child: ChildProcess): void {
+  if (child.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } catch {}
+  }
+  child.kill("SIGKILL");
+}
+
+/** Run one git command with no terminal, killing it and every helper it started when it outlives the timeout. @param args (string[]): the git arguments. @param timeout (number): the seconds git may run. @return (Promise<void>): resolves when git exits with status 0. */
+function runGit(args: string[], timeout: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const group = process.platform !== "win32";
+    const child = spawn("git", args, { env: gitEnv(), stdio: "ignore", detached: group, windowsHide: true });
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      try {
+        if (group && child.pid) process.kill(-child.pid, "SIGKILL");
+        else killWindowsTree(child);
+      } catch {
+        child.kill("SIGKILL");
+      }
+    }, timeout * 1000);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (expired) reject(new GitTimeout());
+      else if (code === 0) resolve();
+      else reject(new Error(`git exited with status ${code}`));
+    });
+  });
 }
 
 /** Report whether a real path is the working directory or sits under it. @param path (string): a real path. @param base (string): the real working directory. @return (boolean): true when path is base or a descendant of base. */
-function inside(path: string, base: string): boolean {
+export function inside(path: string, base: string): boolean {
   return path === base || path.startsWith(base.replace(/[\\/]+$/, "") + sep);
 }
 
 /** Resolve the git directory a fetch from a local repository directory would use. @param source (string): the real path of a local repository directory. @return (string): the real git directory, following a .git gitfile or symlink. */
 function localGitDir(source: string): string {
   const marker = join(source, ".git");
+  let fd: number;
   try {
-    if (!lstatSync(marker).isFile()) return realpathSync(marker);
-  } catch {
+    fd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code === "ELOOP") return realpathSync(marker);
     return source;
   }
-  const line = (readFileSync(marker, "utf8").split(/\r?\n/)[0] ?? "").trim();
-  if (line.startsWith("gitdir:")) {
-    let target = line.slice("gitdir:".length).trim();
+  let text: string;
+  try {
+    if (!fstatSync(fd).isFile()) return realpathSync(marker);
+    text = readFileSync(fd, "utf8").replace(/[\r\n]+$/, "");
+  } finally {
+    closeSync(fd);
+  }
+  if (text.startsWith("gitdir: ")) {
+    let target = text.slice("gitdir: ".length);
     if (!isAbsolute(target)) target = join(source, target);
     return realpathSync(target);
   }
   return realpathSync(marker);
+}
+
+/** Resolve the common directory a git directory shares objects and refs with. @param gitDir (string): the real git directory. @return (string): the real directory its commondir file names, or gitDir when it has none. */
+function commonDir(gitDir: string): string {
+  const marker = join(gitDir, "commondir");
+  let target: string;
+  try {
+    target = readFileSync(marker, "utf8").replace(/[\r\n]+$/, "");
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code === "ENOENT") return gitDir;
+    throw exc;
+  }
+  return realpathSync(resolve(gitDir, target));
+}
+
+/** Convert a file URL pathname to a local path, decoding percent escapes first. @param pathname (string): the still-encoded pathname from the URL. @param windows (boolean): apply the Windows drive-letter rule. @return (string): the local path. */
+export function fileUrlPath(pathname: string, windows: boolean = process.platform === "win32"): string {
+  const decoded = decodeURIComponent(pathname);
+  if (!windows) return decoded;
+  const match = /^\/([A-Za-z])[:|](?=\/|$)/.exec(decoded);
+  if (!match) throw new Error("windows file URL path has no drive letter");
+  return `${match[1]}:${decoded.slice(3).replace(/\//g, "\\")}`;
 }
 
 /** Resolve local repository URLs before any fetch. @param root (string): a source URL or path. @return (string): a checked canonical URL or the unchanged remote URL or local path. */
@@ -44,10 +114,11 @@ export function checkedSource(root: string): string {
   try {
     const match = /^file:(?:[/]{2}([^/]*))?([^?#]*)(.*)$/i.exec(root)!;
     if (!match || !["", "localhost"].includes(match[1] ?? "") || !match[2] || match[3]) throw new Error();
-    const source = realpathSync(resolve(decodeURIComponent(match[2]!)));
+    const source = realpathSync(resolve(fileUrlPath(match[2]!)));
     const base = realpathSync(process.cwd());
     if (source !== base && !inside(source, base)) throw new Error();
-    if (!inside(localGitDir(source), base)) throw new Error();
+    const gitDir = localGitDir(source);
+    if (!inside(gitDir, base) || !inside(commonDir(gitDir), base)) throw new Error();
     return pathToFileURL(source).href;
   } catch {
     throw new ValidationError("local code repository must resolve inside the working directory", { field: "roots" });
@@ -77,11 +148,12 @@ export function remoteName(root: string): string | null {
   return name;
 }
 
-/** Fetch remote roots for one run and always remove them. @param roots (string[]): local paths or git URLs. @param ref (string | null): branch, tag or commit. @param run (function): indexing callback. @return (Promise<T>): the callback result. */
+/** Fetch remote roots for one run and always remove them. @param roots (string[]): local paths or git URLs. @param ref (string | null): branch, tag or commit. @param run (function): indexing callback. @param timeout (number): the seconds each git command may run. @return (Promise<T>): the callback result. */
 export async function withRoots<T>(
   roots: string[],
   ref: string | null | undefined,
   run: (paths: string[], remote: Map<string, string>) => Promise<T>,
+  timeout: number = GIT_TIMEOUT,
 ): Promise<T> {
   if (!roots.length || roots.length > MAX_ROOTS) {
     throw new ValidationError(`code index takes between 1 and ${MAX_ROOTS} root directories, got ${roots.length}`);
@@ -109,13 +181,20 @@ export async function withRoots<T>(
         for (const [opts, args] of [
           [HARDENING, ["init", "--quiet", path]],
           [
-            [...HARDENING, ...transport],
+            [...HARDENING, ...transport, ...LOW_SPEED],
             ["-C", path, "fetch", "--quiet", "--depth", "1", "--", roots[index]!, ref ?? "HEAD"],
           ],
           [HARDENING, ["-C", path, "checkout", "--quiet", "--detach", "FETCH_HEAD"]],
         ] as [string[], string[]][])
-          await git("git", [...opts, ...args], { env: gitEnv() });
-      } catch {
+          await runGit([...opts, ...args], timeout);
+      } catch (error) {
+        if (error instanceof GitTimeout) {
+          throw new ValidationError(
+            `cannot fetch remote code root: git did not finish within ${timeout} seconds; check that the host is ` +
+              "reachable and serves the repository",
+            { field: "roots" },
+          );
+        }
         throw new ValidationError(
           "cannot fetch remote code root; install git and check the repository, ref, and git access",
           { field: "roots" },
@@ -126,6 +205,6 @@ export async function withRoots<T>(
     }
     return await run(paths, remote);
   } finally {
-    for (const temp of temps) await rm(temp, { recursive: true, force: true });
+    for (const temp of temps) await rm(temp, { recursive: true, force: true }).catch(() => undefined);
   }
 }

@@ -1,8 +1,12 @@
 import { NotFoundError } from "../errors.js";
+import { canonicalId, preferenceKey } from "../ids.js";
+import { warnSchema } from "../internal/execution.js";
 import {
+  type CorrectedPreference,
   type DateTimeInput,
   DEFAULT_STANCE,
   type DeleteResult,
+  type InsertWarning,
   type JsonObject,
   type Page,
   type Preference,
@@ -10,7 +14,15 @@ import {
 } from "../models.js";
 import * as ops from "../ops.js";
 import { checkOptions, keysOf, parseTime, requireBool } from "../validate.js";
-import { paginate, Resource, VERSIONS_KEYS } from "./common.js";
+import {
+  CORRECT_KEYS,
+  type CorrectOptions,
+  GET_KEYS,
+  type GetOptions,
+  paginate,
+  Resource,
+  VERSIONS_KEYS,
+} from "./common.js";
 
 export interface PreferenceCreateOptions {
   id?: string | null;
@@ -63,7 +75,9 @@ function splitArgs<O extends object>(
 
 export class Preferences extends Resource {
   /**
-   * Create a preference; fail if its id exists. Use content.upsert_facts for idempotent upserts.
+   * Create a preference; fail if its id exists, except one its opposite stance retired is reasserted.
+   *
+   * The preference retires its current opposite stance on the same subject, key, and value with a "preference_superseded" warning, and gets a "preference_value_changed" warning when the subject's key holds other values with the same stance. Use content.upsert_facts for idempotent upserts.
    *
    * @param subjectEntity (string): the subject entity id.
    * @param key (string): the preference dimension, e.g. "database".
@@ -80,8 +94,10 @@ export class Preferences extends Resource {
     checkOptions("preferences.create", options, CREATE_KEYS);
     const stance = options.stance ?? DEFAULT_STANCE;
     const eventTime = parseTime(options.event_time, "event_time");
-    return this.graph.write((tx, ns) =>
-      ops.createPreference(tx, ns, {
+    const warnings: InsertWarning[] = [];
+    const pref = await this.graph.write((tx, ns) => {
+      warnings.length = 0;
+      const fields = {
         subject_entity: subjectEntity,
         key,
         value_entity: valueEntity,
@@ -91,13 +107,28 @@ export class Preferences extends Resource {
         strength: options.strength,
         properties: options.properties ?? null,
         event_time: eventTime,
-      }),
-    );
+      };
+      return ops.createPreference(tx, ns, fields, warnings);
+    });
+    pref.warnings.push(...warnings);
+    warnSchema(warnings);
+    return pref;
   }
 
-  async get(id: string): Promise<Preference | null> {
+  /**
+   * Look up the current version of a preference by its id, or the version valid at a point in time.
+   *
+   * @param id (string): the preference id.
+   * @param options (GetOptions): as_of, fetch the version valid then, as retrieve reads it; known_at, read only what the graph held at that time (alone, it also sets as_of).
+   * @return (Preference | null): the version, or null when there is none.
+   */
+  async get(id: string, options: GetOptions = {}): Promise<Preference | null> {
+    checkOptions("preferences.get", options, GET_KEYS);
     ops.validateOwnId("preference", id);
-    return this.graph.read((store, ns) => ops.getPreference(store, ns, id));
+    const asOf = ops.parseAsOf(options.as_of, options.known_at);
+    return this.graph.read(async (store, ns) =>
+      ops.getPreference(store, ns, id, await ops.readAtHeld(store, ns, asOf, this.graph.heldSchedule())),
+    );
   }
 
   /**
@@ -113,13 +144,22 @@ export class Preferences extends Resource {
   ): Promise<Page<Preference>> {
     const [subject, opts] = splitArgs(subjectOrOptions, options);
     checkOptions("preferences.list", opts, LIST_KEYS);
-    return this.pageById("preference", opts, (store, ns, window) =>
-      ops.listPreferences(store, ns, {
-        subject_entity: subject,
-        key: opts.key,
-        stance: opts.stance ?? null,
-        ...window,
-      }),
+    return this.pageById(
+      "preference",
+      opts,
+      [
+        canonicalId(subject ?? null),
+        typeof opts.key === "string" ? preferenceKey(opts.key) : (opts.key ?? null),
+        opts.stance ?? null,
+      ],
+      async (store, ns, window) =>
+        ops.listPreferences(store, ns, {
+          subject_entity: subject,
+          key: opts.key,
+          stance: opts.stance ?? null,
+          at: await ops.readAtHeld(store, ns, null, this.graph.heldSchedule()),
+          ...window,
+        }),
     );
   }
 
@@ -180,6 +220,23 @@ export class Preferences extends Resource {
         event_time: eventTime,
         clear: options.clear ?? [],
       }),
+    );
+  }
+
+  /**
+   * Correct when a revision of a preference took effect, in place, instead of adding a later version.
+   *
+   * Moving the current revision also moves the retirement of the opposite stance it retired, or brings that one back as current when it now took effect later. A read with known_at before the correction still sees the old time. See relations.correct.
+   *
+   * @param id (string): the preference id.
+   * @param options (CorrectOptions): event_time, when the revision really took effect, and revision, the one to correct (default the current one).
+   * @return (CorrectedPreference): the corrected revision, and the ids of the preferences whose validity changed; throws ValidationError for a retired preference or an unknown revision.
+   */
+  async correct(id: string, options: CorrectOptions): Promise<CorrectedPreference> {
+    checkOptions("preferences.correct", options, CORRECT_KEYS);
+    ops.validateOwnId("preference", id);
+    return this.graph.write((tx, ns) =>
+      ops.correctPreference(tx, ns, id, options.event_time, options.revision ?? null),
     );
   }
 

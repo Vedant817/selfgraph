@@ -1,9 +1,11 @@
 import asyncio
+import threading
+from contextlib import suppress
 
 import pytest
 from helpers import ANN_ACME_GLOBEX, HYDRADB, WORKS_AT_SPEC, fresh_graph, make_store, run, unique_ns, works_at
 
-from selfgraph import SelfGraph, StoreError
+from selfgraph import SelfGraph, StoreError, TransientError
 
 pytestmark = pytest.mark.skipif(not HYDRADB, reason="the write queue is HydraDB's")
 
@@ -317,3 +319,390 @@ def test_relation_point_reads_keep_parallel_versions_and_namespace_isolation():
             await store.close()
 
     run(go())
+
+
+def test_a_write_longer_than_the_lease_keeps_it_until_it_ends(monkeypatch):
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 300)
+    first, second = make_store(), make_store()
+
+    async def go():
+        loop, held, ended = asyncio.get_running_loop(), asyncio.Event(), []
+
+        async def hold():
+            async with first.transaction():
+                held.set()
+                await asyncio.sleep(1)
+                ended.append(loop.time())
+
+        holder = asyncio.create_task(hold())
+        await held.wait()
+        async with second.transaction():
+            taken = loop.time()
+        await holder
+        await first.close()
+        await second.close()
+        return taken > ended[0]
+
+    assert run(go()), "a second store took the lease while a write longer than the lease still held it"
+
+
+def test_a_write_that_lost_its_lease_refuses_its_remaining_writes(monkeypatch):
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 300)
+    store, thief, ns = make_store(), make_store(), unique_ns("lease")
+
+    async def go():
+        with pytest.raises(TransientError) as caught:
+            async with store.transaction() as tx:
+                lease = await thief._lease()
+                await thief._set_lease(lease["fence"] + 1, "thief")
+                await asyncio.sleep(0.3)
+                await tx.upsert_node(ns, "Source", "x:late", _props(ns, "x:late"))
+        await thief._pass_lease("thief", "")
+        found = await store.get_node(ns, "Source", "x:late")
+        await store.close()
+        await thief.close()
+        return caught.value.code, found
+
+    assert run(go()) == ("write_conflict", None)
+
+
+def test_a_write_stalled_past_its_lease_refuses_its_writes_after_a_takeover(monkeypatch):
+    monkeypatch.setattr("selfgraph.stores.hydradb._WRITE_LEASE_MS", 300)
+    store, other, ns = make_store(), make_store(), unique_ns("lease")
+
+    async def take_over():
+        async with other.transaction() as tx:
+            await tx.upsert_node(ns, "Source", "x:other", _props(ns, "x:other"))
+        await other.close()
+
+    async def go():
+        with pytest.raises(TransientError) as caught:
+            async with store.transaction() as tx:
+                stall = threading.Thread(target=asyncio.run, args=(take_over(),))
+                stall.start()
+                stall.join()
+                await tx.upsert_node(ns, "Source", "x:late", _props(ns, "x:late"))
+        found = [await store.get_node(ns, "Source", eid) is not None for eid in ("x:other", "x:late")]
+        await store.close()
+        return caught.value.code, found
+
+    assert run(go()) == ("write_conflict", [True, False])
+
+
+def test_counts_by_namespace_read_one_row_per_namespace_and_only_the_asked_edges():
+    store = make_store()
+    first, second = unique_ns("count"), unique_ns("count_other")
+    nodes = {first: ("x:a", "x:b", "x:c"), second: ("x:a", "x:b")}
+    edges = {first: (("r1", "x:a", "x:b", True), ("r2", "x:a", "x:c", False)), second: (("r1", "x:a", "x:b", True),)}
+
+    async def go():
+        try:
+            await store.initialize()
+            for ns, names in nodes.items():
+                for node in names:
+                    await store.upsert_node(ns, "Source", node, _props(ns, node))
+                await store.upsert_node(ns, "Profile", "p:one", _props(ns, "p:one"))
+            for ns, rows in edges.items():
+                for rid, source, target, current in rows:
+                    props = {"id": rid, "ns": ns, "revision": 1, "is_current": current}
+                    assert await store.create_edge(ns, "LINK", "Source", source, "Source", target, props)
+            props = {"id": "r3", "ns": first, "revision": 1, "is_current": True}
+            assert await store.create_edge(first, "LINK", "Profile", "p:one", "Source", "x:a", props)
+
+            run_query, rows_read = store._run, []
+
+            async def recording(*args, **kwargs):
+                res = await run_query(*args, **kwargs)
+                rows_read.append(len(res.rows))
+                return res
+
+            store._run = recording
+            try:
+                sources = await store.count_nodes_by_ns("Source")
+                every = await store.count_edges_by_ns("Source", "Source")
+            finally:
+                store._run = run_query
+            assert (sources[first], sources[second]) == (3, 2)
+            assert (every[first], every[second]) == (2, 1)
+            assert rows_read == [len(sources), len(every)]
+            current = await store.count_edges_by_ns("Source", "Source", current_only=True)
+            assert (current[first], current[second]) == (1, 1)
+            assert (await store.count_nodes_by_ns("Profile"))[first] == 1
+            assert (await store.count_edges_by_ns("Profile", "Source"))[first] == 1
+        finally:
+            for ns, names in nodes.items():
+                for node in names:
+                    await store.delete_node(ns, "Source", node)
+                await store.delete_node(ns, "Profile", "p:one")
+            await store.close()
+
+    run(go())
+
+
+def test_empty_list_filters_succeed_against_hydradb():
+    ns = unique_ns("empty")
+    g = SelfGraph(make_store(), namespace=ns)
+
+    async def go():
+        await g.initialize()
+        await g.entities.create("Ann", "Person")
+        rel = await g.relations.create("person:ann", "LINKS", "person:ann")
+        empty = [
+            await g.store.match_nodes(ns, "Entity", any_of={"id": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"type": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"id": ["person:ann"], "type": []}),
+            await g.store.match_edges(ns, from_label="Entity", from_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", to_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", from_id="person:ann", to_in=[]),
+        ]
+        zero = [
+            await g.store.delete_edges_from(ns, [], ["person:ann"]),
+            await g.store.delete_edges_from(ns, ["r:1"], []),
+        ]
+        kept = (await g.entities.get("person:ann")).id == "person:ann"
+        edge = (await g.relations.get(rel.id)).id == rel.id
+        await g.close()
+        return empty, zero, kept, edge
+
+    assert run(go()) == ([[], [], [], [], [], []], [0, 0], True, True)
+
+
+def test_create_edges_scopes_unset_probe_and_handles_over_1024_relations():
+    store, ns = make_store(), unique_ns("unset_batch")
+
+    async def go():
+        await store.initialize()
+        removes = []
+        real = store._exec
+
+        async def spy(query, params=None):
+            if " REMOVE " in query:
+                removes.append(len(params["rows"]))
+            return await real(query, params)
+
+        try:
+            store._exec = spy
+            await store.upsert_node(ns, "Source", "x:a", _props(ns, "x:a"))
+            await store.upsert_node(ns, "Source", "x:b", _props(ns, "x:b"))
+            await store.create_edge(
+                ns,
+                "LINK",
+                "Source",
+                "x:a",
+                "Source",
+                "x:b",
+                {
+                    "id": "r:dated",
+                    "ns": ns,
+                    "revision": 1,
+                    "is_current": True,
+                    "event_time": "2024-01-01T00:00:00+00:00",
+                },
+            )
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": "r:plain", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                ],
+            )
+            scoped = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": f"r:{i}",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": "2024-01-01T00:00:00+00:00",
+                        },
+                    )
+                    for i in range(1050)
+                ],
+            )
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": f"r:{i}", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                    for i in range(1050)
+                ],
+            )
+            first = (await store.get_current_edge(ns, "r:0"))["props"].get("event_time")
+            last = (await store.get_current_edge(ns, "r:1049"))["props"].get("event_time")
+            dated = (await store.get_current_edge(ns, "r:dated"))["props"].get("event_time")
+            over_1024 = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": "r:dated",
+                            "ns": ns,
+                            "revision": 2,
+                            "is_current": True,
+                            "event_time": None,
+                        },
+                    )
+                ],
+            )
+            rev2_removes = list(removes)
+            removes.clear()
+            revs = await store.list_edge_versions(ns, "r:dated")
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": "r:dated",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": None,
+                        },
+                    )
+                ],
+            )
+            rev1 = [v for v in await store.list_edge_versions(ns, "r:dated") if v["props"].get("revision") == 1][0]
+            return (
+                scoped,
+                over_1024,
+                first,
+                last,
+                dated,
+                rev2_removes,
+                revs,
+                list(removes),
+                rev1["props"].get("event_time"),
+            )
+        finally:
+            await store.close()
+
+    scoped, over_1024, first, last, dated, rev2_removes, revs, rev1_removes, rev1_time = run(go())
+    assert scoped == []
+    assert over_1024 == [1000, 50]
+    assert first is None and last is None
+    assert dated == "2024-01-01T00:00:00+00:00"
+    assert rev2_removes == []
+    assert [v["props"].get("event_time") for v in sorted(revs, key=lambda v: v["props"]["revision"])] == [
+        "2024-01-01T00:00:00+00:00",
+        None,
+    ]
+    assert rev1_removes == [1]
+    assert rev1_time is None
+
+
+def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
+    target, other = fresh_graph("drop-grouped"), fresh_graph("drop-unrelated")
+    for graph in (target, other):
+        [rel] = run(graph.insert.facts({"entities": ANN_ACME_GLOBEX, "relations": [works_at("acme")]})).relations
+        run(graph.relations.update(rel.id, set_properties={"role": "editor"}))
+        pref = run(graph.preferences.create("person:ann", "employer", "company:acme"))
+        run(graph.preferences.update(pref.id, strength=0.5))
+
+    statements = []
+    execute = target.store._exec
+
+    async def record(query, params=None):
+        if "count(*)" in query and "MATCH" in query:
+            statements.append((query, params))
+        return await execute(query, params)
+
+    monkeypatch.setattr(target.store, "_exec", record)
+
+    preview = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert preview.entities == 3
+    assert (preview.relations, preview.relation_history) == (1, 1)
+    assert (preview.preferences, preview.preference_history) == (1, 1)
+    assert run(target.drop_namespace()) == preview.model_copy(update={"dry_run": False})
+    empty = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert (empty.nodes, empty.entities, empty.relations, empty.preferences) == (0, 0, 0, 0)
+    assert run(other.drop_namespace()) == preview.model_copy(update={"dry_run": False, "namespace": other.namespace})
+    assert sum("RELATES" in q for q, _ in statements) == 3
+    assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)
+
+
+def test_drop_namespace_survives_a_thousand_parallel_edge_versions():
+    ns, other = unique_ns("drop1005"), unique_ns("drop1005_other")
+    g = SelfGraph(make_store(), namespace=ns)
+    rest = SelfGraph(make_store(), namespace=other)
+    entities = [{"name": "A", "type": "T", "id": "t:a"}, {"name": "B", "type": "T", "id": "t:b"}]
+
+    async def go():
+        try:
+            await g.initialize()
+            await rest.initialize()
+            await g.insert.facts({"entities": entities})
+            await rest.insert.facts(
+                {
+                    "entities": entities,
+                    "relations": [{"id": "relation:o", "from_entity": "t:a", "type": "KNOWS", "to_entity": "t:b"}],
+                }
+            )
+            await g.store.create_edges(
+                ns,
+                "Entity",
+                "Entity",
+                [
+                    (
+                        "KNOWS",
+                        "t:a",
+                        "t:b",
+                        {"id": "relation:p", "ns": ns, "revision": rev, "is_current": rev == 1005},
+                    )
+                    for rev in range(1, 1006)
+                ],
+            )
+            listed = {info.namespace: info for info in await g.namespaces()}
+            assert (listed[ns].entities, listed[ns].relations) == (2, 1)
+            assert (await g.store.count_edges_by_ns("Entity", "Entity"))[ns] == 1005
+            assert (await g.store.count_edges_by_ns("Entity", "Entity", current_only=True))[ns] == 1
+            preview = await g.drop_namespace(dry_run=True, confirm=ns)
+            assert (preview.entities, preview.relations, preview.relation_history) == (2, 1, 1004)
+            dropped = await g.drop_namespace()
+            assert (dropped.relations, dropped.relation_history) == (1, 1004)
+            empty = await g.drop_namespace(dry_run=True, confirm=ns)
+            assert (empty.nodes, empty.entities, empty.relations, empty.relation_history) == (0, 0, 0, 0)
+            kept = await rest.drop_namespace(dry_run=True, confirm=other)
+            return dropped.nodes, (kept.entities, kept.relations, kept.relation_history)
+        finally:
+            for graph in (g, rest):
+                with suppress(Exception):
+                    await graph.drop_namespace()
+                await graph.close()
+
+    nodes, kept = run(go())
+    assert nodes > 0
+    assert kept == (2, 1, 0)

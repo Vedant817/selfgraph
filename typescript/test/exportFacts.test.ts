@@ -143,6 +143,10 @@ function suite(spec: StoreSpec) {
     await expect(g.insert.facts({ relations: [{ ...rel, certifications: [{ by: "ann" }] }] })).rejects.toThrow(
       "certification at must be a datetime or ISO 8601 text",
     );
+    const future = [{ by: "ann", at: "2999-01-01T00:00:00Z" }];
+    await expect(g.insert.facts({ relations: [{ ...rel, certifications: future }] })).rejects.toThrow(
+      "certification at must not be in the future",
+    );
   });
 }
 

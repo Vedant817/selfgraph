@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-from collections.abc import Mapping
-from datetime import datetime, timezone
+from collections.abc import Iterator, Mapping
+from datetime import datetime
 from typing import Any
 
 from pydantic import AliasChoices, BaseModel, Field, PrivateAttr
@@ -21,8 +20,8 @@ from .._ops import (
 )
 from .._serde import EDGE_TYPES, preference_stance_of
 from .._tracing import traced
-from .._unicode import LETTER_CLASS, lower
-from ..errors import ExtractionError, ValidationError
+from .._unicode import LETTER_CLASS, LazyPattern, lower
+from ..errors import ExtractionError, SetupError, ValidationError
 from ..llm.base import resolve_llm, summarize_error
 from ..llm.tasks import LLMTasks, check_llm_tasks, extraction_models
 from ..models import (
@@ -64,10 +63,11 @@ class EntityOut(BaseModel):
     type: str
     name: str
     aliases: list[str] | None = None
+    _evidence: EvidenceInput | None = PrivateAttr(default=None)
 
 
 class EntitiesOut(BaseModel):
-    entities: list[EntityOut] = Field(default_factory=list)
+    entities: list[EntityOut]
 
 
 class RelationOut(BaseModel):
@@ -104,9 +104,6 @@ def _lenient_event_time(value: str | None) -> datetime | None:
     text = (value or "").strip()
     if not text:
         return None
-    if len(text) == 4 and text.isascii() and text.isdigit():
-        year = int(text)
-        return datetime(year, 1, 1, tzinfo=timezone.utc) if year >= 1 else None
     try:
         return parse_time(text, "event_time", relative=False)
     except ValidationError:
@@ -114,7 +111,7 @@ def _lenient_event_time(value: str | None) -> datetime | None:
 
 
 class RelationsOut(BaseModel):
-    relations: list[RelationOut] = Field(default_factory=list)
+    relations: list[RelationOut]
 
 
 class PreferenceOut(BaseModel):
@@ -124,6 +121,7 @@ class PreferenceOut(BaseModel):
     value_entity: str = Field(validation_alias=AliasChoices("value_entity", "value_name"))
     about_entity: str | None = Field(default=None, validation_alias=AliasChoices("about_entity", "about_name"))
     strength: float | None = None
+    _evidence: EvidenceInput | None = PrivateAttr(default=None)
 
     @property
     def subject_name(self) -> str:
@@ -151,7 +149,7 @@ class PreferenceOut(BaseModel):
 
 
 class PreferencesOut(BaseModel):
-    preferences: list[PreferenceOut] = Field(default_factory=list)
+    preferences: list[PreferenceOut]
 
 
 class StepOut(BaseModel):
@@ -215,7 +213,7 @@ class DecisionOut(BaseModel):
 
 
 class DecisionsOut(BaseModel):
-    decisions: list[DecisionOut] = Field(default_factory=list)
+    decisions: list[DecisionOut]
 
 
 _EntityOut = EntityOut
@@ -230,8 +228,21 @@ _DecisionsOut = DecisionsOut
 
 
 _log = logging.getLogger("selfgraph")
+
+
+def log_partial_failures(warnings: list[InsertWarning]) -> None:
+    """Log each extraction_partial_failure warning, so the CLI need not print it again.
+
+    @param warnings (list[InsertWarning]): the extraction's warnings.
+    @return (None): nothing.
+    """
+    for warning in warnings:
+        if warning.code == "extraction_partial_failure":
+            _log.warning("%s: %s", warning.code, warning.message)
+
+
 _FALLBACK_TYPE = "Thing"
-_LETTER = re.compile(f"[{LETTER_CLASS}]")
+_LETTER = LazyPattern(f"[{LETTER_CLASS}]")
 
 
 def _norm(name: str) -> str:
@@ -247,9 +258,18 @@ def _is_noise_name(name: str) -> bool:
     text = name.strip()
     if not text:
         return True
-    if len(text.split()) > 6:
+    if _is_long_name(text):
         return True
     return _LETTER.search(text) is None
+
+
+def _is_long_name(name: str) -> bool:
+    """Report whether a name has more than six words, too many for an entity name.
+
+    @param name (str): the candidate entity name.
+    @return (bool): True when the name is too long to become an entity.
+    """
+    return len(name.split()) > 6
 
 
 def _dropped(warnings: list[InsertWarning], kind: str, exc: ValidationError, rtype: str | None = None) -> None:
@@ -293,6 +313,9 @@ def _checked_output(result: object, schema: type[BaseModel], kind: str) -> BaseM
         hasattr(result, "__dict__") and not hasattr(result, kind)
     ):
         raise ExtractionError(f"{head}: {kind}: field required", code="invalid_llm_output")
+    value = result.get(kind) if isinstance(result, Mapping) else getattr(result, kind, [])
+    if not isinstance(value, (list, tuple)):
+        raise ExtractionError(f"{head}: {kind}: expected array", code="invalid_llm_output")
     try:
         return schema.model_validate(result, from_attributes=True)
     except PydanticValidationError as exc:
@@ -327,7 +350,7 @@ class LLMExtractor(_WarningSink):
         check_prompts(prompts)
         check_prompts(call_prompts)
         self._llm = resolve_llm(llm) if isinstance(llm, str) else llm
-        self._models = extraction_models(check_llm_tasks(llm_tasks), self._llm)
+        self._models = extraction_models(check_llm_tasks(llm_tasks), self._llm, llm)
         self._schema = schema
         self._source_id = source_id
         self._chunking = chunking
@@ -337,6 +360,7 @@ class LLMExtractor(_WarningSink):
         self._call_prompts = call_prompts
         self._call_instructions = call_instructions
         self._warnings: list[InsertWarning] = []
+        self.held: frozenset[str] | None = None
         entity_catalog, relation_catalog = render_schema_catalog(schema) if schema is not None else ("", "")
         self._catalogs = {"entities": entity_catalog, "relations": relation_catalog}
 
@@ -349,6 +373,21 @@ class LLMExtractor(_WarningSink):
         if catalog:
             instruction = f"{instruction}\n\n{catalog}" if instruction else catalog
         return render(template, text=text, instructions=instruction, name=object_type)
+
+    def settings(self) -> dict[str, Any]:
+        """Describe what decides this extractor's output: each pass's model id and its prompts around the text.
+
+        @return (dict[str, Any]): each pass's model id and rendered prompts, or None for a disabled pass.
+        """
+        return {
+            kind: None
+            if model is None
+            else {
+                "model": model_id if isinstance(model_id := getattr(model, "model_id", None), str) else None,
+                "prompts": list(self._messages(kind, "")),
+            }
+            for kind, model in self._models.items()
+        }
 
     async def extract(self, document: ParsedDocument) -> Extraction:
         self._warnings = []
@@ -400,7 +439,7 @@ class LLMExtractor(_WarningSink):
                         model.generate(system=system, user=user, output=schema),
                     )
                     return getattr(_checked_output(result, schema, kind), kind)
-                except ExtractionError:
+                except (ExtractionError, SetupError):
                     raise
                 except Exception as exc:  # noqa: BLE001
                     return InsertWarning(
@@ -423,26 +462,30 @@ class LLMExtractor(_WarningSink):
             raise
         for chunk in chunks:
             cid = chunk_id(chunk)
-            for kind, _schema, sink in kinds:
+            for _kind, _schema, sink in kinds:
                 outcome = next(outcomes)
                 if isinstance(outcome, InsertWarning):
                     self._warnings.append(outcome)
                     continue
-                if cid is not None and kind in ("relations", "decisions"):
+                if cid is not None:
                     outcome = [item.model_copy() for item in outcome]
                     for item in outcome:
                         item._evidence = EvidenceInput(source_id=self._source_id, chunk_id=cid)
                 sink.extend(outcome)
 
         failed = len(self._warnings)
+        lost: list[list[str]] = []
         facts = self._assemble(
-            raw_entities, raw_relations, raw_preferences, raw_decisions, self._warnings, self._schema
+            raw_entities, raw_relations, raw_preferences, raw_decisions, self._warnings, self._schema, lost
         )
+        whole = failed or not all(lost)
+        self.held = None if whole else frozenset(_norm(name) for names in lost for name in names)
         if failed and not (facts.entities or facts.relations or facts.preferences or facts.decisions):
             raise ExtractionError(
                 f"extraction failed for the whole input ({failed} of {len(tasks)} LLM calls failed); "
                 f"first: {self._warnings[0].message}"
             )
+        log_partial_failures(self._warnings)
         _log.debug(
             "LLM extraction: %d entities, %d relations from %d chunks (%d warnings)",
             len(facts.entities),
@@ -460,6 +503,7 @@ class LLMExtractor(_WarningSink):
         raw_decisions: list[DecisionOut],
         warnings: list[InsertWarning] | None = None,
         schema: Schema | None = None,
+        lost: list[list[str]] | None = None,
     ) -> Extraction:
         """Resolve extracted names to ids and assemble deduplicated facts, dropping invalid items.
 
@@ -469,13 +513,53 @@ class LLMExtractor(_WarningSink):
         @param raw_decisions (list[DecisionOut]): the extracted decisions, by name.
         @param warnings (list[InsertWarning] | None): receives one warning per dropped invalid item.
         @param schema (Schema | None): endpoint types for resolving ambiguous names.
+        @param lost (list[list[str]] | None): receives, per relation, preference, or decision dropped with a warning,
+            the names of it that did resolve.
         @return (Extraction): the assembled facts.
         """
         sink = warnings if warnings is not None else []
+        lost = lost if lost is not None else []
         registry: dict[str, EntityInput] = {}
         canonical: dict[bool, tuple[str, dict[str, list[EntityInput]]]] = {}
         rejected: set[str] = set()
         journal: list[tuple[str, EntityInput]] = []
+
+        def tagged(items: list) -> Iterator[Any]:
+            """Yield each item, then tie the warnings it caused to the chunk it came from.
+
+            @param items (list): the extracted items, each with the evidence of its chunk when known.
+            @return (Iterator[Any]): the items in order.
+            """
+            for item in items:
+                start = len(sink)
+                yield item
+                evidence = getattr(item, "_evidence", None)
+                if evidence is None:
+                    continue
+                for at in range(start, len(sink)):
+                    if sink[at].chunk_id is None:
+                        sink[at] = sink[at].model_copy(
+                            update={"source_id": evidence.source_id, "chunk_id": evidence.chunk_id}
+                        )
+
+        def noise(name: str) -> bool:
+            """Report whether a name is noise, warning once for a name dropped only for being too long.
+
+            @param name (str): the extracted name.
+            @return (bool): True when the name should not become an entity.
+            """
+            if not _is_noise_name(name):
+                return False
+            key = _norm(name)
+            if _is_long_name(name) and key not in rejected:
+                rejected.add(key)
+                sink.append(
+                    InsertWarning(
+                        code="extraction_partial_failure",
+                        message=f"dropped an extracted entity: name {name.strip()!r} has more than 6 words",
+                    )
+                )
+            return True
 
         def admit(ent: EntityInput) -> bool:
             try:
@@ -526,8 +610,8 @@ class LLMExtractor(_WarningSink):
             _ids._require_str("entity name", name)
             return [e for type_, names in canonical.values() for e in names.get(_ids._canonical_name(type_, name), [])]
 
-        for ent in raw_entities:
-            if not admit(ent) or _is_noise_name(ent.name):
+        for ent in tagged(raw_entities):
+            if not admit(ent) or noise(ent.name):
                 continue
             key = _ids.entity_id(ent.type, ent.name)
             clean_aliases = []
@@ -561,6 +645,7 @@ class LLMExtractor(_WarningSink):
                     _dropped(sink, "entity", exc)
                 return None
             if len(matches) > 1:
+                rejected.add(key)
                 sink.append(
                     InsertWarning(
                         code="extraction_partial_failure",
@@ -570,7 +655,7 @@ class LLMExtractor(_WarningSink):
                 return None
             ent = matches[0] if matches else None
             if ent is None:
-                if _is_noise_name(name) or key in rejected:
+                if key in rejected or noise(name):
                     return None
                 ent = EntityInput(type=_FALLBACK_TYPE, name=name.strip())
                 if not admit(ent):
@@ -578,6 +663,15 @@ class LLMExtractor(_WarningSink):
                     return None
                 register(_ids.entity_id(ent.type, ent.name), ent)
             return _ids.entity_id(ent.type, ent.name)
+
+        def hold(ends: list[tuple[str | None, str | None]]) -> None:
+            """Note the resolved names of an item that a name dropped with a warning keeps out of the facts.
+
+            @param ends (list[tuple[str | None, str | None]]): each name of the item with the id it resolved to.
+            @return (None): nothing.
+            """
+            if any(eid is None and name is not None and _norm(name) in rejected for name, eid in ends):
+                lost.append([name for name, eid in ends if name is not None and eid is not None])
 
         def endpoint_types(rtype: str, side: str) -> list[str]:
             for rel in schema.relations if schema else []:
@@ -611,7 +705,7 @@ class LLMExtractor(_WarningSink):
             return rid
 
         promoted: list[PreferenceOut] = []
-        for rel in raw_relations:
+        for rel in tagged(raw_relations):
             from_id = resolve(rel.from_name, endpoint_types(rel.type, "from"))
             to_id = resolve(rel.to_name, endpoint_types(rel.type, "to"))
             if from_id and to_id:
@@ -620,24 +714,28 @@ class LLMExtractor(_WarningSink):
                     value = registry.get(to_id)
                     if stance is not None and value is not None and value.type != _FALLBACK_TYPE:
                         key = lower(canonical_entity_type(value.type, schema))
-                        promoted.append(
-                            PreferenceOut(subject_name=rel.from_name, stance=stance, key=key, value_name=rel.to_name)
-                        )
+                        pref = PreferenceOut(subject_name=rel.from_name, stance=stance, key=key, value_name=rel.to_name)
+                        pref._evidence = rel._evidence
+                        promoted.append(pref)
                         continue
                     add_relation(
                         from_id, rel.type, to_id, rel.properties, _lenient_event_time(rel.event_time), rel._evidence
                     )
                 except ValidationError as exc:
                     _dropped(sink, "relation", exc, rel.type)
+                    lost.append([rel.from_name, rel.to_name])
+            else:
+                hold([(rel.from_name, from_id), (rel.to_name, to_id)])
 
         preferences: dict[str, PreferenceInput] = {}
         stated: set[tuple[str, str, str]] = set()
-        for index, pref in enumerate([*raw_preferences, *promoted]):
+        for index, pref in enumerate(tagged([*raw_preferences, *promoted])):
             mark = len(journal)
             subject_id = resolve(pref.subject_name)
             value_id = resolve(pref.value_name)
             if not (subject_id and value_id):
                 rollback(mark)
+                hold([(pref.subject_name, subject_id), (pref.value_name, value_id)])
                 continue
             if index >= len(raw_preferences) and (subject_id, pref.stance, value_id) in stated:
                 continue
@@ -647,6 +745,7 @@ class LLMExtractor(_WarningSink):
             except ValidationError as exc:
                 rollback(mark)
                 _dropped(sink, "preference", exc)
+                lost.append([pref.subject_name, pref.value_name])
                 continue
             stated.add((subject_id, pref.stance, value_id))
             if pid not in preferences:
@@ -660,16 +759,18 @@ class LLMExtractor(_WarningSink):
                 )
 
         decisions: dict[str, DecisionTraceInput] = {}
-        for dec in raw_decisions:
+        for dec in tagged(raw_decisions):
             mark = len(journal)
             actor_id = resolve(dec.actor_name)
             try:
-                _require_optional_text("decision summary", dec.summary)
-                _require_optional_text("decision rationale", dec.rationale)
+                _require_optional_text("decision summary", dec.summary, lines=True)
+                _require_optional_text("decision rationale", dec.rationale, lines=True)
                 tid = _ids.decision_id(actor_id, dec.title)
             except ValidationError as exc:
                 rollback(mark)
                 _dropped(sink, "decision", exc)
+                ends = [dec.actor_name, dec.outcome_name, *(n for s in dec.steps for n in (s.from_name, s.to_name))]
+                lost.append([name for name in ends if name is not None])
                 continue
             step_ids: list[str] = []
             for step in dec.steps:
@@ -680,6 +781,9 @@ class LLMExtractor(_WarningSink):
                         step_ids.append(add_relation(from_id, step.type, to_id, evidence=dec._evidence))
                     except ValidationError as exc:
                         _dropped(sink, "decision step", exc, step.type)
+                        lost.append([step.from_name, step.to_name])
+                else:
+                    hold([(step.from_name, from_id), (step.to_name, to_id)])
             if tid not in decisions:
                 decisions[tid] = DecisionTraceInput(
                     title=dec.title,

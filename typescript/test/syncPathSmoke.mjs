@@ -29,7 +29,7 @@ try {
   await configure({ ...DEFAULT_SETTINGS });
   const result = await callTool("sync_folder", { directory: "." });
   assert.equal(result.isError, false, JSON.stringify(result));
-  assert.deepEqual({ ...received }, { "note.md": text, "outside.md": null });
+  assert.deepEqual({ ...received }, { "project/note.md": text, "project/outside.md": null });
   console.log("Shipped MCP descriptor checks passed");
 } finally {
   process.chdir(cwd);

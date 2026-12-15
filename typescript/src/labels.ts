@@ -12,10 +12,16 @@ export const L_CHUNK = "Chunk";
 export const L_EVIDENCE = "Evidence";
 export const L_MERGE = "EntityMerge";
 export const L_MERGE_ENTRY = "EntityMergeEntry";
+export const L_TOMBSTONE = "Tombstone";
+export const L_EMBEDDING = "EntityEmbedding";
+export const L_SCHEMA = "GraphSchema";
+export const L_EDGE_KEY = "EdgeKey";
+export const L_WRITE_GENERATION = "WriteGeneration";
+export const L_SCHEDULE = "GraphSchedule";
 
 export const R_HAS_PROFILE = "HAS_PROFILE";
-export const R_PREFERS = "PREFERS";
-export const R_AVOIDS = "AVOIDS";
+const R_PREFERS = "PREFERS";
+const R_AVOIDS = "AVOIDS";
 export const R_MADE_DECISION = "MADE_DECISION";
 export const R_HAS_STEP = "HAS_STEP";
 export const R_FROM = "FROM";
@@ -36,6 +42,12 @@ export const LABELS: readonly string[] = [
   L_EVIDENCE,
   L_MERGE,
   L_MERGE_ENTRY,
+  L_TOMBSTONE,
+  L_EMBEDDING,
+  L_SCHEMA,
+  L_EDGE_KEY,
+  L_WRITE_GENERATION,
+  L_SCHEDULE,
 ];
 
 export const EDGE_TYPES: ReadonlySet<string> = new Set([

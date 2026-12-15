@@ -34,9 +34,11 @@ def test_339_empty_extracted_property(graph, key):
     assert warning.message == "dropped an extracted relation property: properties keys cannot be empty or whitespace"
 
 
-@pytest.mark.parametrize("operation", ["facts", "text", "create"])
-@pytest.mark.parametrize("reply", [{"retired": "bad"}, {"retired": [None]}])
-def test_336_invalid_verdict_before_writes(graph, operation, reply):
+class UpstreamError(Exception):
+    pass
+
+
+def judged_write(graph, operation, reply):
     run(
         graph.insert.facts(
             {
@@ -48,7 +50,7 @@ def test_336_invalid_verdict_before_writes(graph, operation, reply):
     before = run(graph.relations.list()).items
     graph._llm.responses["_Verdict"] = reply
     extraction(graph)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(ExtractionError) as caught:
         if operation == "text":
             run(graph.insert.text("A knows C.", source_id="new-source"))
         elif operation == "create":
@@ -66,13 +68,37 @@ def test_336_invalid_verdict_before_writes(graph, operation, reply):
     assert run(graph.relations.list()).items == before
     assert run(graph.entities.get("t:d")) is None
     assert run(graph.store.get_node(graph.namespace, "Source", "new-source")) is None
-    assert isinstance(caught.value, ExtractionError)
-    assert (caught.value.code, caught.value.field, caught.value.hint) == (
-        "invalid_llm_output",
-        "retired",
-        HINTS["invalid_llm_output"],
+    return caught.value
+
+
+@pytest.mark.parametrize("operation", ["facts", "text", "create"])
+@pytest.mark.parametrize("reply", [{"retired": "bad"}, {"retired": [None]}])
+def test_336_invalid_verdict_before_writes(graph, operation, reply):
+    error = judged_write(graph, operation, reply)
+    assert (error.code, error.field, error.hint) == ("invalid_llm_output", "retired", HINTS["invalid_llm_output"])
+    assert str(error) == "LLM client returned an invalid contradiction verdict"
+
+
+@pytest.mark.parametrize("operation", ["facts", "text", "create"])
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        (UpstreamError("upstream overloaded"), "UpstreamError: upstream overloaded"),
+        (TimeoutError("timed out"), "TimeoutError: timed out"),
+    ],
+)
+def test_judge_llm_failure_is_coded(graph, operation, reply, reason):
+    error = judged_write(graph, operation, reply)
+    assert (error.code, error.field, error.hint, error.retryable) == (
+        "extraction_failed",
+        None,
+        HINTS["extraction_failed"],
+        False,
     )
-    assert str(caught.value) == "LLM client returned an invalid contradiction verdict"
+    assert str(error) == f"LLM contradiction judge failed: {reason}"
+    assert error.__cause__ is reply
+    coded = ExtractionError("LLM authentication failed for provider openai", code="llm_auth_failed")
+    assert judged_write(graph, operation, coded) is coded
 
 
 BLANK_NAME = "dropped an extracted entity: entity name cannot be empty"

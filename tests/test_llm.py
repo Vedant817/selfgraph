@@ -3,19 +3,31 @@ import errno
 import json
 import logging
 import re
+import threading
+import time
 from dataclasses import replace
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from helpers import run
+from helpers import empty_reply, run
 
-from selfgraph import LLMConfig, SelfGraph, ValidationError
+from selfgraph import ExtractionError, LLMConfig, SelfGraph, ValidationError
 from selfgraph._ops import _require_text
 from selfgraph.errors import error_reason, surface_hint
 from selfgraph.extraction import chunking
 from selfgraph.extraction.chunking import _chunk_by_chars, chunk_text, count_tokens
 from selfgraph.extraction.extractor import LLMExtractor, _EntitiesOut, _EntityOut, _RelationsOut
-from selfgraph.llm.base import _fatal, _require_provider, _sends_temperature, resolve_llm, summarize_error
+from selfgraph.llm import base as llm_base
+from selfgraph.llm.base import (
+    _fatal,
+    _require_provider,
+    _retry_delay,
+    _sends_temperature,
+    build_embedder,
+    resolve_llm,
+    summarize_error,
+)
 from selfgraph.models import ParsedDocument
 from selfgraph.runtime import GraphSettings, _build_llm, check_settings, settings_from_env
 from selfgraph.stores.falkordb import FalkorDBStore
@@ -110,6 +122,26 @@ def test_summarize_error_masks_a_base_url_the_provider_quotes():
     assert "https://***@llm.example/v1" in summary
 
 
+def test_summarize_error_names_the_host_and_reason_of_a_refused_connection():
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    try:
+        try:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=5)
+            except OSError:
+                raise RuntimeError("Connection error.")  # noqa: B904
+        except RuntimeError:
+            raise RuntimeError("litellm.InternalServerError: OpenAIException - Connection error.")  # noqa: B904
+    except RuntimeError as exc:
+        refused = exc
+    assert summarize_error(refused, f"http://127.0.0.1:{port}/v1") == f"connection refused 127.0.0.1:{port}"
+    assert summarize_error(refused) == "connection refused"
+
+
 def test_llm_config_errors_never_leak_the_api_key_in_a_traceback():
     import traceback
 
@@ -128,6 +160,34 @@ def test_llm_config_errors_never_leak_the_api_key_in_a_traceback():
     with pytest.raises(ValidationError) as caught:
         resolve_llm(missing_model)
     assert secret not in tb(caught.value)
+
+
+def test_llm_config_masks_the_api_key_when_printed_dumped_or_logged(caplog, monkeypatch):
+    secret = "sk-" + "s3cr3t"
+    config = LLMConfig(provider="openai", model="gpt-4o-mini", api_key=secret)
+    with caplog.at_level(logging.INFO):
+        logging.getLogger("selfgraph.test").info("config: %s %r", config, config)
+    shown = [repr(config), str(config), str(config.model_dump()), config.model_dump_json(), caplog.text]
+    assert all(secret not in text for text in shown)
+    assert "api_key=SecretStr('**********')" in repr(config)
+    assert '"api_key":"**********"' in config.model_dump_json()
+    assert LLMConfig(**config.model_dump()).api_key.get_secret_value() == secret
+    with pytest.raises(ValidationError) as caught:
+        LLMConfig.model_validate_json(config.model_dump_json())
+    assert str(caught.value) == "invalid llm config: api_key: the masked placeholder is not a key; pass the real key"
+    assert (caught.value.code, caught.value.field) == ("invalid_argument", "api_key")
+    litellm = pytest.importorskip("litellm")
+    sent = {}
+
+    async def acompletion(**kwargs):
+        sent.update(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    llm = resolve_llm(config.model_copy(update={"max_retries": 0}))
+    with pytest.raises(Exception, match="stop"):
+        run(llm.generate(system="s", user="u", output=_RelationsOut))
+    assert sent["api_key"] == secret
 
 
 def test_errors_are_summarized_to_one_capped_line_and_gemini_gets_no_temperature():
@@ -340,6 +400,48 @@ def test_settings_build_the_llm_config():
         _build_llm(GraphSettings(llm_model="openai/m", llm_timeout="soon"))
 
 
+def test_llm_max_tokens_is_checked_the_same_on_config_settings_and_tasks():
+    assert LLMConfig(provider="openai", model="m").max_tokens is None
+    assert _build_llm(GraphSettings(llm_model="openai/m", llm_max_tokens=" 300 ")).max_tokens == 300
+    for value in (0, -1, True, "5", 2.0, 2**53):
+        with pytest.raises(ValidationError) as caught:
+            LLMConfig(provider="openai", model="m", max_tokens=value)
+        assert (caught.value.code, caught.value.field) == ("invalid_argument", "max_tokens")
+    with pytest.raises(ValidationError, match="llm_max_tokens must be a positive integer, got '0'"):
+        check_settings(GraphSettings(llm_max_tokens="0"))
+    assert check_settings(GraphSettings(llm_tasks='{"entities":{"max_tokens":4000}}')).llm_tasks == {
+        "entities": {"max_tokens": 4000}
+    }
+    for task in ('{"entities":{"max_tokens":0}}', '{"relations":{"max_tokens":true}}', '{"seeds":{"max_tokens":5}}'):
+        with pytest.raises(ValidationError, match="must be an object with optional enabled") as caught:
+            check_settings(GraphSettings(llm_tasks=task))
+        assert caught.value.code == "invalid_setting"
+
+
+def test_every_llm_call_sends_max_tokens_and_a_cut_off_reply_names_it(monkeypatch):
+    pytest.importorskip("instructor")
+    litellm = pytest.importorskip("litellm")
+    sent = []
+
+    async def acompletion(**kwargs):
+        sent.append(kwargs["max_tokens"])
+        function = {"name": "_RelationsOut", "arguments": '{"relations": [{"from_entity": "Ann"'}
+        message = {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": function}]}
+        return litellm.ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "length"}])
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    for limit, shown in ((None, 8192), (50, 50)):
+        config = LLMConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test", max_retries=2, max_tokens=limit)
+        with pytest.raises(ExtractionError) as caught:
+            run(resolve_llm(config).generate(system="s", user="u", output=_RelationsOut))
+        assert caught.value.code == "invalid_llm_output"
+        assert str(caught.value) == (
+            f"LLM model 'gpt-4o-mini' stopped at max_tokens {shown} before finishing its reply; raise max_tokens "
+            "in the LLM config or llm_tasks, or pass the llm_max_tokens option (or SELFGRAPH_LLM_MAX_TOKENS)"
+        )
+    assert sent == [8192, 50]
+
+
 LLM_TIMEOUTS = [("30", 30.0), (" 1.5 ", 1.5), ("+2", 2.0), (".5", 0.5), ("5.", 5.0), ("1e1", 10.0), ("1E+1", 10.0)]
 LLM_CONCURRENCIES = [
     ("7", 7),
@@ -459,7 +561,7 @@ def test_chunks_extract_concurrently_up_to_the_setting_and_merge_in_order():
             if output is _EntitiesOut:
                 await asyncio.sleep(0.03 if "Chunk0" in user else 0)
                 return _EntitiesOut(entities=[_EntityOut(type="Word", name=re.search(r"Chunk\d+", user).group(0))])
-            return output()
+            return empty_reply(output)
 
     text = " ".join(f"Chunk{i} filler words here. " * 300 for i in range(6))
     document = ParsedDocument(text=text, media_type="text/plain")
@@ -483,6 +585,190 @@ def test_reply_quoting_invalid_api_key_is_not_an_auth_failure(wrapped):
         "LLM authentication failed for provider openai: check the API key, set by "
         "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
     )
+
+
+class _RateLimited(Exception):
+    def __init__(self, status: int, headers: dict[str, str]) -> None:
+        super().__init__("slow down")
+        self.status_code = status
+        self.litellm_response_headers = headers
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "attempt", "wait"),
+    [
+        (429, {"Retry-After": "7"}, 0, 7.0),
+        (503, {"retry-after-ms": "250"}, 0, 0.25),
+        (429, {"retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"}, 0, 2.0),
+        (500, {"retry-after": "600"}, 1, 4.0),
+        (502, {}, 2, 8.0),
+        (400, {"retry-after": "1"}, 0, None),
+        (409, {}, 0, 2.0),
+        (408, {"retry-after": "1"}, 0, 1.0),
+        (408, {}, 0, None),
+    ],
+)
+def test_853_retry_delay_honours_retry_after_and_backs_off(status, headers, attempt, wait):
+    exc = InstructorRetryException(_RateLimited(status, headers))
+    assert _retry_delay(exc, attempt) == wait
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "status"),
+    [
+        ("anthropic", "claude-sonnet-4-5", 429),
+        ("anthropic", "claude-sonnet-4-5", 503),
+        ("gemini", "gemini-2.5-flash", 429),
+        ("gemini", "gemini-2.5-flash", 500),
+        ("openai", "gpt-4o", 429),
+        ("anthropic", "claude-sonnet-4-5", 408),
+        ("anthropic", "claude-sonnet-4-5", 409),
+        ("gemini", "gemini-2.5-flash", 408),
+        ("gemini", "gemini-2.5-flash", 409),
+        ("openai", "gpt-4o", 408),
+        ("openai", "gpt-4o", 409),
+    ],
+)
+def test_853_rate_limits_and_server_errors_are_retried_for_every_provider(monkeypatch, provider, model, status):
+    pytest.importorskip("instructor")
+    pytest.importorskip("litellm")
+    hits: list[int] = []
+    waits: list[float | None] = []
+
+    def recorded(exc: BaseException, attempt: int) -> float | None:
+        waits.append(_retry_delay(exc, attempt))
+        return waits[-1]
+
+    monkeypatch.setattr(llm_base, "_retry_delay", recorded)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            hits.append(1)
+            body = b'{"error":{"message":"slow down"}}'
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("retry-after-ms", "50")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    config = LLMConfig(provider=provider, model=model, api_key="fake", base_url=base, max_retries=3, timeout=10)
+    try:
+        with pytest.raises(Exception, match="slow down"):
+            run(resolve_llm(config).generate(system="s", user="u", output=_EntityOut))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(hits) == 4
+    assert waits == [0.05, 0.05, 0.05]
+
+
+def _holds(value: object, secret: str, seen: set[int]) -> bool:
+    """Report whether a value, its attributes, items, or exception chain holds a secret string.
+
+    @param value (object): the value to search.
+    @param secret (str): the secret.
+    @param seen (set[int]): ids already searched.
+    @return (bool): True when the secret is found.
+    """
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    if isinstance(value, (str, bytes)):
+        return secret in (value if isinstance(value, str) else value.decode("latin-1"))
+    if isinstance(value, dict):
+        return any(_holds(v, secret, seen) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_holds(v, secret, seen) for v in value)
+    if isinstance(value, (int, float, type)) or value is None:
+        return False
+    parts = [*getattr(value, "__dict__", {}).values()]
+    parts += [getattr(value, name, None) for cls in type(value).__mro__ for name in getattr(cls, "__slots__", ())]
+    if isinstance(value, BaseException):
+        parts += [value.__cause__, value.__context__, *value.args]
+    return any(_holds(v, secret, seen) for v in parts)
+
+
+@pytest.mark.parametrize(
+    ("call", "status", "raised"),
+    [("generate", 401, ExtractionError), ("generate", 500, Exception), ("embed", 401, ExtractionError)],
+)
+def test_llm_errors_do_not_hold_the_api_key(call, status, raised):
+    pytest.importorskip("instructor")
+    pytest.importorskip("litellm")
+    secret = "sk-" + "s3cr3t"
+    sent: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            sent.append(self.headers.get("authorization", ""))
+            body = b'{"error":{"message":"nope"}}'
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    config = LLMConfig(provider="openai", model="m", api_key=secret, base_url=base, max_retries=0, timeout=10)
+    try:
+        with pytest.raises(raised) as caught:
+            if call == "generate":
+                run(resolve_llm(config).generate(system="s", user="u", output=_EntityOut))
+            else:
+                run(build_embedder(config).embed(["x"]))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sent == [f"Bearer {secret}"]
+    assert not _holds(caught.value, secret, set())
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_853_client_side_timeout_is_not_retried(provider):
+    pytest.importorskip("instructor")
+    pytest.importorskip("litellm")
+    hits: list[int] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            time.sleep(1)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    class CountingServer(ThreadingHTTPServer):
+        def verify_request(self, request, client_address) -> bool:
+            hits.append(1)
+            return True
+
+    server = CountingServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    config = LLMConfig(provider=provider, model="m", api_key="fake", base_url=base, max_retries=3, timeout=0.2)
+    try:
+        with pytest.raises(Exception, match="Timeout"):
+            run(resolve_llm(config).generate(system="s", user="u", output=_EntityOut))
+        deadline = time.monotonic() + 10
+        while not hits and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(hits) == 1
 
 
 def _fake_anthropic(monkeypatch, reply: dict) -> tuple[list[dict], list[str]]:
@@ -553,3 +839,27 @@ def test_models_that_reject_a_forced_tool_get_auto_tool_choice_without_a_litellm
             )
         )
         assert run(llm.generate(system="s", user="u", output=_RelationsOut)).model_dump() == out.model_dump()
+
+
+def test_a_reply_without_the_pass_list_is_retried_and_fails_extraction(monkeypatch):
+    pytest.importorskip("instructor")
+    litellm = pytest.importorskip("litellm")
+    calls: list[str] = []
+
+    async def acompletion(**kwargs):
+        name = kwargs["tools"][0]["function"]["name"]
+        calls.append(name)
+        function = {"name": name, "arguments": json.dumps({"items": [{"type": "Person", "name": "Ann"}]})}
+        message = {"role": "assistant", "tool_calls": [{"id": "t1", "type": "function", "function": function}]}
+        return litellm.ModelResponse(choices=[{"index": 0, "message": message, "finish_reason": "tool_calls"}])
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+    llm = resolve_llm(LLMConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test", max_retries=1))
+    document = ParsedDocument(text="Ann works at Acme.", media_type="text/plain")
+    with pytest.raises(ExtractionError) as caught:
+        run(LLMExtractor(llm).extract(document))
+    assert caught.value.code == "extraction_failed"
+    assert str(caught.value).startswith(
+        "extraction failed for the whole input (4 of 4 LLM calls failed); first: entities extraction failed on chunk 0:"
+    )
+    assert sorted(calls) == sorted(["EntitiesOut", "RelationsOut", "PreferencesOut", "DecisionsOut"] * 2)

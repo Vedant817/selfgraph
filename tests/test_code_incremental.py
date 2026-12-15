@@ -8,6 +8,7 @@ from helpers import fresh_graph, mcp_session, run
 
 from selfgraph import ValidationError
 from selfgraph.cli import _code_watch, build_parser, dispatch
+from selfgraph.errors import install_command
 
 pytest.importorskip("tree_sitter_python")
 
@@ -67,11 +68,52 @@ def test_edit_rename_and_delete_retire_what_the_files_no_longer_contain(tmp_path
     assert contains == {"function:a.py:new", "function:d.py:keep"}
     old = run(g.relations.list(to_entity="function:a.py:old", include_invalidated=True)).items
     assert [r.invalidated_at is not None for r in old] == [True]
+    assert [h.id for h in run(g.search("old keep", kinds=["entity"])).hits] == ["function:d.py:keep"]
     (root / "d.py").unlink()
     kept = run(g.code.index(str(root), remove_missing=False))
     assert statuses(kept) == {} and run(g.relations.list(to_entity="function:d.py:keep")).items
     with pytest.raises(ValidationError, match="remove_missing must be a boolean"):
         run(g.code.index(str(root), remove_missing="no"))
+
+
+def test_retirements_warn_once_per_file_and_the_result_has_run_totals(tmp_path):
+    root = tree(
+        tmp_path,
+        {"a.py": "def f():\n    pass\n\n\ndef g():\n    f()\n\n\ndef h():\n    g()\n", "b.py": "def b():\n    pass\n"},
+    )
+    g = fresh_graph("code-retired")
+    run(g.code.index(str(root)))
+    (root / "a.py").write_text("def h():\n    pass\n", encoding="utf-8")
+    (root / "b.py").unlink()
+    (root / "c.py").write_text("def c():\n    pass\n", encoding="utf-8")
+    result = run(g.code.index(str(root)))
+    assert [(w.code, w.source_id, w.message) for w in result.warnings] == [
+        (
+            "fact_retired_by_source",
+            "a.py",
+            "6 relations were retired: source a.py no longer states them; its source_diff.retired lists them",
+        ),
+        (
+            "fact_retired_by_source",
+            "b.py",
+            "1 relation was retired: source b.py was removed; its source_diff.retired lists them",
+        ),
+    ]
+    assert result.totals.model_dump() == {
+        "files": {"added": 1, "updated": 1, "unchanged": 0, "removed": 1},
+        "skipped": 0,
+        "entities": 4,
+        "relations": 2,
+        "retired": 7,
+    }
+
+
+def test_code_index_runs_when_git_is_not_on_the_path(tmp_path, monkeypatch, capsys):
+    root = tree(tmp_path, {"a.py": "def a():\n    pass\n"})
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-here"))
+    g = fresh_graph("code-no-git")
+    run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--language", "python"])))
+    assert [f["status"] for f in json.loads(capsys.readouterr().out)["files"]] == ["added"]
 
 
 def test_cli_code_index_runs_once_watches_and_rejects_a_bad_limit(tmp_path, capsys):
@@ -80,7 +122,9 @@ def test_cli_code_index_runs_once_watches_and_rejects_a_bad_limit(tmp_path, caps
     run(dispatch(g, build_parser().parse_args(["code", "index", str(root), "--language", "python"])))
     assert [f["status"] for f in json.loads(capsys.readouterr().out)["files"]] == ["added", "added"]
     watched = fresh_graph("code-watch")
-    lines = _code_watch(watched, build_parser().parse_args(["code", "index", str(root), "--watch", "0.01"]))
+    lines = _code_watch(
+        watched, build_parser().parse_args(["code", "index", "--watch", "--watch-interval", "0.01", str(root)])
+    )
     assert [run(anext(lines)) for _ in range(2)] == [
         "added a.py (1 added, 0 kept, 0 retired)",
         "added b.py (1 added, 0 kept, 0 retired)",
@@ -109,3 +153,36 @@ def test_mcp_index_code_reads_only_inside_the_working_directory(tmp_path, monkey
             monkeypatch.chdir(base)
             with pytest.raises(ValidationError, match="which is the home or filesystem root here"):
                 run(srv.index_code())
+
+
+def test_only_a_language_or_grammar_skip_keeps_its_index_and_a_run_without_grammars_warns(tmp_path, monkeypatch):
+    root = tree(tmp_path, {"a.py": "def a():\n    b()\n\n\ndef b():\n    pass\n"})
+    g = fresh_graph("code-skip")
+    run(g.code.index(str(root)))
+    before = len(run(g.relations.list(limit=100)).items)
+    other = run(g.code.index(str(root), languages=["go"]))
+    assert [(s.path, s.reason) for s in other.skipped] == [("a.py", "not_selected")]
+    assert (statuses(other), other.warnings) == ({}, [])
+    monkeypatch.setattr("selfgraph.code._index.available", lambda language: False)
+    bare = run(g.code.index(str(root)))
+    assert [(s.path, s.reason) for s in bare.skipped] == [("a.py", "grammar_missing")] and statuses(bare) == {}
+    assert [(w.code, w.message) for w in bare.warnings] == [
+        (
+            "grammar_missing",
+            "no file was parsed because no grammar is installed for Python; install them with "
+            f"{install_command('code')} in Python, or npm install web-tree-sitter and the grammar packages of your "
+            "languages in TypeScript",
+        )
+    ]
+    monkeypatch.undo()
+    assert len(run(g.relations.list(limit=100)).items) == before > 0
+    (root / "a.py").unlink()
+    assert statuses(run(g.code.index(str(root)))) == {"a.py": "removed"}
+    tree(root, {"b.py": "def b():\n    c()\n\n\ndef c():\n    pass\n", "d.py": "def d():\n    pass\n"})
+    run(g.code.index(str(root)))
+    (root / "b.py").write_text("def e():\n    pass\n" + "#" * 200, encoding="utf-8")
+    (root / "d.py").write_bytes(b"\x00\x01\x02")
+    changed = run(g.code.index(str(root), limits={"file_bytes": 100}))
+    assert sorted((s.path, s.reason) for s in changed.skipped) == [("b.py", "too_large"), ("d.py", "binary")]
+    assert statuses(changed) == {"b.py": "removed", "d.py": "removed"}
+    assert run(g.relations.list(limit=100)).items == []

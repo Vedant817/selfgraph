@@ -1,23 +1,8 @@
-import neo4j, {
-  type AuthToken,
-  type Config,
-  type Driver,
-  isDate,
-  isDateTime,
-  isDuration,
-  isInt,
-  isLocalDateTime,
-  isLocalTime,
-  isNode,
-  isPath,
-  isPoint,
-  isRelationship,
-  isTime,
-  type QueryResult,
-  type Result,
-} from "neo4j-driver";
+import type neo4j from "neo4j-driver";
+import type { AuthToken, Config, Driver, QueryResult, Result } from "neo4j-driver";
 
 import {
+  connectionLost,
   connectionReason,
   errorMessage,
   escapeControls,
@@ -29,9 +14,10 @@ import {
   TransientError,
   ValidationError,
 } from "../errors.js";
+import { isMissing, packageRequire } from "../internal/optional.js";
 import { isPlainObject, pyRepr } from "../internal/py.js";
 import { type CypherResult, checkResultDepth, type JsonValue } from "../models.js";
-import { type CounterName, graphProperties, WRITE_COUNTER_NAMES } from "./cypherPrimitives.js";
+import { CONNECT_TIMEOUT, type CounterName, graphProperties, WRITE_COUNTER_NAMES } from "./cypherPrimitives.js";
 
 const COUNTER_NAMES: ReadonlyArray<readonly [CounterName, string]> = [
   ...WRITE_COUNTER_NAMES,
@@ -39,9 +25,29 @@ const COUNTER_NAMES: ReadonlyArray<readonly [CounterName, string]> = [
   ["labelsRemoved", "labels_removed"],
 ];
 
+let driverModule: typeof neo4j | undefined;
+
+/**
+ * Load neo4j-driver on first use, so an app that never opens a Bolt store never loads it.
+ *
+ * @return (typeof neo4j): the driver's default export; throws StoreError with code missing_package when it is not installed.
+ */
+function neo4jDriver(): typeof neo4j {
+  if (driverModule) return driverModule;
+  try {
+    driverModule = (packageRequire()("neo4j-driver") as { default: typeof neo4j }).default;
+  } catch (exc) {
+    if (!isMissing(exc, "neo4j-driver")) throw exc;
+    throw new StoreError("the 'neo4j-driver' Bolt driver is required; npm install neo4j-driver", {
+      code: "missing_package",
+      cause: exc,
+    });
+  }
+  return driverModule;
+}
+
 export type BoltAuth = string | readonly [string, string] | AuthToken | null | undefined;
 
-const BOLT_CONNECT_TIMEOUT_MS = 10_000;
 const AUTH_MARKERS = ["security.unauthorized", "security.unauthenticated", "autherror", "authentication failure"];
 const MISSING_DB_MARKERS = [
   "databasenotfound",
@@ -61,7 +67,12 @@ const SYNTAX_MARKERS = ["syntax", "parsing error", "parse error"];
 const BOLT_SCHEMES = ["bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"];
 const DETAIL_CHARS = 120;
 
-export interface BoltStoreOptions extends Config {
+export interface BoltDriverConfig extends Omit<Config, "connectionTimeout" | "connectionAcquisitionTimeout"> {
+  connectionTimeout?: number;
+  connectionAcquisitionTimeout?: number;
+}
+
+export interface BoltStoreOptions extends BoltDriverConfig {
   auth?: BoltAuth;
   database?: string | null;
 }
@@ -77,22 +88,23 @@ export function errorCode(exc: unknown): string {
 }
 
 /**
- * Classify a Bolt driver error as a login failure, a missing database, or an unreachable server.
+ * Classify a Bolt error as a failed login, a missing database, a dropped connection, or an unreachable server.
  *
  * @param exc (unknown): the driver error.
- * @return ("auth" | "database" | "unreachable" | null): the failure, or null when the error is something else.
+ * @return ("auth" | "database" | "lost" | "unreachable" | null): the failure, or null when the error is something else.
  */
-export function boltFailure(exc: unknown): "auth" | "database" | "unreachable" | null {
+export function boltFailure(exc: unknown): "auth" | "database" | "lost" | "unreachable" | null {
   const name = exc instanceof Error ? exc.name : "";
   const lowered = `${errorCode(exc)} ${name} ${errorMessage(exc)}`.toLowerCase();
   if (AUTH_MARKERS.some((k) => lowered.includes(k))) return "auth";
   if (MISSING_DB_MARKERS.some((k) => lowered.includes(k))) return "database";
+  if (connectionLost(exc)) return "lost";
   if (UNREACHABLE_MARKERS.some((k) => lowered.includes(k))) return "unreachable";
   return null;
 }
 
 /**
- * Map a Bolt login failure, missing database, or unreachable server to a plain StoreError.
+ * Map a failed login, missing database, or unreachable server to a StoreError, and a drop to a TransientError.
  *
  * @param exc (unknown): the driver error.
  * @param uri (string): the Bolt URI, for the message.
@@ -113,13 +125,53 @@ export function boltError(exc: unknown, uri: string, database: string | null): S
       code: "database_not_found",
     });
   }
-  if (failure === "unreachable") {
-    return new StoreError(`could not connect to ${maskUri(uri)}: ${redactUri(connectionReason(exc), uri)}`, {
+  if (failure === "lost") {
+    return new TransientError(`lost the connection to ${maskUri(uri)}: ${redactUri(connectionReason(exc), uri)}`, {
       cause: exc,
-      code: "store_unreachable",
+      code: "connection_lost",
     });
   }
+  if (failure === "unreachable") return unreachableError(exc, uri);
   return null;
+}
+
+/**
+ * The store_unreachable error for a Bolt server that could not be connected to.
+ *
+ * @param exc (unknown): the driver error.
+ * @param uri (string): the Bolt URI, for the message.
+ * @return (StoreError): the error to throw.
+ */
+function unreachableError(exc: unknown, uri: string): StoreError {
+  return new StoreError(`could not connect to ${maskUri(uri)}: ${redactUri(connectionReason(exc), uri)}`, {
+    cause: exc,
+    code: "store_unreachable",
+  });
+}
+
+/**
+ * Keep a connection_lost error only when a new connection opens, since the driver words a failed connect the same way.
+ *
+ * @param err (unknown): the mapped error.
+ * @param driver (Driver): the driver, to open a new connection.
+ * @param uri (string): the Bolt URI, for the message.
+ * @param database (string | null): the database name.
+ * @return (unknown): err, or the error a new connection fails with.
+ */
+export async function confirmLost(
+  err: unknown,
+  driver: Driver,
+  uri: string,
+  database: string | null,
+): Promise<unknown> {
+  if (!(err instanceof TransientError) || err.code !== "connection_lost") return err;
+  try {
+    await driver.getServerInfo(database ? { database } : {});
+    return err;
+  } catch (exc) {
+    const mapped = boltError(exc, uri, database);
+    return mapped === null || mapped instanceof TransientError ? unreachableError(exc, uri) : mapped;
+  }
 }
 
 /**
@@ -182,16 +234,31 @@ export function parseAuth(auth: unknown, defaultUser = "neo4j"): [string, string
 }
 
 /**
+ * Open a Bolt driver and keep it off the store's enumerable fields, so JSON and inspect never reach its credentials.
+ *
+ * @param store (object): the store that holds the driver.
+ * @param uri (string): the Bolt URI.
+ * @param auth (BoltAuth): the auth, as openDriver takes it.
+ * @param config (BoltDriverConfig): extra driver config.
+ * @return (Driver): the driver.
+ */
+export function hiddenDriver(store: object, uri: string, auth: BoltAuth, config: BoltDriverConfig): Driver {
+  const driver = openDriver(uri, auth, config);
+  Object.defineProperty(store, "driver", { value: driver, enumerable: false, writable: true, configurable: true });
+  return driver;
+}
+
+/**
  * Open a Bolt driver with bounded connect timeouts.
  *
  * Throws ValidationError on an unencoded user or password and StoreError on a malformed URI or driver config.
  *
  * @param uri (string): the Bolt URI.
  * @param auth (BoltAuth): "user:password", a bare token (user neo4j), a [user, password] pair, a driver token, or null.
- * @param config (Config): extra driver config; connectionTimeout and connectionAcquisitionTimeout default to 10 s.
+ * @param config (BoltDriverConfig): extra driver config; connectionTimeout and connectionAcquisitionTimeout are in seconds and default to 10.
  * @return (Driver): the driver.
  */
-export function openDriver(uri: string, auth: BoltAuth, config: Config): Driver {
+export function openDriver(uri: string, auth: BoltAuth, config: BoltDriverConfig): Driver {
   requireEncodedUserinfo(uri);
   const scheme = splitScheme(uri)[0].toLowerCase();
   if (scheme && !BOLT_SCHEMES.includes(scheme)) {
@@ -200,13 +267,15 @@ export function openDriver(uri: string, auth: BoltAuth, config: Config): Driver 
       field: "uri",
     });
   }
+  const driver = neo4jDriver();
   const pair = isPlainObject(auth) && typeof auth.scheme === "string" ? null : parseAuth(auth);
-  const token = pair === null ? (auth as AuthToken | undefined) || undefined : neo4j.auth.basic(pair[0], pair[1]);
+  const token = pair === null ? (auth as AuthToken | undefined) || undefined : driver.auth.basic(pair[0], pair[1]);
+  const { connectionTimeout = CONNECT_TIMEOUT, connectionAcquisitionTimeout = CONNECT_TIMEOUT, ...rest } = config;
   try {
-    return neo4j.driver(uri, token, {
-      connectionTimeout: BOLT_CONNECT_TIMEOUT_MS,
-      connectionAcquisitionTimeout: BOLT_CONNECT_TIMEOUT_MS,
-      ...config,
+    return driver.driver(uri, token, {
+      ...rest,
+      connectionTimeout: connectionTimeout * 1000,
+      connectionAcquisitionTimeout: connectionAcquisitionTimeout * 1000,
     });
   } catch (exc) {
     throw new StoreError(
@@ -226,8 +295,8 @@ export function openDriver(uri: string, auth: BoltAuth, config: Config): Driver 
  * @return (unknown): the Bolt-ready value.
  */
 function toBolt(value: unknown): unknown {
-  if (typeof value === "number") return Number.isSafeInteger(value) ? neo4j.int(value) : value;
-  if (typeof value === "bigint") return neo4j.int(value.toString());
+  if (typeof value === "number") return Number.isSafeInteger(value) ? neo4jDriver().int(value) : value;
+  if (typeof value === "bigint") return neo4jDriver().int(value.toString());
   if (Array.isArray(value)) return value.map(toBolt);
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
@@ -248,6 +317,19 @@ export const toBoltParams = (params: Record<string, unknown> | null | undefined)
  */
 function fromBolt(value: unknown): unknown {
   if (value === null || value === undefined) return null;
+  const {
+    isDate,
+    isDateTime,
+    isDuration,
+    isInt,
+    isLocalDateTime,
+    isLocalTime,
+    isNode,
+    isPath,
+    isPoint,
+    isRelationship,
+    isTime,
+  } = neo4jDriver();
   if (isInt(value)) return value.inSafeRange() ? value.toNumber() : value.toBigInt();
   if (isNode(value) || isRelationship(value)) return fromBolt(graphProperties(value.properties));
   if (isPath(value)) {

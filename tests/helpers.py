@@ -13,8 +13,9 @@ from typing import Any
 import pytest
 
 import selfgraph
-from selfgraph import Neo4jStore, SelfGraph
-from selfgraph.errors import HINTS
+from selfgraph import KuzuStore, LadybugStore, Neo4jStore, SelfGraph
+from selfgraph.client import _UNISOLATED_WARNED
+from selfgraph.errors import HINTS, _agent_guide
 
 
 def _env(*names, default=None):
@@ -25,26 +26,43 @@ def _env(*names, default=None):
     return default
 
 
-TEST_STORE = (
-    (os.environ.get("SELFGRAPH_TEST_STORE") or _env("SELFGRAPH_TEST_STORES", default="neo4j").split(",")[0])
-    .strip()
-    .lower()
-)
+TEST_STORES = ("neo4j", "cypher", "memgraph", "falkordb", "kuzu", "ladybug", "sqlite", "hydradb")
+
+
+def selected_store(environ) -> str:
+    """Return the test store named by SELFGRAPH_TEST_STORE or the first of SELFGRAPH_TEST_STORES, raising on an unknown name.
+
+    @param environ (Mapping[str, str]): the environment to read.
+    @return (str): the store name.
+    """
+    raw = environ.get("SELFGRAPH_TEST_STORE") or (environ.get("SELFGRAPH_TEST_STORES") or "neo4j").split(",")[0]
+    name = raw.strip().lower()
+    if name not in TEST_STORES:
+        raise ValueError(f"unknown test store {name!r}; use one of: {', '.join(TEST_STORES)}")
+    return name
+
+
+TEST_STORE = selected_store(os.environ)
 HYDRADB = TEST_STORE == "hydradb"
 CYPHER = TEST_STORE in ("cypher", "memgraph")
 FALKORDB = TEST_STORE == "falkordb"
-KUZU = TEST_STORE == "kuzu"
-RAW_CYPHER = not (HYDRADB or KUZU)
+LADYBUG = TEST_STORE == "ladybug"
+KUZU = TEST_STORE == "kuzu" or LADYBUG
+EmbeddedStore = LadybugStore if LADYBUG else KuzuStore
+SQLITE = TEST_STORE == "sqlite"
+RAW_CYPHER = not (HYDRADB or KUZU or SQLITE)
 AUTO_COMMIT = HYDRADB or KUZU or FALKORDB
 NEO4J_URI = _env("SG_NEO4J_URI", "NEO4J_URI", default="bolt://127.0.0.1:7687")
 CYPHER_URI = _env("SG_MEMGRAPH_URI", "CYPHER_URI", default="bolt://127.0.0.1:7688")
 FALKOR_HOST = _env("FALKOR_HOST", default="localhost")
 FALKOR_PORT = int(_env("SG_FALKOR_PORT", "FALKOR_PORT", default="6380"))
 KUZU_PATH = _env("KUZU_PATH", default="/tmp/selfgraph_kuzu_test")
+SQLITE_PATH = _env("SQLITE_PATH", default="/tmp/selfgraph_sqlite_test.db")
 HYDRADB_URI = _env("SG_HYDRADB_URI", "HYDRADB_URI", default="bolt://127.0.0.1:17687")
 HYDRADB_TOKEN = _env("SG_HYDRADB_TOKEN", "HYDRADB_TOKEN", default="local-dev-auth-token-32-characters-long")
 skip_on_falkordb = pytest.mark.skipif(FALKORDB, reason="raw Cypher delete semantics are Neo4j dialect")
 skip_on_generic = pytest.mark.skipif(not RAW_CYPHER, reason="raw Cypher is the Neo4j dialect, not a generic backend")
+skip_without_cypher = pytest.mark.skipif(SQLITE, reason="the sqlite store has no Cypher engine")
 WORKS_AT_SPEC = {
     "entities": [{"name": "Person"}, {"name": "Company"}],
     "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
@@ -60,6 +78,17 @@ AB_FACTS = {
 }
 
 _LOOP = None
+
+
+def as_read(value):
+    """Clear the outcome a write gives each record, so it compares equal to the same record read back.
+
+    @param value (Any): a record or a list of records.
+    @return (Any): the same with outcome None.
+    """
+    if isinstance(value, list):
+        return [as_read(v) for v in value]
+    return value.model_copy(update={"outcome": None})
 
 
 def run(coro):
@@ -111,12 +140,16 @@ def make_store():
 
         store = FalkorDBStore(host=FALKOR_HOST, port=FALKOR_PORT, graph="selfgraph_test")
     elif KUZU:
-        from selfgraph import KuzuStore
+        store = EmbeddedStore(KUZU_PATH)
+    elif SQLITE:
+        from selfgraph import SQLiteStore
 
-        store = KuzuStore(KUZU_PATH)
+        store = SQLiteStore(SQLITE_PATH)
     else:
         store = Neo4jStore(NEO4J_URI, auth=neo4j_auth())
     OPEN_STORES.append(store)
+    if getattr(store, "isolates_processes", True) is False:
+        _UNISOLATED_WARNED[id(store)] = store
     return store
 
 
@@ -130,7 +163,9 @@ def store_settings(**over):
     if FALKORDB:
         return GraphSettings(store="falkordb", uri=f"{FALKOR_HOST}:{FALKOR_PORT}", **over)
     if KUZU:
-        return GraphSettings(store="kuzu", uri=KUZU_PATH, **over)
+        return GraphSettings(store=TEST_STORE, uri=KUZU_PATH, **over)
+    if SQLITE:
+        return GraphSettings(store="sqlite", uri=SQLITE_PATH, **over)
     return GraphSettings(store="neo4j", uri=NEO4J_URI, auth=_auth_str(), **over)
 
 
@@ -350,8 +385,8 @@ def error_links(code: str) -> dict[str, str]:
     """
     return {
         "hint": HINTS[code],
-        "docs": f"https://github.com/hydra-db/selfgraph/blob/v{selfgraph.__version__}/docs/errors.md#{code}",
-        "agent_guide": f"site-packages/selfgraph/errors.md#{code}",
+        "docs": f"https://github.com/hydra-db/selfgraph/blob/{'main' if 'dev' in selfgraph.__version__ else 'v' + selfgraph.__version__}/docs/errors.md#{code}",
+        "agent_guide": f"{_agent_guide()}#{code}",
     }
 
 
@@ -382,18 +417,30 @@ def mcp_session(prefix: str = "mcp", **over) -> Iterator[Any]:
     import selfgraph.mcp.server as srv
 
     run(srv.close())
+    previous = srv._settings
     over.setdefault("namespace", unique_ns(prefix))
+    over.setdefault("tools", "all")
     run(srv.configure(store_settings(**over)))
     try:
         yield srv
     finally:
         run(srv.close())
+        srv._settings = previous
 
 
 class DriverError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def empty_reply(output: type) -> Any:
+    """Build an output model with every required list left empty, as an LLM that found nothing replies.
+
+    @param output (type): the pydantic output model.
+    @return (Any): the empty instance.
+    """
+    return output.model_validate({name: [] for name, field in output.model_fields.items() if field.is_required()})
 
 
 class FakeLLM:
@@ -410,7 +457,7 @@ class FakeLLM:
         self.calls.append((name, system, user))
         spec = self.responses.get(name, self.responses.get(output.__name__))
         if spec is None:
-            return output()
+            return empty_reply(output)
         if isinstance(spec, BaseException):
             raise spec
         if isinstance(spec, Callable):

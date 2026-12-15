@@ -4,16 +4,38 @@ A schema describes the entity and relation types you expect. It is optional. It
 does two things:
 
 - Its catalogs go into the LLM prompt, so `insert.text` prefers your types.
-- Every write is checked against it: `insert.text`, `insert.facts`, and entity
-  and relation `create` and `update`, from the library, CLI, or MCP.
+- Every write is checked against it: `insert.text`, `insert.facts`, entity and
+  relation `create` and `update`, `entities.retype`, and
+  `maintenance.migrate_attributes`, from the library, CLI, or MCP.
 
-By default it only reports violations. It lives in the SDK and writes nothing to
-the store.
+By default it only reports violations.
+
+The schema is stored per namespace. The first write of a graph opened with a
+schema stores it, and a graph opened without one loads the namespace's stored
+schema when it first touches the store, so every client on the namespace, such
+as the MCP server next to an SDK app, applies the same aliases and `max_count`
+rules. A graph opened with a schema that differs from the stored one logs a
+warning, uses the schema it was given, and replaces the stored one on its next
+write, unless the stored one has a higher `version` (see
+[Schema versions](#schema-versions)). Reads store nothing. `graph.schema` reports the stored schema once the
+graph has touched the store, which `initialize()` and `async with` do.
 
 The schema defines types; stored items only name them. `EntityType` and
 `RelationType` are schema definitions, while `Entity.type` and `Relation.type`
 are the plain type names on stored items, such as `"Person"` or `"WORKS_AT"`.
 Without a schema, any name is accepted.
+
+### Schema versions
+
+`version` is optional. When the schema passed and the stored one both have a
+`version` made of dot-separated digits, such as `"2"` or `"1.4.0"`, they are
+compared part by part as numbers, with a missing part counting as zero. A write
+from a graph whose schema has a lower version than the stored one raises
+`ValidationError` with code [`schema_outdated`](errors.md#schema_outdated) and
+writes nothing, so a process still running an older schema cannot roll the
+namespace back. Opening such a graph logs a warning that names both versions
+and says its writes fail with `schema_outdated`. Any other `version`, or none, is not compared, and the schema
+passed replaces the stored one as above.
 
 ## Generating typed models
 
@@ -81,10 +103,11 @@ insert. The [naming glossary](naming.md) lists the keys for each surface.
 
 **Properties.** Property types are `string`, `integer`, `float`, `boolean`,
 `datetime`, or `json`. A `datetime` is ISO 8601 text, parsed like the CLI time
-flags but without the relative form.
+flags but without the relative form, so `2021` and `2021-03` are valid too.
 
 **Parents.** An entity type may name a `parent`. A child inherits its parent's
-properties, including required ones. Endpoint checks follow the parent chain, so
+properties, including required ones. A child may declare an inherited property
+again, for example to make it required, but only with the same `type`. Endpoint checks follow the parent chain, so
 a `Manager` satisfies an endpoint that wants a `Person`.
 
 **Type aliases.** A type alias is rewritten to the schema name before the ID
@@ -96,10 +119,17 @@ is derived. This applies on insert and in `entities.create` and
   `WORKS_AT`.
 - References in the same insert may use `org:acme` or `company:acme`. An
   explicit ID using a type alias is rewritten the same way. See [IDs](resources.md#ids).
+- Later calls find it by either ID too: `entities.get("org:acme")`,
+  `relations.create`, and insert references read `company:acme`, unless the
+  graph holds an entity stored as `org:acme`, such as one written before the alias.
 - Entity types match names and aliases ignoring case, and an exact match wins, so
   `person` becomes `Person`. Relation types match after UPPER_SNAKE
   normalization.
 - The extraction prompt lists type aliases for entity types.
+- A relation type filter (`relations.list`, `neighbors`, `find_path`, and
+  `relation_types` in `maintenance.prune`) given a type or an alias matches the
+  type and every alias of it. Relations stored under a type that a later schema
+  made an alias, such as `EMPLOYED_BY` before `WORKS_AT` listed it, still match.
 
 **Ontology synonyms.** Add `synonyms` to a schema type or definition to match
 question terms such as `employer` to `Company`. See [retrieval seeds](retrieval.md#seeding-tiers).
@@ -126,10 +156,14 @@ first problem by its path:
 | Problem | Message |
 |---------|---------|
 | Two entity types with the same name, ignoring case | `entities[1].name: duplicate entity type 'Person'` |
+| An entity or relation type alias that is blank | `entities[0].aliases[0]: must be a non-empty string, got ''` |
 | An entity type alias that is another type's name or alias, ignoring case | `entities[1].aliases[0]: 'Person' is already a name or alias of entity type 'Person'` |
+| An entity type synonym that is another type's name, alias, or synonym, ignoring case | `entities[1].synonyms[0]: 'Law' is already a name, alias, or synonym of entity type 'Statute'` |
 | A relation type alias that names another relation after normalization | `relations[1].aliases[0]: 'works at' is already a name or alias of relation type 'WORKS_AT'` |
 | A `parent` that is no entity type name or alias | `entities[1].parent: unknown type 'X'` |
 | A `parent` chain that loops back | `entities[0].parent: parent cycle 'A' -> 'B' -> 'A'` |
+| Two properties with the same name on one entity or relation type | `entities[0].properties[1].name: duplicate property 'age'` |
+| A property declared with another type than its parent type gives it | `entities[1].properties[0].type: property 'age' is 'string' in parent type 'Person', got 'integer'` |
 | An endpoint type that is no entity type name or alias, in a schema with entities | `relations[0].to.types[1]: unknown type 'B'` |
 | Two relation types equal after normalization | `relations[1].type: duplicate relation type 'works at'` |
 | `max_count` below 1 | `relations[0].from.max_count: must be >= 1` |
@@ -149,6 +183,8 @@ Constructing `Schema(...)` or `Extraction(...)` directly raises the same
 ## Modes
 
 ```python
+schema = {"entities": [{"name": "Person"}, {"name": "Company"}]}
+facts = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Robot", "name": "R2"}]}
 result = await graph.insert.facts(facts, schema=schema)
 for w in result.warnings:
     print(w.code, w.message)
@@ -163,7 +199,7 @@ use the graph-level schema and mode.
 | Mode | Effect |
 |------|--------|
 | `warn` (default) | The write proceeds. An insert adds each violation to `result.warnings`. `create` and `update` log each one at WARNING on the `selfgraph` logger as `schema warning [<code>]: <message>` (TypeScript writes `selfgraph: schema warning [<code>]: <message>` to stderr). |
-| `strict` | Any violation raises `ValidationError` before anything is written. `strict` without a schema is itself a `ValidationError` (CLI exit code 2; the MCP server does not start). |
+| `strict` | Any violation raises `ValidationError` before anything is written. `strict` uses the schema passed or, without one, the namespace's stored schema. With neither, the first call that touches the store raises `ValidationError` with code `schema_required` (CLI exit code 2; an MCP tool call returns it). |
 | `off` | No schema checks run, cardinality included. The extraction catalog is still used. [Contradiction](#contradictions) checks still run under their own option. |
 
 How checks are applied:
@@ -220,9 +256,11 @@ result full of `dropped_off_schema` warnings.
 | `entity_merged` | Entity resolution folded an entity into another. See [Entity resolution](resolution.md). |
 | `merge_self_loop` | A merge would have joined both ends of a relation, so the relation was dropped. Unmerging restores it. |
 | `certified_kept` | A [certified](trust.md#certification) relation stayed current where a contradiction or a replaced source would have retired it. |
-| `certified_dropped` | A write changed a certified relation, so its new revision is not certified. |
-| `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, so it was retired. |
+| `certified_dropped` | A write, an insert or `relations.update`, changed a certified relation, so its new revision is not certified. |
+| `certified_deleted` | A relation or entity delete removed a certified relation. Returned in the delete result. |
+| `fact_retired_by_source` | A [replaced source](inserting.md#replacing-a-source) no longer states a relation, preference, or decision, so it was retired (a decision is marked reversed). |
 | `placeholder_created` | With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored for it. See [References to entities not yet inserted](inserting.md#references-to-entities-not-yet-inserted). |
+| `rows_folded` | Differing entity or relation rows in one `insert.facts` call share an id, so they were stored as one. |
 
 Cardinality is counted per insert call, over that batch's relations only. So:
 
@@ -242,6 +280,15 @@ An empty schema reports nothing.
 - `to.max_count` caps those arriving at one entity.
 - Relation type aliases count toward their canonical type.
 - Conflicts within one insert are resolved in input order.
+- Relations with the same effective time rank by when they were written: a
+  later write wins, and within one insert the later input wins. A repeated
+  relation in one insert counts at its last position. Restating a stored
+  relation unchanged does not write it again, so replays keep the same current
+  relation. Any new revision counts as a later write, a metadata-only
+  `relations.update` included. Input order is not stored, so two relations
+  from one earlier insert that are both still current, under a `max_count`
+  above 1 or a mode other than `supersede`, tie on relation id when a later
+  `supersede` write must retire one of them.
 - Conflicts key on entity ids. `Acme Corp` and `Acme Inc` share `company:acme`.
   A `Manager` `Ann` beside a `Person` `Ann` is a different entity unless a
   resolver merges them.
@@ -250,7 +297,7 @@ The `contradiction` option decides what happens:
 
 | Mode | Effect |
 |------|--------|
-| `warn` (default) | Both relations stay current. A `contradiction` warning names the conflicting ids. |
+| `warn` (default) | Both relations stay current. A `contradiction` warning names the conflicting ids, and `retrieve` marks both `[conflict]` (see [conflicting facts](retrieval.md#conflicting-facts)). |
 | `supersede` | The newer facts win. After the write, every current relation at that endpoint, including the ones just written, is ranked. All but the newest `max_count` are retired, each with one warning. |
 | `llm` | `supersede`, plus an LLM judges relations no `max_count` covers. Needs `llm=`. See [LLM-judged contradictions](#llm-judged-contradictions). |
 | `off` | No `max_count` check at all, within one insert or against the graph, and no warning. |
@@ -265,6 +312,11 @@ included, are current afterwards, and a relation that stays retired is re-pointe
 to the one that now displaces it. A retirement by the LLM judge stays as it is
 (see [updating and deleting](resources.md#updating-and-deleting)).
 
+A source that stops stating a relation, through `replace_source`, `sync`, or the
+code index, settles its endpoints the same way. Only a relation still stated
+comes back: by the new text, another source, or hand, or with no evidence (see
+[replacing a source](inserting.md#replacing-a-source)).
+
 Moving a relation to another `event_time` settles its endpoints again the same
 way, under `supersede` and `llm`. That covers `relations.update` with a new
 `event_time` and an insert that restates a stored relation with a different
@@ -277,6 +329,9 @@ retired as they were: its earlier revision stays valid until the new time (see
 them from the same time. The other modes leave the endpoint as it is.
 
 ```python
+from selfgraph import SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
 graph = SelfGraph(store, schema=schema, contradiction="supersede")
 await graph.insert.facts(facts, contradiction="warn")    # per insert
 await graph.relations.create("person:ann", "WORKS_AT", "company:globex", contradiction="off")
@@ -292,6 +347,9 @@ true. Those are retired exactly as `supersede` retires a relation, with a
 `certified_kept` warning instead.
 
 ```python
+from selfgraph import LLMConfig
+
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
 graph = SelfGraph(store, llm=llm, contradiction="llm")
 await graph.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01")
 await graph.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2022-01-01")
@@ -322,13 +380,23 @@ stored text cannot add a numbered fact to the prompt.
 The LLM can decide differently on a rerun. Use `max_count` where the rule is
 known, and keep `llm` for what a schema cannot state.
 
+The judge runs before anything is written. If its LLM call fails, such as a
+provider outage, a refused connection, or a timeout, the write raises an
+`ExtractionError` with code [`extraction_failed`](errors.md#extraction_failed)
+and the message `LLM contradiction judge failed: <reason>`, and nothing is
+written. A key or model error keeps its own code, such as `llm_auth_failed`. A
+malformed verdict raises `invalid_llm_output`.
+
 ### Ranking and retirement
 
 Facts are ranked by effective time (`event_time`, else when the version was
 written), and ties are broken by the relation's id, so the order is the same
 every time the same facts are reasserted. So a `create` without `event_time`
 takes effect now, and replaying the same facts keeps the same relation current
-instead of flipping it.
+instead of flipping it. A fact with a future `event_time` ranks by that time
+too: it retires the older relation from then on, and a fact written today after
+it lands before it as history. Reads without `as_of` show the relation valid now
+until the scheduled time (see [Scheduled facts](retrieval.md#scheduled-facts)).
 
 A retired relation keeps its revision and gains four fields:
 
@@ -369,8 +437,11 @@ A retired relation reads as described in [Relations](resources.md#relations).
 `relations.create`, or an insert with an effective time at or after its
 invalidation, reasserts it as the next revision. That revision is checked
 against what is current now. An insert with an earlier effective time leaves it
-retired, so replaying the same inputs is idempotent. Under `supersede`, a
-`relations.create` reassertion settles the relation's `max_count` endpoints
+retired, so replaying the same inputs is idempotent. Under `supersede`, an
+insert without `event_time` that restates a relation unchanged keeps its stored
+time, so it stays retired by the relation that displaced it, while one a
+[replaced source](inserting.md#replacing-a-source) retired comes back. Under
+`supersede`, a `relations.create` reassertion settles the relation's `max_count` endpoints
 again, so it ends the same relations an insert of that fact would.
 
 ## CLI and MCP
@@ -400,7 +471,7 @@ common = await graph.suggest_schema(min_count=3)      # { min_count: 3 }
 - **Entity types.** Every stored type, with each property that holds a non-null
   value. Types that differ only in letter case are one type, named by the
   spelling most entities use. Placeholders are left out.
-- **Property types.** `boolean`, `integer`, `float`, `datetime` (ISO 8601 text),
+- **Property types.** `boolean`, `integer`, `float`, `datetime` (ISO 8601 text with a full date),
   `string`, or `json` (lists and objects). Integers mixed with floats give
   `float`, dates mixed with other text give `string`, and any other mix gives
   `json`, so every stored value checks against the suggestion. A property is
@@ -430,6 +501,10 @@ SelfGraph reads and writes the Neo4j graph schema JSON used by
 `SchemaBuilder` and `GraphSchema`.
 
 ```python
+import json
+
+from selfgraph import Schema
+
 schema = Schema.from_neo4j_ontology(json.load(open("graph_schema.json")))
 neo4j_json = schema.to_neo4j_ontology()
 ```
@@ -519,10 +594,30 @@ The options and fields keep their Python names. `schema` is a plain object with
 the shape above, using `from` for the source endpoint. `graph.schema` is the
 parsed graph-level schema, or `null`.
 
-```ts
-import { SelfGraph } from "@hydradb/selfgraph";
+`Schema` and `Extraction` are zod schemas, each with a type of the same name,
+not classes, so `new Schema(...)` throws `TypeError: Schema is not a constructor`.
+`Schema.parse(value)` checks an object and returns it parsed, with defaults
+filled in. It throws zod's `ZodError`; the graph options and inserts raise
+`ValidationError` (`invalid schema: ...`) for the same object.
 
-const graph = new SelfGraph(store, { schema, schema_mode: "warn" });
+Declare a schema kept in a variable with `satisfies Schema`.
+Without it, TypeScript widens a literal such as `type: "integer"` to `string`,
+and the object no longer matches the `schema` option.
+
+```ts
+import { type Schema, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
+
+const schema = {
+  entities: [
+    { name: "Person", aliases: ["user"], properties: [{ name: "age", type: "integer", required: true }] },
+    { name: "Company", aliases: ["org"] },
+  ],
+  relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 }, to: { types: ["Company"] } }],
+} satisfies Schema;
+
+const facts = { entities: [{ type: "user", name: "Ann", properties: { age: 42 } }] };
+const text = "Ann works at Acme.";
+const graph = new SelfGraph(new SQLiteStore("graph.sqlite"), { schema, schema_mode: "warn" });
 await graph.insert.facts(facts, { schema, schema_mode: "strict" });
 await graph.insert.text(text, { schema });
 ```

@@ -9,7 +9,7 @@ export const NON_ASCII = /[\u0080-\uffff]/;
 
 const WS_RUN = new RegExp(`[${PY_WS_CLASS}]+`, "gu");
 const WS_LEAD = new RegExp(`^[${PY_WS_CLASS}]+`, "u");
-const WS_TRAIL = new RegExp(`[${PY_WS_CLASS}]+$`, "u");
+const WS_CHAR = new RegExp(`[${PY_WS_CLASS}]`, "u");
 // biome-ignore lint/suspicious/noControlCharactersInRegex: Python counts these control characters as line breaks
 const LINE_BREAK = /\r\n|[\n\v\f\r\x1c-\x1e\x85\u2028\u2029]/u;
 const NON_PRINTABLE = /[\p{C}\p{Z}]/u;
@@ -22,7 +22,12 @@ const NON_PRINTABLE = /[\p{C}\p{Z}]/u;
  * @return (string): the stripped text.
  */
 export function pyStrip(s: string, chars?: string): string {
-  if (chars === undefined) return s.replace(WS_LEAD, "").replace(WS_TRAIL, "");
+  if (chars === undefined) {
+    const lead = s.replace(WS_LEAD, "");
+    let end = lead.length;
+    while (end > 0 && WS_CHAR.test(lead[end - 1]!)) end--;
+    return lead.slice(0, end);
+  }
   const set = new Set(Array.from(chars));
   const cps = Array.from(s);
   let start = 0;
@@ -144,12 +149,10 @@ export function pyFloatRepr(x: number): string {
  * @param x (number): the number to render.
  * @return (string): the rendered number.
  */
-export function pyNum(x: number): string {
+function pyNumber(x: number): string {
   if (Number.isInteger(x) && Math.abs(x) < 1e16 && !Object.is(x, -0)) return String(x);
   return pyFloatRepr(x);
 }
-
-export const pyNumber = pyNum;
 
 function reprString(s: string): string {
   const quote = s.includes("'") && !s.includes('"') ? '"' : "'";
@@ -318,3 +321,12 @@ export function deepEqual(a: unknown, b: unknown): boolean {
   }
   return false;
 }
+
+/**
+ * Quote a shell word as Python's shlex.quote does.
+ *
+ * @param part (string): the word.
+ * @return (string): the word, single-quoted when it holds a character the shell treats specially.
+ */
+export const shellQuote = (part: string): string =>
+  !part ? "''" : /[^\w@%+=:,./-]/.test(part) ? `'${part.replaceAll("'", `'"'"'`)}'` : part;

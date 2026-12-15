@@ -1,7 +1,7 @@
 import pytest
-from helpers import fresh_graph, run
+from helpers import AUTO_COMMIT, FakeLLM, extracting_llm, fresh_graph, new_graph, run
 
-from selfgraph import EntityInput, Extraction, RelationInput, ValidationError
+from selfgraph import EntityInput, Extraction, ExtractionError, RelationInput, ValidationError, _ops
 
 
 class CountingExtractor:
@@ -100,6 +100,141 @@ def test_a_missing_source_is_retired_only_with_remove_missing():
     assert run(g.relations.get(likes)).is_current
 
 
+def test_entities_of_a_removed_source_no_longer_seed_search_or_retrieve():
+    g = fresh_graph("sync-orphan", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea"}))
+    run(g.entities.create("kettle", "Thing"))
+    removed = run(g.insert.sync({"a.md": "ann KNOWS bob"}, remove_missing=True))
+    assert statuses(removed) == {"a.md": "unchanged", "b.md": "removed"}
+    hits = run(g.search("cat bob tea kettle", kinds=["entity"])).hits
+    assert sorted(h.id for h in hits) == ["thing:bob", "thing:kettle"]
+    assert [s.id for s in run(g.retrieve("cat tea")).seeds] == []
+    then = first.sources[1].result.created_at
+    assert {s.id for s in run(g.retrieve("cat tea", as_of=then)).seeds} == {"thing:cat", "thing:tea"}
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea"}))
+    assert {s.id for s in run(g.retrieve("cat tea")).seeds} == {"thing:cat", "thing:tea"}
+
+
+def test_a_removed_or_replaced_source_stops_counting_toward_source_counts():
+    g = fresh_graph("sync-count", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann KNOWS bob"}))
+    rid = first.sources[0].result.relations[0].id
+
+    def counts(**at):
+        found = run(g.retrieve("ann", **at)).subgraph
+        return [r.source_count for r in found.relations], {e.id: e.source_count for e in found.entities}
+
+    def current():
+        return run(g.relations.get(rid)).source_count, run(g.entities.get("thing:ann")).source_count
+
+    then = first.sources[1].result.created_at
+    run(g.insert.sync({"a.md": ""}))
+    assert current() == (1, 1)
+    assert run(g.readiness()).counts["sources"] == 1
+    assert [e.source_id for e in run(g.relations.evidence(rid)).items] == ["b.md", "a.md"]
+    assert counts(known_at=then) == ([2], {"thing:ann": 2, "thing:bob": 2})
+    assert counts() == ([1], {"thing:ann": 1, "thing:bob": 1})
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert current() == (2, 2)
+    assert run(g.readiness()).counts["sources"] == 2
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann LIKES tea"}))
+    assert current() == (1, 2)
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann LIKES tea", "c.md": "ann KNOWS bob"}))
+    assert current() == (2, 3)
+
+
+def test_an_as_of_read_before_a_removal_still_quotes_the_removed_source():
+    g = fresh_graph("sync-count-as-of", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    then = first.sources[0].result.created_at
+    run(g.insert.sync({"a.md": ""}))
+    assert run(g.entities.get("thing:ann")).source_count == 0
+
+    def quoted(**at):
+        return "SOURCE | ann KNOWS bob" in run(g.retrieve(entity_ids=["thing:ann"], **at)).context
+
+    assert (quoted(as_of=then), quoted(known_at=then), quoted()) == (True, True, False)
+
+
+def test_a_source_restated_without_a_fact_keeps_its_count_until_it_is_replaced():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-count-restated", extractor=counter)
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "ann KNOWS bob"}))
+    rid = first.sources[0].result.relations[0].id
+    extract = counter.extract
+    counter.extract = _yields_likes(extract)
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}, force=True))
+    assert run(g.relations.get(rid)).source_count == 2
+    counter.extract = extract
+    run(g.insert.sync({"c.md": "ann KNOWS bob"}))
+    assert run(g.relations.get(rid)).source_count == 3
+    run(g.insert.sync({"b.md": ""}))
+    assert run(g.relations.get(rid)).source_count == 2
+
+
+async def crash(*args, **kwargs):
+    raise RuntimeError("crash mid-write")
+
+
+def test_a_sync_that_failed_mid_write_is_written_again(monkeypatch):
+    g = fresh_graph("sync-crash", extractor=CountingExtractor())
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    retry = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert statuses(retry) == {"a.md": "added"}
+    assert [r.type for r in run(g.relations.list()).items] == ["KNOWS"]
+
+
+def test_a_failed_sync_back_to_an_older_text_is_written_again(monkeypatch):
+    g = fresh_graph("sync-crash-back", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    run(g.insert.sync({"a.md": "ann LIKES tea"}))
+    monkeypatch.setattr(_ops, "upsert_preferences", crash)
+    assert statuses(run(g.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    retry = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    assert statuses(retry) == {"a.md": "updated"}
+    assert retry.sources[0].source_version == first.sources[0].source_version
+    assert [r.type for r in run(g.relations.list()).items] == ["KNOWS"]
+
+
+def test_a_later_sync_replaces_the_version_a_failed_sync_left(monkeypatch):
+    g = fresh_graph("sync-crash-orphan", extractor=CountingExtractor())
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync({"a.md": "zed KNOWS quux"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    run(g.insert.sync({"a.md": "ann LIKES tea"}))
+    assert run(g.search("quux", kinds=["passage"])).hits == []
+    assert [r.text for r in run(g.retrieve("zed quux")).context_records if r.kind == "passage"] == []
+
+
+def test_removing_a_source_whose_only_sync_failed_retires_its_version(monkeypatch):
+    g = fresh_graph("sync-crash-remove", extractor=CountingExtractor())
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync({"a.md": "zed KNOWS quux"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    left = {"a.md": "removed"} if AUTO_COMMIT else {}
+    assert statuses(run(g.insert.sync({}, remove_missing=True))) == left
+    assert run(g.search("quux", kinds=["passage"])).hits == []
+
+
+def test_entities_find_leaves_out_the_entities_of_a_removed_source():
+    g = fresh_graph("sync-find", extractor=CountingExtractor())
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea\nbob READS tea"}))
+    run(g.entities.create("cat", "Zoo"))
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}, remove_missing=True))
+
+    def found(name, **options):
+        return [m.entity.id for m in run(g.entities.find(name, **options))]
+
+    assert (found("cat"), found("cat", limit=1), found("tea", fuzzy=True)) == (["zoo:cat"], ["zoo:cat"], [])
+    assert found("bob") == ["thing:bob"]
+    run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "cat LIKES tea"}))
+    assert found("cat") == ["thing:cat", "zoo:cat"]
+
+
 def test_a_none_text_leaves_its_source_as_it_is():
     counter = CountingExtractor()
     g = fresh_graph("sync-none", extractor=counter)
@@ -109,19 +244,335 @@ def test_a_none_text_leaves_its_source_as_it_is():
     assert counter.calls == 2
 
 
+def test_a_source_with_a_failed_chunk_is_extracted_again_on_the_next_sync():
+    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut
+
+    failing = [True]
+
+    def entities(system, user):
+        if failing[0] and "Bob" in user:
+            raise RuntimeError("provider 500")
+        return _EntitiesOut(entities=[_EntityOut(type="Person", name=n) for n in ("Ann", "Bob") if n in user])
+
+    g = fresh_graph("sync-partial", llm=FakeLLM({"_EntitiesOut": entities}))
+    sources = {"notes.md": "Ann likes tea. " * 400 + "\n\n" + "Bob likes coffee. " * 400}
+    first = run(g.insert.sync(sources))
+    assert statuses(first) == {"notes.md": "added"}
+    assert "extraction_partial_failure" in [w.code for w in first.warnings]
+    assert [e.name for e in run(g.entities.list()).items] == ["Ann"]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "updated"}
+    failing[0] = False
+    retried = run(g.insert.sync(sources))
+    assert statuses(retried) == {"notes.md": "updated"}
+    assert retried.warnings == []
+    assert sorted(e.name for e in run(g.entities.list()).items) == ["Ann", "Bob"]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "unchanged"}
+
+
+class FailingExtractor(CountingExtractor):
+    async def extract(self, document):
+        """Fail on a text that says BOOM, and read the others as CountingExtractor does.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        if "BOOM" in document.text:
+            raise RuntimeError("provider 500")
+        return await super().extract(document)
+
+
+def test_a_failing_source_is_reported_and_the_rest_still_sync():
+    g = fresh_graph("sync-fail", extractor=FailingExtractor())
+    old = run(g.insert.sync({"old.md": "olga KNOWS oleg"})).sources[0].result.relations[0].id
+    result = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "BOOM", "c.md": "cid LIKES tea"}, remove_missing=True))
+    assert statuses(result) == {"a.md": "added", "b.md": "failed", "c.md": "added"}
+    failed = result.sources[1]
+    assert (failed.source_version, failed.source_diff, failed.result) == (None, None, None)
+    assert [(w.code, w.source_id, w.message) for w in result.warnings] == [
+        ("source_failed", "b.md", "b.md failed: ExtractionError: extraction failed: provider 500")
+    ]
+    assert run(g.relations.get(old)).is_current
+    again = run(g.insert.sync({"a.md": "ann KNOWS bob", "c.md": "cid LIKES tea"}, remove_missing=True))
+    assert statuses(again) == {"a.md": "unchanged", "c.md": "unchanged", "old.md": "removed"}
+
+
+def test_an_llm_error_every_source_would_hit_stops_the_sync():
+    llm = FakeLLM({"_EntitiesOut": ExtractionError("no API key for LLM provider openai", code="llm_auth_failed")})
+    g = fresh_graph("sync-keyless", llm=llm)
+    with pytest.raises(ExtractionError) as caught:
+        run(g.insert.sync({"a.md": "Ann met Bob.", "b.md": "Cid met Dee.", "c.md": "Eve met Fay."}))
+    assert caught.value.code == "llm_auth_failed"
+    assert llm.calls and all("Ann met Bob." in user for _, _, user in llm.calls)
+
+
+def test_a_changed_extraction_extracts_an_unchanged_text_again():
+    g = fresh_graph("sync-reextract", extraction="regex")
+    sources = {"a.md": "Ann Lee works at Acme Corp."}
+    run(g.insert.sync(sources))
+    llm = extracting_llm([("Person", "Ann Lee"), ("Company", "Acme Corp")], [("Ann Lee", "WORKS_AT", "Acme Corp")])
+    upgraded = new_graph(store=g.store, namespace=g.namespace, llm=llm)
+    first = run(upgraded.insert.sync(sources))
+    assert statuses(first) == {"a.md": "updated"}
+    calls = len(llm.calls)
+    assert calls > 0
+    relations = run(upgraded.relations.list()).items
+    assert [(r.from_entity, r.type, r.to_entity) for r in relations] == [("person:ann-lee", "WORKS_AT", "company:acme")]
+    assert statuses(run(upgraded.insert.sync(sources))) == {"a.md": "unchanged"} and len(llm.calls) == calls
+    guided = run(upgraded.insert.sync(sources, instructions={"entities": "Only people."}))
+    assert statuses(guided) == {"a.md": "updated"} and len(llm.calls) == 2 * calls
+
+
+class DownExtractor:
+    async def extract(self, document):
+        """Fail like a provider that is down.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): never returns.
+        """
+        raise RuntimeError("provider down")
+
+
+def test_hosts_with_different_extraction_settings_warn_once_per_sync():
+    g = fresh_graph("sync-settings-changed", extraction="regex")
+    sources = {"a.md": "ann KNOWS bob", "b.md": "cid LIKES tea"}
+    run(g.insert.sync(sources))
+    down = new_graph(store=g.store, namespace=g.namespace, extractor=DownExtractor())
+    failed = run(down.insert.sync(sources))
+    assert statuses(failed) == {"a.md": "failed", "b.md": "failed"}
+    assert not [w for w in failed.warnings if w.code == "extraction_settings_changed"]
+    custom = new_graph(store=g.store, namespace=g.namespace, extractor=CountingExtractor())
+    first = run(custom.insert.sync({**sources, "c.md": "dan KNOWS eve"}))
+    assert statuses(first) == {"a.md": "updated", "b.md": "updated", "c.md": "added"}
+    assert [(w.code, w.source_id, w.message) for w in first.warnings if w.code == "extraction_settings_changed"] == [
+        (
+            "extraction_settings_changed",
+            None,
+            "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' "
+            "and this sync runs tier 'custom'; hosts that sync one graph with different extraction settings extract "
+            "it all again on every sync",
+        )
+    ]
+    assert not [w for w in run(custom.insert.sync(sources)).warnings if w.code == "extraction_settings_changed"]
+    assert not [w for w in run(g.insert.sync(sources, force=True)).warnings if w.code == "extraction_settings_changed"]
+    upgraded = new_graph(store=g.store, namespace=g.namespace, llm=extracting_llm([("Person", "Ann")], []))
+    run(upgraded.insert.sync({"a.md": "ann KNOWS bob"}))
+    back = run(custom.insert.sync(sources))
+    assert [w.message for w in back.warnings if w.code == "extraction_settings_changed"] == [
+        "extracted 2 source(s) with unchanged text again because they were last extracted with tier 'regex' or other "
+        "chunking or LLM settings and this sync runs tier 'custom'; hosts that sync one graph with different "
+        "extraction settings extract it all again on every sync"
+    ]
+
+
+def test_force_extracts_again_and_retires_what_the_text_no_longer_yields():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-force", extractor=counter)
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    knows = first.sources[0].result.relations[0].id
+    assert statuses(run(g.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "unchanged"}
+    counter.extract = _yields_likes(counter.extract)
+    forced = run(g.insert.sync({"a.md": "ann KNOWS bob"}, force=True))
+    assert statuses(forced) == {"a.md": "updated"} and counter.calls == 2
+    assert forced.sources[0].source_diff.retired == [knows]
+    assert run(g.relations.get(knows)) is None
+    with pytest.raises(ValidationError, match="^force must be a boolean"):
+        run(g.insert.sync({"a.md": "ann KNOWS bob"}, force="yes"))
+
+
+def test_a_re_extraction_that_failed_mid_write_is_extracted_again(monkeypatch):
+    g = fresh_graph("sync-crash-reextract", extraction="regex")
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}))
+    custom = new_graph(store=g.store, namespace=g.namespace, extractor=CountingExtractor())
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(custom.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "failed"}
+    monkeypatch.undo()
+    assert statuses(run(custom.insert.sync({"a.md": "ann KNOWS bob"}))) == {"a.md": "updated"}
+
+
+def test_a_retry_of_a_failed_chunk_that_failed_mid_write_is_extracted_again(monkeypatch):
+    from selfgraph.extraction.extractor import _EntitiesOut, _EntityOut
+
+    failing = [True]
+
+    def entities(system, user):
+        if failing[0] and "Bob" in user:
+            raise RuntimeError("provider 500")
+        return _EntitiesOut(entities=[_EntityOut(type="Person", name=n) for n in ("Ann", "Bob") if n in user])
+
+    g = fresh_graph("sync-partial-crash", llm=FakeLLM({"_EntitiesOut": entities}))
+    sources = {"notes.md": "Ann likes tea. " * 400 + "\n\n" + "Bob likes coffee. " * 400}
+    assert "extraction_partial_failure" in [w.code for w in run(g.insert.sync(sources)).warnings]
+    failing[0] = False
+    monkeypatch.setattr(_ops, "upsert_relations", crash)
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "failed"}
+    monkeypatch.undo()
+    assert sorted(e.name for e in run(g.entities.list()).items) == (["Ann", "Bob"] if AUTO_COMMIT else ["Ann"])
+    retried = run(g.insert.sync(sources))
+    assert statuses(retried) == {"notes.md": "updated"}
+    assert retried.warnings == []
+    assert sorted(e.name for e in run(g.entities.list()).items) == ["Ann", "Bob"]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "unchanged"}
+
+
+def _yields_likes(extract):
+    async def run_it(document):
+        """Extract as before, from the text with KNOWS read as LIKES.
+
+        @param document (ParsedDocument): the text.
+        @return (Extraction): the entities and relations.
+        """
+        return await extract(document.model_copy(update={"text": document.text.replace("KNOWS", "LIKES")}))
+
+    return run_it
+
+
 @pytest.mark.parametrize(
     ("sources", "message"),
     [
         (["a.md"], "^sources must be a mapping of source id to text, got array$"),
         ({1: "x"}, "^source_id must be a string, got number$"),
         ({" ": "x"}, "^source_id cannot be empty$"),
-        ({"a.md": " "}, r"^sources\['a.md'\] must be non-empty text without NUL characters$"),
-        ({"a.md": 3}, r"^sources\['a.md'\] must be non-empty text without NUL characters$"),
+        ({"a.md": "a\x00b"}, r"^sources\['a.md'\] must be text without NUL characters$"),
+        ({"a.md": 3}, r"^sources\['a.md'\] must be text without NUL characters$"),
+        ({}, "^folder cannot be empty$"),
     ],
 )
 def test_sync_rejects_bad_sources_before_any_write(sources, message):
     counter = CountingExtractor()
     g = fresh_graph("sync-bad", extractor=counter)
+    folder = " " if sources == {} else None
     with pytest.raises(ValidationError, match=message):
-        run(g.insert.sync({"z.md": "ann KNOWS bob", **sources} if isinstance(sources, dict) else sources))
+        run(
+            g.insert.sync({"z.md": "ann KNOWS bob", **sources} if isinstance(sources, dict) else sources, folder=folder)
+        )
     assert counter.calls == 0
+
+
+def test_an_empty_text_retires_its_source():
+    g = fresh_graph("sync-empty", extractor=CountingExtractor())
+    first = run(g.insert.sync({"a.md": "ann KNOWS bob", "b.md": "bob LIKES tea"}))
+    knows, likes = (s.result.relations[0].id for s in first.sources)
+    emptied = run(g.insert.sync({"a.md": " \n", "b.md": "bob LIKES tea", "c.md": ""}))
+    assert statuses(emptied) == {"a.md": "removed", "b.md": "unchanged"}
+    assert emptied.sources[0].source_diff.retired == [knows]
+    assert run(g.relations.get(knows)) is None
+    assert run(g.relations.get(likes)).is_current
+    assert statuses(run(g.insert.sync({"a.md": ""}))) == {}
+
+
+def test_remove_missing_retires_only_the_sources_of_the_same_folder():
+    g = fresh_graph("sync-folders", extractor=CountingExtractor())
+    manual = run(g.insert.text("eve KNOWS fay", source_id="elsewhere/manual.txt")).relations[0].id
+    run(g.insert.sync({"a.md": "ann KNOWS bob"}, folder="/notes"))
+    other = run(g.insert.sync({"b.md": "bob LIKES tea"}, folder="/other")).sources[0].result.relations[0].id
+    plain = run(g.insert.sync({"c.md": "cy LIKES tea"})).sources[0].result.relations[0].id
+    removed = run(g.insert.sync({}, folder="/notes", remove_missing=True))
+    assert statuses(removed) == {"a.md": "removed"}
+    assert all(run(g.relations.get(rid)).is_current for rid in (manual, other, plain))
+    assert statuses(run(g.insert.sync({}, remove_missing=True))) == {"c.md": "removed"}
+    moved = run(g.insert.sync({"b.md": "bob LIKES tea"}, folder="/notes"))
+    assert statuses(moved) == {"b.md": "unchanged"}
+    assert statuses(run(g.insert.sync({}, folder="/other", remove_missing=True))) == {}
+    assert statuses(run(g.insert.sync({}, folder="/notes", remove_missing=True))) == {"b.md": "removed"}
+    assert run(g.relations.get(manual)).is_current
+
+
+LONG_NAME = "University of Texas MD Anderson Cancer Center"
+
+
+@pytest.mark.parametrize(
+    ("entities", "target", "message"),
+    [
+        (
+            [("Person", "Ann"), ("Company", "Acme"), ("Organization", "Acme")],
+            "Acme",
+            "unresolved extracted entity reference 'Acme': multiple entity types match",
+        ),
+        (
+            [("Person", "Ann"), ("Organization", LONG_NAME)],
+            LONG_NAME,
+            f"dropped an extracted entity: name {LONG_NAME!r} has more than 6 words",
+        ),
+    ],
+)
+def test_a_dropped_extracted_relation_keeps_the_source_facts_and_is_extracted_again(entities, target, message):
+    llm = extracting_llm([("Person", "Ann"), ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme")])
+    g = fresh_graph("sync-dropped", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Ann works at Acme."}))
+    works = first.sources[0].result.relations[0].id
+    llm.responses = extracting_llm(entities, [("Ann", "WORKS_AT", target)]).responses
+    sources = {"notes.md": "Ann works at Acme. More about where Ann works."}
+    edited = run(g.insert.sync(sources))
+    assert [(w.code, w.message) for w in edited.warnings] == [("extraction_partial_failure", message)]
+    assert edited.warnings[0].chunk_id is not None
+    assert edited.sources[0].source_diff.retired == []
+    assert [r.id for r in run(g.relations.list()).items] == [works]
+    assert statuses(run(g.insert.sync(sources))) == {"notes.md": "updated"}
+
+
+@pytest.mark.parametrize("entities", [[("Organization", LONG_NAME)], [("Company", "Acme"), ("Organization", "Acme")]])
+def test_a_dropped_extracted_relation_keeps_only_the_facts_of_its_entities(entities):
+    people = [("Person", "Ann"), ("Person", "Bob"), ("Person", "Cy")]
+    llm = extracting_llm([*people, ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme"), ("Bob", "KNOWS", "Cy")])
+    g = fresh_graph("sync-dropped-scope", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Ann works at Acme. Bob knows Cy."}))
+    works = next(r.id for r in first.sources[0].result.relations if r.type == "WORKS_AT")
+    target = entities[0][1]
+    llm.responses = extracting_llm([*people[:1], *entities], [("Ann", "WORKS_AT", target)]).responses
+    for _ in range(2):
+        edited = run(g.insert.sync({"notes.md": f"Ann works at {target}."}))
+        assert edited.sources[0].status == "updated"
+        assert [r.id for r in run(g.relations.list()).items] == [works]
+    llm.responses = extracting_llm(people[:1]).responses
+    gone = run(g.insert.sync({"notes.md": "Ann."}))
+    assert gone.sources[0].source_diff.retired == [works]
+    assert run(g.relations.list()).items == []
+
+
+def test_a_dropped_extracted_relation_matches_a_spelling_variant_of_a_stored_entity():
+    llm = extracting_llm(
+        [("Person", "Dr. Lee"), ("Organization", "MD Anderson"), ("Person", "Bob"), ("Person", "Cy")],
+        [("Dr. Lee", "WORKS_AT", "MD Anderson"), ("Bob", "KNOWS", "Cy")],
+    )
+    g = fresh_graph("sync-dropped-variant", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Dr. Lee works at MD Anderson. Bob knows Cy."}))
+    works = next(r.id for r in first.sources[0].result.relations if r.type == "WORKS_AT")
+    llm.responses = extracting_llm([("Organization", LONG_NAME)], [("Dr Lee", "WORKS_AT", LONG_NAME)]).responses
+    edited = run(g.insert.sync({"notes.md": f"Dr Lee works at {LONG_NAME}."}))
+    assert edited.sources[0].status == "updated"
+    assert [r.id for r in run(g.relations.list()).items] == [works]
+
+
+def test_a_dropped_extracted_decision_keeps_the_facts_of_its_steps():
+    from selfgraph.extraction.extractor import _DecisionsOut, _DecOut, _StepOut
+
+    people = [("Person", "Ann"), ("Service", "Billing"), ("Technology", "Postgres")]
+    llm = extracting_llm([*people, ("Person", "Bob"), ("Person", "Cy")], [("Bob", "KNOWS", "Cy")])
+
+    def decide(rationale):
+        step = _StepOut(from_name="Billing", type="USES", to_name="Postgres")
+        dec = _DecOut(title="Move billing", actor_name="Ann", rationale=rationale, steps=[step])
+        return _DecisionsOut(decisions=[dec])
+
+    llm.responses["_DecisionsOut"] = decide("Cheaper.")
+    g = fresh_graph("sync-dropped-decision", llm=llm)
+    first = run(g.insert.sync({"notes.md": "Ann moved Billing to Postgres. Cheaper. Bob knows Cy."}))
+    uses = next(r.id for r in first.sources[0].result.relations if r.type == "USES")
+    llm.responses = {**extracting_llm(people).responses, "_DecisionsOut": decide("Cheaper.\x1bFaster.")}
+    edited = run(g.insert.sync({"notes.md": "Ann moved Billing to Postgres. Cheaper. Faster."}))
+    assert edited.sources[0].status == "updated"
+    assert [r.id for r in run(g.relations.list()).items] == [uses]
+
+
+def test_line_endings_and_a_bom_keep_one_source_version():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-crlf", extractor=counter)
+    lf = "ann KNOWS bob\nbob WORKS_AT acme\n"
+    first = run(g.insert.text(lf, source_id="a.md", replace_source=True))
+    for text in (lf.replace("\n", "\r\n"), lf.replace("\n", "\r"), "\ufeff" + lf.replace("\n", "\r\n")):
+        assert run(g.insert.text(text, source_id="a.md", replace_source=True)).source_version == first.source_version
+    calls = counter.calls
+    synced = run(g.insert.sync({"a.md": "\ufeff" + lf.replace("\n", "\r\n")}))
+    assert statuses(synced) == {"a.md": "unchanged"} and counter.calls == calls
+    chunks = run(g.store.child_nodes(g.namespace, "SourceVersion", first.source_version, "HAS_CHUNK", "Chunk"))
+    assert [(c["text"], lf[c["start_offset"] : c["end_offset"]]) for c in chunks] == [(lf, lf)]

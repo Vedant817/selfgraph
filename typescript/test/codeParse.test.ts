@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { FileModel } from "../src/code/model.js";
 import { available, parseFile } from "../src/code/parse.js";
 
@@ -11,6 +11,24 @@ import { available, parseFile } from "../src/code/parse.js";
 function parse(text: string): Promise<FileModel> {
   return parseFile({ root: 0, path: "m.py", source_id: "m.py", language: "python", text });
 }
+
+describe.skipIf(!available("c_sharp"))("C# namespaces", () => {
+  it("qualifies the rest of the file under a C# file-scoped namespace like a block namespace", async () => {
+    const scoped =
+      "using System;\nnamespace Acme.Orders;\n\npublic class Order\n{\n    public int Total() { return 1; }\n}\n";
+    const block =
+      "namespace Acme.Orders\n{\n    public class Order\n    {\n        public int Total() { return 1; }\n    }\n}\n";
+    for (const text of [scoped, block]) {
+      const out = await parseFile({ root: 0, path: "o.cs", source_id: "o.cs", language: "c_sharp", text });
+      expect(out.declarations.map((d) => [d.kind, d.qualified, d.parent])).toEqual([
+        ["namespace", "Acme.Orders", null],
+        ["class", "Acme.Orders.Order", 0],
+        ["method", "Acme.Orders.Order.Total", 1],
+      ]);
+      expect(out.declarations[0]!.span.end).toBeGreaterThanOrEqual(out.declarations[2]!.span.end);
+    }
+  });
+});
 
 it("gives nested declarations qualified names and turns functions in classes into methods", async () => {
   const text =

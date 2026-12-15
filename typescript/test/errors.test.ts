@@ -1,14 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import neo4j, { type Driver } from "neo4j-driver";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { main } from "../src/cli.js";
+import { buildGraph } from "../src/client.js";
 import {
   connectionReason,
   escapeControls,
@@ -34,12 +35,14 @@ import {
 import { planInstall } from "../src/install.js";
 import { Lazy } from "../src/internal/lazy.js";
 import { buildLlmClient } from "../src/llm/index.js";
-import { callTool, configure, TOOLS } from "../src/mcp.js";
+import { callTool, configure, TOOLS, unknownTool } from "../src/mcp.js";
 import { parseOrThrow } from "../src/models.js";
-import { checkSettings, settingsFromEnv } from "../src/runtime.js";
+import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath, settingsFromEnv } from "../src/runtime.js";
 import { decodeEntity } from "../src/serde.js";
+import { queryError } from "../src/stores/bolt.js";
+import { cypherTransient } from "../src/stores/cypher.js";
 import { kuzuError } from "../src/stores/kuzu.js";
-import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, withKuzuVersion } from "./helpers.js";
+import { errorLinks, freshGraphs, holdKuzuLock, KUZU_SPEC, uniqueNs, withKuzuVersion } from "./helpers.js";
 import { callProviderMessage } from "./llmServer.js";
 
 const DOCS = readFileSync(new URL("../../docs/errors.md", import.meta.url), "utf8");
@@ -227,12 +230,17 @@ describe("error codes", () => {
     };
     await g.relations.uncertify(moved);
     await g.entities.unmerge(mergeId);
+    const chained = (await g.entities.merge("company:acme", "company:globex")).merges[0]!.id;
+    await g.entities.create("Initech", "Company");
+    await g.entities.merge("company:initech", "company:acme");
     await gs.insert.facts({
       ...PEOPLE,
       relations: [{ ...WORKS_AT, to_entity: "company:acme", event_time: "2024-01-01" }],
     });
     const retired = (await gs.relations.list()).items[0]!.id;
     await gs.insert.facts({ relations: [{ ...WORKS_AT, to_entity: "company:globex", event_time: "2025-01-01" }] });
+    const liked = (await gs.preferences.create("person:ada", "employer", "company:acme")).id;
+    await gs.preferences.create("person:ada", "employer", "company:acme", { stance: "disinterest" });
     await closedGraph.close();
     await closedStore.close();
     const hydradb = new HydraDBStore(CLOSED_PORT, { auth: "token" });
@@ -245,7 +253,17 @@ describe("error codes", () => {
     Object.assign(busy, {
       connection: new Lazy(async () => ({ graph: { query: () => Promise.reject(new Error("Query timed out")) } })),
     });
+    const dropped = new FalkorDBStore();
+    Object.assign(dropped, {
+      connection: new Lazy(async () => ({
+        graph: { query: () => Promise.reject(new Error("Socket closed unexpectedly")) },
+      })),
+    });
     const strict = { schema: { entities: [{ name: "Person" }] }, schema_mode: "strict" as const };
+    const bare = new SelfGraph(g.store, { namespace: uniqueNs("bare"), schema_mode: "strict" });
+    const versioned = uniqueNs("versioned");
+    await new SelfGraph(g.store, { namespace: versioned, schema: { version: "2" } }).entities.create("Ann", "Person");
+    const outdated = new SelfGraph(g.store, { namespace: versioned, schema: { version: "1" } });
     const failing = { generate: () => Promise.reject(new Error("boom")) };
     const resolver = { resolve: async () => ({ target_id: "person:nobody", confidence: 1, reason: "test" }) };
     const triggers: Record<string, () => unknown> = {
@@ -264,8 +282,9 @@ describe("error codes", () => {
       invalid_setting: () => checkSettings(settingsFromEnv({ store: "bogus" }, {})),
       llm_required: () => checkSettings(settingsFromEnv({ level: "max" }, {})),
       embedder_required: () => new SelfGraph(g.store, { seeds: "embeddings" }),
-      schema_required: () => checkSettings(settingsFromEnv({ schema_mode: "strict" }, {})),
+      schema_required: () => bare.entities.list(),
       schema_violation: () => g.insert.facts({ entities: [{ name: "Bo", type: "Robot" }] }, strict),
+      schema_outdated: () => outdated.entities.create("Bo", "Person"),
       immutable_identity: () => g.entities.update("person:ada", { type: "Robot" }),
       unknown_reference: () => g.relations.create("person:ada", "KNOWS", "person:nobody"),
       external_id_conflict: () =>
@@ -276,13 +295,32 @@ describe("error codes", () => {
           ],
         }),
       relation_invalidated: () => gs.relations.certify(retired, { by: "test" }),
+      preference_invalidated: () => gs.preferences.update(liked, { strength: 0.5 }),
       merge_reverted: () => g.entities.unmerge(mergeId),
+      merge_order: () => g.entities.unmerge(chained),
       invalid_cursor: () => g.entities.list({ cursor: "bogus" }),
       invalid_resolver_decision: () =>
         g.insert.facts({ entities: [{ name: "Cy", type: "Person" }] }, { resolver: resolver as never }),
       read_only_query: () => TOOLS.find((t) => t.name === "run_cypher")!.run(g, { query: "CREATE (n)" } as never),
+      remote_code_disabled: () =>
+        TOOLS.find((t) => t.name === "index_code")!.run(g, { paths: ["https://example.test/team/app.git"] } as never),
+      profile_required: async () => {
+        await configure(settingsFromEnv({ tools: "core" }));
+        try {
+          return await TOOLS.find((t) => t.name === "insert_text")!.run(g, {
+            text: "x",
+            source_id: "s",
+            replace_source: true,
+          } as never);
+        } finally {
+          await configure();
+        }
+      },
+      tool_not_served: () => raise(unknownTool("insert_text", true, "core", true)),
       cypher_query_limit: () => g.runCypher(`RETURN 1 // ${" ".repeat(65_536)}`),
+      cypher_run_limit: () => g.runCypher("UNWIND range(1, 2) AS i RETURN i", null, { max_rows: 1 }),
       scan_too_large: () => g.maintenance.duplicateEntities({ max_comparisons: 1 }),
+      delete_limit: () => g.maintenance.prune({ older_than: new Date(), max_delete: 0, dry_run: false }),
       missing_package: () =>
         buildLlmClient({ provider: "cerebras", model: "m", api_key: "k" }).generate({
           system: "",
@@ -314,6 +352,34 @@ describe("error codes", () => {
           await release();
         }
       },
+      store_migration_required: () => {
+        const home = join(lockDir, "left");
+        vi.stubEnv("HOME", home);
+        vi.stubEnv("USERPROFILE", home);
+        const cwd = vi.spyOn(process, "cwd").mockReturnValue(home);
+        try {
+          mkdirSync(join(home, ".selfgraph"), { recursive: true });
+          writeFileSync(defaultStorePath(), "");
+          return buildStore(DEFAULT_SETTINGS);
+        } finally {
+          cwd.mockRestore();
+          vi.unstubAllEnvs();
+        }
+      },
+      store_not_started: async () => {
+        const home = join(lockDir, "nonode");
+        mkdirSync(home, { recursive: true });
+        for (const key of ["HOME", "USERPROFILE", "PATH"]) vi.stubEnv(key, home);
+        const cwd = vi.spyOn(process, "cwd").mockReturnValue(home);
+        const graph = buildGraph({ ...DEFAULT_SETTINGS, store: "hydradb" });
+        try {
+          await graph.initialize();
+        } finally {
+          await graph.close();
+          cwd.mockRestore();
+          vi.unstubAllEnvs();
+        }
+      },
       store_auth_failed: () => mapError(noToken, "Neo.ClientError.Security.Unauthorized", ""),
       database_not_found: () => mapError(hydradb, "", "database does not exist"),
       wrong_engine: () => mapError(hydradb, "", "unsupported protocol version"),
@@ -323,11 +389,50 @@ describe("error codes", () => {
       write_too_large: () => hydradb.upsertNode("n", "Entity", "x", { id: "x", blob: "x".repeat(3_000_000) }),
       write_conflict: () => mapError(hydradb, "", "transaction conflict"),
       store_busy: () => busy.runCypher("RETURN 1"),
+      connection_lost: () => dropped.runCypher("RETURN 1"),
       internal_error: () => raise(internalError(new Error("boom"))),
     };
     for (const [code, call] of Object.entries(triggers)) codes[code] = await codeOf(call);
     expect(codes).toEqual(Object.fromEntries(Object.keys(HINTS).map((code) => [code, code])));
   }, 60_000);
+
+  it("reports a dropped connection as retryable and a failed connect as unreachable", () => {
+    const uri = "bolt://127.0.0.1:7687";
+    const dropped = [
+      "Failed to read from defunct connection IPv4Address(('127.0.0.1', 7687))",
+      "Failed to connect to server. Caused by: read ECONNRESET",
+      "Connection was closed by server",
+    ];
+    const failed = [
+      "Couldn't connect to 127.0.0.1:7687:\nConnection to 127.0.0.1:7687 closed with incomplete handshake",
+      "Failed to connect to server. Caused by: connect ECONNREFUSED 127.0.0.1:7687",
+    ];
+    const mapped = [...dropped, ...failed].map((message) =>
+      queryError(Object.assign(new Error(message), { code: "ServiceUnavailable" }), uri, null, "Cypher", () => false),
+    );
+    expect(mapped.map((e) => [e.constructor.name, e.code, e.retryable])).toEqual([
+      ...Array(3).fill(["TransientError", "connection_lost", true]),
+      ...Array(2).fill(["StoreError", "store_unreachable", false]),
+    ]);
+    expect(mapped[2]?.message).toBe("lost the connection to bolt://127.0.0.1:7687: Connection was closed by server");
+  });
+
+  it("retries a uniqueness violation only on SelfGraph's own key", () => {
+    const neo4jConstraint = "Neo.ClientError.Schema.ConstraintValidationFailed";
+    const memgraph = "Memgraph.ClientError.MemgraphError.MemgraphError";
+    const cases: [string, string, boolean][] = [
+      [neo4jConstraint, "Node(7) already exists with label `Employee` and property `name` = 'Jane Doe'", false],
+      [neo4jConstraint, "Node(7) already exists with label `Entity` and properties `id` = 'p:j', `ns` = 'x'", true],
+      [memgraph, "Unable to commit due to unique constraint violation on :Employee(name)", false],
+      [memgraph, "Unable to commit due to unique constraint violation on :Entity(id, ns)", true],
+    ];
+    const mapped = cases.map(([code, message]) =>
+      queryError(Object.assign(new Error(message), { code }), "bolt://h:1", null, "Cypher", cypherTransient),
+    );
+    expect(mapped.map((e) => [e.retryable, e.code])).toEqual(
+      cases.map(([, , retryable]) => [retryable, retryable ? "write_conflict" : "query_failed"]),
+    );
+  });
 
   it("reads a failed connection in plain words", () => {
     const bolt = (cause: string) => new Error(`Failed to connect to server. Caused by: ${cause}`);
@@ -369,6 +474,22 @@ describe("error codes", () => {
       ...errorLinks("not_found"),
     });
     expect([new TransientError().retryable, new StoreError().retryable]).toEqual([true, false]);
+    const [guide, section] = new NotFoundError("Entity", "person:nobody").agentGuide.split("#");
+    expect([isAbsolute(guide!), section]).toEqual([true, "not_found"]);
+    expect(readFileSync(guide!, "utf8")).toContain("#### `not_found`");
+  });
+
+  it("reports a value JSON cannot hold with a documented message", async () => {
+    const g = open();
+    class Foo {}
+    const part = DOCS.slice(DOCS.indexOf("\n## Messages\n"));
+    const documented = new Set([...part.matchAll(/^\|.*\| `([^`]+)` \|$/gm)].map((m) => m[1]));
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, new Foo()]) {
+      const error = await g.entities
+        .create("Ada", "Person", { properties: { score: value as never } })
+        .catch((e: Error) => e);
+      expect(documented).toContain((error as Error).message.replace("properties", "<field>"));
+    }
   });
 
   it("names the namespace and the closest id of the type for a missing entity", async () => {
@@ -403,6 +524,25 @@ describe("error codes", () => {
     }
   });
 
+  it("names the namespace and the closest id of a missing entity on reads", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { name: "Ada Lovelace", type: "Person" },
+        { name: "Acme", type: "Company" },
+      ],
+    });
+    const message = `Entity 'person:ada-lovelac' does not exist in namespace '${g.namespace}'; did you mean 'person:ada-lovelace'?`;
+    for (const read of [
+      () => g.neighbors("person:ada-lovelac"),
+      () => g.findPath("person:ada-lovelac", "company:acme"),
+      () => g.findPath("company:acme", "person:ada-lovelac"),
+      () => g.retrieve(null, { entity_ids: ["company:acme", "person:ada-lovelac"] }),
+    ]) {
+      await expect(read()).rejects.toMatchObject({ code: "not_found", message });
+    }
+  });
+
   it.each([
     [{ entities: [{ name: "Ada", type: "Person", bogus: 1 }] }, "unknown_key", "entities[0].bogus"],
     [{ entities: [{ type: "Person" }] }, "invalid_argument", "entities[0].name"],
@@ -413,17 +553,43 @@ describe("error codes", () => {
   it.each([
     [{ store: "bogus" }, "invalid_setting", "store"],
     [{ level: "max" }, "llm_required", undefined],
-    [{ schema_mode: "strict" }, "schema_required", undefined],
     [{ llm_timeout: "-1" }, "invalid_setting", "llm_timeout"],
   ] as const)("fails settings %o with %s", (overrides, code, field) => {
     expect(() => checkSettings(settingsFromEnv(overrides, {}))).toThrow(expect.objectContaining({ code, field }));
   });
 });
+it("raises cypher_run_limit when a FalkorDB result reaches the server RESULTSET_SIZE", async () => {
+  const threeRows = (cap: number | Error): FalkorDBStore => {
+    const query = async () => ({ headers: ["x"], data: [{ x: 1 }, { x: 2 }, { x: 3 }] });
+    const configGet = async () => {
+      if (cap instanceof Error) throw cap;
+      return ["RESULTSET_SIZE", cap];
+    };
+    const connection = new Lazy(async () => ({ graph: { query }, client: { configGet } }));
+    return Object.assign(new FalkorDBStore(), { connection });
+  };
+  await expect(threeRows(3).runCypher("RETURN 1", null, { max_rows: 10 })).rejects.toMatchObject({
+    code: "cypher_run_limit",
+    field: undefined,
+    message:
+      "run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of 3 rows, which drops any rows past it",
+  });
+  const under: Array<[number | Error, number | null]> = [
+    [-1, null],
+    [4, null],
+    [new Error("denied"), null],
+    [3, 2],
+  ];
+  for (const [cap, max_rows] of under) {
+    expect((await threeRows(cap).runCypher("RETURN 1", null, { max_rows })).rows).toHaveLength(3);
+  }
+});
+
 it("gives actionable repair guidance for common coded errors", () => {
   for (const [code, hint] of [
     [
       "invalid_argument",
-      "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.",
+      "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.",
     ],
     [
       "unknown_key",
@@ -455,7 +621,7 @@ it("gives actionable repair guidance for common coded errors", () => {
     ],
     [
       "store_closed",
-      "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+      "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
     ],
     [
       "store_unreachable",
@@ -471,7 +637,7 @@ it("gives actionable repair guidance for common coded errors", () => {
     ],
     [
       "database_not_found",
-      "The database named in the connection settings does not exist on the server. Correct the database name, or ask the user to create that database, then reconnect.",
+      "The database named in the connection settings does not exist: the server has no database of that name, or read-only mode found no store file or graph to open. Correct the database name or path, or ask the user to create that database, then reconnect.",
     ],
     [
       "wrong_engine",

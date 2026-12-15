@@ -159,6 +159,29 @@ REFUSED = [
 ]
 
 
+SHADOWED = {
+    "a.py": "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\n"
+    "def inner_import():\n    from json import load\n\n    return load()\n\n\n"
+    "def comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\n"
+    "def variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\n"
+    "def lambdas():\n    return lambda load: load()\n\n\n"
+    "def matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\n"
+    "def walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\n"
+    "def nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\n"
+    "def in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
+    "b.ts": "export function save() {}\nexport function used() {\n  save();\n}\n"
+    "export function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\n"
+    "export const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\n"
+    "export function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
+    "c.go": "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\n"
+    "func picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n"
+    "\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
+    "d.rs": "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\n"
+    "fn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\n"
+    "fn closure() { let z = |load| load(); }\n",
+}
+
+
 def relations(g) -> list:
     """List a graph's current relations.
 
@@ -367,6 +390,123 @@ def test_receivers_resolve_through_the_types_variables_fields_and_returns_hold()
     assert loop == {"lines": [11, 14, 15], "resolution": "member"}
 
 
+def test_a_stdlib_import_skips_a_same_named_sibling_and_a_bare_decorator_is_called(tmp_path):
+    files = {
+        "pk/__init__.py": "",
+        "pk/json.py": "def dumps(x):\n    return x\n",
+        "pk/imp.py": "def reload(x):\n    return x\n",
+        "pk/helpers.py": "def dumps(x):\n    return x\n",
+        "pk/a.py": "import json\nimport imp\nimport helpers\n\n\ndef only_stdlib():\n    return json.dumps({}), helpers.dumps(1)\n",
+        "decorators.py": "def logged(f):\n    return f\n\n\ndef deco_arg(n):\n    return n\n",
+        "tasks.py": "from decorators import logged, deco_arg\n\n\n@logged\ndef task():\n    return 1\n\n\n"
+        "@deco_arg(3)\ndef task2():\n    return 2\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-stdlib-decorators")
+    run(g.code.index(str(tmp_path)))
+    assert resolved(g) == {
+        "IMPORTS file:pk/a.py file:pk/helpers.py path",
+        "CALLS function:pk/a.py:only_stdlib function:pk/helpers.py:dumps import",
+        "IMPORTS file:tasks.py file:decorators.py path",
+        "CALLS file:tasks.py function:decorators.py:logged import",
+        "CALLS file:tasks.py function:decorators.py:deco_arg import",
+    }
+
+
+SRC_LAYOUT = {
+    "src/pkg/__init__.py": "from .core import helper\n",
+    "src/pkg/core.py": "def helper(x):\n    return x\n",
+    "src/pkg/api.py": "from pkg.core import helper\n\n\ndef run(x):\n    return helper(x)\n",
+    "tests/test_core.py": "from pkg.core import helper\n\n\ndef test_helper():\n    helper(1)\n",
+    "tests/test_pkg.py": "import pkg\n\n\ndef test_reexport():\n    pkg.helper(1)\n",
+    "tests/test_mod.py": "import pkg.core\n\n\ndef test_module_attr():\n    pkg.core.helper(1)\n",
+    "tests/test_api.py": "from pkg.api import run\n\n\ndef test_run():\n    run(1)\n",
+    "tools/extra/__init__.py": "def f():\n    return 1\n",
+    "tests/test_extra.py": "import extra\n\n\ndef test_f():\n    extra.f()\n",
+    "src/pkg/plugins/__init__.py": "",
+    "tests/test_plugins.py": "import plugins.web\n",
+    "src/acme/api/__init__.py": "from .models import X\n",
+    "src/acme/api/models.py": "X = 1\n",
+    "src/beta/api/__init__.py": "from .models import Y\n",
+    "src/beta/api/models.py": "Y = 1\n",
+    "typings/requests/__init__.pyi": "def get(url: str) -> str: ...\n",
+    "tests/test_http.py": "import requests\nfrom requests.auth import HTTPBasicAuth\n",
+}
+OVERLOADS = (
+    "from typing import overload\n\n\nclass C:\n    @overload\n    def m(self, x: int) -> int: ...\n"
+    "    @overload\n    def m(self, x: str) -> str: ...\n    def m(self, x):\n        return x\n\n\n"
+    "def use():\n    return C().m(1)\n\n\n@overload\ndef f(x: int) -> int: ...\n@overload\ndef f(x: str) -> str: ...\n"
+    "def f(x):\n    return x\n\n\ndef call():\n    return f(1)\n"
+)
+
+
+def test_a_src_layout_package_is_reached_from_tests_under_one_module_id(tmp_path):
+    for name, text in SRC_LAYOUT.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-src-layout")
+    result = run(g.code.index(str(tmp_path)))
+    reached = {r.entity.id for r in run(g.code.impact("function:src/pkg/core.py:helper")).reached}
+    assert reached == {
+        "function:src/pkg/api.py:run",
+        "function:tests/test_core.py:test_helper",
+        "function:tests/test_pkg.py:test_reexport",
+        "function:tests/test_mod.py:test_module_attr",
+        "function:tests/test_api.py:test_run",
+    }
+    modules = {e.id for e in run(g.entities.list(limit=500)).items if e.type == "Module"}
+    assert modules == {
+        "module:python:pkg",
+        "module:python:pkg.core",
+        "module:python:pkg.api",
+        "module:python:extra",
+        "module:python:plugins.web",
+        "module:python:src/acme/api/models",
+        "module:python:src/beta/api/models",
+        "module:python:requests",
+        "module:python:requests.auth",
+    }
+    assert [(n.path, n.line, n.code) for n in result.notices] == [("tests/test_extra.py", 1, "unresolved_import")]
+
+
+def test_an_overload_implementation_keeps_the_plain_id_and_takes_the_calls(tmp_path):
+    (tmp_path / "m.py").write_text(OVERLOADS, "utf-8")
+    (tmp_path / "b.py").write_text("from m import f\n\n\ndef far():\n    return f(1)\n", "utf-8")
+    g = fresh_graph("code-overloads")
+    run(g.code.index(str(tmp_path)))
+    assert run(g.entities.get("method:m.py:c.m")).properties["signature"] == "def m(self, x):"
+    reached = run(g.code.impact("method:m.py:c.m")).reached
+    assert [r.entity.id for r in reached] == ["function:m.py:use"]
+    reached = {r.entity.id for r in run(g.code.impact("function:m.py:f")).reached}
+    assert reached == {"function:m.py:call", "function:b.py:far"}
+
+
+def test_star_import_cycles_and_a_field_set_from_its_own_method_still_index(tmp_path):
+    files = {
+        "app.py": "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+        "client.py": "class Client:\n    def __init__(self):\n        self.token = self.token()\n\n"
+        "    def login(self):\n        return self.token()\n",
+        "pkg/__init__.py": "from .api import *\nfrom .util import *\n",
+        "pkg/api.py": "from . import helper, util\n\n\ndef get():\n    return helper(), util.helper()\n",
+        "pkg/util.py": "def helper():\n    return 1\n",
+        "a.ts": 'export * from "./b";\nexport function one() {}\n',
+        "b.ts": 'export * from "./a";\nexport function two() {}\n',
+        "c.ts": 'import { missing, one } from "./b";\nexport function use() {\n  missing();\n  one();\n}\n',
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-cycles")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("CALLS")} == {
+        "CALLS function:app.py:run function:pkg/util.py:helper import",
+        "CALLS function:c.ts:use function:a.ts:one import",
+        "CALLS function:pkg/api.py:get function:pkg/util.py:helper import",
+    }
+
+
 def test_a_variable_whose_bindings_disagree_stays_a_call_site(tmp_path):
     (tmp_path / "m.py").write_text(AMBIGUOUS, encoding="utf-8")
     g = fresh_graph("code-flow-ambiguous")
@@ -390,6 +530,31 @@ def test_a_self_copy_preserves_a_variables_known_binding(tmp_path):
     g = fresh_graph("code-self-copy")
     run(g.code.index(str(tmp_path)))
     assert resolved(g) == {"CALLS function:m.ts:use function:m.ts:helper scope"}
+
+
+def test_a_default_import_follows_a_re_exported_default(tmp_path):
+    files = {
+        "Button.ts": "export default function Button() {}\nexport class Panel {}\n",
+        "index.ts": 'export { default } from "./Button";\n',
+        "star.ts": 'export * from "./Button";\n',
+        "named.ts": 'export { Panel as default } from "./Button";\n',
+        "local.ts": "function make() {}\nexport { make as default };\n",
+        "use.ts": 'import Button from "./index";\nimport Panel from "./named";\nimport make from "./local";\n'
+        'import Missing from "./star";\n'
+        "export function use() {\n  Button();\n  make();\n  Missing();\n  return new Panel();\n}\n",
+        "enc.py": "def default(value):\n    return value\n",
+        "use.py": "from enc import default\n\n\ndef dump():\n    return default(1)\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-default-exports")
+    run(g.code.index(str(tmp_path)))
+    assert {edge for edge in resolved(g) if edge.startswith("C")} == {
+        "CALLS function:use.ts:use function:button.ts:button import",
+        "CALLS function:use.ts:use function:local.ts:make import",
+        "CONSTRUCTS function:use.ts:use class:button.ts:panel import",
+        "CALLS function:use.py:dump function:enc.py:default import",
+    }
 
 
 def test_super_calls_follow_class_bases_and_never_the_interfaces_a_class_implements(tmp_path):
@@ -492,6 +657,28 @@ def test_calls_and_imports_resolve_across_files_through_imports():
     assert {"callsite:py/basic/a.py:helper", "callsite:py/basic/main.py:thing.run"} <= sites
 
 
+def test_a_local_name_that_hides_a_function_keeps_its_calls_as_call_sites(tmp_path):
+    from selfgraph.code._model import SourceFile
+    from selfgraph.code._parse import parse_file
+
+    for name, text in SHADOWED.items():
+        (tmp_path / name).write_text(text, "utf-8")
+    g = fresh_graph("code-shadowed")
+    run(g.code.index(str(tmp_path)))
+    assert resolved(g) == {
+        "CALLS function:a.py:used function:a.py:load scope",
+        "CALLS function:a.py:in_lambda function:a.py:load scope",
+        "CALLS function:b.ts:used function:b.ts:save scope",
+        "CALLS function:b.ts:caught function:b.ts:save scope",
+        "CALLS function:c.go:used function:c.go:load scope",
+        "CALLS function:c.go:assigned method:c.go:worker.run member",
+        "CALLS function:d.rs:used function:d.rs:load scope",
+    }
+    for rebound in ("if router := make():", "if [(router := r) for r in made]:"):
+        text = f'router = APIRouter(prefix="/a")\n{rebound}\n    @router.get("/b")\n    def b(): ...\n'
+        assert [r.path for r in parse_file(SourceFile(0, "r.py", "r.py", "python", text)).routes] == ["/b"]
+
+
 def test_nested_names_win_and_variables_or_receivers_stay_call_sites(tmp_path):
     (tmp_path / "m.py").write_text(NESTED, encoding="utf-8")
     (tmp_path / "web.ts").write_text(TYPED, encoding="utf-8")
@@ -558,6 +745,10 @@ def test_ruby_and_php_calls_resolve_through_modules_mixins_and_namespaces():
     pytest.importorskip("tree_sitter_php")
     g = fresh_graph("code-ruby-php")
     run(g.code.index(str(SCRIPTS)))
+    assert {line for line in resolved(g) if line.startswith("IMPORTS")} == {
+        "IMPORTS file:php/src/shop/formatter/lineformatter.php file:php/src/shop/utils.php path",
+        "IMPORTS file:php/tests/shop/lineformattertest.php file:php/src/shop/formatter/lineformatter.php path",
+    }
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "CALLS method:ruby/lib/shop.rb:shop.helpers.price method:ruby/lib/shop/tax.rb:shop.helpers.tax member",
         "CALLS method:ruby/lib/shop/cart.rb:shop.cart.total method:ruby/lib/shop.rb:shop.helpers.price member",
@@ -604,6 +795,10 @@ def test_rust_calls_resolve_through_the_crate_name_modules_and_trait_bounds():
     pytest.importorskip("tree_sitter_rust")
     g = fresh_graph("code-rust")
     run(g.code.index(str(RUST)))
+    assert {line for line in resolved(g) if line.startswith("IMPORTS")} == {
+        "IMPORTS file:src/lib.rs file:src/buf.rs path",
+        "IMPORTS file:tests/parse.rs file:src/parse.rs path",
+    }
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "CALLS function:cli/src/main.rs:main function:cli/src/main.rs:helper import",
         "CALLS method:src/buf.rs:chain.left method:src/buf.rs:buf.remaining member",
@@ -625,6 +820,11 @@ def test_kotlin_calls_resolve_through_extension_functions_and_local_functions():
     run(g.code.index(str(JVM)))
     java = "java/src/main/java/shop"
     kotlin = "kotlin/src/main/kotlin/app"
+    assert {line for line in resolved(g) if line.startswith("IMPORTS")} == {
+        f"IMPORTS file:{java}/store.java file:{java}/model/element.java path",
+        f"IMPORTS file:{kotlin}/main.kt file:{kotlin}/util/helper.kt path",
+        f"IMPORTS file:{kotlin}/main.kt file:{kotlin}/util/limits.kt path",
+    }
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         f"CONSTRUCTS class:{java}/store.java:store class:{java}/model/element.java:element import",
         f"CALLS method:{java}/store.java:store.name method:{java}/model/element.java:element.settings.charset member",
@@ -658,17 +858,17 @@ def test_scala_and_csharp_calls_resolve_through_packages_namespaces_usings_and_t
     render = "method:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer.render"
     assert {line for line in resolved(g) if not line.startswith("IMPORTS")} == {
         "EXTENDS class:csharp/renderers/html/htmlrenderer.cs:shop.renderers.html.htmlrenderer "
-        "class:csharp/renderers/textrendererbase.cs:textrendererbase#2 scope",
-        "EXTENDS class:csharp/renderers/textrendererbase.cs:textrendererbase "
-        "class:csharp/renderers/rendererbase.cs:rendererbase scope",
-        "EXTENDS class:csharp/renderers/textrendererbase.cs:textrendererbase#2 "
-        "class:csharp/renderers/textrendererbase.cs:textrendererbase scope",
-        f"CALLS {render} method:csharp/renderers/textrendererbase.cs:textrendererbase.write member",
-        f"CALLS {render} method:csharp/syntax/document.cs:document.setdata member",
-        f"CALLS {render} method:csharp/renderers/html/links.cs:links.escape import",
+        "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase#2 scope",
+        "EXTENDS class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase "
+        "class:csharp/renderers/rendererbase.cs:shop.renderers.rendererbase scope",
+        "EXTENDS class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase#2 "
+        "class:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase scope",
+        f"CALLS {render} method:csharp/renderers/textrendererbase.cs:shop.renderers.textrendererbase.write member",
+        f"CALLS {render} method:csharp/syntax/document.cs:shop.syntax.document.setdata member",
+        f"CALLS {render} method:csharp/renderers/html/links.cs:shop.renderers.html.links.escape import",
         f"CALLS {render} method:csharp/helpers/documentextensions.cs:shop.helpers.documentextensions.countlinks import",
         "CALLS method:csharp/renderers/html/linkrenderer.cs:shop.renderers.html.linkrenderer.render "
-        "method:csharp/helpers/text/escaper.cs:escaper.escape import",
+        "method:csharp/helpers/text/escaper.cs:shop.helpers.text.escaper.escape import",
         f"IMPLEMENTS class:{scala}/page.scala:page interface:{scala}/page.scala:fancy scope",
         f"IMPLEMENTS class:{scala}/page.scala:page interface:{scala}/page.scala:plain scope",
         f"CALLS method:{scala}/page.scala:page.show method:{scala}/page.scala:fancy.render member",

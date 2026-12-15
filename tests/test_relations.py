@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import Awaitable
 
 import pytest
@@ -6,6 +7,9 @@ from helpers import (
     AUTO_COMMIT,
     HYDRADB,
     KUZU,
+    SQLITE,
+    EmbeddedStore,
+    as_read,
     create_entities,
     employment_graph,
     fresh_graph,
@@ -19,7 +23,6 @@ from helpers import (
 
 from selfgraph import (
     ConflictError,
-    KuzuStore,
     NotFoundError,
     Relation,
     SelfGraph,
@@ -27,7 +30,7 @@ from selfgraph import (
     TransientError,
     ValidationError,
 )
-from selfgraph._serde import L_EVIDENCE
+from selfgraph._serde import L_ENTITY, L_EVIDENCE
 
 
 def seed(g):
@@ -37,7 +40,7 @@ def seed(g):
 @pytest.mark.skipif(not KUZU, reason="fixed-size embedded buffer pool")
 def test_relation_updates_fit_in_the_kuzu_buffer_pool(tmp_path):
     async def check():
-        async with SelfGraph(KuzuStore(str(tmp_path / "graph.kuzu"), buffer_pool_size=64 * 1024**2)) as graph:
+        async with SelfGraph(EmbeddedStore(str(tmp_path / "graph.kuzu"), buffer_pool_size=64 * 1024**2)) as graph:
             await graph.insert.facts(
                 {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]}
             )
@@ -49,6 +52,106 @@ def test_relation_updates_fit_in_the_kuzu_buffer_pool(tmp_path):
             assert [version.revision for version in history if version.is_current] == [513]
 
     asyncio.run(check())
+
+
+@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+def test_relation_by_id_reads_seek_the_source_node(monkeypatch):
+    g = fresh_graph("relation_by_id")
+    seed(g)
+    rel = run(g.relations.create("person:soham", "WORKS_AT", "company:hydradb"))
+    store, ns = g.store, g.namespace
+    original = store._run
+    edge_reads = []
+
+    async def capture(query, params=None, **kwargs):
+        if "]->" in query:
+            edge_reads.append(query)
+        return await original(query, params, **kwargs)
+
+    monkeypatch.setattr(store, "_run", capture)
+    assert run(store.get_current_edge(ns, rel.id))["from_id"] == "person:soham"
+    run(store.update_current_edge(ns, rel.id, {"rank": "founder"}))
+    assert [e["props"]["rank"] for e in run(store.list_edge_versions(ns, rel.id))] == ["founder"]
+    assert run(store.count_edges(ns, rel.id)) == 1
+    assert run(store.delete_edges(ns, rel.id)) == 1
+    assert run(store.get_current_edge(ns, rel.id)) is None
+    monkeypatch.setattr(store, "_run", original)
+    assert edge_reads
+    assert all(re.search(r"\(a:\S+ \{(pk|id):\$src", q) for q in edge_reads), edge_reads
+    run(store.delete_node(ns, "Entity", "person:soham"))
+    run(g.entities.create("Soham", "Person"))
+    again = run(g.relations.create("person:soham", "WORKS_AT", "company:hydradb"))
+    assert run(g.relations.get(again.id)).from_entity == "person:soham"
+
+
+def _edge_ids_and_keys(store, ns: str) -> tuple[set[str], set[str]]:
+    if isinstance(store, EmbeddedStore):
+        edges = run(
+            store._run("MATCH ()-[r:R]->() WHERE r.ns = $ns AND r.sid IS NOT NULL RETURN r.sid AS id", {"ns": ns})
+        )
+        keys = run(store._run("MATCH (e:E) RETURN e.pk AS pk"))
+        return {r["id"] for r in edges.rows}, {r["pk"][len(ns) + 1 :] for r in keys.rows if r["pk"][: len(ns)] == ns}
+    edges = run(store._run("MATCH ()-[r]->() WHERE r.ns = $ns AND r.id IS NOT NULL RETURN r.id AS id", {"ns": ns}))
+    keys = run(store._run("MATCH (k:EdgeKey {ns: $ns}) RETURN k.id AS id", {"ns": ns}))
+    return {r["id"] for r in edges.rows}, {r["id"] for r in keys.rows}
+
+
+@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+def test_deleting_an_entity_drops_the_edge_keys_of_its_relations():
+    g = fresh_graph("relation_key_delete")
+    create_entities(g, "Person:A Lee", "Person:Al Lee", "Company:HydraDB")
+    run(g.relations.create("person:a-lee", "WORKS_AT", "company:hydradb"))
+    run(g.relations.create("person:al-lee", "KNOWS", "person:a-lee"))
+    kept = run(g.relations.create("person:al-lee", "WORKS_AT", "company:hydradb"))
+    merged = run(g.entities.merge("person:al-lee", "person:a-lee"))
+    run(g.entities.unmerge(merged.merges[0].id))
+    run(g.entities.delete("person:a-lee"))
+    assert [r.id for r in run(g.relations.list()).items] == [kept.id]
+    edges, keys = _edge_ids_and_keys(g.store, g.namespace)
+    assert kept.id in edges
+    assert keys == edges
+
+
+def _drop_edge_keys(store, ns: str | None = None, id: str | None = None) -> None:
+    kuzu = isinstance(store, EmbeddedStore)
+    if id is None:
+        run(store._run("MATCH (e:E) DELETE e" if kuzu else "MATCH (k:EdgeKey) DELETE k"))
+    elif kuzu:
+        run(store._run("MATCH (e:E {pk: $pk}) DELETE e", {"pk": f"{ns}\x00{id}"}))
+    else:
+        run(store._run("MATCH (k:EdgeKey {id: $id, ns: $ns}) DELETE k", {"id": id, "ns": ns}))
+
+
+@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+def test_reopening_a_store_backfills_the_edge_keys_of_older_relations_once():
+    g = fresh_graph("relation_key_backfill")
+    create_entities(g, "Person:Soham", "Company:HydraDB", "Company:Acme")
+    kept = run(g.relations.create("person:soham", "WORKS_AT", "company:hydradb"))
+    gone = run(g.relations.create("person:soham", "WORKS_AT", "company:acme"))
+    _drop_edge_keys(g.store)
+    assert run(g.relations.get(kept.id)) is None
+    again = new_graph(namespace=g.namespace)
+    assert run(again.relations.get(kept.id)).from_entity == "person:soham"
+    assert run(again.relations.update(kept.id, set_properties={"rank": "founder"})).properties["rank"] == "founder"
+    run(again.relations.delete(gone.id))
+    assert run(again.relations.get(gone.id)) is None
+    edges, keys = _edge_ids_and_keys(again.store, again.namespace)
+    assert kept.id in keys
+    assert keys == edges
+    _drop_edge_keys(again.store, again.namespace, kept.id)
+    assert run(new_graph(namespace=g.namespace).relations.get(kept.id)) is None
+
+
+@pytest.mark.skipif(HYDRADB or SQLITE, reason="HydraDB and SQLite seek a relation id through their own edge index")
+def test_deleting_edges_touching_a_node_by_type_drops_their_edge_keys():
+    g = fresh_graph("relation_key_touching")
+    seed(g)
+    store, ns = g.store, g.namespace
+    props = {"ns": ns, "id": "edge:touching", "revision": 1, "is_current": True}
+    run(store.create_edges(ns, L_ENTITY, L_ENTITY, [("LINKS", "person:soham", "company:hydradb", props)]))
+    assert _edge_ids_and_keys(store, ns) == ({"edge:touching"}, {"edge:touching"})
+    run(store.delete_edges_touching_by_type(ns, L_ENTITY, "company:hydradb", "LINKS"))
+    assert _edge_ids_and_keys(store, ns) == (set(), set())
 
 
 def test_create_and_versions():
@@ -128,6 +231,23 @@ def test_list_filters():
 
     by_from = run(g.relations.list(from_entity="person:soham"))
     assert len(by_from.items) == 2
+
+
+def test_an_empty_type_filter_is_rejected_like_a_blank_one_instead_of_listing_every_relation():
+    g = new_graph()
+    seed(g)
+    run(g.relations.create("person:soham", "WORKS_AT", "company:hydradb"))
+
+    for blank in ("", " "):
+        with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+            run(g.relations.list(type=blank))
+
+        async def drain(blank=blank):
+            return [r async for r in g.relations.iterate(type=blank)]
+
+        with pytest.raises(ValidationError, match="^relation type cannot be empty$"):
+            run(drain())
+    assert len(run(g.relations.list(type=None)).items) == 1
 
 
 def test_a_type_with_a_digit_before_a_letter_reads_back_and_reinserts():
@@ -250,7 +370,7 @@ def test_an_update_completes_a_relation_an_interrupted_update_left_without_a_cur
     updated = run(g.relations.update(rel.id, **changes))
 
     assert (updated.revision, updated.is_current, updated.properties) == (2, True, expected)
-    assert run(g.relations.get(rel.id)) == updated
+    assert run(g.relations.get(rel.id)) == as_read(updated)
     history = run(g.relations.versions(rel.id))
     assert [(v.revision, v.is_current, v.properties) for v in history] == [
         (2, True, expected),
@@ -354,7 +474,7 @@ def test_an_insert_completes_a_relation_an_interrupted_update_left_without_a_cur
 
     assert (inserted.revision, inserted.is_current, inserted.properties) == (2, True, expected)
     assert inserted.event_time == utc(2024)
-    assert run(g.relations.get(rel.id)) == inserted
+    assert run(g.relations.get(rel.id)) == as_read(inserted)
     assert [(v.revision, v.is_current) for v in run(g.relations.versions(rel.id))] == [(2, True), (1, False)]
 
 

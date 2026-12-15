@@ -14,6 +14,7 @@ export {
   buildGraph,
   type CheckAnswerableOptions,
   type DiffOptions,
+  type DropNamespaceOptions,
   SelfGraph,
   type SelfGraphOptions,
   type SuggestSchemaOptions,
@@ -54,6 +55,7 @@ export { DEFAULT_PROMPTS } from "./extraction/prompts.js";
 export * as ids from "./ids.js";
 export { decisionId, entityId, normalizeRelType, preferenceId, profileId, relationId } from "./ids.js";
 export type { InsertFactsOptions, InsertTextOptions, SyncOptions } from "./insert.js";
+export type { CypherLimits } from "./internal/cypherGuard.js";
 export { type Logger, type LogLevel, setLogger } from "./internal/log.js";
 export { buildEmbedder, buildLlmClient, buildProvider, type EmbedderArg, type LLMArg } from "./llm/index.js";
 export type { EmbeddingTask, LLMTask, LLMTasks } from "./llm/tasks.js";
@@ -61,6 +63,7 @@ export {
   type AnswerabilityReport,
   type Certification,
   CertificationInput,
+  type ChangeImpactResult,
   type CitationEvidence,
   type CitationReport,
   CODE_LIMITS,
@@ -69,10 +72,14 @@ export {
   type CodeLimits,
   type CodeNotice,
   type CodeSkip,
+  type CodeTotals,
   type ContextData,
   type ContextEvidence,
   type ContextLabel,
   type ContextRecord,
+  type CorrectedPreference,
+  type CorrectedRelation,
+  type Correction,
   type CypherResult,
   type CypherRow,
   DateTimeInput,
@@ -83,12 +90,14 @@ export {
   type DedupeGroup,
   type DedupeResult,
   type DeleteResult,
+  type DropNamespaceResult,
   type DuplicateEntityGroup,
   type Entity,
   EntityInput,
   type EntityMatch,
   type Evidence,
   EvidenceInput,
+  type ExportFacts,
   Extraction,
   ExtractionInstructions,
   ExtractionPrompts,
@@ -108,6 +117,7 @@ export {
   type NamespaceInfo,
   type Neighbor,
   type NeighborsResult,
+  type Outcome,
   type Page,
   type ParsedDecisionTraceInput,
   type ParsedDocument,
@@ -126,14 +136,19 @@ export {
   type Readiness,
   type ReadinessCounts,
   type Relation,
+  type RelationConflict,
   RelationInput,
   type RenameTypeResult,
   type RetrievalResult,
   type RetrievalSeed,
+  type RetypeResult,
   type SearchHit,
   type SearchPassage,
   type SearchResult,
+  SecretStr,
   type SourceDiff,
+  type SourceInfo,
+  type SourceRetireResult,
   type SourceVersion,
   Stance,
   Status,
@@ -145,6 +160,7 @@ export {
   TIMELINE_CHANGES,
   type TimelineChange,
   type TimelineEvent,
+  type Tombstone,
   type UnmergeResult,
   type UnsupportedSentence,
 } from "./models.js";
@@ -180,6 +196,7 @@ export {
   SameEntity,
 } from "./resolution.js";
 export type {
+  CorrectOptions,
   DecayOptions,
   DecisionCreateOptions,
   DecisionListOptions,
@@ -190,6 +207,7 @@ export type {
   EntityFindOptions,
   EntityListOptions,
   EntityUpdateFields,
+  GetOptions,
   PreferenceCreateOptions,
   PreferenceListOptions,
   PreferenceUpdateOptions,
@@ -197,6 +215,8 @@ export type {
   RelationCreateOptions,
   RelationListOptions,
   RelationUpdateOptions,
+  SourceListOptions,
+  SourceRetireOptions,
 } from "./resources/index.js";
 export type {
   CodeImpactOptions,
@@ -224,11 +244,21 @@ export {
   TermMapping,
 } from "./schema.js";
 export { checkGeneratedProperties, generateSchemaTypes } from "./schemaCodegen.js";
+export type {
+  SnapshotEdge,
+  SnapshotEnd,
+  SnapshotHeader,
+  SnapshotImport,
+  SnapshotNode,
+  SnapshotRow,
+} from "./snapshot.js";
 export { CypherStore, type CypherStoreOptions, Neo4jStore } from "./stores/cypher.js";
 export { CypherPrimitives } from "./stores/cypherPrimitives.js";
 export { type FalkorDBSocketOptions, FalkorDBStore, type FalkorDBStoreOptions } from "./stores/falkordb.js";
 export { HydraDBStore, type HydraDBStoreOptions } from "./stores/hydradb.js";
 export { KuzuStore, type KuzuStoreOptions } from "./stores/kuzu.js";
+export { LadybugStore } from "./stores/ladybug.js";
 export { PgHydraDBStore, type PgHydraDBStoreOptions } from "./stores/pgHydradb.js";
+export { SQLiteStore, type SQLiteStoreOptions } from "./stores/sqlite.js";
 export { type FromTablesOptions, fromTables } from "./tables.js";
 export type { ExtractionTier, Level, RerankTier, SeedTier } from "./tiers.js";

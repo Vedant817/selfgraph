@@ -16,7 +16,6 @@
 (base_list [(identifier) (qualified_name) (generic_name)] @local.base)
 (method_declaration parameters: (parameter_list) @local.params) @local.owner
 (constructor_declaration parameters: (parameter_list) @local.params) @local.owner
-(file_scoped_namespace_declaration name: (_) @local.package)
 (using_directive !name [(qualified_name) (identifier)] @import.module @import.star)
 (using_directive "global" !name [(qualified_name) (identifier)] @import.module @import.star @import.global)
 (using_directive name: (identifier) @local.definition.import [(qualified_name) (identifier)] @import.module)

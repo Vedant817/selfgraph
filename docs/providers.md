@@ -12,8 +12,10 @@ and its retrieval output types.
 
 All three methods are async. `provider` supplies the LLM for extraction and
 any LLM tiers you select. Choose `seeds="embeddings"` or `level="max"` to
-use embedding seeds. Retrieval uses the provider's scorer by default when
-`max_tier` is `"max"`. An explicit `rerank` tier takes precedence. Passing
+use embedding seeds. The provider's scorer is available but not switched on:
+retrieval calls `rerank` only where reranking would otherwise run `embeddings`,
+such as `level="max"`, and reports the tier as `custom`. Other levels keep
+reranking off. An explicit `rerank` tier takes precedence. Passing
 `llm`, `embedder`, or `reranker` overrides the corresponding capability.
 
 ## Configure the chat endpoint
@@ -29,8 +31,9 @@ Install the `llm` extra for Python.
 ```python
 import os
 
-from selfgraph import LLMConfig, SelfGraph
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
 
+store = SQLiteStore("graph.sqlite")
 chat = LLMConfig(
     provider=os.environ["GATEWAY_CHAT_ROUTE"],
     base_url="https://gateway.example.test/v1",
@@ -43,8 +46,9 @@ graph = SelfGraph(store, llm=chat)
 Install the optional generation dependencies for the chosen route in TypeScript.
 
 ```typescript
-import { type LLMConfig, SelfGraph } from "@hydradb/selfgraph";
+import { type LLMConfig, SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
+const store = new SQLiteStore("graph.sqlite");
 const chat: LLMConfig = {
   provider: process.env.GATEWAY_CHAT_ROUTE!,
   base_url: "https://gateway.example.test/v1",
@@ -53,6 +57,12 @@ const chat: LLMConfig = {
 };
 const graph = new SelfGraph(store, { llm: chat });
 ```
+
+An `LLMConfig` also takes `timeout`, `concurrency`, and `max_tokens`, the most
+output tokens each call may use. Unset, `max_tokens` is 8192 in both SDKs, so the
+gateway sees the same limit from either; see [LLM options](inserting.md#with-an-llm).
+A model or server that allows fewer output tokens than 8192 rejects every call
+at the default, so set `max_tokens` (or `--llm-max-tokens`) at or below its limit.
 
 ## Use a custom gateway for all three capabilities
 
@@ -63,6 +73,7 @@ endpoints for retrieval. It assumes the same gateway implements these routes.
 - `POST /v1/rerank` with `{"query": "...", "texts": ["..."]}` and returns `{"scores": [0.9]}`.
 
 The adapter turns the existing scorer's `score` method into `Provider.rerank`.
+The example enables the `rerank` task so retrieval calls it.
 Use your gateway's request and response shapes in the adapter methods.
 
 Reuse `chat` from the Python example.
@@ -81,7 +92,7 @@ def post(path, payload):
         f"{chat.base_url}/{path}",
         data=json.dumps(payload).encode(),
         headers={
-            "Authorization": f"Bearer {chat.api_key}",
+            "Authorization": f"Bearer {chat.api_key.get_secret_value()}",
             "Content-Type": "application/json",
         },
     )
@@ -99,7 +110,7 @@ class GatewayRetrieval:
 
 retrieval = GatewayRetrieval()
 provider = build_provider(chat, retrieval, retrieval)
-graph = SelfGraph(store, provider=provider, seeds="embeddings")
+graph = SelfGraph(store, provider=provider, seeds="embeddings", llm_tasks={"rerank": {"enabled": True}})
 ```
 
 Reuse `chat` from the TypeScript example.
@@ -138,7 +149,11 @@ const retrieval = {
   },
 };
 const provider = buildProvider(chat, retrieval, retrieval);
-const graph = new SelfGraph(store, { provider, seeds: "embeddings" });
+const graph = new SelfGraph(store, {
+  provider,
+  seeds: "embeddings",
+  llm_tasks: { rerank: { enabled: true } },
+});
 ```
 
 For a gateway with its own generation API, implement `generate`, `embed`,

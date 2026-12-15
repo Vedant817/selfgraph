@@ -1,6 +1,7 @@
 import data from "../../../src/selfgraph/code/languages.json";
+import type { Entity } from "../models.js";
 
-export interface GrammarSpec {
+interface GrammarSpec {
   pypi: string;
   module: string;
   function: string;
@@ -27,6 +28,7 @@ export type DeclarationSpec =
       name_types?: string[];
       head?: HeadRule;
       prefix?: string;
+      rest?: boolean;
     };
 
 export interface CallSpec {
@@ -39,7 +41,7 @@ export interface CallSpec {
   prefix?: string[];
 }
 
-export interface ImportStep {
+interface ImportStep {
   field?: string;
   types?: string[];
   fieldless?: boolean;
@@ -52,7 +54,7 @@ export interface ImportRule {
   rest?: boolean;
 }
 
-export interface RequireSpec {
+interface RequireSpec {
   callees: Record<string, boolean>;
   argument: string;
   types: string[];
@@ -74,6 +76,7 @@ export interface ModuleSpec {
   transitive?: boolean;
   includes?: boolean;
   version?: string;
+  stdlib?: string[];
 }
 
 export interface ResolveSpec {
@@ -86,6 +89,8 @@ export interface ResolveSpec {
   static?: boolean;
   package?: string;
   constructors?: string[];
+  initializers?: string[];
+  named_initializers?: boolean;
   field_prefix?: string;
   modules?: ModuleSpec;
   implicit_fields?: boolean;
@@ -118,6 +123,7 @@ export interface LanguageSpec {
   declarations?: Record<string, DeclarationSpec>;
   elixir?: { call: string; modules: string[]; functions: string[] };
   calls?: Record<string, CallSpec | null>;
+  stubs?: { decorator: string; names: string[] };
   imports?: Record<string, ImportRule>;
   require?: RequireSpec;
   relative?: string;
@@ -131,12 +137,13 @@ export interface LanguageData {
   types: Record<string, string>;
   method_owners: string[];
   excerpts: { declaration: number; call: number; import: number; signature: number; callee: number };
-  http: { methods: string[]; verbs: Record<string, string>; slash: string[] };
+  http: { methods: string[]; verbs: Record<string, string>; slash: string[]; prefixes: Record<string, string> };
   languages: LanguageSpec[];
 }
 
 export const DATA = data as unknown as LanguageData;
 export const LANGUAGES: ReadonlyMap<string, LanguageSpec> = new Map(DATA.languages.map((lang) => [lang.id, lang]));
+const OWNERS = new Set(DATA.method_owners.map((kind) => DATA.types[kind]));
 const BY_EXTENSION = new Map(DATA.languages.flatMap((lang) => lang.extensions.map((ext) => [ext, lang] as const)));
 
 /**
@@ -159,4 +166,23 @@ export function languageFor(name: string): LanguageSpec | null {
 export function tables(language: string): LanguageSpec {
   const entry = LANGUAGES.get(language)!;
   return entry.tables !== undefined ? LANGUAGES.get(entry.tables)! : entry;
+}
+
+/**
+ * Tell whether a method is a constructor of the type that holds it, by its language's initializer names.
+ *
+ * @param owner (Entity): the type that contains the method.
+ * @param member (Entity): the method.
+ * @return (boolean): true when constructing the type runs the method.
+ */
+export function constructs(owner: Entity, member: Entity): boolean {
+  const language = member.properties.language;
+  if (!OWNERS.has(owner.type) || member.type !== DATA.types.method || typeof language !== "string") return false;
+  if (!LANGUAGES.has(language)) return false;
+  const rules = tables(language).resolve ?? {};
+  const name = member.name.slice(member.name.lastIndexOf(".") + 1);
+  return (
+    (rules.initializers ?? []).includes(name) ||
+    (rules.named_initializers === true && name === owner.name.slice(owner.name.lastIndexOf(".") + 1))
+  );
 }

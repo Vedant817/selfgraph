@@ -7,6 +7,11 @@ The default level is `balanced`. Its default tiers are free and deterministic.
 See the [naming glossary](naming.md) for level and tier names.
 
 ```python
+from selfgraph import LLMConfig, SelfGraph, SQLiteStore
+
+store = SQLiteStore("graph.sqlite")
+llm = LLMConfig(provider="anthropic", model="claude-sonnet-5-5")
+text = "Jane Doe works at Acme."
 graph = SelfGraph(store=store)                                # level="balanced"
 graph = SelfGraph(store=store, level="light")
 graph = SelfGraph(store=store, llm=llm, level="max")
@@ -48,9 +53,11 @@ never raises. The CLI and the MCP server run them at startup and exit with code 
 ## Rules
 
 **No silent escalation.** Passing `llm=` makes the LLM tiers available. It does
-not switch them on. The one exception is extraction: `insert.text` uses the LLM
-when one is passed, at any level. Pass `extraction="regex"` or `"spacy"` to keep
-it off.
+not switch them on. Passing `provider=` makes its reranker available the same
+way: retrieval calls `provider.rerank` only where reranking would otherwise run
+`embeddings`, such as `level="max"`. The one exception is extraction:
+`insert.text` uses the LLM when one is passed, at any level. Pass
+`extraction="regex"` or `"spacy"` to keep it off.
 
 **Cascade.** A higher tier runs the lower ones first and takes only what they
 could not decide. The `llm` resolver asks the model only about names in a middle
@@ -88,12 +95,14 @@ tiers. A custom `extractor=`, resolver, or `reranker=` object is yours and is no
 ## Model-backed tasks
 
 Set `llm_tasks` on `SelfGraph` in either SDK. Every task accepts an object with
-optional `enabled` and `model` fields. The same JSON works with `--llm-tasks`
+optional `enabled` and `model` fields. The LLM tasks also take `max_tokens`, the
+most output tokens per call; a task without it uses the graph `llm` value, and
+then the default of 8192. The same JSON works with `--llm-tasks`
 (inline or a JSON file) and `SELFGRAPH_LLM_TASKS` for CLI and MCP startup.
 
 ```json
 {
-  "entities": {"model": "provider/extraction-model"},
+  "entities": {"model": "provider/extraction-model", "max_tokens": 4000},
   "preferences": {"enabled": false},
   "decisions": {"enabled": false},
   "resolution": {"enabled": true, "model": "provider/resolution-model"},
@@ -105,7 +114,10 @@ optional `enabled` and `model` fields. The same JSON works with `--llm-tasks`
 Use the `provider/model` shorthand for `llm`, `embedder`, or a task's `model`.
 Replace the placeholders with a provider and model installed and configured for
 your SDK. Use a full LLM config object for explicit credentials or endpoint
-settings. A task override uses its own connection settings. SDK callers can
+settings. An LLM task model with the same provider as the graph's `llm` inherits
+its `api_key` and `base_url` when it does not set them, so `--llm-api-key` and
+`--llm-base-url` given once reach every pass. A model from another provider
+uses only its own settings. SDK callers can
 also pass existing client objects or create a library-backed embedder with
 `build_embedder` in Python or `buildEmbedder` in TypeScript.
 
@@ -126,11 +138,12 @@ balanced ceiling, even when a per-call option asks for its model-backed tier.
 | `entities`, `relations`, `preferences`, `decisions` | One per chunk per enabled pass. Disabling two yields two calls per chunk. At the default concurrency of four, two enabled passes allow up to eight calls in flight. |
 | `resolution` | At most three per candidate by default, only for unresolved matches in the similarity band. An explicit resolver can set `max_questions`. |
 | `contradiction` | At most one per new or changed relation with eligible rivals, and zero for unchanged relations. |
-| `seeds` | One query embedding plus batches of up to 64 stale or uncached entity texts per scanned page. |
+| `seeds` | One query embedding plus batches of up to 64 entity texts with no stored vector for the current text and model per scanned page. |
 | `rerank` | One query embedding plus batches of up to 64 candidate context records whenever embedding reranking runs. |
 
-These counts apply per SDK attempt. The underlying libraries may retry
-requests or split an embedding batch to meet a provider's limit.
+These counts apply per SDK attempt. An LLM call that gets a 408, 409, 429 or
+5xx response is retried up to `max_retries` times, and the underlying libraries
+may split an embedding batch to meet a provider's limit.
 
 ## Which tier ran
 

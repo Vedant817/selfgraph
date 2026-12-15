@@ -6,8 +6,16 @@ import { buildGraph, SelfGraph } from "../src/client.js";
 import { ValidationError } from "../src/errors.js";
 import { telemetryUrl, UsageReporter } from "../src/internal/telemetry.js";
 import { callTool, close as closeMcp, configure } from "../src/mcp.js";
-import type { GraphStore } from "../src/protocols.js";
+import { type GraphStore, STORE_METHODS } from "../src/protocols.js";
 import { settingsFromEnv } from "../src/runtime.js";
+
+function fakeStore(overrides: object = {}): GraphStore {
+  return Object.assign(
+    Object.fromEntries(STORE_METHODS.map((name) => [name, vi.fn()])),
+    { getNode: vi.fn(async () => null) },
+    overrides,
+  ) as unknown as GraphStore;
+}
 
 let server: Server;
 let url: string;
@@ -43,7 +51,7 @@ afterEach(async () => {
 
 it.each([false, undefined])("disabled telemetry (%s) starts no worker or requests", async (telemetry) => {
   const timer = vi.spyOn(globalThis, "setInterval");
-  const store = { initialize: vi.fn(), close: vi.fn() } as unknown as GraphStore;
+  const store = fakeStore();
   const graph = new SelfGraph(store, { telemetry, telemetry_url: url });
   await expect(graph.search("")).rejects.toBeInstanceOf(ValidationError);
   await graph.close();
@@ -53,12 +61,11 @@ it.each([false, undefined])("disabled telemetry (%s) starts no worker or request
 
 it("sends only allowlisted counts from the public API", async () => {
   const secret = "PRIVATE_NAME_QUERY_PROMPT_PARAMETER_PATH_PASSWORD";
-  const store = {
+  const store = fakeStore({
     initialize: vi.fn(async () => {
       throw new Error(secret);
     }),
-    close: vi.fn(),
-  } as unknown as GraphStore;
+  });
   const graph = new SelfGraph(store, { namespace: secret, telemetry: true, telemetry_url: url });
   await expect(graph.search("")).rejects.toBeInstanceOf(ValidationError);
   await expect(graph.search(secret)).rejects.toThrow(secret);
@@ -98,7 +105,7 @@ it("does not fail graph operations when the receiver rejects reports", async () 
 });
 
 it("lets an explicit disabled setting override environment opt-in", async () => {
-  const store = { initialize: vi.fn(), close: vi.fn() } as unknown as GraphStore;
+  const store = fakeStore();
   const timer = vi.spyOn(globalThis, "setInterval");
   const settings = settingsFromEnv({ telemetry: false }, { SELFGRAPH_TELEMETRY: "true", SELFGRAPH_TELEMETRY_URL: url });
   const graph = buildGraph(settings, store);
@@ -109,7 +116,7 @@ it("lets an explicit disabled setting override environment opt-in", async () => 
 });
 
 it("passes CLI and MCP opt-in through their shared settings", async () => {
-  const store = { initialize: vi.fn(), close: vi.fn() } as unknown as GraphStore;
+  const store = fakeStore();
   vi.spyOn(SelfGraph, "connect").mockImplementation((settings) => buildGraph(settingsFromEnv(settings), store));
   vi.spyOn(process.stderr, "write").mockReturnValue(true);
   expect(await main(["--telemetry", "true", "--telemetry-url", url, "search", ""])).toBe(2);

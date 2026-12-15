@@ -5,12 +5,12 @@ import { dumps } from "./internal/json.js";
 import { log } from "./internal/log.js";
 import { comparePy, isPlainObject, pyFloatRepr, pyStrip, utf8 } from "./internal/py.js";
 import { jsonIso } from "./internal/time.js";
-import type { DecisionTrace, Entity, Evidence, Extraction, JsonObject, Preference, Relation } from "./models.js";
+import type { DecisionTrace, Entity, Evidence, ExportFacts, JsonObject, Preference, Relation } from "./models.js";
 import { asSchema, type ParsedSchema, type Schema } from "./schema.js";
 
 type Obj = Record<string, unknown>;
 
-export const OSSIE_VERSION = "0.3.0.dev0";
+const OSSIE_VERSION = "0.3.0.dev0";
 const OSSIE_TYPES: Record<string, string> = {
   string: "String",
   integer: "Integer",
@@ -293,7 +293,7 @@ function setFields(fields: Obj): Obj {
  * @param evidence (ReadonlyMap<string, readonly Evidence[]>): each target id's evidence records, in stored order.
  * @param preferences (readonly Preference[]): the current preferences.
  * @param decisions (readonly DecisionTrace[]): the decisions.
- * @return (Extraction): the facts, as JSON-ready data.
+ * @return (ExportFacts): the facts, as JSON-ready data.
  */
 export function factsDocument(
   entities: readonly Entity[],
@@ -301,7 +301,7 @@ export function factsDocument(
   evidence: ReadonlyMap<string, readonly Evidence[]>,
   preferences: readonly Preference[],
   decisions: readonly DecisionTrace[],
-): Extraction {
+): ExportFacts {
   const byId = <T extends { id: string }>(items: readonly T[]) => [...items].sort((a, b) => comparePy(a.id, b.id));
   const iso = (d: Date | null | undefined) => (d == null ? null : jsonIso(d));
   const current = new Set(relations.map((r) => r.id));
@@ -372,5 +372,5 @@ export function factsDocument(
       status: d.status,
       ...setFields({ event_time: iso(d.event_time) }),
     })),
-  } as Extraction;
+  } as ExportFacts;
 }

@@ -1,39 +1,85 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { peerDependencies } from "../package.json";
 import { maskUri, redactUris, ValidationError } from "./errors.js";
 import { log } from "./internal/log.js";
-import { isPlainObject, pyRepr } from "./internal/py.js";
-import { llmPackages } from "./llm/index.js";
-import { buildLlm, DEFAULT_SETTINGS, type GraphSettings, parseJson, storeKind } from "./runtime.js";
+import { moduleUrl } from "./internal/optional.js";
+import { isPlainObject, pyRepr, shellQuote } from "./internal/py.js";
+import { type LLMArg, llmConfig, llmPackages } from "./llm/index.js";
+import { checkLlmTasks } from "./llm/tasks.js";
+import {
+  buildLlm,
+  DEFAULT_SETTINGS,
+  defaultStorePath,
+  FILE_STORES,
+  type GraphSettings,
+  legacyFile,
+  parseJson,
+  SETTING_KEYS,
+  settingsFromEnv,
+  storeKind,
+  switchSetting,
+  toolsSetting,
+  version,
+} from "./runtime.js";
+import { canStartNode } from "./stores/localHydradb.js";
 
 const SERVER = "selfgraph";
 const SKILL = ".claude/skills/selfgraph/SKILL.md";
+const MEMORY = "references/memory.md";
+const READ_ONLY_MEMORY = "references/memory-read-only.md";
+const WRITE_MEMORY = "references/memory-write.md";
+const RECORD = ".selfgraph-install.json";
+const READINESS = "scripts/readiness.sh";
+export const ENTRY_SETTINGS = ["store", "uri", "database", "namespace"];
+const PACKAGE = "@hydradb/selfgraph";
 const SECRETS = ["auth", "llm_api_key"];
+export const NO_NODE_LAUNCHER =
+  "no Docker or graph-node on PATH, so the MCP server uses the SQLite store; to move to the local HydraDB node " +
+  "later, install Docker, then run `selfgraph migrate --start-local` and `selfgraph install --store hydradb`";
+const CONNECTION_ENV = ["SELFGRAPH_URI", "SELFGRAPH_AUTH", "SELFGRAPH_DATABASE", "SELFGRAPH_START_LOCAL"];
 const TOML_TABLE = "mcp_servers.selfgraph";
 const BARE_KEY = /[A-Za-z0-9_-]+/y;
 const HOOKS = ["post-commit", "post-merge", "post-checkout"];
 const HOOK_START = "# >>> selfgraph code hook >>>";
 const HOOK_END = "# <<< selfgraph code hook <<<";
-const HOOK_BLOCK = /^# >>> selfgraph code hook >>>\n[\s\S]*?^# <<< selfgraph code hook <<<\n?/m;
+const HOOK_LOG = "selfgraph-hook.log";
+const SH_SHELLS = new Set(["sh", "bash", "dash", "ash", "ksh", "zsh"]);
+const HOOK_EXEC = /^[ \t]*exec[ \t]+(?![0-9]*[<>&])\S/m;
+const NOTES_START = "<!-- >>> selfgraph memory >>> -->";
+const NOTES_END = "<!-- <<< selfgraph memory <<< -->";
+const FENCE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
+const MDC_HEAD = "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n";
 
 type Scope = "project" | "user";
-type Agent = { folder: string; files: Partial<Record<Scope, string>>; key: string | null; stdio?: boolean };
+type Agent = {
+  folder: string;
+  files: Partial<Record<Scope, string>>;
+  key: string | null;
+  stdio?: boolean;
+  notes?: Partial<Record<Scope, string>>;
+};
 
 const AGENT_SPECS: Record<string, Agent> = {
   claude: { folder: ".claude", files: { project: ".mcp.json", user: ".claude.json" }, key: "mcpServers", stdio: true },
@@ -42,37 +88,90 @@ const AGENT_SPECS: Record<string, Agent> = {
     files: { project: ".cursor/mcp.json", user: ".cursor/mcp.json" },
     key: "mcpServers",
     stdio: true,
+    notes: { project: ".cursor/rules/selfgraph.mdc" },
   },
-  vscode: { folder: ".vscode", files: { project: ".vscode/mcp.json" }, key: "servers", stdio: true },
+  vscode: {
+    folder: ".vscode",
+    files: { project: ".vscode/mcp.json" },
+    key: "servers",
+    stdio: true,
+    notes: { project: ".github/copilot-instructions.md" },
+  },
   gemini: {
     folder: ".gemini",
     files: { project: ".gemini/settings.json", user: ".gemini/settings.json" },
     key: "mcpServers",
+    notes: { project: "GEMINI.md", user: ".gemini/GEMINI.md" },
   },
-  windsurf: { folder: ".codeium/windsurf", files: { user: ".codeium/windsurf/mcp_config.json" }, key: "mcpServers" },
-  codex: { folder: ".codex", files: { project: ".codex/config.toml", user: ".codex/config.toml" }, key: null },
+  windsurf: {
+    folder: ".codeium/windsurf",
+    files: { user: ".codeium/windsurf/mcp_config.json" },
+    key: "mcpServers",
+    notes: { user: ".codeium/windsurf/memories/global_rules.md" },
+  },
+  codex: {
+    folder: ".codex",
+    files: { project: ".codex/config.toml", user: ".codex/config.toml" },
+    key: null,
+    notes: { project: "AGENTS.md", user: ".codex/AGENTS.md" },
+  },
 };
 
 export const AGENTS = Object.keys(AGENT_SPECS);
 export const HYDRADB_INSTALL_WARNING =
   "HydraDB needs a token. Set SELFGRAPH_AUTH in the environment that starts the MCP server.";
-export const SERVER_COMMAND = "npx";
+const NPX = "npx";
+const MCP_PACKAGE = "@modelcontextprotocol/sdk";
 const PLATFORM_PACKAGES = ["darwin", "win32"].includes(process.platform) ? ["koffi"] : [];
-export const SERVER_ARGS = [
-  "-y",
-  "-p",
-  "@hydradb/selfgraph",
-  "-p",
-  "@modelcontextprotocol/sdk",
-  ...PLATFORM_PACKAGES.flatMap((name) => ["-p", name]),
-  "selfgraph",
-  "mcp",
+export const SERVER_PACKAGES = [
+  `${PACKAGE}@${version}`,
+  `${MCP_PACKAGE}@${peerDependencies[MCP_PACKAGE].match(/\d+/)![0]}`,
+  ...PLATFORM_PACKAGES,
 ];
-export const HOOK_COMMAND = ["npx", "--no", "@hydradb/selfgraph"];
-const STORE_PACKAGES: Record<string, string> = { kuzu: "kuzu", falkordb: "falkordb", postgres: "pg" };
-const STORE_PACKAGE_NAMES = Object.values(STORE_PACKAGES);
 
-type ServerEntry = { command: string; args: string[]; env?: Record<string, string> };
+/**
+ * The folder that holds the MCP server's own packages, outside every project.
+ *
+ * @param home (string): the user's home folder.
+ * @return (string): ~/.selfgraph/mcp.
+ */
+export function serverFolder(home: string): string {
+  return join(home, ".selfgraph", "mcp");
+}
+
+/**
+ * The command an agent runs to start the MCP server: the copy in the server folder, by absolute path.
+ *
+ * @param home (string): the user's home folder.
+ * @param platform (string): the platform to write for; default this one.
+ * @return ({ command: string; args: string[] }): the selfgraph bin, whose `env node` line reads the agent's own PATH,
+ *   or on Windows, where a bare name is searched in the working folder first, this Node and the CLI script.
+ */
+export function serverCommand(home: string, platform: string = process.platform): { command: string; args: string[] } {
+  const modules = join(serverFolder(home), "node_modules");
+  return platform === "win32"
+    ? { command: process.execPath, args: [join(modules, PACKAGE, "dist", "cli.js"), "mcp"] }
+    : { command: join(modules, ".bin", SERVER), args: ["mcp"] };
+}
+
+/**
+ * The command a git hook runs: this Node and the real path of the running CLI, so nothing in the repository resolves it.
+ *
+ * @param script (string): the path the CLI runs from.
+ * @return (string[]): the absolute Node executable and CLI script.
+ */
+export function hookCommand(script: string): string[] {
+  return [process.execPath, realpathSync(script)];
+}
+
+const STORE_PACKAGES: Record<string, string> = {
+  kuzu: "kuzu",
+  ladybug: "@ladybugdb/core",
+  falkordb: "falkordb",
+  postgres: "pg",
+};
+
+type ServerEntry = { command: string; args: string[]; env?: Record<string, string | null> };
 export type Change = {
   agent: string;
   path: string;
@@ -82,6 +181,8 @@ export type Change = {
   files?: Record<string, string>;
   private?: boolean;
   secret?: boolean;
+  kept?: string[];
+  packages?: string[];
 };
 
 /**
@@ -90,7 +191,7 @@ export type Change = {
  * @param settings (Record<string, string>): the settings given as flags.
  * @return (string | undefined): its key, or undefined when none does.
  */
-function secretOf(settings: Record<string, string>): string | undefined {
+export function secretOf(settings: Record<string, string>): string | undefined {
   for (const [key, value] of Object.entries(settings)) {
     if (SECRETS.includes(key) || masked(value) !== value) return key;
     if (key !== "llm_tasks" || !value.trimStart().startsWith("{")) continue;
@@ -166,7 +267,7 @@ function skillFiles(): Record<string, string> {
             : [[`${prefix}${entry.name}`, readFileSync(path, "utf8")]];
         }),
     );
-  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const root = dirname(dirname(fileURLToPath(moduleUrl(import.meta.url))));
   for (const path of [join(root, "skill"), join(root, "..", "skill")]) {
     try {
       readFileSync(join(path, "SKILL.md"));
@@ -177,15 +278,239 @@ function skillFiles(): Record<string, string> {
 }
 
 /**
+ * The TypeScript skill files install writes, with the memory reference and store settings that match the server.
+ *
+ * @param memory (string): the reference whose tools and arguments the server serves, written as references/memory.md.
+ * @param server (Record<string, string>): the settings the server entry starts with; its store, uri, database, and
+ *   namespace are exported at the top of scripts/readiness.sh, so it checks the store the server opens.
+ * @return (Record<string, string>): relative paths and text.
+ */
+function installedSkill(memory: string = MEMORY, server: Record<string, string> = {}): Record<string, string> {
+  const all = skillFiles();
+  const files = Object.fromEntries(
+    Object.entries(all).filter(
+      ([rel]) =>
+        !rel.startsWith("typescript/") &&
+        !rel.startsWith("examples/") &&
+        ![READ_ONLY_MEMORY, WRITE_MEMORY].includes(rel),
+    ),
+  );
+  return {
+    ...files,
+    "SKILL.md": all["typescript/SKILL.md"]!,
+    [MEMORY]: all[memory]!,
+    [READINESS]: readinessScript(all[READINESS]!, server),
+  };
+}
+
+/**
+ * Export the server entry's store settings right after the shebang of readiness.sh.
+ *
+ * @param text (string): the packaged script.
+ * @param server (Record<string, string>): the settings the server entry starts with.
+ * @return (string): the script; a value with a ${VAR} reference, which only the agent expands, or a credential is
+ *   left out.
+ */
+function readinessScript(text: string, server: Record<string, string>): string {
+  const exports = ENTRY_SETTINGS.filter(
+    (key) => server[key] && !server[key].includes("${") && secretOf({ [key]: server[key] }) === undefined,
+  )
+    .map((key) => `export SELFGRAPH_${key.toUpperCase()}=${shellQuote(server[key]!)}\n`)
+    .join("");
+  const end = text.indexOf("\n");
+  return end < 0 ? `${text}\n${exports}` : `${text.slice(0, end + 1)}${exports}${text.slice(end + 1)}`;
+}
+
+/**
+ * Resolve a relative embedded store path against the folder install ran in, for a config every project shares.
+ *
+ * @param settings (Record<string, string>): the settings written to the entry.
+ * @param cwd (string): the folder install ran in.
+ * @param user (boolean): the entry goes in a user-level config; a project's entry keeps a relative path.
+ * @return (Record<string, string>): the settings, with a relative SQLite, Kuzu, or Ladybug uri made absolute.
+ */
+function absoluteUri(settings: Record<string, string>, cwd: string, user: boolean): Record<string, string> {
+  const uri = settings.uri;
+  const relative =
+    user && uri && !isAbsolute(uri) && !uri.startsWith("~") && !uri.startsWith("$") && uri !== ":memory:";
+  if (!relative || !FILE_STORES.includes((settings.store ?? "").toLowerCase())) return settings;
+  return { ...settings, uri: resolve(cwd, uri) };
+}
+
+/**
+ * The settings an entry's server starts with: its SELFGRAPH_* env, then the connection flags in its args.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (Record<string, string>): each store, uri, database, or namespace setting the entry sets.
+ */
+function entrySettings(text: string, key: string | null): Record<string, string> {
+  const env = entryEnv(text, key);
+  const found: Record<string, string> = {};
+  for (const name of ENTRY_SETTINGS) {
+    const value = env[`SELFGRAPH_${name.toUpperCase()}`];
+    if (value !== undefined) found[name] = value;
+  }
+  const after = entryCli(text, key);
+  for (const [i, arg] of after.entries()) {
+    const at = arg.indexOf("=");
+    const name = at < 0 ? arg : arg.slice(0, at);
+    const setting = name.startsWith("--") ? name.slice(2).replaceAll("-", "_") : "";
+    if (ENTRY_SETTINGS.includes(setting)) found[setting] = at < 0 ? (after[i + 1] ?? "") : arg.slice(at + 1);
+  }
+  return found;
+}
+
+/** Hash a file. @param path (string): the file. @return (string): the sha256 of its bytes, line endings as LF. */
+function digest(path: string): string {
+  return createHash("sha256").update(readFileSync(path, "utf8").replaceAll("\r\n", "\n")).digest("hex");
+}
+
+/**
+ * Tell whether a skill file on disk differs from the packaged text, ignoring CRLF line endings.
+ *
+ * @param path (string): the file.
+ * @param text (string): the packaged text.
+ * @param shown (string): the file as shown to the user.
+ * @return (boolean): true when the file is missing or its text differs.
+ */
+function differs(path: string, text: string, shown: string): boolean {
+  const old = read(path, shown);
+  return old === null || old.replaceAll("\r\n", "\n") !== text;
+}
+
+/**
+ * List the skill files changed since install last wrote them, which a rerun keeps unless forced.
+ *
+ * @param folder (string): the skill folder.
+ * @param shown (string): the skill as shown to the user.
+ * @param files (Record<string, string>): the skill files install would write.
+ * @param force (boolean): overwrite edited files.
+ * @return (string[]): the files to keep, relative to the folder.
+ */
+function editedSkill(folder: string, shown: string, files: Record<string, string>, force: boolean): string[] {
+  if (force || !existsSync(join(folder, RECORD))) return [];
+  let record: unknown = {};
+  try {
+    record = JSON.parse(read(join(folder, RECORD), shown) ?? "{}");
+  } catch {}
+  const recorded = isPlainObject(record) ? record : {};
+  return Object.entries(files)
+    .filter(([rel, text]) => {
+      const path = join(folder, rel);
+      return existsSync(path) && differs(path, text, shown) && recorded[rel] !== digest(path);
+    })
+    .map(([rel]) => rel);
+}
+
+/**
+ * The --tools and --read-only flags an entry keeps: those given, else those its args already had.
+ *
+ * @param after (string[]): the existing entry's selfgraph arguments.
+ * @param tools (string | null): the tool profile given, or null to keep the existing one.
+ * @param readOnly (boolean): whether --read-only was given; an existing one is kept either way.
+ * @return (string[]): the flags to append to the server args.
+ */
+function profileFlags(after: string[], tools: string | null, readOnly: boolean): string[] {
+  const given = tools;
+  for (const [i, arg] of after.entries()) {
+    const [name, value] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg];
+    if (name === "--tools" && given === null && (value !== undefined || i + 1 < after.length))
+      tools = value ?? after[i + 1]!;
+  }
+  const locked = readOnly || after.includes("--read-only");
+  return [...(tools ? ["--tools", tools] : []), ...(locked ? ["--read-only"] : [])];
+}
+
+/**
+ * Drop the --tools and --read-only flags from selfgraph arguments.
+ *
+ * @param args (string[]): the arguments.
+ * @return (string[]): the arguments without them.
+ */
+function withoutProfile(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--tools") i++;
+    else if (args[i] !== "--read-only" && !args[i]!.startsWith("--tools=")) out.push(args[i]!);
+  }
+  return out;
+}
+
+/**
+ * Read the existing entry's selfgraph arguments, leaving a config that does not parse for the merge to report.
+ *
+ * @param text (string | null): the config text, or null when the file does not exist.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @param shown (string): the file as shown to the user.
+ * @return (string[]): the args, or none.
+ */
+function previousArgs(text: string | null, key: string | null, shown: string): string[] {
+  try {
+    return entryCli(text ?? "", key, shown);
+  } catch (exc) {
+    if (exc instanceof ValidationError && exc.field !== "args") return [];
+    throw exc;
+  }
+}
+
+/**
+ * Report whether an entry serves read-only: --read-only in its args, or SELFGRAPH_READ_ONLY on in its env.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (boolean): true when read-only, or when its env value does not parse.
+ */
+function entryReadOnly(text: string, key: string | null): boolean {
+  if (entryCli(text, key).includes("--read-only")) return true;
+  try {
+    return switchSetting(entryEnv(text, key).SELFGRAPH_READ_ONLY ?? null);
+  } catch (exc) {
+    if (exc instanceof ValidationError) return true;
+    throw exc;
+  }
+}
+
+/**
+ * Pick the memory reference whose tools and arguments an entry's server serves: --tools in its args over its env.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (string): the read-only reference, the core one, or the one for the write profile and larger.
+ */
+function entryMemory(text: string, key: string | null): string {
+  if (entryReadOnly(text, key)) return READ_ONLY_MEMORY;
+  let tools: string | null = entryEnv(text, key).SELFGRAPH_TOOLS ?? null;
+  const args = entryCli(text, key);
+  for (const [i, arg] of args.entries()) {
+    const [name, value] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg];
+    if (name === "--tools") tools = value ?? args[i + 1] ?? "";
+  }
+  try {
+    return toolsSetting(tools) === "core" ? MEMORY : WRITE_MEMORY;
+  } catch (exc) {
+    if (exc instanceof ValidationError) return MEMORY;
+    throw exc;
+  }
+}
+
+/**
  * Merge or remove the selfgraph server in a JSON config, preserving its existing environment.
  *
  * @param text (string | null): the file's text, or null when it does not exist.
  * @param key (string): the object that holds the servers, such as mcpServers.
  * @param entry (Record<string, unknown> | null): the server entry, or null to remove it.
  * @param shown (string): the file as shown to the user.
- * @return (string | null): the new text, or the old one when nothing changes.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
+ * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
  */
-function merge(text: string | null, key: string, entry: Record<string, unknown> | null, shown: string): string | null {
+function merge(
+  text: string | null,
+  key: string,
+  entry: Record<string, unknown> | null,
+  shown: string,
+  drop = true,
+): string | null {
   let data: Record<string, unknown> = {};
   if (text?.trim()) {
     let parsed: unknown;
@@ -203,17 +528,19 @@ function merge(text: string | null, key: string, entry: Record<string, unknown> 
   if (entry === null) {
     if (!servers || !Object.hasOwn(servers, SERVER)) return text;
     delete servers[SERVER];
+    if (drop && !Object.keys(servers).length && Object.keys(data).length === 1) return null;
   } else {
     const previous = servers?.[SERVER] ?? {};
     if (!isPlainObject(previous) || (previous.env !== undefined && !isPlainObject(previous.env)))
       throw new ValidationError(`cannot update ${pyRepr(shown)}: selfgraph and its env must be objects`);
-    const env = {
-      ...(previous.env as Record<string, unknown> | undefined),
-      ...(entry.env as Record<string, unknown> | undefined),
-    };
-    if (previous.command === SERVER_COMMAND && entry.command === SERVER_COMMAND)
-      entry = { ...entry, args: keepArgs(previous.args, entry.args as string[]) };
-    data[key] = { ...servers, [SERVER]: { ...previous, ...entry, ...(Object.keys(env).length && { env }) } };
+    const env = Object.fromEntries(
+      Object.entries({
+        ...(previous.env as Record<string, unknown> | undefined),
+        ...(entry.env as Record<string, unknown> | undefined),
+      }).filter(([, value]) => value !== null),
+    );
+    entry = { ...entry, args: keepArgs(previous.command, previous.args, entry as ServerEntry) };
+    data[key] = { ...servers, [SERVER]: { ...previous, ...entry, env: Object.keys(env).length ? env : undefined } };
   }
   return `${JSON.stringify(data, null, 2)}\n`;
 }
@@ -224,17 +551,20 @@ const tomlString = (value: string): string => JSON.stringify(value).replace(/\x7
  * Render the selfgraph server as a TOML table, with its env as a subtable.
  *
  * @param entry (ServerEntry): the command, args, and optional env.
+ * @param kept (string[]): the existing table's other lines, placed after args.
  * @return (string): the table text, ending in a newline.
  */
-function tomlBlock(entry: ServerEntry): string {
+function tomlBlock(entry: ServerEntry, kept: string[] = []): string {
   const lines = [
     `[${TOML_TABLE}]`,
     `command = ${tomlString(entry.command)}`,
     `args = [${entry.args.map(tomlString).join(", ")}]`,
   ];
-  if (entry.env && Object.keys(entry.env).length) {
+  if (kept.length) lines.push(kept.join("").replace(/\n+$/, ""));
+  const env = Object.entries(entry.env ?? {}).filter((pair): pair is [string, string] => pair[1] !== null);
+  if (env.length) {
     lines.push("", `[${TOML_TABLE}.env]`);
-    for (const [name, value] of Object.entries(entry.env)) lines.push(`${name} = ${tomlString(value)}`);
+    for (const [name, value] of env) lines.push(`${name} = ${tomlString(value)}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -377,31 +707,113 @@ function tomlLayout(lines: string[], shown: string): [Array<[number, string[]]>,
   return [headers, quiet];
 }
 
+const ENV_DOT = /^[ \t]*(?:env|"env"|'env')[ \t]*\.[ \t]*/;
+
+/**
+ * Split an inline env table into one `KEY = value` line per variable.
+ *
+ * @param text (string): the `env = { ... }` statement.
+ * @param at (number): where the value after `=` starts.
+ * @param shown (string): the file as shown to the user.
+ * @return (string[]): each variable as a line of the env subtable.
+ */
+function inlineEnv(text: string, at: number, shown: string): string[] {
+  const bad = new ValidationError(
+    `cannot update ${pyRepr(shown)}: ${TOML_TABLE}.env is not a table; fix or remove it`,
+    { code: "invalid_setting", field: "env" },
+  );
+  let i = at + stickyAt(TOML_GAP, text, at)![0].length;
+  if (!text.startsWith("{", i)) throw bad;
+  i += 1 + stickyAt(TOML_GAP, text, i + 1)![0].length;
+  const out: string[] = [];
+  while (!text.startsWith("}", i)) {
+    const key = tomlKey(text, i);
+    if (key === null || !text.startsWith("=", key[1])) throw bad;
+    let end = key[1] + 1;
+    let depth = 0;
+    while (end < text.length && (depth || !",}".includes(text[end]!))) {
+      const item = stickyAt(TOML_ITEM, text, end);
+      if (item === null) depth += Number("[{".includes(text[end]!)) - Number("]}".includes(text[end]!));
+      end = item ? end + item[0].length : end + 1;
+    }
+    if (end >= text.length) throw bad;
+    out.push(`${text.slice(i, key[1]).trim()} = ${text.slice(key[1] + 1, end).trim()}\n`);
+    const next = end + Number(text[end] === ",");
+    i = next + stickyAt(TOML_GAP, text, next)![0].length;
+  }
+  return out;
+}
+
+/**
+ * Collect what install keeps from the existing selfgraph table and its env, in whichever form the env is written.
+ *
+ * @param lines (string[]): the file's lines, each with its newline.
+ * @param headers (Array<[number, string[]]>): each table header's line and key.
+ * @param quiet (boolean[]): per line, whether it is blank or a comment outside any value.
+ * @param entry (ServerEntry): the new command, args, and optional env.
+ * @param shown (string): the file as shown to the user.
+ * @return ([string[], string[]]): the table's other lines, and the env lines the new env does not replace.
+ */
+function keptLines(
+  lines: string[],
+  headers: Array<[number, string[]]>,
+  quiet: boolean[],
+  entry: ServerEntry,
+  shown: string,
+): [string[], string[]] {
+  const kept: string[] = [];
+  const env: string[] = [];
+  const given = entry.env ?? {};
+  for (const [index, [first, parts]] of headers.entries()) {
+    const sub = parts.join(".") === `${TOML_TABLE}.env`;
+    if (!sub && parts.join(".") !== TOML_TABLE) continue;
+    const inside = headers[index + 1]?.[1].slice(0, 2).join(".") === TOML_TABLE;
+    let end = headers[index + 1]?.[0] ?? lines.length;
+    while (end > first + 1 && (inside ? !lines[end - 1]!.trim() : quiet[end - 1])) end--;
+    for (let n = first + 1; n < end; n++) {
+      const start = n;
+      const key = tomlKey(lines[n]!, lines[n]!.length - lines[n]!.trimStart().length);
+      const state = { string: null as string | null, depth: 0 };
+      if (key !== null) {
+        scanValue(lines[n]!, key[1] + 1, state);
+        while ((state.string || state.depth) && n + 1 < end) {
+          n++;
+          scanValue(lines[n]!, 0, state);
+        }
+      }
+      const text = lines.slice(start, n + 1).join("");
+      const names = [...parts.slice(2), ...(key?.[0] ?? [])];
+      if (key === null) (sub ? env : kept).push(text);
+      else if (names[0] !== "env") {
+        if (names[0] !== "command" && names[0] !== "args") kept.push(text);
+      } else if (names.length === 1)
+        env.push(
+          ...inlineEnv(text, key[1] + 1, shown).filter((line) => !Object.hasOwn(given, tomlKey(line, 0)![0][0]!)),
+        );
+      else if (!Object.hasOwn(given, names[1]!)) env.push(sub ? text : text.replace(ENV_DOT, ""));
+    }
+  }
+  for (const group of [kept, env]) {
+    while (group.length && !group.at(-1)!.trim()) group.pop();
+    if (group.length && !group.at(-1)!.endsWith("\n")) group.push("\n");
+  }
+  return [kept, env];
+}
+
 /**
  * Set or remove the [mcp_servers.selfgraph] table and its subtables, leaving the rest of the file as it is.
  *
  * @param text (string | null): the file's text, or null when it does not exist.
  * @param entry (ServerEntry | null): the command, args, and optional env, or null to remove the table.
  * @param shown (string): the file as shown to the user.
- * @return (string | null): the new text, or the old one when nothing changes.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
+ * @return (string | null): the new text, the old one when nothing changes, or null when nothing else is left.
  */
-export function mergeToml(text: string | null, entry: ServerEntry | null, shown: string): string | null {
+export function mergeToml(text: string | null, entry: ServerEntry | null, shown: string, drop = true): string | null {
   const lines = (text ?? "").match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const [headers, quiet] = tomlLayout(lines, shown);
-  if (entry?.command === SERVER_COMMAND) {
-    for (const [index, [first, parts]] of headers.entries()) {
-      if (parts.join(".") !== TOML_TABLE) continue;
-      const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
-      if (!/^command\s*=\s*"npx"\s*$/m.test(table)) continue;
-      const args = /^args\s*=\s*(\[[^\n]*\])/m.exec(table)?.[1];
-      if (args) {
-        try {
-          const prior = parseJson(args, "");
-          entry = { ...entry, args: keepArgs(prior, entry.args) };
-        } catch {}
-      }
-    }
-  }
+  if (entry !== null && headers.some(([, parts]) => parts.join(".") === TOML_TABLE))
+    entry = { ...entry, args: keepArgs(entryCommand(text ?? "", null), entryArgs(text ?? "", null, shown), entry) };
   const blocks: Array<[number, number]> = [];
   for (const [index, [first, parts]] of headers.entries()) {
     if (!isServerTable(parts)) continue;
@@ -415,27 +827,8 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
     }
     blocks.push([n, end]);
   }
-  let block = entry === null ? null : tomlBlock(entry);
-  const preserved: string[] = [];
-  for (const [index, [first, parts]] of headers.entries()) {
-    if (entry === null || parts.join(".") !== `${TOML_TABLE}.env`) continue;
-    let end = headers[index + 1]?.[0] ?? lines.length;
-    while (end > first + 1 && quiet[end - 1]) end--;
-    for (let n = first + 1; n < end; n++) {
-      const start = n;
-      const key = tomlKey(lines[n]!, lines[n]!.length - lines[n]!.trimStart().length);
-      const state = { string: null as string | null, depth: 0 };
-      if (key !== null) {
-        scanValue(lines[n]!, key[1] + 1, state);
-        while ((state.string || state.depth) && n + 1 < end) {
-          n++;
-          scanValue(lines[n]!, 0, state);
-        }
-      }
-      if (key === null || !Object.hasOwn(entry.env ?? {}, key[0][0]!)) preserved.push(...lines.slice(start, n + 1));
-    }
-  }
-  if (preserved.length && !preserved[preserved.length - 1]!.endsWith("\n")) preserved.push("\n");
+  const [kept, preserved] = entry === null ? [[], []] : keptLines(lines, headers, quiet, entry, shown);
+  let block = entry === null ? null : tomlBlock(entry, kept);
   if (preserved.length && block !== null) {
     const header = `[${TOML_TABLE}.env]\n`;
     block = block.includes(header)
@@ -460,11 +853,12 @@ export function mergeToml(text: string | null, entry: ServerEntry | null, shown:
     if (n === blocks[0]![0] && block !== null) out.push(block);
     if (keep[n]) out.push(line);
   }
-  return out.join("");
+  const merged = out.join("");
+  return drop && block === null && !merged.trim() ? null : merged;
 }
 
 /**
- * Read a config file as it is on disk, newlines included.
+ * Read a config file as it is on disk, newlines included and a leading byte order mark dropped.
  *
  * @param path (string): the file.
  * @param shown (string): the file as shown to the user.
@@ -493,23 +887,31 @@ function pickAgents(names: string[], user: boolean, roots: Record<Scope, string>
       throw new ValidationError(`unknown agent ${pyRepr(name)}; choose from ${AGENTS.join(", ")}`, { field: "agents" });
   }
   if (names.length) return [...new Set(names)];
-  const scope: Scope = user ? "user" : "project";
-  const found = AGENTS.filter((name) => {
-    const folder = join(roots[scope], AGENT_SPECS[name]!.folder);
-    return AGENT_SPECS[name]!.files[scope] && existsSync(folder) && statSync(folder).isDirectory();
-  });
-  if (!found.length) {
-    const place = user ? "your home folder" : "this folder";
-    throw new ValidationError(`found no agent config folder in ${place}; name one or more of: ${AGENTS.join(", ")}`);
+  const found = (scope: Scope): string[] =>
+    AGENTS.filter((name) => {
+      const folder = join(roots[scope], AGENT_SPECS[name]!.folder);
+      return AGENT_SPECS[name]!.files[scope] && existsSync(folder) && statSync(folder).isDirectory();
+    });
+  const place = user ? "your home folder" : "this folder or your home folder";
+  let agents = found(user ? "user" : "project");
+  if (!user && !agents.length) {
+    agents = found("user");
+    if (agents.length > 1)
+      throw new ValidationError(
+        `found several agents in your home folder: ${agents.join(", ")}; run: selfgraph install <agent>`,
+        { field: "agents" },
+      );
   }
-  return found;
+  if (!agents.length)
+    throw new ValidationError(`found no agent config folder in ${place}; name one or more of: ${AGENTS.join(", ")}`);
+  return agents;
 }
 
 /**
  * Work out every file install would write or remove, reading them all before anything is written.
  *
  * @param names (string[]): the agents named on the command line; none means every detected one.
- * @param options ({ user: boolean; remove: boolean; command: string; args: string[]; settings: Record<string, string>; cwd: string; home: string }): the scope, whether to remove, the server command, the settings given as flags (written to the env as SELFGRAPH_*), and the project and home folders.
+ * @param options ({ user: boolean; remove: boolean; command: string; args: string[]; settings: Record<string, string>; cwd: string; home: string; force?: boolean }): the scope, whether to remove, the server command, the settings given as flags (written to the env as SELFGRAPH_*), the project and home folders, and whether to overwrite skill files edited since install wrote them.
  * @return (Change[]): one change per file, in output order.
  */
 export function planInstall(
@@ -523,12 +925,17 @@ export function planInstall(
     cwd: string;
     home: string;
     existingOnly?: boolean;
+    tools?: string | null;
+    readOnly?: boolean;
+    force?: boolean;
   },
 ): Change[] {
-  const settings = Object.entries(options.settings);
-  const secret = secretOf(options.settings);
+  const given = absoluteUri(options.settings, options.cwd, options.user);
+  const settings = Object.entries(given);
+  const secret = secretOf(given);
   const roots: Record<Scope, string> = { project: options.cwd, user: options.home };
   const changes: Change[] = [];
+  const printed = new Set<string>();
   for (const name of pickAgents(names, options.user, roots)) {
     const agent = AGENT_SPECS[name]!;
     if (options.user && !agent.files.user)
@@ -555,7 +962,7 @@ export function planInstall(
           "--global to write the user config, or keep the credential in the agent's environment",
         { code: "credential_in_project", field: secret },
       );
-    const entry = options.remove
+    const entry: ServerEntry | null = options.remove
       ? null
       : {
           ...(agent.stdio && { type: "stdio" }),
@@ -565,29 +972,47 @@ export function planInstall(
             env: Object.fromEntries(settings.map(([key, value]) => [`SELFGRAPH_${key.toUpperCase()}`, value])),
           }),
         };
-    for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : [])]) {
+    const notes = agent.notes?.[scope];
+    let memory = MEMORY;
+    let started: Record<string, string> = {};
+    for (const rel of [agent.files[scope]!, ...(name === "claude" ? [SKILL] : []), ...(notes ? [notes] : [])]) {
       const path = join(roots[scope], rel);
       const shown = scope === "project" ? rel : `~/${rel}`;
       const old = read(path, shown);
+      const drop = !lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink();
       let text: string | null;
       let files: Record<string, string> | undefined;
-      if (rel !== SKILL) {
+      let kept: string[] = [];
+      let packages: string[] | undefined;
+      if (rel === notes) {
+        const block = options.remove ? null : `${NOTES_START}\n${installedSkill(memory)[MEMORY]}${NOTES_END}\n`;
+        const head = rel.endsWith(".mdc") ? MDC_HEAD : "";
+        text = mergeBlock(old, block, [NOTES_START, NOTES_END], head, shown, drop, true);
+      } else if (rel !== SKILL) {
         const write = (value: ServerEntry | null) =>
-          agent.key === null ? mergeToml(old, value, shown) : merge(old, agent.key!, value, shown);
+          agent.key === null ? mergeToml(old, value, shown, drop) : merge(old, agent.key!, value, shown, drop);
+        if (entry)
+          entry.args = [
+            ...options.args,
+            ...profileFlags(previousArgs(old, agent.key, shown), options.tools ?? null, options.readOnly === true),
+          ];
         text = write(entry);
-        const pkg =
-          entry?.command === SERVER_COMMAND && text !== null
-            ? storePackage(entryEnv(text, agent.key), entryArgs(text, agent.key))
-            : null;
-        if (entry && pkg) text = write({ ...entry, args: withPackages(entry.args, [pkg]) });
+        if (entry && text !== null)
+          text = settledEntry(entry, old, text, agent.key, write, !options.existingOnly, printed);
+        if (entry && text !== null) {
+          packages = entryPackages(entryEnv(text, agent.key), entryCli(text, agent.key));
+          memory = entryMemory(text, agent.key);
+          started = entrySettings(text, agent.key);
+        }
       } else if (options.remove) {
-        text = null;
+        text = lstatSync(dirname(path), { throwIfNoEntry: false })?.isSymbolicLink() ? old : null;
         files = {};
       } else {
-        files = skillFiles();
+        files = installedSkill(memory, started);
         text = files["SKILL.md"]!;
+        kept = editedSkill(dirname(path), shown, files, options.force === true);
       }
-      const isPrivate = scope === "user" && rel !== SKILL;
+      const isPrivate = scope === "user" && rel === agent.files[scope];
       if (old !== null || text !== null)
         changes.push({
           agent: name,
@@ -595,14 +1020,20 @@ export function planInstall(
           shown,
           text,
           files,
+          packages,
           private: isPrivate,
           secret: isPrivate && !options.remove && text !== null && holdsSecret(text, agent.key),
+          kept,
           changed:
-            text !== old ||
-            Object.entries(files ?? {}).some(([rel, value]) => read(join(dirname(path), rel), shown) !== value),
+            files && Object.keys(files).length
+              ? Object.entries(files).some(
+                  ([rel, value]) => !kept.includes(rel) && differs(join(dirname(path), rel), value, shown),
+                )
+              : text !== old,
         });
     }
   }
+  process.stderr.write([...printed].map((note) => `note: ${note}\n`).join(""));
   return changes;
 }
 
@@ -682,6 +1113,142 @@ function writePrivate(path: string, text: string): boolean {
 }
 
 /**
+ * List the real folders, from folder down, that removing these files leaves empty, deepest first.
+ *
+ * @param folder (string): the folder to check.
+ * @param gone (Set<string>): the files about to be removed.
+ * @return (string[]): the folders left empty, deepest first.
+ */
+function leftEmpty(folder: string, gone: Set<string>): string[] {
+  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const found: string[] = [];
+  const names = readdirSync(folder).sort();
+  let empty = names.length > 0;
+  for (const name of names) {
+    const path = join(folder, name);
+    const below = leftEmpty(path, gone);
+    found.push(...below);
+    empty &&= gone.has(path) || below.includes(path);
+  }
+  return empty ? [...found, folder] : found;
+}
+
+/**
+ * The record of what install wrote, as it reads once the writes are done.
+ *
+ * @param folder (string): the skill folder.
+ * @param files (Record<string, string>): every skill file install writes.
+ * @param writes (Array<[string, string]>): the files to write now, with their text.
+ * @param kept (string[]): the edited files left as they are.
+ * @return (string): the record file's content.
+ */
+function skillRecord(
+  folder: string,
+  files: Record<string, string>,
+  writes: Array<[string, string]>,
+  kept: string[],
+): string {
+  const written = new Map(writes);
+  const record = Object.fromEntries(
+    Object.keys(files)
+      .filter((rel) => !kept.includes(rel))
+      .map((rel) => {
+        const text = written.get(rel);
+        if (text === undefined) return [rel, digest(join(folder, rel))];
+        return [rel, createHash("sha256").update(text.replaceAll("\r\n", "\n")).digest("hex")];
+      }),
+  );
+  return `${JSON.stringify(record, null, 2)}\n`;
+}
+
+/**
+ * The skill files a change writes now: those not kept that are missing or differ on disk.
+ *
+ * @param c (Change): the planned change.
+ * @return (Array<[string, string]>): the files relative to the skill folder, with their text.
+ */
+function skillWrites(c: Change): Array<[string, string]> {
+  const kept = c.kept ?? [];
+  return Object.entries(c.files ?? {}).filter(
+    ([rel, text]) => !kept.includes(rel) && differs(join(dirname(c.path), rel), text, c.shown),
+  );
+}
+
+/**
+ * Tell whether this process may write or remove a file, creating its missing folders.
+ *
+ * @param path (string): the file.
+ * @param remove (boolean): the file is removed rather than written.
+ * @return (boolean): true when the write or removal would be allowed.
+ */
+function writable(path: string, remove: boolean): boolean {
+  let target = path;
+  if (remove || !existsSync(path)) {
+    target = dirname(path);
+    while (!existsSync(target) && dirname(target) !== target) target = dirname(target);
+  }
+  try {
+    accessSync(target, target === path ? constants.W_OK : constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Refuse, before anything is written, when any file the changes write or remove is not writable.
+ *
+ * @param changes (Change[]): the planned changes.
+ * @return (void): nothing.
+ */
+function checkWritable(changes: Change[]): void {
+  for (const c of changes) {
+    const base = c.shown.slice(0, -"SKILL.md".length);
+    const folder = dirname(c.path);
+    let paths: Array<[string, string]>;
+    if (c.files === undefined) paths = c.changed ? [[c.path, c.shown]] : [];
+    else if (c.text === null) {
+      const gone = c.changed ? [...Object.keys(installedSkill()), RECORD] : [];
+      paths = gone.filter((rel) => existsSync(join(folder, rel))).map((rel) => [join(folder, rel), base + rel]);
+    } else if (!Object.keys(c.files).length) paths = [];
+    else {
+      const writes = skillWrites(c);
+      const record = skillRecord(folder, c.files, writes, c.kept ?? []);
+      const stale = !existsSync(join(folder, RECORD)) || readFileSync(join(folder, RECORD), "utf8") !== record;
+      paths = [...writes.map(([rel]) => rel), ...(stale ? [RECORD] : [])].map((rel) => [join(folder, rel), base + rel]);
+    }
+    for (const [path, shown] of paths) {
+      if (writable(path, c.text === null)) continue;
+      const verb = c.text === null ? "remove" : "write";
+      throw new ValidationError(
+        `cannot ${verb} ${pyRepr(shown)}: permission denied; make it and its folder writable and try again`,
+      );
+    }
+  }
+}
+
+/**
+ * Write the changed skill files, and the record of what install wrote when it is missing or stale.
+ *
+ * @param folder (string): the skill folder.
+ * @param files (Record<string, string>): every skill file install writes.
+ * @param writes (Array<[string, string]>): the files to write now, with their text.
+ * @param kept (string[]): the edited files left as they are.
+ * @return (void): nothing.
+ */
+function writeSkill(folder: string, files: Record<string, string>, writes: Array<[string, string]>, kept: string[]) {
+  const text = skillRecord(folder, files, writes, kept);
+  for (const [rel, body] of writes) {
+    const target = join(folder, rel);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, body, "utf8");
+    if (rel.startsWith("scripts/")) chmodSync(target, statSync(target).mode | 0o111);
+  }
+  if (!existsSync(join(folder, RECORD)) || readFileSync(join(folder, RECORD), "utf8") !== text)
+    writeFileSync(join(folder, RECORD), text, "utf8");
+}
+
+/**
  * Write changed files, or print redacted unified diffs for a dry run.
  *
  * @param changes (Change[]): the planned changes.
@@ -689,26 +1256,50 @@ function writePrivate(path: string, text: string): boolean {
  * @return (string[]): the output lines.
  */
 export function applyChanges(changes: Change[], dryRun: boolean): string[] {
+  checkWritable(changes);
   const lines: string[] = [];
   for (const c of changes) {
     let verb = !c.changed ? "unchanged" : c.text === null ? "removed" : "wrote";
     if (dryRun && c.changed) verb = `would ${c.text === null ? "remove" : "write"}`;
-    lines.push(`${c.agent}: ${verb} ${c.shown}`);
-    if (dryRun && c.changed) lines.push(...diff(c));
-    if (dryRun || !c.changed) continue;
-    if (c.files !== undefined) {
-      if (c.text === null) rmSync(dirname(c.path), { recursive: true });
-      else
-        for (const [rel, text] of Object.entries(c.files)) {
-          const target = join(dirname(c.path), rel);
-          mkdirSync(dirname(target), { recursive: true });
-          writeFileSync(target, text, "utf8");
-          if (rel.startsWith("scripts/")) chmodSync(target, statSync(target).mode | 0o111);
+    const base = c.shown.slice(0, -"SKILL.md".length);
+    const kept = c.kept ?? [];
+    const writes = skillWrites(c);
+    const targets = writes.map(([rel, text]) => ({ ...c, path: join(dirname(c.path), rel), shown: base + rel, text }));
+    for (const t of targets.length || kept.length ? targets : [c]) {
+      lines.push(`${c.agent}: ${verb} ${t.shown}`);
+      if (dryRun && c.changed) lines.push(...diff(t));
+    }
+    const keep = dryRun ? "would keep" : "kept";
+    for (const rel of kept)
+      lines.push(`${c.agent}: ${keep} ${base}${rel}, edited since install; pass --force to overwrite it`);
+    const skillGone = c.changed && c.files !== undefined && c.text === null;
+    if (skillGone) {
+      const gone = new Set([...Object.keys(installedSkill()), RECORD].map((rel) => join(dirname(c.path), rel)));
+      const folders = leftEmpty(dirname(c.path), gone);
+      const skills = dirname(dirname(c.path));
+      if (
+        folders.includes(dirname(c.path)) &&
+        !lstatSync(skills).isSymbolicLink() &&
+        readdirSync(skills).join("/") === basename(dirname(c.path))
+      )
+        folders.push(skills);
+      if (!dryRun) for (const path of gone) rmSync(path, { force: true });
+      for (const folder of folders) {
+        try {
+          if (!dryRun) rmdirSync(folder);
+        } catch {
+          break;
         }
-    } else if (c.text === null) {
-      unlinkSync(c.path);
-      if (!readdirSync(dirname(c.path)).length) rmdirSync(dirname(c.path));
-    } else {
+        const head = c.shown.startsWith("~/") ? "~/" : "";
+        const name = head + folder.slice(c.path.length - c.shown.length + head.length).replaceAll("\\", "/");
+        lines.push(`${c.agent}: ${verb} ${name}/`);
+      }
+    }
+    if (dryRun || (c.files !== undefined && c.text === null)) continue;
+    if (c.files !== undefined && Object.keys(c.files).length) writeSkill(dirname(c.path), c.files, writes, kept);
+    else if (!c.changed) continue;
+    else if (c.text === null) unlinkSync(c.path);
+    else {
       mkdirSync(dirname(c.path), { recursive: true });
       if (!c.private) writeFileSync(c.path, c.text, "utf8");
       else if (writePrivate(c.path, c.text) && c.secret)
@@ -722,8 +1313,7 @@ export function applyChanges(changes: Change[], dryRun: boolean): string[] {
   return lines;
 }
 
-const shellQuote = (part: string): string =>
-  !part ? "''" : /[^\w@%+=:,./-]/.test(part) ? `'${part.replaceAll("'", `'"'"'`)}'` : part;
+const SWITCHES = new Set(["start_local"]);
 
 /**
  * The marked lines a git hook runs to index the code again in the background, never failing the git command.
@@ -732,6 +1322,7 @@ const shellQuote = (part: string): string =>
  * @param settings (Record<string, string>): the settings given as flags, passed on as the same flags.
  * @param directories (string[]): the roots to index; none means the current folder.
  * @param prefix (string): the folder install ran in, relative to the working tree root, or empty for the root.
+ * @param commits (boolean): also record the roots' commits with code commits once the index is done.
  * @return (string): the block, from its start marker to its end marker and newline.
  */
 export function hookBlock(
@@ -739,13 +1330,18 @@ export function hookBlock(
   settings: Record<string, string>,
   directories: string[],
   prefix: string,
+  commits = false,
 ): string {
-  const flags = Object.entries(settings).flatMap(([key, value]) => [`--${key.replaceAll("_", "-")}`, value]);
-  let run = [...command, ...flags, "code", "index", ...(directories.length ? directories : ["."])]
-    .map(shellQuote)
-    .join(" ");
+  const flags = Object.entries(settings).flatMap(([key, value]) =>
+    SWITCHES.has(key)
+      ? [`--${value === "0" ? "no-" : ""}${key.replaceAll("_", "-")}`]
+      : [`--${key.replaceAll("_", "-")}`, value],
+  );
+  const roots = directories.length ? directories : ["."];
+  const steps = [["code", "index", ...roots], ...(commits ? [["code", "commits", ...roots]] : [])];
+  let run = steps.map((step) => [...command, ...flags, ...step].map(shellQuote).join(" ")).join(" && ");
   if (prefix) run = `cd ${shellQuote(prefix)} && ${run}`;
-  return `${HOOK_START}\n(${run}) </dev/null >/dev/null 2>&1 &\n${HOOK_END}\n`;
+  return `${HOOK_START}\n(${run}) </dev/null >"$(git rev-parse --git-dir)/${HOOK_LOG}" 2>&1 &\n${HOOK_END}\n`;
 }
 
 /**
@@ -753,19 +1349,110 @@ export function hookBlock(
  *
  * @param text (string | null): the hook's text, or null when it does not exist.
  * @param block (string | null): the block, or null to remove it.
+ * @param shown (string): the hook as shown to the user.
  * @return (string | null): the new text, or null when nothing but a shebang would be left.
  */
-export function mergeHook(text: string | null, block: string | null): string | null {
-  const found = HOOK_BLOCK.exec(text ?? "");
+export function mergeHook(text: string | null, block: string | null, shown: string): string | null {
+  return mergeBlock(text, block, [HOOK_START, HOOK_END], "#!/bin/sh\n", shown);
+}
+
+/**
+ * Find the first marked block, each marker on a line of its own, refusing markers that do not pair up.
+ *
+ * @param text (string): the file's text.
+ * @param markers ([string, string]): the start and end marker lines.
+ * @param shown (string): the file as shown to the user.
+ * @param fenced (boolean): skip markers inside markdown code fences.
+ * @param plain (ReadonlySet<number>): lines read as plain text rather than as fence openers.
+ * @return ([number, number] | null): the block's start and end offsets, end marker line included, or null.
+ */
+function findBlock(
+  text: string,
+  markers: [string, string],
+  shown: string,
+  fenced = false,
+  plain: ReadonlySet<number> = new Set(),
+): [number, number] | null {
+  let found: [number, number] | null = null;
+  let opened: [number, number] | null = null;
+  let fence = "";
+  let opener = 0;
+  let at = 0;
+  for (const [i, line] of text.split("\n").entries()) {
+    const n = i + 1;
+    const bare = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const start = at;
+    at += line.length + 1;
+    const mark = fenced && !plain.has(n) ? FENCE.exec(bare)?.[1] : undefined;
+    if (mark && (!fence || (mark[0] === fence[0] && mark.length >= fence.length && bare.trim() === mark))) {
+      [fence, opener] = fence ? ["", 0] : [mark, n];
+      continue;
+    }
+    if (fence || !markers.includes(bare)) continue;
+    if (bare === markers[0] && opened === null) {
+      opened = [n, start];
+    } else if (bare === markers[1] && opened !== null) {
+      found ??= [opened[1], Math.min(at, text.length)];
+      opened = null;
+    } else {
+      throw unpaired(shown, markers, opened ? opened[0] : n, opened !== null);
+    }
+  }
+  if (fence) return findBlock(text, markers, shown, fenced, new Set([...plain, opener]));
+  if (opened !== null) throw unpaired(shown, markers, opened[0], true);
+  return found;
+}
+
+/**
+ * Build the error for a block marker with no partner.
+ *
+ * @param shown (string): the file as shown to the user.
+ * @param markers ([string, string]): the start and end marker lines.
+ * @param n (number): the line of the unpaired marker, counting from 1.
+ * @param start (boolean): the unpaired marker is the start marker.
+ * @return (ValidationError): the error.
+ */
+function unpaired(shown: string, markers: [string, string], n: number, start: boolean): ValidationError {
+  const [have, want] = start ? markers : [markers[1], markers[0]];
+  return new ValidationError(
+    `cannot update ${pyRepr(shown)}: line ${n} has ${pyRepr(have)} with no matching ${pyRepr(want)}; ` +
+      `add the missing marker or delete line ${n}, then run install again`,
+  );
+}
+
+/**
+ * Put a marked block into a file, replacing an earlier one, or take it out.
+ *
+ * @param text (string | null): the file's text, or null when it does not exist.
+ * @param block (string | null): the block, or null to remove it.
+ * @param markers ([string, string]): the start and end marker lines.
+ * @param head (string): what a new file starts with before the block.
+ * @param shown (string): the file as shown to the user.
+ * @param drop (boolean): return null instead of the emptied text when nothing else is left.
+ * @param fenced (boolean): skip markers inside markdown code fences.
+ * @return (string | null): the new text, or null when nothing but the head or a shebang would be left.
+ */
+function mergeBlock(
+  text: string | null,
+  block: string | null,
+  markers: [string, string],
+  head: string,
+  shown: string,
+  drop = true,
+  fenced = false,
+): string | null {
+  const found = findBlock(text ?? "", markers, shown, fenced);
   if (block === null) {
     if (found === null || text === null) return text;
-    const rest = text.slice(0, found.index) + text.slice(found.index + found[0].length);
-    const left = rest.trim();
-    return !left || (left.startsWith("#!") && !left.includes("\n")) ? null : rest;
+    const rest = text.slice(0, found[0]) + text.slice(found[1]);
+    const left = rest.trim().replaceAll("\r\n", "\n");
+    return drop && (!left || left === head.trim() || (left.startsWith("#!") && !left.includes("\n"))) ? null : rest;
   }
-  if (found !== null && text !== null)
-    return text.slice(0, found.index) + block + text.slice(found.index + found[0].length);
-  if (text === null || !text.trim()) return `#!/bin/sh\n${block}`;
+  if (found !== null && text !== null) {
+    if (text.slice(found[0], found[1]).includes("\r\n")) block = block.replace(/\r?\n/g, "\r\n");
+    return text.slice(0, found[0]) + block + text.slice(found[1]);
+  }
+  if (text === null || !text.trim()) return head + block;
   return text + (text.endsWith("\n") ? "" : "\n") + block;
 }
 
@@ -789,15 +1476,59 @@ function gitHooks(): [string, string] {
 }
 
 /**
+ * Name the program a hook script's shebang runs, or sh when it has none.
+ *
+ * @param text (string): the hook's text.
+ * @return (string): the program's base name.
+ */
+function hookShell(text: string): string {
+  const first = text.split("\n", 1)[0]!.trim();
+  let words = first.startsWith("#!") ? first.slice(2).split(/\s+/).filter(Boolean) : [];
+  if (words.length && basename(words[0]!) === "env")
+    words = words.slice(1).filter((w) => !w.startsWith("-") && !w.includes("="));
+  return words.length ? basename(words[0]!) : "sh";
+}
+
+/**
+ * Refuse to change a hook that is a symlink, or to add the block to one it cannot run in.
+ *
+ * @param shown (string): the hook as shown to the user.
+ * @param text (string | null): the hook's text, or null when it does not exist.
+ */
+function checkHook(shown: string, text: string | null): void {
+  if (lstatSync(shown, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new ValidationError(
+      `${shown} is a symlink and code hook install never writes through one; add the selfgraph ` +
+        "lines to the script it points to by hand, or replace the link with a file",
+    );
+  if (!text?.trim() || findBlock(text, [HOOK_START, HOOK_END], shown)) return;
+  const shell = hookShell(text);
+  if (!SH_SHELLS.has(shell))
+    throw new ValidationError(
+      `${shown} runs with ${shell}, not sh, so the selfgraph lines would break it; ` +
+        "call selfgraph code index from it by hand",
+    );
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (HOOK_EXEC.test(text) || /^exit\b/.test(lines.at(-1) ?? ""))
+    throw new ValidationError(
+      `${shown} can stop at exec or exit, so lines added at its end would never run; ` +
+        "call selfgraph code index from it by hand before that line",
+    );
+}
+
+/**
  * Work out each git hook code hook install would write or remove, reading them all before anything is written.
  *
  * @param directories (string[]): the roots the hooks index; none means the current folder.
- * @param options ({ remove: boolean; command: string[]; settings: Record<string, string> }): whether to take the selfgraph block out, the command that runs the CLI, and the settings given as flags.
+ * @param options ({ remove: boolean; command: string[]; settings: Record<string, string>; commits?: boolean }): whether to take the selfgraph block out, the command that runs the CLI, the settings given as flags, and whether to also record the roots' commits after indexing them.
  * @return (Change[]): one change per hook that exists or will.
  */
 export function planHooks(
   directories: string[],
-  options: { remove: boolean; command: string[]; settings: Record<string, string> },
+  options: { remove: boolean; command: string[]; settings: Record<string, string>; commits?: boolean },
 ): Change[] {
   const secret = secretOf(options.settings);
   if (secret && !options.remove)
@@ -813,12 +1544,15 @@ export function planHooks(
         throw new ValidationError(`${pyRepr(directory)} is not a directory`, { field: "directories" });
     }
   }
-  const block = options.remove ? null : hookBlock(options.command, options.settings, directories, prefix);
+  const block = options.remove
+    ? null
+    : hookBlock(options.command, options.settings, directories, prefix, options.commits === true);
   const changes: Change[] = [];
   for (const name of HOOKS) {
     const shown = `${hooks}/${name}`;
     const old = read(shown, shown);
-    const text = mergeHook(old, block);
+    const text = mergeHook(old, block, shown);
+    if (text !== old) checkHook(shown, old);
     if (old !== null || text !== null) changes.push({ agent: name, path: shown, shown, text, changed: text !== old });
   }
   return changes;
@@ -846,15 +1580,15 @@ export function applyHooks(changes: Change[]): string[] {
   return lines;
 }
 
-/** Build the capability server arguments. @param settings (GraphSettings): config. @return (string[]): arguments. */
-export function llmServerArgs(settings: GraphSettings): string[] {
+/** List the packages an LLM needs. @param settings (GraphSettings): config. @return (string[]): package names. */
+export function llmServerPackages(settings: GraphSettings): string[] {
   const config = buildLlm(settings);
   if (config === null) throw new ValidationError("an LLM needs a provider and model", { code: "invalid_setting" });
-  return withPackages(SERVER_ARGS, llmPackages(config));
+  return llmPackages(config);
 }
 
 /**
- * Name the package in an npx package spec, without its version.
+ * Name the package in a package spec, without its version.
  *
  * @param spec (string): the spec, such as kuzu@0.11.3 or @ai-sdk/openai.
  * @return (string): the package name.
@@ -872,79 +1606,80 @@ function commandAt(args: string[]): number {
 }
 
 /**
- * List the packages that npx arguments install with -p or --package before the selfgraph command.
+ * Pick selfgraph's own arguments out of an entry's args.
  *
- * @param args (string[]): the arguments.
- * @return (string[]): the package specs.
+ * @param command (unknown): the entry's command.
+ * @param args (string[]): the entry's args.
+ * @return (string[]): the arguments after the selfgraph command of an npx entry, else every argument.
  */
-function packagesOf(args: string[]): string[] {
-  const options = args.slice(0, Math.max(commandAt(args), 0));
-  return options.flatMap((arg, i) => {
-    if ((arg === "-p" || arg === "--package") && i + 1 < options.length) return [options[i + 1]!];
-    return arg.startsWith("--package=") ? [arg.slice("--package=".length)] : [];
-  });
+function cliArgs(command: unknown, args: string[]): string[] {
+  return command === NPX ? args.slice(commandAt(args) + 1) : args;
 }
 
 /**
- * Edit the packages of npx arguments that run selfgraph: drop some, then add others, keeping every other argument.
+ * Choose the args for an entry that replaces an existing one, keeping the selfgraph arguments the existing one had.
  *
- * @param args (string[]): the arguments.
- * @param packages (string[]): the package specs to add with -p, skipping each one already there in any version.
- * @param keep ((spec: string) => boolean): whether an existing package stays; default every one.
- * @return (string[]): the new arguments, or the same ones when their command is not selfgraph.
+ * @param command (unknown): the existing entry's command.
+ * @param args (unknown): the existing entry's args.
+ * @param entry (ServerEntry): the new entry; its args end with mcp and the tool profile flags to write.
+ * @return (string[]): the new args when the existing entry is neither an npx entry that runs selfgraph nor one with the
+ *   new command, else what leads the new args up to mcp, the existing selfgraph arguments, and the new profile flags.
  */
-function withPackages(args: string[], packages: string[], keep: (spec: string) => boolean = () => true): string[] {
-  const at = commandAt(args);
-  if (at < 0) return args;
-  const options: string[] = [];
-  for (let i = 0; i < at; i++) {
-    const arg = args[i]!;
-    const pair = (arg === "-p" || arg === "--package") && i + 1 < at;
-    const spec = pair ? args[i + 1]! : arg.startsWith("--package=") ? arg.slice("--package=".length) : null;
-    if (spec === null || keep(spec)) options.push(...(pair ? [arg, args[i + 1]!] : [arg]));
-    if (pair) i++;
+function keepArgs(command: unknown, args: unknown, entry: ServerEntry): string[] {
+  const next = entry.args;
+  const at = next.indexOf("mcp");
+  if (at < 0 || !Array.isArray(args) || !args.every((value) => typeof value === "string")) return next;
+  const lead = next.slice(0, at);
+  let kept: string[];
+  if (command === NPX && commandAt(args) >= 0) kept = cliArgs(command, args);
+  else if ((command === entry.command || lead.length) && lead.every((value, i) => args[i] === value))
+    kept = args.slice(at);
+  else return next;
+  return [...lead, ...withoutProfile(kept), ...profileFlags(next.slice(at), null, false)];
+}
+
+const TOML_ITEM = /"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'/y;
+const TOML_STRING = new RegExp(`^[ \\t]*=[ \\t]*(${TOML_ITEM.source})`);
+const TOML_GAP = /(?:[ \t\r\n]|#[^\n]*)*/y;
+
+/**
+ * Match a sticky pattern at a position.
+ *
+ * @param pattern (RegExp): a sticky pattern.
+ * @param text (string): the text.
+ * @param at (number): where the match starts.
+ * @return (RegExpExecArray | null): the match, or null when there is none.
+ */
+function stickyAt(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+/**
+ * Read a TOML array of strings after a key, on one line or across several.
+ *
+ * @param text (string): the table text.
+ * @param at (number): where the `=` after the key starts.
+ * @return (string[] | null): the strings, or null when the value is not an array of strings.
+ */
+function tomlStrings(text: string, at: number): string[] | null {
+  const opened = stickyAt(/[ \t]*=[ \t]*\[/y, text, at);
+  if (!opened) return null;
+  const out: string[] = [];
+  let i = at + opened[0].length;
+  for (;;) {
+    i += stickyAt(TOML_GAP, text, i)![0].length;
+    if (text.startsWith("]", i)) return out;
+    const item = stickyAt(TOML_ITEM, text, i);
+    const value = item ? tomlText(item[0]) : null;
+    if (item === null || value === null) return null;
+    out.push(value);
+    i += item[0].length;
+    i += stickyAt(TOML_GAP, text, i)![0].length;
+    if (text.startsWith(",", i)) i++;
+    else if (!text.startsWith("]", i)) return null;
   }
-  const have = new Set(packagesOf([...options, ...args.slice(at)]).map(packageName));
-  const added: string[] = [];
-  for (const pkg of packages) {
-    if (have.has(packageName(pkg))) continue;
-    have.add(packageName(pkg));
-    added.push("-p", pkg);
-  }
-  const end = options.at(-1) === "--" ? options.length - 1 : options.length;
-  return [...options.slice(0, end), ...added, ...options.slice(end), ...args.slice(at)];
 }
-
-/**
- * Whether a package spec names a package that a store loads.
- *
- * @param spec (string): the spec, such as kuzu@0.11.3.
- * @return (boolean): true for kuzu, falkordb, or pg.
- */
-const isStorePackage = (spec: string): boolean => STORE_PACKAGE_NAMES.includes(packageName(spec));
-
-/**
- * Choose the npx arguments for an existing selfgraph entry, keeping the packages llm enable added.
- *
- * @param previous (unknown): the existing entry's arguments.
- * @param next (string[]): the new arguments, with the package of the entry's store when it needs one. The default
- *   ones keep the existing arguments, and others replace them. Either way, only the store package in next stays, and
- *   an existing spec of it, such as a pinned version, wins.
- * @return (string[]): the arguments to write.
- */
-function keepArgs(previous: unknown, next: string[]): string[] {
-  if (!Array.isArray(previous) || !previous.every((value) => typeof value === "string")) return next;
-  const wanted = packagesOf(next).filter(isStorePackage);
-  const names = wanted.map(packageName);
-  const store = (spec: string) => !isStorePackage(spec) || names.includes(packageName(spec));
-  const defaults = packagesOf(SERVER_ARGS);
-  if (packagesOf(next).every((pkg) => defaults.includes(pkg) || isStorePackage(pkg)))
-    return withPackages(previous, [...PLATFORM_PACKAGES, ...wanted], store);
-  const pinned = packagesOf(previous).filter((pkg) => isStorePackage(pkg) && store(pkg));
-  return withPackages(next, [...pinned, ...wanted], (spec) => !isStorePackage(spec));
-}
-
-const TOML_STRING = /^[ \t]*=[ \t]*("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*')/;
 
 /**
  * Decode a TOML string value: basic, literal, or either multi-line form.
@@ -987,18 +1722,18 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
     return out;
   }
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  const [headers] = tomlLayout(lines, "");
-  for (const [index, [first, parts]] of headers.entries()) {
-    if (parts.join(".") !== `${TOML_TABLE}.env`) continue;
-    const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
-    for (let at = 0; at < table.length; at = table.indexOf("\n", at) + 1 || table.length) {
-      const name = tomlKey(table, at);
-      const value = name?.[0].length === 1 ? TOML_STRING.exec(table.slice(name[1])) : null;
-      if (!name || !value) continue;
-      const decoded = tomlText(value[1]!);
-      if (decoded !== null) out[name[0][0]!] = decoded;
-      at = name[1] + value[0].length;
-    }
+  const [headers, quiet] = tomlLayout(lines, "");
+  let env: string[] = [];
+  try {
+    env = keptLines(lines, headers, quiet, { command: "", args: [] }, "")[1];
+  } catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+  }
+  for (const line of env) {
+    const name = tomlKey(line, 0);
+    const value = name?.[0].length === 1 ? TOML_STRING.exec(line.slice(name[1])) : null;
+    const decoded = value ? tomlText(value[1]!) : null;
+    if (name && decoded !== null) out[name[0][0]!] = decoded;
   }
   return out;
 }
@@ -1008,9 +1743,10 @@ export function entryEnv(text: string, key: string | null): Record<string, strin
  *
  * @param text (string): the config text.
  * @param key (string | null): the object that holds the servers, or null for a TOML file.
- * @return (string[]): the args, or none when they are not a list of strings.
+ * @param shown (string): the file as shown to the user.
+ * @return (string[]): the args, or none when they are not a list of strings; TOML args that do not parse throw.
  */
-export function entryArgs(text: string, key: string | null): string[] {
+function entryArgs(text: string, key: string | null, shown = ""): string[] {
   let args: unknown = null;
   if (key !== null) {
     const data = parseJson(text, "") as Record<string, unknown>;
@@ -1023,48 +1759,310 @@ export function entryArgs(text: string, key: string | null): string[] {
     for (const [index, [first, parts]] of headers.entries()) {
       if (parts.join(".") !== TOML_TABLE) continue;
       const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
-      try {
-        args = parseJson(/^args\s*=\s*(\[[^\n]*\])/m.exec(table)?.[1] ?? "null", "");
-      } catch {}
+      for (let at = 0; at < table.length; at = table.indexOf("\n", at) + 1 || table.length) {
+        const name = tomlKey(table, at);
+        if (name?.[0].length !== 1 || name[0][0] !== "args") continue;
+        args = tomlStrings(table, name[1]);
+        if (args === null)
+          throw new ValidationError(
+            `cannot update ${pyRepr(shown)}: ${TOML_TABLE} args is not an array of strings; fix or remove it`,
+            { code: "invalid_setting", field: "args" },
+          );
+      }
     }
   }
   return Array.isArray(args) && args.every((value) => typeof value === "string") ? args : [];
 }
 
 /**
- * Name the package that npx must add for the store an entry resolves to, from its env and the flags in its args.
+ * Read the selfgraph entry's command from a config file's text.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @return (string | null): the command, or null when the entry has none or it is not a string.
+ */
+function entryCommand(text: string, key: string | null): string | null {
+  if (key !== null) {
+    const data = parseJson(text, "") as Record<string, unknown>;
+    const servers = isPlainObject(data) ? data[key] : null;
+    const entry = isPlainObject(servers) ? servers[SERVER] : null;
+    return isPlainObject(entry) && typeof entry.command === "string" ? entry.command : null;
+  }
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const [headers] = tomlLayout(lines, "");
+  let command: string | null = null;
+  for (const [index, [first, parts]] of headers.entries()) {
+    if (parts.join(".") !== TOML_TABLE) continue;
+    const table = lines.slice(first + 1, headers[index + 1]?.[0] ?? lines.length).join("");
+    for (let at = 0; at < table.length; at = table.indexOf("\n", at) + 1 || table.length) {
+      const name = tomlKey(table, at);
+      if (name?.[0].length !== 1 || name[0][0] !== "command") continue;
+      const value = TOML_STRING.exec(table.slice(name[1]));
+      command = value ? tomlText(value[1]!) : null;
+    }
+  }
+  return command;
+}
+
+/**
+ * Read selfgraph's own arguments from the selfgraph entry in a config file's text.
+ *
+ * @param text (string): the config text.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @param shown (string): the file as shown to the user.
+ * @return (string[]): the arguments after the selfgraph command of an npx entry, else every argument.
+ */
+function entryCli(text: string, key: string | null, shown = ""): string[] {
+  return cliArgs(entryCommand(text, key), entryArgs(text, key, shown));
+}
+
+/**
+ * Read an entry's env with the --store and --uri flags in its args applied over it.
  *
  * @param env (Record<string, string>): the entry's env.
- * @param args (string[]): the entry's args; --store and --uri after the selfgraph command override the env.
- * @return (string | null): the package, such as kuzu, or null when the store needs none.
+ * @param args (string[]): selfgraph's own arguments in the entry; --store and --uri override the env.
+ * @return (Record<string, string>): the env with SELFGRAPH_STORE and SELFGRAPH_URI taken from the flags when set.
  */
-export function storePackage(env: Record<string, string>, args: string[] = []): string | null {
+function entryConnection(env: Record<string, string>, args: string[] = []): Record<string, string> {
   const flags: Record<string, string> = {};
-  for (const [i, arg] of args.slice(commandAt(args) + 1).entries()) {
+  for (const [i, arg] of args.entries()) {
     const [name, value] = arg.includes("=")
       ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
       : [arg, null];
     if (name === "--store" || name === "--uri")
-      flags[`SELFGRAPH_${name.slice(2).toUpperCase()}`] = value ?? args.slice(commandAt(args) + 1)[i + 1] ?? "";
+      flags[`SELFGRAPH_${name.slice(2).toUpperCase()}`] = value ?? args[i + 1] ?? "";
   }
-  const merged = { ...env, ...flags };
+  return { ...env, ...flags };
+}
+
+/**
+ * Name the store an entry resolves to, from its env and the flags in its args.
+ *
+ * @param env (Record<string, string>): the entry's env.
+ * @param args (string[]): selfgraph's own arguments in the entry; --store and --uri override the env.
+ * @return (string): the lowercase store name.
+ */
+function entryStore(env: Record<string, string>, args: string[] = []): string {
+  const merged = entryConnection(env, args);
   const settings = { ...DEFAULT_SETTINGS, store: merged.SELFGRAPH_STORE || null, uri: merged.SELFGRAPH_URI || null };
-  const kind = storeKind(settings as GraphSettings);
+  return storeKind(settings as GraphSettings);
+}
+
+/**
+ * Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+ *
+ * @return (boolean): true when the project already uses the node.
+ */
+function nodeHoldsData(): boolean {
+  const node = defaultStorePath("hydradb");
+  if (existsSync(join(node, "migrated"))) return true;
+  try {
+    return readdirSync(join(node, "store")).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge an entry again when its store moved, clearing the old connection env, or when it opens this project's local
+ * HydraDB node and leaves start_local unset, adding SELFGRAPH_START_LOCAL=1. When the entry names no store, the
+ * project's local node holds no data and no older graph file holds its graph, and neither graph-node nor docker is on
+ * PATH, it adds SELFGRAPH_STORE=sqlite instead.
+ *
+ * @param entry (ServerEntry): the entry install writes; its env gains the settings added.
+ * @param old (string | null): the config as it was read.
+ * @param text (string): the config text with the entry merged in.
+ * @param key (string | null): the object that holds the servers, or null for a TOML file.
+ * @param write ((entry: ServerEntry) => string | null): merges an entry into the config as it was read.
+ * @param fresh (boolean): install is adding the entry, not only updating an existing one.
+ * @param printed (Set<string>): gains the note install prints when the entry gets the SQLite store.
+ * @return (string | null): the config text.
+ */
+function settledEntry(
+  entry: ServerEntry,
+  old: string | null,
+  text: string,
+  key: string | null,
+  write: (entry: ServerEntry) => string | null,
+  fresh: boolean,
+  printed: Set<string>,
+): string | null {
+  const store = (config: string) => entryStore(entryEnv(config, key), entryCli(config, key));
+  if (old?.trim() && store(text) !== store(old)) {
+    entry.env = { ...Object.fromEntries(CONNECTION_ENV.map((name) => [name, null])), ...entry.env };
+    const merged = write(entry);
+    if (merged === null) return merged;
+    text = merged;
+  }
+  const env = entryConnection(entryEnv(text, key), entryCli(text, key));
+  if (!fresh || store(text) !== "hydradb" || env.SELFGRAPH_URI || env.SELFGRAPH_START_LOCAL !== undefined) return text;
+  const unused = !nodeHoldsData() && legacyFile(DEFAULT_SETTINGS) === null;
+  if (!env.SELFGRAPH_STORE && unused && !canStartNode()) {
+    entry.env = { ...entry.env, SELFGRAPH_STORE: "sqlite" };
+    printed.add(NO_NODE_LAUNCHER);
+  } else entry.env = { ...entry.env, SELFGRAPH_START_LOCAL: "1" };
+  return write(entry);
+}
+
+/**
+ * Name the package the server needs for the store an entry resolves to, from its env and the flags in its args.
+ *
+ * @param env (Record<string, string>): the entry's env.
+ * @param args (string[]): selfgraph's own arguments in the entry; --store and --uri override the env.
+ * @return (string | null): the package, such as kuzu, or null when the store needs none.
+ */
+export function storePackage(env: Record<string, string>, args: string[] = []): string | null {
+  const kind = entryStore(env, args);
   return Object.hasOwn(STORE_PACKAGES, kind) ? STORE_PACKAGES[kind]! : null;
 }
 
-/** Install the LLM extra. @param settings (GraphSettings): config. @param run (Function): installer. @return (void): nothing. */
-export function installLlm(
-  settings: GraphSettings,
-  run: (command: string, args: string[]) => unknown = (command, args) =>
-    execFileSync(command, args, { stdio: "inherit" }),
-): void {
-  const args = llmServerArgs(settings);
+/**
+ * Read the LLM settings an entry's selfgraph arguments set, as SELFGRAPH_* variables.
+ *
+ * @param args (string[]): selfgraph's own arguments in the entry, such as --llm-provider openai.
+ * @return (Record<string, string>): each LLM setting a flag sets, by its variable name.
+ */
+function llmFlags(args: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [i, arg] of args.entries()) {
+    const at = arg.indexOf("=");
+    const name = (at < 0 ? arg : arg.slice(0, at)).replace(/^--/, "").replaceAll("-", "_");
+    const value = at < 0 ? args[i + 1] : arg.slice(at + 1);
+    if (arg.startsWith("--llm") && SETTING_KEYS.includes(name) && value !== undefined && !value.startsWith("--"))
+      out[`SELFGRAPH_${name.toUpperCase()}`] = value;
+  }
+  return out;
+}
+
+/**
+ * List the optional packages an entry's server loads: its store's, and those of its LLM and each task model.
+ *
+ * @param env (Record<string, string>): the entry's env.
+ * @param args (string[]): selfgraph's own arguments in the entry; LLM flags override the env.
+ * @return (string[]): the package names, all from SelfGraph's own tables, none read from the entry.
+ */
+function entryPackages(env: Record<string, string>, args: string[]): string[] {
+  const store = storePackage(env, args);
+  const packages = new Set(store ? [store] : []);
   try {
-    run(SERVER_COMMAND, [...args.slice(0, -2), "node", "-e", ""]);
+    const settings = settingsFromEnv({}, { ...env, ...llmFlags(args) });
+    const raw = settings.llm_tasks ?? null;
+    const tasks = checkLlmTasks(typeof raw === "string" ? parseJson(raw, " in llm_tasks", "llm_tasks") : raw);
+    const models = [buildLlm(settings), ...Object.values(tasks).map((task) => llmConfig(task?.model as LLMArg))];
+    for (const config of models) if (config) for (const name of llmPackages(config)) packages.add(name);
+  } catch (exc) {
+    if (!(exc instanceof ValidationError)) throw exc;
+  }
+  return [...packages];
+}
+
+/**
+ * Report whether the server folder holds a package at a version the spec accepts.
+ *
+ * @param folder (string): the server folder.
+ * @param spec (string): a package name, or name@version where version is exact or a major version such as 1.
+ * @return (boolean): true when it is installed and its version matches.
+ */
+function hasPackage(folder: string, spec: string): boolean {
+  const name = packageName(spec);
+  const wanted = spec.slice(name.length + 1);
+  let found: unknown;
+  try {
+    found = JSON.parse(readFileSync(join(folder, "node_modules", name, "package.json"), "utf8"));
   } catch {
-    throw new ValidationError("could not install the LLM extra; check the package installer and retry", {
-      code: "missing_package",
-    });
+    return false;
+  }
+  const have = isPlainObject(found) && typeof found.version === "string" ? found.version : null;
+  return have !== null && (!wanted || have === wanted || have.startsWith(`${wanted}.`));
+}
+
+/**
+ * Find the npm-cli.js of an npm installed in one of some folders, in the Windows or the Unix layout.
+ *
+ * @param bins (string[]): absolute folders, in the order to search, such as the one that holds node.
+ * @return (string | undefined): the first npm-cli.js found, or undefined when there is none.
+ */
+export function npmCli(bins: string[]): string | undefined {
+  return bins
+    .flatMap((bin) => [join(bin, "node_modules", "npm"), join(bin, "..", "lib", "node_modules", "npm")])
+    .map((npm) => join(npm, "bin", "npm-cli.js"))
+    .find((place) => existsSync(place));
+}
+
+/**
+ * The variables npm sets for a command it starts, such as npm_config_registry from a project's .npmrc. Install keeps
+ * them away from the npm it runs, so a project that starts install through npm or npx does not set that npm's config.
+ * Other npm-like names, such as the NPM_TOKEN a user's ~/.npmrc reads, stay.
+ */
+const NPM_VARIABLES = /^(npm_(config|package|lifecycle)_.*|npm_execpath|npm_node_execpath|npm_command|init_cwd|node)$/i;
+
+/**
+ * Run npm in the server folder with this Node: the npm-cli.js beside it, else one in an absolute PATH folder, with
+ * no relative or node_modules/.bin folder on PATH and none of the variables npm sets, so nothing in the folder install
+ * runs from takes part.
+ *
+ * @param folder (string): the server folder, which is also the working folder.
+ * @param args (string[]): the npm arguments.
+ * @return (void): nothing; npm's output goes to stderr.
+ */
+function runNpm(folder: string, args: string[]): void {
+  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  const kept = (process.env[key] ?? "")
+    .split(delimiter)
+    .filter((part) => isAbsolute(part) && !/[\\/]node_modules[\\/]\.bin[\\/]?$/.test(part));
+  const bins = [dirname(process.execPath), ...kept];
+  const cli = npmCli(bins);
+  if (cli === undefined) throw new Error("npm-cli.js not found");
+  execFileSync(process.execPath, [cli, ...args], {
+    cwd: folder,
+    env: {
+      ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !NPM_VARIABLES.test(name))),
+      [key]: bins.join(delimiter),
+    },
+    stdio: ["ignore", 2, 2],
+  });
+}
+
+/**
+ * Write the server folder's package.json unless one is there, without a separate check that could race the write.
+ *
+ * @param path (string): the package.json path.
+ * @return (void): nothing.
+ */
+function writeManifest(path: string): void {
+  try {
+    writeFileSync(path, '{\n  "name": "selfgraph-mcp",\n  "private": true\n}\n', { flag: "wx" });
+  } catch (exc) {
+    if ((exc as NodeJS.ErrnoException).code !== "EEXIST") throw exc;
+  }
+}
+
+/**
+ * Put the packages the MCP server runs from in the server folder, installing only those it lacks.
+ *
+ * @param home (string): the user's home folder.
+ * @param packages (string[]): the optional packages the entries need, such as kuzu.
+ * @param run ((folder: string, args: string[]) => unknown): runs npm in the server folder; default the npm of this Node.
+ * @return (void): nothing.
+ */
+export function installServer(
+  home: string,
+  packages: string[],
+  run: (folder: string, args: string[]) => unknown = runNpm,
+): void {
+  const folder = serverFolder(home);
+  const missing = [...new Set([...SERVER_PACKAGES, ...packages])].filter((spec) => !hasPackage(folder, spec));
+  if (!missing.length) return;
+  const args = ["install", "--prefix", folder, "--no-audit", "--no-fund", ...missing];
+  try {
+    mkdirSync(folder, { recursive: true });
+    writeManifest(join(folder, "package.json"));
+    run(folder, args);
+  } catch {
+    throw new ValidationError(
+      `could not install the MCP server packages into ${pyRepr(folder)}; run ` +
+        `npm ${args.map((arg) => (arg.includes(" ") ? `"${arg}"` : arg)).join(" ")}, then run install again`,
+      { code: "missing_package" },
+    );
   }
 }

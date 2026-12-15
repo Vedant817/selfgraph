@@ -157,6 +157,7 @@ export interface RawEntity {
   type: string;
   name: string;
   aliases?: string[] | null;
+  evidence?: ChunkEvidence | null;
 }
 
 export interface RawRelation {
@@ -177,6 +178,7 @@ export interface RawPreference {
   value_name: string;
   about_name?: string | null;
   strength?: number | null;
+  evidence?: ChunkEvidence | null;
 }
 
 export interface RawDecision {
@@ -205,8 +207,18 @@ const norm = (name: string): string => lower(pyStrip(name));
 export function isNoiseName(name: string): boolean {
   const text = pyStrip(name);
   if (!text) return true;
-  if (pySplit(text).length > 6) return true;
+  if (isLongName(text)) return true;
   return !HAS_LETTER.test(text);
+}
+
+/**
+ * Report whether a name has more than six words, too many for an entity name.
+ *
+ * @param name (string): the candidate entity name.
+ * @return (boolean): true when the name is too long to become an entity.
+ */
+function isLongName(name: string): boolean {
+  return pySplit(pyStrip(name)).length > 6;
 }
 
 /**
@@ -254,13 +266,23 @@ function admitted(warnings: InsertWarning[], kind: string, check: () => void, rt
 export function lenientTime(value: string | null | undefined): Date | null {
   const text = pyStrip(value ?? "");
   if (!text) return null;
-  if (/^\d{4}$/.test(text)) return Number(text) >= 1 ? parseIso(`${text}-01-01`) : null;
   try {
     const parsed = parseIso(text);
     toIso(parsed);
     return parsed;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Log each extraction_partial_failure warning, so the CLI need not print it again.
+ *
+ * @param warnings (InsertWarning[]): the extraction's warnings.
+ */
+export function logPartialFailures(warnings: InsertWarning[]): void {
+  for (const warning of warnings) {
+    if (warning.code === "extraction_partial_failure") log(`${warning.code}: ${warning.message}`);
   }
 }
 
@@ -273,6 +295,8 @@ export function lenientTime(value: string | null | undefined): Date | null {
  * @param rawDecisions (RawDecision[]): the extracted decisions, by name.
  * @param warnings (InsertWarning[]): receives one warning per dropped invalid item.
  * @param schema (ParsedSchema | null): endpoint types for resolving ambiguous names.
+ * @param lost (string[][]): receives, per relation, preference, or decision dropped with a warning, the names of it that
+ *   did resolve.
  * @return (ParsedExtraction): the assembled facts.
  */
 export function assembleExtraction(
@@ -282,11 +306,51 @@ export function assembleExtraction(
   rawDecisions: RawDecision[],
   warnings: InsertWarning[] = [],
   schema: ParsedSchema | null = null,
+  lost: string[][] = [],
 ): ParsedExtraction {
   const registry = new Map<string, RawEntity>();
   const canonical = new Map<boolean, { type: string; names: Map<string, RawEntity[]> }>();
   const rejected = new Set<string>();
   const journal: Array<[string, RawEntity]> = [];
+  /**
+   * Yield each item, then tie the warnings it caused to the chunk it came from.
+   *
+   * @param items (T[]): the extracted items, each with the evidence of its chunk when known.
+   * @return (Generator<T>): the items in order.
+   */
+  function* tagged<T extends { evidence?: ChunkEvidence | null }>(items: T[]): Generator<T> {
+    for (const item of items) {
+      const start = warnings.length;
+      yield item;
+      const evidence = item.evidence;
+      if (!evidence) continue;
+      for (let at = start; at < warnings.length; at++) {
+        if (warnings[at]!.chunk_id === null) {
+          warnings[at] = { ...warnings[at]!, source_id: evidence.source_id, chunk_id: evidence.chunk_id };
+        }
+      }
+    }
+  }
+  /**
+   * Report whether a name is noise, warning once for a name dropped only for being too long.
+   *
+   * @param name (string): the extracted name.
+   * @return (boolean): true when the name should not become an entity.
+   */
+  const noise = (name: string): boolean => {
+    if (!isNoiseName(name)) return false;
+    const key = norm(name);
+    if (isLongName(name) && !rejected.has(key)) {
+      rejected.add(key);
+      warnings.push(
+        insertWarning(
+          "extraction_partial_failure",
+          `dropped an extracted entity: name ${pyRepr(pyStrip(name))} has more than 6 words`,
+        ),
+      );
+    }
+    return true;
+  };
   const admit = (ent: RawEntity): boolean =>
     admitted(warnings, "entity", () => validateEntityIdentity(ids.entityId(ent.type, ent.name), ent.type, ent.name));
   /**
@@ -336,8 +400,8 @@ export function assembleExtraction(
     requireStr("entity name", name);
     return [...canonical.values()].flatMap(({ type, names }) => names.get(ids.canonicalName(type, name)) ?? []);
   };
-  for (const ent of rawEntities) {
-    if (!admit(ent) || isNoiseName(ent.name)) continue;
+  for (const ent of tagged(rawEntities)) {
+    if (!admit(ent) || noise(ent.name)) continue;
     const key = ids.entityId(ent.type, ent.name);
     const cleanAliases = (ent.aliases ?? []).filter((alias) =>
       admitted(warnings, "alias", () => requireNoControl("entity alias", alias)),
@@ -373,6 +437,7 @@ export function assembleExtraction(
       return null;
     }
     if (matches.length > 1) {
+      rejected.add(key);
       warnings.push(
         insertWarning(
           "extraction_partial_failure",
@@ -383,7 +448,7 @@ export function assembleExtraction(
     }
     let ent = matches[0];
     if (ent === undefined) {
-      if (isNoiseName(name) || rejected.has(key)) return null;
+      if (rejected.has(key) || noise(name)) return null;
       ent = { type: FALLBACK_TYPE, name: pyStrip(name) };
       if (!admit(ent)) {
         rejected.add(key);
@@ -392,6 +457,16 @@ export function assembleExtraction(
       register(ids.entityId(ent.type, ent.name), ent);
     }
     return ids.entityId(ent.type, ent.name);
+  };
+
+  /**
+   * Note the resolved names of an item that a name dropped with a warning keeps out of the facts.
+   *
+   * @param ends (Array<[string | null | undefined, string | null]>): each name of the item with the id it resolved to.
+   */
+  const hold = (ends: Array<[string | null | undefined, string | null]>): void => {
+    if (ends.some(([name, eid]) => eid === null && name != null && rejected.has(norm(name))))
+      lost.push(ends.filter(([name, eid]) => name != null && eid !== null).map(([name]) => name as string));
   };
 
   const endpointTypes = (rtype: string, side: "from" | "to"): string[] => {
@@ -443,11 +518,11 @@ export function assembleExtraction(
   };
 
   const promoted: RawPreference[] = [];
-  for (const rel of rawRelations) {
+  for (const rel of tagged(rawRelations)) {
     const fromId = resolve(rel.from_name, endpointTypes(rel.type, "from"));
     const toId = resolve(rel.to_name, endpointTypes(rel.type, "to"));
     if (fromId && toId) {
-      admitted(
+      const kept = admitted(
         warnings,
         "relation",
         () => {
@@ -459,6 +534,7 @@ export function assembleExtraction(
               stance,
               key: lower(canonicalEntityType(value.type, schema)),
               value_name: rel.to_name,
+              evidence: rel.evidence ?? null,
             });
           } else {
             addRelation(fromId, rel.type, toId, rel.properties, lenientTime(rel.event_time), rel.evidence);
@@ -466,17 +542,29 @@ export function assembleExtraction(
         },
         rel.type,
       );
+      if (!kept) lost.push([rel.from_name, rel.to_name]);
+    } else {
+      hold([
+        [rel.from_name, fromId],
+        [rel.to_name, toId],
+      ]);
     }
   }
 
   const preferences = new Map<string, Record<string, unknown>>();
   const stated = new Set<string>();
-  for (const [index, pref] of [...rawPreferences, ...promoted].entries()) {
+  let index = -1;
+  for (const pref of tagged([...rawPreferences, ...promoted])) {
+    index++;
     const mark = journal.length;
     const subjectId = resolve(pref.subject_name);
     const valueId = resolve(pref.value_name);
     if (!(subjectId && valueId)) {
       rollback(mark);
+      hold([
+        [pref.subject_name, subjectId],
+        [pref.value_name, valueId],
+      ]);
       continue;
     }
     const triple = JSON.stringify([subjectId, pref.stance, valueId]);
@@ -488,6 +576,7 @@ export function assembleExtraction(
     });
     if (!valid) {
       rollback(mark);
+      lost.push([pref.subject_name, pref.value_name]);
       continue;
     }
     stated.add(triple);
@@ -504,17 +593,19 @@ export function assembleExtraction(
   }
 
   const decisions = new Map<string, Record<string, unknown>>();
-  for (const dec of rawDecisions) {
+  for (const dec of tagged(rawDecisions)) {
     const mark = journal.length;
     const actorId = resolve(dec.actor_name);
     let tid = "";
     const valid = admitted(warnings, "decision", () => {
-      requireOptionalText("decision summary", dec.summary);
-      requireOptionalText("decision rationale", dec.rationale);
+      requireOptionalText("decision summary", dec.summary, true);
+      requireOptionalText("decision rationale", dec.rationale, true);
       tid = ids.decisionId(actorId, dec.title);
     });
     if (!valid) {
       rollback(mark);
+      const ends = [dec.actor_name, dec.outcome_name, ...(dec.steps ?? []).flatMap((s) => [s.from_name, s.to_name])];
+      lost.push(ends.filter((name): name is string => name != null));
       continue;
     }
     const stepIds: string[] = [];
@@ -522,12 +613,18 @@ export function assembleExtraction(
       const fromId = resolve(step.from_name, endpointTypes(step.type, "from"));
       const toId = resolve(step.to_name, endpointTypes(step.type, "to"));
       if (fromId && toId) {
-        admitted(
+        const kept = admitted(
           warnings,
           "decision step",
           () => stepIds.push(addRelation(fromId, step.type, toId, null, null, dec.evidence)),
           step.type,
         );
+        if (!kept) lost.push([step.from_name, step.to_name]);
+      } else {
+        hold([
+          [step.from_name, fromId],
+          [step.to_name, toId],
+        ]);
       }
     }
     if (!decisions.has(tid)) {
@@ -594,6 +691,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
   private readonly sourceId: string | null;
   private readonly chunking: Chunking;
   private readonly schema: ParsedSchema | null;
+  held: Set<string> | null = null;
 
   /**
    * Extract entities, relations, preferences, and decisions from text with an LLM, chunk by chunk.
@@ -605,7 +703,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     super();
     checkOptions("LLMExtractor", options, OPTION_KEYS);
     this.llm = typeof llm === "string" ? resolveLlm(llm) : llm;
-    this.models = extractionTasks(checkLlmTasks(options.llm_tasks), this.llm);
+    this.models = extractionTasks(checkLlmTasks(options.llm_tasks), this.llm, llm);
     this.options = {
       prompts: parseOrThrow(ExtractionPrompts.nullish(), options.prompts, "prompts"),
       instructions: parseOrThrow(ExtractionInstructions.nullish(), options.instructions, "instructions"),
@@ -628,6 +726,21 @@ export class LLMExtractor extends WarningSink implements Extractor {
     const catalog = this.catalogs[objectType] ?? "";
     if (catalog) instruction = instruction ? `${instruction}\n\n${catalog}` : catalog;
     return render(template, text, instruction, objectType);
+  }
+
+  /**
+   * Describe what decides this extractor's output: each pass's model id and its prompts around the text.
+   *
+   * @return (Record<string, unknown>): each pass's model id and rendered prompts, or null for a disabled pass.
+   */
+  settings(): Record<string, unknown> {
+    return Object.fromEntries(
+      Object.entries(this.models).map(([kind, model]) => {
+        if (model === null) return [kind, null];
+        const id = (model as { model_id?: unknown }).model_id;
+        return [kind, { model: typeof id === "string" ? id : null, prompts: this.messages(kind as ObjectType, "") }];
+      }),
+    );
   }
 
   async extract(document: ParsedDocument): Promise<ParsedExtraction> {
@@ -666,7 +779,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
       },
     });
     const steps = [
-      step("entities", EntitiesOut, (r) => rawEntities.push(...r.entities)),
+      step("entities", EntitiesOut, (r, evidence) => rawEntities.push(...r.entities.map((x) => ({ ...x, evidence })))),
       step("relations", RelationsOut, (r, evidence, raw) =>
         rawRelations.push(
           ...r.relations.map((x, i) => ({
@@ -682,10 +795,11 @@ export class LLMExtractor extends WarningSink implements Extractor {
       step(
         "preferences",
         PreferencesOut,
-        (r) =>
+        (r, evidence) =>
           rawPreferences.push(
             ...r.preferences.map((x) => ({
               ...x,
+              evidence,
               subject_name: x.subject_entity,
               value_name: x.value_entity,
               about_name: x.about_entity,
@@ -756,6 +870,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
     });
 
     const failed = this.warnings.length;
+    const lost: string[][] = [];
     const facts = assembleExtraction(
       rawEntities,
       rawRelations,
@@ -763,7 +878,10 @@ export class LLMExtractor extends WarningSink implements Extractor {
       rawDecisions,
       this.warnings,
       this.options.schema,
+      lost,
     );
+    const whole = failed > 0 || lost.some((names) => names.length === 0);
+    this.held = whole ? null : new Set(lost.flat().map(norm));
     const { entities, relations, preferences, decisions } = facts;
     if (failed && !(entities.length || relations.length || preferences.length || decisions.length)) {
       throw new ExtractionError(
@@ -771,6 +889,7 @@ export class LLMExtractor extends WarningSink implements Extractor {
           `first: ${this.warnings[0]!.message}`,
       );
     }
+    logPartialFailures(this.warnings);
     return facts;
   }
 }

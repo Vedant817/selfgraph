@@ -1,11 +1,167 @@
 import { join } from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, type RetrieveOptions } from "../src/index.js";
+import {
+  type ContextEvidence,
+  type ContextRecord,
+  countTokens,
+  DEFAULT_SETTINGS,
+  type RetrieveOptions,
+} from "../src/index.js";
 import { callTool, close, configure } from "../src/mcp.js";
 import { buildCli, forEachStore, freshGraphs, runCli, tempDir, tempKuzu } from "./helpers.js";
 
 await forEachStore("context formats", (spec) => {
   const open = freshGraphs(spec, "context_formats");
+  it("marks relations over a max_count as conflicts at read time", async () => {
+    const graph = open({
+      schema: {
+        entities: [{ name: "Person" }, { name: "Company" }],
+        relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }],
+      },
+      contradiction: "warn",
+    });
+    await graph.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann" },
+        ...["Acme", "Globex", "Initech"].map((name) => ({ type: "Company", name })),
+      ],
+    });
+    const ids: string[] = [];
+    for (const [company, year] of [
+      ["acme", 2020],
+      ["globex", 2022],
+      ["initech", 2024],
+    ] as const) {
+      const options = { event_time: `${year}-01-01T00:00:00Z` };
+      ids.push((await graph.relations.create("person:ann", "WORKS_AT", `company:${company}`, options)).id);
+    }
+    const [acme, globex, initech] = ids as [string, string, string];
+    await graph.relations.delete(initech);
+    const expected = [{ endpoint: "person:ann", side: "from", type: "WORKS_AT", relations: [acme, globex].sort() }];
+
+    const prompt = await graph.retrieve("where does Ann work");
+    expect(prompt.context.split("\n").slice(0, 2)).toEqual([
+      "GRAPH [conflict] | Ann -[WORKS_AT]-> Globex",
+      "GRAPH [conflict] | Ann -[WORKS_AT]-> Acme",
+    ]);
+    expect(prompt.conflicts).toEqual(expected);
+    const compact = await graph.retrieve("where does Ann work", { context_format: "compact" });
+    expect(compact.context).toMatch(
+      /^GRAPH \[conflict\] \| Ann -\[WORKS_AT\]-> Globex \|\| GRAPH \[conflict\] \| Ann -\[WORKS_AT\]-> Acme/,
+    );
+    const markdown = await graph.retrieve("where does Ann work", { context_format: "markdown" });
+    expect(markdown.context.startsWith("- ` GRAPH [conflict] | Ann -[WORKS_AT]-> Globex `")).toBe(true);
+    const json = await graph.retrieve("where does Ann work", { context_format: "json" });
+    const records = JSON.parse(json.context) as { id: string; labels: string[] }[];
+    expect(records.slice(0, 2).map((r) => [r.id, r.labels])).toEqual([
+      [globex, ["conflict"]],
+      [acme, ["conflict"]],
+    ]);
+
+    const cut = await graph.retrieve(null, { entity_ids: ["company:acme"], depth: 1, budget_tokens: 60 });
+    expect(cut.subgraph.relations.map((r) => r.id)).toEqual([acme]);
+    expect(cut.context.split("\n")[0]).toBe("GRAPH [conflict] | Ann -[WORKS_AT]-> Acme");
+    expect(cut.conflicts).toEqual(expected);
+    const before = await graph.retrieve("where does Ann work", { as_of: "2021-01-01T00:00:00Z" });
+    expect([before.context.includes("[conflict]"), before.conflicts]).toEqual([false, []]);
+
+    await graph.relations.create("person:ann", "WORKS_AT", "company:initech", { contradiction: "supersede" });
+    const settled = await graph.retrieve("where does Ann work");
+    expect([settled.context.includes("[conflict]"), settled.conflicts]).toEqual([false, []]);
+  });
+
+  it("renders entity aliases and properties within the budget", async () => {
+    const graph = open();
+    await graph.insert.facts({
+      entities: [{ type: "Person", name: "Ann", aliases: ["Annie"], properties: { title: "CTO" } }],
+    });
+    const line = "Ann [Person] (aka Annie) {title=CTO}";
+    expect((await graph.retrieve("what is Ann's title")).context).toBe(`GRAPH | ${line}`);
+    const json = await graph.retrieve("what is Ann's title", { context_format: "json" });
+    const entity = { kind: "entity", id: "person:ann", text: line, labels: [], n: null };
+    expect(JSON.parse(json.context)).toEqual([{ ...entity, source_id: null, source_version: null, source_ids: [] }]);
+    const tight = await graph.retrieve("what is Ann's title", { budget_tokens: 5 });
+    expect(countTokens(tight.context)).toBeLessThanOrEqual(5);
+    expect(tight.context_records).toEqual([]);
+    const trimmed = await graph.retrieve("what is Ann's title", { budget_tokens: 16, context_format: "markdown" });
+    expect([trimmed.context, trimmed.context_records, trimmed.reason]).toEqual(["", [], "no_visible_context"]);
+  });
+
+  it("sets the reason from the records in every format", async () => {
+    const graph = open();
+    const formats: RetrieveOptions["context_format"][] = ["prompt", "compact", "markdown", "json", () => "custom"];
+    const reasons = (query: string, options: RetrieveOptions = {}) =>
+      Promise.all(formats.map(async (f) => (await graph.retrieve(query, { ...options, context_format: f })).reason));
+    expect(await reasons("who is ann")).toEqual(Array(5).fill("empty_graph"));
+    await graph.entities.create("Ann", "Person");
+    expect(await reasons("zzz")).toEqual(Array(5).fill("no_seeds_matched"));
+    expect((await reasons("who is ann", { budget_tokens: 1 })).slice(0, 4)).toEqual(
+      Array(4).fill("no_visible_context"),
+    );
+    expect(await reasons("who is ann")).toEqual(Array(5).fill(null));
+  });
+
+  it("keeps every built-in format within the budget", async () => {
+    const graph = open();
+    const people = Array.from({ length: 60 }, (_, i) => ({
+      type: "Person",
+      name: `Person ${i}`,
+      properties: { title: "engineer" },
+    }));
+    await graph.insert.facts({
+      entities: [{ type: "Company", name: "Acme" }, ...people],
+      relations: people.map((_, i) => ({
+        from_entity: `person:person-${i}`,
+        type: "WORKS_AT",
+        to_entity: "company:acme",
+      })),
+    });
+    for (const budget of [100, 500]) {
+      for (const format of ["prompt", "compact", "markdown", "json"] as const) {
+        const result = await graph.retrieve("who works at Acme", {
+          budget_tokens: budget,
+          numbered: true,
+          context_format: format,
+        });
+        expect(countTokens(result.context), `${format} ${budget}`).toBeLessThanOrEqual(budget);
+        expect(result.evidence?.map((e) => e.n)).toEqual(result.context_records.map((r) => r.n));
+        expect(result.context_records.length).toBeGreaterThan(0);
+      }
+      const structured = await graph.retrieve("who works at Acme", { budget_tokens: budget, context_format: "json" });
+      expect(JSON.parse(structured.context)).toEqual(structured.context_records);
+    }
+  });
+
+  it("keeps the best seed record under a tight budget", async () => {
+    const graph = open();
+    const text =
+      "NaviOS data is encrypted at rest with keys held in Orbitly's key vault. The security lead is Rashid Haddad, " +
+      "who joined from Lumen Optics. Rashid Haddad runs the annual SOC 2 audit with the firm Aldermere Audit.";
+    const others = [
+      ["Company", "Orbitly"],
+      ["Company", "Lumen Optics"],
+      ["Company", "Aldermere Audit"],
+      ["Certification", "SOC 2"],
+      ["Software", "NaviOS"],
+    ].map(([type, name]) => ({ type: type!, name: name! }));
+    const links = [
+      ["person:rashid-haddad", "WORKS_AT", "company:orbitly"],
+      ["person:rashid-haddad", "FORMERLY_AT", "company:lumen-optics"],
+      ["person:rashid-haddad", "RUNS_AUDIT", "certification:soc-2"],
+      ["company:aldermere-audit", "AUDITS", "company:orbitly"],
+      ["software:navios", "PROTECTED_BY", "certification:soc-2"],
+    ];
+    await graph.insert.text(text, {
+      source_id: "security",
+      facts: {
+        entities: [{ type: "Person", name: "Rashid Haddad", properties: { title: "Security Lead" } }, ...others],
+        relations: links.map(([from_entity, type, to_entity]) => ({ from_entity, type, to_entity })),
+      },
+    });
+    const lines = (await graph.retrieve("who is the security lead", { budget_tokens: 120 })).context.split("\n");
+    expect(lines[1]).toBe("GRAPH | Rashid Haddad [Person] {title=Security Lead}");
+  });
+
   it("renders the same records and trust labels in every format", async () => {
     const graph = open();
     const names = ["Ada", ...Array.from({ length: 49 }, (_, i) => `Leaf ${i}`)];
@@ -47,6 +203,9 @@ await forEachStore("context formats", (spec) => {
       text: "Hub -[HAS]-> Ada",
       labels: ["certified", "via_hub"],
       n: 3,
+      source_id: null,
+      source_version: null,
+      source_ids: [],
     });
     expect(
       (
@@ -59,6 +218,47 @@ await forEachStore("context formats", (spec) => {
     for (const format of ["xml", () => 42]) {
       await expect(retrieve({ context_format: format as never })).rejects.toMatchObject({ field: "context_format" });
     }
+  });
+
+  it("gives context records and evidence their sources", async () => {
+    const graph = open();
+    const ann = { type: "Person", name: "Ann Lee" };
+    const globex = { type: "Company", name: "Globex" };
+    const facts = {
+      entities: [ann, globex],
+      relations: [{ from_entity: "person:ann-lee", type: "WORKS_AT", to_entity: "company:globex" }],
+    };
+    await graph.insert.text("Ann Lee works at Globex.", { source_id: "notes/b.md", facts });
+    const inserted = await graph.insert.text("Ann Lee joined Globex in March.", { source_id: "notes/a.md", facts });
+    const rid = inserted.relations[0]!.id;
+    const before = new Date().toISOString();
+    await graph.insert.text("Ann Lee left.", {
+      source_id: "notes/b.md",
+      facts: { entities: [ann] },
+      replace_source: true,
+    });
+    const sources = (result: { context_records: ContextRecord[] }) =>
+      new Map(result.context_records.map((r) => [r.id, [r.source_id, r.source_version, r.source_ids]]));
+
+    const now = await graph.retrieve("Ann Lee Globex", { numbered: true });
+    const passages = now.context_records.filter((r) => r.kind === "passage");
+    expect(Object.fromEntries(passages.map((r) => [r.text, r.source_ids]))).toEqual({
+      "Ann Lee joined Globex in March.": ["notes/a.md"],
+      "Ann Lee left.": ["notes/b.md"],
+    });
+    for (const r of passages) {
+      expect([r.source_id, r.source_version]).toEqual([r.source_ids[0], r.id.slice(0, r.id.lastIndexOf(":chunk:"))]);
+    }
+    const found = sources(now);
+    expect(found.get(rid)).toEqual(["notes/a.md", null, ["notes/a.md"]]);
+    expect(found.get("person:ann-lee")).toEqual(["notes/a.md", null, ["notes/a.md", "notes/b.md"]]);
+    expect(found.get("company:globex")).toEqual(["notes/a.md", null, ["notes/a.md"]]);
+    expect(now.evidence).toEqual(now.context_records.map(({ labels: _, ...rest }) => rest));
+
+    const earlier = await graph.retrieve("Ann Lee Globex", { as_of: before });
+    expect(sources(earlier).get(rid)).toEqual(["notes/a.md", null, ["notes/a.md", "notes/b.md"]]);
+    const structured = await graph.retrieve("Ann Lee Globex", { context_format: "json" });
+    expect(JSON.parse(structured.context)).toEqual(structured.context_records);
   });
 });
 
@@ -79,4 +279,13 @@ it("selects the context format through the CLI and MCP", async () => {
   await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri: tempKuzu("sg-context-mcp-"), namespace: "context_mcp" });
   const found = await callTool("retrieve", { query: "unknown", context_format: "json" });
   expect(found).toMatchObject({ isError: false, result: { context: "[]" } });
+});
+
+it("lists the sources of numbered evidence through MCP", async () => {
+  await configure({ ...DEFAULT_SETTINGS, store: "kuzu", uri: tempKuzu("sg-sources-mcp-"), namespace: "sources_mcp" });
+  await callTool("insert_text", { text: "Ann Lee joined Globex in March.", source_id: "notes/a.md" });
+  const found = await callTool("retrieve", { query: "Ann Lee Globex", numbered: true });
+  const evidence = (found.result as { evidence: ContextEvidence[] }).evidence;
+  expect(new Set(evidence.map((e) => e.source_id))).toEqual(new Set(["notes/a.md"]));
+  expect(evidence[0]!.source_version).toBe(evidence[0]!.id.slice(0, evidence[0]!.id.lastIndexOf(":chunk:")));
 });

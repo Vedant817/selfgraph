@@ -1,7 +1,7 @@
 const MICROS = new WeakMap<Date, { time: number; micro: number }>();
 
 const ISO_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?)?)?(?:[ \t\n\r\f\v]*(Z|z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?))?$/;
+  /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[Tt ](\d{2})(?::(\d{2})(?::(\d{2})(?:[.,](\d{1,9}))?)?)?)?(?:[ \t\n\r\f\v]*(Z|z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?))?)?)?$/;
 
 function pad(n: number, width = 2): string {
   return String(n).padStart(width, "0");
@@ -27,6 +27,19 @@ function microOf(d: Date): number {
  */
 export function epochMicros(d: Date): number {
   return d.getTime() * 1000 + (microOf(d) % 1000);
+}
+
+/**
+ * Extend a time with no sub-millisecond digits to the last microsecond of its millisecond, so a Date and its ISO text read alike.
+ *
+ * @param d (Date | null): the time, or null.
+ * @return (Date | null): the time at the end of its millisecond, the time itself when it has finer digits, or null.
+ */
+export function endOfMilli(d: Date | null): Date | null {
+  if (d === null || microOf(d) % 1000 !== 0) return d;
+  const out = new Date(d.getTime());
+  MICROS.set(out, { time: out.getTime(), micro: microOf(d) + 999 });
+  return out;
 }
 
 function assertValid(d: Date): void {
@@ -83,9 +96,10 @@ export function jsonIso(d: Date): string {
 /**
  * Parse the ISO 8601 forms SelfGraph reads and writes; offset-less text is UTC.
  *
- * The text is YYYY-MM-DD, then optionally T, t, or a space and HH, HH:MM, or HH:MM:SS with a 1 to 9 digit fraction
- * after '.' or ',', truncated to microseconds. Then optional ASCII whitespace and Z, z, or an offset of +HH, +HHMM,
- * +HH:MM, +HHMMSS, or +HH:MM:SS below 24 hours. Python's parse_time accepts the same grammar.
+ * The text is YYYY or YYYY-MM, read as the start of that year or month, or YYYY-MM-DD, then optionally T, t, or a
+ * space and HH, HH:MM, or HH:MM:SS with a 1 to 9 digit fraction after '.' or ',', truncated to microseconds. Then
+ * optional ASCII whitespace and Z, z, or an offset of +HH, +HHMM, +HH:MM, +HHMMSS, or +HH:MM:SS below 24 hours.
+ * Python's parse_time accepts the same grammar.
  *
  * @param text (string): the ISO text.
  * @return (Date): the date, keeping microseconds beyond milliseconds for exact re-encoding.
@@ -95,8 +109,8 @@ export function parseIso(text: string): Date {
   if (!m) throw new RangeError(`Invalid ISO 8601 string: ${JSON.stringify(text)}`);
   const [, ys, mos, ds, hs, mis, ss, frac, tz] = m;
   const year = Number(ys);
-  const month = Number(mos);
-  const day = Number(ds);
+  const month = mos ? Number(mos) : 1;
+  const day = ds ? Number(ds) : 1;
   const hour = hs ? Number(hs) : 0;
   const minute = mis ? Number(mis) : 0;
   const second = ss ? Number(ss) : 0;
@@ -132,6 +146,45 @@ export function fromIso(value: unknown): Date | null {
   if (value instanceof Date) return value;
   if (typeof value === "string") return parseIso(value);
   throw new TypeError(`fromIso: argument must be a string, not ${typeof value}`);
+}
+
+let lastNow = 0;
+const CLOCK_SLACK_MICROS = 1_000_000;
+
+/**
+ * The microsecond the next now() will take at least, without taking it.
+ *
+ * @return (number): microseconds since the epoch.
+ */
+function nextMicros(): number {
+  const wall = Date.now() * 1000;
+  const fine = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+  const last = wall + CLOCK_SLACK_MICROS < lastNow ? 0 : lastNow;
+  return Math.max(Math.min(Math.max(fine, wall + 1), wall + 999), last + 1);
+}
+
+/**
+ * The current UTC time in microseconds, inside the wall clock's millisecond but past its start, and past the last one taken unless the clock went back more than a second.
+ *
+ * @return (Date): the time, keeping its microseconds for exact re-encoding.
+ */
+export function now(): Date {
+  lastNow = nextMicros();
+  const out = new Date(Math.floor(lastNow / 1000));
+  MICROS.set(out, { time: out.getTime(), micro: out.getUTCMilliseconds() * 1000 + (lastNow % 1000) });
+  return out;
+}
+
+/**
+ * The earliest time the next now() can return, without moving the clock, so a write can mark its start.
+ *
+ * @return (Date): the time, keeping its microseconds.
+ */
+export function upcoming(): Date {
+  const micros = nextMicros();
+  const out = new Date(Math.floor(micros / 1000));
+  MICROS.set(out, { time: out.getTime(), micro: out.getUTCMilliseconds() * 1000 + (micros % 1000) });
+  return out;
 }
 
 /**

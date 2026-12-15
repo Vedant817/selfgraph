@@ -1,11 +1,14 @@
 import { writeFileSync } from "node:fs";
 import CASE_IGNORABLE from "@unicode/unicode-15.0.0/Binary_Property/Case_Ignorable/ranges.mjs";
 import CASED from "@unicode/unicode-15.0.0/Binary_Property/Cased/ranges.mjs";
+import IGNORABLE from "@unicode/unicode-15.0.0/Binary_Property/Default_Ignorable_Code_Point/ranges.mjs";
+import PICTOGRAPHIC from "@unicode/unicode-15.0.0/Binary_Property/Extended_Pictographic/ranges.mjs";
 import FOLD_COMMON from "@unicode/unicode-15.0.0/Case_Folding/C/code-points.mjs";
 import FOLD_FULL from "@unicode/unicode-15.0.0/Case_Folding/F/code-points.mjs";
 import DECIMAL from "@unicode/unicode-15.0.0/General_Category/Decimal_Number/ranges.mjs";
 import LETTER from "@unicode/unicode-15.0.0/General_Category/Letter/ranges.mjs";
 import NUMBER from "@unicode/unicode-15.0.0/General_Category/Number/ranges.mjs";
+import SYMBOL from "@unicode/unicode-15.0.0/General_Category/Symbol/ranges.mjs";
 import SIMPLE_LOWER from "@unicode/unicode-15.0.0/Simple_Case_Mapping/Lowercase/code-points.mjs";
 import SIMPLE_UPPER from "@unicode/unicode-15.0.0/Simple_Case_Mapping/Uppercase/code-points.mjs";
 import SPECIAL_LOWER from "@unicode/unicode-15.0.0/Special_Casing/Lowercase/code-points.mjs";
@@ -98,8 +101,11 @@ const tables = [
   ["LETTER_RANGES", rangeTokens(LETTER)],
   ["NUMBER_RANGES", rangeTokens(NUMBER)],
   ["DECIMAL_RANGES", rangeTokens(DECIMAL)],
+  ["SYMBOL_RANGES", rangeTokens(SYMBOL)],
   ["CASED_RANGES", rangeTokens(CASED)],
   ["CASE_IGNORABLE_RANGES", rangeTokens(CASE_IGNORABLE)],
+  ["IGNORABLE_RANGES", rangeTokens(IGNORABLE)],
+  ["PICTOGRAPHIC_RANGES", rangeTokens(PICTOGRAPHIC)],
   ["LOWER_TABLE", mappingTokens(overlay(SIMPLE_LOWER, SPECIAL_LOWER))],
   ["UPPER_TABLE", mappingTokens(overlay(SIMPLE_UPPER, SPECIAL_UPPER))],
   ["FOLD_TABLE", mappingTokens(overlay(FOLD_COMMON, FOLD_FULL))],

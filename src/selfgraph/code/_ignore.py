@@ -1,97 +1,124 @@
 from __future__ import annotations
 
-import re
-import warnings
 from dataclasses import dataclass
 
-__all__ = ["Rule", "parse_rules", "ignored"]
+from .._glob import ANY, DIRS, NAME_STAR, PATH_STAR, Glob, Token, char_class, literal
 
-_SPECIAL = frozenset("\\^$.|?*+()[]{}/")
-_CLASS_SPECIAL = frozenset("\\^[]-")
+__all__ = ["Rule", "parse_rules", "ignored"]
 
 
 @dataclass(frozen=True)
 class Rule:
     base: str
-    pattern: re.Pattern[str]
+    pattern: Glob
     negate: bool
     dir_only: bool
 
 
-def _escape(ch: str, special: frozenset[str] = _SPECIAL) -> str:
-    """Escape a character that means something in a regex.
+_CLASSES: dict[str, tuple[tuple[str, str], ...]] = {
+    "alnum": (("0", "9"), ("A", "Z"), ("a", "z")),
+    "alpha": (("A", "Z"), ("a", "z")),
+    "blank": ((" ", " "), ("\t", "\t")),
+    "cntrl": (("\x00", "\x1f"), ("\x7f", "\x7f")),
+    "digit": (("0", "9"),),
+    "graph": (("!", "~"),),
+    "lower": (("a", "z"),),
+    "print": ((" ", "~"),),
+    "punct": (("!", "/"), (":", "@"), ("[", "`"), ("{", "~")),
+    "space": ((" ", " "), ("\t", "\n"), ("\r", "\r")),
+    "upper": (("A", "Z"),),
+    "xdigit": (("0", "9"), ("A", "F"), ("a", "f")),
+}
 
-    @param ch (str): the character.
-    @param special (frozenset[str]): the characters to escape.
-    @return (str): the character, escaped when special.
+
+def _named(body: str, i: int) -> tuple[str, int] | None:
+    """Read a POSIX class such as [:digit:] inside a bracket expression.
+
+    @param body (str): the pattern.
+    @param i (int): the index of a character inside the bracket.
+    @return (tuple[str, int] | None): the class name and the index past its "]", or None when no class starts there.
     """
-    return "\\" + ch if ch in special else ch
+    if not body.startswith("[:", i):
+        return None
+    end = body.find("]", i + 2)
+    return (body[i + 2 : end - 1], end + 1) if end > i + 2 and body[end - 1] == ":" else None
 
 
-def _class(body: str, i: int) -> tuple[str, int] | None:
-    """Translate a bracket expression starting after its "[" into a regex class.
+def _class(body: str, i: int) -> tuple[Token, int] | None:
+    """Translate a bracket expression after its "[" into a one-character token, as git reads it.
 
     @param body (str): the pattern.
     @param i (int): the index just past "[".
-    @return (tuple[str, int] | None): the class and the index past "]", or None when the bracket never closes.
+    @return (tuple[Token, int] | None): the token and the index past "]", or None when it never closes; raises
+        ValueError for a backward range or an unknown class.
     """
-    out = "["
-    if i < len(body) and body[i] in "!^":
-        out += "^"
+    negate = i < len(body) and body[i] in "!^"
+    if negate:
         i += 1
-    first = True
+    ranges: list[tuple[str, str]] = []
+    low: str | None = None
+    bad = ""
+    start = i
     while i < len(body):
         ch = body[i]
-        if ch == "]" and not first:
-            return "(?!/)" + out + "]", i + 1
-        if ch == "\\" and i + 1 < len(body):
-            out += _escape(body[i + 1], _CLASS_SPECIAL)
-            i += 2
-        elif ch == "-" and not first and i + 1 < len(body) and body[i + 1] != "]":
-            out += "-"
+        if ch == "]" and i > start:
+            if bad:
+                raise ValueError(bad)
+            return char_class(tuple(ranges), negate), i + 1
+        if named := _named(body, i):
+            name, i = named
+            ranges += _CLASSES.get(name, ())
+            bad = bad or ("" if name in _CLASSES else f"unknown character class {name}")
+            low = None
+            continue
+        ranged = ch == "-" and low is not None and i + 1 < len(body) and body[i + 1] != "]"
+        i += ranged
+        if body[i] == "\\" and i + 1 < len(body):
             i += 1
-        else:
-            out += _escape(ch, _CLASS_SPECIAL)
-            i += 1
-        first = False
+        high = body[i]
+        first = low if ranged and low is not None else high
+        bad = bad or (f"bad character range {first}-{high}" if high < first else "")
+        ranges.append((first, high))
+        low = None if ranged else high
+        i += 1
     return None
 
 
-def _translate(body: str) -> str:
-    """Translate the body of an ignore pattern into a regex over a slash-separated path.
+def _translate(body: str) -> list[Token]:
+    """Translate the body of an ignore pattern into matcher tokens over a slash-separated path.
 
     @param body (str): the pattern without its negation, leading slash, or trailing slash.
-    @return (str): the regex source, without anchors.
+    @return (list[Token]): the tokens, matched against the whole path.
     """
-    out = ""
+    out: list[Token] = []
     i = 0
     while i < len(body):
         if body.startswith("**/", i) and (i == 0 or body[i - 1] == "/"):
-            out += "(?:.*/)?"
+            out += DIRS
             i += 3
         elif body.startswith("**", i) and i + 2 == len(body) and (i == 0 or body[i - 1] == "/"):
-            out += ".*"
+            out.append(PATH_STAR)
             i += 2
         elif body[i] == "*":
             while i < len(body) and body[i] == "*":
                 i += 1
-            out += "[^/]*"
+            out.append(NAME_STAR)
         elif body[i] == "?":
-            out += "[^/]"
+            out.append(ANY)
             i += 1
         elif body[i] == "[":
             found = _class(body, i + 1)
             if found is None:
-                out += "\\["
+                out.append(literal("["))
                 i += 1
             else:
-                out += found[0]
+                out.append(found[0])
                 i = found[1]
         elif body[i] == "\\" and i + 1 < len(body):
-            out += _escape(body[i + 1])
+            out.append(literal(body[i + 1]))
             i += 2
         else:
-            out += _escape(body[i])
+            out.append(literal(body[i]))
             i += 1
     return out
 
@@ -104,7 +131,7 @@ def parse_rules(text: str, base: str) -> list[Rule]:
     @return (list[Rule]): the rules in file order.
     """
     rules: list[Rule] = []
-    for raw in text.split("\n"):
+    for raw in text.removeprefix("\ufeff").split("\n"):
         line = raw.rstrip("\r")
         while line.endswith(" ") and not line.endswith("\\ "):
             line = line[:-1]
@@ -121,12 +148,10 @@ def parse_rules(text: str, base: str) -> list[Rule]:
         line = line.lstrip("/")
         if not line:
             continue
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)
-            try:
-                pattern = re.compile(("^" if anchored else "^(?:.*/)?") + _translate(line) + "$", re.DOTALL)
-            except re.error:
-                continue
+        try:
+            pattern = Glob([*(() if anchored else DIRS), *_translate(line)])
+        except ValueError:
+            continue
         rules.append(Rule(base=base, pattern=pattern, negate=negate, dir_only=dir_only))
     return rules
 

@@ -1,8 +1,9 @@
 import json
 from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime
+from datetime import date, datetime, timezone
+from functools import cache
 from types import UnionType
-from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, get_args, get_origin
+from typing import Annotated, Any, ClassVar, Generic, Literal, TypedDict, TypeVar, Union, cast, get_args, get_origin
 
 from pydantic import (
     BaseModel,
@@ -10,6 +11,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SecretStr,
     SerializerFunctionWrapHandler,
     StrictFloat,
     field_validator,
@@ -20,14 +22,16 @@ from pydantic import ValidationError as PydanticValidationError
 
 from .errors import ValidationError
 from .ids import (
-    _has_surrogate,
+    MAX_SAFE_INTEGER,
     _is_blank,
     _reject_proto_keys,
     _require_clean_json,
     _require_json_depth,
     _require_no_control,
     _require_unit,
+    _unstorable,
     canonical_entity_id,
+    entity_id,
     normalize_rel_type,
     type_name,
 )
@@ -37,7 +41,10 @@ __all__ = [
     "Evidence",
     "Entity",
     "Certification",
+    "Correction",
     "Relation",
+    "CorrectedRelation",
+    "CorrectedPreference",
     "GraphDiff",
     "Preference",
     "DecisionStep",
@@ -46,11 +53,13 @@ __all__ = [
     "InsertWarning",
     "Page",
     "DeleteResult",
+    "DropNamespaceResult",
     "DecayResult",
     "PruneResult",
     "DedupeGroup",
     "DedupeResult",
     "RenameTypeResult",
+    "RetypeResult",
     "MigrateAttributesResult",
     "DuplicateEntityGroup",
     "CypherResult",
@@ -73,6 +82,7 @@ __all__ = [
     "ContextEvidence",
     "ContextLabel",
     "ContextRecord",
+    "RelationConflict",
     "CitationReport",
     "UnsupportedSentence",
     "SearchPassage",
@@ -82,10 +92,12 @@ __all__ = [
     "NeighborsResult",
     "ImpactedEntity",
     "ImpactResult",
+    "ChangeImpactResult",
     "PathStep",
     "PathResult",
     "Stance",
     "Status",
+    "Outcome",
     "MergeRewrite",
     "MergeRecord",
     "UnmergeResult",
@@ -95,10 +107,14 @@ __all__ = [
     "SyncStatus",
     "CodeLimits",
     "CodeFile",
+    "CodeTotals",
     "CodeSkip",
     "CodeNotice",
     "CodeIndexResult",
     "SourceVersion",
+    "SourceInfo",
+    "SourceRetireResult",
+    "Tombstone",
     "TermCoverage",
     "AnswerabilityReport",
     "LintIssue",
@@ -244,6 +260,20 @@ def _nested_input(annotation: Any) -> "tuple[type[InputModel] | None, bool]":
     return None, False
 
 
+@cache
+def _input_fields(model: "type[InputModel]") -> "tuple[dict[str, Any], tuple[tuple[str, type[InputModel], bool], ...]]":
+    """Build an input model's accepted keys and its nested input fields once per model class.
+
+    @param model (type[InputModel]): the input model.
+    @return (tuple[dict[str, Any], tuple[tuple[str, type[InputModel], bool], ...]]): each accepted key, alias or
+        name, to its field, in declared order, and the (key, nested model, is list) of each field holding a model.
+    """
+    fields: dict[str, Any] = {field.alias or name: field for name, field in model.model_fields.items()}
+    fields.update(model.model_fields)
+    nested = ((key, *_nested_input(field.annotation)) for key, field in fields.items())
+    return fields, tuple((key, sub, many) for key, sub, many in nested if sub is not None)
+
+
 def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = "") -> ValidationError | None:
     """Walk raw input against an input model and report the first unknown key, depth first in declared order.
 
@@ -255,8 +285,7 @@ def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = 
     """
     if not isinstance(value, Mapping):
         return None
-    fields = {field.alias or name: field for name, field in model.model_fields.items()}
-    fields.update(model.model_fields)
+    fields, nested_fields = _input_fields(model)
     unknown = sorted(str(k) for k in value if k not in fields)
     if unknown:
         where = f"{label}.{path}" if path else label
@@ -265,9 +294,8 @@ def _unknown_key(model: "type[InputModel]", value: Any, label: str, path: str = 
             code="unknown_key",
             field=f"{path}.{unknown[0]}" if path else unknown[0],
         )
-    for key, field in fields.items():
-        nested, many = _nested_input(field.annotation)
-        if nested is None or key not in value:
+    for key, nested, many in nested_fields:
+        if key not in value:
             continue
         items = value[key] if many else [value[key]]
         if many and not isinstance(items, list | tuple):
@@ -428,141 +456,228 @@ T = TypeVar("T")
 
 Stance = Literal["preference", "disinterest"]
 Status = Literal["active", "completed", "reversed"]
+Outcome = Literal["created", "updated", "unchanged"]
 
 
 class Evidence(BaseModel):
-    source_id: str
-    source_version: str
-    chunk_id: str | None = None
-    quote: str | None = None
-    start_offset: int | None = None
-    end_offset: int | None = None
-    confidence: float | None = None
+    source_id: str = Field(description="The source the fact was read from.")
+    source_version: str = Field(description="The source version the fact was read from.")
+    chunk_id: str | None = Field(default=None, description="The chunk of that source version, when it was split.")
+    quote: str | None = Field(default=None, description="The text that states the fact.")
+    start_offset: int | None = Field(
+        default=None, description="Where the quote starts, in characters into the source text."
+    )
+    end_offset: int | None = Field(
+        default=None, description="Where the quote ends, in characters into the source text."
+    )
+    confidence: float | None = Field(default=None, description="How sure the extractor was, from 0 to 1.")
 
 
 class InsertWarning(BaseModel):
-    code: str
-    message: str
-    source_id: str | None = None
-    chunk_id: str | None = None
-    merge_id: str | None = None
+    code: str = Field(description="The warning code; docs/errors.md has a section for each.")
+    message: str = Field(description="What happened, naming the ids involved.")
+    source_id: str | None = Field(default=None, description="The source the warning is about, if any.")
+    chunk_id: str | None = Field(default=None, description="The chunk the warning is about, if any.")
+    merge_id: str | None = Field(default=None, description="The merge record to pass to unmerge, for entity_merged.")
 
 
 class Entity(BaseModel):
-    warnings: list[InsertWarning] = Field(default_factory=list)
-    id: str
-    type: str
-    name: str
-    aliases: list[str] = Field(default_factory=list)
-    external_ids: dict[str, str] = Field(default_factory=dict)
-    properties: dict[str, JsonValue] = Field(default_factory=dict)
-    source_count: int = 0
-    created_at: datetime
-    updated_at: datetime
-    relevance: float | None = None
-    relevance_at: datetime | None = None
-    placeholder: bool = False
+    warnings: list[InsertWarning] = Field(
+        default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
+    )
+    id: str = Field(description="The deterministic id, type:name in slug form.")
+    type: str = Field(description="The entity type, the schema's name when one matches.")
+    name: str = Field(description="The display name.")
+    aliases: list[str] = Field(default_factory=list, description="Other names the entity is known by.")
+    external_ids: dict[str, str] = Field(default_factory=dict, description="Ids in other systems, by system name.")
+    properties: dict[str, JsonValue] = Field(default_factory=dict, description="Stored properties, as JSON values.")
+    source_count: int = Field(default=0, description="How many distinct sources mention the entity.")
+    created_at: datetime = Field(description="When the entity was first stored.")
+    updated_at: datetime = Field(description="When the entity was last written.")
+    relevance: float | None = Field(
+        default=None, description="The last stored relevance score; null until maintenance decay runs."
+    )
+    relevance_at: datetime | None = Field(default=None, description="When relevance was stored.")
+    placeholder: bool = Field(default=False, description="True when stored only because a fact referenced it.")
 
 
 class Certification(BaseModel):
-    by: str
-    at: datetime
-    until: datetime | None = None
+    by: str = Field(description="Who certified the relation.")
+    at: datetime = Field(description="When the certification took effect.")
+    until: datetime | None = Field(default=None, description="When the certification ended; null while it is in force.")
+
+
+class Correction(BaseModel):
+    event_time: datetime | None = Field(default=None, description="The event time the version had before.")
+    at: datetime = Field(description="When the correction was written.")
 
 
 class Relation(BaseModel):
-    warnings: list[InsertWarning] = Field(default_factory=list)
-    id: str
-    revision: int
-    from_entity: str
-    type: str
-    to_entity: str
-    properties: dict[str, JsonValue] = Field(default_factory=dict)
-    event_time: datetime | None = None
-    created_at: datetime
-    is_current: bool
-    source_count: int = 0
-    invalidated_at: datetime | None = None
-    invalidated_by: str | None = None
-    invalidated_known_at: datetime | None = None
-    relevance: float | None = None
-    relevance_at: datetime | None = None
-    certified_at: datetime | None = None
-    certified_by: str | None = None
-    certifications: list[Certification] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(
+        default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
+    )
+    id: str = Field(description="The deterministic id, the same for every version.")
+    revision: int = Field(description="The version number, from 1.")
+    from_entity: str = Field(description="The id of the entity the relation starts at.")
+    type: str = Field(description="The relation type in UPPER_SNAKE form.")
+    to_entity: str = Field(description="The id of the entity the relation ends at.")
+    properties: dict[str, JsonValue] = Field(default_factory=dict, description="Stored properties, as JSON values.")
+    event_time: datetime | None = Field(default=None, description="When the fact became true in the world, if known.")
+    created_at: datetime = Field(description="When this version was stored.")
+    is_current: bool = Field(description="True for the version in force now.")
+    source_count: int = Field(default=0, description="How many distinct sources state the relation.")
+    invalidated_at: datetime | None = Field(
+        default=None, description="When this version stopped being true; null while current."
+    )
+    invalidated_by: str | None = Field(default=None, description="The version id that replaced this one.")
+    invalidated_known_at: datetime | None = Field(default=None, description="When the retirement was written.")
+    relevance: float | None = Field(
+        default=None, description="The last stored relevance score; null until maintenance decay runs."
+    )
+    relevance_at: datetime | None = Field(default=None, description="When relevance was stored.")
+    certified_at: datetime | None = Field(default=None, description="When the version was last certified as verified.")
+    certified_by: str | None = Field(default=None, description="Who last certified the version.")
+    certifications: list[Certification] = Field(
+        default_factory=list, description="Every certification of this version, oldest first."
+    )
+    corrections: list[Correction] = Field(
+        default_factory=list, description="Earlier event times this version had, oldest first."
+    )
+
+
+class CorrectedRelation(BaseModel):
+    relation: Relation = Field(description="The corrected version.")
+    changed: list[str] = Field(
+        default_factory=list, description="The ids of relations whose validity the correction changed."
+    )
 
 
 class Preference(BaseModel):
-    warnings: list[InsertWarning] = Field(default_factory=list)
-    id: str
-    revision: int
-    profile_id: str
-    subject_entity: str
-    stance: Stance
-    key: str
-    value_entity: str
-    about_entity: str | None = None
-    strength: float | None = None
-    properties: dict[str, JsonValue] = Field(default_factory=dict)
-    event_time: datetime | None = None
-    created_at: datetime
-    is_current: bool
+    warnings: list[InsertWarning] = Field(
+        default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
+    )
+    id: str = Field(description="The deterministic id, the same for every version.")
+    revision: int = Field(description="The version number, from 1.")
+    profile_id: str = Field(description="The id of the subject's preference profile.")
+    subject_entity: str = Field(description="The id of the entity that holds the preference.")
+    stance: Stance = Field(description="preference or disinterest.")
+    key: str = Field(description="What the preference is about, such as database.")
+    value_entity: str = Field(description="The id of the entity preferred or not.")
+    about_entity: str | None = Field(
+        default=None, description="The id of an entity that scopes the preference, if any."
+    )
+    strength: float | None = Field(default=None, description="How strong the preference is, from 0 to 1.")
+    properties: dict[str, JsonValue] = Field(default_factory=dict, description="Stored properties, as JSON values.")
+    event_time: datetime | None = Field(
+        default=None, description="When the preference became true in the world, if known."
+    )
+    created_at: datetime = Field(description="When this version was stored.")
+    is_current: bool = Field(description="True for the version in force now.")
+    invalidated_at: datetime | None = Field(
+        default=None, description="When this version stopped being true; null while current."
+    )
+    invalidated_by: str | None = Field(default=None, description="The version id that replaced this one.")
+    invalidated_known_at: datetime | None = Field(default=None, description="When the retirement was written.")
+    corrections: list[Correction] = Field(
+        default_factory=list, description="Earlier event times this version had, oldest first."
+    )
+
+
+class CorrectedPreference(BaseModel):
+    preference: Preference = Field(description="The corrected version.")
+    changed: list[str] = Field(
+        default_factory=list, description="The ids of preferences whose validity the correction changed."
+    )
 
 
 class DecisionStep(BaseModel):
-    order: int
-    relation_id: str
-    from_entity: str
-    to_entity: str
+    order: int = Field(description="The step's position in the trace, from 0.")
+    relation_id: str = Field(description="The id of the relation the step follows.")
+    from_entity: str = Field(description="The id of the relation's start entity.")
+    to_entity: str = Field(description="The id of the relation's end entity.")
 
 
 class DecisionTrace(BaseModel):
-    warnings: list[InsertWarning] = Field(default_factory=list)
-    id: str
-    actor_entity: str | None = None
-    title: str
-    summary: str | None = None
-    rationale: str | None = None
-    status: Status
-    outcome_entity: str | None = None
-    alternative_entities: list[str] = Field(default_factory=list)
-    steps: list[DecisionStep] = Field(default_factory=list)
-    event_time: datetime | None = None
-    created_at: datetime
-    updated_at: datetime
+    warnings: list[InsertWarning] = Field(
+        default_factory=list, description="Warnings this write call raised; empty when the record is read back."
+    )
+    outcome: Outcome | None = Field(
+        default=None, description="What this write did to the record; null when the record is read back."
+    )
+    id: str = Field(description="The deterministic id, from the actor and title.")
+    actor_entity: str | None = Field(default=None, description="The id of the entity that made the decision.")
+    title: str = Field(description="A short name for the decision.")
+    summary: str | None = Field(default=None, description="What was decided.")
+    rationale: str | None = Field(default=None, description="Why it was decided.")
+    status: Status = Field(description="active, completed, or reversed.")
+    outcome_entity: str | None = Field(default=None, description="The id of the entity the decision chose.")
+    alternative_entities: list[str] = Field(
+        default_factory=list, description="The ids of the entities it considered and passed over."
+    )
+    steps: list[DecisionStep] = Field(
+        default_factory=list, description="The relations the reasoning followed, in order."
+    )
+    event_time: datetime | None = Field(default=None, description="When the decision was made, if known.")
+    created_at: datetime = Field(description="When the decision was first stored.")
+    updated_at: datetime = Field(description="When the decision was last written.")
 
 
 class MergeRewrite(BaseModel):
-    kind: Literal["relation", "preference", "decision"]
-    id: str
-    original: dict[str, JsonValue] = Field(default_factory=dict)
-    rewritten: dict[str, JsonValue] = Field(default_factory=dict)
-    existed: bool = False
-    dropped: bool = False
-    evidence: list[Evidence] = Field(default_factory=list)
+    kind: Literal["relation", "preference", "decision"] = Field(description="relation, preference, or decision.")
+    id: str = Field(description="The id of the record after the rewrite.")
+    original: dict[str, JsonValue] = Field(default_factory=dict, description="The record before the merge.")
+    rewritten: dict[str, JsonValue] = Field(default_factory=dict, description="The record as the merge wrote it.")
+    existed: bool = Field(default=False, description="True when the rewritten id was already stored before the merge.")
+    dropped: bool = Field(default=False, description="True when the relation became a self-loop and was dropped.")
+    evidence: list[Evidence] = Field(
+        default_factory=list, description="The evidence of a dropped relation, kept so unmerge restores it."
+    )
+    evidence_via: list[list[str]] = Field(
+        default_factory=list,
+        description="For each evidence row, the merges that carried it; empty when all were direct.",
+    )
 
 
 class MergeRecord(BaseModel):
-    id: str
-    survivor_id: str
-    absorbed_id: str
-    absorbed: dict[str, JsonValue] = Field(default_factory=dict)
-    reason: str
-    confidence: float
-    source_id: str | None = None
-    source_ids: list[str] = Field(default_factory=list)
-    added_aliases: list[str] = Field(default_factory=list)
-    added_external_ids: list[str] = Field(default_factory=list)
-    added_properties: list[str] = Field(default_factory=list)
-    rewrites: list[MergeRewrite] = Field(default_factory=list)
-    created_at: datetime
-    reverted_at: datetime | None = None
+    id: str = Field(description="The merge id to pass to unmerge.")
+    survivor_id: str = Field(description="The id of the entity that was kept.")
+    absorbed_id: str = Field(description="The id of the entity merged into it.")
+    absorbed: dict[str, JsonValue] = Field(
+        default_factory=dict, description="The absorbed entity's input, restored by unmerge."
+    )
+    reason: str = Field(description="Why the entities matched, such as alias.")
+    confidence: float = Field(description="How sure the resolver was, from 0 to 1.")
+    source_id: str | None = Field(default=None, description="The first source that caused the merge.")
+    source_ids: list[str] = Field(default_factory=list, description="Every source that caused the merge.")
+    added_aliases: list[str] = Field(default_factory=list, description="The aliases the merge added to the survivor.")
+    added_external_ids: list[str] = Field(
+        default_factory=list, description="The external id keys the merge added to the survivor."
+    )
+    added_properties: list[str] = Field(
+        default_factory=list, description="The property keys the merge added to the survivor."
+    )
+    rewrites: list[MergeRewrite] = Field(
+        default_factory=list, description="Each relation, preference, and decision the merge moved."
+    )
+    created_at: datetime = Field(description="When the merge was stored.")
+    reverted_at: datetime | None = Field(default=None, description="When the merge was undone; null while it is live.")
 
 
 class SourceDiff(BaseModel):
-    kept: list[str] = Field(default_factory=list)
-    added: list[str] = Field(default_factory=list)
-    retired: list[str] = Field(default_factory=list)
+    kept: list[str] = Field(default_factory=list, description="Relation ids both the old and new source text state.")
+    added: list[str] = Field(default_factory=list, description="Relation ids only the new source text states.")
+    retired: list[str] = Field(
+        default_factory=list, description="Relation ids only older versions stated, now retired."
+    )
 
 
 class SourceVersion(BaseModel):
@@ -574,6 +689,29 @@ class SourceVersion(BaseModel):
     created_at: datetime
 
 
+class SourceInfo(BaseModel):
+    id: str
+    source_id: str
+    source_version: str | None = None
+    versions: list[SourceVersion] = Field(default_factory=list)
+    created_at: datetime | None = None
+    retired_at: datetime | None = None
+    entities: int = 0
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
+
+
+class Tombstone(BaseModel):
+    id: str
+    kind: Literal["entity", "relation"]
+    type: str
+    cause: Literal["delete", "prune", "dedupe"]
+    deleted_at: datetime
+    from_entity: str | None = None
+    to_entity: str | None = None
+
+
 TimelineChange = Literal[
     "entity_created",
     "relation_added",
@@ -583,11 +721,14 @@ TimelineChange = Literal[
     "relation_uncertified",
     "preference_added",
     "preference_revised",
+    "preference_retired",
     "decision_created",
     "decision_updated",
     "entity_merged",
     "entity_unmerged",
     "source_version_added",
+    "entity_deleted",
+    "relation_deleted",
 ]
 TIMELINE_CHANGES: tuple[str, ...] = get_args(TimelineChange)
 
@@ -595,7 +736,7 @@ TIMELINE_CHANGES: tuple[str, ...] = get_args(TimelineChange)
 class TimelineEvent(BaseModel):
     at: datetime
     change: TimelineChange
-    record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion
+    record: Entity | Relation | Preference | DecisionTrace | MergeRecord | SourceVersion | Tombstone
 
 
 class GraphDiff(BaseModel):
@@ -609,12 +750,17 @@ class GraphDiff(BaseModel):
     relations_uncertified: list[Relation] = Field(default_factory=list)
     preferences_added: list[Preference] = Field(default_factory=list)
     preferences_revised: list[Preference] = Field(default_factory=list)
+    preferences_retired: list[Preference] = Field(default_factory=list)
     decisions_created: list[DecisionTrace] = Field(default_factory=list)
     decisions_updated: list[DecisionTrace] = Field(default_factory=list)
     entities_merged: list[MergeRecord] = Field(default_factory=list)
     entities_unmerged: list[MergeRecord] = Field(default_factory=list)
     source_versions_added: list[SourceVersion] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=lambda: ["Deletes and entity edits are not visible."])
+    entities_deleted: list[Tombstone] = Field(default_factory=list)
+    relations_deleted: list[Tombstone] = Field(default_factory=list)
+    limitations: list[str] = Field(
+        default_factory=lambda: ["Entity edits are not visible.", "Event time corrections are not visible."]
+    )
     next_cursor: str | None = None
 
     def timeline(self) -> list[TimelineEvent]:
@@ -627,21 +773,45 @@ class GraphDiff(BaseModel):
         return timeline(self)
 
 
+def no_outcomes() -> dict[str, dict[str, int]]:
+    """Count no record of any kind as created, updated, or unchanged.
+
+    @return (dict[str, dict[str, int]]): zero of each outcome for entities, relations, preferences, and decisions.
+    """
+    return {
+        kind: {"created": 0, "updated": 0, "unchanged": 0}
+        for kind in ("entities", "relations", "preferences", "decisions")
+    }
+
+
 class InsertResult(BaseModel):
-    source_id: str | None = None
-    source_version: str | None = None
-    created_at: datetime
-    entities: list[Entity] = Field(default_factory=list)
-    relations: list[Relation] = Field(default_factory=list)
-    preferences: list[Preference] = Field(default_factory=list)
-    decisions: list[DecisionTrace] = Field(default_factory=list)
-    warnings: list[InsertWarning] = Field(default_factory=list)
-    merges: list[MergeRecord] = Field(default_factory=list)
-    tiers: dict[str, str] = Field(default_factory=dict)
-    source_diff: SourceDiff | None = None
+    source_id: str | None = Field(default=None, description="The source the facts were read from, if any.")
+    source_version: str | None = Field(default=None, description="The version of the source text this insert stored.")
+    created_at: datetime = Field(description="When the insert ran.")
+    entities: list[Entity] = Field(default_factory=list, description="The entities written.")
+    relations: list[Relation] = Field(default_factory=list, description="The relation versions written.")
+    preferences: list[Preference] = Field(default_factory=list, description="The preference versions written.")
+    decisions: list[DecisionTrace] = Field(default_factory=list, description="The decision traces written.")
+    warnings: list[InsertWarning] = Field(
+        default_factory=list, description="What went wrong or was changed, with a code each."
+    )
+    merges: list[MergeRecord] = Field(default_factory=list, description="The entity merges entity resolution made.")
+    tiers: dict[str, str] = Field(
+        default_factory=dict, description="The engine that ran, by capability, such as extraction."
+    )
+    source_diff: SourceDiff | None = Field(
+        default=None, description="With replace_source, the relations kept, added, and retired."
+    )
+    status: Outcome = Field(
+        default="unchanged", description="Whether the insert created, updated, or left unchanged the source."
+    )
+    outcomes: dict[str, dict[str, int]] = Field(
+        default_factory=no_outcomes,
+        description="Per record kind, how many records were created, updated, or unchanged.",
+    )
 
 
-SyncStatus = Literal["unchanged", "added", "updated", "removed"]
+SyncStatus = Literal["unchanged", "added", "updated", "removed", "failed"]
 
 
 class SyncedSource(BaseModel):
@@ -650,6 +820,12 @@ class SyncedSource(BaseModel):
     source_version: str | None = None
     source_diff: SourceDiff | None = None
     result: InsertResult | None = None
+
+
+class SourceRetireResult(BaseModel):
+    source_id: str
+    source_diff: SourceDiff = Field(default_factory=SourceDiff)
+    warnings: list[InsertWarning] = Field(default_factory=list)
 
 
 class SyncResult(BaseModel):
@@ -689,6 +865,14 @@ class CodeFile(BaseModel):
     source_diff: SourceDiff | None = None
 
 
+class CodeTotals(BaseModel):
+    files: dict[str, int] = Field(default_factory=dict)
+    skipped: int = 0
+    entities: int = 0
+    relations: int = 0
+    retired: int = 0
+
+
 class CodeIndexResult(BaseModel):
     roots: list[str] = Field(default_factory=list)
     files: list[CodeFile] = Field(default_factory=list)
@@ -696,6 +880,7 @@ class CodeIndexResult(BaseModel):
     notices: list[CodeNotice] = Field(default_factory=list)
     ignored: int = 0
     warnings: list[InsertWarning] = Field(default_factory=list)
+    totals: CodeTotals = Field(default_factory=CodeTotals)
 
 
 class UnmergeResult(BaseModel):
@@ -751,6 +936,7 @@ class PruneResult(_PlanResult):
     relation_ids: list[str] = Field(default_factory=list)
     certified: list[str] = Field(default_factory=list)
     merge_ids: list[str] = Field(default_factory=list)
+    retired_versions: dict[str, int] = Field(default_factory=dict)
     deleted: DeleteResult | None = None
     note: str | None = None
 
@@ -788,6 +974,16 @@ class RenameTypeResult(BaseModel):
     preferences: int = 0
     decisions: int = 0
     conflicts: list[str] = Field(default_factory=list)
+    warnings: list[InsertWarning] = Field(default_factory=list)
+
+
+class RetypeResult(BaseModel):
+    entity: Entity
+    old_id: str
+    old_type: str
+    relations: int = 0
+    preferences: int = 0
+    decisions: int = 0
     warnings: list[InsertWarning] = Field(default_factory=list)
 
 
@@ -863,12 +1059,12 @@ class EntityInput(InputModel):
 def _facts_time(value: Any) -> Any:
     """Read a facts time as parse_time reads ISO 8601 text, with no relative form and the TypeScript port's errors.
 
-    @param value (Any): a datetime, ISO 8601 text, or None.
+    @param value (Any): a datetime, a date, ISO 8601 text, or None.
     @return (Any): the datetime, or None; raises ValueError for any other type or for text that is not ISO 8601.
     """
     if value is None or isinstance(value, datetime):
         return value
-    if isinstance(value, bool) or not isinstance(value, str):
+    if not isinstance(value, str | date):
         raise ValueError("Invalid input")
     from ._ops import parse_time
 
@@ -914,8 +1110,8 @@ class EvidenceInput(InputModel):
     @field_validator("quote")
     @classmethod
     def _clean_quote(cls, value: str | None) -> str | None:
-        if value is not None and _has_surrogate(value):
-            raise ValidationError("evidence quote cannot contain unpaired surrogate characters")
+        if value is not None and _unstorable(value):
+            raise ValidationError("evidence quote cannot contain NUL or unpaired surrogate characters")
         return value
 
     @field_validator("confidence")
@@ -945,16 +1141,42 @@ class CertificationInput(InputModel):
     def _require_at(self) -> "CertificationInput":
         if self.at is None:
             raise ValidationError("certification at must be a datetime or ISO 8601 text")
+        from ._serde import aware
+
+        if aware(self.at) > datetime.now(timezone.utc):
+            raise ValidationError("certification at must not be in the future")
         return self
+
+
+class EntityRefInput(InputModel):
+    input_label: ClassVar[str] = "entity reference"
+
+    type: str
+    name: str
+
+
+def _entity_ref(value: Any) -> Any:
+    """Turn a {type, name} entity reference into its entity id, leaving any other value for the field to check.
+
+    @param value (Any): an entity id, a {type, name} mapping, or anything else.
+    @return (Any): the entity id the mapping names, else value unchanged.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    ref = cast(EntityRefInput, as_input(EntityRefInput, value, "entity reference"))
+    return entity_id(ref.type, ref.name)
+
+
+EntityRef = Annotated[str, BeforeValidator(_entity_ref)]
 
 
 class RelationInput(InputModel):
     input_label: ClassVar[str] = "relation"
 
     id: str | None = None
-    from_entity: str
+    from_entity: EntityRef
     type: str
-    to_entity: str
+    to_entity: EntityRef
     properties: dict[str, JsonValue] = Field(default_factory=dict)
     event_time: FactsTime = None
     evidence: list[EvidenceInput] = Field(default_factory=list)
@@ -986,11 +1208,11 @@ class PreferenceInput(InputModel):
     input_label: ClassVar[str] = "preference"
 
     id: str | None = None
-    subject_entity: str
+    subject_entity: EntityRef
     stance: Stance = "preference"
     key: str
-    value_entity: str
-    about_entity: str | None = None
+    value_entity: EntityRef
+    about_entity: EntityRef | None = None
     strength: StrictFloat | None = None
     properties: dict[str, JsonValue] = Field(default_factory=dict)
     event_time: FactsTime = None
@@ -1007,11 +1229,11 @@ class DecisionTraceInput(InputModel):
     id: str | None = None
     title: str
     steps: list[str] = Field(default_factory=list)
-    actor_entity: str | None = None
+    actor_entity: EntityRef | None = None
     summary: str | None = None
     rationale: str | None = None
-    outcome_entity: str | None = None
-    alternative_entities: list[str] = Field(default_factory=list)
+    outcome_entity: EntityRef | None = None
+    alternative_entities: list[EntityRef] = Field(default_factory=list)
     status: Status | None = None
     event_time: FactsTime = None
 
@@ -1025,8 +1247,63 @@ class Extraction(TopInputModel):
     decisions: list[DecisionTraceInput] = Field(default_factory=list)
 
 
+class ExportFacts(Extraction):
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        """Dump only the fields the export set, the facts JSON insert.facts reads.
+
+        @param kwargs (Any): model_dump options.
+        @return (dict[str, Any]): the facts.
+        """
+        return super().model_dump(**{"exclude_unset": True, **kwargs})
+
+    def model_dump_json(self, **kwargs: Any) -> str:
+        """Dump only the fields the export set, as JSON text.
+
+        @param kwargs (Any): model_dump_json options.
+        @return (str): the facts JSON.
+        """
+        return super().model_dump_json(**{"exclude_unset": True, **kwargs})
+
+
+class SnapshotHeader(BaseModel):
+    kind: Literal["snapshot"] = "snapshot"
+    version: int
+    namespace: str
+
+
+class SnapshotNode(BaseModel):
+    kind: Literal["node"] = "node"
+    label: str
+    props: dict[str, Any]
+
+
+class SnapshotEdge(BaseModel):
+    kind: Literal["edge"] = "edge"
+    type: str
+    from_label: str
+    from_id: str
+    to_label: str
+    to_id: str
+    props: dict[str, Any]
+
+
+class SnapshotEnd(BaseModel):
+    kind: Literal["end"] = "end"
+    nodes: int
+    edges: int
+
+
+SnapshotRow = Annotated[SnapshotHeader | SnapshotNode | SnapshotEdge | SnapshotEnd, Field(discriminator="kind")]
+
+
+class SnapshotImport(BaseModel):
+    nodes: int = 0
+    edges: int = 0
+
+
 LLM_TIMEOUT = 120.0
 LLM_CONCURRENCY = 4
+LLM_MAX_TOKENS = 8192
 _DIRECT_PROVIDERS = frozenset(
     ("anthropic", "openai", "gemini", "google", "mistral", "xai", "deepseek", "cohere", "perplexity")
 )
@@ -1065,17 +1342,33 @@ def conflicting_prefix(provider: str, model: str, base_url: str | None) -> str |
     return prefix if known and _SAME_PROVIDER.get(own, own) != _SAME_PROVIDER.get(other, other) else None
 
 
+_SECRET_MASK = "**********"
+
+
 class LLMConfig(TopInputModel):
     input_label: ClassVar[str] = "llm config"
 
     provider: str
     model: str
-    api_key: str | None = None
+    api_key: SecretStr | None = None
     base_url: str | None = None
     temperature: float = 0.0
     max_retries: int = Field(default=3, ge=0)
     timeout: float | None = Field(default=LLM_TIMEOUT, gt=0)
     concurrency: int = Field(default=LLM_CONCURRENCY, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER, strict=True)
+
+    @field_validator("api_key")
+    @classmethod
+    def _reject_masked_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Reject the mask a dumped config holds in place of the key.
+
+        @param value (SecretStr | None): the key.
+        @return (SecretStr | None): the key; raises ValueError when it is the mask.
+        """
+        if value is not None and value.get_secret_value() == _SECRET_MASK:
+            raise ValueError("the masked placeholder is not a key; pass the real key")
+        return value
 
     @model_validator(mode="after")
     def _validate_config(self) -> "LLMConfig":
@@ -1142,7 +1435,7 @@ class Subgraph(BaseModel):
 
 
 ContextKind = Literal["passage", "relation", "preference", "decision", "entity"]
-ContextLabel = Literal["certified", "via_hub"]
+ContextLabel = Literal["certified", "conflict", "via_hub", "reversed"]
 
 
 class ContextEvidence(BaseModel):
@@ -1150,6 +1443,9 @@ class ContextEvidence(BaseModel):
     kind: ContextKind
     id: str
     text: str
+    source_id: str | None = None
+    source_version: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class ContextRecord(BaseModel):
@@ -1158,11 +1454,21 @@ class ContextRecord(BaseModel):
     text: str
     labels: list[ContextLabel] = Field(default_factory=list)
     n: int | None = None
+    source_id: str | None = None
+    source_version: str | None = None
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class ContextData(BaseModel):
     subgraph: Subgraph
     records: list[ContextRecord]
+
+
+class RelationConflict(BaseModel):
+    endpoint: str
+    side: Literal["from", "to"]
+    type: str
+    relations: list[str]
 
 
 class RetrievalResult(BaseModel):
@@ -1176,6 +1482,7 @@ class RetrievalResult(BaseModel):
     hubs: list[str] = Field(default_factory=list)
     evidence: list[ContextEvidence] | None = None
     context_records: list[ContextRecord] = Field(default_factory=list)
+    conflicts: list[RelationConflict] = Field(default_factory=list)
     truncated: bool = False
 
     @model_serializer(mode="wrap")
@@ -1259,6 +1566,14 @@ class ImpactResult(BaseModel):
     truncated: bool = False
 
 
+class ChangeImpactResult(BaseModel):
+    changed: list[Entity] = Field(default_factory=list)
+    reached: list[ImpactedEntity] = Field(default_factory=list)
+    deleted: list[str] = Field(default_factory=list)
+    notices: list[CodeNotice] = Field(default_factory=list)
+    truncated: bool = False
+
+
 class PathStep(BaseModel):
     relation: Relation
     direction: Literal["out", "in"]
@@ -1287,7 +1602,7 @@ class PathResult(BaseModel):
 
 class TermCoverage(BaseModel):
     term: str
-    status: Literal["entity", "type", "definition", "relation", "property", "schema_only", "missing"]
+    status: Literal["entity", "type", "definition", "relation", "property", "passage", "schema_only", "missing"]
     matches: list[str] = Field(default_factory=list)
     certified: bool = False
 
@@ -1343,3 +1658,20 @@ class NamespaceInfo(BaseModel):
     namespace: str
     entities: int
     relations: int
+
+
+class DropNamespaceResult(BaseModel):
+    namespace: str
+    dry_run: bool
+    nodes: int
+    entities: int
+    relations: int
+    relation_history: int
+    preferences: int
+    preference_history: int
+    decisions: int
+    sources: int
+    source_versions: int
+    passages: int
+    tombstones: int
+    has_schema: bool

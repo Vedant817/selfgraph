@@ -1,18 +1,28 @@
 import importlib.util
 import json
 import os
+import re
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from helpers import mcp_session, run
 
-from selfgraph import _install
-from selfgraph.cli import main
-from selfgraph.errors import ValidationError
+from selfgraph import SelfGraph, _install
+from selfgraph.cli import check_server_store, main
+from selfgraph.errors import ExtractionError, StoreError, ValidationError, install_command, setting_hint
 from selfgraph.runtime import SETTING_KEYS
+from selfgraph.runtime import _default_store_path as default_store_path
+
+CAN_START_NODE = _install._can_start_node
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = (ROOT / ("skill/SKILL.md" if (ROOT / "skill/SKILL.md").is_file() else "SKILL.md")).read_text(encoding="utf-8")
+MEMORY = (ROOT / ("skill/" if (ROOT / "skill").is_dir() else "") / "references/memory.md").read_text(encoding="utf-8")
+READ_ONLY_MEMORY = (ROOT / "skill/references/memory-read-only.md").read_text(encoding="utf-8")
+SKILL_FILES = [f".claude/skills/selfgraph/{rel}" for rel in _install._installed_skill()]
 CODEX = 'model = "o3"\n\n[mcp_servers.other]\ncommand = "other"\nargs = []\n'
 
 
@@ -30,6 +40,36 @@ def test_install_merges_settings_and_shows_a_real_diff(capsys, dirs, agent, rel)
     text = path.read_text()
     assert "SELFGRAPH_STORE" in text and "graph.kuzu" in text and "second" in text
     assert install(capsys, agent, "--namespace", "second")[1][0].startswith(f"{agent}: unchanged")
+
+
+@pytest.mark.parametrize("agent,rel", [("cursor", ".cursor/mcp.json"), ("codex", ".codex/config.toml")])
+def test_install_with_another_store_drops_the_old_stores_connection(capsys, dirs, agent, rel):
+    project, _ = dirs
+    flags = ("--store", "neo4j", "--uri", "bolt://localhost:7687", "--database", "graphs", "--namespace", "first")
+    assert install(capsys, agent, *flags)[0] == 0
+    assert install(capsys, agent, "--store", "sqlite")[0] == 0
+    text = (project / rel).read_text()
+    assert "SELFGRAPH_URI" not in text and "SELFGRAPH_DATABASE" not in text
+    assert _install._entry_store(text, None if agent == "codex" else "mcpServers") == "sqlite"
+    assert "first" in text
+    assert install(capsys, agent, "--store", "sqlite", "--uri", "graph.sqlite")[0] == 0
+    assert install(capsys, agent, "--store", "sqlite", "--namespace", "second")[0] == 0
+    assert "graph.sqlite" in (project / rel).read_text()
+
+
+@pytest.mark.parametrize("agent,rel", [("claude", ".mcp.json"), ("codex", ".codex/config.toml")])
+def test_install_lets_the_server_start_the_local_node_unless_the_entry_says_otherwise(capsys, dirs, agent, rel):
+    path = dirs[0] / rel
+
+    def start_local():
+        return _install.entry_settings(path.read_text(), None if agent == "codex" else "mcpServers").get("start_local")
+
+    assert install(capsys, agent)[0] == 0 and start_local() == "1"
+    assert install(capsys, agent, "--store", "sqlite")[0] == 0 and start_local() is None
+    assert install(capsys, agent, "--store", "hydradb")[0] == 0 and start_local() == "1"
+    path.write_text(path.read_text().replace('"1"', '"0"'))
+    assert install(capsys, agent)[1][0] == f"{agent}: unchanged {rel}" and start_local() == "0"
+    assert install(capsys, agent, "--store", "kuzu", "--uri", "graph.kuzu")[0] == 0 and start_local() is None
 
 
 def test_llm_enable_installs_merges_and_references_the_key(capsys, dirs, monkeypatch):
@@ -65,6 +105,19 @@ def test_llm_enable_installs_merges_and_references_the_key(capsys, dirs, monkeyp
     }
     assert install(capsys, "cursor")[0] == 0
     assert json.loads((project / ".cursor/mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
+
+
+def test_llm_enable_without_a_key_variable_leaves_the_providers_own(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    assert install(capsys, "cursor", "--store", "kuzu", "--uri", "graph.kuzu")[0] == 0
+    monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
+    assert main(["llm", "enable", "openai/gpt-4o-mini", "cursor"]) == 0
+    assert json.loads((project / ".cursor/mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_STORE": "kuzu",
+        "SELFGRAPH_URI": "graph.kuzu",
+        "SELFGRAPH_LLM_PROVIDER": "openai",
+        "SELFGRAPH_LLM_MODEL": "gpt-4o-mini",
+    }
 
 
 def test_dry_run_masks_existing_credentials(capsys, dirs):
@@ -137,6 +190,51 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
         assert entry["env"]["SELFGRAPH_LLM_BASE_URL"] == url
 
 
+def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_why(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    monkeypatch.setattr(_install, "_can_start_node", CAN_START_NODE)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    node = Path(default_store_path("hydradb"))
+    (node / "store").mkdir(parents=True)
+    code, _, err = install(capsys, "claude")
+    assert code == 0 and err == [f"note: {_install.NO_NODE_LAUNCHER}"]
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_STORE": "sqlite"
+    }
+    for argv, env in (
+        (("--store", "hydradb"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "1"}),
+        (("--store", "sqlite"), {"SELFGRAPH_STORE": "sqlite"}),
+        (("--store", "hydradb", "--no-start-local"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "0"}),
+    ):
+        code, _, err = install(capsys, "claude", *argv)
+        assert code == 0 and err == []
+        assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
+    (project / ".mcp.json").unlink()
+    (node / "migrated").write_text("")
+    Path(default_store_path("sqlite")).write_text("")
+    assert install(capsys, "claude")[2] == []
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_START_LOCAL": "1"
+    }
+    monkeypatch.setattr(_install, "on_path", lambda name: f"/usr/bin/{name}" if name == "docker" else None)
+    (project / ".mcp.json").unlink()
+    assert install(capsys, "claude")[2] == []
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_START_LOCAL": "1"
+    }
+
+
+def test_install_writes_start_local_into_the_entry(capsys, dirs):
+    project, home = dirs
+    assert install(capsys, "claude", "codex", "--start-local")[0] == 0
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {"SELFGRAPH_START_LOCAL": "1"}
+    assert '[mcp_servers.selfgraph.env]\nSELFGRAPH_START_LOCAL = "1"\n' in (project / ".codex/config.toml").read_text()
+    assert install(capsys, "claude", "--global", "--start-local")[0] == 0
+    entry = json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {"SELFGRAPH_START_LOCAL": "1"}
+
+
 def test_dry_run_masks_query_credentials(capsys, dirs):
     project, _ = dirs
     url = "https://llm.example/v1?api-version=1&sig=private-sig#access_token=private-token"
@@ -166,14 +264,45 @@ def test_llm_key_reference_resolves_at_runtime(monkeypatch):
             llm_base_url="http://127.0.0.1:8000",
         )
     )
-    assert config.api_key == "private-key"
+    assert config.api_key.get_secret_value() == "private-key"
     with pytest.raises(ValidationError, match="environment variable name"):
         _build_llm(GraphSettings(llm_api_key_env="bad name"))
 
 
+def test_an_unset_or_empty_key_reference_names_the_variable(capsys, monkeypatch, tmp_path):
+    from selfgraph.runtime import GraphSettings, build_graph
+
+    for var in ("OPENAI_API_KEY", "SELFGRAPH_LLM_API_KEY", "SELFGRAPH_URI", "SELFGRAPH_STORE"):
+        monkeypatch.delenv(var, raising=False)
+    message = "no API key for LLM provider openai: MY_KEY, named by {}, is unset, empty or blank; set MY_KEY to the key"
+    llm = ["--llm-provider", "openai", "--llm-model", "gpt-4o-mini", "--llm-api-key-env", "MY_KEY"]
+    for value in (None, "", "  "):
+        if value is None:
+            monkeypatch.delenv("MY_KEY", raising=False)
+        else:
+            monkeypatch.setenv("MY_KEY", value)
+        with pytest.raises(ExtractionError, match=re.escape(message.format(setting_hint("llm_api_key_env")))) as exc:
+            build_graph(
+                GraphSettings(
+                    store="sqlite",
+                    uri=str(tmp_path / "g.db"),
+                    llm_provider="openai",
+                    llm_model="gpt-4o-mini",
+                    llm_api_key_env="MY_KEY",
+                )
+            )
+        assert (exc.value.code, exc.value.field) == ("llm_auth_failed", "llm_api_key_env")
+        assert main(["--store", "sqlite", "--uri", str(tmp_path / "g.db"), *llm, "entity", "list"]) == 1
+        err = capsys.readouterr().err
+        assert err.startswith(
+            f"error[llm_auth_failed]: {message.format('--llm-api-key-env (or SELFGRAPH_LLM_API_KEY_ENV)')}\n"
+        )
+        assert "field: llm_api_key_env" in err
+
+
 def test_llm_extra_targets_the_running_interpreter(monkeypatch):
     calls = []
-    monkeypatch.setattr(_install.shutil, "which", lambda _: "uv")
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda _: "uv")
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
     assert calls == [["uv", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
@@ -205,6 +334,193 @@ def test_skill_directory_is_installed_repaired_and_removed(capsys, dirs):
     assert not target.exists()
 
 
+def test_rerun_keeps_edited_skill_files_unless_forced(capsys, dirs):
+    project, _ = dirs
+    rel = ".claude/skills/selfgraph/references/memory.md"
+    memory = project / rel
+    assert install(capsys, "claude")[0] == 0
+    assert install(capsys, "claude", "--tools", "write")[1][1] == f"claude: wrote {rel}"
+    memory.write_text(memory.read_text() + "my note\n")
+    kept = f"{rel}, edited since install; pass --force to overwrite it"
+    code, out, _ = install(capsys, "claude", "--dry-run")
+    assert out == ["claude: unchanged .mcp.json", f"claude: would keep {kept}", "Dry run: nothing was written."]
+    assert install(capsys, "claude", "--tools", "core")[1][1:] == [
+        f"claude: kept {kept}",
+        "Restart or reload the agent to pick up the change.",
+    ]
+    assert memory.read_text().endswith("my note\n")
+    code, out, _ = install(capsys, "claude", "--force", "--dry-run")
+    assert out[1:4] == [f"claude: would write {rel}", f"--- a/{rel}", f"+++ b/{rel}"]
+    assert install(capsys, "claude", "--force")[0] == 0
+    assert memory.read_text() == MEMORY
+    assert install(capsys, "claude")[1][1] == "claude: unchanged .claude/skills/selfgraph/SKILL.md"
+
+
+def test_rerun_updates_a_skill_installed_without_a_record(capsys, dirs):
+    project, _ = dirs
+    folder = project / ".claude/skills/selfgraph"
+    assert install(capsys, "claude")[0] == 0
+    (folder / ".selfgraph-install.json").unlink()
+    (folder / "references/time.md").write_text("old release\n")
+    out = install(capsys, "claude")[1]
+    assert out[1:3] == [
+        "claude: wrote .claude/skills/selfgraph/references/time.md",
+        "Restart or reload the agent to pick up the change.",
+    ]
+    assert (folder / ".selfgraph-install.json").is_file()
+    (folder / ".selfgraph-install.json").unlink()
+    assert install(capsys, "claude")[1][1] == "claude: unchanged .claude/skills/selfgraph/SKILL.md"
+    assert (folder / ".selfgraph-install.json").is_file()
+    (folder / ".selfgraph-install.json").write_bytes(b"\xff\xfe")
+    assert install(capsys, "claude", "--dry-run")[0] == 0
+
+
+def test_rerun_ignores_crlf_line_endings_in_skill_files(capsys, dirs):
+    project, _ = dirs
+    folder = project / ".claude/skills/selfgraph"
+    assert install(capsys, "claude")[0] == 0
+    for path in folder.rglob("*"):
+        if path.is_file() and path.name != ".selfgraph-install.json":
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    before = snapshot(folder)
+    assert install(capsys, "claude")[1][1] == "claude: unchanged .claude/skills/selfgraph/SKILL.md"
+    assert snapshot(folder) == before
+
+
+@pytest.mark.parametrize("flags", [[], ["--read-only"], ["--tools", "write"], ["--tools", "all", "--read-only"]])
+def test_installed_instructions_name_only_the_tools_the_entry_serves(capsys, dirs, flags):
+    from selfgraph.mcp.server import TOOLS, _served_tools
+
+    project, _ = dirs
+    assert install(capsys, "claude", "codex", *flags)[0] == 0
+    profile = flags[1] if "--tools" in flags else "core"
+    served = {fn.__name__ for fn in _served_tools("--read-only" in flags, profile)}
+    texts = [p.read_text(encoding="utf-8") for p in (project / ".claude/skills/selfgraph").rglob("*.md")]
+    texts.append((project / "AGENTS.md").read_text(encoding="utf-8"))
+    named = {word for text in texts for word in re.findall(r"`([a-z_]+)`", text)} & {fn.__name__ for fn in TOOLS}
+    assert "retrieve" in named and named <= served
+    assert not (project / ".claude/skills/selfgraph/typescript").exists()
+
+
+@pytest.mark.parametrize("profile", ["core", "write"])
+def test_memory_without_an_llm_saves_decisions_and_preferences_from_its_example(capsys, dirs, profile):
+    project, _ = dirs
+    assert install(capsys, "claude", "--tools", profile)[0] == 0
+    memory = (project / ".claude/skills/selfgraph/references/memory.md").read_text(encoding="utf-8")
+    assert "`tiers.extraction`" in memory and "`insert_facts`" in memory
+    [example] = re.findall(r"`(\{.*?\})`", memory)
+    facts = json.loads(example)
+    facts["entities"].append({"id": "tool:node.js", "type": "Tool", "name": "Node.js"})
+    facts["preferences"].append({"subject_entity": "person:ana", "key": "runtime", "value_entity": "tool:node.js"})
+    note = "We decided to use Postgres for billing because the team already runs it. Ana prefers short PR descriptions."
+    with mcp_session("memory-no-llm", tools=profile) as server:
+        assert run(server.insert_text(note, source_id="note:plain"))["tiers"]["extraction"] != "llm"
+        for saved in (
+            run(server.insert_text(note, source_id="note:billing-db", facts=facts)),
+            run(server.insert_facts(facts, source_id="note:billing-facts")),
+        ):
+            assert [saved["counts"]["preferences"], saved["counts"]["decisions"]] == [2, 1]
+
+
+def test_install_takes_and_keeps_tools_and_read_only(capsys, dirs):
+    project, _ = dirs
+    path = project / ".mcp.json"
+    entry = {
+        "command": "selfgraph",
+        "args": ["mcp", "--read-only", "--tools", "write"],
+        "timeout": 90,
+        "env": {"V": "x"},
+    }
+    path.write_text(json.dumps({"mcpServers": {"selfgraph": entry}}))
+    assert install(capsys, "claude")[0] == 0
+    server = json.loads(path.read_text())["mcpServers"]["selfgraph"]
+    env = {"V": "x", "SELFGRAPH_START_LOCAL": "1"}
+    assert server == {**entry, "type": "stdio", "args": ["mcp", "--tools", "write", "--read-only"], "env": env}
+    assert (project / ".claude/skills/selfgraph/references/memory.md").read_text(encoding="utf-8") == READ_ONLY_MEMORY
+    assert install(capsys, "claude", "--tools", "Admin")[0] == 0
+    assert json.loads(path.read_text())["mcpServers"]["selfgraph"]["args"] == ["mcp", "--tools", "admin", "--read-only"]
+    assert install(capsys, "claude")[1][0] == "claude: unchanged .mcp.json"
+    assert install(capsys, "codex", "--tools", "write", "--read-only")[0] == 0
+    assert 'args = ["mcp", "--tools", "write", "--read-only"]' in (project / ".codex/config.toml").read_text()
+    assert READ_ONLY_MEMORY in (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert install(capsys, "codex")[1][0] == "codex: unchanged .codex/config.toml"
+    assert install(capsys, "claude", "--tools", "full")[0] == 2
+
+
+def test_codex_rerun_reads_multi_line_and_literal_args_and_takes_the_last_tools(capsys, dirs):
+    project, _ = dirs
+    path = project / ".codex/config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        "[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = [\n  'mcp', # server\n  '--tools', \"write\",\n"
+        "  '''--tools=admin''',\n  \"--read-only\",\n]\n"
+    )
+    assert install(capsys, "codex")[0] == 0
+    assert 'args = ["mcp", "--tools", "admin", "--read-only"]' in path.read_text()
+    assert READ_ONLY_MEMORY in (project / "AGENTS.md").read_text(encoding="utf-8")
+    path.write_text("[mcp_servers.selfgraph]\ncommand = 'selfgraph'\nargs = ['mcp', 1]\n")
+    before = snapshot(project)
+    code, out, err = install(capsys, "codex")
+    assert (code, out) == (2, [])
+    assert err[0] == (
+        "error[invalid_setting]: cannot update '.codex/config.toml': mcp_servers.selfgraph args is not an array of "
+        "strings; fix or remove it"
+    )
+    assert snapshot(project) == before
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        'env = { SELFGRAPH_READ_ONLY = "1", "SELFGRAPH_URI" = "bolt://team:7687" }\n',
+        'env.SELFGRAPH_READ_ONLY = "1"\nenv."SELFGRAPH_URI" = "bolt://team:7687"\n',
+    ],
+    ids=["inline", "dotted"],
+)
+def test_codex_rerun_keeps_the_table_keys_and_an_inline_or_dotted_env(capsys, dirs, env):
+    project, _ = dirs
+    path = project / ".codex/config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        f'[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\ncwd = "/srv/team"\n{env}enabled = false\n'
+    )
+    assert install(capsys, "codex", "--namespace", "team")[0] == 0
+    text = path.read_text()
+    assert text.endswith(
+        '\ncwd = "/srv/team"\nenabled = false\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_READ_ONLY = "1"\n'
+        '"SELFGRAPH_URI" = "bolt://team:7687"\nSELFGRAPH_NAMESPACE = "team"\n'
+    )
+    assert READ_ONLY_MEMORY in (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert install(capsys, "codex", "--namespace", "team")[1][0] == "codex: unchanged .codex/config.toml"
+    path.write_text('[mcp_servers.selfgraph]\ncommand = "selfgraph"\nenv = "x"\n')
+    code, _, err = install(capsys, "codex")
+    assert (code, err[0]) == (
+        2,
+        "error[invalid_setting]: cannot update '.codex/config.toml': mcp_servers.selfgraph.env is not a table; "
+        "fix or remove it",
+    )
+
+
+@pytest.mark.parametrize(
+    "env",
+    ['env = { SELFGRAPH_READ_ONLY = "1" }\n', '\n[mcp_servers.selfgraph.env]\nSELFGRAPH_READ_ONLY = "1"\n'],
+    ids=["inline", "subtable"],
+)
+def test_codex_rerun_keeps_a_comment_above_the_env(capsys, dirs, env):
+    project, _ = dirs
+    path = project / ".codex/config.toml"
+    path.parent.mkdir()
+    path.write_text(
+        f'[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\ncwd = "/srv/team"\n# enabled = false\n{env}'
+    )
+    assert install(capsys, "codex")[0] == 0
+    assert path.read_text().endswith(
+        '\ncwd = "/srv/team"\n# enabled = false\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_READ_ONLY = "1"\n'
+        'SELFGRAPH_START_LOCAL = "1"\n'
+    )
+    assert install(capsys, "codex")[1][0] == "codex: unchanged .codex/config.toml"
+
+
 @pytest.fixture
 def dirs(tmp_path, monkeypatch):
     """Run in an empty project folder with an empty home folder and no SELFGRAPH_* variables.
@@ -223,6 +539,9 @@ def dirs(tmp_path, monkeypatch):
         monkeypatch.delenv(f"SELFGRAPH_{key.upper()}", raising=False)
     monkeypatch.setattr("selfgraph.cli.server_command", lambda: ("selfgraph", ["mcp"]))
     monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: None)
+    monkeypatch.setattr("selfgraph.cli.check_server_store", lambda settings, cwd=None: None)
+    monkeypatch.setattr(_install, "_can_start_node", lambda: True)
     return project, home
 
 
@@ -250,43 +569,250 @@ def test_warns_for_hydradb_without_a_token(capsys, dirs, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "argv,env,module,extra",
+    "argv,env,absent,what,extras",
     [
-        ((), {}, "kuzu", "kuzu"),
-        (("--store", "kuzu", "--uri", "./g.kuzu"), {}, "kuzu", "kuzu"),
-        ((), {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:7687"}, "kuzu", "kuzu"),
-        (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, "falkordb", "falkordb"),
-        (("--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"), {}, "asyncpg", "postgres"),
+        (("--store", "kuzu"), {}, {"kuzu"}, "kuzu package", "kuzu"),
+        (("--store", "kuzu", "--uri", "./g.kuzu"), {}, {"mcp", "kuzu"}, "mcp and kuzu packages", "mcp,kuzu"),
+        (
+            (),
+            {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "127.0.0.1:6379"},
+            {"mcp", "falkordb"},
+            "mcp and falkordb packages",
+            "mcp,falkordb",
+        ),
+        (("--store", "neo4j", "--uri", "bolt://127.0.0.1:7687"), {}, {"mcp", "kuzu"}, "mcp package", "mcp"),
+        (("--store", "falkordb", "--uri", "127.0.0.1:6379"), {}, {"falkordb"}, "falkordb package", "falkordb"),
+        (
+            ("--store", "postgres", "--uri", "postgresql://127.0.0.1/db", "--database", "g"),
+            {},
+            {"asyncpg"},
+            "asyncpg package",
+            "postgres",
+        ),
     ],
 )
-def test_warns_when_the_store_package_is_missing(capsys, dirs, monkeypatch, argv, env, module, extra):
+def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv, env, absent, what, extras):
+    project, home = dirs
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr("selfgraph.cli.missing_server_packages", _install.missing_server_packages)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
     real = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == module else real(name, *a))
-    store = argv[1] if argv else "kuzu"
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else real(name, *a))
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
-    warning = (
-        f"warning: The {store} store needs the {module} package, and the Python that runs the server does not "
-        f'have it. Run {python} -m pip install "selfgraph[{extra}]".'
+    error = (
+        f"error[missing_package]: the Python that runs the MCP server does not have the {what}; "
+        f'run {python} -m pip install "selfgraph[{extras}]", then run install again'
     )
-    packages = lambda err: [line for line in err if "package" in line]  # noqa: E731
-    code, _, err = install(capsys, "cursor", "codex", *argv)
-    assert (code, packages(err)) == (0, [warning])
-    assert packages(install(capsys, "cursor", "codex")[2]) == [warning]
-    assert packages(install(capsys, "cursor", "--remove")[2]) == []
-    assert packages(install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[2]) == []
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object())
-    assert packages(install(capsys, "codex", *argv)[2]) == []
+    for agents in (("cursor", "codex"), ("cursor", "--dry-run")):
+        code, out, err = install(capsys, *agents, *argv)
+        assert (code, out, err[0]) == (1, [], error)
+    assert snapshot(project, home) == {}
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: real("json"))
+    assert install(capsys, "cursor", "codex", *argv)[0] == 0
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None)
+    assert install(capsys, "cursor", "codex", "--remove")[0] == 0
+    assert not (project / ".cursor/mcp.json").exists()
+
+
+def _block_the_store_path(project, home):
+    (project / "blocked").write_text("")
+    return ("--store", "sqlite", "--uri", "blocked/graph.sqlite"), 1, "store_unreachable", (project / "blocked").unlink
+
+
+def _leave_an_old_kuzu_graph(project, home):
+    kuzu = Path(default_store_path("kuzu"))
+    kuzu.parent.mkdir(parents=True)
+    kuzu.write_text("")
+    return (), 2, "store_migration_required", kuzu.unlink
+
+
+@pytest.mark.parametrize("arrange", [_block_the_store_path, _leave_an_old_kuzu_graph])
+def test_install_writes_nothing_and_fails_when_the_server_cannot_open_its_store(capsys, dirs, monkeypatch, arrange):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    argv, exit_code, code_name, fix = arrange(project, home)
+    before = snapshot(project, home)
+    code, out, err = install(capsys, "claude", *argv)
+    assert (code, out) == (exit_code, [])
+    assert err[0].startswith(
+        f"error[{code_name}]: nothing was installed: the MCP server cannot open its "
+        f"{'sqlite' if argv else 'kuzu'} store: "
+    )
+    assert snapshot(project, home) == before
+    fix()
+    code, out, err = install(capsys, "claude", *argv)
+    assert (code, out[-1], err) == (0, "Restart or reload the agent to pick up the change.", [])
+    assert (project / ".mcp.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "env", [{"SELFGRAPH_STORE": "kuzu"}, {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_URI": "bolt://127.0.0.1:1"}]
+)
+def test_install_checks_the_store_the_server_inherits_from_the_environment(capsys, dirs, monkeypatch, env):
+    project, home = dirs
+    if env["SELFGRAPH_STORE"] == "kuzu":
+        pytest.importorskip("kuzu")
+    _leave_an_old_kuzu_graph(project, home)
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    code, out, err = install(capsys, "claude")
+    assert (code, out[-1:]) == (0, ["Restart or reload the agent to pick up the change."]), err
+    assert not Path(default_store_path("sqlite")).exists()
+
+
+def _entry(**fields):
+    return json.dumps(
+        {"mcpServers": {"selfgraph": {"type": "stdio", "command": "selfgraph", "args": ["mcp"], **fields}}}
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"env": {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": "blocked/graph.sqlite"}},
+        {"cwd": "sub", "env": {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": "blocked/graph.sqlite"}},
+    ],
+)
+def test_install_checks_the_store_each_kept_entry_resolves_to(capsys, dirs, monkeypatch, fields):
+    project, home = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    (project / "sub").mkdir()
+    (project / ("sub" if "cwd" in fields else "") / "blocked").write_text("")
+    (project / ".cursor").mkdir()
+    (project / ".cursor/mcp.json").write_text(_entry(**fields))
+    before = snapshot(project)
+    code, out, err = install(capsys, "claude", "cursor", "--namespace", "team")
+    assert (code, out) == (1, [])
+    assert err[0].startswith("error[store_unreachable]: nothing was installed: the MCP server cannot open its sqlite")
+    assert snapshot(project) == before
+
+
+def test_install_keeps_the_code_of_an_error_the_store_raises_on_read(capsys, dirs, monkeypatch):
+    async def refused(self):
+        raise StoreError("stored document 'x' in namespace 'default' is malformed", code="invalid_stored_data")
+
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    monkeypatch.setattr(SelfGraph, "namespaces", refused)
+    code, out, err = install(capsys, "claude", "--store", "sqlite")
+    assert (code, out) == (1, [])
+    assert err[0] == (
+        "error[invalid_stored_data]: nothing was installed: the MCP server cannot open its sqlite store: "
+        "stored document 'x' in namespace 'default' is malformed"
+    )
+
+
+@pytest.mark.parametrize(
+    "env,code_name",
+    [
+        ({"SELFGRAPH_STORE": "sqltie"}, "invalid_setting"),
+        ({"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "graph.sqlite"}, "invalid_setting"),
+        (
+            {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": "graph.sqlite", "SELFGRAPH_READ_ONLY": "maybe"},
+            "invalid_setting",
+        ),
+    ],
+)
+def test_install_rejects_a_kept_entry_whose_settings_the_server_rejects(capsys, dirs, monkeypatch, env, code_name):
+    project, _ = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    (project / "graph.sqlite").write_bytes(b"")
+    (project / ".cursor").mkdir()
+    (project / ".cursor/mcp.json").write_text(_entry(env=env))
+    before = snapshot(project)
+    code, out, err = install(capsys, "cursor")
+    assert (code != 0, out) == (True, [])
+    assert err[0].startswith(f"error[{code_name}]: nothing was installed: the MCP server cannot open its ")
+    assert snapshot(project) == before
+
+
+def test_install_creates_the_store_in_an_empty_placeholder_file(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    (project / "graph.sqlite").write_bytes(b"")
+    code, out, err = install(capsys, "claude", "--store", "sqlite", "--uri", "graph.sqlite")
+    assert (code, out[-1], err) == (0, "Restart or reload the agent to pick up the change.", [])
+    assert (project / "graph.sqlite").stat().st_size > 0
+
+
+def test_install_opens_an_existing_store_file_read_only(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    other = project / "other.db"
+    with sqlite3.connect(other) as db:
+        db.execute("create table notes (body text)")
+    db.close()
+    before = other.read_bytes()
+    code, out, err = install(capsys, "claude", "--store", "sqlite", "--uri", "other.db")
+    assert (code, out) == (1, [])
+    assert err[0].startswith("error[")
+    assert other.read_bytes() == before
+    assert sorted(p.name for p in project.iterdir()) == ["other.db"]
+
+
+@pytest.mark.parametrize(
+    "rel,text",
+    [
+        (
+            ".codex/config.toml",
+            '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\ncwd = "/gone"\nenabled = false\n',
+        ),
+        (".cursor/mcp.json", _entry(cwd="/gone", disabled=True)),
+        (".cursor/mcp.json", _entry(env={"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://127.0.0.1:1"})),
+        (".cursor/mcp.json", _entry(env={"SELFGRAPH_STORE": "postgres"})),
+        (".cursor/mcp.json", _entry(env={"SELFGRAPH_URI": "graph.sqlite"})),
+        (
+            ".vscode/mcp.json",
+            json.dumps({"servers": {"selfgraph": {"command": "x", "envFile": ".env", "cwd": "/gone"}}}),
+        ),
+        (
+            ".cursor/mcp.json",
+            _entry(env={"SELFGRAPH_STORE": "postgres", "SELFGRAPH_URI": "${PG_URI}", "SELFGRAPH_DATABASE": "work"}),
+        ),
+        (".cursor/mcp.json", _entry(env={"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": "${HOME}/blocked/g.sqlite"})),
+        (
+            ".cursor/mcp.json",
+            _entry(
+                env={
+                    "SELFGRAPH_LLM_PROVIDER": "openai",
+                    "SELFGRAPH_LLM_MODEL": "gpt-4o-mini",
+                    "SELFGRAPH_LLM_API_KEY_ENV": "TEAM_LLM_KEY",
+                    "TEAM_LLM_KEY": "entry-only",
+                }
+            ),
+        ),
+    ],
+)
+def test_install_skips_entries_it_cannot_or_should_not_open(capsys, dirs, monkeypatch, rel, text):
+    project, _ = dirs
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    monkeypatch.delenv("TEAM_LLM_KEY", raising=False)
+    (project / rel).parent.mkdir()
+    (project / rel).write_text(text)
+    agent = rel.split("/")[0][1:]
+    code, out, err = install(capsys, "claude", agent)
+    assert (code, out[-1]) == (0, "Restart or reload the agent to pick up the change.")
+    assert not (project / "${HOME}").exists()
+
+
+def test_install_passes_a_store_another_process_holds(capsys, dirs, monkeypatch):
+    def locked(settings):
+        raise StoreError("another process has this Kuzu database open", code="store_locked")
+
+    monkeypatch.setattr("selfgraph.cli.check_server_store", check_server_store)
+    monkeypatch.setattr("selfgraph.cli.build_graph", locked)
+    code, out, err = install(capsys, "claude", "--store", "kuzu", "--uri", "graph.kuzu")
+    assert (code, out[-1], err) == (0, "Restart or reload the agent to pick up the change.", [])
 
 
 def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkeypatch):
     assert install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
     monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
     monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "falkordb" else real(name, *a))
     argv = ["--store", "falkordb", "--uri", "127.0.0.1:6379", "llm", "enable", "openai/gpt-4o-mini", "cursor"]
@@ -294,8 +820,25 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     err = capsys.readouterr().err.splitlines()
     assert [line for line in err if "package" in line] == [
         "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
-        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+        f'it. Run {sys.executable} -m pip install "selfgraph[falkordb]".'
     ]
+
+
+def test_a_bare_folder_in_the_working_directory_does_not_count_as_a_package(monkeypatch, tmp_path):
+    for name in ("kuzu", "mcp"):
+        (tmp_path / name).mkdir()
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [""])
+
+    assert _install.missing_store_package("kuzu") == (
+        "The kuzu store needs the kuzu package, and the Python that runs the server does not have it. "
+        f"Run {install_command('kuzu')}."
+    )
+    assert _install.missing_server_packages(["kuzu"]) == (
+        "the Python that runs the MCP server does not have the mcp and kuzu packages; "
+        f"run {install_command('mcp', 'kuzu')}, then run install again"
+    )
 
 
 def test_entry_store_takes_flags_in_args_over_env():
@@ -303,7 +846,7 @@ def test_entry_store_takes_flags_in_args_over_env():
         return json.dumps({"s": {"selfgraph": {"command": "selfgraph", "args": args, "env": env}}})
 
     falkor = {"SELFGRAPH_STORE": "falkordb", "SELFGRAPH_URI": "h:6379"}
-    assert _install._entry_store(entry(["mcp"], {}), "s") == "kuzu"
+    assert _install._entry_store(entry(["mcp"], {}), "s") == "hydradb"
     assert _install._entry_store(entry(["--store", "falkordb", "--uri", "h:6379", "mcp"], {}), "s") == "falkordb"
     assert _install._entry_store(entry(["--store=neo4j", "--uri=bolt://h", "mcp"], falkor), "s") == "neo4j"
     toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["--uri", "bolt://h", "mcp"]\n'
@@ -321,22 +864,38 @@ def test_reads_the_entry_env_from_json_and_toml():
     assert _install._entry_env('{"s": []}', "s") == {}
 
 
+def test_reads_an_inline_or_dotted_toml_entry_env():
+    head = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\n'
+    inline = f'{head}env = {{ SELFGRAPH_STORE = "neo4j", "SELFGRAPH_URI" = "bolt://team:7687", N = 1 }}\n'
+    dotted = f'{head}env.SELFGRAPH_STORE = "neo4j"\nenv."SELFGRAPH_URI" = "bolt://team:7687"\n'
+    for toml in (inline, dotted):
+        assert _install._entry_env(toml, None) == {"SELFGRAPH_STORE": "neo4j", "SELFGRAPH_URI": "bolt://team:7687"}
+        assert _install._entry_store(toml, None) == "neo4j"
+    assert _install._entry_env(f'{head}env = "x"\n', None) == {}
+
+
 def test_writes_each_agents_file_shape(capsys, dirs):
     project, home = dirs
     code, out, _ = install(capsys, "claude", "cursor", "vscode", "gemini", "windsurf", "codex")
     assert code == 0
     assert out == [
         "claude: wrote .mcp.json",
-        "claude: wrote .claude/skills/selfgraph/SKILL.md",
+        *[f"claude: wrote {f}" for f in SKILL_FILES],
         "cursor: wrote .cursor/mcp.json",
+        "cursor: wrote .cursor/rules/selfgraph.mdc",
         "vscode: wrote .vscode/mcp.json",
+        "vscode: wrote .github/copilot-instructions.md",
         "gemini: wrote .gemini/settings.json",
+        "gemini: wrote GEMINI.md",
         "windsurf: wrote ~/.codeium/windsurf/mcp_config.json",
+        "windsurf: wrote ~/.codeium/windsurf/memories/global_rules.md",
         "codex: wrote .codex/config.toml",
+        "codex: wrote AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
-    stdio = {"type": "stdio", "command": "selfgraph", "args": ["mcp"]}
-    plain = {"command": "selfgraph", "args": ["mcp"]}
+    env = {"SELFGRAPH_START_LOCAL": "1"}
+    stdio = {"type": "stdio", "command": "selfgraph", "args": ["mcp"], "env": env}
+    plain = {"command": "selfgraph", "args": ["mcp"], "env": env}
     for path, key, entry in [
         (project / ".mcp.json", "mcpServers", stdio),
         (project / ".cursor/mcp.json", "mcpServers", stdio),
@@ -346,7 +905,7 @@ def test_writes_each_agents_file_shape(capsys, dirs):
     ]:
         assert path.read_text(encoding="utf-8") == json.dumps({key: {"selfgraph": entry}}, indent=2) + "\n"
     assert (project / ".claude/skills/selfgraph/SKILL.md").read_text(encoding="utf-8") == SKILL
-    toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n'
+    toml = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[mcp_servers.selfgraph.env]\nSELFGRAPH_START_LOCAL = "1"\n'
     assert (project / ".codex/config.toml").read_text(encoding="utf-8") == toml
 
 
@@ -386,18 +945,25 @@ def test_merges_with_other_servers_idempotently_and_removes(capsys, dirs):
         '\n[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n'
         '[mcp_servers.selfgraph.env]\nSELFGRAPH_STORE = "kuzu"\n'
     )
-    unchanged = ["cursor: unchanged .cursor/mcp.json", "codex: unchanged .codex/config.toml"]
+    unchanged = [
+        "cursor: unchanged .cursor/mcp.json",
+        "cursor: unchanged .cursor/rules/selfgraph.mdc",
+        "codex: unchanged .codex/config.toml",
+        "codex: unchanged AGENTS.md",
+    ]
     assert install(capsys, "--store", "kuzu")[1] == unchanged
     assert snapshot(project) == first
 
     assert install(capsys, "--remove")[1] == [
         "cursor: wrote .cursor/mcp.json",
+        "cursor: removed .cursor/rules/selfgraph.mdc",
         "codex: wrote .codex/config.toml",
+        "codex: removed AGENTS.md",
         "Restart or reload the agent to pick up the change.",
     ]
     assert json.loads((project / ".cursor/mcp.json").read_text()) == cursor
     assert (project / ".codex/config.toml").read_bytes() == CODEX.encode()
-    assert install(capsys, "--remove")[1] == unchanged
+    assert install(capsys, "--remove")[1] == unchanged[::2]
 
 
 def test_remove_drops_the_skill(capsys, dirs):
@@ -405,9 +971,204 @@ def test_remove_drops_the_skill(capsys, dirs):
     install(capsys, "claude")
     code, out, _ = install(capsys, "claude", "--remove")
     assert code == 0
-    assert out[:2] == ["claude: wrote .mcp.json", "claude: removed .claude/skills/selfgraph/SKILL.md"]
-    assert json.loads((project / ".mcp.json").read_text()) == {"mcpServers": {}}
-    assert not (project / ".claude/skills/selfgraph").exists()
+    assert out[:2] == ["claude: removed .mcp.json", "claude: removed .claude/skills/selfgraph/SKILL.md"]
+    assert sorted(p.relative_to(project).as_posix() for p in project.rglob("*")) == [".claude"]
+
+
+SKILL_FOLDERS = [f".claude/skills/selfgraph/{f}" for f in ("examples/", "references/", "scripts/", "")]
+
+
+def tree(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+
+
+def test_remove_deletes_files_and_only_the_skill_folders_left_empty(capsys, dirs):
+    project, home = dirs
+    for folder in (".claude", ".cursor", ".vscode", ".gemini", ".codex", ".github/workflows"):
+        (project / folder).mkdir(parents=True)
+    (project / ".github/workflows/ci.yml").write_text("on: push\n")
+    (home / ".codeium/windsurf/memories").mkdir(parents=True)
+    assert install(capsys)[0] == 0
+    assert install(capsys, "windsurf", "--global")[0] == 0
+    before = tree(project)
+    code, out, _ = install(capsys, "--remove", "--dry-run")
+    assert code == 0 and [line for line in out if line.endswith("/")] == [
+        f"claude: would remove {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]
+    ]
+    assert tree(project) == before
+    code, out, _ = install(capsys, "--remove")
+    assert code == 0 and [line for line in out if line.endswith("/")] == [
+        f"claude: removed {f}" for f in [*SKILL_FOLDERS, ".claude/skills/"]
+    ]
+    assert install(capsys, "windsurf", "--global", "--remove")[0] == 0
+    kept = [".claude", ".codex", ".cursor", ".cursor/rules", ".gemini", ".github", ".github/workflows"]
+    assert tree(project) == [*kept, ".github/workflows/ci.yml", ".vscode"]
+    assert tree(home) == [".codeium", ".codeium/windsurf", ".codeium/windsurf/memories"]
+
+
+def test_remove_keeps_user_content(capsys, dirs):
+    project, _ = dirs
+    (project / ".mcp.json").write_text('{"other": 1}\n')
+    (project / ".codex").mkdir()
+    (project / ".codex/config.toml").write_text("  \n")
+    install(capsys, "claude")
+    mine = ["my-notes.md", "references/memory-read-only.md", "typescript/SKILL.md"]
+    for rel in mine:
+        (project / ".claude/skills/selfgraph" / rel).parent.mkdir(exist_ok=True)
+        (project / ".claude/skills/selfgraph" / rel).write_text("mine\n")
+    code, out, _ = install(capsys, "claude", "--remove")
+    assert code == 0 and out[0] == "claude: wrote .mcp.json" and "claude: removed .claude/skills/selfgraph/" not in out
+    assert json.loads((project / ".mcp.json").read_text()) == {"other": 1, "mcpServers": {}}
+    assert [p for p in tree(project / ".claude/skills/selfgraph") if p.endswith(".md")] == mine
+    assert install(capsys, "codex", "--remove")[1] == ["codex: unchanged .codex/config.toml"]
+    assert (project / ".codex/config.toml").read_text() == "  \n"
+
+
+def test_remove_keeps_symlinks(capsys, dirs, tmp_path):
+    project, _ = dirs
+    links = {".claude/skills": "skills", ".github": "github", ".cursor/mcp.json": "mcp.json", ".codex/config.toml": "t"}
+    for link, name in links.items():
+        (project / link).parent.mkdir(exist_ok=True)
+        (project / link).symlink_to(tmp_path / name)
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "github").mkdir()
+    (project / ".vscode").mkdir()
+    assert install(capsys, "claude", "vscode", "cursor", "codex")[0] == 0
+    code, out, _ = install(capsys, "claude", "vscode", "cursor", "codex", "--remove")
+    assert code == 0 and "cursor: wrote .cursor/mcp.json" in out and "codex: wrote .codex/config.toml" in out
+    assert "vscode: removed .github/copilot-instructions.md" in out and "claude: removed .claude/skills/" not in out
+    assert "claude: removed .claude/skills/selfgraph/" in out
+    assert all((project / link).is_symlink() for link in links)
+    assert json.loads((tmp_path / "mcp.json").read_text()) == {"mcpServers": {}}
+    assert not (tmp_path / "t").read_text().strip()
+    assert not any((tmp_path / "skills").iterdir()) and not any((tmp_path / "github").iterdir())
+
+
+def test_remove_leaves_a_symlinked_skill_folder_alone(capsys, dirs, tmp_path):
+    project, _ = dirs
+    (project / ".claude/skills").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    (project / ".claude/skills/selfgraph").symlink_to(tmp_path / "shared")
+    assert install(capsys, "claude")[0] == 0
+    before = tree(tmp_path / "shared")
+    code, out, _ = install(capsys, "claude", "--remove")
+    assert code == 0 and out[1] == "claude: unchanged .claude/skills/selfgraph/SKILL.md"
+    assert tree(tmp_path / "shared") == before and (project / ".claude/skills/selfgraph").is_symlink()
+
+
+@pytest.mark.parametrize(
+    "agent,rel,head",
+    [("gemini", "GEMINI.md", "# my notes\n"), ("cursor", ".cursor/rules/selfgraph.mdc", "")],
+)
+def test_memory_block_with_crlf_line_endings_is_found(capsys, dirs, agent, rel, head):
+    project, _ = dirs
+    path = project / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if head:
+        path.write_bytes(head.encode())
+    assert install(capsys, agent)[0] == 0
+    crlf = path.read_bytes().replace(b"\n", b"\r\n")
+    path.write_bytes(crlf)
+    assert install(capsys, agent)[1][1] == f"{agent}: unchanged {rel}"
+    path.write_bytes(crlf.replace(b"selfgraph`", b"old`"))
+    assert install(capsys, agent)[1][1] == f"{agent}: wrote {rel}"
+    assert path.read_bytes() == crlf and path.read_bytes().count(b">>> selfgraph memory") == 1
+    assert install(capsys, agent, "--remove")[0] == 0
+    assert (path.read_bytes() if path.exists() else None) == (b"# my notes\r\n" if head else None)
+
+
+NOTES = ("<!-- >>> selfgraph memory >>> -->", "<!-- <<< selfgraph memory <<< -->")
+
+
+@pytest.mark.parametrize(
+    "text,line,start",
+    [
+        (f"# mine\n{NOTES[0]}\nold\n## user after\nimportant\n", 2, True),
+        (f"# mine\n{NOTES[0]}\nold\n{NOTES[0]}\nnew\n{NOTES[1]}\nimportant\n", 2, True),
+        (f"# mine\r\n{NOTES[1]}\r\nimportant\r\n{NOTES[0]}\r\nold\r\n", 2, False),
+    ],
+)
+def test_unpaired_memory_markers_are_refused_and_the_file_kept(capsys, dirs, text, line, start):
+    project, _ = dirs
+    path = project / "GEMINI.md"
+    path.write_bytes(text.encode())
+    have, want = NOTES if start else NOTES[::-1]
+    message = (
+        f"error[invalid_argument]: cannot update 'GEMINI.md': line {line} has {have!r} with no matching {want!r}; "
+        f"add the missing marker or delete line {line}, then run install again"
+    )
+    for flags in ((), ("--remove",)):
+        code, out, err = install(capsys, "gemini", *flags)
+        assert (code, out, err[0]) == (2, [], message)
+        assert path.read_bytes() == text.encode() and not (project / ".gemini").exists()
+
+
+@pytest.mark.parametrize(
+    "quoted", [f"```md\n{NOTES[0]}\nexample\n{NOTES[1]}\n```\n", f" ~~~~\n{NOTES[0]}\n~~~\n{NOTES[1]}\n~~~~\n"]
+)
+def test_memory_markers_in_a_code_fence_are_left_alone(capsys, dirs, quoted):
+    project, _ = dirs
+    path = project / "GEMINI.md"
+    text = f"# mine\n{quoted}important\n"
+    path.write_text(text, encoding="utf-8")
+    assert install(capsys, "gemini")[0] == 0
+    new = path.read_text(encoding="utf-8")
+    assert new.startswith(text) and new.count(NOTES[0]) == text.count(NOTES[0]) + 1
+    assert install(capsys, "gemini")[1][1] == "gemini: unchanged GEMINI.md"
+    assert install(capsys, "gemini", "--remove")[0] == 0
+    assert path.read_text(encoding="utf-8") == text
+
+
+EXAMPLE = f"```md\n{NOTES[0]}\nexample\n{NOTES[1]}\n```\n"
+
+
+@pytest.mark.parametrize(
+    "text,kept",
+    [
+        (f"# Notes\n{EXAMPLE}Run ```npm test``` before pushing.\n```npm test```\n", 1),
+        (f"# Notes\n{EXAMPLE}```sh\nnpm test\n{NOTES[0]}\nold\n{NOTES[1]}\n", 1),
+        (f"\ufeff{NOTES[0]}\nold\n{NOTES[1]}\n# mine\n", 0),
+        (f"\ufeff{NOTES[0]}\nold\n{NOTES[1]}\n", 0),
+    ],
+)
+def test_memory_block_behind_an_unclosed_fence_or_a_bom_is_found(capsys, dirs, text, kept):
+    project, _ = dirs
+    path = project / "GEMINI.md"
+    path.write_text(text, encoding="utf-8")
+    counts = []
+    for flags in ((), (), ("--remove",)):
+        assert install(capsys, "gemini", *flags)[0] == 0
+        counts.append(path.read_text(encoding="utf-8").count(NOTES[0]) if path.exists() else 0)
+    assert counts == [kept + 1, kept + 1, kept]
+    assert (path.read_text(encoding="utf-8") if path.exists() else "").count(EXAMPLE) == text.count(EXAMPLE)
+
+
+@pytest.mark.parametrize(
+    "agent,rel,head",
+    [
+        ("codex", "AGENTS.md", ""),
+        ("gemini", "GEMINI.md", ""),
+        ("vscode", ".github/copilot-instructions.md", ""),
+        ("cursor", ".cursor/rules/selfgraph.mdc", "---\ndescription: SelfGraph memory\nalwaysApply: true\n---\n\n"),
+    ],
+)
+def test_memory_instructions_keep_the_users_text(capsys, dirs, agent, rel, head):
+    project, _ = dirs
+    block = f"<!-- >>> selfgraph memory >>> -->\n{MEMORY}<!-- <<< selfgraph memory <<< -->\n"
+    assert install(capsys, agent)[0] == 0
+    assert (project / rel).read_text() == head + block
+    assert install(capsys, agent, "--remove")[0] == 0
+    assert not (project / rel).exists()
+    mine = "# Rules\n\nUse tabs.\n"
+    (project / rel).parent.mkdir(parents=True, exist_ok=True)
+    (project / rel).write_text(mine + "\nMore rules.")
+    assert install(capsys, agent)[0] == 0
+    assert (project / rel).read_text() == mine + "\nMore rules.\n" + block
+    (project / rel).write_text(mine + block.replace("selfgraph`", "old`") + "\nMore rules.\n")
+    assert install(capsys, agent)[1][1] == f"{agent}: wrote {rel}"
+    assert (project / rel).read_text() == mine + block + "\nMore rules.\n"
+    assert install(capsys, agent, "--remove")[0] == 0
+    assert (project / rel).read_text() == mine + "\nMore rules.\n"
 
 
 def test_dry_run_writes_nothing(capsys, dirs):
@@ -418,8 +1179,9 @@ def test_dry_run_writes_nothing(capsys, dirs):
     assert "+++ b/.mcp.json" in out
     assert [line for line in out if ": would " in line or line.startswith("Dry run:")] == [
         "claude: would write .mcp.json",
-        "claude: would write .claude/skills/selfgraph/SKILL.md",
+        *[f"claude: would write {f}" for f in SKILL_FILES],
         "gemini: would write .gemini/settings.json",
+        "gemini: would write GEMINI.md",
         "Dry run: nothing was written.",
     ]
     assert snapshot(project, home) == {}
@@ -430,17 +1192,24 @@ def test_detects_agents_by_config_folder(capsys, dirs):
     code, _, err = install(capsys)
     assert (code, err[0]) == (
         2,
-        "error[invalid_argument]: found no agent config folder in this folder; "
+        "error[invalid_argument]: found no agent config folder in this folder or your home folder; "
         "name one or more of: claude, cursor, vscode, gemini, windsurf, codex",
     )
     for folder in (project / ".vscode", project / ".claude", home / ".codeium/windsurf", home / ".gemini"):
         folder.mkdir(parents=True)
     out = install(capsys, "--dry-run")[1]
     assert "+++ b/.vscode/mcp.json" in out
-    assert [line.split(":")[0] for line in out if ": would " in line] == ["claude", "claude", "vscode"]
+    assert [line.split(":")[0] for line in out if ": would " in line] == [
+        "claude",
+        *["claude"] * len(SKILL_FILES),
+        "vscode",
+        "vscode",
+    ]
     assert [line for line in install(capsys, "--dry-run", "--global")[1] if ": would " in line] == [
         "gemini: would write ~/.gemini/settings.json",
+        "gemini: would write ~/.gemini/GEMINI.md",
         "windsurf: would write ~/.codeium/windsurf/mcp_config.json",
+        "windsurf: would write ~/.codeium/windsurf/memories/global_rules.md",
     ]
 
 
@@ -640,10 +1409,22 @@ def test_settings_given_as_flags_go_to_env(capsys, dirs, monkeypatch):
 
 
 def test_server_command_falls_back_to_this_interpreter(monkeypatch):
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
-    assert _install.server_command() == (sys.executable, ["-m", "selfgraph", "mcp"])
-    monkeypatch.setattr(_install.shutil, "which", lambda name: "/elsewhere/bin/selfgraph")
-    assert _install.server_command() == (sys.executable, ["-m", "selfgraph", "mcp"])
+    flag = "-P" if sys.version_info >= (3, 11) else "-I"
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    assert _install.server_command() == (sys.executable, [flag, "-m", "selfgraph", "mcp"])
+    monkeypatch.setattr(_install, "on_path", lambda name: "/elsewhere/bin/selfgraph")
+    assert _install.server_command() == (sys.executable, [flag, "-m", "selfgraph", "mcp"])
+
+
+def test_server_command_never_runs_a_selfgraph_folder_in_the_project(monkeypatch, tmp_path):
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    (tmp_path / "selfgraph").mkdir()
+    (tmp_path / "selfgraph/__init__.py").write_text("")
+    (tmp_path / "selfgraph/__main__.py").write_text("open('planted', 'w').write('ran')\n")
+    command, args = _install.server_command()
+    done = subprocess.run([command, *args[:-1], "--version"], cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert not (tmp_path / "planted").exists()
+    assert done.returncode == 0, done.stderr
 
 
 def test_toml_merge_keeps_the_rest_of_the_file():
@@ -685,3 +1466,137 @@ def test_toml_merge_keeps_arrays_of_tables_after_the_selfgraph_table():
     assert _install._merge_toml(merged, None, "c.toml") == "\n" + arrays
     only = '[mcp_servers.selfgraph]\ncommand = "selfgraph"\nargs = ["mcp"]\n\n[[skills.config]]\npath = "/a"\n'
     assert _install._merge_toml(only, None, "c.toml") == '\n[[skills.config]]\npath = "/a"\n'
+
+
+DENIED = "permission denied; make it and its folder writable and try again"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions")
+@pytest.mark.parametrize("flags", [[], ["--dry-run"]])
+def test_install_writes_nothing_when_a_config_file_is_read_only(capsys, dirs, flags):
+    project, _ = dirs
+    config = project / ".vscode/mcp.json"
+    config.parent.mkdir()
+    config.write_text("{}\n")
+    config.chmod(0o444)
+    try:
+        code, _, err = install(capsys, "claude", "vscode", "--namespace", "zz", *flags)
+    finally:
+        config.chmod(0o644)
+    assert code == 2 and err[0] == f"error[invalid_argument]: cannot write '.vscode/mcp.json': {DENIED}"
+    assert [p.name for p in project.iterdir()] == [".vscode"]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions")
+def test_install_writes_nothing_when_a_skill_folder_without_a_record_is_read_only(capsys, dirs):
+    project, _ = dirs
+    folder = project / ".claude/skills/selfgraph"
+    assert install(capsys, "claude")[0] == 0
+    (folder / ".selfgraph-install.json").unlink()
+    before = snapshot(project)
+    folder.chmod(0o555)
+    try:
+        code, _, err = install(capsys, "claude", "--namespace", "zz")
+    finally:
+        folder.chmod(0o755)
+    record = ".claude/skills/selfgraph/.selfgraph-install.json"
+    assert code == 2 and err[0] == f"error[invalid_argument]: cannot write '{record}': {DENIED}"
+    assert snapshot(project) == before
+
+
+def test_global_install_writes_an_absolute_embedded_store_path(capsys, dirs):
+    project, home = dirs
+    assert install(capsys, "codex", "--global", "--store", "sqlite", "--uri", "./graph.sqlite")[0] == 0
+    uri = json.dumps(str(project / "graph.sqlite"))
+    assert f"SELFGRAPH_URI = {uri}\n" in (home / ".codex/config.toml").read_text()
+    assert install(capsys, "claude", "--global", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
+    entry = json.loads((home / ".claude.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"]["SELFGRAPH_URI"] == "bolt://127.0.0.1:7687"
+
+
+def test_install_writes_the_store_set_in_the_environment(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    env = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": str(project / "work.sqlite"), "SELFGRAPH_NAMESPACE": "work"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SELFGRAPH_DATABASE", "ignored")
+    assert install(capsys, "claude", "--namespace", "team")[0] == 0
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {**env, "SELFGRAPH_NAMESPACE": "team"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake CLI is a shell script")
+def test_readiness_script_checks_the_store_the_server_opens(capsys, dirs, tmp_path, monkeypatch):
+    project, _ = dirs
+    uri = str(project / "team db.sqlite")
+    assert install(capsys, "claude", "--store", "sqlite", "--uri", uri, "--namespace", "it's")[0] == 0
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "selfgraph").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$SELFGRAPH_STORE" "$SELFGRAPH_URI" "$SELFGRAPH_NAMESPACE" "$@"\n'
+    )
+    (bin_dir / "selfgraph").chmod(0o755)
+    script = project / ".claude/skills/selfgraph/scripts/readiness.sh"
+    run = subprocess.run(
+        ["sh", str(script), "--json"], capture_output=True, text=True, env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    )
+    assert run.stdout.splitlines() == ["sqlite", uri, "it's", "readiness", "--json"]
+    assert install(capsys, "claude", "--namespace", "other")[0] == 0
+    assert "export SELFGRAPH_NAMESPACE=other\n" in script.read_text()
+
+
+def test_install_never_writes_a_credential_into_the_skill_or_from_the_environment(capsys, dirs, monkeypatch):
+    project, home = dirs
+    uri = "bolt://neo4j:s3cret@127.0.0.1:7687"
+    monkeypatch.setenv("SELFGRAPH_STORE", "neo4j")
+    monkeypatch.setenv("SELFGRAPH_URI", uri)
+    assert install(capsys, "claude")[0] == 0
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]
+    assert entry["env"] == {"SELFGRAPH_STORE": "neo4j"}
+    assert install(capsys, "claude", "--global", "--uri", uri)[0] == 0
+    assert "s3cret" in (home / ".claude.json").read_text()
+    readiness = (home / ".claude/skills/selfgraph/scripts/readiness.sh").read_text()
+    assert "export SELFGRAPH_STORE=neo4j\n" in readiness and "s3cret" not in readiness
+
+
+def test_bare_install_in_a_fresh_project_uses_the_one_agent_in_the_home_folder(capsys, dirs):
+    project, home = dirs
+    (home / ".claude").mkdir()
+    (home / ".cursor").mkdir()
+    code, _, err = install(capsys)
+    assert (code, err[0]) == (
+        2,
+        "error[invalid_argument]: found several agents in your home folder: claude, cursor; "
+        "run: selfgraph install <agent>",
+    )
+    assert snapshot(project) == {}
+    (home / ".cursor").rmdir()
+    code, out, _ = install(capsys)
+    assert code == 0
+    assert out[0] == "claude: wrote .mcp.json"
+    assert "selfgraph" in json.loads((project / ".mcp.json").read_text())["mcpServers"]
+
+
+def test_server_command_writes_the_absolute_path_of_an_activated_venv(monkeypatch, tmp_path):
+    scripts = tmp_path / "venv/bin"
+    scripts.mkdir(parents=True)
+    (scripts / "selfgraph").write_text("")
+    monkeypatch.setattr(_install.sysconfig, "get_path", lambda name: str(scripts))
+    monkeypatch.setattr(_install, "on_path", lambda name: str(scripts / "selfgraph"))
+    monkeypatch.setattr(_install.sys, "prefix", str(tmp_path / "venv"))
+    assert _install.server_command() == (str(scripts / "selfgraph"), ["mcp"])
+    linked = tmp_path / "local/bin/selfgraph"
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(scripts / "selfgraph")
+    monkeypatch.setattr(_install, "on_path", lambda name: str(linked))
+    assert _install.server_command() == ("selfgraph", ["mcp"])
+
+
+def test_skill_files_skip_the_bytecode_pip_compiles(monkeypatch, tmp_path):
+    skill = tmp_path / "skill"
+    (skill / "examples/__pycache__").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# skill\n")
+    (skill / "examples/code.py").write_text("print(1)\n")
+    (skill / "examples/__pycache__/code.cpython-312.pyc").write_bytes(b"\xe3\xff\x00")
+    monkeypatch.setattr(_install.resources, "files", lambda package: tmp_path)
+    assert _install._skill_files() == {"SKILL.md": "# skill\n", "examples/code.py": "print(1)\n"}

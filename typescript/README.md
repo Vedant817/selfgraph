@@ -12,7 +12,7 @@
 ## Why SelfGraph
 
 - **Text in, graph out.** Extract entities and relations with any LLM through the AI SDK, or without one.
-- **Any graph database.** Neo4j, Memgraph, FalkorDB, HydraDB, or embedded Kuzu, behind one API.
+- **Any graph database.** HydraDB (the default, a local node per project), embedded SQLite, Neo4j, Memgraph, FalkorDB, or embedded Kuzu, behind one API.
 - **History built in.** Every change is versioned, newer facts can retire older ones, and you can read the graph as of any past time.
 - **No vector store.** Retrieval walks the graph from keyword matches and returns the source passages.
 - **Same graph as Python.** Both SDKs derive the same ids and storage, so either can read what the other wrote.
@@ -20,36 +20,53 @@
 ## Install
 
 ```bash
-npm install @hydradb/selfgraph                        # Neo4j, Memgraph, and HydraDB
+npm install @hydradb/selfgraph                        # embedded SQLite, Neo4j, Memgraph, and HydraDB
 npm install @hydradb/selfgraph kuzu                   # plus embedded Kuzu
 npm install @hydradb/selfgraph ai @ai-sdk/anthropic   # plus LLM extraction (any AI SDK provider)
 ```
 
-Node 20 or newer, ESM and CommonJS. Other optional packages (FalkorDB, js-tiktoken, the MCP SDK) and the provider list are in [TypeScript](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md#install).
+Node 20 or newer, ESM and CommonJS. SQLite, the embedded store, uses the built-in `node:sqlite` and needs Node 22.13 or newer with no extra package; an older Node raises `missing_package` for it, so use Kuzu there with `--store kuzu` (or `SELFGRAPH_STORE=kuzu`). Other optional packages (FalkorDB, js-tiktoken, the MCP SDK) and the provider list are in [TypeScript](https://github.com/hydra-db/selfgraph/blob/main/docs/typescript.md#install).
+
+Each store needs this package next to `@hydradb/selfgraph`:
+
+| Store | Package to install |
+|-------|--------------------|
+| `SQLiteStore` | none; needs Node 22.13 or newer |
+| `HydraDBStore` (the default), `Neo4jStore`, `CypherStore` (Memgraph) | none; `neo4j-driver` is a dependency |
+| `KuzuStore` | `kuzu` |
+| `FalkorDBStore` | `falkordb` |
+| `PgHydraDBStore` | `pg` |
 
 ## Quickstart
 
-Start with `SelfGraph` and a store such as `KuzuStore`, `HydraDBStore`, or `Neo4jStore`.
+The examples use top-level `await`, so run them as an ES module: set `"type": "module"` in `package.json` or name the file `.mts`.
+
+Start with `SelfGraph` and a store such as `SQLiteStore`, `HydraDBStore`, or `Neo4jStore`.
 Use `Schema` to define entity and relation types and `Extraction` to describe structured facts.
+Both are zod schemas, not classes: pass a plain object, and validate one with `Schema.parse(value)` or `Extraction.parse(value)` instead of `new`.
+Declare a schema kept in a variable with `satisfies Schema`, as in [Schema](https://github.com/hydra-db/selfgraph/blob/main/docs/schema.md#typescript).
 Resource methods return typed results. Import the other types and helpers as you need them.
 
-No server and no LLM, with `npm install @hydradb/selfgraph kuzu`:
+No server and no LLM, with `npm install @hydradb/selfgraph` on Node 22.13 or newer:
 
 ```ts
-import { KuzuStore, SelfGraph } from "@hydradb/selfgraph";
+import { SelfGraph, SQLiteStore } from "@hydradb/selfgraph";
 
-await using graph = new SelfGraph(new KuzuStore("graph.kuzu"));
+const graph = new SelfGraph(new SQLiteStore("graph.sqlite"));
+try {
+  await graph.insert.facts({
+    entities: [
+      { type: "Person", name: "Jane Doe" },
+      { type: "Company", name: "Acme" },
+    ],
+    relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
+  });
 
-await graph.insert.facts({
-  entities: [
-    { type: "Person", name: "Jane Doe" },
-    { type: "Company", name: "Acme" },
-  ],
-  relations: [{ from_entity: "person:jane-doe", type: "WORKS_AT", to_entity: "company:acme" }],
-});
-
-const result = await graph.retrieve("who works at Acme");
-console.log(result.context);
+  const result = await graph.retrieve("who works at Acme");
+  console.log(result.context);
+} finally {
+  await graph.close();
+}
 ```
 
 These entities derive the ids `person:jane-doe` and `company:acme` from their
@@ -72,19 +89,20 @@ try {
 }
 ```
 
-Close the graph when you are done: an open server connection keeps Node running. `await using` does it for you (TypeScript 5.2+ or Node 24+).
+Close the graph when you are done: an open server connection keeps Node running. `await using graph = ...` closes it for you, but needs TypeScript 5.2+ or Node 24+.
 
 ## Backends
 
 HydraDB requires version 0.5.0 or later. See [Run HydraDB locally](https://github.com/hydra-db/selfgraph/blob/main/docs/quickstart.md#run-hydradb-locally).
 
 ```ts
-import { CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore } from "@hydradb/selfgraph";
+import { CypherStore, FalkorDBStore, HydraDBStore, KuzuStore, Neo4jStore, SQLiteStore } from "@hydradb/selfgraph";
 
 new Neo4jStore("bolt://localhost:7687", { auth: ["neo4j", "password"] });
 new CypherStore("bolt://localhost:7687", { auth: ["user", "password"] }); // Memgraph and other Bolt engines
 new FalkorDBStore("localhost", 6379);
-new KuzuStore("graph.kuzu");                                              // embedded
+new SQLiteStore("graph.sqlite");                                          // embedded
+new KuzuStore("graph.kuzu");                                              // embedded, needs the kuzu package
 new HydraDBStore("bolt://127.0.0.1:7687", { auth: ["neo4j", "<token>"] });
 ```
 
@@ -97,14 +115,14 @@ npx @hydradb/selfgraph --store neo4j --uri bolt://localhost:7687 insert text "Ja
 npx @hydradb/selfgraph --store neo4j --uri bolt://localhost:7687 mcp
 ```
 
-The CLI and MCP server match the Python ones. Stdio MCP clients do not pass your shell environment, so set the connection in `env`. This entry uses Neo4j; for embedded Kuzu, the default store, add `"-p", "kuzu"` before `"selfgraph"` (or run `selfgraph install`, which does it):
+The CLI and MCP server match the Python ones. Stdio MCP clients do not pass your shell environment, so set the connection in `env`. This entry uses Neo4j. For the default store, a local HydraDB node per project, leave out `SELFGRAPH_STORE` and `SELFGRAPH_URI`, and the first tool call starts the node with `graph-node` or Docker; for embedded SQLite, which needs nothing running, set `SELFGRAPH_STORE` to `sqlite`; for embedded Kuzu, set `SELFGRAPH_STORE` to `kuzu` and add `kuzu` to the `npm install` line below (or run `selfgraph install`, which does both steps). Install the server into a folder of its own with `npm install --prefix ~/.selfgraph/mcp @hydradb/selfgraph @modelcontextprotocol/sdk@1` and start it by absolute path, never through `npx`, which runs a `node` or `sh` found in the `node_modules/.bin` of the folder the agent opens. On Windows use the absolute path of `node.exe` as the command and the folder's `node_modules\@hydradb\selfgraph\dist\cli.js` as the first argument:
 
 ```json
 {
   "mcpServers": {
     "selfgraph": {
-      "command": "npx",
-      "args": ["-y", "-p", "@hydradb/selfgraph", "-p", "@modelcontextprotocol/sdk", "selfgraph", "mcp"],
+      "command": "/home/you/.selfgraph/mcp/node_modules/.bin/selfgraph",
+      "args": ["mcp"],
       "env": {
         "SELFGRAPH_STORE": "neo4j",
         "SELFGRAPH_URI": "bolt://localhost:7687",

@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import signal
 import stat
 import subprocess
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
@@ -14,10 +15,12 @@ from urllib.parse import unquote, urlsplit
 from ..errors import ValidationError
 from ._files import MAX_ROOTS
 
-__all__ = ["remote_name", "checked_source", "prepared_roots"]
+__all__ = ["GIT_TIMEOUT", "remote_name", "checked_source", "prepared_roots"]
 
 _SCHEME = re.compile(r"^(?:https?|ssh|git)://", re.IGNORECASE)
 _HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "init.templateDir="]
+_LOW_SPEED = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
+GIT_TIMEOUT = 300.0
 
 
 def _git_env() -> dict[str, str]:
@@ -25,7 +28,52 @@ def _git_env() -> dict[str, str]:
 
     @return (dict[str, str]): the process environment with system and global config disabled.
     """
-    return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+    """Kill a git process and every helper it started, using taskkill on Windows where killing the parent leaves them.
+
+    @param process (subprocess.Popen[bytes]): the git process that outlived its timeout.
+    """
+    if hasattr(os, "killpg"):
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        return
+    with suppress(OSError):
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    with suppress(OSError):
+        process.kill()
+
+
+def _run_git(args: list[str], timeout: float) -> None:
+    """Run one git command with no terminal, killing it and every helper it started when it outlives the timeout.
+
+    @param args (list[str]): the git arguments.
+    @param timeout (float): the seconds git may run.
+    """
+    with subprocess.Popen(
+        ["git", *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=_git_env(),
+        start_new_session=True,
+    ) as process:
+        try:
+            code = process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(process)
+            process.wait()
+            raise
+    if code:
+        raise subprocess.CalledProcessError(code, args)
 
 
 def _inside(path: str, base: str) -> bool:
@@ -50,13 +98,44 @@ def _local_git_dir(source: str) -> str:
     except OSError:
         return source
     if stat.S_ISREG(info.st_mode):
-        line = (Path(marker).read_text(encoding="utf-8", errors="strict").splitlines() or [""])[0].strip()
-        if line.startswith("gitdir:"):
-            target = line[len("gitdir:") :].strip()
+        text = Path(marker).read_text(encoding="utf-8", errors="strict").rstrip("\r\n")
+        if text.startswith("gitdir: "):
+            target = text[len("gitdir: ") :]
             if not os.path.isabs(target):
                 target = os.path.join(source, target)
             return os.path.realpath(target, strict=True)
     return os.path.realpath(marker, strict=True)
+
+
+def _common_dir(git_dir: str) -> str:
+    """Resolve the common directory a git directory shares objects and refs with.
+
+    @param git_dir (str): the real git directory.
+    @return (str): the real directory its commondir file names, or git_dir when it has none.
+    """
+    marker = os.path.join(git_dir, "commondir")
+    if not os.path.lexists(marker):
+        return git_dir
+    target = Path(marker).read_text(encoding="utf-8", errors="strict").rstrip("\r\n")
+    return os.path.realpath(os.path.join(git_dir, target), strict=True)
+
+
+def _file_url_path(path: str, windows: bool | None = None) -> str:
+    """Convert a file URL pathname to a local path, decoding percent escapes first.
+
+    @param path (str): the still-encoded pathname from the URL.
+    @param windows (bool | None): apply the Windows drive-letter rule, or None for the platform rule.
+    @return (str): the local path.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    decoded = unquote(path, encoding="utf-8", errors="strict")
+    if not windows:
+        return decoded
+    match = re.match(r"^/([A-Za-z])[:|](?=/|$)", decoded)
+    if not match:
+        raise ValueError("windows file URL path has no drive letter")
+    return match.group(1) + ":" + decoded[3:].replace("/", "\\")
 
 
 def checked_source(root: str) -> str:
@@ -71,11 +150,12 @@ def checked_source(root: str) -> str:
         url = urlsplit(root)
         if url.netloc not in ("", "localhost") or url.query or url.fragment:
             raise ValueError()
-        source = os.path.realpath(unquote(url.path, errors="strict"), strict=True)
+        source = os.path.realpath(_file_url_path(url.path), strict=True)
         base = os.path.realpath(os.getcwd())
         if not url.path or (source != base and not _inside(source, base)):
             raise ValueError()
-        if not _inside(_local_git_dir(source), base):
+        git_dir = _local_git_dir(source)
+        if not _inside(git_dir, base) or not _inside(_common_dir(git_dir), base):
             raise ValueError()
         return Path(source).as_uri()
     except (OSError, ValueError):
@@ -107,11 +187,14 @@ def remote_name(root: str) -> str | None:
 
 
 @asynccontextmanager
-async def prepared_roots(roots: list[str], ref: str | None) -> AsyncIterator[tuple[list[str], dict[str, str]]]:
+async def prepared_roots(
+    roots: list[str], ref: str | None, timeout: float = GIT_TIMEOUT
+) -> AsyncIterator[tuple[list[str], dict[str, str]]]:
     """Fetch remote roots for one run and always remove them.
 
     @param roots (list[str]): local paths or git URLs.
     @param ref (str | None): a branch, tag or commit.
+    @param timeout (float): the seconds each git command may run.
     @return (AsyncIterator): checkout paths and their stable names.
     """
     if not roots or len(roots) > MAX_ROOTS:
@@ -127,7 +210,7 @@ async def prepared_roots(roots: list[str], ref: str | None) -> AsyncIterator[tup
         for index, name in enumerate(names):
             if name is None:
                 continue
-            temp = stack.enter_context(TemporaryDirectory(prefix="selfgraph-code-"))
+            temp = stack.enter_context(TemporaryDirectory(prefix="selfgraph-code-", ignore_cleanup_errors=True))
             path = os.path.join(temp, name)
             transport = (
                 ["-c", "protocol.file.allow=always"]
@@ -138,14 +221,18 @@ async def prepared_roots(roots: list[str], ref: str | None) -> AsyncIterator[tup
                 for opts, args in (
                     (_HARDENING, ["init", "--quiet", path]),
                     (
-                        _HARDENING + transport,
+                        _HARDENING + transport + _LOW_SPEED,
                         ["-C", path, "fetch", "--quiet", "--depth", "1", "--", roots[index], ref or "HEAD"],
                     ),
                     (_HARDENING, ["-C", path, "checkout", "--quiet", "--detach", "FETCH_HEAD"]),
                 ):
-                    await asyncio.to_thread(
-                        subprocess.run, ["git", *opts, *args], check=True, capture_output=True, env=_git_env()
-                    )
+                    await asyncio.to_thread(_run_git, [*opts, *args], timeout)
+            except subprocess.TimeoutExpired:
+                raise ValidationError(
+                    f"cannot fetch remote code root: git did not finish within {timeout:g} seconds; check that the "
+                    "host is reachable and serves the repository",
+                    field="roots",
+                ) from None
             except (OSError, subprocess.CalledProcessError):
                 raise ValidationError(
                     "cannot fetch remote code root; install git and check the repository, ref, and git access",

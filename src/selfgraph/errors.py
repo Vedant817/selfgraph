@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import errno
+import functools
 import json
+import os
 import re
 import socket
+import sys
 import unicodedata
+from pathlib import Path
 from typing import Any, Literal
 
 __all__ = [
@@ -31,17 +35,25 @@ ErrorCode = Literal[
     "embedder_required",
     "schema_required",
     "schema_violation",
+    "schema_outdated",
     "immutable_identity",
     "external_id_conflict",
     "unknown_reference",
     "relation_certified",
     "relation_invalidated",
+    "preference_invalidated",
     "merge_reverted",
+    "merge_order",
     "invalid_cursor",
     "invalid_resolver_decision",
     "read_only_query",
+    "remote_code_disabled",
+    "profile_required",
+    "tool_not_served",
     "cypher_query_limit",
+    "cypher_run_limit",
     "scan_too_large",
+    "delete_limit",
     "missing_package",
     "outdated_package",
     "not_found",
@@ -58,6 +70,8 @@ ErrorCode = Literal[
     "store_closed",
     "store_unreachable",
     "store_locked",
+    "store_migration_required",
+    "store_not_started",
     "store_auth_failed",
     "unsupported_store_version",
     "database_not_found",
@@ -68,13 +82,13 @@ ErrorCode = Literal[
     "write_too_large",
     "write_conflict",
     "store_busy",
+    "connection_lost",
     "internal_error",
 ]
 HINTS: dict[ErrorCode, str] = {
     "invalid_argument": (
         "An argument, input field, or option has an invalid value. Use the message and `field` to locate it "
-        "and supply the required type, format, or range; for times, use an ISO 8601 value such as "
-        "`2024-01-02T03:04:05Z` within years 1 to 9999."
+        "and supply the required type, format, or range."
     ),
     "unknown_key": (
         "The call does not accept the key or option named in the message. Rename it to the `did you mean` "
@@ -100,12 +114,18 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "schema_required": (
         "Strict schema mode, exporting the schema, or suggesting what it lacks needs a schema. Pass one: the "
-        "`schema` option, or `--schema`. Do not switch to schema mode `warn` unless the user asks."
+        "`schema` option, `--schema`, or a schema stored in the namespace. Do not switch to schema mode `warn` "
+        "unless the user asks."
     ),
     "schema_violation": (
         "The write contains facts that do not match the strict schema. Correct the types, properties, "
         "endpoints, or relation counts identified in the message and retry the write. Ask the user before "
         "changing the schema or its mode."
+    ),
+    "schema_outdated": (
+        "A newer schema version is stored in the namespace, and this graph's older schema would replace it, "
+        "so the write was refused. Open the graph with the stored schema or a newer version of it, or without "
+        "a schema to use the stored one. Ask the user before lowering the stored schema's version."
     ),
     "immutable_identity": (
         "The change touches a field that is part of the object's id: an entity's type, a relation's endpoints "
@@ -130,7 +150,14 @@ HINTS: dict[ErrorCode, str] = {
         "The relation was invalidated (superseded or retired). Act on its current version. Create it again "
         "only when the facts say it holds again."
     ),
+    "preference_invalidated": (
+        "The preference was superseded by its opposite stance. Act on the current preference. Create it again only "
+        "when the facts say it holds again."
+    ),
     "merge_reverted": "The merge was already reverted. There is nothing left to undo.",
+    "merge_order": (
+        "A later merge moved what this merge wrote. Unmerge the later merge named in the message first, then this one."
+    ),
     "invalid_cursor": (
         "The cursor is malformed or does not match this listing. Restart the listing without a cursor, then "
         "pass its returned `next_cursor` unchanged with the same filters."
@@ -143,11 +170,34 @@ HINTS: dict[ErrorCode, str] = {
         "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to "
         "get a write past the guard."
     ),
+    "remote_code_disabled": (
+        "This MCP server does not fetch remote git URLs. Index a directory inside the server's working directory "
+        "instead, or ask the user to restart the server with `--allow-remote-code` or `SELFGRAPH_ALLOW_REMOTE_CODE=1`."
+    ),
+    "profile_required": (
+        "This MCP server's tool profile does not allow the argument named by `field`. Leave the argument out, or ask "
+        "the user to restart the server with the `--tools` profile the message names or `SELFGRAPH_TOOLS`."
+    ),
+    "tool_not_served": (
+        "This MCP server leaves the tool out on purpose: it is read-only, or it keeps every session in one "
+        "namespace. Do not retry the call under another name; use the tools it lists, or ask the user to restart "
+        "the server with the flag the message names."
+    ),
     "cypher_query_limit": "Shorten the Cypher statement or reduce its delimiter nesting before trying again.",
+    "cypher_run_limit": (
+        "The raw Cypher query ran past its `timeout` or returned more rows than its `max_rows` cap or the server's "
+        "own result cap, so it was stopped. Narrow it with a WHERE filter, a LIMIT, or an aggregate, then run it "
+        "again. Ask the user before you raise `timeout` or `max_rows`."
+    ),
     "scan_too_large": (
-        "The duplicate scan would compare more same-type entity pairs than `max_comparisons` allows, so it did "
+        "The duplicate scan would compare more same-type name and alias pairs than `max_comparisons` allows, so it did "
         "not start. Pass `type` to scan one type and the types it may merge with. Ask the user before you raise "
         "`max_comparisons`: the scan time grows with the square of the largest type's size."
+    ),
+    "delete_limit": (
+        "The prune would remove more entities and relations than `max_delete` allows, so it removed nothing. "
+        "Review its dry run and narrow the criteria, such as an earlier `older_than` or `types`. Ask the user "
+        "before you raise `max_delete`."
     ),
     "missing_package": (
         "An optional package is not installed. Run the install command in the message, or ask the user to."
@@ -171,8 +221,8 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "llm_model_not_found": "The provider does not know the model. Check the model name and the provider.",
     "invalid_llm_output": (
-        "The model, or a custom LLM client, returned output that does not match the pass's schema. Use "
-        "another model, or fix the client."
+        "The model, or a custom LLM client, returned output that does not match the pass's schema, or a reply "
+        "cut off at `max_tokens`. Raise `max_tokens`, use another model, or fix the client."
     ),
     "invalid_prompt_template": (
         "A prompt template is malformed. Keep `{text}` in the user template and use no placeholder other than "
@@ -195,8 +245,8 @@ HINTS: dict[ErrorCode, str] = {
         "before making another call."
     ),
     "store_closed": (
-        "This store instance has been closed, possibly by closing its graph. Create a new store for the new "
-        "graph; do not reuse the closed store."
+        "This store instance has been closed because the last SelfGraph using it closed or close() was called "
+        "on the store. Open a new store for the next graph; do not reuse the closed store."
     ),
     "store_unreachable": (
         "The connection to the backend failed. Check the host, port, and reason in the message, verify the "
@@ -208,6 +258,19 @@ HINTS: dict[ErrorCode, str] = {
         "different database path, then open the store again. Do not delete database files to release the "
         "lock."
     ),
+    "store_migration_required": (
+        "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run "
+        "the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph "
+        "migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent "
+        "so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the "
+        "Kuzu file."
+    ),
+    "store_not_started": (
+        "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the "
+        "message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node "
+        "(`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start "
+        "command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks."
+    ),
     "store_auth_failed": (
         "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, "
         "`--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error "
@@ -215,20 +278,24 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "unsupported_store_version": ("Upgrade HydraDB to at least the version named in the error, then reconnect."),
     "database_not_found": (
-        "The database named in the connection settings does not exist on the server. Correct the database "
-        "name, or ask the user to create that database, then reconnect."
+        "The database named in the connection settings does not exist: the server has no database of that name, "
+        "or read-only mode found no store file or graph to open. Correct the database name or path, or ask the "
+        "user to create that database, then reconnect."
     ),
     "wrong_engine": (
         "The server does not match the configured store backend. Check which engine is running at the "
         "configured host and port, then correct the `store` setting or server address before reconnecting."
     ),
     "read_only_store": (
-        "This store reads tables that the application owns, so it refuses every write. Change the rows through "
-        "the application; the next read sees them."
+        "This store is read-only, so it refuses every write. A Postgres store reads tables the application owns: "
+        "change the rows through the application. A Kuzu or SQLite database opens read-only when `read_only` is set, "
+        "and a Kuzu one also when another process holds it: drop `read_only` or stop that process, then open the "
+        "store again to write."
     ),
     "unsupported_read": (
-        "This store reads rows only by id, by a name match, or by a walk from known rows. Use retrieve, "
-        "entities.get, neighbors, or find_path instead of a call that lists every row or runs Cypher."
+        "This store has no Cypher engine, or reads rows only by id, by a name match, or by a walk from known "
+        "rows. Use retrieve, entities.get, neighbors, or find_path instead of a call that lists every row or runs "
+        "Cypher."
     ),
     "graph_unavailable": (
         "The pg_hydradb graph is not registered, is paused, or this login cannot read its tables. Do what the "
@@ -243,6 +310,10 @@ HINTS: dict[ErrorCode, str] = {
         "deterministic and inserts are upserts, so a retry does not duplicate anything."
     ),
     "store_busy": "The server timed out or was too busy to take the query. Run the same call again after a moment.",
+    "connection_lost": (
+        "The connection to the server dropped during the call, as when a load balancer, NAT, or firewall closes an "
+        "idle connection or the server restarts. Run the same call again; it opens a new connection."
+    ),
     "internal_error": (
         "An unexpected error reached the CLI or MCP boundary and was not mapped to a specific code. The message "
         "keeps the original error with any credentials masked. Report it with the message if it persists."
@@ -285,6 +356,14 @@ WARNING_HINTS: dict[str, str] = {
         "`relations.create` recreated a relation a contradiction retired, as its next revision. Nothing to "
         "fix if the fact holds again."
     ),
+    "preference_superseded": (
+        "An opposite stance on the same subject, key, and value retired a preference. The message names both ids. "
+        "Nothing to fix unless the older stance still holds."
+    ),
+    "preference_value_changed": (
+        "A preference gave a subject's key a new value, and the preferences with other values stay current. Decide "
+        "which holds; delete the older preference if the new value replaces it."
+    ),
     "dropped_off_schema": (
         "In strict mode, `insert.text` dropped an extracted item that breaks the schema or references a "
         "dropped one. The item was not stored; insert it as facts that match the schema if it matters."
@@ -304,13 +383,25 @@ WARNING_HINTS: dict[str, str] = {
         "A write changed a certified relation, so its new revision is not certified. Ask the user to certify "
         "it again if it should be."
     ),
+    "certified_deleted": (
+        "A delete removed a certified relation. Ask the user whether the fact still holds, and create and certify it "
+        "again if it does."
+    ),
     "fact_retired_by_source": (
-        "A replaced source no longer states a relation, so the relation was retired. Nothing to fix if the "
-        "source changed on purpose."
+        "A replaced source no longer states a relation, preference, or decision, so it was retired, or marked "
+        "reversed for a decision. Nothing to fix if the source changed on purpose."
     ),
     "placeholder_created": (
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
         "that id. Insert or create the entity with that id to fill it in."
+    ),
+    "duplicate_name": (
+        "An entity was renamed to a name another entity of the same type already has, so a lookup by that name "
+        "finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name."
+    ),
+    "rows_folded": (
+        "Differing entity or relation rows in one insert share an id, so they were stored as one and later "
+        "properties won. Give each row its own `id` to keep them apart, or merge the rows yourself."
     ),
     "extraction_partial_failure": (
         "Some extraction calls or items failed, and the rest was inserted. The message names the failure, the "
@@ -334,16 +425,61 @@ WARNING_HINTS: dict[str, str] = {
         "them, such as Chinese, Japanese, Arabic, or Hindi. Configure an LLM to extract names from that text."
     ),
     "source_skipped": (
-        "`sync` skipped a file that is not valid UTF-8, is empty, holds a NUL character, or cannot be read, and "
-        "left its source as it is. Save the file as UTF-8 text, or narrow `--glob` to leave it out."
+        "`sync` skipped a directory or file that cannot be read, a file that is not valid UTF-8 or holds a NUL "
+        "character, or a directory or file whose name is not valid UTF-8 or holds a control character, and left its "
+        "sources as they are. Fix its permissions, save the file as UTF-8 text, or rename it, or narrow `--glob` to "
+        "leave a file out."
+    ),
+    "source_failed": (
+        "`insert.sync` could not sync a source, so it was left as it is and `remove_missing` retired nothing in that "
+        "call. The message names the source and the failure. Sync again once the cause is fixed."
+    ),
+    "folder_conflict": (
+        "`remove_missing` retired nothing, because the folder's sources were synced from another directory with the "
+        "same name that still exists, and two folders with the same name share their source ids. Sync one of them "
+        "into its own namespace, or rename it. If you copied the folder rather than moved it, delete or rename the "
+        "old copy first."
+    ),
+    "extraction_settings_changed": (
+        "`insert.sync` extracted sources whose text had not changed again, because they were last extracted with "
+        "other extraction settings, and what the new extraction no longer yields was retired. Sync a graph with the "
+        "same settings everywhere: pin `extraction` on every host, to `regex` when Python and TypeScript share it, "
+        "since spaCy runs only in Python. After a change you made on purpose, this shows once."
+    ),
+    "source_unchanged": (
+        "`insert.text` made no extraction and no writes, because a current, complete version of its `source_id` "
+        "already holds this exact text, with the same `event_time` and metadata, extracted with the same extraction "
+        "settings. Pass `force` to extract it again."
+    ),
+    "grammar_missing": (
+        "`code.index` parsed no file, because no grammar is installed for the languages of the files it found. "
+        'Install them with `pip install "selfgraph[code]"` in Python, or `web-tree-sitter` and the grammar packages '
+        "of your languages in TypeScript."
     ),
     "credential_file_readable": (
         "A user config file that holds a credential can be read by other users on this machine. Run `chmod 600` on "
         "the file the warning names."
     ),
+    "redacted": (
+        "Text that looked like a secret, or a `<private>` block, was masked before it was stored or sent to the LLM. "
+        "The message counts the masks; the values are not kept anywhere. If a masked span was not secret, ask the "
+        "user whether to insert that text with `redact` off."
+    ),
 }
-DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/v{version}/docs/errors.md"
-AGENT_GUIDE = "site-packages/selfgraph/errors.md"
+DOCS_URL = "https://github.com/hydra-db/selfgraph/blob/{ref}/docs/errors.md"
+
+
+@functools.cache
+def _agent_guide() -> str:
+    """Find the copy of the errors page installed with the package, or the checkout's when running from source.
+
+    @return (str): the absolute path of errors.md.
+    """
+    here = Path(__file__).resolve().parent
+    for path in (here / "errors.md", here.parents[1] / "docs" / "errors.md"):
+        if path.is_file():
+            return str(path)
+    return str(here / "errors.md")
 
 
 class SelfGraphError(Exception):
@@ -381,21 +517,24 @@ class SelfGraphError(Exception):
 
     @property
     def docs(self) -> str:
-        """The docs section for this error's code, at the installed release.
+        """The docs section for this error's code, at the installed release (main for a dev build).
+
+        Only a dev build is unreleased; a release candidate links to its own tag, as in TypeScript.
 
         @return (str): the URL.
         """
         from . import __version__
 
-        return f"{DOCS_URL.format(version=__version__)}#{self.code}"
+        ref = "main" if "dev" in __version__ else f"v{__version__}"
+        return f"{DOCS_URL.format(ref=ref)}#{self.code}"
 
     @property
     def agent_guide(self) -> str:
         """The same docs section in the copy installed with the package, readable without a network.
 
-        @return (str): the path, relative to the Python environment.
+        @return (str): the absolute path, with the code's section.
         """
-        return f"{AGENT_GUIDE}#{self.code}"
+        return f"{_agent_guide()}#{self.code}"
 
     def to_dict(self) -> dict[str, Any]:
         """The error as JSON-ready fields, as the MCP server returns it.
@@ -490,15 +629,88 @@ class InternalError(SelfGraphError):
 
 
 CLOSED_MESSAGE = "this SelfGraph is closed; create a new SelfGraph to keep using the store"
+CLOSED_WRITE_MESSAGE = (
+    "this SelfGraph was closed while a write was running and the write did not finish; run it again on a new SelfGraph"
+)
 LLM_HINT = "pass llm= to SelfGraph (or set SELFGRAPH_LLM_PROVIDER and SELFGRAPH_LLM_MODEL)"
 EMBEDDER_HINT = "pass embedder= to SelfGraph"
 RERANK_EMBEDDER_HINT = "pass embedder= to SelfGraph to rerank by embeddings"
-STORE_CLOSED_MESSAGE = "this store is closed; create a new store for each SelfGraph"
+STORE_CLOSED_MESSAGE = (
+    "this store is closed because its last SelfGraph closed or close() was called on it; open a new store"
+)
 TOKEN_HINT = "pass auth=TOKEN to HydraDBStore (or set SELFGRAPH_AUTH)"
 STORE_KUZU_HINT = 'pass store="kuzu" (or SELFGRAPH_STORE=kuzu)'
+STORE_HYDRADB_HINT = 'pass store="hydradb" (or SELFGRAPH_STORE=hydradb)'
+STORE_SQLITE_HINT = 'pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
 OTHER_ENGINE_HINT = 'pass store="neo4j" (or store="memgraph")'
 DECAY_HINT = "run maintenance.decay(dry_run=False) first"
+RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
+
+
+def on_path(name: str) -> str | None:
+    """Find an executable in the non-empty PATH entries only.
+
+    shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
+    `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
+
+    @param name (str): the command, such as docker.
+    @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        for suffix in suffixes if folder else ():
+            path = os.path.join(folder, name + suffix)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
+def pip_command() -> list[str]:
+    """The command that installs packages into this interpreter, through uv when it is on the path.
+
+    @return (list[str]): the command, before the package specs.
+    """
+    uv = on_path("uv")
+    return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
+
+
+def install_command(*extras: str) -> str:
+    """The shell command that adds selfgraph extras the way this selfgraph was installed: uv tool, pipx, or pip.
+
+    A uv tool or pipx environment keeps a receipt in its folder, and a plain pip install there is lost on the next
+    tool upgrade, so the command goes through the tool instead. Any other environment gets a pip command bound to
+    this interpreter, because agents run <venv>/bin/selfgraph without activating the venv, and a bare pip there
+    can belong to another environment.
+
+    @param extras (str): the extras to add, such as kuzu.
+    @return (str): the command, such as `uv tool install "selfgraph[mcp,kuzu]" --force`.
+    """
+    prefix = Path(sys.prefix)
+    try:
+        receipt = (prefix / "uv-receipt.toml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        receipt = None
+    if receipt is not None:
+        entry = re.search(r'\{\s*name\s*=\s*"selfgraph"[^}]*\}', receipt)
+        kept = re.search(r"extras\s*=\s*\[([^\]]*)\]", entry.group(0)) if entry else None
+        names = dict.fromkeys([*re.findall(r'"([^"]+)"', kept.group(1) if kept else ""), *extras])
+        return f'uv tool install "selfgraph[{",".join(names)}]" --force'
+    if (prefix / "pipx_metadata.json").is_file():
+        from importlib.metadata import PackageNotFoundError, requires
+
+        try:
+            requirements = requires("selfgraph") or []
+        except PackageNotFoundError:
+            requirements = []
+        wanted = [
+            requirement.split(";")[0].strip()
+            for requirement in requirements
+            if any(re.search(rf"extra\s*==\s*['\"]{re.escape(extra)}['\"]", requirement) for extra in extras)
+        ]
+        return "pipx inject selfgraph " + " ".join(f'"{name}"' for name in wanted or extras)
+    pip = " ".join(f'"{part}"' if " " in part else part for part in pip_command())
+    return f'{pip} "selfgraph[{",".join(extras)}]"'
 
 
 def needs_llm(what: str) -> ValidationError:
@@ -517,6 +729,18 @@ def read_only_store(call: str) -> StoreError:
     @return (StoreError): the error, with code read_only_store.
     """
     return StoreError(f"the postgres store is read-only and refuses {call}", code="read_only_store")
+
+
+def missing_store(where: str, field: str) -> StoreError:
+    """The error for a read-only open of a store that does not exist, which read-only mode never creates.
+
+    @param where (str): what is missing, such as "no store exists at '/data/g.kuzu'".
+    @param field (str): the setting that names the store, uri or database.
+    @return (StoreError): the error, with code database_not_found.
+    """
+    return StoreError(
+        f"{where}; read-only mode opens an existing store and never creates one", code="database_not_found", field=field
+    )
 
 
 def unsupported_read(what: str) -> StoreError:
@@ -566,13 +790,19 @@ _SURFACE_HINTS = (
     (EMBEDDER_HINT, "which only the SDK can take; use --seeds bm25 or synonyms here"),
     (TOKEN_HINT, "pass --auth TOKEN (or SELFGRAPH_AUTH)"),
     (STORE_KUZU_HINT, "pass --store kuzu (or SELFGRAPH_STORE=kuzu)"),
+    (STORE_HYDRADB_HINT, "pass --store hydradb (or SELFGRAPH_STORE=hydradb)"),
+    (STORE_SQLITE_HINT, "pass --store sqlite (or SELFGRAPH_STORE=sqlite)"),
     (OTHER_ENGINE_HINT, "pass --store neo4j (or memgraph)"),
     (DECAY_HINT, "run maintenance decay --apply first"),
     (KEY_SOURCES, "--llm-api-key (or SELFGRAPH_LLM_API_KEY)"),
     *(
         (setting_hint(key), f"--{key.replace('_', '-')} (or SELFGRAPH_{key.upper()})")
-        for key in ("uri", "llm_provider", "llm_model")
+        for key in ("uri", "llm_provider", "llm_model", "llm_api_key_env", "llm_max_tokens", "start_local")
     ),
+)
+_MCP_HINTS = (
+    (DECAY_HINT, "call maintenance_decay with dry_run false first"),
+    (RETYPE_HINT, "call retype_entity to change its type"),
 )
 
 _CONNECT_CODES = {
@@ -581,6 +811,15 @@ _CONNECT_CODES = {
     errno.EHOSTUNREACH: "host unreachable",
     errno.ETIMEDOUT: "connection timed out",
 }
+_LOST_MARKERS = (
+    "defunct connection",
+    "closed by server",
+    "connection reset",
+    "socket closed unexpectedly",
+    "broken pipe",
+)
+_CONNECT_MARKERS = ("couldn't connect", "failed to connect", "failed to establish", "connecting to")
+_DROPPED_MARKERS = ("read econnreset", "write econnreset", "write epipe")
 _LOOKUP_CODES = {socket.EAI_NONAME: "host not found", socket.EAI_AGAIN: "host lookup failed"}
 _DANGLING = re.compile(r":[\s.]*$")
 _DRIVER_BOILERPLATE = re.compile(
@@ -589,14 +828,15 @@ _DRIVER_BOILERPLATE = re.compile(
 )
 
 
-def surface_hint(message: str) -> str:
+def surface_hint(message: str, mcp: bool = False) -> str:
     """Reword a library message for the CLI and MCP server, which take the LLM from flags or the environment.
 
     @param message (str): the library message.
+    @param mcp (bool): word the SDK calls that have an MCP tool as that tool, for the MCP server.
     @return (str): the message with the library setting hints (llm=, auth=, store=, uri=, llm_model=, and the like)
         replaced by the flag hints.
     """
-    for library, surface in _SURFACE_HINTS:
+    for library, surface in (*_MCP_HINTS, *_SURFACE_HINTS) if mcp else _SURFACE_HINTS:
         message = message.replace(library, surface)
     return message
 
@@ -744,6 +984,18 @@ def connection_reason(exc: BaseException) -> str:
     @return (str): the phrase, or the error's reason.
     """
     return _connect_failure(exc, set()) or error_reason(exc)
+
+
+def connection_lost(exc: BaseException) -> bool:
+    """Report whether a driver error says an open connection dropped, rather than that a connection could not be made.
+
+    @param exc (BaseException): the driver error.
+    @return (bool): True when the server or the network closed a connection that was already open.
+    """
+    lowered = str(exc).lower()
+    if any(k in lowered for k in _DROPPED_MARKERS):
+        return True
+    return any(k in lowered for k in _LOST_MARKERS) and not any(k in lowered for k in _CONNECT_MARKERS)
 
 
 def error_reason(exc: BaseException) -> str:

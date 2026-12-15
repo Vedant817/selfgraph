@@ -10,6 +10,7 @@ for _path in (os.path.join(_ROOT, "src"), os.path.join(_ROOT, "tests")):
 
 if worker := os.environ.get("PYTEST_XDIST_WORKER"):
     os.environ["KUZU_PATH"] = f"{os.environ.get('KUZU_PATH') or '/tmp/selfgraph_kuzu_test'}-{worker}"
+    os.environ["SQLITE_PATH"] = f"{os.environ.get('SQLITE_PATH') or '/tmp/selfgraph_sqlite_test.db'}-{worker}"
 
 from helpers import (  # noqa: E402
     CYPHER_URI,
@@ -17,9 +18,12 @@ from helpers import (  # noqa: E402
     FALKOR_PORT,
     HYDRADB_TOKEN,
     HYDRADB_URI,
+    KUZU,
     KUZU_PATH,
     NEO4J_URI,
+    SQLITE_PATH,
     TEST_STORE,
+    EmbeddedStore,
     neo4j_auth,
 )
 
@@ -58,15 +62,25 @@ def _wipe_bolt(uri, auth, database=None):
 
 
 def _wipe_kuzu():
-    from selfgraph.stores.kuzu import _SCHEMA, KuzuStore
+    from selfgraph.stores.kuzu import _SCHEMA
 
-    store = KuzuStore(KUZU_PATH)
+    store = EmbeddedStore(KUZU_PATH)
     for stmt in _SCHEMA:
         try:
             store._conn.execute(stmt)
         except Exception:
             pass
     store._conn.execute("MATCH (n:N) DETACH DELETE n")
+
+
+def _wipe_sqlite():
+    import sqlite3
+
+    conn = sqlite3.connect(SQLITE_PATH)
+    for table in ("edges", "nodes"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.commit()
+    conn.close()
 
 
 def _wipe_falkordb():
@@ -82,8 +96,10 @@ def _wipe_falkordb():
 
 @pytest.fixture(autouse=True)
 def _wipe_store():
-    if TEST_STORE == "kuzu":
+    if KUZU:
         _wipe_kuzu()
+    elif TEST_STORE == "sqlite":
+        _wipe_sqlite()
     elif TEST_STORE == "falkordb":
         _wipe_falkordb()
     elif TEST_STORE == "hydradb":

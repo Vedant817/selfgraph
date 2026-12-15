@@ -33,6 +33,76 @@ beforeAll(async () => {
 });
 afterAll(close);
 
+it("repeats table labels in retrieved markdown continuations", async () => {
+  const header = "| Region | FY2024 | FY2023 |\n|---|---|---|\n";
+  const table =
+    header + Array.from({ length: 60 }, (_, i) => `| Unit ${i} | 42 | 31 |\n`).join("") + "| Aurora | 917 | 608 |";
+  const g = graph();
+  const { source_version: sv } = await g.insert.text(table, { source_id: "sales", chunking: "markdown", facts: {} });
+  const chunks = chunkMarkdown(table);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(chunks.every((c) => c.text.startsWith(`${header}| `))).toBe(true);
+  const result = await g.retrieve("Aurora", { numbered: true, budget_tokens: 4096 });
+  const passage = result.evidence?.find((e) => e.text.includes("Aurora"));
+  expect(passage?.id).toBe(`${sv}:chunk:${chunks.at(-1)!.index}`);
+  expect(passage?.text.startsWith(header)).toBe(true);
+});
+
+it("markdown table scan stays linear on long tab runs", () => {
+  setTokenizer(null);
+  try {
+    const tabs = "\t".repeat(50_000);
+    const header = "| a | b |\n|---|---|\n";
+    const rows = Array.from({ length: 60 }, (_, i) => `| ${i} | ${i * 7} |\n`).join("");
+    const doc = `#${tabs}Sales\n${header}${rows}| big |${tabs}x |\n#${tabs}|\n`;
+    const began = performance.now();
+    const chunks = chunkMarkdown(doc, { max_tokens: 64, overlap_tokens: 0 });
+    expect(performance.now() - began).toBeLessThan(5000);
+    expect(chunks.find((c) => c.text.includes("| 59 | 413 |"))?.text.startsWith(header)).toBe(true);
+    const cps = Array.from(doc);
+    for (const c of chunks) expect(c.text.includes(cps.slice(c.start_offset, c.end_offset).join(""))).toBe(true);
+  } finally {
+    setTokenizer(getEncoding("cl100k_base"));
+  }
+});
+
+it.each([false, true])("keeps table headers local and bounded (fallback %s)", (fallback) => {
+  if (fallback) setTokenizer(null);
+  try {
+    const a = "| West \\| East | Sales |\n|:---|---:|\n";
+    const b = "Place | Costs\n--- | ---\n";
+    const small = a + "| Paris | 2 |\n";
+    expect(chunkMarkdown(small).map((c) => c.text)).toEqual([small]);
+    const text = "# Sales 🚀\n" + a + "| Paris | 2 |\n".repeat(40) + "\n" + b + "Rome | 3\n".repeat(40);
+    const chunks = chunkMarkdown(text, { max_tokens: 48, overlap_tokens: 0 });
+    expect(chunks.every((c) => countTokens(c.text) <= 48)).toBe(true);
+    for (const [name, header] of [
+      ["Paris", a],
+      ["Rome", b],
+    ] as const) {
+      const pieces = chunks.filter((c) => c.text.includes(name));
+      expect(pieces.length).toBeGreaterThan(1);
+      expect(pieces.every((c) => c.text.startsWith(header) && c.section === "Sales 🚀")).toBe(true);
+      for (const c of pieces.slice(1))
+        expect(c.text).toBe(header + Array.from(text).slice(c.start_offset, c.end_offset).join(""));
+    }
+    const wide = "A | B\r\n---|---\r\n" + "A | 💵\r\n".repeat(10);
+    expect(chunkMarkdown(wide, { max_tokens: 8 }).every((c) => countTokens(c.text) <= 8)).toBe(true);
+    const fenced = "~~~md\n" + small.repeat(8) + "~~~";
+    for (const [doc, size] of [
+      [fenced, 48],
+      [small, 2],
+    ] as const) {
+      const parts = chunkMarkdown(doc, { max_tokens: size, overlap_tokens: 0 });
+      expect(
+        parts.every((c) => c.text === doc.slice(c.start_offset, c.end_offset) && countTokens(c.text) <= size),
+      ).toBe(true);
+    }
+  } finally {
+    setTokenizer(getEncoding("cl100k_base"));
+  }
+});
+
 it("chunkMarkdown splits on headings outside fences and keeps each section", () => {
   const chunks = chunkMarkdown(DOC);
   expect(chunks.map((c) => [c.index, c.section])).toEqual(SECTIONS.map((s, i) => [i, s]));
@@ -74,7 +144,7 @@ it("numbered retrieve numbers the section line with its passage", async () => {
   const result = await g.retrieve("Ann widget install", { numbered: true });
   const install = result.evidence?.find((r) => r.id === `${sv}:chunk:2`);
   expect(install?.kind).toBe("passage");
-  expect(install?.text).toBe("[section: Guide > Install]\n## Install\r\nAnn installs the Widget.");
+  expect(install?.text).toBe("[section: Guide > Install]\n## Install\nAnn installs the Widget.");
   const n = install?.n;
   const lines = result.context.split("\n");
   const at = lines.indexOf(`SOURCE #${n} | [section: Guide > Install]`);
@@ -235,6 +305,19 @@ it.each([false, true])("markdown zero overlap preserves every character with fal
   } finally {
     setTokenizer(getEncoding("cl100k_base"));
   }
+});
+
+it("reads a backtick fence line with a later backtick as text", () => {
+  const cases: Array<[string, string[]]> = [
+    ["```npm install``` installs it.", ["Setup", "Pricing"]],
+    ["  ````a``b````", ["Setup", "Pricing"]],
+    ["``` a`", ["Setup", "Pricing"]],
+    ["```sh title", ["Setup"]],
+    ["~~~ a`b", ["Setup"]],
+  ];
+  const sections = (line: string) =>
+    chunkMarkdown(`# Setup\nRun this:\n${line}\n\n# Pricing\nThe plan costs $5.\n`).map((c) => c.section);
+  expect(cases.map(([line]) => [line, sections(line)])).toEqual(cases);
 });
 
 it("markdown keeps a fenced block whole when its edge fits the budget", () => {

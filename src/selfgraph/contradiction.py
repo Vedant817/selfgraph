@@ -11,7 +11,8 @@ from . import _ops
 from ._payload import context_payload
 from ._serde import L_ENTITY, decode_entity
 from ._tracing import traced
-from .errors import ExtractionError
+from .errors import ExtractionError, SelfGraphError
+from .llm.base import summarize_error
 from .models import InsertWarning, Relation
 from .protocols import LLMClient
 
@@ -111,6 +112,11 @@ async def judge_contradictions(
                 code="invalid_llm_output",
                 field="retired",
             ) from exc
+        except SelfGraphError:
+            raise
+        except Exception as exc:
+            reason = summarize_error(exc, getattr(llm, "base_url", None))
+            raise ExtractionError(f"LLM contradiction judge failed: {reason}") from exc
         for number in dict.fromkeys(verdict.retired):
             if 1 <= number <= len(open_edges):
                 edge = open_edges[number - 1]

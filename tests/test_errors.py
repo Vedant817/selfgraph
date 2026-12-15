@@ -1,17 +1,19 @@
 import ast
 import asyncio
 import errno
+import os
 import pathlib
 import re
 import socket
 import sys
 import types
+from datetime import datetime, timezone
 from decimal import InvalidOperation
 from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from helpers import DriverError, FakeLLM, error_links, new_graph, run, unique_ns
+from helpers import DriverError, FakeLLM, error_links, new_graph, run, skip_without_cypher, unique_ns
 
 from selfgraph import (
     Extraction,
@@ -24,6 +26,7 @@ from selfgraph import (
     StoreError,
     TransientError,
     ValidationError,
+    runtime,
 )
 from selfgraph._install import plan_install
 from selfgraph._serde import decode_entity
@@ -43,7 +46,9 @@ from selfgraph.mcp import server as mcp_server
 from selfgraph.mcp.server import run_cypher
 from selfgraph.models import as_input
 from selfgraph.resolution import ResolutionDecision
-from selfgraph.runtime import GraphSettings, check_settings, settings_from_env
+from selfgraph.runtime import GraphSettings, build_graph, check_settings, settings_from_env
+from selfgraph.stores._cypher import query_error
+from selfgraph.stores.cypher import _translate_cypher_error
 from selfgraph.stores.kuzu import _kuzu_error
 from selfgraph.stores.pg_hydradb import PgHydraDBStore
 
@@ -100,10 +105,29 @@ class _BusyGraph:
         raise RuntimeError("Query timed out")
 
 
-def _busy_falkordb(monkeypatch):
-    """A FalkorDBStore, over a stand-in client module, whose graph times out every query.
+class _DroppedGraph:
+    async def query(self, query, params):
+        raise ConnectionError("Connection closed by server.")
+
+
+class _RefusedGraph:
+    async def query(self, query, params):
+        raise ConnectionError(
+            "Error 111 connecting to localhost:6379. Connect call failed."
+        ) from ConnectionRefusedError(errno.ECONNREFUSED, "Connect call failed")
+
+
+class _RowsGraph:
+    async def query(self, query, params):
+        return types.SimpleNamespace(header=[[1, "x"]], result_set=[[1], [2], [3]])
+
+
+def _busy_falkordb(monkeypatch, graph=None, resultset_size=-1):
+    """A FalkorDBStore over a stand-in client module whose graph times out every query, unless another is given.
 
     @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param graph (Any): the stand-in graph that answers queries, or None for one that times out.
+    @param resultset_size (Any): what the server reports for RESULTSET_SIZE, or an exception it raises.
     @return (FalkorDBStore): the store.
     """
     module = types.ModuleType("falkordb.asyncio")
@@ -113,8 +137,21 @@ def _busy_falkordb(monkeypatch):
     from selfgraph.stores.falkordb import FalkorDBStore
 
     store = FalkorDBStore()
-    store._graph = _BusyGraph()
+    store._graph = graph or _BusyGraph()
+    store._db = types.SimpleNamespace(config_get=AsyncMock(side_effect=[resultset_size]))
     return store
+
+
+def test_falkordb_run_cypher_raises_at_the_server_resultset_size(monkeypatch):
+    with pytest.raises(StoreError) as caught:
+        run(_busy_falkordb(monkeypatch, _RowsGraph(), 3).run_cypher("RETURN 1", max_rows=10))
+    assert caught.value.code == "cypher_run_limit" and caught.value.field is None
+    assert str(caught.value) == (
+        "run_cypher stopped the query at the FalkorDB server's RESULTSET_SIZE cap of 3 rows, which drops any rows past it"
+    )
+    for cap, max_rows in ((-1, None), (4, None), (RuntimeError("denied"), None), (3, 2)):
+        store = _busy_falkordb(monkeypatch, _RowsGraph(), cap)
+        assert len(run(store.run_cypher("RETURN 1", max_rows=max_rows)).rows) == 3
 
 
 def _without_kuzu(monkeypatch, path):
@@ -127,6 +164,54 @@ def _without_kuzu(monkeypatch, path):
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, "kuzu", None)
         return KuzuStore(path)
+
+
+def _kuzu_left_behind(monkeypatch, home):
+    """Build the default store in a folder whose only graph is its default Kuzu file.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param home (Path): an empty folder to use as the home folder.
+    @return (GraphStore): the store; raises StoreError first.
+    """
+    home.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setenv("HOME", str(home))
+        patch.setenv("USERPROFILE", str(home))
+        patch.chdir(home)
+        os.makedirs(os.path.dirname(runtime._default_store_path()))
+        open(runtime._default_store_path(), "w").close()
+        return runtime._build_store(GraphSettings())
+
+
+def _no_local_node(monkeypatch, home):
+    """Initialize the local HydraDB store with no node running for the project.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param home (Path): an empty folder to use as the home folder.
+    @return (None): nothing; raises StoreError first.
+    """
+    home.mkdir()
+    with monkeypatch.context() as patch:
+        for key in ("HOME", "USERPROFILE", "PATH"):
+            patch.setenv(key, str(home))
+        patch.chdir(home)
+        graph = build_graph(GraphSettings(store="hydradb"))
+        try:
+            run(graph.initialize())
+        finally:
+            run(graph.close())
+
+
+def _core_profile(monkeypatch, call):
+    """Run an MCP tool call while the server serves the core tool profile.
+
+    @param monkeypatch (pytest.MonkeyPatch): the test's monkeypatch.
+    @param call (Callable[[], Any]): the call, returning a coroutine.
+    @return (Any): the call's result.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_server, "_settings", settings_from_env(tools="core"))
+        return run(call())
 
 
 def _old_kuzu(monkeypatch, path):
@@ -232,7 +317,7 @@ def test_unsupported_hydradb_version_reaches_api_cli_and_mcp(monkeypatch, capsys
     assert caught.value.hint in err
 
     async def call():
-        await mcp_server.configure(settings_from_env())
+        await mcp_server.configure(settings_from_env(tools="all"))
         try:
             return await mcp_server.build_server().call_tool("get_schema", {})
         finally:
@@ -262,6 +347,7 @@ def test_every_code_is_documented_and_its_hint_is_the_first_paragraph_of_its_sec
     assert _warning_codes() <= WARNING_HINTS.keys()
 
 
+@skip_without_cypher
 def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     with monkeypatch.context() as hydra:
         _hydradb_server(hydra, "Neo4j/5.26.0 compatible - SlateDBGraph/0.4.0")
@@ -285,6 +371,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     }
     run(g.relations.uncertify(moved))
     run(g.entities.unmerge(merge_id))
+    chained = run(g.entities.merge("company:acme", "company:globex")).merges[0].id
+    run(g.entities.create("Initech", "Company"))
+    run(g.entities.merge("company:initech", "company:acme"))
     schema = {"relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}]}
     gs = new_graph(store=g.store, namespace=unique_ns("codes"), schema=schema, contradiction="supersede")
     run(
@@ -294,6 +383,8 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     )
     retired = run(gs.relations.list()).items[0].id
     run(gs.insert.facts({"relations": [{**WORKS_AT, "to_entity": "company:globex", "event_time": "2025-01-01"}]}))
+    liked = run(gs.preferences.create("person:ada", "employer", "company:acme")).id
+    run(gs.preferences.create("person:ada", "employer", "company:acme", stance="disinterest"))
     closed_graph = SelfGraph(store=HydraDBStore(CLOSED_PORT, auth="token"))
     run(closed_graph.close())
     closed_store = HydraDBStore(CLOSED_PORT, auth="token")
@@ -303,6 +394,10 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
     denied = type("PostgresError", (Exception,), {"sqlstate": "42501"})("permission denied for table people")
     llm = LLMConfig(provider="openai", model="gpt-4o-mini")
     strict = {"schema": {"entities": [{"name": "Person"}]}, "schema_mode": "strict"}
+    bare = SelfGraph(store=g.store, namespace=unique_ns("bare"), schema_mode="strict")
+    versioned = unique_ns("versioned")
+    run(SelfGraph(store=g.store, namespace=versioned, schema={"version": "2"}).entities.create("Ann", "Person"))
+    outdated = SelfGraph(store=g.store, namespace=versioned, schema={"version": "1"})
     triggers = {
         "credential_in_project": lambda: plan_install(
             ["cursor"],
@@ -319,8 +414,9 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "invalid_setting": lambda: check_settings(GraphSettings(store="bogus")),
         "llm_required": lambda: check_settings(GraphSettings(level="max")),
         "embedder_required": lambda: SelfGraph(store=g.store, seeds="embeddings"),
-        "schema_required": lambda: check_settings(GraphSettings(schema_mode="strict")),
+        "schema_required": lambda: bare.entities.list(),
         "schema_violation": lambda: g.insert.facts({"entities": [{"name": "Bo", "type": "Robot"}]}, **strict),
+        "schema_outdated": lambda: outdated.entities.create("Bo", "Person"),
         "immutable_identity": lambda: g.entities.update("person:ada", type="Robot"),
         "unknown_reference": lambda: g.relations.create("person:ada", "KNOWS", "person:nobody"),
         "external_id_conflict": lambda: g.insert.facts(
@@ -332,14 +428,23 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
             }
         ),
         "relation_invalidated": lambda: gs.relations.certify(retired, by="test"),
+        "preference_invalidated": lambda: gs.preferences.update(liked, strength=0.5),
         "merge_reverted": lambda: g.entities.unmerge(merge_id),
+        "merge_order": lambda: g.entities.unmerge(chained),
         "invalid_cursor": lambda: g.entities.list(cursor="bogus"),
         "invalid_resolver_decision": lambda: g.insert.facts(
             {"entities": [{"name": "Cy", "type": "Person"}]}, resolver=_Resolver("person:nobody")
         ),
         "read_only_query": lambda: run_cypher("CREATE (n)"),
+        "remote_code_disabled": lambda: mcp_server.index_code(paths=["https://example.test/team/app.git"]),
+        "profile_required": lambda: _core_profile(
+            monkeypatch, lambda: mcp_server.insert_text("x", source_id="s", replace_source=True)
+        ),
+        "tool_not_served": lambda: _raise(mcp_server._unknown_tool("insert_text", True, "core", True)),
         "cypher_query_limit": lambda: g.run_cypher("RETURN 1 // " + " " * 65_536),
+        "cypher_run_limit": lambda: g.run_cypher("UNWIND range(1, 2) AS i RETURN i", max_rows=1),
         "scan_too_large": lambda: g.maintenance.duplicate_entities(max_comparisons=1),
+        "delete_limit": lambda: g.maintenance.prune(older_than=datetime.now(timezone.utc), max_delete=0, dry_run=False),
         "missing_package": lambda: _without_kuzu(monkeypatch, str(tmp_path / "missing")),
         "outdated_package": lambda: _old_kuzu(monkeypatch, str(tmp_path / "old")),
         "not_found": lambda: g.entities.delete("person:nobody"),
@@ -362,6 +467,8 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "store_closed": lambda: SelfGraph(store=closed_store).entities.list(),
         "store_unreachable": lambda: SelfGraph(store=Neo4jStore(CLOSED_PORT, auth=("neo4j", "pw"))).entities.list(),
         "store_locked": lambda: _raise(_kuzu_error(RuntimeError("IO exception: Could not set lock on file : g"), "x")),
+        "store_migration_required": lambda: _kuzu_left_behind(monkeypatch, tmp_path / "left"),
+        "store_not_started": lambda: _no_local_node(monkeypatch, tmp_path / "nonode"),
         "store_auth_failed": lambda: _raise(no_token._error(DriverError("Neo.ClientError.Security.Unauthorized", ""))),
         "database_not_found": lambda: _raise(hydradb._error(DriverError("", "database does not exist"))),
         "wrong_engine": lambda: _raise(hydradb._error(DriverError("", "unsupported protocol version"))),
@@ -371,6 +478,7 @@ def test_every_code_comes_back_from_a_real_call(monkeypatch, tmp_path):
         "write_too_large": lambda: hydradb.upsert_node("n", "Entity", "x", {"id": "x", "blob": "x" * 3_000_000}),
         "write_conflict": lambda: _raise(hydradb._error(DriverError("", "transaction conflict"))),
         "store_busy": lambda: _busy_falkordb(monkeypatch).run_cypher("RETURN 1"),
+        "connection_lost": lambda: _busy_falkordb(monkeypatch, _DroppedGraph()).run_cypher("RETURN 1"),
         "internal_error": lambda: _raise(internal_error(RuntimeError("boom"))),
     }
     codes |= {code: _code(call) for code, call in triggers.items()}
@@ -388,6 +496,78 @@ def test_the_identity_and_cursor_errors_name_their_argument():
     with pytest.raises(SelfGraphError) as raised:
         run(g.entities.list(cursor="bogus"))
     assert (raised.value.code, raised.value.field) == ("invalid_cursor", "cursor")
+
+
+class Foo:
+    """A class JSON cannot hold."""
+
+
+def _documented_messages():
+    """Every backticked message in the last column of a docs/errors.md Messages table.
+
+    @return (set[str]): the messages.
+    """
+    part = DOCS[DOCS.index("\n## Messages\n") :]
+    return set(re.findall(r"^\|.*\| `([^`]+)` \|$", part, re.M))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), Foo()])
+def test_a_value_json_cannot_hold_reports_the_documented_message(value):
+    g = new_graph()
+    with pytest.raises(ValidationError) as raised:
+        run(g.entities.create("Ada", "Person", properties={"score": value}))
+    assert str(raised.value).replace("properties", "<field>", 1) in _documented_messages()
+
+
+def test_a_dropped_connection_is_retryable_and_a_failed_connect_is_not(monkeypatch):
+    from neo4j.exceptions import ServiceUnavailable
+
+    uri = "bolt://127.0.0.1:7687"
+    dropped = [
+        ServiceUnavailable("Failed to read from defunct connection IPv4Address(('127.0.0.1', 7687))"),
+        ServiceUnavailable("Failed to connect to server. Caused by: read ECONNRESET"),
+        ServiceUnavailable("Connection was closed by server"),
+    ]
+    failed = [
+        ServiceUnavailable(
+            "Couldn't connect to 127.0.0.1:7687:\nConnection to 127.0.0.1:7687 closed with incomplete handshake"
+        ),
+        ServiceUnavailable("Failed to connect to server. Caused by: connect ECONNREFUSED 127.0.0.1:7687"),
+    ]
+    mapped = [query_error(exc, uri, None, "Cypher", lambda _: False) for exc in dropped + failed]
+    assert [(type(e), e.code, e.retryable) for e in mapped] == [(TransientError, "connection_lost", True)] * 3 + [
+        (StoreError, "store_unreachable", False)
+    ] * 2
+    assert str(mapped[2]) == "lost the connection to bolt://127.0.0.1:7687: Connection was closed by server"
+    with pytest.raises(TransientError) as caught:
+        run(_busy_falkordb(monkeypatch, _DroppedGraph()).run_cypher("RETURN 1"))
+    assert (caught.value.code, str(caught.value)) == (
+        "connection_lost",
+        "lost the connection to FalkorDB at localhost:6379: Connection closed by server",
+    )
+    with pytest.raises(StoreError) as refused:
+        run(_busy_falkordb(monkeypatch, _RefusedGraph()).run_cypher("RETURN 1"))
+    assert (refused.value.code, refused.value.retryable, str(refused.value)) == (
+        "store_unreachable",
+        False,
+        "failed connecting to FalkorDB at localhost:6379: connection refused",
+    )
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        async def check():
+            loop = asyncio.get_running_loop()
+            accepting = loop.run_in_executor(None, lambda: server.accept()[0].close())
+            store = Neo4jStore(f"bolt://127.0.0.1:{server.getsockname()[1]}", auth=("neo4j", "x"))
+            try:
+                with pytest.raises(StoreError) as caught:
+                    await store.run_cypher("RETURN 1")
+            finally:
+                await store.close()
+                await accepting
+            return caught.value
+
+        err = run(check())
+    assert (type(err), err.code, err.retryable) == (StoreError, "store_unreachable", False)
 
 
 def test_a_failed_connection_reads_in_plain_words():
@@ -417,6 +597,19 @@ def test_an_error_carries_its_code_hint_retryability_and_both_docs_links():
         **error_links("not_found"),
     }
     assert [TransientError().retryable, StoreError().retryable] == [True, False]
+    guide, _, section = missing.agent_guide.partition("#")
+    assert pathlib.Path(guide).is_absolute() and section == "not_found"
+    assert f"#### `{section}`" in pathlib.Path(guide).read_text(encoding="utf-8")
+
+
+def test_docs_link_uses_the_release_tag_and_main_for_a_dev_build(monkeypatch):
+    import selfgraph
+
+    base = "https://github.com/hydra-db/selfgraph/blob/{}/docs/errors.md#not_found"
+    monkeypatch.setattr(selfgraph, "__version__", "0.3.0")
+    assert NotFoundError("Entity", "person:nobody").docs == base.format("v0.3.0")
+    monkeypatch.setattr(selfgraph, "__version__", "0.3.1.dev0")
+    assert NotFoundError("Entity", "person:nobody").docs == base.format("main")
 
 
 def test_a_missing_entity_names_the_namespace_and_the_closest_id_of_its_type():
@@ -437,6 +630,24 @@ def test_a_missing_entity_names_the_namespace_and_the_closest_id_of_its_type():
     for typo in ("person:zeld", "person:zalda"):
         with pytest.raises(NotFoundError, match="; did you mean 'person:zelda'\\?$"):
             run(g.entities.delete(typo))
+
+
+def test_reads_name_the_namespace_and_the_closest_id_of_a_missing_entity():
+    ns = unique_ns("missing-read")
+    g = new_graph(namespace=ns)
+    run(g.insert.facts({"entities": [{"name": "Ada Lovelace", "type": "Person"}, {"name": "Acme", "type": "Company"}]}))
+    reads = (
+        lambda: g.neighbors("person:ada-lovelac"),
+        lambda: g.find_path("person:ada-lovelac", "company:acme"),
+        lambda: g.find_path("company:acme", "person:ada-lovelac"),
+        lambda: g.retrieve(entity_ids=["company:acme", "person:ada-lovelac"]),
+    )
+    for read in reads:
+        with pytest.raises(NotFoundError) as exc:
+            run(read())
+        assert str(exc.value) == (
+            f"Entity 'person:ada-lovelac' does not exist in namespace '{ns}'; did you mean 'person:ada-lovelace'?"
+        )
 
 
 @pytest.mark.parametrize(
@@ -465,7 +676,6 @@ def test_a_non_string_top_level_key_is_a_coded_error(facts):
     [
         ({"store": "bogus"}, "invalid_setting", "store"),
         ({"level": "max"}, "llm_required", None),
-        ({"schema_mode": "strict"}, "schema_required", None),
         ({"llm_timeout": "-1"}, "invalid_setting", "llm_timeout"),
     ],
 )
@@ -475,6 +685,7 @@ def test_settings_fail_with_a_narrow_code(settings, code, field):
     assert (exc.value.code, exc.value.to_dict().get("field")) == (code, field)
 
 
+@skip_without_cypher
 def test_query_failed_escapes_control_characters():
     assert escape_controls("a\x1b[2Jb\nc\td\x00\x7f\x85e") == "a\\x1b[2Jb\\nc\\td\\x00\\x7f\\x85e"
     assert escape_controls("a\u202eb") == "a\\u202eb"
@@ -489,6 +700,23 @@ def test_query_failed_escapes_control_characters():
     assert exc.value.code == "query_failed"
     assert "\x1b" not in str(exc.value)
     assert "\\x1b" in str(exc.value)
+
+
+def test_only_a_selfgraph_key_violation_is_retried():
+    neo4j, memgraph = (
+        "Neo.ClientError.Schema.ConstraintValidationFailed",
+        "Memgraph.ClientError.MemgraphError.MemgraphError",
+    )
+    cases = [
+        (neo4j, "Node(7) already exists with label `Employee` and property `name` = 'Jane Doe'", False),
+        (neo4j, "Node(7) already exists with label `Entity` and properties `id` = 'p:j', `ns` = 'x'", True),
+        (memgraph, "Unable to commit due to unique constraint violation on :Employee(name)", False),
+        (memgraph, "Unable to commit due to unique constraint violation on :Entity(id, ns)", True),
+    ]
+    mapped = [_translate_cypher_error(DriverError(code, message), "bolt://h:1", None) for code, message, _ in cases]
+    assert [(e.retryable, e.code) for e in mapped] == [
+        (retryable, "write_conflict" if retryable else "query_failed") for _, _, retryable in cases
+    ]
 
 
 @pytest.mark.parametrize("kind", ["list", "map"])
@@ -513,7 +741,7 @@ def test_cypher_result_depth_is_a_coded_error(kind):
     [
         (
             "invalid_argument",
-            "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range; for times, use an ISO 8601 value such as `2024-01-02T03:04:05Z` within years 1 to 9999.",
+            "An argument, input field, or option has an invalid value. Use the message and `field` to locate it and supply the required type, format, or range.",
         ),
         (
             "unknown_key",
@@ -545,7 +773,7 @@ def test_cypher_result_depth_is_a_coded_error(kind):
         ),
         (
             "store_closed",
-            "This store instance has been closed, possibly by closing its graph. Create a new store for the new graph; do not reuse the closed store.",
+            "This store instance has been closed because the last SelfGraph using it closed or close() was called on the store. Open a new store for the next graph; do not reuse the closed store.",
         ),
         (
             "store_unreachable",
@@ -561,7 +789,7 @@ def test_cypher_result_depth_is_a_coded_error(kind):
         ),
         (
             "database_not_found",
-            "The database named in the connection settings does not exist on the server. Correct the database name, or ask the user to create that database, then reconnect.",
+            "The database named in the connection settings does not exist: the server has no database of that name, or read-only mode found no store file or graph to open. Correct the database name or path, or ask the user to create that database, then reconnect.",
         ),
         (
             "wrong_engine",
@@ -585,3 +813,42 @@ def test_a_postgres_password_in_the_uri_query_stays_out_of_errors():
     with pytest.raises(ValidationError, match="unencoded character") as raw:
         PgHydraDBStore("postgresql://reader:sec/ret@db/app", graph="work")
     assert "sec/ret" not in str(raw.value)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected"),
+    [
+        (
+            ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", extras = ["mcp"] }]\n'),
+            'uv tool install "selfgraph[mcp,kuzu]" --force',
+        ),
+        (
+            ("uv-receipt.toml", '[tool]\nrequirements = [{ name = "selfgraph", specifier = "==0.3.0" }]\n'),
+            'uv tool install "selfgraph[kuzu]" --force',
+        ),
+        (("pipx_metadata.json", "{}"), 'pipx inject selfgraph "kuzu>=0.11.3"'),
+    ],
+)
+def test_the_install_command_goes_through_the_tool_that_installed_selfgraph(monkeypatch, tmp_path, receipt, expected):
+    from selfgraph.errors import install_command
+
+    if receipt:
+        (tmp_path / receipt[0]).write_text(receipt[1])
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    assert install_command("kuzu") == expected
+
+
+@pytest.mark.parametrize(
+    ("uv", "expected"),
+    [
+        ("/bin/uv", '/bin/uv pip install --python /venv/bin/python "selfgraph[kuzu]"'),
+        (None, '/venv/bin/python -m pip install "selfgraph[kuzu]"'),
+    ],
+)
+def test_the_install_command_outside_a_tool_installs_into_the_running_interpreter(monkeypatch, tmp_path, uv, expected):
+    from selfgraph.errors import install_command
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", "/venv/bin/python")
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: uv if name == "uv" else None)
+    assert install_command("kuzu") == expected

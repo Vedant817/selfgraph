@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeAll, expect, it } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 
 import {
   type Extraction,
@@ -12,6 +12,7 @@ import {
   type SelfGraphOptions,
 } from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
+import { passageDocs } from "../src/retrieval.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir } from "./helpers.js";
 
 const SIGNATURE = { signature: "def chargeCard(card)", path: "billing/cards.py" };
@@ -61,6 +62,136 @@ function suite(spec: StoreSpec): void {
     await g.insert.facts(facts);
     return g;
   };
+
+  it("folds accents and finds CJK words", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("José works at Café Münster in Zürich.", { source_id: "fr", facts: none });
+    await g.insert.text("安妮在阿克米公司工作。他们生产火箭。", { source_id: "zh", facts: none });
+    await g.insert.facts({ entities: [{ type: "Person", name: "Bob Café" }] });
+    for (const query of ["cafe", "Café", "CAFE"]) {
+      expect((await g.search(query)).hits.map((h) => [h.kind, h.matched])).toEqual([
+        ["entity", ["cafe"]],
+        ["passage", ["cafe"]],
+      ]);
+    }
+    for (const query of ["jose", "zurich", "火箭", "安妮"]) {
+      expect((await g.search(query)).hits.map((h) => h.kind)).toEqual(["passage"]);
+    }
+    await g.insert.facts({ entities: [{ type: "Drink", name: "Thé" }] });
+    expect((await g.search("thé")).hits.map((h) => h.id)).toEqual(["drink:thé"]);
+    await g.insert.text("Мой дом.", { source_id: "ru", facts: none });
+    expect((await g.search("мой")).hits.map((h) => h.kind)).toEqual(["passage"]);
+    expect((await g.search("мои")).hits).toEqual([]);
+  });
+
+  it("finds words inside unspaced Thai, Lao, Khmer, and Burmese text", async () => {
+    const g = open();
+    const unspaced = [
+      ["สมชายทำงานที่ธนาคารกรุงเทพ", "ธนาคาร"],
+      ["ສົມພອນເຮັດວຽກຢູ່ທະນາຄານ", "ທະນາຄານ"],
+      ["សុខដារាធ្វើការនៅធនាគារ", "ធនាគារ"],
+      ["အောင်ကျော်သည်ဘဏ်တွင်အလုပ်လုပ်သည်", "ဘဏ်"],
+    ] as const;
+    for (const [i, [text]] of unspaced.entries())
+      await g.insert.text(text, { source_id: `u${i}`, facts: { entities: [], relations: [] } });
+    const found = [];
+    for (const [, word] of unspaced) found.push((await g.search(word)).hits.map((h) => h.passage?.text));
+    expect(found).toEqual(unspaced.map(([text]) => [text]));
+  });
+
+  it("splits unspaced questions at names and question words", async () => {
+    const g = open();
+    await g.insert.facts({ entities: ["张伟", "田中太郎", "สมชาย"].map((name) => ({ type: "Person", name })) });
+    const reports = [];
+    for (const q of ["张伟在哪里工作？", "田中太郎はどこで働いていますか？", "สมชายทำงานที่ไหน"])
+      reports.push(await g.checkAnswerable(q));
+    expect(reports.map((r) => [r.verdict, r.terms.map((t) => [t.term, t.status])])).toEqual([
+      [
+        "partial",
+        [
+          ["张伟", "entity"],
+          ["工作", "missing"],
+        ],
+      ],
+      [
+        "partial",
+        [
+          ["田中太郎", "entity"],
+          ["働", "missing"],
+        ],
+      ],
+      [
+        "partial",
+        [
+          ["สมชาย", "entity"],
+          ["ทำงาน", "missing"],
+        ],
+      ],
+    ]);
+  });
+
+  it("keeps question words inside words and covers lone characters", async () => {
+    const g = open();
+    const passages = ["ผ้าฝ้ายราคาสองร้อยบาท", "张伟住在北京", "田中太郎は東京の会社で働いています"];
+    for (const [i, text] of passages.entries())
+      await g.insert.text(text, { source_id: `p${i}`, facts: { entities: [], relations: [] } });
+    await g.insert.facts({ entities: ["张伟", "田中太郎", "အောင်ကျော်"].map((name) => ({ type: "Person", name })) });
+    const questions = [
+      "ผ้าไหมราคาเท่าไหร่",
+      "อาคารไหม้เมื่อไหร่",
+      "အောင်ကျော်ဘာသာဘာသင်သလဲ",
+      "张伟教几何吗",
+      "张伟住哪里？",
+      "田中太郎はどこで働いていますか？",
+    ];
+    const reports = [];
+    for (const q of questions) reports.push(await g.checkAnswerable(q));
+    expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
+      ["not_answerable", "ผ้าไหมราคา:missing"],
+      ["not_answerable", "อาคารไหม้:missing"],
+      ["partial", "အောင်ကျော်:entity", "ဘာသာဘာသင်:missing"],
+      ["partial", "张伟:entity", "教几何:missing"],
+      ["answerable", "张伟:entity", "住:passage"],
+      ["answerable", "田中太郎:entity", "働:passage"],
+    ]);
+  });
+
+  it("needs lone kanji and Korean syllables to stand alone", async () => {
+    const g = open();
+    const passages = [
+      "田中太郎は銀行で働いています",
+      "田中太郎の祖父は医者です",
+      "田中太郎は住所を変えた",
+      "민수는 집중을 좋아해요",
+    ];
+    for (const [i, text] of [...passages, "ひろしは学生です"].entries())
+      await g.insert.text(text, { source_id: `p${i}`, facts: { entities: [], relations: [] } });
+    await g.insert.facts({ entities: ["田中太郎", "민수", "ひろし"].map((name) => ({ type: "Person", name })) });
+    const questions = [
+      "田中太郎はどこへ行きましたか？",
+      "田中太郎の父は誰ですか？",
+      "田中太郎はどこに住んでいますか？",
+      "민수 집 좋아해요?",
+      "ひろしはどこ？",
+    ];
+    const reports = [];
+    for (const q of questions) reports.push(await g.checkAnswerable(q));
+    expect(reports.map((r) => [r.verdict, ...r.terms.map((t) => `${t.term}:${t.status}`)])).toEqual([
+      ["partial", "田中太郎:entity", "行:missing"],
+      ["partial", "田中太郎:entity", "父:missing"],
+      ["partial", "田中太郎:entity", "住:missing"],
+      ["partial", "민수:entity", "집:missing", "좋아해요:passage"],
+      ["answerable", "ひろし:entity"],
+    ]);
+    await g.insert.text("田中太郎は北京に行きました", { source_id: "p5", facts: { entities: [], relations: [] } });
+    const report = await g.checkAnswerable(questions[0]!);
+    expect([report.verdict, ...report.terms.map((t) => `${t.term}:${t.status}`)]).toEqual([
+      "answerable",
+      "田中太郎:entity",
+      "行:passage",
+    ]);
+  });
 
   it("tuned defaults rank the causing incident above generic systems", async () => {
     const g = await agentGraph();
@@ -140,6 +271,17 @@ function suite(spec: StoreSpec): void {
     await g.insert.facts({ entities: ["parser", "HTTP2Parser"].map((name) => ({ type: "Function", name })) });
     const found = await g.retrieve("http parser", { rerank: "lexical", numbered: true });
     expect(found.evidence![0].text).toBe("HTTP2Parser [Function]");
+  });
+
+  it("retrieve quotes a passage no entity reaches", async () => {
+    const g = open();
+    const memo = "Ann leads the team at Acme. The quarterly budget was cut by forty percent because revenue fell.";
+    await g.insert.text(memo, { source_id: "memo" });
+    await g.insert.text("Bob plays chess in Paris.", { source_id: "other" });
+    const found = await g.retrieve("why was the budget cut", { numbered: true });
+    expect(found.seeds).toEqual([]);
+    expect(found.reason).toBeNull();
+    expect(found.evidence!.map((e) => [e.kind, e.text])).toEqual([["passage", memo]]);
   });
 
   it("passage BM25 ranks concise evidence above word overlap", async () => {
@@ -222,6 +364,26 @@ function suite(spec: StoreSpec): void {
     expect(then.hits.flatMap((h) => (h.passage ? [h.passage.text] : []))).toEqual(["Ann paints murals."]);
     expect(then.hits.map((h) => h.id)).not.toContain("style:mural-painting");
     expect((await g.search("murals")).hits.map((h) => h.id)).toContain("style:mural-painting");
+  });
+
+  it("search and retrieve tokenize each passage once", async () => {
+    const g = open();
+    const texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."];
+    for (const [i, text] of texts.entries()) await g.insert.text(text, { source_id: `s${i}` });
+    passageDocs.clear();
+    const first = await g.search("charge card", { kinds: ["passage"] });
+    const cached = new Map(passageDocs);
+    const reads = vi.spyOn(passageDocs, "get");
+    const writes = vi.spyOn(passageDocs, "set");
+    expect(await g.search("charge card", { kinds: ["passage"] })).toEqual(first);
+    expect((await g.retrieve("Ann charges card")).context).toContain("Ann charges every card");
+    const [ann, bob] = texts.map((text) => ids.contentHash(new TextEncoder().encode(`\n${text}`)));
+    const read = (key: string): number => reads.mock.calls.filter(([k]) => k === key).length;
+    expect(read(ann)).toBeGreaterThan(read(bob));
+    expect(writes).not.toHaveBeenCalled();
+    expect(cached.size).toBe(texts.length);
+    expect([...cached].every(([key, doc]) => passageDocs.get(key) === doc)).toBe(true);
+    vi.restoreAllMocks();
   });
 
   it("search validates its arguments", async () => {

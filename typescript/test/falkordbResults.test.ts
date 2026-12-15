@@ -7,7 +7,7 @@ import { forEachStore, freshGraphs, uniqueNs } from "./helpers.js";
 await forEachStore("Cypher results", (spec) => {
   const fresh = freshGraphs(spec, "cypher_results");
 
-  it.skipIf(spec.name === "kuzu" || spec.name === "hydradb")("decodes path properties", async () => {
+  it.skipIf(["kuzu", "hydradb", "sqlite"].includes(spec.name))("decodes path properties", async () => {
     const g = fresh();
     const ns = g.namespace;
     await g.runCypher(
@@ -58,6 +58,24 @@ await forEachStore("Cypher results", (spec) => {
     } finally {
       await store.close();
       await graph.delete();
+      await client.close();
+    }
+  });
+
+  it.runIf(spec.name === "falkordb")("refuses a missing graph when read-only and creates nothing", async () => {
+    const name = uniqueNs("sg_ro");
+    const port = Number(process.env.SG_FALKOR_PORT ?? 6380);
+    const store = new FalkorDBStore("localhost", port, { graph: name, read_only: true });
+    const client = await FalkorDB.connect({ socket: { host: "localhost", port } });
+    try {
+      await expect(store.initialize()).rejects.toMatchObject({
+        message: `FalkorDB has no graph '${name}'; read-only mode opens an existing store and never creates one`,
+        code: "database_not_found",
+        field: "database",
+      });
+      expect(await client.list()).not.toContain(name);
+    } finally {
+      await store.close();
       await client.close();
     }
   });

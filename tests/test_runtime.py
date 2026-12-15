@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from helpers import NEO4J_URI, DriverError, make_store, run, store_settings
+from helpers import NEO4J_URI, DriverError, as_read, make_store, run, store_settings
 
 from selfgraph import KuzuStore, Neo4jStore, Schema, SelfGraph, SyncSelfGraph, runtime
 from selfgraph._serde import LABELS, _cached_iso, _parse_iso, from_iso
@@ -47,6 +48,47 @@ def test_settings_from_env_and_overrides(monkeypatch):
     s = settings_from_env()
     assert s.store == "neo4j" and s.namespace == "team"
     assert settings_from_env(store="hydradb").store == "hydradb"
+
+
+def test_a_given_llm_key_ignores_both_key_variables(monkeypatch):
+    monkeypatch.setenv("SELFGRAPH_LLM_API_KEY", "sk-fake-env")
+    monkeypatch.setenv("SELFGRAPH_LLM_API_KEY_ENV", "NOPE_UNSET")
+    monkeypatch.delenv("NOPE_UNSET", raising=False)
+    monkeypatch.setenv("MY_KEY", "sk-fake-named")
+    pick = lambda s: (s.llm_api_key, s.llm_api_key_env)  # noqa: E731
+    assert pick(settings_from_env()) == ("sk-fake-env", "NOPE_UNSET")
+    assert pick(settings_from_env(llm_api_key="sk-fake-flag")) == ("sk-fake-flag", None)
+    assert pick(settings_from_env(llm_api_key_env="MY_KEY")) == (None, "MY_KEY")
+    assert pick(settings_from_env(llm_api_key="sk-fake-flag", llm_api_key_env="MY_KEY")) == ("sk-fake-flag", "MY_KEY")
+
+
+def test_a_given_llm_key_ignores_the_key_variable_in_from_env_and_the_cli(monkeypatch, capsys, tmp_path):
+    from selfgraph.cli import main
+
+    pytest.importorskip("instructor")
+    monkeypatch.setenv("SELFGRAPH_LLM_API_KEY_ENV", "NOPE_UNSET")
+    monkeypatch.delenv("NOPE_UNSET", raising=False)
+    llm = {"store": "sqlite", "uri": str(tmp_path / "g.db"), "llm_provider": "openai", "llm_model": "gpt-4o-mini"}
+    run(SelfGraph.from_env(**llm, llm_api_key="sk-fake-flag").close())
+    flags = ["--store", "sqlite", "--uri", llm["uri"], "--llm-provider", "openai", "--llm-model", "gpt-4o-mini"]
+    assert main([*flags, "--llm-api-key", "sk-fake-flag", "entity", "list"]) == 0
+    assert main([*flags, "entity", "list"]) == 1
+    assert "NOPE_UNSET, named by --llm-api-key-env (or SELFGRAPH_LLM_API_KEY_ENV)" in capsys.readouterr().err
+
+
+def test_settings_repr_masks_secrets(monkeypatch):
+    monkeypatch.setenv("SELFGRAPH_LLM_API_KEY", "sk-fake-key-0000")
+    s = settings_from_env(store="neo4j", uri="bolt://neo4j:fake-pass-1@localhost:7687", auth=("neo4j", "fake-pass-2"))
+    s.llm_base_url = "https://me:fake-pass-3@llm.example/v1"
+    for text in (repr(s), str(s), f"{s}"):
+        assert "fake" not in text, text
+        assert "llm_api_key='**********'" in text and "auth=('neo4j', '**********')" in text
+        assert "uri='bolt://***@localhost:7687'" in text and "llm_base_url='https://***@llm.example/v1'" in text
+    assert s.llm_api_key == "sk-fake-key-0000" and s.auth == ("neo4j", "fake-pass-2")
+    assert "auth='**********'" in repr(GraphSettings(auth="neo4j:fake-pass-4"))
+    assert "llm_api_key=None" in repr(GraphSettings())
+    pg = GraphSettings(store="postgres", uri="postgresql://me@db:5432/app?sslmode=require&password=fake-pass-5")
+    assert "uri='postgresql://***@db:5432/app?sslmode=require&password=***'" in repr(pg)
 
 
 def test_build_neo4j_graph():
@@ -103,8 +145,6 @@ def test_llm_tiers_fail_before_version_and_mcp(monkeypatch, capsys):
     ):
         assert main(args) == 2
         assert message in capsys.readouterr().err
-    assert main(["--schema-mode", "strict", "version"]) == 2
-    assert "schema_mode 'strict' needs a schema" in capsys.readouterr().err
     assert main(["--level", "max", "--max-tier", "light", "version"]) == 0
     capsys.readouterr()
     llm = ["--llm-provider", "openai", "--llm-model", "gpt-4o-mini"]
@@ -251,7 +291,7 @@ def test_blank_namespace_rejected_unset_defaults(monkeypatch):
 
 
 def test_store_kind():
-    assert store_kind(GraphSettings()) == "kuzu"
+    assert store_kind(GraphSettings()) == "hydradb"
     assert store_kind(GraphSettings(uri="bolt://x:1")) == "hydradb"
     assert store_kind(GraphSettings(store="Neo4j", uri="bolt://x:1")) == "neo4j"
 
@@ -272,11 +312,13 @@ def test_falkordb_settings_pass_credentials_and_graph():
 
     def built(**over):
         store = build_graph(GraphSettings(store="falkordb", **over)).store
+        assert store._client_kwargs.pop("socket_connect_timeout") == 10.0
         return store._host, store._port, store._graph_name, store._client_kwargs
 
     assert built(uri="db:6390") == ("db", 6390, "selfgraph", {})
     assert built(uri="db:6390", auth="u:p w", database="g1") == ("db", 6390, "g1", {"username": "u", "password": "p w"})
     assert built(uri="db", auth="tok") == ("db", 6379, "selfgraph", {"password": "tok"})
+    assert built(uri="cache.db") == ("cache.db", 6379, "selfgraph", {})
     assert built(uri="redis://u:p%40w@db:6390") == ("db", 6390, "selfgraph", {"username": "u", "password": "p@w"})
     assert built(uri="redis://u:bad@db:6390", auth="v:ok")[3] == {"username": "v", "password": "ok"}
     assert built(uri="falkor://db:6390") == ("db", 6390, "selfgraph", {})
@@ -585,6 +627,55 @@ def test_bolt_initialize_skips_existing_constraints():
     run(store.close())
 
 
+def test_bolt_initialize_with_read_only_only_checks_server_and_writes_nothing():
+    queries: list[str] = []
+    seen_databases: list[str | None] = []
+
+    class FakeResult:
+        def keys(self):
+            return ["ok"]
+
+        def __aiter__(self):
+            async def rows():
+                yield {"ok": 1}
+
+            return rows()
+
+        async def consume(self):
+            return SimpleNamespace(counters=SimpleNamespace())
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+        async def run(self, query, parameters=None, **kwargs):
+            queries.append(str(query))
+            return FakeResult()
+
+    def make_session(**kwargs):
+        seen_databases.append(kwargs.get("database"))
+        return FakeSession()
+
+    for store in (
+        CypherStore("bolt://127.0.0.1:1", database="ro_db", read_only=True),
+        Neo4jStore("bolt://127.0.0.1:1", database="ro_db", read_only=True),
+        build_graph(GraphSettings(store="neo4j", uri="bolt://127.0.0.1:1", database="ro_db", read_only=True)).store,
+        build_graph(GraphSettings(store="cypher", uri="bolt://127.0.0.1:1", database="ro_db", read_only=True)).store,
+        build_graph(GraphSettings(store="memgraph", uri="bolt://127.0.0.1:1", database="ro_db", read_only="1")).store,
+    ):
+        queries.clear()
+        seen_databases.clear()
+        run(store._driver.close())
+        store._driver = SimpleNamespace(session=make_session, close=lambda: asyncio.sleep(0))
+        run(store.initialize())
+        assert queries == ["RETURN 1"]
+        assert seen_databases == ["ro_db"]
+        run(store.close())
+
+
 def test_kuzu_paths_settings_and_errors(caplog, monkeypatch, tmp_path):
     pytest.importorskip("kuzu")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -607,8 +698,14 @@ def test_kuzu_paths_settings_and_errors(caplog, monkeypatch, tmp_path):
         g = SelfGraph.connect(store="kuzu", uri=str(tmp_path / "w.kuzu"), database="x")
     run(g.close())
     assert "database is ignored by store kuzu" in caplog.text
-    for uri in ("graph.kuzu", str(tmp_path / "db")):
-        with pytest.raises(ValidationError, match='this looks like a Kuzu path; pass store="kuzu"'):
+    for uri, engine, store in (
+        ("graph.kuzu", "Kuzu", "kuzu"),
+        (str(tmp_path / "db"), "SQLite", "sqlite"),
+        ("g.sqlite", "SQLite", "sqlite"),
+        ("g.db", "SQLite", "sqlite"),
+        (":memory:", "SQLite", "sqlite"),
+    ):
+        with pytest.raises(ValidationError, match=f'this looks like a {engine} path; pass store="{store}"'):
             build_graph(GraphSettings(uri=uri))
 
 
@@ -622,7 +719,7 @@ def test_kuzu_relative_path_uses_each_stores_working_directory(tmp_path, monkeyp
         monkeypatch.chdir(other)
         with SyncSelfGraph(KuzuStore("graph.kuzu")) as second:
             assert second.entities.get(entity.id) is None
-        assert first.entities.get(entity.id) == entity
+        assert first.entities.get(entity.id) == as_read(entity)
 
 
 def test_kuzu_reopens_its_connection_without_changing_results(tmp_path):
@@ -687,7 +784,10 @@ def test_kuzu_rejects_multi_statement_before_running(tmp_path):
     run(g.entities.create("B", "T", id="t:b"))
 
     async def ids():
-        return [r["id"] for r in (await store.run_cypher("MATCH (n:N) RETURN n.id AS id ORDER BY id")).rows]
+        return [
+            r["id"]
+            for r in (await store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN n.id AS id ORDER BY id")).rows
+        ]
 
     assert run(ids()) == ["t:a", "t:b"]
     for query in ("RETURN 1 AS a; MATCH (n:N) DETACH DELETE n", "CREATE (:N {pk:'x'}); CREATE (:N {pk:'y'})"):
@@ -696,7 +796,9 @@ def test_kuzu_rejects_multi_statement_before_running(tmp_path):
         assert err.value.code == "query_failed"
     assert run(ids()) == ["t:a", "t:b"]
     assert run(store.run_cypher("RETURN 'a; b' AS s")).rows == [{"s": "a; b"}]
-    assert run(store.run_cypher("MATCH (n:N) RETURN count(*) AS c ; // trailing")).rows == [{"c": 2}]
+    assert run(store.run_cypher("MATCH (n:N) WHERE n.label = 'Entity' RETURN count(*) AS c ; // trailing")).rows == [
+        {"c": 2}
+    ]
     run(g.close())
 
 
@@ -782,7 +884,10 @@ def test_a_closed_store_says_so_on_reuse():
     run(g.close())
     again = SelfGraph(store, namespace="closed-reuse")
     for call in (again.initialize(), again.entities.list()):
-        with pytest.raises(StoreError, match=r"^this store is closed; create a new store for each SelfGraph$"):
+        with pytest.raises(
+            StoreError,
+            match=r"^this store is closed because its last SelfGraph closed or close\(\) was called on it; open a new store$",
+        ):
             run(call)
 
 
@@ -866,3 +971,19 @@ def test_the_postgres_store_needs_a_postgresql_uri_and_a_graph_name():
     assert "pw" not in str(bad_uri.value)
     g = build_graph(GraphSettings(store="postgres", uri="postgresql://reader:pw@h/db", database="work"))
     assert isinstance(g.store, PgHydraDBStore) and g.store._graph == "work"
+
+
+def test_a_json_file_with_a_leading_byte_order_mark_reads_like_one_without(tmp_path):
+    path = tmp_path / "facts.json"
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"entities": []}).encode())
+
+    assert runtime.read_text(str(path)) == '{"entities": []}'
+    assert runtime.read_json(str(path)) == {"entities": []}
+
+
+def test_a_json_stdin_with_a_leading_byte_order_mark_reads_like_one_without(monkeypatch):
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xef\xbb\xbf[1]")))
+
+    assert runtime.read_json("-") == [1]

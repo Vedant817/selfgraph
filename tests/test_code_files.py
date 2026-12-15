@@ -1,8 +1,10 @@
 import os
+from pathlib import Path
 
 import pytest
 
 from selfgraph import ValidationError
+from selfgraph.cli import _code_stamps
 from selfgraph.code._files import MAX_ROOTS, check_limits, check_roots, walk
 from selfgraph.models import CodeLimits
 
@@ -84,3 +86,55 @@ def test_roots_are_checked_and_prefixed(tmp_path):
     ):
         with pytest.raises(ValidationError, match=message):
             check_roots(roots)
+
+
+def test_a_nested_go_mod_or_cargo_toml_the_walk_cannot_use_gives_a_notice(tmp_path):
+    files = {"go.mod": "", "go/go.mod": "", "rust/Cargo.toml": "", "web/package.json": "", "main.py": ""}
+    out = scan(tmp_path, files)
+    assert [(n.path, n.code) for n in out.notices] == [
+        ("go/go.mod", "nested_project_file"),
+        ("rust/Cargo.toml", "nested_project_file"),
+    ]
+    assert out.notices[0].message == (
+        "go.mod is read only at the top of a root, so imports through it are not resolved; "
+        "index go as a root of its own"
+    )
+    assert [n.path for n in scan(tmp_path, {}, languages=["rust"]).notices] == ["rust/Cargo.toml"]
+    assert scan(tmp_path, {}, languages=["python"]).notices == []
+
+
+def test_selecting_typescript_also_selects_tsx_files(tmp_path):
+    out = scan(tmp_path, {"a.ts": "", "b.tsx": "", "c.js": ""}, languages={"typescript"})
+    assert [f.path for f in out.files] == ["a.ts", "b.tsx"]
+    assert [(s.path, s.reason) for s in out.skipped] == [("c.js", "not_selected")]
+    assert [f.path for f in scan(tmp_path, {}, languages={"tsx"}).files] == ["b.tsx"]
+
+
+def test_a_not_rule_keeps_a_source_folder_named_like_a_build_folder(tmp_path):
+    files = {"build/out.py": "", "src/build/a.py": "", "src/release/b.py": "", "web/node_modules/c.py": ""}
+    out = scan(tmp_path, files)
+    assert [f.path for f in out.files] == [] and out.ignored == 4
+    (tmp_path / ".selfgraphignore").write_text("!src/build/\n")
+    assert [f.path for f in scan(tmp_path, {}).files] == ["src/build/a.py"]
+    out = scan(tmp_path, {}, patterns=["!release/", "!node_modules/"])
+    assert [f.path for f in out.files] == ["src/build/a.py", "src/release/b.py", "web/node_modules/c.py"]
+
+
+def test_the_watch_poll_sees_edits_in_a_folder_a_not_rule_keeps(tmp_path):
+    scan(
+        tmp_path,
+        {"build/out.py": "", "src/build/a.py": "x = 1\n", "vendor/v.py": "", ".selfgraphignore": "!src/build/\n"},
+    )
+    before = _code_stamps([str(tmp_path)], ["!vendor/"])
+    assert sorted(Path(p).relative_to(tmp_path).as_posix() for p in before) == [
+        ".selfgraphignore",
+        "src/build/a.py",
+        "vendor/v.py",
+    ]
+    (tmp_path / "src" / "build" / "a.py").write_text("x = 22\n")
+    assert _code_stamps([str(tmp_path)], ["!vendor/"]) != before
+
+
+def test_a_file_is_read_with_lf_line_endings_and_no_bom(tmp_path):
+    out = scan(tmp_path, {"a.py": b"\xef\xbb\xbfx = 1\r\ny = 2\rz = 3\n"})
+    assert [f.text for f in out.files] == ["x = 1\ny = 2\nz = 3\n"]

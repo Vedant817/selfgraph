@@ -1,5 +1,8 @@
 import { ValidationError } from "../errors.js";
-import { canonicalEntityId } from "../ids.js";
+import { canonicalEntityId, entityId } from "../ids.js";
+import { pyRepr } from "../internal/py.js";
+import { upcoming } from "../internal/time.js";
+import { retypeEntity } from "../maintenance.js";
 import type {
   DeleteResult,
   Entity,
@@ -9,11 +12,14 @@ import type {
   JsonObject,
   MergeRecord,
   Page,
+  RetypeResult,
   UnmergeResult,
 } from "../models.js";
+import { insertWarning } from "../models.js";
 import * as ops from "../ops.js";
 import { findEntities, listMerges, mergeEntities, unmerge } from "../resolution.js";
-import { canonicalEntityRef, canonicalEntityType } from "../schema.js";
+import { entityAt } from "../retrieval.js";
+import { aliasRefs, canonicalEntityRef, canonicalEntityType } from "../schema.js";
 import {
   checkOptions,
   keysOf,
@@ -24,7 +30,7 @@ import {
   requireStr,
   requireStrMapping,
 } from "../validate.js";
-import { PAGE_KEYS, type PageOptions, paginate, Resource } from "./common.js";
+import { GET_KEYS, type GetOptions, PAGE_KEYS, type PageOptions, paginate, Resource } from "./common.js";
 
 export interface EntityCreateOptions {
   id?: string | null;
@@ -71,6 +77,7 @@ export class Entities extends Resource {
    */
   async create(name: string, type: string, options: EntityCreateOptions = {}): Promise<Entity> {
     checkOptions("entities.create", options, CREATE_KEYS);
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     const cleaned = typeof type === "string" ? ops.cleanText(type) : type;
     const canonical = typeof cleaned === "string" ? canonicalEntityType(cleaned, schema) : cleaned;
@@ -80,8 +87,20 @@ export class Entities extends Resource {
     );
   }
 
-  async get(id: string): Promise<Entity | null> {
-    return this.graph.read((store, ns) => ops.getEntity(store, ns, id));
+  /**
+   * Look up an entity by its id or a schema type alias, now or as it stood at a point in time.
+   *
+   * @param id (string): the entity id.
+   * @param options (GetOptions): as_of, read the entity as retrieve does at that valid time, with the properties stored then; known_at, read only what the graph held at that time (alone, it also sets as_of).
+   * @return (Entity | null): the entity, or null when it is absent or was not visible at as_of.
+   */
+  async get(id: string, options: GetOptions = {}): Promise<Entity | null> {
+    checkOptions("entities.get", options, GET_KEYS);
+    const at = ops.parseAsOf(options.as_of, options.known_at);
+    return this.graph.read(async (store, ns) => {
+      const entity = await ops.getEntity(store, ns, (await aliasRefs(store, ns, [id], this.graph.schema))[0]!);
+      return entity === null || at === null ? entity : entityAt(store, ns, entity, at);
+    });
   }
 
   /**
@@ -92,15 +111,26 @@ export class Entities extends Resource {
    */
   async list(options: EntityListOptions = {}): Promise<Page<Entity>> {
     checkOptions("entities.list", options, LIST_KEYS);
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
-    return this.pageById("entity", options, (store, ns, window) =>
-      ops.listEntities(store, ns, {
-        type: options.type,
-        name: options.name,
-        ...window,
-        canonical: (type) => canonicalEntityType(type, schema),
-        placeholder: options.placeholder,
-      }),
+    const canonical = (type: string): string => canonicalEntityType(type, schema);
+    const type = typeof options.type === "string" ? ops.entityTypeKey(options.type, canonical) : options.type;
+    return this.pageById(
+      "entity",
+      options,
+      [
+        type ?? null,
+        typeof options.name === "string" ? ops.cleanText(options.name) : (options.name ?? null),
+        options.placeholder ?? null,
+      ],
+      (store, ns, window) =>
+        ops.listEntities(store, ns, {
+          type: options.type,
+          name: options.name,
+          ...window,
+          canonical,
+          placeholder: options.placeholder,
+        }),
     );
   }
 
@@ -108,9 +138,9 @@ export class Entities extends Resource {
    * Look up the entities a name or an external id could mean, by the rules entity resolution merges with.
    * See also graph.search for ranked relevance across entities and passages; this resolves identity by name, alias, or external id.
    *
-   * @param name (string | null): the name or alias, matched ignoring letter case; null to look up options.external_id.
+   * @param name (string | null): the name or alias, matched ignoring letter case, then accents, or by the id it derives; null to look up options.external_id.
    * @param options (EntityFindOptions): external_id, one {system: id} pair matched exactly in place of a name; the type to keep, which ignores letter case and, with a schema, matches an alias's type; fuzzy, to also return names whose similarity reaches the default resolver threshold; the most matches to return, default 10.
-   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, a similar name, or the external id matched; highest score first, then by id.
+   * @return (EntityMatch[]): each entity with its score and whether its name, an alias, a similar name, or the external id matched; highest score first, then by id. An entity only removed or replaced sources state, with no current relation, is left out.
    */
   async find(name: string | null = null, options: EntityFindOptions = {}): Promise<EntityMatch[]> {
     checkOptions("entities.find", options, FIND_KEYS);
@@ -140,6 +170,7 @@ export class Entities extends Resource {
     const limit: unknown = options.limit ?? 10;
     requireInt("limit", limit);
     if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
+    await this.graph.ensureReady();
     const schema = this.graph.schema;
     return this.graph.read((store, ns) =>
       findEntities(store, ns, name === null ? null : ops.cleanText(name), {
@@ -186,7 +217,10 @@ export class Entities extends Resource {
    * @return (InsertResult): the survivor, the moved relations, preferences, and decisions, the merge record, and the entity_merged and merge_self_loop warnings.
    */
   async merge(survivorId: string, absorbedId: string): Promise<InsertResult> {
-    return this.graph.write((tx, ns) => mergeEntities(tx, ns, survivorId, absorbedId, this.graph.schema));
+    return this.graph.write(async (tx, ns) => {
+      const since = upcoming();
+      return ops.insertOutcomes(await mergeEntities(tx, ns, survivorId, absorbedId, this.graph.schema), [], since);
+    });
   }
 
   /**
@@ -197,6 +231,28 @@ export class Entities extends Resource {
    */
   async unmerge(mergeId: string): Promise<UnmergeResult> {
     return this.graph.write((tx, ns) => unmerge(tx, ns, mergeId, this.graph.caps()));
+  }
+
+  /**
+   * Give one entity a new type and the id type:<name part>, keeping its relations and their history.
+   *
+   * Its relations move with every version; relation, preference, and decision ids derived from it are derived again; its evidence, profile, decision links, and the merge records it survived follow, as maintenance.renameType moves a whole type. A new id that is already stored throws ConflictError before writing. Retyping the new id back to old_type undoes it. With a schema, an alias becomes its type name, and a type the schema does not declare gives an unknown_entity_type warning, or fails in strict mode; the entity is checked against its new type's properties as entities.create checks it.
+   *
+   * @param id (string): the entity id.
+   * @param type (string): the new type.
+   * @return (RetypeResult): the entity under its new id, its old id and type, the relations, preferences, and decisions that moved, and schema warnings.
+   */
+  async retype(id: string, type: string): Promise<RetypeResult> {
+    requireStr("type", type);
+    await this.graph.ensureReady();
+    const { schema } = this.graph;
+    const renamed = canonicalEntityType(ops.cleanText(type), schema);
+    ops.validateEntityIdentity(entityId(renamed, renamed), renamed, renamed);
+    const declared = schema === null || schema.entities.some((t) => t.name === renamed);
+    const warnings = this.typeWarnings("entity", renamed, declared, "type");
+    const check = schema !== null && declared ? this.graph.schemaCheck : undefined;
+    const result = await this.graph.write((tx, ns) => retypeEntity(tx, ns, id, renamed, check));
+    return { ...result, warnings: [...warnings, ...result.warnings] };
   }
 
   /**
@@ -225,9 +281,15 @@ export class Entities extends Resource {
    * @return (Entity): the updated entity.
    */
   async update(id: string, fields: EntityUpdateFields): Promise<Entity> {
+    await this.graph.ensureReady();
     const given = this.canonicalType(fields);
     const types = this.schemaTypes();
-    return this.graph.write((tx, ns) => ops.updateEntity(tx, ns, id, given, this.graph.schemaCheck, [], types));
+    const renamed = new Map<string, string>();
+    const entity = await this.graph.write((tx, ns) =>
+      ops.updateEntity(tx, ns, id, given, this.graph.schemaCheck, [], types, renamed),
+    );
+    await this.warnDuplicateNames([entity], renamed);
+    return entity;
   }
 
   /**
@@ -241,13 +303,54 @@ export class Entities extends Resource {
    * @return (Entity[]): the updated entities, in the order given.
    */
   async updateMany(updates: ReadonlyArray<EntityUpdateFields & { id: string }>): Promise<Entity[]> {
+    await this.graph.ensureReady();
     const pairs = ops.splitUpdates(updates).map(([id, fields]) => {
       checkOptions("entities.updateMany", fields, ops.ENTITY_UPDATE_FIELDS);
       return [id as string, this.canonicalType(fields as EntityUpdateFields)] as const;
     });
     if (!pairs.length) return [];
     const types = this.schemaTypes();
-    return this.graph.write((tx, ns) => ops.updateEntities(tx, ns, pairs, this.graph.schemaCheck, [], types));
+    const renamed = new Map<string, string>();
+    const entities = await this.graph.write((tx, ns) =>
+      ops.updateEntities(tx, ns, pairs, this.graph.schemaCheck, [], types, renamed),
+    );
+    await this.warnDuplicateNames(entities, renamed);
+    return entities;
+  }
+
+  /**
+   * Add a duplicate_name warning to each renamed entity whose new name another entity of its type has.
+   *
+   * @param entities (Entity[]): the updated entities, given warnings in place.
+   * @param renamed (ReadonlyMap<string, string>): the new name of each renamed entity, by id.
+   * @return (void): nothing.
+   */
+  private async warnDuplicateNames(entities: Entity[], renamed: ReadonlyMap<string, string>): Promise<void> {
+    if (!renamed.size) return;
+    const schema = this.graph.schema;
+    for (const entity of entities) {
+      if (!renamed.has(entity.id)) continue;
+      const matches = await this.graph.read((store, ns) =>
+        findEntities(store, ns, entity.name, {
+          type: entity.type,
+          fuzzy: false,
+          limit: Number.POSITIVE_INFINITY,
+          canonical: (type) => canonicalEntityType(type, schema),
+        }),
+      );
+      const own = entityId(entity.type, entity.name);
+      const others = matches
+        .filter((m) => m.entity.id !== entity.id && entityId(m.entity.type, m.entity.name) === own)
+        .map((m) => m.entity.id);
+      if (others.length) {
+        entity.warnings.push(
+          insertWarning(
+            "duplicate_name",
+            `entity ${pyRepr(entity.id)} was renamed to ${pyRepr(entity.name)}, the name of ${pyRepr(others[0]!)} of the same type; a lookup by that name finds both`,
+          ),
+        );
+      }
+    }
   }
 
   /**
@@ -276,7 +379,7 @@ export class Entities extends Resource {
    * Delete an entity, its relations and preferences, and any decision trace that references it.
    *
    * @param id (string): the entity id.
-   * @return (DeleteResult): counts of what was removed.
+   * @return (DeleteResult): counts of what was removed, with a certified_deleted warning for each certified relation removed.
    */
   async delete(id: string): Promise<DeleteResult> {
     return this.graph.write((tx, ns) => ops.deleteEntity(tx, ns, id, this.graph.caps()));
@@ -288,7 +391,7 @@ export class Entities extends Resource {
    * Ids that are not stored are skipped, so the counts say what was removed.
    *
    * @param ids (readonly string[]): the entity ids.
-   * @return (DeleteResult): counts of what was removed, summed over the batch.
+   * @return (DeleteResult): counts of what was removed, summed over the batch, with a certified_deleted warning for each certified relation removed.
    */
   async deleteMany(ids: readonly string[]): Promise<DeleteResult> {
     requireList("ids", ids);

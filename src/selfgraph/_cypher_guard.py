@@ -1,9 +1,32 @@
-from .errors import ValidationError
+import math
+import re
 
-__all__ = ["blank_lexical_tokens", "check_cypher_limits"]
+from .errors import StoreError, ValidationError
+from .ids import MAX_SAFE_INTEGER
+
+__all__ = [
+    "CYPHER_MAX_ROWS",
+    "CYPHER_TIMEOUT",
+    "blank_lexical_tokens",
+    "check_cypher_limits",
+    "check_run_limits",
+    "cypher_rows_error",
+    "cypher_timeout_error",
+    "cypher_writes",
+    "timeout_ms",
+]
+
+CYPHER_TIMEOUT = 30.0
+CYPHER_MAX_ROWS = 10_000
 
 _LINE_TERMINATORS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _BLANK = "\x00"
+_KEYWORD = r"(?:CREATE|INSERT|MERGE|DELETE|SET|REMOVE|DROP|COPY|IMPORT)(?!\w)"
+_EXPECTS_VALUE = (
+    r"(?:[=<>+\-/%^(,\[:]|(?<![\w.$])(?:AS|RETURN|WITH|WHERE|AND|OR|XOR|NOT|IN|BY|DISTINCT|UNWIND|YIELD|CASE|WHEN|THEN"
+    r"|ELSE|LIMIT|SKIP|CONTAINS)(?!\w))"
+)
+_WRITE = re.compile(rf"(?i){_EXPECTS_VALUE}\s*{_KEYWORD}|(?<![\w.$])(?P<write>{_KEYWORD})(?=[\s\x00]*[\w(\x00])")
 _MAX_QUERY_BYTES = 65_536
 _MAX_QUERY_DEPTH = 32
 _OPENERS = {"(": ")", "[": "]", "{": "}"}
@@ -67,6 +90,18 @@ def blank_lexical_tokens(query: str) -> str:
     return "".join(out)
 
 
+def cypher_writes(query: str) -> bool:
+    """Tell whether a query names a clause that writes, for backends that report no write counters.
+
+    A write keyword counts only where it starts a clause: not where a value is expected, as a variable or alias of that
+    name is, and only when its target follows.
+
+    @param query (str): the raw Cypher statement.
+    @return (bool): True when a write clause stands outside strings and comments.
+    """
+    return any(m["write"] for m in _WRITE.finditer(blank_lexical_tokens(query)))
+
+
 def check_cypher_limits(query: str) -> None:
     """Reject queries over the raw Cypher size or delimiter nesting limit.
 
@@ -91,3 +126,61 @@ def check_cypher_limits(query: str) -> None:
                 )
         elif closers and char == closers[-1]:
             closers.pop()
+
+
+def check_run_limits(timeout: object, max_rows: object, prefix: str = "") -> None:
+    """Reject a run_cypher timeout that is not a positive number of seconds or a row cap that is not a positive integer.
+
+    @param timeout (object): the timeout in seconds.
+    @param max_rows (object): the most rows the query may return.
+    @param prefix (str): prepended to each name, "cypher_" for the graph options.
+    @return (None): returns if both are valid.
+    """
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf:
+        raise ValidationError(
+            f"{prefix}timeout must be a positive number of seconds, got {timeout!r}", field=f"{prefix}timeout"
+        )
+    if (
+        isinstance(max_rows, bool)
+        or not isinstance(max_rows, (int, float))
+        or (isinstance(max_rows, float) and not max_rows.is_integer())
+        or not 1 <= max_rows <= MAX_SAFE_INTEGER
+    ):
+        raise ValidationError(
+            f"{prefix}max_rows must be a positive integer, got {max_rows!r}", field=f"{prefix}max_rows"
+        )
+
+
+def timeout_ms(timeout: float) -> int:
+    """Convert a timeout in seconds to whole milliseconds, at least 1 so it never reads as no timeout.
+
+    @param timeout (float): the timeout in seconds.
+    @return (int): the timeout in milliseconds.
+    """
+    return min(max(1, math.ceil(min(timeout * 1000, MAX_SAFE_INTEGER))), MAX_SAFE_INTEGER)
+
+
+def cypher_timeout_error(timeout: float) -> StoreError:
+    """Build the error for a run_cypher query stopped at its timeout.
+
+    @param timeout (float): the timeout in seconds.
+    @return (StoreError): the error to raise.
+    """
+    return StoreError(
+        f"run_cypher stopped the query at its timeout of {float(timeout)!r} seconds",
+        code="cypher_run_limit",
+        field="timeout",
+    )
+
+
+def cypher_rows_error(max_rows: int) -> StoreError:
+    """Build the error for a run_cypher query that returns more rows than its cap.
+
+    @param max_rows (int): the row cap.
+    @return (StoreError): the error to raise.
+    """
+    return StoreError(
+        f"run_cypher stopped the query at its max_rows cap of {int(max_rows)} rows",
+        code="cypher_run_limit",
+        field="max_rows",
+    )

@@ -39,6 +39,7 @@ class Declaration:
     span: Span
     signature: str
     excerpt: str
+    stub: bool = False
     id: str = ""
 
 
@@ -109,6 +110,7 @@ class FileModel:
     calls: list[CallSite] = field(default_factory=list)
     bindings: list[Binding] = field(default_factory=list)
     scopes: list[tuple[int, int]] = field(default_factory=list)
+    comprehensions: list[tuple[int, int]] = field(default_factory=list)
     routes: list[Route] = field(default_factory=list)
     requests: list[Request] = field(default_factory=list)
     notices: list[CodeNotice] = field(default_factory=list)

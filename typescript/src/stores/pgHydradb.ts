@@ -17,10 +17,11 @@ import {
   ValidationError,
 } from "../errors.js";
 import { normalizeRelType, slug } from "../ids.js";
+import { casefold } from "../internal/casefold.js";
 import { loadOptional } from "../internal/optional.js";
 import { comparePy, pyRepr } from "../internal/py.js";
 import { EDGE_TYPES, L_ENTITY } from "../labels.js";
-import type { CypherResult } from "../models.js";
+import { type CypherResult, SecretStr } from "../models.js";
 import type {
   EdgeRow,
   GraphPrimitives,
@@ -36,6 +37,7 @@ import { draftTables, words } from "../tables.js";
 import { checkOptions, keysOf } from "../validate.js";
 
 const EPOCH = new Date(Date.UTC(1970, 0, 1));
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const NAME_COLUMNS = ["name", "full_name", "display_name", "title", "label", "login", "username"];
 const CASTS: Record<string, string> = { smallint: "bigint", integer: "bigint", bigint: "bigint", uuid: "uuid" };
 const SEEDS_PER_WALK = 128;
@@ -304,7 +306,7 @@ function wanted(one: string | null | undefined, many: readonly string[] | null |
 }
 
 export class PgHydraDBStore implements GraphStore {
-  private readonly uri: string;
+  private readonly uri: SecretStr;
   private readonly graph: string;
   private readonly names: Record<string, string>;
   private readonly timeoutMs: number;
@@ -327,22 +329,33 @@ export class PgHydraDBStore implements GraphStore {
   /**
    * A read-only store over tables a pg_hydradb graph registers: rows are entities, edge rows relations.
    * @param uri (string): the postgresql URI of a login with SELECT on the graph's tables.
-   * @param options (PgHydraDBStoreOptions): graph, the pg_hydradb graph name; names, the display-name column per vertex label (a label left out uses its first text column called name, full_name, display_name, title, label, login, or username, else its first text column); statementTimeout, seconds each statement may run (default 10); seedLimit, the most rows one name lookup returns per table and query word (default 200); poolSize, the most connections (default 4); namespace, the one namespace the rows are read under (default "default").
+   * @param options (PgHydraDBStoreOptions): graph, the pg_hydradb graph name; names, the display-name column per vertex label (a label left out uses its first text column called name, full_name, display_name, title, label, login, or username, else its first text column); statementTimeout, seconds each statement may run (default 10, at most Postgres's cap of 2**31 - 1 milliseconds); seedLimit, the most rows one name lookup returns per table and query word (default 200); poolSize, the most connections (default 4); namespace, the one namespace the rows are read under (default "default").
    */
   constructor(uri: string, options: PgHydraDBStoreOptions) {
     checkOptions("PgHydraDBStore", options, OPTION_KEYS);
     requireEncodedUserinfo(uri);
-    this.uri = uri;
+    this.uri = new SecretStr(uri);
     this.graph = options.graph;
     this.names = { ...(options.names ?? {}) };
-    this.timeoutMs = Math.max(1, Math.trunc((options.statementTimeout ?? 10) * 1000));
     this.seedLimit = options.seedLimit ?? 200;
+    if (!Number.isInteger(this.seedLimit) || this.seedLimit < 1) {
+      throw new ValidationError(`seed_limit must be an integer >= 1, got ${pyRepr(this.seedLimit)}`, {
+        field: "seed_limit",
+      });
+    }
     this.poolSize = options.poolSize ?? 4;
     if (!Number.isInteger(this.poolSize) || this.poolSize < 1) {
       throw new ValidationError(`pool_size must be an integer >= 1, got ${pyRepr(this.poolSize)}`, {
         field: "pool_size",
       });
     }
+    const timeout = options.statementTimeout ?? 10;
+    if (typeof timeout !== "number" || !(timeout > 0) || !Number.isFinite(timeout)) {
+      throw new ValidationError(`statement_timeout must be a positive number of seconds, got ${pyRepr(timeout)}`, {
+        field: "statement_timeout",
+      });
+    }
+    this.timeoutMs = Math.max(1, Math.trunc(Math.min(timeout * 1000, MAX_TIMEOUT_MS)));
     this.namespace = options.namespace ?? "default";
   }
 
@@ -360,13 +373,13 @@ export class PgHydraDBStore implements GraphStore {
   private async start(): Promise<void> {
     const pg = await loadOptional<{ default?: { Pool: typeof Pool }; Pool?: typeof Pool }>(
       "pg",
-      "the postgres store needs pg: npm install pg, or add -p pg to the npx arguments",
+      "the postgres store needs pg: npm install pg, or rerun selfgraph install",
       SetupError,
     );
     if (this.closed) throw new StoreError(STORE_CLOSED_MESSAGE, { code: "store_closed" });
     const PoolClass = (pg.Pool ?? pg.default?.Pool) as typeof Pool;
     const session = sessionConfig(
-      this.uri,
+      this.uri.getSecretValue(),
       `-c default_transaction_read_only=on -c statement_timeout=${this.timeoutMs}`,
     );
     const config = { ...session, max: this.poolSize, connectionTimeoutMillis: CONNECT_TIMEOUT_MS };
@@ -447,6 +460,9 @@ export class PgHydraDBStore implements GraphStore {
       vertexRows.map((row) => ({ name: row.label })),
       { name: this.graph },
     );
+    const plain = vertexRows.map((row) => words(row.relname as string).join(" "));
+    const drafted = draft.entities.map((e) => [e.name, ...e.synonyms].map(casefold));
+    const chosen = new Set<string>();
     const entities = draft.entities.map((entity, i) => {
       const row = vertexRows[i]!;
       const texts = row.text_columns as string[];
@@ -462,7 +478,13 @@ export class PgHydraDBStore implements GraphStore {
       }
       const table = describe(row, entity.name, { name });
       vertices.set(table.prefix, table);
-      const synonyms = [...new Set([...entity.synonyms, words(row.relname as string).join(" ")])];
+      const others = new Set([...chosen, ...drafted.filter((_, j) => j !== i).flat()]);
+      const shared = new Set([...others, ...plain.filter((_, j) => j !== i).map(casefold)]);
+      const qualified = words(`${row.nspname}_${row.relname}`).join(" ");
+      const phrase = shared.has(casefold(plain[i]!)) ? qualified : plain[i]!;
+      const fresh = !others.has(casefold(phrase));
+      if (fresh) chosen.add(casefold(phrase));
+      const synonyms = [...new Set([...entity.synonyms, ...(fresh ? [phrase] : [])])];
       return { name: entity.name, synonyms, mappings: [{ table: `${row.nspname}.${row.relname}` }] };
     });
     const relations = new Map<string, { type: string; from: { types: string[] }; to: { types: string[] } }>();
@@ -496,8 +518,9 @@ export class PgHydraDBStore implements GraphStore {
   /**
    * Draft a schema from the graph's registration: an entity type per vertex label, a relation per edge label.
    *
-   * Types are named from the labels as fromTables names tables, with the table as a synonym and a mapping. An edge
-   * table with a kind column adds no relation type, since its types are values in its rows.
+   * Types are named from the labels as fromTables names tables, with the table as a synonym and a mapping. A table
+   * name another type also uses is qualified by its schema, as in hr people, and left out when that clashes too. An
+   * edge table with a kind column adds no relation type, since its types are values in its rows.
    * @return (ParsedSchema): the draft schema.
    */
   async draftSchema(): Promise<ParsedSchema> {
@@ -565,9 +588,8 @@ export class PgHydraDBStore implements GraphStore {
     const reason = this.redact(errorReason(exc));
     if (state === null) {
       const failure = this.redact(connectionReason(exc));
-      return new StoreError(`cannot reach Postgres at ${pyRepr(maskUri(this.uri.split("?")[0]!))}: ${failure}`, {
-        code: "store_unreachable",
-      });
+      const where = maskUri(this.uri.getSecretValue().split("?")[0]!);
+      return new StoreError(`cannot reach Postgres at ${pyRepr(where)}: ${failure}`, { code: "store_unreachable" });
     }
     if (state === "57014") {
       return new TransientError(`Postgres cancelled a query at the statement timeout: ${reason}`, {
@@ -605,8 +627,9 @@ export class PgHydraDBStore implements GraphStore {
    * @return (string): the message with control characters escaped and credentials replaced by ***.
    */
   private redact(text: string): string {
-    let out = redactUri(text, this.uri);
-    for (const [, secret] of this.uri.matchAll(/[?&]password=([^&#]+)/g)) {
+    const uri = this.uri.getSecretValue();
+    let out = redactUri(text, uri);
+    for (const [, secret] of uri.matchAll(/[?&]password=([^&#]+)/g)) {
       out = out.replaceAll(secret!, "***").replaceAll(unquote(secret!), "***");
     }
     return escapeControls(out);
@@ -961,6 +984,14 @@ export class PgHydraDBStore implements GraphStore {
 
   async childNodes(): Promise<Props[]> {
     return [];
+  }
+
+  async countNodesInNs(_ns: string, _label: string): Promise<number> {
+    throw unsupportedRead("count every row");
+  }
+
+  async countEdgeVersionsInNs(_ns: string): Promise<[string, string, boolean, number][]> {
+    throw unsupportedRead("count every row");
   }
 
   async countNodesByNs(): Promise<Map<string, number>> {

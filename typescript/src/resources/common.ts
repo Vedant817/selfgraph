@@ -2,13 +2,21 @@ import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
 import { isPlainObject, pyRepr, pyStrip } from "../internal/py.js";
 import { lower } from "../internal/unicode.js";
-import { type Evidence, EvidenceInput, type Page, parseOrThrow } from "../models.js";
+import {
+  type DateTimeInput,
+  type Evidence,
+  EvidenceInput,
+  type InsertWarning,
+  insertWarning,
+  type Page,
+  parseOrThrow,
+} from "../models.js";
 import { evidenceFromInputs } from "../ops.js";
 import type { GraphPrimitives } from "../protocols.js";
 import { hasControl, keysOf, requireInt, typeName } from "../validate.js";
 
 const MAX_OFFSET = 2 ** 31;
-const MAX_LIMIT = 1000;
+export const MAX_PAGE_LIMIT = 1000;
 export const DEFAULT_PAGE_LIMIT = 50;
 
 /**
@@ -57,24 +65,43 @@ export function decodeCursor(cursor: unknown): number {
 }
 
 /**
- * Decode an opaque keyset cursor into the last id the previous page returned.
+ * Decode an opaque keyset cursor into the last id the previous page returned, requiring the same filters.
  *
  * @param cursor (unknown): the cursor from a previous page, or null to start.
  * @param kind (string): the id kind the list pages by; entity accepts any 'type:name' id, others need their own prefix.
+ * @param scope (unknown[]): the listing's filters, which the cursor must carry unchanged.
  * @return (string | null): the id to resume after, or null to start.
  */
-export function decodeKeyCursor(cursor: unknown, kind: string): string | null {
-  return cursorText(cursor, (text) => {
-    const colon = text.indexOf(":");
-    const prefix = text.slice(0, colon);
+export function decodeKeyCursor(cursor: unknown, kind: string, scope: unknown[]): string | null {
+  const text = cursorText(cursor, (t) => {
+    let value: unknown;
+    try {
+      value = JSON.parse(t);
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(value) || value.length !== scope.length + 1 || JSON.stringify(value) !== t) return false;
+    const last: unknown = value.at(-1);
+    if (typeof last !== "string") return false;
+    const colon = last.indexOf(":");
+    const prefix = last.slice(0, colon);
     return (
       colon >= 0 &&
       !!pyStrip(prefix) &&
-      !!pyStrip(text.slice(colon + 1)) &&
-      !hasControl(text) &&
+      !!pyStrip(last.slice(colon + 1)) &&
+      !hasControl(last) &&
       (kind === "entity" || lower(prefix) === kind)
     );
   });
+  if (text === null) return null;
+  const value = JSON.parse(text) as unknown[];
+  if (JSON.stringify(value.slice(0, -1)) !== JSON.stringify(scope)) {
+    throw new ValidationError(
+      `invalid cursor ${pyRepr(cursor)} was returned for other filters; pass the filters of the listing that returned it`,
+      { code: "invalid_cursor", field: "cursor" },
+    );
+  }
+  return value.at(-1) as string;
 }
 
 /**
@@ -123,6 +150,20 @@ export interface PageOptions {
 export const PAGE_KEYS = keysOf<PageOptions>({ cursor: true, limit: true });
 export const VERSIONS_KEYS = ["newest_first"];
 
+export interface GetOptions {
+  as_of?: DateTimeInput | null;
+  known_at?: DateTimeInput | null;
+}
+
+export const GET_KEYS = keysOf<GetOptions>({ as_of: true, known_at: true });
+
+export interface CorrectOptions {
+  event_time: DateTimeInput;
+  revision?: number | null;
+}
+
+export const CORRECT_KEYS = keysOf<CorrectOptions>({ event_time: true, revision: true });
+
 /**
  * Validate a page size: an integer from 1 to 1000, default 50.
  *
@@ -133,12 +174,29 @@ export function pageLimit(options: PageOptions): number {
   const limit: unknown = options.limit ?? DEFAULT_PAGE_LIMIT;
   requireInt("limit", limit);
   if (limit < 1) throw new ValidationError(`limit must be >= 1, got ${limit}`, { field: "limit" });
-  if (limit > MAX_LIMIT) throw new ValidationError(`limit must be <= ${MAX_LIMIT}, got ${limit}`, { field: "limit" });
+  if (limit > MAX_PAGE_LIMIT)
+    throw new ValidationError(`limit must be <= ${MAX_PAGE_LIMIT}, got ${limit}`, { field: "limit" });
   return limit;
 }
 
 export abstract class Resource {
   constructor(protected readonly graph: GraphAccess) {}
+
+  /**
+   * Check a new type against the schema: warn when it is not declared, or fail in strict mode.
+   *
+   * @param kind (string): "entity" or "relation".
+   * @param type (string): the new type.
+   * @param declared (boolean): whether the schema declares it.
+   * @param field (string): the argument at fault in strict mode.
+   * @return (InsertWarning[]): an unknown_entity_type or unknown_relation_type warning, or none.
+   */
+  protected typeWarnings(kind: string, type: string, declared: boolean, field: string): InsertWarning[] {
+    if (declared || this.graph.schemaMode === "off") return [];
+    const message = `${kind} type ${pyRepr(type)} is not in the schema`;
+    if (this.graph.schemaMode === "strict") throw new ValidationError(message, { code: "schema_violation", field });
+    return [insertWarning(`unknown_${kind}_type`, message)];
+  }
 
   /**
    * Fetch one page: validate the limit (1 to 1000) and cursor, read limit + 1 rows, and set the next cursor; the extra row only signals a next page.
@@ -162,12 +220,14 @@ export abstract class Resource {
    *
    * @param kind (string): the id kind the list pages by.
    * @param options (PageOptions): the cursor and page size.
+   * @param scope (unknown[]): the filters the cursor carries, so another listing rejects it.
    * @param fetch ((store: GraphPrimitives, ns: string, window: { skip: number; limit: number; after: string | null }) => Promise<T[]>): the list read.
    * @return (Page<T>): the page.
    */
   protected async pageById<T extends { id: string }>(
     kind: string,
     options: PageOptions,
+    scope: unknown[],
     fetch: (
       store: GraphPrimitives,
       ns: string,
@@ -175,8 +235,9 @@ export abstract class Resource {
     ) => Promise<T[]>,
   ): Promise<Page<T>> {
     const limit = pageLimit(options);
-    const after = decodeKeyCursor(options.cursor, kind);
+    const after = decodeKeyCursor(options.cursor, kind, scope);
     const rows = await this.graph.read((store, ns) => fetch(store, ns, { skip: 0, limit: limit + 1, after }));
-    return { items: rows.slice(0, limit), next_cursor: rows.length > limit ? encodeCursor(rows[limit - 1]!.id) : null };
+    const next = rows.length > limit ? encodeCursor(JSON.stringify([...scope, rows[limit - 1]!.id])) : null;
+    return { items: rows.slice(0, limit), next_cursor: next };
   }
 }

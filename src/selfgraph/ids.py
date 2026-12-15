@@ -4,12 +4,13 @@ import hashlib
 import math
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date
-from typing import Any
+from functools import lru_cache, wraps
+from typing import Any, TypeVar, cast
 
 from ._marks import FORMAT_CLASS, MARK_CLASS
-from ._unicode import WORD_CLASS, lower, upper
+from ._unicode import ALNUM_CLASS, SYMBOL_CLASS, WORD_CLASS, LazyPattern, casefold, lower, upper
 from .errors import ValidationError
 
 __all__ = [
@@ -31,6 +32,11 @@ __all__ = [
     "require_identifier",
 ]
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_LINE_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
 
 def _has_surrogate(text: str) -> bool:
     """Report whether text contains a lone surrogate code point, which cannot be UTF-8 encoded.
@@ -38,7 +44,7 @@ def _has_surrogate(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a surrogate character is present.
     """
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return _SURROGATE.search(text) is not None
 
 
 def _unstorable(text: str) -> bool:
@@ -47,16 +53,17 @@ def _unstorable(text: str) -> bool:
     @param text (str): the text to inspect.
     @return (bool): True when a NUL or surrogate character is present.
     """
-    return "\x00" in text or _has_surrogate(text)
+    return _UNSTORABLE.search(text) is not None
 
 
-def _has_control(text: str) -> bool:
+def _has_control(text: str, *, lines: bool = False) -> bool:
     """Report whether text contains a C0/C1 control character, DEL, or a lone surrogate.
 
     @param text (str): the text to inspect.
+    @param lines (bool): allow tabs, line feeds, and carriage returns, as free text holds.
     @return (bool): True when a control or surrogate character is present.
     """
-    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return (_LINE_CONTROL if lines else _CONTROL).search(text) is not None
 
 
 def _is_blank(value: str) -> bool:
@@ -251,11 +258,19 @@ def _require_no_control(label: str, value: str) -> None:
 
 _WS = re.compile(r"\s+")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MARK = re.compile(f"[{MARK_CLASS}]")
-_FORMAT = re.compile(f"[{FORMAT_CLASS}]")
-_PUNCT = re.compile(rf"[^{WORD_CLASS}\s{MARK_CLASS}]+")
-_NON_IDENT = re.compile(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_MARK = LazyPattern(f"[{MARK_CLASS}]")
+_FORMAT = LazyPattern(f"[{FORMAT_CLASS}]")
+_PUNCT = LazyPattern(rf"[^{WORD_CLASS}\s{MARK_CLASS}{SYMBOL_CLASS}]+")
+_SYMBOL = LazyPattern(f"[{SYMBOL_CLASS}]+")
+_TRADE_MARKS = re.compile("[\u00a9\u00ae\u2120\u2122]")
+_NON_IDENT = LazyPattern(rf"[^{WORD_CLASS}{MARK_CLASS}]+")
+_ASCII_GAP = re.compile(r"[^0-9A-Za-z\x80-\U0010ffff]+")
+_DOTTED = LazyPattern(
+    rf"(?:(?<![{WORD_CLASS}{MARK_CLASS}])(?<![a-z]\.)|(?<=[{WORD_CLASS}{MARK_CLASS}][a-z]\.))(?:[a-z]\.)+[a-z]\.?$"
+)
 _SYMBOL_WORDS = (("+", " plus "), ("#", " sharp "))
+_LEADING_DOT = LazyPattern(rf"(?<![{WORD_CLASS}{MARK_CLASS}.])\.(?=[{ALNUM_CLASS}])")
+_DOT_WORD = " dot "
 _CAMEL = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _DIGIT_LETTER = re.compile(r"(?<=[0-9])(?=[A-Z])")
 _ENTITY_SUFFIXES = frozenset(
@@ -334,10 +349,18 @@ def _is_mark(ch: str) -> bool:
 def _word_runs(text: str) -> list[str]:
     """Split text into its runs of letters and digits, each with the combining marks written on them.
 
+    Invisible format characters, such as a soft hyphen or a word joiner, are dropped first, so a word they sit inside
+    stays one run. A zero-width space separates runs, as it does words in Thai, Lao, Khmer, and Burmese.
+
     @param text (str): the text to split.
     @return (list[str]): the runs, in order; underscore, whitespace, punctuation, and symbols separate them.
     """
-    return [run for run in _NON_IDENT.sub("_", text).split("_") if run]
+    runs: list[str] = []
+    for part in _ASCII_GAP.split(text):
+        runs.extend(
+            [part] if part.isascii() else _NON_IDENT.sub("_", _FORMAT.sub("", part.replace("\u200b", " "))).split("_")
+        )
+    return [run for run in runs if run]
 
 
 def normalize_text(value: str) -> str:
@@ -347,6 +370,42 @@ def normalize_text(value: str) -> str:
     @return (str): the NFC-normalized text.
     """
     return unicodedata.normalize("NFC", value)
+
+
+def normalize_source_text(text: str) -> str:
+    """Turn CRLF and lone CR into LF and drop one leading U+FEFF, so line endings and a BOM never make a new version.
+
+    @param text (str): the source text.
+    @return (str): the text as it is hashed and stored.
+    """
+    return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _fold_name(value: str) -> str:
+    """NFKC-normalize and casefold text, folding the Turkic dotted capital I to i, so name variants share one form.
+
+    @param value (str): the text to fold.
+    @return (str): the NFKC-normalized, casefolded text.
+    """
+    return unicodedata.normalize("NFKC", casefold(unicodedata.normalize("NFKC", value).replace("\u0130", "i")))
+
+
+def preference_key(key: str) -> str:
+    """Fold a preference key like a name, so case and width variants of one key match.
+
+    @param key (str): the preference key.
+    @return (str): the NFKC-normalized, casefolded key.
+    """
+    return _fold_name(key)
+
+
+def _name_slug(text: str) -> str:
+    """Fold a name with _fold_name, strip it, and turn runs of whitespace into single hyphens.
+
+    @param text (str): the name to slugify.
+    @return (str): the folded, hyphenated name.
+    """
+    return _WS.sub("-", _fold_name(text).strip())
 
 
 def slug(text: str) -> str:
@@ -368,14 +427,26 @@ def _is_org_type(type: str) -> bool:
 
 
 def _spell_symbols(text: str) -> str:
-    """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names.
+    """Spell out the symbols a derived id keeps as words, so C++, C#, and C stay three names, and .NET and NET two.
 
     @param text (str): the text to spell out.
-    @return (str): the text with each of those symbols replaced by its word, set apart by spaces.
+    @return (str): the text without trademark marks and NFKC-normalized, with + and #, and a dot that starts a word,
+        replaced by a word set apart by spaces, so the resolver sees the same dots and words as the id rule.
     """
+    text = _LEADING_DOT.sub(_DOT_WORD, unicodedata.normalize("NFKC", _TRADE_MARKS.sub("", text)))
     for symbol, word in _SYMBOL_WORDS:
         text = text.replace(symbol, word)
     return text
+
+
+def _undot_suffix(match: re.Match[str]) -> str:
+    """Join a dotted abbreviation that ends a name and spells a corporate suffix, so S.A. folds like SA.
+
+    @param match (re.Match[str]): a run of single letters, each followed by a dot, at the end of the name.
+    @return (str): the joined suffix, or the run unchanged when it spells no suffix.
+    """
+    joined = match.group().replace(".", "")
+    return joined if joined in _ENTITY_SUFFIXES else match.group()
 
 
 def _canonical_name(type: str, name: str) -> str:
@@ -383,15 +454,44 @@ def _canonical_name(type: str, name: str) -> str:
 
     @param type (str): the entity type, which scopes suffix and article stripping.
     @param name (str): the raw entity name.
-    @return (str): the canonical hyphenated form.
+    @return (str): the canonical hyphenated form; a spelled word-leading dot stays one word with the word after it,
+        so suffix stripping keeps .Co as dot-co.
     """
-    words = _PUNCT.sub(" ", _spell_symbols(normalize_text(lower(_FORMAT.sub("", name).strip())))).split()
+    name = _FORMAT.sub("", name)
+    folded = _fold_name(_TRADE_MARKS.sub("", name).strip())
+    if _is_org_type(type):
+        folded = _DOTTED.sub(_undot_suffix, folded)
+    words: list[str] = []
+    for i, part in enumerate(_LEADING_DOT.split(folded)):
+        part_words = _PUNCT.sub(" ", _SYMBOL.sub(r" \g<0> ", _spell_symbols(part))).split()
+        if i and part_words:
+            part_words[0] = f"{_DOT_WORD.strip()}-{part_words[0]}"
+        words.extend(part_words)
     if _is_org_type(type):
         if words and words[0] == "the":
             words = words[1:]
         while len(words) > 1 and words[-1] in _ENTITY_SUFFIXES:
             words = words[:-1]
-    return "-".join(words) if words else slug(name)
+    return "-".join(words) if words else _name_slug(name)
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _memo(fn: _F) -> _F:
+    """Cache a pure id function on plain string arguments, calling it directly for any other argument.
+
+    @param fn (_F): the pure function to cache; a raised error is never cached.
+    @return (_F): the cached function with the same signature.
+    """
+    cached = lru_cache(maxsize=1 << 16)(fn)
+
+    @wraps(fn)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        plain = all(type(arg) is str for arg in (*args, *kwargs.values()))
+        return cached(*args, **kwargs) if plain else fn(*args, **kwargs)
+
+    return cast(_F, call)
 
 
 def _reject_type_colon(type: str) -> None:
@@ -402,6 +502,7 @@ def _reject_type_colon(type: str) -> None:
         )
 
 
+@_memo
 def entity_id(type: str, name: str) -> str:
     """``<type>:<canonical-name>``, so surface variants of one entity share an id.
 
@@ -416,6 +517,7 @@ def entity_id(type: str, name: str) -> str:
     return f"{slug(type)}:{_canonical_name(type, name)}"
 
 
+@_memo
 def _canonical_id(eid: Any) -> Any:
     """Canonicalise an entity id without validating it; text without a colon, or a non-string, is returned as is.
 
@@ -425,7 +527,7 @@ def _canonical_id(eid: Any) -> Any:
     if not isinstance(eid, str) or ":" not in eid:
         return eid
     prefix, name = eid.split(":", 1)
-    return f"{slug(prefix)}:{slug(name)}"
+    return f"{slug(prefix)}:{_name_slug(name)}"
 
 
 def _require_entity_shape(eid: str) -> None:
@@ -444,8 +546,8 @@ def _require_entity_shape(eid: str) -> None:
 def canonical_entity_id(eid: str) -> str:
     """Canonicalise an explicit entity id the way entity_id shapes a derived one, so case and spacing variants match.
 
-    The type prefix and the name part, split at the first colon, are each NFC-normalized, lowercased, stripped,
-    and have whitespace runs turned into single hyphens.
+    The type prefix and the name part, split at the first colon, are each stripped and have whitespace runs turned
+    into single hyphens. The prefix is lowercased and NFC-normalized, the name NFKC-normalized and casefolded.
 
     @param eid (str): the entity id as given.
     @return (str): the canonical entity id; raises ValidationError when it is not a 'type:name' string with a
@@ -457,6 +559,7 @@ def canonical_entity_id(eid: str) -> str:
     return eid
 
 
+@_memo
 def normalize_rel_type(type: str) -> str:
     """Canonicalise a relation type to UPPER_SNAKE so case, spacing, camelCase, and digit-letter variants collapse.
 
@@ -471,6 +574,7 @@ def normalize_rel_type(type: str) -> str:
     return normalized
 
 
+@_memo
 def relation_id(from_entity: str, type: str, to_entity: str) -> str:
     """A hash of the canonical entity ids and normalized relationship type.
 
@@ -485,7 +589,7 @@ def relation_id(from_entity: str, type: str, to_entity: str) -> str:
 
 
 def preference_id(subject_entity: str, stance: str, key: str, value_entity: str) -> str:
-    """A hash of the canonical entity ids, stance, and NFC-normalized key.
+    """A hash of the canonical entity ids, stance, and folded key.
 
     @param subject_entity (str): the subject entity id.
     @param stance (str): the preference stance.
@@ -498,7 +602,7 @@ def preference_id(subject_entity: str, stance: str, key: str, value_entity: str)
     _require_str("preference key", key)
     _require_str("value_entity", value_entity)
     return (
-        f"preference:{_hash(_canonical_id(subject_entity), stance, normalize_text(key), _canonical_id(value_entity))}"
+        f"preference:{_hash(_canonical_id(subject_entity), stance, preference_key(key), _canonical_id(value_entity))}"
     )
 
 
@@ -604,8 +708,50 @@ def entity_merge_id(survivor_id: str, absorbed_id: str) -> str:
     return f"entitymerge:{_hash(survivor_id, absorbed_id)}"
 
 
+def tombstone_id(kind: str, target_id: str, deleted_at: str) -> str:
+    """The id of the record of one delete: a hash of the deleted kind and id and the time it was deleted.
+
+    @param kind (str): "entity" or "relation".
+    @param target_id (str): the deleted id.
+    @param deleted_at (str): the delete time as stored ISO text.
+    @return (str): the derived tombstone id.
+    """
+    return f"tombstone:{_hash(kind, target_id, deleted_at)}"
+
+
+def embedding_id(entity_id: str) -> str:
+    """The id of the node that stores an entity's embedding vector.
+
+    @param entity_id (str): the entity id.
+    @return (str): the embedding node id.
+    """
+    return f"entityembedding:{entity_id}"
+
+
+def embedding_key(model: str | None, text: str) -> str:
+    """A digest of the embedder model and the embedded text, so a stored vector is reused only for both unchanged.
+
+    @param model (str | None): the embedder's model name, or None when it names none.
+    @param text (str): the embedded text.
+    @return (str): the digest.
+    """
+    return _hash(model, text)
+
+
 RESERVED_ID_PREFIXES = frozenset(
-    {"relation", "preference", "decision", "decisionstep", "profile", "source", "sv", "evidence", "entitymerge"}
+    {
+        "relation",
+        "preference",
+        "decision",
+        "decisionstep",
+        "profile",
+        "source",
+        "sv",
+        "evidence",
+        "entitymerge",
+        "tombstone",
+        "entityembedding",
+    }
 )
 
 

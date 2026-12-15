@@ -1,95 +1,122 @@
+import { ANY, charClass, DIRS, Glob, literal, NAME_STAR, PATH_STAR, type Token } from "../internal/glob.js";
+
 export interface Rule {
   base: string;
-  pattern: RegExp;
+  pattern: Glob;
   negate: boolean;
   dirOnly: boolean;
 }
 
-const SPECIAL = new Set("\\^$.|?*+()[]{}/");
-const CLASS_SPECIAL = new Set("\\^[]-");
+const CLASSES: ReadonlyMap<string, Array<[number, number]>> = new Map(
+  Object.entries({
+    alnum: ["09", "AZ", "az"],
+    alpha: ["AZ", "az"],
+    blank: ["  ", "\t\t"],
+    cntrl: ["\x00\x1f", "\x7f\x7f"],
+    digit: ["09"],
+    graph: ["!~"],
+    lower: ["az"],
+    print: [" ~"],
+    punct: ["!/", ":@", "[`", "{~"],
+    space: ["  ", "\t\n", "\r\r"],
+    upper: ["AZ"],
+    xdigit: ["09", "AF", "af"],
+  }).map(([name, spans]) => [name, spans.map((span) => [span.charCodeAt(0), span.charCodeAt(1)])]),
+);
 
 /**
- * Escape a character that means something in a regex.
+ * Read a POSIX class such as [:digit:] inside a bracket expression.
  *
- * @param ch (string): the character.
- * @param special (Set<string>): the characters to escape.
- * @return (string): the character, escaped when special.
+ * @param body (string[]): the pattern's code points.
+ * @param i (number): the index of a character inside the bracket.
+ * @return ([string, number] | null): the class name and the index past its "]", or null when no class starts there.
  */
-function escaped(ch: string, special: Set<string> = SPECIAL): string {
-  return special.has(ch) ? `\\${ch}` : ch;
+function named(body: string[], i: number): [string, number] | null {
+  if (body[i] !== "[" || body[i + 1] !== ":") return null;
+  const end = body.indexOf("]", i + 2);
+  return end > i + 2 && body[end - 1] === ":" ? [body.slice(i + 2, end - 1).join(""), end + 1] : null;
 }
 
 /**
- * Translate a bracket expression starting after its "[" into a regex class.
+ * Translate a bracket expression starting after its "[" into a one-character token, as git reads it.
  *
  * @param body (string[]): the pattern's code points.
  * @param start (number): the index just past "[".
- * @return ([string, number] | null): the class and the index past "]", or null when the bracket never closes.
+ * @return ([Token, number] | null): the token and the index past "]", or null when the bracket never closes; throws for a range that runs backwards or an unknown class.
  */
-function bracket(body: string[], start: number): [string, number] | null {
-  let out = "[";
-  let i = start;
-  if (i < body.length && (body[i] === "!" || body[i] === "^")) {
-    out += "^";
-    i++;
-  }
-  let first = true;
+function bracket(body: string[], start: number): [Token, number] | null {
+  const negate = body[start] === "!" || body[start] === "^";
+  const first = negate ? start + 1 : start;
+  const ranges: Array<[number, number]> = [];
+  let low: number | null = null;
+  let bad = "";
+  let i = first;
   while (i < body.length) {
-    const ch = body[i]!;
-    if (ch === "]" && !first) return [`(?!/)${out}]`, i + 1];
-    if (ch === "\\" && i + 1 < body.length) {
-      out += escaped(body[i + 1]!, CLASS_SPECIAL);
-      i += 2;
-    } else if (ch === "-" && !first && i + 1 < body.length && body[i + 1] !== "]") {
-      out += "-";
-      i++;
-    } else {
-      out += escaped(ch, CLASS_SPECIAL);
-      i++;
+    if (body[i] === "]" && i > first) {
+      if (bad) throw new RangeError(bad);
+      return [charClass(ranges, negate), i + 1];
     }
-    first = false;
+    const found = named(body, i);
+    if (found) {
+      const spans = CLASSES.get(found[0]);
+      if (spans) ranges.push(...spans);
+      else bad ||= `unknown character class ${found[0]}`;
+      low = null;
+      i = found[1];
+      continue;
+    }
+    const from: number | null = body[i] === "-" && i + 1 < body.length && body[i + 1] !== "]" ? low : null;
+    if (from !== null) i++;
+    if (body[i] === "\\" && i + 1 < body.length) i++;
+    const high = body[i]!.codePointAt(0)!;
+    if (from !== null && high < from) {
+      bad ||= `bad character range ${String.fromCodePoint(from)}-${String.fromCodePoint(high)}`;
+    }
+    ranges.push([from ?? high, high]);
+    low = from === null ? high : null;
+    i++;
   }
   return null;
 }
 
 /**
- * Translate the body of an ignore pattern into a regex over a slash-separated path.
+ * Translate the body of an ignore pattern into matcher tokens over a slash-separated path.
  *
  * @param pattern (string): the pattern without its negation, leading slash, or trailing slash.
- * @return (string): the regex source, without anchors.
+ * @return (Token[]): the tokens, matched against the whole path.
  */
-function translate(pattern: string): string {
+export function translate(pattern: string): Token[] {
   const body = Array.from(pattern);
   const at = (i: number, text: string) => body.slice(i, i + text.length).join("") === text;
-  let out = "";
+  const out: Token[] = [];
   let i = 0;
   while (i < body.length) {
     if (at(i, "**/") && (i === 0 || body[i - 1] === "/")) {
-      out += "(?:.*/)?";
+      out.push(...DIRS);
       i += 3;
     } else if (at(i, "**") && i + 2 === body.length && (i === 0 || body[i - 1] === "/")) {
-      out += ".*";
+      out.push(PATH_STAR);
       i += 2;
     } else if (body[i] === "*") {
       while (i < body.length && body[i] === "*") i++;
-      out += "[^/]*";
+      out.push(NAME_STAR);
     } else if (body[i] === "?") {
-      out += "[^/]";
+      out.push(ANY);
       i++;
     } else if (body[i] === "[") {
       const found = bracket(body, i + 1);
       if (found === null) {
-        out += "\\[";
+        out.push(literal("["));
         i++;
       } else {
-        out += found[0];
+        out.push(found[0]);
         i = found[1];
       }
     } else if (body[i] === "\\" && i + 1 < body.length) {
-      out += escaped(body[i + 1]!);
+      out.push(literal(body[i + 1]!));
       i += 2;
     } else {
-      out += escaped(body[i]!);
+      out.push(literal(body[i]!));
       i++;
     }
   }
@@ -105,7 +132,7 @@ function translate(pattern: string): string {
  */
 export function parseRules(text: string, base: string): Rule[] {
   const rules: Rule[] = [];
-  for (const raw of text.split("\n")) {
+  for (const raw of text.replace(/^\uFEFF/, "").split("\n")) {
     let line = raw.replace(/\r+$/, "");
     while (line.endsWith(" ") && !line.endsWith("\\ ")) line = line.slice(0, -1);
     if (!line || line.startsWith("#")) continue;
@@ -117,9 +144,9 @@ export function parseRules(text: string, base: string): Rule[] {
     const anchored = line.includes("/");
     line = line.replace(/^\/+/, "");
     if (!line) continue;
-    let pattern: RegExp;
+    let pattern: Glob;
     try {
-      pattern = new RegExp(`${anchored ? "^" : "^(?:.*/)?"}${translate(line)}$`, "su");
+      pattern = new Glob([...(anchored ? [] : DIRS), ...translate(line)]);
     } catch {
       continue;
     }

@@ -1,18 +1,20 @@
 import asyncio
 import importlib.util
 import os
+import random
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from itertools import islice, permutations
 from pathlib import Path
 
 import pytest
 from helpers import cli, fresh_graph, mcp_session, run
 
 import selfgraph
-from selfgraph import ValidationError
+from selfgraph import ValidationError, resolution
 from selfgraph.resolution import DefaultResolver
 
 PEOPLE = [
@@ -29,7 +31,7 @@ FACTS = {
         {"type": "Company", "name": "Initrode", "external_ids": {"crm": "7"}},
         {"type": "Product", "name": "Initech"},
         {"type": "Place", "name": "New York", "aliases": ["NYC"]},
-        {"type": "Place", "name": "Big Apple", "aliases": ["nyc"]},
+        {"type": "Place", "name": "Big Apple", "aliases": ["Nyc"]},
         {"type": "Project", "name": "Project 12"},
         {"type": "Project", "name": "Project 13"},
     ],
@@ -39,6 +41,39 @@ INITECH = ["company:initech", "company:initech-systems", "company:initrode"]
 ADA = ["person:ada-lovelace", "person:augusta-king"]
 SMITHERS = ["person:jonathan-smithers", "person:jonathon-smithers"]
 NYC = ["place:big-apple", "place:new-york"]
+
+
+ANAGRAMS = [{"type": "Person", "name": "Person " + "".join(p)} for p in islice(permutations("abcdefgh"), 80)]
+WORDS = "Ada ada Lovelace Lovelase Jon John Jonathan Smithers Jr II C++ C# C GPT-4 4o 12 13 A B Acme acme Corp Corp."
+WORDS = [*WORDS.split(), "Café", "Cafe", "Straße", "STRASSE"]
+
+
+def _random_facts(rng):
+    """Draw a graph of names, aliases, and external ids that pair by every signal, typos included.
+
+    @param rng (random.Random): the random source.
+    @return (dict): the facts.
+    """
+
+    def name():
+        words = [rng.choice(WORDS) for _ in range(rng.randint(1, 3))]
+        if rng.random() < 0.3:
+            i = rng.randrange(len(words))
+            at = rng.randrange(len(words[i]) + 1)
+            words[i] = words[i][:at] + rng.choice("aeiotrs") + words[i][at + 1 :]
+        return " ".join(words)
+
+    return {
+        "entities": [
+            {
+                "type": rng.choice(["Person", "person", "Company"]),
+                "name": name(),
+                "aliases": [name() for _ in range(rng.choice([0, 0, 1, 2]))],
+                "external_ids": {"crm": str(rng.randrange(4))} if rng.random() < 0.15 else {},
+            }
+            for _ in range(rng.randint(2, 40))
+        ]
+    }
 
 
 def _graph(**kwargs):
@@ -63,6 +98,32 @@ def test_duplicate_entities_groups_pairs_the_default_resolver_would_merge():
     assert _groups(g, limit=1) == [(INITECH, "external_id", 1.0)]
     assert _groups(g, type="PERSON", threshold=1) == [(ADA, "external_id", 1.0)]
     assert _groups(g, threshold=0.5, type="project") == []
+
+
+def test_duplicate_entities_keeps_names_ending_in_different_capitals_apart():
+    g = fresh_graph("dupes", resolver="exact")
+    teams = [
+        *({"type": "Team", "name": f"Team{c}"} for c in "ABCDE"),
+        {"type": "Team", "name": "Team B"},
+        {"type": "Team", "name": "Server 1"},
+        {"type": "Team", "name": "Server 2"},
+        {"type": "Team", "name": "Lovelace"},
+        {"type": "Team", "name": "Lovelase"},
+        {"type": "Team", "name": "Widget"},
+        {"type": "Team", "name": "Widgets"},
+        {"id": "team:acme-dot", "type": "Team", "name": "Acme Corp."},
+        {"type": "Team", "name": "Acme Corp"},
+        {"id": "team:initech-caps", "type": "Team", "name": "INITECH"},
+        {"type": "Team", "name": "Initech"},
+    ]
+    run(g.insert.facts({"entities": teams}))
+    assert _groups(g) == [
+        (["team:acme-corp", "team:acme-dot"], "similarity", 1.0),
+        (["team:widget", "team:widgets"], "similarity", 0.9714),
+        (["team:team-b", "team:teamb"], "similarity", 0.9667),
+        (["team:initech", "team:initech-caps"], "alias", 0.95),
+        (["team:lovelace", "team:lovelase"], "similarity", 0.95),
+    ]
 
 
 def test_duplicate_entities_follows_schema_type_compatibility_and_feeds_merge():
@@ -102,16 +163,41 @@ def test_duplicate_entities_validates_threshold_and_limit(kwargs, field):
 def test_duplicate_entities_refuses_a_similarity_pass_over_max_comparisons():
     g = _graph()
     full = _groups(g)
-    assert _groups(g, max_comparisons=11) == full
+    assert _groups(g, max_comparisons=16) == full
     with pytest.raises(ValidationError) as exc:
-        run(g.maintenance.duplicate_entities(max_comparisons=10))
+        run(g.maintenance.duplicate_entities(max_comparisons=15))
     assert (exc.value.code, exc.value.field) == ("scan_too_large", "max_comparisons")
     assert str(exc.value) == (
-        "duplicate_entities would compare 11 same-type entity pairs, more than max_comparisons 10; "
+        "duplicate_entities would compare 16 same-type name and alias pairs, more than max_comparisons 15; "
         "the largest type 'Person' has 4 entities"
     )
-    assert _groups(g, type="Place", max_comparisons=1) == [(NYC, "alias", 0.95)]
+    assert _groups(g, type="Place", max_comparisons=4) == [(NYC, "alias", 0.95)]
+    with pytest.raises(ValidationError, match="compare 4 same-type name and alias pairs"):
+        run(g.maintenance.duplicate_entities(type="Place", max_comparisons=3))
     assert run(fresh_graph("dupes_empty").maintenance.duplicate_entities(max_comparisons=1)) == []
+
+
+def test_duplicate_entities_matches_scoring_every_pair_on_random_graphs(monkeypatch):
+    rng = random.Random(965)
+    for i in range(25):
+        g = fresh_graph(f"dupes_random{i}", resolver="exact")
+        run(g.insert.facts(_random_facts(rng)))
+        threshold = rng.choice([0.3, 0.6, 0.8, 0.92, 1.0])
+        blocked = _groups(g, threshold=threshold, limit=1000)
+        with monkeypatch.context() as m:
+            m.setattr(resolution, "_similar_later", lambda b, _: (set(range(j + 1, len(b))) for j in range(len(b))))
+            assert _groups(g, threshold=threshold, limit=1000) == blocked
+
+
+def test_duplicate_entities_scores_only_pairs_that_can_pair(monkeypatch):
+    scored = []
+    score = DefaultResolver.score
+    monkeypatch.setattr(DefaultResolver, "score", lambda self, a, b: scored.append(b.id) or score(self, a, b))
+    g = fresh_graph("dupes_blocked", resolver="exact")
+    numbered = [{"type": "Project", "name": f"Project {i}"} for i in range(200)]
+    run(g.insert.facts({"entities": [*numbered, *PEOPLE]}))
+    assert _groups(g) == [(ADA, "external_id", 1.0), (SMITHERS, "similarity", 0.9765)]
+    assert sorted(scored) == ["person:augusta-king", "person:jonathon-smithers"]
 
 
 def test_duplicate_entities_scores_pairs_off_the_event_loop(monkeypatch):
@@ -154,7 +240,7 @@ def _slow_scores(monkeypatch):
 def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkeypatch):
     scored = _slow_scores(monkeypatch)
     g = fresh_graph("dupes_cancel", resolver="exact")
-    run(g.insert.facts({"entities": [{"type": "Person", "name": f"Person {i} Example"} for i in range(80)]}))
+    run(g.insert.facts({"entities": ANAGRAMS}))
 
     async def cancel_then_call():
         with pytest.raises(asyncio.TimeoutError):
@@ -181,7 +267,7 @@ def test_a_cancelled_duplicate_scan_stops_and_the_next_call_does_not_wait(monkey
 def test_overlapping_duplicate_scans_share_two_scoring_threads(monkeypatch):
     scored = _slow_scores(monkeypatch)
     g = fresh_graph("dupes_slots", resolver="exact")
-    run(g.insert.facts({"entities": [{"type": "Person", "name": f"Person {i} Example"} for i in range(80)]}))
+    run(g.insert.facts({"entities": ANAGRAMS}))
 
     async def overlap():
         scans = [asyncio.create_task(g.maintenance.duplicate_entities()) for _ in range(3)]
@@ -205,6 +291,7 @@ def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
     script = textwrap.dedent(
         """
         import asyncio, sys, time
+        from itertools import islice, permutations
         from selfgraph import KuzuStore, SelfGraph
         from selfgraph.resolution import DefaultResolver
 
@@ -213,7 +300,8 @@ def test_a_running_duplicate_scan_does_not_hold_the_process_open(tmp_path):
 
         async def main():
             g = SelfGraph(store=KuzuStore(sys.argv[1]), resolver="exact")
-            await g.insert.facts({"entities": [{"type": "Person", "name": f"P {i} X"} for i in range(150)]})
+            names = ["P " + "".join(p) for p in islice(permutations("abcdefgh"), 150)]
+            await g.insert.facts({"entities": [{"type": "Person", "name": n} for n in names]})
             asyncio.get_running_loop().create_task(g.maintenance.duplicate_entities())
             await asyncio.sleep(0.3)
 

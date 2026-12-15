@@ -1,7 +1,8 @@
+import asyncio
 import sys
 
 import pytest
-from helpers import fresh_graph, run
+from helpers import FakeLLM, fresh_graph, run
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -13,11 +14,6 @@ FACTS = {
     "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}],
     "relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}],
 }
-
-
-class EmptyLLM:
-    async def generate(self, *, system, user, output):
-        return output()
 
 
 @pytest.fixture
@@ -92,7 +88,7 @@ def test_inserts_and_reads_emit_spans_with_counts_and_tiers(spans):
 
 
 def test_text_sync_and_llm_calls_nest_without_text_in_attributes(spans):
-    g = fresh_graph("trace", llm=EmptyLLM())
+    g = fresh_graph("trace", llm=FakeLLM())
     run(g.insert.sync({"doc": "Ann works at Acme in Paris."}))
     by_name = {s.name: s for s in spans.get_finished_spans()}
     assert by_name["selfgraph.insert.text"].parent.span_id == by_name["selfgraph.insert.sync"].context.span_id
@@ -153,3 +149,31 @@ def test_nothing_is_traced_or_fails_without_the_api(spans, monkeypatch):
     finally:
         _tracing._api.cache_clear()
     assert spans.get_finished_spans() == ()
+
+
+class SlowLLM:
+    async def generate(self, *, system, user, output):
+        await asyncio.sleep(5)
+
+
+def test_a_cancelled_or_timed_out_insert_marks_its_spans_as_errors(spans):
+    g = fresh_graph("trace", llm=SlowLLM())
+
+    async def timed_out():
+        await asyncio.wait_for(g.insert.text("Alice Smith works at Acme Corp."), 0.2)
+
+    async def cancelled():
+        task = asyncio.ensure_future(g.insert.text("Bob Jones works at Beta Inc."))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        await task
+
+    for call in (timed_out, cancelled):
+        spans.clear()
+        with pytest.raises((asyncio.TimeoutError, asyncio.CancelledError)):
+            run(call())
+        names = [s.name for s in spans.get_finished_spans()]
+        assert "selfgraph.insert.text" in names and "selfgraph.llm" in names
+        for span in spans.get_finished_spans():
+            assert span.status.status_code == trace.StatusCode.ERROR
+            assert span.attributes["selfgraph.error.code"] == "internal_error"

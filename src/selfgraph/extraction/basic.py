@@ -4,10 +4,10 @@ import logging
 import re
 
 from .._marks import MARK_CLASS, UPPERCASE_CLASS
-from .._unicode import CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, lower, upper
+from .._unicode import CASELESS_LETTER, DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS, LazyPattern, lower, upper
 from ..errors import LLM_HINT
 from ..models import EntityInput, Extraction, InsertWarning, ParsedDocument
-from .extractor import _FALLBACK_TYPE, LLMExtractor, _RelOut, _WarningSink
+from .extractor import _FALLBACK_TYPE, LLMExtractor, _RelOut, _WarningSink, log_partial_failures
 
 _log = logging.getLogger("selfgraph")
 
@@ -30,10 +30,13 @@ _TYPE_MAP = {
     "LANGUAGE": "Language",
 }
 _WORD = rf"[{WORD_CLASS}&.'\-{MARK_CLASS}]"
-_NAME = rf"[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
+_DOT = ".\u2024\ufe52\uff0e"
+_ENDS_IN_DOT = _DOT + "\u2025\u2026\u33c2\u33c7\u33d8\ufe19\ufe30"
+_DOT_START = rf"(?<![{WORD_CLASS}{MARK_CLASS}{_ENDS_IN_DOT}])[{_DOT}]"
+_NAME = rf"(?:{_DOT_START})?[{UPPERCASE_CLASS}]{_WORD}*(?:[+#]+(?![{LETTER_CLASS}+#]){_WORD}*)?"
 _NUMBER = rf"[{DECIMAL_CLASS}]{_WORD}*"
-_CAP = re.compile(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
-_CASELESS = re.compile(CASELESS_LETTER)
+_CAP = LazyPattern(rf"({_NAME}(?:\s+{_NAME})*)(?:\s+{_NUMBER})*")
+_CASELESS = LazyPattern(CASELESS_LETTER)
 _SENT = re.compile(r"(?<=[.!?])\s+")
 _STOPNAMES = frozenset(
     {
@@ -110,12 +113,12 @@ def _spacy_extract(nlp, text: str):
 
 
 def _clean(name: str) -> str:
-    """Collapse the whitespace in a matched name and strip the sentence punctuation around it.
+    """Collapse the whitespace in a matched name and strip the sentence punctuation after it, keeping a leading dot.
 
     @param name (str): the matched text.
     @return (str): the cleaned name.
     """
-    return " ".join(name.split()).strip(".,;:!?")
+    return " ".join(name.split()).rstrip(".,;:!?")
 
 
 def _regex_extract(text: str):
@@ -152,7 +155,7 @@ class NERExtractor(_WarningSink):
         """
         self._warnings: list[InsertWarning] = []
         self._engine = engine
-        self.tier = "regex"
+        self.tier = "spacy" if engine == "spacy" and _nlp() is not None else "regex"
 
     async def extract(self, document: ParsedDocument) -> Extraction:
         nlp = _nlp() if self._engine == "spacy" else None
@@ -175,4 +178,6 @@ class NERExtractor(_WarningSink):
         self._warnings = [InsertWarning(code=code, message=message)]
         if nlp is None and not document.text.isascii() and _CASELESS.search(document.text):
             self._warnings.append(_caseless_warning())
-        return LLMExtractor._assemble(entities, relations, [], [], self._warnings)
+        facts = LLMExtractor._assemble(entities, relations, [], [], self._warnings)
+        log_partial_failures(self._warnings)
+        return facts
