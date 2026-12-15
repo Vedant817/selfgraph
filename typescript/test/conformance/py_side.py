@@ -6157,6 +6157,9 @@ async def citations(graph):
         "However, Zoë moved to Århus in 2021 [1].",
         "Under it, she teaches 3 classes within Århus [1].",
         "Zoë rides Via to Århus in 2021 [1].",
+        "Zoë s'est installée à Århus en 2021 [1].",
+        "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+        "Für Zoë à Oslo, the UN met Ed [1].",
     ]
     figures = [
         {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
@@ -6180,6 +6183,8 @@ async def citations(graph):
                 await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
                 await error_of(g.check_citations("x", {"evidence": []})),
                 await error_of(g.check_citations("x", [{"n": 2, "text": "a"}, {"n": 2, "text": "b"}])),
+                await error_of(g.check_citations("x", [{"n": 1, "text": "a"}, {"n": 1.0, "text": "b"}])),
+                (await g.check_citations("a [1].", [{"n": 1.0, "text": "a"}])).model_dump(),
             ],
         }
     )

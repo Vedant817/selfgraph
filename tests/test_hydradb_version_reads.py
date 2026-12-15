@@ -305,6 +305,45 @@ def test_create_edges_removes_unset_keys_only_for_edges_that_exist(monkeypatch):
     asyncio.run(go())
 
 
+def test_property_in_lists_dedupe_and_batch_inside_the_index_alternative_limit(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+        execute = AsyncMock(return_value=CypherResult())
+        monkeypatch.setattr(store, "_exec", execute)
+        try:
+            await store.entities_matching("ns", [f"plain:item{i}" for i in range(256)])
+            await store.delete_nodes("ns", "Entity", [f"e:{i}" for i in range(1024)] + ["e:0", "e:1"])
+            await store.delete_nodes("ns", "Entity", [f"e:{i}" for i in range(5)])
+            await store.match_nodes("ns", "Entity", any_of={"type": ["T0"] * 512 + ["T1"]})
+            await store.match_nodes("ns", "Entity", any_of={"type": [f"T{i}" for i in range(513)]})
+            await store.match_nodes("ns", "Entity", any_of={"rank": list(range(170))})
+            await store.match_nodes("ns", "Entity", any_of={"rank": list(range(171))})
+            await store.match_nodes("ns", "Entity", any_of={"flag": [1, True, 1, True]})
+        finally:
+            await store.close()
+        calls = [(call.args[0], call.args[1] or {}) for call in execute.await_args_list]
+        key_lookups = [params["keys"] for query, params in calls if "k.key IN $keys" in query]
+        assert [len(batch) for batch in key_lookups] == [170, 86]
+        key_deletes = [
+            params["iids"] for query, params in calls if "k.eid IN $iids" in query and "DETACH DELETE" in query
+        ]
+        assert [len(batch) for batch in key_deletes] == [170, 170, 170, 170, 170, 170, 4]
+        probes = [params for query, params in calls if "RETURN k.id AS id LIMIT" in query]
+        assert len(probes) == 1 and len(probes[0]["iids"]) == 5
+        assert any("UNWIND $rows" in query for query, _ in calls)
+        matches = [(q, p) for q, p in calls if "RETURN n.doc" in q]
+        (dup_q, dup_p), (over_q, over_p), (rank_q, rank_p), (rank_over_q, _), (flag_q, flag_p) = matches
+        assert "n.`type` IN $in0" in dup_q and "NOT (NOT" not in dup_q
+        assert dup_p["in0"] == ["T0", "T1"]
+        assert "NOT (NOT n.`type` IN $in0)" in over_q and len(over_p["in0"]) == 513
+        assert "n.`rank` IN $in0" in rank_q and "NOT (NOT" not in rank_q
+        assert len(rank_p["in0"]) == 170
+        assert "NOT (NOT n.`rank` IN $in0)" in rank_over_q
+        assert flag_p["in0"] == [1, True] and [type(v) for v in flag_p["in0"]] == [int, bool]
+
+    asyncio.run(go())
+
+
 def test_namespace_edge_counts_use_filter_predicates_and_labeled_endpoints(monkeypatch):
     async def go():
         store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))

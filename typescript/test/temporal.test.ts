@@ -872,6 +872,21 @@ function suite(spec: StoreSpec): void {
     expect(await quoted({ as_of: at(2099) })).toEqual([berlin]);
   });
 
+  it("uncertify in warn mode names only the other relation it contradicts", async () => {
+    const g = open({ schema: SPEC, contradiction: "warn" });
+    await g.insert.facts({ entities: PEOPLE });
+    const acme = await g.relations.create("person:ann", "WORKS_AT", "company:acme");
+    await g.relations.certify(acme.id, { by: "reviewer" });
+    const globex = await g.relations.create("person:ann", "WORKS_AT", "company:globex");
+    const result = await g.relations.uncertify(acme.id);
+    expect(result.warnings.map((w) => [w.code, w.message])).toEqual([
+      [
+        "contradiction",
+        `relation ${acme.id} contradicts current WORKS_AT relation(s) ${globex.id} at from entity person:ann (max_count 1)`,
+      ],
+    ]);
+  });
+
   it("known_at shows the certification in force then", async () => {
     const g = open();
     await g.insert.facts({ entities: PEOPLE });

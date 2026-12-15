@@ -3482,7 +3482,7 @@ export class Contradictions {
       }
       if ((group.has(rid) && !recheck) || group.size + (group.has(rid) ? 0 : 1) <= limit) continue;
       const [canonical, side, endpoint] = slot;
-      const others = [...group.keys()].join(", ");
+      const others = [...group.keys()].filter((other) => other !== rid).join(", ");
       if (this.mode === "strict") {
         throw new ValidationError(
           `relation ${rid} would exceed max_count ${limit} for ${canonical} at ${side} entity ${endpoint} ` +

@@ -130,6 +130,21 @@ def test_check_citations_rejects_two_evidence_records_with_one_number_in_either_
         )
 
 
+def test_check_citations_reads_a_whole_float_number_as_that_integer():
+    record = {"kind": "passage", "id": "p1", "text": "The fee is 25 dollars."}
+    for n in (1.0, 1e0):
+        assert check_citations("The fee is 25 dollars [1].", [{**record, "n": n}]).ok
+    with pytest.raises(ValidationError) as caught:
+        check_citations("The fee is 25 dollars [1].", [{**record, "n": 1}, {**record, "n": 1.0}])
+    assert str(caught.value) == (
+        "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does"
+    )
+    for bad in (1.5, float("nan"), float("inf"), "1", True):
+        with pytest.raises(ValidationError) as caught:
+            check_citations("The fee is 25 dollars [1].", [{**record, "n": bad}])
+        assert str(caught.value).startswith("evidence must be a retrieve result")
+
+
 def test_check_citations_exits_1_when_not_ok_and_an_empty_answer_is_not_ok(capsys, tmp_path):
     from selfgraph.cli import main
 
@@ -221,6 +236,48 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
     assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
     uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
     assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
+
+
+def test_check_citations_ignores_romance_and_german_function_words_and_elisions():
+    """A French answer that restates its record passes; elided articles and function words are not terms."""
+    evidence = [
+        {
+            "n": 1,
+            "kind": "passage",
+            "id": "p1",
+            "text": "Le plafond est fixé à 32 600 € et la majoration à 100 € par enfant.",
+        }
+    ]
+    assert check_citations("Le plafond de la majoration est de 100 € par enfant [1].", evidence).ok
+    report = check_citations("Le plafond du quotient familial s'élève à 32 600 € [1].", evidence)
+    assert [u.missing for u in report.unsupported] == [["quotient", "familial", "élève"]]
+    english = [{"n": 1, "kind": "passage", "id": "p1", "text": "Cells need oxygen."}]
+    assert [u.missing for u in check_citations("Cells die without oxygen [1].", english).unsupported] == [
+        ["die", "without"]
+    ]
+    assert [u.missing for u in check_citations("Cells need l'2 oxygen [1].", english).unsupported] == [["l", "2"]]
+    two = [{"n": 1, "kind": "passage", "id": "p1", "text": "Cells need 2 oxygen."}]
+    assert [u.missing for u in check_citations("Cells need l'_2 oxygen [1].", two).unsupported] == [["l"]]
+    modifier = [{"n": 1, "kind": "passage", "id": "p1", "text": "L\u02bcenfant dort."}]
+    assert check_citations("L\u02bcenfant dort [1].", modifier).ok
+
+
+def test_check_citations_skips_function_words_but_not_acronyms_and_names():
+    for answer, text, missing in (
+        (
+            "Le plafond est fixé à 32 600 € par enfant pour les familles [1].",
+            "Plafond fixé 32 600 € enfant.",
+            ["familles"],
+        ),
+        ("Für einen Antrag mit einem Formular [1].", "Antrag Formular", []),
+        ("Les familles ont un plafond [1].", "Familles plafond", []),
+        ("À Paris, une famille per ora [1].", "Paris famille ora", []),
+        ("The UN sanctioned Iran [1].", "The EU sanctioned Iran.", ["UN"]),
+        ("UN sanctioned Iran [1].", "The EU sanctioned Iran.", ["UN"]),
+        ("Ed met Al about Y, OS and NAS [1].", "Met.", ["Ed", "Al", "Y", "OS", "NAS"]),
+    ):
+        report = check_citations(answer, [{"n": 1, "kind": "passage", "id": "p1", "text": text}])
+        assert [w for u in report.unsupported for w in u.missing] == missing
 
 
 @pytest.mark.parametrize("hidden", ["\u00ad", "\u2060"], ids=["soft hyphen", "word joiner"])

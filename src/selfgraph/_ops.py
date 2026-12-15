@@ -3392,17 +3392,18 @@ class Contradictions:
             if (rid in group and not recheck) or len(group) + (rid not in group) <= limit:
                 continue
             canonical, side, endpoint = key
+            others = ", ".join(other for other in group if other != rid)
             if self._mode == "strict":
                 raise ValidationError(
                     f"relation {rid} would exceed max_count {limit} for {canonical} at {side} entity {endpoint} "
-                    f"(current: {', '.join(group)}); schema_mode 'strict' rejects it; use "
+                    f"(current: {others}); schema_mode 'strict' rejects it; use "
                     "contradiction='supersede' to retire the older relation instead",
                     code="schema_violation",
                 )
             warnings.append(
                 InsertWarning(
                     code="contradiction",
-                    message=f"relation {rid} contradicts current {canonical} relation(s) {', '.join(group)} "
+                    message=f"relation {rid} contradicts current {canonical} relation(s) {others} "
                     f"at {side} entity {endpoint} (max_count {limit})",
                 )
             )
