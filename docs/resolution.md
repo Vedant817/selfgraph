@@ -282,7 +282,9 @@ absorbed id would fold them, so unmerging restores them too.
   is one the judge retired for a relation whose merge revision is undone.
   One a contradiction retired comes back current, since the conflict came from
   the merged identity. Likewise a survivor preference that a moved opposite
-  stance superseded is current again.
+  stance superseded is current again, and one that was retired before
+  `entities.merge` made it current goes back retired unless it was
+  stated again after the merge.
 - Refuses, with `ValidationError` and before writing anything, when a relation
   it would move is [certified](trust.md#certification). The mark verified the
   merged endpoints, so uncertify the relation first.

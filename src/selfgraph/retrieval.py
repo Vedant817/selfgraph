@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from . import _ops
+from . import _ops, _seedscan
 from ._context import ContextFormat, ContextRenderer, fit_context, prompt_line
 from ._maintenance import scan_entities, scan_relations
 from ._marks import MARK_CLASS
@@ -816,7 +816,7 @@ async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int,
     held = graph._seed_index.get(ns)
     if held is not None and held[0] == token:
         return held[1]
-    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = []
+    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = _seedscan.SeedEntries()
     async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE):
         for entity in map(decode_entity, rows):
             folded, tokens = _entity_doc(entity)
@@ -846,6 +846,9 @@ def _index_scores(
     @return (list[tuple[Entity, float]]): the entities with a positive score, with it.
     """
     terms = _stems(query_tokens)
+    tab = _seedscan.tables(entries)
+    if tab is not None:
+        return _table_scores(tab, entries, query_tokens, terms, exact, keep)
     n, total, df = 0, 0, dict.fromkeys(terms, 0)
     hits = []
     for entry in entries:
@@ -867,6 +870,54 @@ def _index_scores(
         score = bm25 + _GREP_WEIGHT * (_grep_score(query_tokens, folded) + (bool(exact) and name in exact))
         if score > 0:
             scored.append((entity, score / _score_log(math.e + entity.source_count)))
+    return scored
+
+
+def _table_scores(
+    tab: _seedscan.SeedTables,
+    entries: list[tuple[Entity, str, int, dict[str, int], str]],
+    query_tokens: set[str],
+    terms: set[str],
+    exact: set[str],
+    keep: Callable[[Entity], bool] | None,
+) -> list[tuple[Entity, float]]:
+    """_index_scores through the seed index's lookups: the same entities and scores, touching only possible hits.
+
+    An entry holding no query stem has a BM25 part of exactly 0.0, so only the posting lists need BM25; grep and
+    exact-name hits come from their own lookups.
+    """
+    flags, n, total = tab.kept(keep, entries)
+    df = dict.fromkeys(terms, 0)
+    stem_docs: set[int] = set()
+    for t in terms:
+        post = tab.postings.get(t, ())
+        df[t] = len(post) if flags is None else sum(1 for i in post if flags[i])
+        stem_docs.update(post)
+    named: set[int] = set()
+    for nm in exact or ():
+        named.update(tab.names.get(nm, ()))
+    grep: dict[int, int] = {}
+    for t in query_tokens:
+        if len(t) >= _GREP_MIN_ASCII or not t.isascii():
+            for i in tab.grep_hits(t):
+                grep[i] = grep.get(i, 0) + 1
+    idf, avgdl = _weights((n, total, df))
+    scored = []
+    for i in sorted(stem_docs | named | grep.keys()):
+        if flags is not None and not flags[i]:
+            continue
+        entity, _folded, length, counts, name = entries[i]
+        if terms and i in stem_docs:
+            tf = {t: f for t, f in counts.items() if t in terms}
+            bm25 = _bm25_counts(terms, idf, (length, tf), avgdl)
+        else:
+            bm25 = 0.0
+        score = bm25 + _GREP_WEIGHT * (grep.get(i, 0) + (bool(exact) and name in exact))
+        if score > 0:
+            d = tab.divisors[i]
+            if d is None:
+                d = tab.divisors[i] = _score_log(math.e + entity.source_count)
+            scored.append((entity, score / d))
     return scored
 
 
@@ -2461,7 +2512,7 @@ async def search(
         valid = None if asked is None else await _ops.preferences_as_of(graph.store, ns, asked)
         key = partial(_ops.entity_type_key, canonical=partial(canonical_entity_type, schema=graph.schema))
         wanted = None if types is None else {key(t) for t in types}
-        keep = None if wanted is None else (lambda e: key(e.type) in wanted)
+        keep = None if wanted is None else _seedscan.TypeKeep(key, wanted)
         scored, tier, tokens = await _seed(graph, ns, query, k, seeds, asked, valid, keep, code=True)
         for e, score in scored:
             folded, doc = _entity_doc(e)

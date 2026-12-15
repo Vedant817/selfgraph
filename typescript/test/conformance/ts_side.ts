@@ -5218,6 +5218,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.diagrams = await diagrams(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
+  out.unmerged_preference = await unmergedPreference(graph);
   out.text_summaries = await textSummaries(graph);
   out.entity_lookup = await entityLookup(graph);
   const migrated = new SelfGraph(graph.store, { namespace: `${graph.namespace}_attr` });
@@ -6012,6 +6013,9 @@ async function citations(graph: SelfGraph): Promise<unknown> {
     "Oslo hosts 9 schools [40, 41].",
     "She teaches 3 robots in oslo [1].",
     "Zoë is in Århus [4, 5].",
+    "Zoë s'est installée à Århus en 2021 [1].",
+    "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+    "Für Zoë à Oslo, the UN met Ed [1].",
   ];
   const figures = [
     { n: 1, kind: "passage", id: "p1", text: "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%." },
@@ -6033,8 +6037,43 @@ async function citations(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.checkCitations(null as never, [])),
       await errorOf(async () => g.checkCitations("x", await g.retrieve("Zoë"))),
       await errorOf(() => g.checkCitations("x", { evidence: [] })),
+      await errorOf(() =>
+        g.checkCitations("x", [
+          { n: 2, text: "a" },
+          { n: 2, text: "b" },
+        ]),
+      ),
+      await errorOf(() =>
+        g.checkCitations("x", [
+          { n: 1, text: "a" },
+          { n: 1.0, text: "b" },
+        ]),
+      ),
+      await g.checkCitations("a [1].", [{ n: 1.0, text: "a" }]),
     ],
   });
+}
+
+/**
+ * Merge and unmerge onto a preference its source had withdrawn, listing the versions of both preferences.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): each preference's versions, as value, revision, and whether it is current.
+ */
+async function unmergedPreference(graph: SelfGraph): Promise<unknown> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unmerged_preference` });
+  const names = ["Globex", "Initech"].map((name) => ({ type: "Company", name }));
+  await g.insert.facts({ entities: [{ type: "Person", name: "Ann" }, ...names] });
+  const ids: string[] = [];
+  for (const company of ["globex", "initech"]) {
+    const stated = { subject_entity: "person:ann", key: "vendor", value_entity: `company:${company}` };
+    const options = { source_id: "note", facts: { preferences: [stated] }, replace_source: true };
+    ids.push(...(await g.insert.text(company, options)).preferences.map((p) => p.id));
+  }
+  const [merge] = (await g.entities.merge("company:globex", "company:initech")).merges;
+  await g.entities.unmerge(merge!.id);
+  const versions = await Promise.all(ids.map((pid) => g.preferences.versions(pid)));
+  return versions.map((found) => found.map((v) => [v.value_entity, v.revision, v.is_current]));
 }
 
 /** Render real insert, search, list, and preference results as the CLI's text summaries, verbose and quiet. */

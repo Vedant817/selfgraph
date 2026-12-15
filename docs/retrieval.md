@@ -291,7 +291,8 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
 | `unsupported` | Sentences citing a record in the evidence with a term that none of their cited records hold, as `{sentence, cited, missing}`. A sentence whose cited numbers are all unknown is left out. |
 
 - Evidence with no numbered records, such as the result of a retrieve without
-  `numbered`, raises a `ValidationError` on `evidence`.
+  `numbered`, raises a `ValidationError` on `evidence`, and so does evidence
+  with two records under one number.
 - Sentences end at a line break, or after `.`, `!`, or `?` and any markers
   that follow it and then a space. A line of only markers is no sentence.
 - The terms checked are every word other than common ones such as `the`,

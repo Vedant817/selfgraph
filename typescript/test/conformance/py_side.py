@@ -4406,6 +4406,7 @@ async def write(graph):
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
+    out["unmerged_preference"] = await unmerged_preference(graph)
     out["text_summaries"] = await text_summaries(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     migrated = SelfGraph(graph.store, namespace=graph.namespace + "_attr")
@@ -6153,6 +6154,9 @@ async def citations(graph):
         "Oslo hosts 9 schools [40, 41].",
         "She teaches 3 robots in oslo [1].",
         "Zoë is in Århus [4, 5].",
+        "Zoë s'est installée à Århus en 2021 [1].",
+        "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+        "Für Zoë à Oslo, the UN met Ed [1].",
     ]
     figures = [
         {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
@@ -6175,9 +6179,33 @@ async def citations(graph):
                 await error_of(g.check_citations(None, [])),
                 await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
                 await error_of(g.check_citations("x", {"evidence": []})),
+                await error_of(g.check_citations("x", [{"n": 2, "text": "a"}, {"n": 2, "text": "b"}])),
+                await error_of(g.check_citations("x", [{"n": 1, "text": "a"}, {"n": 1.0, "text": "b"}])),
+                (await g.check_citations("a [1].", [{"n": 1.0, "text": "a"}])).model_dump(),
             ],
         }
     )
+
+
+async def unmerged_preference(graph):
+    """Merge and unmerge onto a preference its source had withdrawn, listing the versions of both preferences.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (list): each preference's versions, as value, revision, and whether it is current.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unmerged_preference")
+    names = [{"type": "Company", "name": n} for n in ("Globex", "Initech")]
+    await g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *names]})
+    ids = []
+    for company in ("globex", "initech"):
+        stated = {"subject_entity": "person:ann", "key": "vendor", "value_entity": f"company:{company}"}
+        facts = {"preferences": [stated]}
+        result = await g.insert.text(company, source_id="note", facts=facts, replace_source=True)
+        ids += [p.id for p in result.preferences]
+    [merge] = (await g.entities.merge("company:globex", "company:initech")).merges
+    await g.entities.unmerge(merge.id)
+    versions = [await g.preferences.versions(pid) for pid in ids]
+    return [[[v.value_entity, v.revision, v.is_current] for v in found] for found in versions]
 
 
 async def text_summaries(graph):

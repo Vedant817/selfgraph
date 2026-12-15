@@ -50,6 +50,7 @@ import {
   planResolution,
   type ResolverMode,
   resolverFor,
+  reviseRestated,
   saveMerges,
   statementsOf,
   trimResolution,
@@ -549,7 +550,7 @@ export class Insert {
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
 
-      const preferences = await ops.upsertPreferences(
+      const written = await ops.upsertPreferences(
         tx,
         ns,
         resolved.preferences,
@@ -559,6 +560,7 @@ export class Insert {
         true,
         returned,
       );
+      const preferences = await reviseRestated(tx, ns, source.source_id, written, createdAt);
 
       const decisions = [];
       for (const given of resolved.decisions) {

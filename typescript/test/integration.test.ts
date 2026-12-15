@@ -3066,7 +3066,88 @@ describe("property values", () => {
     expect(jane.aliases).toEqual(["JD", "Other", "Annié"]);
     const renamed = await g.entities.update(jane.id, { aliases: ["Jane Doe", " Janie "], remove_aliases: [" Other "] });
     expect(renamed.aliases).toEqual(["JD", "Annié", "Janie"]);
-    expect((await g.entities.update(jane.id, { name: "JD" })).aliases).toEqual(["Annié", "Janie"]);
+    expect((await g.entities.update(jane.id, { name: "JD" })).aliases).toEqual(["Annié", "Janie", "Jane Doe"]);
+  });
+
+  it("keeps the old name as an alias on a rename and warns when the new name is taken (#1437)", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { type: "Company", name: "Twitter" },
+        { type: "Person", name: "Jack" },
+        { type: "Person", name: "Ann" },
+        { type: "Person", name: "Bob" },
+      ],
+      relations: [{ from_entity: "person:jack", type: "FOUNDED", to_entity: "company:twitter" }],
+    });
+    const x = await g.entities.update("company:twitter", { name: "X" });
+    expect([x.name, x.aliases, x.warnings]).toEqual(["X", ["Twitter"], []]);
+    expect((await g.retrieve("who founded Twitter")).reason).toBeNull();
+    expect((await g.search("Twitter")).hits.map((h) => h.id)).toEqual(["company:twitter"]);
+    expect((await g.entities.update("company:twitter", { name: "Twitter", remove_aliases: ["X"] })).aliases).toEqual(
+      [],
+    );
+    const ann = await g.entities.update("person:ann", { name: "Bob" });
+    expect(ann.aliases).toEqual(["Ann"]);
+    expect(ann.warnings.map((w) => [w.code, w.message])).toEqual([
+      [
+        "duplicate_name",
+        "entity 'person:ann' was renamed to 'Bob', the name of 'person:bob' of the same type; a lookup by that name finds both",
+      ],
+    ]);
+    expect((await g.entities.update("person:ann", { properties: { age: 30 } })).warnings).toEqual([]);
+    const [jack] = await g.entities.updateMany([{ id: "person:jack", name: "Ann" }]);
+    expect([jack!.aliases, jack!.warnings]).toEqual([["Jack"], []]);
+    const holder = await g.insert.facts(
+      { relations: [{ from_entity: "person:ann", type: "KNOWS", to_entity: "person:zoe" }] },
+      { placeholders: true },
+    );
+    expect(holder.warnings.map((w) => w.code)).toEqual(["placeholder_created"]);
+    expect((await g.entities.update("person:zoe", { name: "Zoe Lee" })).aliases).toEqual([]);
+  });
+
+  it("does not warn when two entities swap names, and keeps the caller's alias spelling (#1479)", async () => {
+    const g = open();
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann" },
+        { type: "Person", name: "Bob" },
+        { type: "Company", name: "Twitter" },
+      ],
+    });
+    const swapped = await g.entities.updateMany([
+      { id: "person:ann", name: "Bob" },
+      { id: "person:bob", name: "Ann" },
+    ]);
+    expect(swapped.map((e) => [e.name, e.aliases, e.warnings])).toEqual([
+      ["Bob", ["Ann"], []],
+      ["Ann", ["Bob"], []],
+    ]);
+    expect((await g.entities.update("company:twitter", { name: "X", aliases: ["twitter"] })).aliases).toEqual([
+      "twitter",
+    ]);
+    await expect(g.entities.update("person:ann", { name: "Zed", renamed: {} } as never)).rejects.toThrow(
+      "unknown option 'renamed'",
+    );
+  });
+
+  it("warns on a name clash when alias holders sort first (#1479)", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts({
+      entities: [
+        { type: "Person", name: "Ann" },
+        { type: "Person", name: "Bob" },
+        { type: "Person", name: "Abe", aliases: ["Bob"] },
+        { type: "Person", name: "Abby", aliases: ["Bob"] },
+      ],
+    });
+    const ann = await g.entities.update("person:ann", { name: "Bob" });
+    expect(ann.warnings.map((w) => [w.code, w.message])).toEqual([
+      [
+        "duplicate_name",
+        "entity 'person:ann' was renamed to 'Bob', the name of 'person:bob' of the same type; a lookup by that name finds both",
+      ],
+    ]);
   });
 
   it("keeps the stored type on insert when only its case differs", async () => {
