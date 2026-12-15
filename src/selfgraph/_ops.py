@@ -6341,7 +6341,15 @@ async def _supersede_source(
                     and newest["props"].get("invalidated_by") == by
                     and (
                         not (restated and was_current)
-                        or (_is_relation_type(newest["type"]) and await retired_by(runner, ns, [newest], {rid}))
+                        or (
+                            _is_relation_type(newest["type"])
+                            and await _stated_elsewhere(
+                                runner,
+                                ns,
+                                source_id,
+                                [r["props"]["id"] for r in await retired_by(runner, ns, [newest], {rid})],
+                            )
+                        )
                     )
                 ):
                     if _is_preference_type(newest["type"]):

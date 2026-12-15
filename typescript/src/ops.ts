@@ -6840,7 +6840,15 @@ async function supersedeSource(
           !newest.props.is_current &&
           newest.props.invalidated_by === by &&
           (!(restated && wasCurrent) ||
-            (isRelationType(newest.type) && (await retiredBy(runner, ns, [newest], new Set([rid]))).length > 0))
+            (isRelationType(newest.type) &&
+              (
+                await statedElsewhere(
+                  runner,
+                  ns,
+                  sourceId,
+                  (await retiredBy(runner, ns, [newest], new Set([rid]))).map((r) => idOf(r.props)),
+                )
+              ).size > 0))
         ) {
           if (isPreferenceType(newest.type)) {
             warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));

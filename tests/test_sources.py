@@ -185,6 +185,58 @@ def test_a_retire_or_replace_cut_off_before_restore_finishes_on_retry(monkeypatc
     assert (run(g.sources.get("doc2")).source_version is not None) is (mode != "retire")
 
 
+def test_a_finished_restate_does_not_re_report_retirement_whose_rival_has_no_support_left():
+    schema = {
+        **WORKS_AT_SPEC,
+        "relations": [*WORKS_AT_SPEC["relations"], {"type": "ADVISES", "from": {"max_count": 1}}],
+    }
+    g = fresh_graph("sources-restated-unsupported-rival", schema=schema, contradiction="supersede")
+    oldco = {"type": "Company", "name": "Oldco"}
+    initech = {"type": "Company", "name": "Initech"}
+    advises_old = {"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:oldco"}
+    advises_ini = {"from_entity": "person:ann", "type": "ADVISES", "to_entity": "company:initech"}
+    works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex"}
+    run(
+        g.insert.text(
+            "Ann advises Oldco.",
+            source_id="doc0",
+            event_time="2010-01-01",
+            facts={"entities": [PEOPLE[0], oldco], "relations": [advises_old]},
+        )
+    )
+    run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-01-01",
+            facts={"entities": [PEOPLE[0], PEOPLE[2], initech], "relations": [works, advises_ini]},
+        )
+    )
+    run(g.sources.retire("doc0"))
+    globex_only = {"entities": [PEOPLE[0], PEOPLE[2]], "relations": [works]}
+    run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-06-01",
+            facts=globex_only,
+        )
+    )
+    second = run(
+        g.insert.text(
+            "Ann works at Globex and advises Initech.",
+            source_id="doc2",
+            replace_source=True,
+            event_time="2024-09-01",
+            facts=globex_only,
+        )
+    )
+    assert second.source_diff.retired == []
+    assert [w for w in second.warnings if w.code == "fact_retired_by_source"] == []
+
+
 @pytest.mark.skipif(not AUTO_COMMIT, reason="auto-commit stores keep earlier writes when restore fails")
 def test_a_preference_retire_cut_off_before_restore_keeps_retirement_time(monkeypatch):
     g = fresh_graph("sources-pref-restore")

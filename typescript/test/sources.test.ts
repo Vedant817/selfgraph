@@ -163,6 +163,45 @@ function suite(spec: StoreSpec): void {
       expect((await g.sources.get("doc2"))!.source_version !== null).toBe(mode !== "retire");
     }
   });
+  it("does not re-report a finished restate retirement whose displaced rival has no support left", async () => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [
+        { type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } },
+        { type: "ADVISES", from: { types: ["Person"], max_count: 1 } },
+      ],
+    };
+    const g = open({ schema, contradiction: "supersede" });
+    const oldco = { type: "Company", name: "Oldco" };
+    const initech = { type: "Company", name: "Initech" };
+    const advisesOld = { from_entity: "person:ann", type: "ADVISES", to_entity: "company:oldco" };
+    const advisesIni = { from_entity: "person:ann", type: "ADVISES", to_entity: "company:initech" };
+    const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:globex" };
+    await g.insert.text("Ann advises Oldco.", {
+      source_id: "doc0",
+      event_time: "2010-01-01",
+      facts: { entities: [PEOPLE[0]!, oldco], relations: [advisesOld] },
+    });
+    await g.insert.text("Ann works at Globex and advises Initech.", {
+      source_id: "doc2",
+      replace_source: true,
+      event_time: "2024-01-01",
+      facts: { entities: [PEOPLE[0]!, PEOPLE[2]!, initech], relations: [works, advisesIni] },
+    });
+    await g.sources.retire("doc0");
+    const globexOnly = {
+      source_id: "doc2",
+      replace_source: true,
+      facts: { entities: [PEOPLE[0]!, PEOPLE[2]!], relations: [works] },
+    } as const;
+    await g.insert.text("Ann works at Globex and advises Initech.", { ...globexOnly, event_time: "2024-06-01" });
+    const second = await g.insert.text("Ann works at Globex and advises Initech.", {
+      ...globexOnly,
+      event_time: "2024-09-01",
+    });
+    expect(second.source_diff?.retired).toEqual([]);
+    expect(second.warnings.filter((w) => w.code === "fact_retired_by_source")).toEqual([]);
+  });
   it.runIf(!spec.transactional)(
     "keeps the retirement time when preference stance restore is retried later",
     async () => {
