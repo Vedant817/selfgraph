@@ -593,8 +593,9 @@ export const TOOLS: Tool[] = [
     description:
       "Extract and upsert facts from text. Uses the configured LLM; with none " +
       "configured, extract the entities and relations yourself and pass them as facts, because the built-in LLM-free extractor " +
-      "is coarse. With facts, nothing is extracted, the text is still stored as the source for passages, citations, and " +
-      "replace_source, and evidence without a source_id cites this one, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
+      "is coarse. The text is always stored as a source for passages and citations; without source_id its id is " +
+      "text:<digest of the text>, so the same text maps to one source. With facts, nothing is extracted, evidence " +
+      "without a source_id cites this source, and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is the default " +
       "valid time for what is extracted; metadata is stored on the source. Idempotent: ids are derived " +
       "deterministically from content, so re-inserting the same text converges on the same graph instead of " +
       "duplicating it. Safe to retry: text a source already holds, with the same event_time and metadata and " +
@@ -1481,7 +1482,7 @@ export const TOOLS: Tool[] = [
       "is retired later than now is never removed and keeps its entities. Needs min_relevance, " +
       "older_than, orphaned, or retired_before. Certified relations and the entities they connect are " +
       "kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge a " +
-      "removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like " +
+      "removal would lose. A relation a decision uses as a step is kept (listed in decision_steps). Dry run by default: returns the plan; pass dry_run false to delete, which cascades like " +
       "delete_entity. With max_delete, an apply whose plan lists more entities and relations than that fails with " +
       "delete_limit and removes nothing; it does not count cascaded preference versions, decisions, or evidence. Ask the " +
       "user before raising it.",

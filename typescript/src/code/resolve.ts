@@ -533,6 +533,7 @@ class File {
   readonly spaces = new Map<string, Sym>();
   readonly scopes: Scope[];
   readonly scopeStarts: number[];
+  readonly comprehensions: Set<string>;
   readonly top: Scope;
 
   constructor(readonly model: FileModel) {
@@ -557,6 +558,7 @@ class File {
     for (const [a, b] of model.scopes) if (a > 0 || b < whole) spans.set(`${a}:${b}`, [a, b]);
     this.scopes = [...spans.values()].sort((x, y) => x[0] - y[0] || y[1] - x[1]).map(([a, b]) => new Scope(a, b));
     this.scopeStarts = this.scopes.map((s) => s.start);
+    this.comprehensions = new Set((model.comprehensions ?? []).map(([a, b]) => `${a}:${b}`));
     const stack: Scope[] = [];
     for (const scope of this.scopes) {
       while (stack.length && stack[stack.length - 1]!.end < scope.end) stack.pop();
@@ -758,8 +760,10 @@ class Resolver {
       let scope = this.scopeAt(f, b.span.start);
       if (b.kind === "write") {
         while (scope.parent !== null && !scope.names.has(b.name)) scope = scope.parent;
+      } else if (b.kind === "walrus") {
+        while (scope.parent !== null && f.comprehensions.has(`${scope.start}:${scope.end}`)) scope = scope.parent;
       }
-      if (["var", "loop", "enter", "write"].includes(b.kind)) add(scope, b.name, ["var", b]);
+      if (["var", "loop", "enter", "write", "walrus"].includes(b.kind)) add(scope, b.name, ["var", b]);
       else if (b.kind === "using" || b.kind === "bound") add(scope, b.name, [b.kind, b]);
       else if (b.kind === "import") add(scope, this.local(f, b), ["import", b]);
       else if (b.kind === "star" && b.name === "global") {
@@ -1084,6 +1088,7 @@ class Resolver {
       const held = entries.filter((entry) => entry[0] === "var").map(([, value]) => value as Binding);
       const before = f.r.shadows ? held.filter((b) => f.slice(b.span.end, offset).includes(";")) : [];
       if (held.length && !types) return ["var", [f, before.length ? before.slice(-1) : held], "scope"];
+      if (entries.some(([kind]) => kind === "import")) return null;
       const stars: [File, Binding][] = scope.stars.map((star) => [f, star]);
       if (scope.parent === null) stars.push(...(this.globals.get(`${f.root}\0${f.model.source.language}`) ?? []));
       if (declared) deferred.push(...stars);

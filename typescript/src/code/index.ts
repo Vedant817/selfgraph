@@ -108,7 +108,7 @@ export interface CodeCommitsOptions {
 
 const COMMITS_KEYS = keysOf<CodeCommitsOptions>({ revisions: true, limit: true, pull_request: true });
 const CONFIG_BYTES = 262_144;
-const KEPT_SKIPS = new Set(["not_selected", "no_grammar", "grammar_missing"]);
+const KEPT_SKIPS = new Set(["not_selected", "no_grammar", "grammar_missing", "unreadable"]);
 const INDEX_KEYS = keysOf<CodeIndexOptions>({
   ref: true,
   languages: true,
@@ -382,7 +382,7 @@ export class Code {
    * Each file is a source whose id is its path relative to its root (prefixed with the root's directory name when there are several roots). A file whose facts and text are unchanged since the last run costs no write. A changed file replaces its source, so what it no longer states is retired. The project is never run, built, or installed.
    *
    * @param roots (string | readonly string[]): up to eight local directories or remote git URLs.
-   * @param options (CodeIndexOptions): ref selects a remote branch, tag or commit; the language ids to index (null for every language with an installed grammar), extra ignore patterns in .gitignore syntax applied at each root, bounds on files, bytes, entries, entities, and relations, and remove_missing to retire the files indexed before that this run did not index, except the ones skipped for their language or grammar (default true).
+   * @param options (CodeIndexOptions): ref selects a remote branch, tag or commit; the language ids to index (null for every language with an installed grammar), extra ignore patterns in .gitignore syntax applied at each root, bounds on files, bytes, entries, entities, and relations, and remove_missing to retire the files indexed before that this run did not index, except the ones skipped for their language, grammar, or being unreadable, and files under an unreadable directory (default true).
    * @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
    */
   async index(roots: string | readonly string[], options: CodeIndexOptions = {}): Promise<CodeIndexResult> {
@@ -467,7 +467,11 @@ export class Code {
         ...models.map((model) => model.source.source_id),
         ...skipped.filter((s) => KEPT_SKIPS.has(s.reason)).map((s) => s.path),
       ]);
-      const [removed, notes] = await this.remove(kept);
+      const unreadableDirs = [
+        ...notices.filter((n) => n.code === "unreadable_directory"),
+        ...skipped.filter((s) => s.reason === "unreadable"),
+      ].map(({ path }) => (!path || path.endsWith("/") ? path : `${path}/`));
+      const [removed, notes] = await this.remove(kept, unreadableDirs);
       files.push(...removed);
       warnings.push(...notes);
     }
@@ -627,10 +631,14 @@ export class Code {
   /**
    * Retire the sources of indexed files that this run did not index or keep.
    *
-   * @param kept (Set<string>): the source ids this run indexed or skipped for their language or grammar.
+   * @param kept (Set<string>): the source ids this run indexed or kept after skipping.
+   * @param unreadableDirs (readonly string[]): prefixes of unreadable directories and entries of unknown type.
    * @return ([CodeFile[], InsertWarning[]]): a removed status per retired file, and the warnings.
    */
-  private async remove(kept: Set<string>): Promise<[CodeFile[], InsertWarning[]]> {
+  private async remove(
+    kept: Set<string>,
+    unreadableDirs: readonly string[] = [],
+  ): Promise<[CodeFile[], InsertWarning[]]> {
     const listed = await this.graph.read((store, ns) =>
       ops.scan((skip, limit) => ops.listEntities(store, ns, { type: "File", skip, limit, placeholder: false })),
     );
@@ -638,7 +646,14 @@ export class Code {
     const warnings: InsertWarning[] = [];
     for (const entity of listed) {
       const path = entity.properties.path;
-      if (typeof path !== "string" || kept.has(path) || !Object.hasOwn(entity.properties, "digest")) continue;
+      if (
+        typeof path !== "string" ||
+        kept.has(path) ||
+        unreadableDirs.some((d) => d === "" || path.startsWith(d)) ||
+        !Object.hasOwn(entity.properties, "digest")
+      ) {
+        continue;
+      }
       const at = now();
       const removed = await this.graph.write((tx, ns) => ops.removeSource(tx, ns, path, at, at, this.graph.caps()));
       if (removed === null) continue;

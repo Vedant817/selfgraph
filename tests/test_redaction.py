@@ -37,6 +37,12 @@ def test_the_shared_patterns_and_cases_match_the_fixture_both_sdks_read():
         assert redactor(case.get("extra", True)).mask(case["redacted"]) == (case["redacted"], 0, 0)
 
 
+def test_hex_provider_tokens_are_masked():
+    hexed = "0123456789abcdef"
+    text = f"dop_v1_{hexed * 4} shpat_{hexed * 2} dapi{hexed * 2}"
+    assert redactor(True).mask(text) == ("[redacted] [redacted] [redacted]", 3, 0)
+
+
 def test_sync_masks_secrets_before_the_llm_the_store_and_history_see_them():
     llm = extracting_llm([("Person", "Ann"), ("Company", "Acme")], [("Ann", "WORKS_AT", "Acme")])
     g = fresh_graph("redact-sync", llm=llm)

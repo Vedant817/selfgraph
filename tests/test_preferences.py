@@ -411,6 +411,24 @@ def test_correct_moves_a_preference_start_and_resettles_the_opposite_stance():
     assert err.value.code == "preference_invalidated"
 
 
+def test_an_insert_that_restates_a_corrected_preference_start_keeps_the_correction():
+    g = new_graph()
+    seed(g)
+
+    def state(start, **fields):
+        row = {"subject_entity": "person:soham", "key": "database", "value_entity": "company:neo4j", **fields}
+        return run(g.insert.facts({"preferences": [{**row, "event_time": start}]})).preferences[0]
+
+    liked = state("2022-01-01")
+    fixed = run(g.preferences.correct(liked.id, event_time="2025-01-01")).preference.event_time
+    again = state("2022-01-01")
+    assert (again.revision, again.event_time, again.outcome) == (1, fixed, "unchanged")
+    stronger = state("2022-01-01", strength=0.9)
+    assert (stronger.revision, stronger.event_time) == (2, fixed)
+    assert state("2022-01-01").revision == 2
+    assert state("2023-01-01").event_time.year == 2023
+
+
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store leaves the gap between retire and revive")
 def test_correct_again_with_the_same_time_finishes_a_preference_cut_after_retiring_it_before_its_rival(monkeypatch):
     g = new_graph()

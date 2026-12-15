@@ -92,7 +92,7 @@ class Insert:
 
         Args:
             text: the text.
-            source_id: the stable id of the source the text comes from.
+            source_id: the stable id of the source the text comes from; without one it is text:<digest of the text>.
             event_time: Default event time for the extracted facts.
             metadata: Extra properties to store on the source.
             instructions: Domain guidance for extraction, defaulting to the graph's guidance.
@@ -210,6 +210,8 @@ class Insert:
         secrets = private = 0
         if rules is not None:
             text, secrets, private = rules.mask(text)
+        if source_id is None:
+            source_id = f"text:{content_hash(text.encode('utf-8'))}"
         await self._c._ensure_ready()
         active_schema = as_schema(schema)
         require_schema_for_mode(
@@ -246,7 +248,7 @@ class Insert:
         )
         tier = self._tier(extractor)
         fingerprint = _fingerprint(extractor, tier, chunking)
-        if source_id is not None and not force:
+        if not force:
             version = source_version_id(source_id, content_hash(text.encode("utf-8")))
             current, stored = await self._version(source_id, version)
             held = current == [version] if replace_source else version in current
@@ -319,8 +321,9 @@ class Insert:
         """
         reader = await self._c._reader()
         ns = self._c.namespace
-        targets = sorted(await _ops.source_targets(reader, ns, source_id))
-        return SourceDiff(kept=[t for t in targets if await _ops.get_relation_current(reader, ns, t) is not None])
+        targets = await _ops.source_targets(reader, ns, source_id)
+        relations = sorted(t for t in targets if t.lower().startswith("relation:"))
+        return SourceDiff(kept=[t for t in relations if await _ops.get_relation_current(reader, ns, t) is not None])
 
     def _tier(self, extractor: Any) -> str:
         """Name the extraction tier an extractor runs: custom for a caller's own, llm, or the NER engine.

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { HINTS } from "../src/errors.js";
 import { ExtractionError, type Extractor, type LLMClient } from "../src/index.js";
 import { setLogger } from "../src/internal/log.js";
@@ -207,6 +207,21 @@ it("1296 inserting the same text again skips extraction unless forced", async ()
   await g.insert.text(text, { facts: { entities: [{ type: "Person", name: "Ann" }] }, source_id: "doc1" });
   expect(llm.calls).toBe(3);
   await expect(g.insert.text(text, { source_id: "doc1", force: "yes" as never })).rejects.toThrow("force");
+});
+
+it("unchanged replacement only looks up relation targets", async () => {
+  const works = { id: "Relation:works", from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
+  const g = graph({ extractor: { extract: async () => ({ entities: [ann, acme], relations: [works] }) } });
+  const text = "Ann works at Acme.";
+  await g.insert.text(text, { source_id: "doc" });
+  const read = vi.spyOn(g.store, "getCurrentEdge");
+  try {
+    const again = await g.insert.text(text, { source_id: "doc", replace_source: true });
+    expect(again.source_diff?.kept).toEqual(["Relation:works"]);
+    expect(read.mock.calls).toEqual([[g.namespace, "Relation:works"]]);
+  } finally {
+    read.mockRestore();
+  }
 });
 
 it("1296 same text is extracted when its version is not the only current one to replace", async () => {

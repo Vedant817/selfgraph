@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { available, parseFile } from "../src/code/parse.js";
-import type { Relation, SelfGraph } from "../src/index.js";
-import { freshGraphs, KUZU_SPEC, tempDir } from "./helpers.js";
+import { KuzuStore, type Relation, type SelfGraph } from "../src/index.js";
+import { freshGraphs, KUZU_SPEC, type StoreSpec, tempDir, tempKuzu } from "./helpers.js";
 
 const RESOLVE = fileURLToPath(new URL("../../tests/fixtures/code-resolve", import.meta.url));
 const SELF = fileURLToPath(new URL("../../tests/fixtures/code-self", import.meta.url));
@@ -27,6 +27,16 @@ const NESTED =
 const TYPED =
   "function helper(): number {\n  return 1;\n}\nclass Box {}\nexport function make(run: () => void): Box {\n" +
   "  const inner = () => helper();\n  run();\n  inner();\n  return new Box();\n}\n";
+const SHADOWED = {
+  "a.py":
+    "def load(*args):\n    return args\n\n\ndef used():\n    return load()\n\n\ndef inner_import():\n    from json import load\n\n    return load()\n\n\ndef comprehension(xs):\n    return [load() for load in xs], {load: load(v) for load, v in xs}\n\n\ndef variadic(*load):\n    return load()\n\n\ndef keywords(**load):\n    return load()\n\n\ndef lambdas():\n    return lambda load: load()\n\n\ndef matched(v):\n    match v:\n        case [load, *_]:\n            return load()\n\n\ndef walrus(xs):\n    ys = [(load := x) for x in xs]\n    return load()\n\n\ndef nested(xs):\n    ys = [{(load := x) for x in row} for row in xs]\n    return load()\n\n\ndef in_lambda(xs):\n    pick = lambda: [(load := x) for x in xs]\n    return load()\n",
+  "b.ts":
+    "export function save() {}\nexport function used() {\n  save();\n}\nexport function props({ save }: any) {\n  save();\n}\nexport function rest(...save: any[]) {\n  save();\n}\nexport const single = save => save();\nexport function* yielded(save: any) {\n  save();\n}\nexport function caught() {\n  try {\n  } catch (save) {\n    save();\n  }\n  save();\n}\n",
+  "c.go":
+    "package c\n\nfunc load() {}\n\nfunc used() { load() }\n\nfunc picked(v any) {\n\tswitch load := v.(type) {\n\tcase func():\n\t\tload()\n\t}\n}\n\nfunc received(c chan func()) {\n\tselect {\n\tcase load := <-c:\n\t\tload()\n\t}\n}\n\ntype Worker struct{}\n\nfunc (w Worker) Run() {}\n\nfunc assigned(c chan Worker) {\n\tvar w Worker\n\tselect {\n\tcase w = <-c:\n\t\tw.Run()\n\t}\n}\n",
+  "d.rs":
+    "fn load() {}\nfn used() { load(); }\nfn some(f: X) { if let Some(load) = f { load(); } }\nfn each(f: X) { while let Some(load) = f { load(); } }\nfn arm(f: X) { match f { Some(load) => load(), _ => {} } }\nfn closure() { let z = |load| load(); }\n",
+};
 const RESOLVED = [
   ["CALLS", "method:py/basic/a.py:widget.run", "function:py/basic/a.py:helper"],
   ["CONSTRUCTS", "method:py/basic/a.py:service.__init__", "class:py/basic/a.py:widget"],
@@ -178,8 +188,18 @@ async function resolved(g: SelfGraph): Promise<string[]> {
     .map((r) => [r.type, r.from_entity, r.to_entity, r.properties.resolution].join(" "));
 }
 
+/**
+ * A Kuzu spec on a database of its own, so one block's graphs do not fill the buffer pool of the next.
+ *
+ * @return (StoreSpec): the spec, with the database closed and removed after the block.
+ */
+function ownKuzu(): StoreSpec {
+  const path = tempKuzu("sg-code-resolve-");
+  return { ...KUZU_SPEC, make: () => new KuzuStore(path, { buffer_pool_size: 128 << 20 }) };
+}
+
 describe.skipIf(!available("go"))("Go call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_go");
+  const open = freshGraphs(ownKuzu(), "code_go");
 
   it("resolves calls through versioned modules, literals, assertions, and embedding", async () => {
     const g = open();
@@ -201,7 +221,7 @@ describe.skipIf(!available("go"))("Go call resolution", () => {
 });
 
 describe.skipIf(!available("rust"))("Rust call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_rust");
+  const open = freshGraphs(ownKuzu(), "code_rust");
 
   it("resolves calls through the crate name, modules, and trait bounds", async () => {
     const g = open();
@@ -227,7 +247,7 @@ describe.skipIf(!available("rust"))("Rust call resolution", () => {
 });
 
 describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_jvm");
+  const open = freshGraphs(ownKuzu(), "code_jvm");
 
   it("resolves Kotlin calls through extension functions and local functions", async () => {
     const g = open();
@@ -268,7 +288,7 @@ describe.skipIf(NO_JVM)("Java and Kotlin call resolution", () => {
 });
 
 describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_scala_csharp");
+  const open = freshGraphs(ownKuzu(), "code_scala_csharp");
 
   it("resolves calls through packages, namespaces, usings, and traits", async () => {
     const g = open();
@@ -303,7 +323,7 @@ describe.skipIf(NO_SCALA_CSHARP)("Scala and C# call resolution", () => {
 });
 
 describe.skipIf(!available("ruby") || !available("php"))("Ruby and PHP call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_ruby_php");
+  const open = freshGraphs(ownKuzu(), "code_ruby_php");
 
   it("resolves calls through modules, mixins, and namespaces", async () => {
     const g = open();
@@ -343,7 +363,7 @@ describe.skipIf(!available("ruby") || !available("php"))("Ruby and PHP call reso
 });
 
 describe.skipIf(!available("cpp") || !available("c"))("C++ call resolution", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_cpp");
+  const open = freshGraphs(ownKuzu(), "code_cpp");
   const roots = tempDir("sg-code-cpp-headers-");
 
   it("resolves calls through headers, macros, out-of-line members, and split namespaces", async () => {
@@ -384,7 +404,7 @@ describe.skipIf(!available("cpp") || !available("c"))("C++ call resolution", () 
 });
 
 describe.skipIf(!available("python") || !available("typescript"))("code call resolution in scope", () => {
-  const open = freshGraphs(KUZU_SPEC, "code_scope");
+  const open = freshGraphs(ownKuzu(), "code_scope");
   const dir = tempDir("sg-code-scope-");
   const copy = tempDir("sg-code-reresolve-");
   const inline = tempDir("sg-code-members-");
@@ -828,6 +848,27 @@ describe.skipIf(!available("python") || !available("typescript"))("code call res
       "EXTENDS class:box.java:box class:box.java:base scope",
       "EXTENDS class:sup.ts:b class:sup.ts:a scope",
     ]);
+  });
+
+  it("keeps calls on a local name that hides a function as call sites", async () => {
+    const shadowed = tempDir("sg-code-shadowed-");
+    for (const [name, text] of Object.entries(SHADOWED)) writeFileSync(join(shadowed, name), text);
+    const g = open();
+    await g.code.index(shadowed);
+    expect((await resolved(g)).sort()).toEqual([
+      "CALLS function:a.py:in_lambda function:a.py:load scope",
+      "CALLS function:a.py:used function:a.py:load scope",
+      "CALLS function:b.ts:caught function:b.ts:save scope",
+      "CALLS function:b.ts:used function:b.ts:save scope",
+      "CALLS function:c.go:assigned method:c.go:worker.run member",
+      "CALLS function:c.go:used function:c.go:load scope",
+      "CALLS function:d.rs:used function:d.rs:load scope",
+    ]);
+    for (const rebound of ["if router := make():", "if [(router := r) for r in made]:"]) {
+      const text = `router = APIRouter(prefix="/a")\n${rebound}\n    @router.get("/b")\n    def b(): ...\n`;
+      const model = await parseFile({ root: 0, path: "r.py", source_id: "r.py", language: "python", text });
+      expect(model.routes.map((r) => r.path)).toEqual(["/b"]);
+    }
   });
 
   it("re-resolves callers when a callee changes and retires their edges when it is deleted", async () => {
