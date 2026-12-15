@@ -10,6 +10,11 @@ import { forEachStore, freshGraphs, SINGLE_EMPLOYER, type StoreSpec, tempKuzu, u
 
 const Q3 = { valid_from: "2024-07-01", valid_to: "2024-10-01" };
 
+const PRE_AS_OF_PLAIN =
+  "W251bGwsbnVsbCxudWxsLGZhbHNlLG51bGwsbnVsbCwib3ZlcmxhcHMiLCJyZWxhdGlvbjo3NDE2NDkwYjA3ZTQ5N2NiMGQ4NDQ5M2EiXQ==";
+const PRE_AS_OF_RANGE =
+  "W251bGwsbnVsbCxudWxsLGZhbHNlLCIyMDI0LTA3LTAxIiwiMjAyNC0xMC0wMSIsIm92ZXJsYXBzIiwicmVsYXRpb246YTRiNjk4OTY3ZmNlYjJjNzJjYzgxZjgzIl0=";
+
 const hired = (person: string, company: string, when: string) => ({
   entities: [
     { name: person, type: "Person" },
@@ -111,6 +116,97 @@ function suite(spec: StoreSpec) {
       cursor = page.next_cursor;
     } while (cursor !== null);
     expect(paged.sort()).toEqual(["person:ann", "person:bob", "person:cy"]);
+  });
+
+  it("lists relations as of a time and as the graph held them", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await g.insert.facts(hired("Ann", "Acme", "2024-01-01"));
+    await g.entities.create("Globex", "Company");
+    const acme = (await g.relations.list()).items[0]!;
+    await g.relations.update(acme.id, { set_properties: { role: "cto" }, event_time: "2024-03-01" });
+    await new Promise((r) => setTimeout(r, 10));
+    const learned = new Date();
+    await new Promise((r) => setTimeout(r, 10));
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2024-08-01" });
+    const held = async (at: Record<string, string | Date>) =>
+      (await g.relations.list(at)).items.map((r) => [r.to_entity, r.properties.role ?? null]);
+    expect(await held({ as_of: "2023-12-01" })).toEqual([]);
+    expect(await held({ as_of: "2024-02-01" })).toEqual([["company:acme", null]]);
+    expect(await held({ as_of: "2024-05-01" })).toEqual([["company:acme", "cto"]]);
+    expect(await held({ as_of: "2024-09-01" })).toEqual([["company:globex", null]]);
+    expect(await held({ as_of: "2024-09-01", known_at: learned })).toEqual([["company:acme", "cto"]]);
+    expect(await held({ known_at: learned })).toEqual([["company:acme", "cto"]]);
+    await expect(g.relations.list({ as_of: "2024-08-01", ...Q3 })).rejects.toThrow(
+      "pass as_of or a valid_from and valid_to range, not both",
+    );
+  });
+
+  it("keeps retired relations to what known_at knew with include_invalidated", async () => {
+    const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+    await g.entities.create("Ann", "Person");
+    await g.entities.create("Acme", "Company");
+    await g.entities.create("Globex", "Company");
+    const pause = () => new Promise((r) => setTimeout(r, 10));
+    await pause();
+    const before = new Date();
+    await pause();
+    const acme = await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: "2024-01-01" });
+    await pause();
+    const learned = new Date();
+    await pause();
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2024-08-01" });
+    const held = async (at: Record<string, string | Date>) =>
+      (await g.relations.list({ include_invalidated: true, ...at })).items.map((r) => [r.to_entity, r.is_current]);
+    expect(await held({ known_at: "2025-01-01" })).toEqual([]);
+    expect(await held({ known_at: before })).toEqual([]);
+    expect(await held({ known_at: learned })).toEqual([["company:acme", true]]);
+    expect((await held({})).sort()).toEqual([
+      ["company:acme", false],
+      ["company:globex", true],
+    ]);
+    expect(await g.relations.get(acme.id)).toBeNull();
+  });
+
+  it("carries as_of and known_at in a list cursor", async () => {
+    const g = await staffed(open({ schema: SINGLE_EMPLOYER }));
+    const first = await g.relations.list({ limit: 1, as_of: "2024-09-01" });
+    const rest = await g.relations.list({ limit: 1, cursor: first.next_cursor!, as_of: "2024-09-01" });
+    expect([...first.items, ...rest.items].map((r) => r.from_entity).sort()).toEqual(["person:ann", "person:bob"]);
+    for (const other of [{}, { as_of: "2024-12-01" }, { as_of: "2024-09-01", known_at: "2024-09-01" }]) {
+      await expect(g.relations.list({ limit: 1, cursor: first.next_cursor!, ...other })).rejects.toMatchObject({
+        code: "invalid_cursor",
+      });
+    }
+  });
+
+  it("resumes a list cursor from before as_of", async () => {
+    const g = await staffed(open({ schema: SINGLE_EMPLOYER }));
+    expect((await g.relations.list({ limit: 1 })).next_cursor).toBe(PRE_AS_OF_PLAIN);
+    const rest = await g.relations.list({ limit: 2, cursor: PRE_AS_OF_PLAIN });
+    expect(rest.items.map((r) => r.from_entity).sort()).toEqual(["person:ann", "person:bob"]);
+    const window = { valid_from: "2024-07-01", valid_to: "2024-10-01" };
+    expect((await g.relations.list({ limit: 1, ...window })).next_cursor).toBe(PRE_AS_OF_RANGE);
+    const ranged = await g.relations.list({ cursor: PRE_AS_OF_RANGE, ...window });
+    expect(ranged.items.map((r) => r.from_entity)).toEqual(["person:bob"]);
+    for (const at of [{ as_of: "2024-09-01" }, { known_at: "2024-09-01" }]) {
+      await expect(g.relations.list({ limit: 1, cursor: PRE_AS_OF_PLAIN, ...at })).rejects.toMatchObject({
+        code: "invalid_cursor",
+      });
+    }
+    const timed = (await g.relations.list({ limit: 1, as_of: "2024-12-01" })).next_cursor!;
+    await expect(g.relations.list({ limit: 1, cursor: timed })).rejects.toMatchObject({ code: "invalid_cursor" });
+  });
+
+  it("iterates relations as of a time across pages", async () => {
+    const g = await staffed(open({ schema: SINGLE_EMPLOYER }));
+    const collect = async (at: Record<string, string | Date>) => {
+      const seen: string[] = [];
+      for await (const r of g.relations.iterate({ limit: 1, ...at })) seen.push(r.from_entity);
+      return seen.sort();
+    };
+    expect(await collect({ as_of: "2024-09-01" })).toEqual(["person:ann", "person:bob"]);
+    expect(await collect({ as_of: "2024-03-01" })).toEqual(["person:ann"]);
+    expect(await collect({ as_of: "2024-09-01", known_at: new Date() })).toEqual(["person:ann", "person:bob"]);
   });
 
   it("reads a range as the graph held it with known_at", async () => {
@@ -223,6 +319,8 @@ it("takes a range on the CLI and MCP", async () => {
   const window = ["--valid-from", "2024-07-01", "--valid-to", "2024-10-01"];
   const listed = (await cli(ns, ["relation", "list", ...window, "--valid-mode", "starts"])).items;
   expect(listed.map((r: { from_entity: string }) => r.from_entity)).toEqual(["person:bob"]);
+  const then = (await cli(ns, ["relation", "list", "--as-of", "2024-09-01"])).items;
+  expect(then.map((r: { from_entity: string }) => r.from_entity).sort()).toEqual(["person:ann", "person:bob"]);
   const hits = (await cli(ns, ["search", "Initech", "Globex", ...window])).hits;
   expect(hits.map((h: { id: string }) => h.id)).toEqual(["company:globex"]);
   const walked = (await cli(ns, ["neighbors", "company:acme", ...window])).relations;
@@ -241,6 +339,8 @@ it("takes a range on the CLI and MCP", async () => {
   };
   const items = (await ok("list_relations", { ...Q3, valid_mode: "starts" })).items;
   expect(items.map((r: { from_entity: string }) => r.from_entity)).toEqual(["person:bob"]);
+  const early = (await ok("list_relations", { as_of: "2024-05-01" })).items;
+  expect(early.map((r: { from_entity: string }) => r.from_entity)).toEqual(["person:ann"]);
   expect((await ok("search", { query: "Acme", valid_to: "2024-02-01" })).hits).toEqual([]);
   const near = (await ok("neighbors", { entity_id: "company:globex", ...Q3 })).relations;
   expect(near.map((r: { from_entity: string }) => r.from_entity)).toEqual(["person:bob"]);

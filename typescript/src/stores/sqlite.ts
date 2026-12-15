@@ -205,6 +205,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
   private indexed: ReadonlySet<string> = new Set();
   private keyed = false;
   private termed = false;
+  private vocabulary?: { namespace: string; revision: CypherRow; rows: [CypherRow[], CypherRow[]] };
 
   /**
    * Open a SQLite store on a file path, or ":memory:" for a database that lives only in this store.
@@ -683,7 +684,34 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
    * @return (Promise<AnswerVocabulary>): types as [type, placeholder] pairs, relation_types between entities, and the property keys of every entity and current relation between entities.
    */
   async answerVocabulary(ns: string): Promise<AnswerVocabulary> {
-    const nodes = await this.read(
+    const [nodes, edges] = await this.retry(() => this.vocabularyRows(ns));
+    return {
+      types: nodes.map((r) => [r.type as string, r.placeholder]),
+      relation_types: [...new Set(edges.map((r) => r.type as string))],
+      keys: [...new Set([...nodes, ...edges].flatMap((r) => (r.key == null ? [] : [r.key as string])))],
+    };
+  }
+
+  /**
+   * Reuse the last namespace's vocabulary until this or another connection writes.
+   *
+   * @param ns (string): namespace.
+   * @return ([CypherRow[], CypherRow[]]): the entity and relation vocabulary rows.
+   */
+  private vocabularyRows(ns: string): [CypherRow[], CypherRow[]] {
+    const revision = this.inTransaction
+      ? undefined
+      : this.rows("SELECT data_version, total_changes() AS changes FROM pragma_data_version")[0];
+    const cached = this.vocabulary;
+    if (
+      revision &&
+      cached?.namespace === ns &&
+      cached.revision.data_version === revision.data_version &&
+      cached.revision.changes === revision.changes
+    ) {
+      return cached.rows;
+    }
+    const nodes = this.rows(
       keysOf(
         "s.type AS type, s.placeholder AS placeholder,",
         "SELECT json_extract(doc, '$.type') AS type, json_extract(doc, '$.placeholder') AS placeholder, " +
@@ -691,7 +719,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       ),
       [ns, L_ENTITY],
     );
-    const edges = await this.read(
+    const edges = this.rows(
       keysOf(
         "s.type AS type,",
         `SELECT r.etype AS type, json_extract(r.doc, '$.properties_json') AS p FROM ${JOIN} ` +
@@ -699,11 +727,9 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       ),
       [ns, L_ENTITY, L_ENTITY],
     );
-    return {
-      types: nodes.map((r) => [r.type as string, r.placeholder]),
-      relation_types: [...new Set(edges.map((r) => r.type as string))],
-      keys: [...new Set([...nodes, ...edges].flatMap((r) => (r.key == null ? [] : [r.key as string])))],
-    };
+    const rows: [CypherRow[], CypherRow[]] = [nodes, edges];
+    if (revision) this.vocabulary = { namespace: ns, revision, rows };
+    return rows;
   }
 
   async countNodesInNs(ns: string, label: string): Promise<number> {

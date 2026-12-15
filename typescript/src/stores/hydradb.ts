@@ -50,6 +50,8 @@ import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
 const EDGE = "RELATES";
 const KEY = "_SgEntityKey";
 const SEEK_BATCH = 256;
+const PROP_IN_KEYS = 512;
+const PROP_IN_BATCH = 170;
 const PARALLEL = 32;
 const queuing = new AsyncLocalStorage<object>();
 const HANDSHAKE_RETRIES = 50;
@@ -71,6 +73,7 @@ const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = MAX_MESSAGE_BYTES - 64 * 1024;
 const WRITE_BATCH = 1000;
 const DELETE_BATCH = 1024;
+const DROP_LABEL_BATCH = 4;
 const TRANSIENT_MARKERS = ["snapshot", "epoch", "transient", "serializ", "conflict", "lock"];
 const OTHER_ENGINE_MARKERS = [
   "protocol version",
@@ -212,6 +215,60 @@ const docOf = (value: unknown): string => pyJsonDumps(value, { default: pyStr })
  */
 const same = (alias: string, key: string, param: string): string =>
   `NOT ${alias}.\`${requireIdentifier(key)}\` <> $${param}`;
+
+/**
+ * Pick the edge column an unanchored match seeds its source vertices on.
+ *
+ * @param fromLabel (string): the source node label.
+ * @param type (string | null | undefined): the requested edge type.
+ * @param equals (Props | null | undefined): the equality filters.
+ * @return ([string, unknown] | undefined): the column and value to seek, preferring a scalar equals entry, then the
+ *   edge type, then a non-Entity source label; undefined falls back to a namespace scan.
+ */
+const edgeSeek = (
+  fromLabel: string,
+  type: string | null | undefined,
+  equals: Props | null | undefined,
+): [string, unknown] | undefined => {
+  for (const [key, value] of sortedEntries(equals)) {
+    if (key !== "ns" && ["string", "number", "boolean"].includes(typeof value)) return [key, value];
+  }
+  if (type != null) return ["etype", type];
+  if (fromLabel !== "Entity") return ["fl", fromLabel];
+  return undefined;
+};
+/**
+ * The distinct values of a property list, in order.
+ *
+ * @param values (Iterable<unknown>): the values to deduplicate.
+ * @return (unknown[]): the first occurrence of each value, in order.
+ */
+function uniqueValues(values: Iterable<unknown>): unknown[] {
+  const seen = new Set<unknown>();
+  const out: unknown[] = [];
+  for (const value of values) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+/**
+ * The encoded index keys an IN list costs: 1 for strings and booleans, 3 per number, 4 for zero.
+ *
+ * @param values (readonly unknown[]): the IN list values.
+ * @return (number): the encoded key count.
+ */
+function propInCost(values: readonly unknown[]): number {
+  let total = 0;
+  for (const value of values) {
+    if (typeof value === "string" || typeof value === "boolean") total += 1;
+    else if (value === 0 || value === 0n) total += 4;
+    else total += 3;
+  }
+  return total;
+}
 
 const BY_SID = `MATCH ()-[r:${EDGE} {sid: $sid}]->() WHERE ${same("r", "ns", "ns")}`;
 const DELETE_BY_ID = "UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n";
@@ -976,9 +1033,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     for (const [keys, iids] of cleared.values()) {
       for (const batch of batches(iids, DELETE_BATCH)) {
         const params = { iids: batch };
+        const have = keys.map((k) => `n.\`${requireIdentifier(k)}\` IS NOT NULL`).join(" OR ");
         const found = await this._run(
-          `MATCH (n:${label}) WHERE n.id IN $iids AND (${keys.map((k) => `n.\`${requireIdentifier(k)}\` IS NOT NULL`).join(" OR ")}) RETURN n.sid AS sid`,
-          params,
+          `MATCH (n) WHERE n.id IN $iids AND ${same("n", "label", "label")} AND (${have}) RETURN n.sid AS sid`,
+          { ...params, label },
           batch,
         );
         const members = new Set(batch);
@@ -1069,7 +1127,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const wanted = new Map([...keys].map((k) => [String(surrogateKey(ns, k)), k]));
     const hits: [bigint, string, string][] = [];
     const iids = new Map<string, unknown>();
-    for (const batch of batches([...wanted.keys()].map(BigInt).sort(compareKeys), SEEK_BATCH)) {
+    for (const batch of batches([...wanted.keys()].map(BigInt).sort(compareKeys), PROP_IN_BATCH)) {
       const res = await this._run(
         `MATCH (k:${KEY}) WHERE k.key IN $keys RETURN k.id AS id, k.key AS key, k.eid AS eid`,
         {
@@ -1107,12 +1165,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    *
    * @param label (string): the label of the deleted nodes; only entities have key rows.
    * @param iids (readonly bigint[]): the deleted nodes' surrogate ids.
+   * @param ns (string): the namespace the delete is scoped to, when the caller knows it.
    * @return (void): nothing.
    */
-  private async dropKeys(label: string, iids: readonly bigint[]): Promise<void> {
+  private async dropKeys(label: string, iids: readonly bigint[], ns?: string): Promise<void> {
     if (label !== L_ENTITY) return;
-    for (const batch of batches(iids, SEEK_BATCH)) {
-      await this._run(`MATCH (k:${KEY}) WHERE k.eid IN $iids DETACH DELETE k`, { iids: batch });
+    const where = ns === undefined ? "k.eid IN $iids" : `k.eid IN $iids AND ${same("k", "ns", "ns")}`;
+    const params: Props = ns === undefined ? {} : { ns };
+    for (const batch of batches([...new Set(iids)], PROP_IN_BATCH)) {
+      await this._run(`MATCH (k:${KEY}) WHERE ${where} DETACH DELETE k`, { ...params, iids: batch });
     }
   }
 
@@ -1139,6 +1200,51 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       );
       return docs(res.rows);
     }
+    const taken = new Set(sortedEntries(equals).map(([key]) => key));
+    const seekOn = any_of?.id == null ? anyOfEntries.find(([key]) => !taken.has(key)) : undefined;
+    if (!seekOn) {
+      const { query, params } = this.matchQuery(ns, label, { equals, any_of, skip, limit, id_gt });
+      return docs((await this._run(query, params, (params.iids as bigint[] | undefined) ?? [labelKey(label)])).rows);
+    }
+    const [key, values] = seekOn;
+    const rest = Object.fromEntries(anyOfEntries.filter(([other]) => other !== key)) as Record<
+      string,
+      readonly unknown[]
+    >;
+    const seeks = uniqueValues(values as readonly unknown[]).map((value) =>
+      this.matchQuery(ns, label, {
+        equals: { ...equals, [key]: value },
+        any_of: rest,
+        skip: 0,
+        limit: skip + limit,
+        id_gt,
+      }),
+    );
+    const rows = [...(await this._run(seeks[0]!.query, seeks[0]!.params, [labelKey(label)])).rows];
+    for (const wave of batches(seeks.slice(1), PARALLEL)) {
+      for (const found of await Promise.all(wave.map((seek) => this.exec(seek.query, seek.params))))
+        rows.push(...found.rows);
+    }
+    const nodes = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) nodes.set(JSON.stringify([row.stored_ns, row.stored_id]), row);
+    const merged = [...nodes.values()].sort((a, b) => comparePy(a.__ob as string, b.__ob as string));
+    return docs(merged.slice(skip, skip + limit));
+  }
+
+  /**
+   * Build the statement that reads one page of filtered nodes, each row carrying its sort value as __ob.
+   *
+   * The engine seeks an equality in the property map, and scans the whole label for an IN list it expects many
+   * rows from, so matchNodes turns a list on a property other than the id into one equality seek per value.
+   *
+   * @param ns (string): namespace.
+   * @param label (string): the node label.
+   * @param options (MatchNodesOptions): the filters with skip and limit set.
+   * @return ({ query: string; params: Props }): the statement and its parameters.
+   */
+  private matchQuery(ns: string, label: string, options: MatchNodesOptions): { query: string; params: Props } {
+    const { equals, any_of, skip, limit, id_gt } = options;
+    const anyOfEntries = sortedEntries(any_of);
     const params: Props = { ns, label, skip, limit };
     const ids = any_of?.id;
     let pattern: string;
@@ -1146,7 +1252,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     if (ids != null) {
       pattern = "n";
       where = ["n.id IN $iids", same("n", "label", "label"), same("n", "ns", "ns")];
-      params.iids = ids.map((i) => surrogateKey(ns, i as string));
+      params.iids = [...new Set(ids.map((i) => surrogateKey(ns, i as string)))];
       sortedEntries(equals).forEach(([key, value], i) => {
         where.push(same("n", key, `eq${i}`));
         params[`eq${i}`] = value;
@@ -1157,17 +1263,18 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     }
     anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
-      where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
-      params[`in${i}`] = [...(values as unknown[])];
+      const unique = uniqueValues(values as Iterable<unknown>);
+      const pred = `n.\`${requireIdentifier(key)}\` IN $in${i}`;
+      where.push(propInCost(unique) > PROP_IN_KEYS ? `NOT (NOT ${pred})` : pred);
+      params[`in${i}`] = unique;
     });
     whereAfter("n.sid", id_gt, where, params);
-    const res = await this._run(
-      `MATCH (${pattern}) WHERE ${where.join(" AND ")} ` +
+    return {
+      query:
+        `MATCH (${pattern}) WHERE ${where.join(" AND ")} ` +
         "RETURN n.doc AS doc, n.sid AS stored_id, n.ns AS stored_ns, n.`sid` AS __ob ORDER BY __ob SKIP $skip LIMIT $limit",
       params,
-      (params.iids as bigint[] | undefined) ?? [labelKey(label)],
-    );
-    return docs(res.rows);
+    };
   }
 
   /**
@@ -1183,7 +1290,6 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   /**
    * Count the edges between two node labels in each namespace with one grouped count.
-   * The edge rows carry their end labels, so the count needs no join to the end nodes.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1195,10 +1301,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = ["r.fl = $from_label", "r.tl = $to_label", ...(options.current_only ? ["r.is_current = true"] : [])];
+    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
+    const params: Props = { from_label: fromLabel, to_label: toLabel };
+    if (options.current_only) {
+      where.push(same("r", "is_current", "current"));
+      params.current = true;
+    }
     const res = await this._run(
-      `MATCH ()-[r:${EDGE}]->() WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
-      { from_label: fromLabel, to_label: toLabel },
+      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      params,
     );
     return perNamespace(res.rows);
   }
@@ -1212,7 +1323,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   /** Count edges in a namespace by endpoint labels and current status. */
   async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
     const res = await this._run(
-      `MATCH ()-[r:${EDGE}]->() WHERE r.ns = $ns RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      `MATCH (a)-[r:${EDGE}]->() WHERE a.ns = $ns AND ${same("r", "ns", "ns")} RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
       { ns },
     );
     return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
@@ -1224,26 +1335,71 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   async deleteNodes(ns: string, label: string, ids: readonly string[]): Promise<void> {
-    for (const batch of batches(ids, DELETE_BATCH)) {
+    for (const batch of batches([...new Set(ids)], DELETE_BATCH)) {
       const iids = batch.map((id) => surrogateKey(ns, id));
       let keys: bigint[] = [];
+      let needDrop = false;
       if (label === L_ENTITY) {
-        const found = await this._run(
-          `MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} RETURN k.id AS id LIMIT $limit`,
-          { iids, ns, limit: DELETE_BATCH },
-        );
-        keys = found.rows.map((row) => BigInt(row.id as bigint));
+        if (iids.length <= PROP_IN_BATCH) {
+          const found = await this._run(
+            `MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} RETURN k.id AS id LIMIT $limit`,
+            { iids, ns, limit: DELETE_BATCH },
+          );
+          keys = found.rows.map((row) => BigInt(row.id as bigint));
+          needDrop = keys.length === DELETE_BATCH;
+        } else {
+          needDrop = true;
+        }
       }
       for (const doomed of batches([...iids, ...keys], DELETE_BATCH)) {
         await this._run(DELETE_BY_ID, { rows: doomed.map((id) => ({ id })) });
       }
-      if (keys.length === DELETE_BATCH) {
-        await this._run(`MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} DETACH DELETE k`, {
-          iids,
-          ns,
-        });
+      if (needDrop) {
+        await this.dropKeys(label, iids, ns);
       }
     }
+  }
+
+  async deleteNamespaceNodes(ns: string, labels: readonly string[]): Promise<Map<string, number>> {
+    const counts = new Map(labels.map((label) => [label, 0]));
+    const pending = [...labels, KEY];
+    const ids = new Set<bigint>();
+    let fullPage = false;
+    while (pending.length) {
+      const group = pending.slice(0, fullPage ? 1 : DROP_LABEL_BATCH);
+      const query = group
+        .map(
+          (label) =>
+            `MATCH (n:${requireIdentifier(label)}) WHERE ${same("n", "ns", "ns")} RETURN n.id AS iid, '${label}' AS kind LIMIT $limit`,
+        )
+        .join(" UNION ALL ");
+      const result = await this._run(query, { ns, limit: DELETE_BATCH });
+      const pages = new Map(group.map((label) => [label, [] as bigint[]]));
+      for (const row of result.rows) {
+        if (typeof row.iid !== "bigint" && !Number.isSafeInteger(row.iid)) {
+          throw new StoreError(`Invalid HydraDB node id in namespace ${pyRepr(ns)}`);
+        }
+        pages.get(String(row.kind))!.push(BigInt(row.iid as bigint));
+      }
+      for (const [label, page] of pages) {
+        const before = ids.size;
+        for (const id of page) ids.add(id);
+        if (label !== KEY) counts.set(label, counts.get(label)! + ids.size - before);
+        fullPage = page.length === DELETE_BATCH;
+        if (fullPage) break;
+        pending.shift();
+      }
+      if (fullPage || ids.size >= DELETE_BATCH || !pending.length) {
+        for (const batch of batches([...ids], DELETE_BATCH)) {
+          await this._run(`MATCH (n) WHERE n.id IN $ids AND ${same("n", "ns", "ns")} DETACH DELETE n`, {
+            ns,
+            ids: batch,
+          });
+        }
+        ids.clear();
+      }
+    }
+    return counts;
   }
 
   async deleteNodesBy(ns: string, label: string, equals: Props): Promise<number> {
@@ -1582,9 +1738,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       params.id_gt = id_gt;
     }
     if (!fromAnchored && !toAnchored) {
-      const seek = sortedEntries(equals).find(
-        ([key, value]) => key !== "ns" && ["string", "number", "boolean"].includes(typeof value),
-      );
+      const seek = edgeSeek(from_label, type, equals);
       if (seek) {
         const [key, value] = seek;
         const seeds = await this._run(

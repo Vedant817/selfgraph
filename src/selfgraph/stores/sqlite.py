@@ -230,6 +230,7 @@ class SQLiteStore(AutoCommitStore):
         self._indexed: frozenset[str] = frozenset()
         self._keyed = False
         self._termed = False
+        self._vocabulary: tuple[tuple[str, int, int], tuple[list[dict], list[dict]]] | None = None
         self._pool()
         _LIVE.add(self)
 
@@ -257,6 +258,7 @@ class SQLiteStore(AutoCommitStore):
         @return (None): nothing.
         """
         self._worker = None
+        self._vocabulary = None
         self.__dict__.pop("_write_lock", None)
         if self.path != ":memory:":
             self._conn = None
@@ -710,7 +712,26 @@ class SQLiteStore(AutoCommitStore):
         @return (dict[str, list]): types as [type, placeholder] pairs, relation_types between entities, and the
             property keys of every entity and current relation between entities.
         """
-        nodes = await self._rows(
+        nodes, edges = await self._off(self._vocabulary_rows, ns)
+        return {
+            "types": list(dict.fromkeys((r["type"], r["placeholder"]) for r in nodes)),
+            "relation_types": list(dict.fromkeys(r["type"] for r in edges)),
+            "keys": list(dict.fromkeys(r["key"] for r in (*nodes, *edges) if r["key"] is not None)),
+        }
+
+    def _vocabulary_rows(self, ns: str) -> tuple[list[dict], list[dict]]:
+        """Reuse the last namespace's vocabulary until this or another connection writes.
+
+        @param ns (str): namespace.
+        @return (tuple[list[dict], list[dict]]): the entity and relation vocabulary rows.
+        """
+        key = None
+        if not self._conn.in_transaction:
+            version, changes = self._execute("SELECT data_version, total_changes() FROM pragma_data_version").fetchone()
+            key = ns, version, changes
+            if self._vocabulary is not None and self._vocabulary[0] == key:
+                return self._vocabulary[1]
+        nodes = self._fetch(
             _KEYS_OF.format(
                 "s.type AS type, s.placeholder AS placeholder,",
                 "SELECT json_extract(doc, '$.type') AS type, json_extract(doc, '$.placeholder') AS placeholder, "
@@ -718,7 +739,7 @@ class SQLiteStore(AutoCommitStore):
             ),
             (ns, L_ENTITY),
         )
-        edges = await self._rows(
+        edges = self._fetch(
             _KEYS_OF.format(
                 "s.type AS type,",
                 f"SELECT r.etype AS type, json_extract(r.doc, '$.properties_json') AS p FROM {_JOIN} "
@@ -726,11 +747,10 @@ class SQLiteStore(AutoCommitStore):
             ),
             (ns, L_ENTITY, L_ENTITY),
         )
-        return {
-            "types": list(dict.fromkeys((r["type"], r["placeholder"]) for r in nodes)),
-            "relation_types": list(dict.fromkeys(r["type"] for r in edges)),
-            "keys": list(dict.fromkeys(r["key"] for r in (*nodes, *edges) if r["key"] is not None)),
-        }
+        rows = nodes, edges
+        if key is not None:
+            self._vocabulary = key, rows
+        return rows
 
     async def count_nodes_in_ns(self, ns: str, label: str) -> int:
         """Count nodes of one label in a namespace.

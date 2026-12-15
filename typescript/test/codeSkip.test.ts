@@ -1,5 +1,5 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -24,9 +24,60 @@ function statuses(result: CodeIndexResult): Record<string, string> {
   return Object.fromEntries(result.files.filter((f) => f.status !== "unchanged").map((f) => [f.path, f.status]));
 }
 
+const ROOT_OR_WINDOWS = process.platform === "win32" || process.getuid?.() === 0;
+
 describe.skipIf(!parse.available("python"))("skipped code files", () => {
   const open = freshGraphs(KUZU_SPEC, "code_skip");
   const dir = tempDir("sg-code-skip-");
+
+  it.skipIf(ROOT_OR_WINDOWS)("keeps unreadable files and directories with their relations", async () => {
+    const root = join(dir, "unreadable");
+    const files = {
+      "a.py": "def top():\n    pass\n",
+      "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
+      "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
+      "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
+      "listed/inner/x.py": "def nested():\n    leaflet()\n\n\ndef leaflet():\n    pass\n",
+      "shut/sub/d.py": "def deep():\n    pass\n",
+      "shut_other/gone.py": "def gone():\n    pass\n",
+      "locked.py_extra.py": "def extra():\n    pass\n",
+    };
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    const g = open();
+    await g.code.index(root);
+    const before = (await g.relations.list({ limit: 100 })).items.length;
+    expect(before).toBeGreaterThan(0);
+    chmodSync(join(root, "locked.py"), 0);
+    chmodSync(join(root, "shut"), 0);
+    chmodSync(join(root, "listed"), 0o444);
+    try {
+      const kept = await g.code.index(root);
+      expect(kept.skipped.map((s) => [s.path, s.reason])).toEqual([
+        ["listed/b.py", "unreadable"],
+        ["listed/inner", "unreadable"],
+        ["locked.py", "unreadable"],
+      ]);
+      expect(kept.notices.map((n) => [n.path, n.code])).toEqual([["shut", "unreadable_directory"]]);
+      expect(statuses(kept)).toEqual({});
+      expect(kept.totals.files.removed).toBe(0);
+      expect((await g.relations.list({ limit: 100 })).items.length).toBe(before);
+      rmSync(join(root, "shut_other", "gone.py"));
+      rmSync(join(root, "locked.py_extra.py"));
+      const pruned = await g.code.index(root);
+      expect(statuses(pruned)).toEqual({ "shut_other/gone.py": "removed", "locked.py_extra.py": "removed" });
+      expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 2);
+    } finally {
+      chmodSync(join(root, "locked.py"), 0o644);
+      chmodSync(join(root, "shut"), 0o755);
+      chmodSync(join(root, "listed"), 0o755);
+    }
+    const restored = await g.code.index(root);
+    expect([statuses(restored), restored.skipped, restored.notices]).toEqual([{}, [], []]);
+    expect((await g.relations.list({ limit: 100 })).items.length).toBe(before - 2);
+  });
 
   it("keeps only a language or grammar skip's index and warns when no grammar is installed", async () => {
     const root = join(dir, "proj");

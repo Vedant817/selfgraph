@@ -1097,12 +1097,15 @@ async def list_relations(
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: str | None = None,
     include_invalidated: StrictBool = False,
+    as_of: str | None = None,
+    known_at: str | None = None,
     valid_from: str | None = None,
     valid_to: str | None = None,
     valid_mode: Literal["overlaps", "starts"] = "overlaps",
 ) -> dict[str, Any]:
     """List current relationships, optionally filtered by endpoints and/or type. include_invalidated also lists
-    relationships a contradiction retired, with invalidated_at and invalidated_by set. valid_from (inclusive) and
+    relationships a contradiction retired, with invalidated_at and invalidated_by set. as_of lists the versions valid
+    at that time, and known_at only what the graph held then, as in retrieve. valid_from (inclusive) and
     valid_to (exclusive), ISO 8601 or relative such as 7d, list instead the versions valid at some time in that
     event-time range; valid_mode starts keeps only those that took effect in it."""
     g = await _graph_handle()
@@ -1114,6 +1117,8 @@ async def list_relations(
             limit=limit,
             cursor=cursor,
             include_invalidated=include_invalidated,
+            as_of=as_of,
+            known_at=known_at,
             valid_from=valid_from,
             valid_to=valid_to,
             valid_mode=valid_mode,
@@ -1600,10 +1605,10 @@ async def maintenance_prune(
     effect or is retired later than now is never removed and keeps its entities. Needs min_relevance,
     older_than, orphaned, or retired_before. Certified relations and the entities they
     connect are kept (listed in certified) unless include_certified is true; merge_ids lists merge records whose unmerge
-    a removal would lose. Dry run by default: returns the plan; pass dry_run false to delete, which cascades like
-    delete_entity. With max_delete, an apply whose plan lists more entities and relations than that fails with
-    delete_limit and removes nothing; it does not count cascaded preference versions, decisions, or evidence. Ask the
-    user before raising it."""
+    a removal would lose. A relation a decision uses as a step is kept (listed in decision_steps). Dry run by
+    default: returns the plan; pass dry_run false to delete, which cascades like delete_entity. With max_delete, an
+    apply whose plan lists more entities and relations than that fails with delete_limit and removes nothing; it does
+    not count cascaded preference versions, decisions, or evidence. Ask the user before raising it."""
     g = await _graph_handle()
     cutoff = parse_time(older_than, "older_than")
     result = await g.maintenance.prune(

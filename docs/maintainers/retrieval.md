@@ -44,6 +44,17 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    by the nearest entity that cites its
    source and the chunk id. Passages that share the same section and text count
    once in the corpus; the same text under a different section counts separately.
+   A passage score also adds a phrase bonus: for each pair of query words next
+   to each other in the query that are also next to each other in the passage,
+   in the same order and with stopwords skipped, it adds the mean BM25 weight of
+   the two words. Pairs stay inside one sentence or line, and the section and
+   the text are read apart. A camelCase word counts as its parts where it
+   stands, so `apiKey rotation` holds `api key` and `key rotation`. A pair counts once, however often the passage repeats it. So a
+   short passage that holds the query as a phrase ranks above a long one that
+   repeats the words apart. Entity seeding and the `lexical` rerank tier do not
+   add this bonus.
+   A query's camelCase words also count as their parts for passage scores, as
+   `search` reads them.
    With a query, every quotable chunk in the namespace is also scored by BM25,
    as `search` scores passages, and its best six are fused with the six behind
    the collected entities by reciprocal rank (`k=60`), ties going to the

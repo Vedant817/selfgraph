@@ -984,3 +984,27 @@ def test_retrieve_boundary_hub_self_loop_with_bounded_probe(strategy):
     again = run(g.retrieve("Ada", k=1, depth=1, skip_hubs=True, strategy=strategy))
     assert calls["rows"] < HUB_DEGREE * 4
     assert again.hubs == ["thing:big", "thing:mid"]
+
+
+def test_collect_passages_reads_each_version_batch_once(monkeypatch):
+    from selfgraph import retrieval
+
+    g = fresh_graph("collectpassages")
+    text = "\n\n".join(
+        f"Paragraph {i} discusses Person{i} and their work at Company{i} in detail with several words about Topic{i}."
+        for i in range(400)
+    )
+    run(g.insert.text(text, source_id="doc"))
+    entity = run(g.entities.list(name="Person150")).items[0]
+    calls = []
+    real = retrieval._chunk_texts
+
+    async def counting(graph, ns, versions):
+        calls.append(len(versions))
+        return await real(graph, ns, versions)
+
+    monkeypatch.setattr(retrieval, "_chunk_texts", counting)
+    passages = run(retrieval._collect_passages(g, g.namespace, [entity], {entity.id: 0}, {"person150"}))
+    assert calls == [1]
+    assert passages
+    run(g.close())

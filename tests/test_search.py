@@ -306,6 +306,57 @@ def test_corpus_statistics_count_each_section_identity():
     assert score([(same, "a"), (same, "b")]) != score([(same, "a"), (other, "b")])
 
 
+LONG_NOTE = "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. " * 5
+PHRASE_NOTE = "The Linear API key is in the vault."
+
+
+def _phrase_graph():
+    g = fresh_graph("search")
+    for i in range(8):
+        run(g.insert.text(f"Note {i}. {LONG_NOTE}", source_id=f"long-{i}"))
+    run(g.insert.text(PHRASE_NOTE, source_id="phrase"))
+    return g
+
+
+def test_a_passage_with_the_query_words_together_ranks_above_long_passages_with_them_apart():
+    g = _phrase_graph()
+    found = run(g.search("linear api key", kinds=["passage"])).hits
+    assert found[0].passage.source_id == "phrase"
+    assert found[0].score > found[1].score
+    assert run(g.search("api docs wiki", kinds=["passage"])).hits[0].passage.source_id.startswith("long-")
+    assert PHRASE_NOTE in run(g.retrieve("where is the linear api key")).context
+
+
+def test_phrase_bonus_needs_the_words_next_to_each_other_in_one_sentence_as_written():
+    g = fresh_graph("search")
+    texts = {
+        "phrase": "Rotate the API key monthly.",
+        "break": "API. Key rotation.",
+        "ordered": "API key rotation.",
+        "reversed": "Rotation API key.",
+        "camel": "apiKey unrelated vaultToken.",
+        "twin": "vaultToken unrelated apiKey.",
+    }
+    for source, text in texts.items():
+        run(g.insert.text(text, source_id=source))
+
+    def scores(query):
+        return {h.passage.source_id: h.score for h in run(g.search(query, kinds=["passage"])).hits}
+
+    assert scores("api key")["phrase"] > scores("api key")["break"]
+    camel = scores("apiKey rotation")
+    assert camel["ordered"] > camel["reversed"]
+    split = fresh_graph("search")
+    run(split.insert.text("api key rotation.", source_id="b"))
+    run(split.insert.text("rotation api key.", source_id="a"))
+    assert run(split.retrieve("apiKey rotation")).context.splitlines()[0] == "SOURCE | api key rotation."
+    vault = scores("key vault")
+    assert vault["camel"] == vault["twin"]
+    run(g.insert.text("alpha\u00adBeta notes.", source_id="soft"))
+    found = run(g.search("alpha beta", kinds=["passage"])).hits
+    assert [(h.passage.source_id, h.matched) for h in found] == [("soft", ["alpha", "beta"])]
+
+
 def test_search_and_retrieve_tokenize_each_passage_once(monkeypatch):
     g = fresh_graph("search")
     texts = ["Ann charges every card on Monday.", "Bob paints murals in Zurich on Fridays."]

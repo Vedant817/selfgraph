@@ -365,8 +365,11 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   that run, since the files under it cannot be checked.
 - A file that is empty, or holds only whitespace, retires its source, so the
   relations only it stated are invalidated and it reports `removed`.
-- Without `--watch`, it prints the sync result as JSON and each warning on
-  stderr as `selfgraph: CODE: message`, like the inserts. Each source's insert
+- Without `--watch`, it prints the sync result as JSON and each distinct warning
+  once on stderr as `selfgraph: CODE: message`, like the inserts. A warning that
+  more than one file gave prints once with the file count, such as
+  `selfgraph: basic_extraction: 203 files: extracted without an LLM ...`, and
+  each file's insert result keeps its own copy. Each source's insert
   result is bounded as the MCP tool bounds it ([result size](mcp.md#result-size)):
   the first 50 ids of each list, the first warnings, `counts`, and `truncated`.
   `--full-result` prints every record instead, which can be many times the size
@@ -380,7 +383,8 @@ as `notes/meetings/jan.md` for `meetings/jan.md` inside a `DIR` named `notes`. T
   size every `--watch-interval` seconds and syncs only the files that changed or appeared. With
   `--remove-missing`, a deleted file's source is retired. It prints one line per
   source that changed, such as `updated notes/a.md (1 added, 2 kept, 1 retired)`,
-  and runs until interrupted. A source that fails prints `failed notes/a.md` and
+  and runs until interrupted. It prints the warnings of each pass as a sync
+  without `--watch` does. A source that fails prints `failed notes/a.md` and
   its `source_failed` warning, and is synced again when its file changes; a file
   deleted in that poll is retired at the next one. A sync that fails as a whole
   logs `selfgraph: sync failed: ...` on stderr and is tried again at the next
@@ -607,6 +611,8 @@ global flag for one call.
 
 **Retired relations.** `relation list --include-invalidated` adds relations a
 [contradiction](schema.md#contradictions) retired.
+`relation list --as-of T` lists the versions valid at T, and `--known-at T`
+only what the graph held at T.
 `relation list --valid-from T --valid-to T` lists the versions valid over a range
 of event time instead, with `--valid-mode starts` for those that took effect in
 it (see [Over a range of event time](retrieval.md#over-a-range-of-event-time)).
@@ -677,6 +683,7 @@ methods (`runCypher`) and options in a trailing object
 | `entities.retype(id, type)` | `entity retype ID TYPE` | `retype_entity` `id`, `type` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |
+| `relations.list(as_of=, known_at=)` | `relation list --as-of --known-at` | `list_relations` `as_of`, `known_at` |
 | `relations.list(valid_from=, valid_to=, valid_mode=)`, also `search`, `retrieve`, `neighbors` | `--valid-from`, `--valid-to`, `--valid-mode` | `valid_from`, `valid_to`, `valid_mode` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
 | `relations.update(id, set_properties=, remove_properties=, event_time=, evidence=)` | `relation update ID --set KEY=VALUE --remove KEY --event-time T --evidence JSON` | `update_relation` `set_properties`, `remove_properties`, `event_time`, `evidence` |

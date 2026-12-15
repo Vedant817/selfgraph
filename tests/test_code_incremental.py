@@ -186,3 +186,53 @@ def test_only_a_language_or_grammar_skip_keeps_its_index_and_a_run_without_gramm
     assert sorted((s.path, s.reason) for s in changed.skipped) == [("b.py", "too_large"), ("d.py", "binary")]
     assert statuses(changed) == {"b.py": "removed", "d.py": "removed"}
     assert run(g.relations.list(limit=100)).items == []
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="permissions do not bind root or Windows",
+)
+def test_unreadable_files_and_directories_keep_their_index_and_relations(tmp_path):
+    root = tree(
+        tmp_path,
+        {
+            "a.py": "def top():\n    pass\n",
+            "locked.py": "def helper():\n    pass\n\n\ndef caller():\n    helper()\n",
+            "shut/c.py": "def inside():\n    leaf()\n\n\ndef leaf():\n    pass\n",
+            "listed/b.py": "def outer():\n    inner()\n\n\ndef inner():\n    pass\n",
+            "listed/inner/x.py": "def nested():\n    leaflet()\n\n\ndef leaflet():\n    pass\n",
+            "shut/sub/d.py": "def deep():\n    pass\n",
+            "shut_other/gone.py": "def gone():\n    pass\n",
+            "locked.py_extra.py": "def extra():\n    pass\n",
+        },
+    )
+    g = fresh_graph("code-unreadable")
+    run(g.code.index(str(root)))
+    before = len(run(g.relations.list(limit=100)).items)
+    assert before > 0
+    (root / "locked.py").chmod(0)
+    (root / "shut").chmod(0)
+    (root / "listed").chmod(0o444)
+    try:
+        kept = run(g.code.index(str(root)))
+        assert [(s.path, s.reason) for s in kept.skipped] == [
+            ("listed/b.py", "unreadable"),
+            ("listed/inner", "unreadable"),
+            ("locked.py", "unreadable"),
+        ]
+        assert [(n.path, n.code) for n in kept.notices] == [("shut", "unreadable_directory")]
+        assert statuses(kept) == {}
+        assert kept.totals.files["removed"] == 0
+        assert len(run(g.relations.list(limit=100)).items) == before
+        (root / "shut_other" / "gone.py").unlink()
+        (root / "locked.py_extra.py").unlink()
+        pruned = run(g.code.index(str(root)))
+        assert statuses(pruned) == {"shut_other/gone.py": "removed", "locked.py_extra.py": "removed"}
+        assert len(run(g.relations.list(limit=100)).items) == before - 2
+    finally:
+        (root / "locked.py").chmod(0o644)
+        (root / "shut").chmod(0o755)
+        (root / "listed").chmod(0o755)
+    restored = run(g.code.index(str(root)))
+    assert (statuses(restored), restored.skipped, restored.notices) == ({}, [], [])
+    assert len(run(g.relations.list(limit=100)).items) == before - 2

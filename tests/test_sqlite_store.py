@@ -348,6 +348,47 @@ def _recorded(store):
         store._execute = execute
 
 
+def test_sqlite_check_answerable_reuses_vocabulary_until_the_database_changes(tmp_path):
+    async def scenario():
+        path = str(tmp_path / "graph.sqlite")
+        store = SQLiteStore(path)
+        async with SelfGraph(store=store, namespace="sq") as graph:
+            await graph.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"team": "A"}}]})
+            question = "Is region recorded?"
+            with _recorded(store) as seen:
+                first = await graph.check_answerable(question, terms=["region"])
+                assert await graph.check_answerable(question, terms=["region"]) == first
+            assert sum("json_each" in sql for sql, _ in seen) == 2
+            assert first.missing == ["region"]
+
+            await graph.insert.facts({"entities": [{"type": "Person", "name": "Bob", "properties": {"role": "B"}}]})
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role"}
+
+            async with SelfGraph(store=SQLiteStore(path), namespace="sq") as writer:
+                await writer.insert.facts(
+                    {"entities": [{"type": "Person", "name": "Cam", "properties": {"region": "C"}}]}
+                )
+            with _recorded(store) as seen:
+                updated = await graph.check_answerable(question, terms=["region"])
+                assert await graph.check_answerable(question, terms=["region"]) == updated
+            assert sum("json_each" in sql for sql, _ in seen) == 2
+            assert updated.missing == []
+            assert updated.verdict == "answerable"
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role", "region"}
+
+            with pytest.raises(RuntimeError, match="^rollback$"):
+                async with store.transaction() as tx:
+                    await tx.upsert_node(
+                        "sq", "Entity", "person:dev", {"type": "Person", "properties_json": '{"temporary":true}'}
+                    )
+                    assert "temporary" in (await store.answer_vocabulary("sq"))["keys"]
+                    raise RuntimeError("rollback")
+            assert set((await store.answer_vocabulary("sq"))["keys"]) == {"team", "role", "region"}
+            assert (await store.answer_vocabulary("other"))["keys"] == []
+
+    run(scenario())
+
+
 def _assert_indexed(store, seen):
     keys = {"$.target_id", "$.source_id"}
     keyed = [(sql, params) for sql, params in seen if "FROM nodes n" in sql and keys & {*params, *sql.split("'")}]

@@ -66,7 +66,7 @@ __all__ = ["Code", "PARSE_WORKERS"]
 PARSE_WORKERS = max(1, min(4, os.cpu_count() or 1))
 IMPACT_TYPES = ("CALLS", "CONSTRUCTS")
 _CONFIG_BYTES = 262_144
-_KEPT_SKIPS = frozenset({"not_selected", "no_grammar", "grammar_missing"})
+_KEPT_SKIPS = frozenset({"not_selected", "no_grammar", "grammar_missing", "unreadable"})
 
 
 def _retired(path: str, warnings: list[InsertWarning], retired: int, reason: str) -> list[InsertWarning]:
@@ -226,7 +226,7 @@ class Code:
         @param ignore (Sequence[str] | None): extra ignore patterns in .gitignore syntax, applied at each root.
         @param limits (CodeLimits | Mapping[str, Any] | None): bounds on files, bytes, entries, entities, and relations.
         @param remove_missing (bool): retire the files indexed before that this run did not index, except the ones
-            skipped for their language or grammar.
+            skipped for their language, grammar, or being unreadable, and files under an unreadable directory.
         @param ref (str | None): the branch, tag or commit to fetch for remote roots.
         @return (CodeIndexResult): each file's status, the skipped files with reasons, the notices, and the warnings.
         """
@@ -305,7 +305,10 @@ class Code:
         files, warnings = await self._write(facts)
         if remove_missing:
             kept = {model.source.source_id for model in models} | {s.path for s in skipped if s.reason in _KEPT_SKIPS}
-            removed, notes = await self._remove(kept)
+            unreadable = [n.path for n in notices if n.code == "unreadable_directory"]
+            unreadable.extend(s.path for s in skipped if s.reason == "unreadable")
+            unreadable_dirs = tuple(path if not path or path.endswith("/") else f"{path}/" for path in unreadable)
+            removed, notes = await self._remove(kept, unreadable_dirs)
             files.extend(removed)
             warnings.extend(notes)
         await self._mark(models, commits, patterns)
@@ -681,10 +684,13 @@ class Code:
                 replace_source=True,
             )
 
-    async def _remove(self, kept: set[str]) -> tuple[list[CodeFile], list[InsertWarning]]:
+    async def _remove(
+        self, kept: set[str], unreadable_dirs: tuple[str, ...] = ()
+    ) -> tuple[list[CodeFile], list[InsertWarning]]:
         """Retire the sources of indexed files that this run did not index or keep.
 
-        @param kept (set[str]): the source ids this run indexed or skipped for their language or grammar.
+        @param kept (set[str]): the source ids this run indexed or kept after skipping.
+        @param unreadable_dirs (tuple[str, ...]): prefixes of unreadable directories and entries of unknown type.
         @return (tuple[list[CodeFile], list[InsertWarning]]): a removed status per retired file, and the warnings.
         """
         reader = await self._c._reader()
@@ -694,7 +700,12 @@ class Code:
         warnings: list[InsertWarning] = []
         for entity in listed:
             path = entity.properties.get("path")
-            if not isinstance(path, str) or path in kept or "digest" not in entity.properties:
+            if (
+                not isinstance(path, str)
+                or path in kept
+                or any(d == "" or path.startswith(d) for d in unreadable_dirs)
+                or "digest" not in entity.properties
+            ):
                 continue
             at = now()
             removed = await self._c._in_tx(

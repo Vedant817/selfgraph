@@ -328,6 +328,7 @@ def walk(
             try:
                 info = os.lstat(path)
             except OSError:
+                _skip(out, prefix + child, "unreadable", "the entry cannot be inspected")
                 continue
             is_dir = stat.S_ISDIR(info.st_mode)
             if stat.S_ISLNK(info.st_mode) or name.startswith(".") or ignored(local, child, is_dir):

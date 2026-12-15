@@ -1,7 +1,9 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
-import { SelfGraph } from "../src/index.js";
-import { forEachStore, freshGraphs } from "./helpers.js";
+import { type Entity, SelfGraph } from "../src/index.js";
+import { indexScores, SEED_LIMITS, seedDocument, tokens } from "../src/retrieval.js";
+import * as seedScan from "../src/seedScan.js";
+import { forEachStore, freshGraphs, storedEntity } from "./helpers.js";
 
 const WORDS = "card cards charge charging ann acme billing x q río 東京 payments pay".split(" ");
 const TYPES = ["Person", "Company", "Function"];
@@ -35,6 +37,42 @@ function entity(rng: () => number, i: number): EntityInput {
   if (rng() < 0.3) out.properties = { note: name(rng), size: 1 + Math.floor(rng() * 9) };
   return out;
 }
+
+it("matches the entry loop's seed ids and exact scores for random queries and filters", () => {
+  const rng = random(11);
+  const entries = Array.from({ length: 120 }, (_, i) =>
+    seedDocument(storedEntity({ ...entity(rng, i), id: String(i), source_count: i % 7 })),
+  );
+  entries.push(seedDocument(storedEntity({ id: "holder", type: "Person", name: "cardholder" })));
+  const lookup = vi.spyOn(seedScan, "lookupSeeds");
+  try {
+    for (let i = 0; i < 200; i++) {
+      const query = tokens(`${name(rng)} ${pick(rng, WORDS)}`);
+      const exact = new Set([...query].filter((t) => t.length < 3 && rng() < 0.5));
+      const filters = [
+        null,
+        seedScan.typeKeep((type) => type, new Set([pick(rng, TYPES)])),
+        (e: Entity) => e.name.length % 2 === 0,
+      ];
+      const keep = pick(rng, filters);
+      const scores = () => indexScores(entries, query, exact, keep).map(([e, score]) => [e.id, score]);
+      const fast = scores();
+      expect(lookup.mock.results.at(-1)?.value).toBeTruthy();
+      lookup.mockReturnValueOnce(null);
+      expect(scores()).toEqual(fast);
+    }
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
+it("scans entries when a folded document contains NUL", () => {
+  const doc = seedDocument(storedEntity({ id: "a", type: "Person", name: "Ann" }));
+  doc[1] = "a\0cardholder";
+  const entries = [doc];
+  expect(seedScan.lookupSeeds(entries, new Set(), new Set(), ["card"], null)).toBeNull();
+  expect(indexScores(entries, new Set(["card"]), new Set(), null).map(([e]) => e.id)).toEqual(["a"]);
+});
 
 type Access = { seedIndex: unknown };
 
@@ -121,6 +159,99 @@ await forEachStore("seed index", (spec) => {
     expect((await g.search("ann")).hits.map((h) => h.id)).toEqual(["person:ann", "person:annie-ann"]);
     expect(scans).toHaveLength(2);
   });
+  it("serves as_of and known_at reads from the index", async () => {
+    const g = open({ resolver: "exact" });
+    await g.insert.facts(
+      {
+        entities: [
+          { type: "Person", name: "Ann", properties: { note: "card" } },
+          { type: "Company", name: "Acme" },
+        ],
+      },
+      { source_id: "one" },
+    );
+    const before = new Date().toISOString();
+    await g.entities.update("person:ann", { properties: { note: "billing" } });
+    await g.insert.facts(
+      {
+        entities: [
+          { type: "Person", name: "Ann Card" },
+          { type: "Company", name: "Acme" },
+        ],
+        relations: [{ from_entity: "person:ann-card", type: "WORKS_AT", to_entity: "company:acme" }],
+      },
+      { source_id: "two" },
+    );
+    const store = g.store as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>;
+    const scans: string[] = [];
+    for (const method of ["iterNodes", "matchNodes"]) {
+      const original = store[method]?.bind(g.store);
+      if (original === undefined) continue;
+      store[method] = (...args: unknown[]) => {
+        const options = args[2] as Record<string, unknown> | undefined;
+        if (args[1] === "Entity" && (method === "iterNodes" || (options !== undefined && "id_gt" in options)))
+          scans.push(method);
+        return original(...args);
+      };
+    }
+    const timed = async (): Promise<unknown> => {
+      const out: unknown[] = [];
+      for (const at of [before, "2000-01-01", "2999-01-01"]) {
+        out.push(await g.search("ann card", { as_of: at }));
+        out.push(await g.search("billing", { as_of: at, types: ["Person"] }));
+        out.push(await g.search("ann", { known_at: at }));
+        out.push(await g.retrieve("ann acme", { k: 4, depth: 1, as_of: at, known_at: at }));
+      }
+      return JSON.parse(JSON.stringify(out));
+    };
+    expect((await g.search("ann")).hits.map((h) => h.id)).toEqual(["person:ann", "person:ann-card"]);
+    const indexed = await timed();
+    expect(scans).toHaveLength(1);
+    const access = (g as unknown as { graph: Access }).graph;
+    const index = access.seedIndex;
+    access.seedIndex = null;
+    try {
+      expect(await timed()).toEqual(indexed);
+    } finally {
+      access.seedIndex = index;
+    }
+  });
+
+  it("drops histories over their byte budget", async () => {
+    const g = open({ resolver: "exact" });
+    const people = ["Ann", "Ann Card", "Zed"].map((name) => ({ type: "Person", name, properties: { note: "card" } }));
+    await g.insert.facts({ entities: [...people, { type: "Company", name: "Acme" }] });
+    const before = new Date().toISOString();
+    for (let i = 0; i < 4; i++)
+      await g.entities.update("person:ann-card", { properties: { note: `billing ${i} ${"é".repeat(200)}` } });
+    const timed = async (): Promise<unknown> => {
+      const out: unknown[] = [];
+      for (const at of [before, "2000-01-01", "2999-01-01"]) {
+        out.push(await g.search("ann card", { as_of: at }));
+        out.push(await g.search("billing", { as_of: at, types: ["Person"] }));
+        out.push(await g.search("ann", { known_at: at }));
+        out.push(await g.retrieve("ann acme", { k: 4, depth: 1, as_of: at, known_at: at }));
+      }
+      return JSON.parse(JSON.stringify(out));
+    };
+    const index = (g as unknown as { graph: { seedIndex: Map<string, [string, unknown[][]]> } }).graph.seedIndex;
+    const histories = () => index.get(g.namespace)![1].map((entry) => entry[5]);
+    const kept = await timed();
+    expect(histories()).not.toContain(null);
+    const current = JSON.stringify(await g.search("ann card"));
+    const budget = SEED_LIMITS.historyBytes;
+    SEED_LIMITS.historyBytes = 600;
+    index.clear();
+    try {
+      expect(JSON.stringify(await g.search("ann card"))).toBe(current);
+      expect(histories()).toEqual([null, null, null, null]);
+      expect(await timed()).toEqual(kept);
+      expect(histories()).toEqual([null, null, null, null]);
+    } finally {
+      SEED_LIMITS.historyBytes = budget;
+    }
+  });
+
   it("sees a write cut off after its data landed", async () => {
     const g = open({ resolver: "exact" });
     const other = new SelfGraph(g.store, { namespace: g.namespace, resolver: "exact" });

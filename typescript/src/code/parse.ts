@@ -40,7 +40,7 @@ const NAME = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*$/;
 const PATH = /^[$@]?[A-Za-z_][A-Za-z0-9_$]*(?:(?:\.|->|::|\?\.)[A-Za-z_$#][A-Za-z0-9_$]*)*$/;
 const BASES = ["reference.class", "reference.implementation", "reference.interface"];
 const HTTP = DATA.http;
-const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>)$/;
+const PARAM = /^(?::(\w+)|<(?:\w+:)?(\w+)>|\{(\w+):[^/]+\})$/;
 const VERB_PATH = /^([A-Z]+) +(\/.*)$/s;
 const ORIGIN = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^/?#]*/;
 const UNTIL_QUERY = /^[^?#]*/;
@@ -861,9 +861,10 @@ function literal(raw: string): string | null {
 }
 
 /**
- * Read the HTTP methods a route lists, as string literals or RequestMethod names, in a bracketed list or alone.
+ * Read the HTTP methods a route lists, as string literals or method constants, in a bracketed list or alone.
  *
- * @param raw (string): the methods argument as written, such as '["GET", "POST"]' or "RequestMethod.PUT".
+ * @param raw (string): the methods argument as written, such as '["GET", "POST"]', "RequestMethod.PUT", or
+ *   "http.MethodPut".
  * @return (string[] | null): the methods in upper case, or null when one of them is not a literal method.
  */
 function methods(raw: string): string[] | null {
@@ -872,7 +873,8 @@ function methods(raw: string): string[] | null {
   const out: string[] = [];
   for (const item of inner.split(",").map((part) => pyStrip(part))) {
     let value = item ? literal(item) : "";
-    if (value === null && item.startsWith("RequestMethod.")) value = item.slice("RequestMethod.".length);
+    const name = value === null ? HTTP.constants.find((c) => item.startsWith(c)) : undefined;
+    if (name !== undefined) value = item.slice(name.length);
     if (value === null || (value && !HTTP.methods.includes(value.toUpperCase()))) return null;
     if (value && !out.includes(value.toUpperCase())) out.push(value.toUpperCase());
   }
@@ -880,7 +882,7 @@ function methods(raw: string): string[] | null {
 }
 
 /**
- * Write a route path's parameters as "{name}": ":name" and "<name>" or "<converter:name>" segments.
+ * Write a route path's parameters, ":name", "<name>", "<converter:name>", and "{name:pattern}", as "{name}".
  *
  * @param path (string): the route path.
  * @return (string): the path template.
@@ -890,7 +892,7 @@ function template(path: string): string {
     .split("/")
     .map((seg) => {
       const found = PARAM.exec(seg);
-      return found ? `{${found[1] ?? found[2]}}` : seg;
+      return found ? `{${found[1] ?? found[2] ?? found[3]}}` : seg;
     })
     .join("/");
 }

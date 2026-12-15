@@ -599,6 +599,54 @@ describe("LLM extraction through the AI SDK", () => {
     }
   });
 
+  it("keeps endpoint-type disambiguation when promoting PREFERS and AVOIDS relations", async () => {
+    const llm: LLMClient = {
+      async generate({ output }) {
+        const kind = Object.keys((output as z.ZodObject<z.ZodRawShape>).shape)[0]!;
+        if (kind === "entities")
+          return {
+            entities: [
+              { type: "Person", name: "Sam", aliases: [] },
+              { type: "Company", name: "Sam", aliases: [] },
+              { type: "Language", name: "Python", aliases: [] },
+              { type: "Animal", name: "Python", aliases: [] },
+              { type: "Language", name: "Java", aliases: [] },
+              { type: "Coffee", name: "Java", aliases: [] },
+            ],
+          } as never;
+        if (kind === "relations")
+          return {
+            relations: [
+              { from_name: "Sam", type: "PREFERS", to_name: "Python", event_time: null },
+              { from_name: "Sam", type: "AVOIDS", to_name: "Java", event_time: null },
+            ],
+          } as never;
+        return { [kind]: [] } as never;
+      },
+    };
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Company" }, { name: "Language" }, { name: "Animal" }, { name: "Coffee" }],
+      relations: [
+        { type: "PREFERS", from: { types: ["Person"] }, to: { types: ["Language"] } },
+        { type: "AVOIDS", from: { types: ["Person"] }, to: { types: ["Language"] } },
+      ],
+    };
+    const typed = open({ llm, resolver: "exact", schema });
+    const typedResult = await typed.insert.text("Sam prefers Python and avoids Java.");
+    expect(typedResult.relations).toEqual([]);
+    expect(typedResult.preferences.map((p) => [p.subject_entity, p.stance, p.key, p.value_entity])).toEqual([
+      ["person:sam", "preference", "language", "language:python"],
+      ["person:sam", "disinterest", "language", "language:java"],
+    ]);
+    expect(typedResult.warnings).toEqual([]);
+
+    const untyped = open({ llm, resolver: "exact" });
+    const untypedResult = await untyped.insert.text("Sam prefers Python and avoids Java.");
+    expect(untypedResult.relations).toEqual([]);
+    expect(untypedResult.preferences).toEqual([]);
+    expect(untypedResult.warnings.map((w) => w.code)).toEqual(Array(4).fill("extraction_partial_failure"));
+  });
+
   it.each([false, true])(
     "issue 360 unions aliases from every mention (multiple chunks: %s)",
     async (multipleChunks) => {

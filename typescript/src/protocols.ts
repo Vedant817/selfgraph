@@ -187,6 +187,7 @@ export interface GraphPrimitives {
    * @return (number): the number of nodes deleted.
    */
   deleteNodesBy(ns: string, label: string, equals: Props): Promise<number>;
+  deleteNamespaceNodes?(ns: string, labels: readonly string[]): Promise<Map<string, number>>;
   createEdge(
     ns: string,
     type: string,

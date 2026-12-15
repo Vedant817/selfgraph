@@ -7,13 +7,14 @@ import math
 import re
 import sys
 import unicodedata
+from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from functools import lru_cache, partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from . import _ops
+from . import _ops, _seedscan
 from ._context import ContextFormat, ContextRenderer, fit_context, prompt_line
 from ._maintenance import scan_entities, scan_relations
 from ._marks import MARK_CLASS
@@ -35,7 +36,7 @@ from ._serde import (
 from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern, casefold
 from .errors import ValidationError
 from .extraction.chunking import count_tokens
-from .ids import _word_runs, content_hash, embedding_key, normalize_text, profile_id
+from .ids import _FORMAT, _word_runs, content_hash, embedding_key, normalize_text, profile_id
 from .models import (
     AnswerabilityReport,
     ContextData,
@@ -210,6 +211,8 @@ _SEED_PAGE = 5000
 _SEED_DOC_UNITS = 1 << 20
 _SEED_ENTRY_UNITS = 256
 _SEED_INDEX_MAX = 200_000
+_SEED_HISTORY_BYTES = 16 << 20
+_SeedDoc = tuple[Entity, str, int, dict[str, int], str, list[dict[str, Any]] | None]
 _AnswerIndex = tuple[Callable[[list[str], bool], Awaitable[list[Entity]]], Callable[[], Awaitable[dict[str, list]]]]
 _NEIGHBOR_PARTS = 8
 _MAX_PASSAGES = 6
@@ -226,9 +229,12 @@ _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
 _EMBED_BATCH = 64
 _PASSAGE_CACHE = 20_000
-_passage_docs: dict[str, tuple[int, dict[str, int]]] = {}
+_passage_docs: dict[str, tuple[int, dict[str, int], bytes]] = {}
+_SPAN_END = 0xFFFFFFFF
+_SPAN_MARK = "A"
 _passage_stems: dict[str, set[str]] = {}
 _RRF_K = 60
+_PHRASE_BREAK = re.compile(r"[.!?;](?=[ \t\r\n]|$)|[\n\u3002\uff01\uff1f\uff1b]")
 _CASE_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
 KINDS = ("entity", "passage")
 HUB_DEGREE = 50
@@ -562,18 +568,20 @@ def _corpus_stats(
 
 
 def _count_stats(
-    terms: set[str], docs: Iterable[tuple[int, dict[str, int]]], stats: tuple[int, int, dict[str, int]] | None = None
+    terms: set[str],
+    docs: Iterable[tuple[int, dict[str, int]] | tuple[int, dict[str, int], bytes]],
+    stats: tuple[int, int, dict[str, int]] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Accumulate corpus statistics like _corpus_stats from documents already counted by stem.
 
     @param terms (set[str]): the query stems.
-    @param docs (Iterable[tuple[int, dict[str, int]]]): each document's token count and stem counts.
+    @param docs (Iterable[tuple]): each document's token count and stem counts, then anything else it carries.
     @param stats (tuple[int, int, dict[str, int]] | None): the statistics so far, or None to start.
     @return (tuple[int, int, dict[str, int]]): the document count, total length, and each query stem's document
         frequency.
     """
     n, total, df = stats or (0, 0, dict.fromkeys(terms, 0))
-    for length, counts in docs:
+    for length, counts, *_ in docs:
         n += 1
         total += length
         for token in terms:
@@ -644,22 +652,116 @@ def _bm25_counts(terms: set[str], idf: dict[str, float], doc: tuple[int, dict[st
     return round(score, _SCORE_DIGITS)
 
 
-def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int]]:
-    """Tokenize a chunk for BM25 once per process, kept by its section and text, so a later query reuses the counts.
+def _stem_pairs(stems: list[str]) -> list[tuple[str, str]]:
+    """List the distinct pairs of different stems that stand next to each other, in first-occurrence order.
+
+    @param stems (list[str]): the stems in text order.
+    @return (list[tuple[str, str]]): each adjacent pair, first stem first.
+    """
+    return list(dict.fromkeys((a, b) for a, b in zip(stems, stems[1:], strict=False) if a != b))
+
+
+def _text_pairs(text: str) -> list[tuple[str, str]]:
+    """List the adjacent stem pairs of a text within each sentence or line, camelCase words split where they stand.
+
+    @param text (str): the text to read.
+    @return (list[tuple[str, str]]): each adjacent pair of different stems, in first-occurrence order.
+    """
+    pairs: dict[tuple[str, str], None] = {}
+    for span in _PHRASE_BREAK.split(text):
+        pairs.update(dict.fromkeys(_stem_pairs([stem(t) for t in _token_list(_CASE_BREAK.sub(" ", span))])))
+    return list(pairs)
+
+
+def _query_pairs(query: str, terms: set[str]) -> list[tuple[str, str]]:
+    """List the adjacent query stem pairs that earn a passage the phrase bonus.
+
+    @param query (str): the query.
+    @param terms (set[str]): the query stems BM25 weighs; a pair needs both of its stems among them.
+    @return (list[tuple[str, str]]): each adjacent pair of different stems, in query order.
+    """
+    return [(a, b) for a, b in _text_pairs(query) if a in terms and b in terms]
+
+
+def _follows(seq: bytes, first: int, second: int) -> bool:
+    """Tell whether two stem ids stand next to each other, in that order, in a passage's stem id sequence.
+
+    @param seq (bytes): the passage's stem ids as unsigned 32-bit integers, from _passage_doc.
+    @param first (int): the id of the first stem.
+    @param second (int): the id of the second stem.
+    @return (bool): whether the second id directly follows the first one.
+    """
+    pattern = array("I", (first, second)).tobytes()
+    at = seq.find(pattern)
+    while at != -1 and at % 4:
+        at = seq.find(pattern, at + 1)
+    return at != -1
+
+
+def _passage_score(
+    terms: set[str],
+    pairs: Sequence[tuple[str, str]],
+    idf: dict[str, float],
+    doc: tuple[int, dict[str, int], bytes],
+    avgdl: float,
+) -> float:
+    """Score a passage by BM25 plus, for each query stem pair it holds next to each other, the mean weight of the two.
+
+    @param terms (set[str]): the query stems.
+    @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs.
+    @param idf (dict[str, float]): each query stem's weight, from _weights.
+    @param doc (tuple[int, dict[str, int], bytes]): the passage's _passage_doc.
+    @param avgdl (float): the corpus's average document length.
+    @return (float): the score.
+    """
+    counts = doc[1]
+    score = _bm25_counts(terms, idf, (doc[0], counts), avgdl)
+    held: list[float] = []
+    ids: dict[str, int] | None = None
+    for a, b in pairs:
+        if a in counts and b in counts:
+            ids = ids or {s: i for i, s in enumerate(counts)}
+            if _follows(doc[2], ids[a], ids[b]):
+                held.append((idf[a] + idf[b]) / 2)
+    return round(score + _sum(held), _SCORE_DIGITS) if held else score
+
+
+def _passage_doc(section: str, text: str) -> tuple[int, dict[str, int], bytes]:
+    """Tokenize a chunk once per process, camelCase split in place, _SPAN_MARK at each sentence or line break.
 
     @param section (str): the chunk's section, or "".
     @param text (str): the chunk's stripped text.
-    @return (tuple[int, dict[str, int]]): the chunk's token count and stem counts in first-occurrence order.
+    @return (tuple[int, dict[str, int], bytes]): the chunk's token count and stem counts in first-occurrence order,
+        each camelCase word also counted whole as _code_words gives it, and the stem ids (positions in the counts) in
+        text order as unsigned 32-bit integers, _SPAN_END between sentences, lines, and the section and the text.
     """
     identity = f"{section}\n{text}"
     key = content_hash(identity.encode())
     doc = _passage_docs.get(key)
     if doc is None:
-        tokens = _token_list(_code_words(identity))
+        plain = _FORMAT.sub("", identity.replace("\u200b", " "))
+        split = _CASE_BREAK.sub(" ", plain)
+        marked = f" {_SPAN_MARK} ".join(_PHRASE_BREAK.split(_fold(split)))
         counts: dict[str, int] = {}
-        for token in map(stem, tokens):
+        ids: dict[str, int] = {}
+        stems: dict[str, str] = {}
+        seq = array("I")
+        for word in (g for run in _plain_runs(marked) for g in _grams(run)):
+            if word == _SPAN_MARK:
+                seq.append(_SPAN_END)
+                continue
+            token = stems.get(word) or stems.setdefault(word, stem(word))
             counts[token] = counts.get(token, 0) + 1
-        doc = len(tokens), counts
+            seq.append(ids.setdefault(token, len(ids)))
+        length = len(seq) - seq.count(_SPAN_END)
+        wholes: dict[str, int] = {}
+        for whole in (w for w in _word_runs(identity) if _CASE_BREAK.search(w)) if split != plain else ():
+            wholes[whole] = wholes.get(whole, 0) + 1
+        for whole, times in wholes.items():
+            for token in map(stem, _token_list(whole)):
+                counts[token] = counts.get(token, 0) + times
+                length += times
+        doc = length, counts, seq.tobytes()
         if len(_passage_docs) >= _PASSAGE_CACHE:
             _passage_docs.clear()
         _passage_docs[key] = doc
@@ -760,9 +862,12 @@ async def _scan_seeds(
     @param accented (set[str] | frozenset[str]): the query's accented runs as written, also sent to seed_candidates.
     @return (list[tuple[Entity, float]]): seed entities with their scores, best first.
     """
-    entries = None if as_of is not None else await _seed_index(graph, ns)
-    if entries is not None:
-        found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), None, k)
+    entries = await _seed_index(graph, ns)
+    if entries is not None and (as_of is None or not entries or entries[0][5] is not None):
+        if as_of is not None:
+            entries = await _index_at(graph, ns, entries, as_of, valid or [], keep, query_tokens, exact)
+            keep = None
+        found = await _live(graph, ns, _index_scores(entries, query_tokens, exact, keep), as_of, k)
         return [(e.model_copy(deep=True), s) for e, s in found]
     stats = None
     kept: tuple[list[tuple[Entity, tuple[str, list[str]]]], int] | None = ([], 0)
@@ -799,14 +904,15 @@ async def _scan_seeds(
     return best
 
 
-async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int, dict[str, int], str]] | None:
+async def _seed_index(graph: SelfGraph, ns: str) -> list[_SeedDoc] | None:
     """Read every entity's seeding document once, kept on the graph until the namespace's write token changes.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
-    @return (list | None): each entity with its folded text, token count, stem counts in first-occurrence order, and
-        folded name, in id order, or None for a store that reads seed candidates, a namespace no write
-        token covers, or one over _SEED_INDEX_MAX.
+    @return (list | None): each entity with its folded text, token count, stem counts in first-occurrence order,
+        folded name, and property history, in id order, or None for a store that reads seed candidates, a namespace
+        no write token covers, or one over _SEED_INDEX_MAX. Every history is None once the namespace's stored
+        histories pass _SEED_HISTORY_BYTES.
     """
     if getattr(graph.store, "seed_candidates", None) is not None:
         return None
@@ -816,14 +922,17 @@ async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int,
     held = graph._seed_index.get(ns)
     if held is not None and held[0] == token:
         return held[1]
-    entries: list[tuple[Entity, str, int, dict[str, int], str]] | None = []
+    entries: list[_SeedDoc] | None = _seedscan.SeedEntries()
+    history_bytes = 0
     async for rows in _ops.scan_nodes(graph.store, ns, L_ENTITY, page=_SEED_PAGE):
-        for entity in map(decode_entity, rows):
-            folded, tokens = _entity_doc(entity)
-            counts: dict[str, int] = {}
-            for word in map(stem, tokens):
-                counts[word] = counts.get(word, 0) + 1
-            entries.append((entity, folded, len(tokens), counts, _plain(entity.name)))
+        for row in rows:
+            stored = row.get("history_json") or ""
+            if history_bytes <= _SEED_HISTORY_BYTES:
+                history_bytes += len(stored.encode("utf-8", "surrogatepass"))
+                if history_bytes > _SEED_HISTORY_BYTES:
+                    entries[:] = [(*entry[:5], None) for entry in entries]
+            history = _loads(stored, []) if history_bytes <= _SEED_HISTORY_BYTES else None
+            entries.append(_seed_doc(decode_entity(row), history))
         if len(entries) > _SEED_INDEX_MAX:
             entries = None
             break
@@ -831,8 +940,72 @@ async def _seed_index(graph: SelfGraph, ns: str) -> list[tuple[Entity, str, int,
     return entries
 
 
+def _seed_doc(entity: Entity, history: list[dict[str, Any]] | None) -> _SeedDoc:
+    """Build an entity's seeding document for the seed index.
+
+    @param entity (Entity): the entity.
+    @param history (list[dict[str, Any]] | None): its decoded property history, for reads at an earlier time, or None
+        when the index does not keep it.
+    @return (_SeedDoc): the entity, its folded text, token count, stem counts, folded name, and history.
+    """
+    folded, tokens = _entity_doc(entity)
+    counts: dict[str, int] = {}
+    for word in map(stem, tokens):
+        counts[word] = counts.get(word, 0) + 1
+    return entity, folded, len(tokens), counts, _plain(entity.name), history
+
+
+async def _index_at(
+    graph: SelfGraph,
+    ns: str,
+    entries: list[_SeedDoc],
+    as_of: AsOf,
+    valid: list[Preference],
+    keep: Callable[[Entity], bool] | None,
+    query_tokens: set[str],
+    exact: set[str],
+) -> list[_SeedDoc]:
+    """Give the seeding documents of the entities visible at as_of as they stood then, as _entity_pages reads them.
+
+    Only an entity that can score gets the source count known at as_of.known, since the corpus statistics do not use
+    it.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param entries (list[_SeedDoc]): the namespace's seeding documents, from _seed_index.
+    @param as_of (AsOf): the valid time, and the time the graph knew it by.
+    @param valid (list[Preference]): the preference versions valid at as_of.
+    @param keep (Callable[[Entity], bool] | None): keep only the entities it accepts, or None for all.
+    @param query_tokens (set[str]): the content tokens from the query.
+    @param exact (set[str]): short query tokens that seed an entity whose whole name equals one.
+    @return (list[_SeedDoc]): the documents of the visible entities as they stood at as_of, in id order.
+    """
+    if keep is not None:
+        entries = [entry for entry in entries if keep(entry[0])]
+    visible = await _visible_at(graph, ns, [entry[0] for entry in entries], as_of, valid)
+    out = []
+    for entry in entries:
+        entity, history = entry[0], entry[5]
+        if entity.id not in visible:
+            continue
+        then = _ops.entity_at(entity, history or [], as_of)
+        out.append(entry if then is entity else _seed_doc(then, history))
+    if as_of.known is None:
+        return out
+    terms = _stems(query_tokens)
+    hits = [
+        i
+        for i, (_, folded, _, counts, name, _) in enumerate(out)
+        if any(t in counts for t in terms) or (exact and name in exact) or _grep_score(query_tokens, folded)
+    ]
+    counted = await _ops.with_known_sources(graph.store, ns, [out[i][0] for i in hits], as_of.known)
+    for i, entity in zip(hits, counted, strict=True):
+        out[i] = (entity, *out[i][1:])
+    return out
+
+
 def _index_scores(
-    entries: list[tuple[Entity, str, int, dict[str, int], str]],
+    entries: list[_SeedDoc],
     query_tokens: set[str],
     exact: set[str],
     keep: Callable[[Entity], bool] | None,
@@ -846,10 +1019,13 @@ def _index_scores(
     @return (list[tuple[Entity, float]]): the entities with a positive score, with it.
     """
     terms = _stems(query_tokens)
+    tab = _seedscan.tables(entries)
+    if tab is not None:
+        return _table_scores(tab, entries, query_tokens, terms, exact, keep)
     n, total, df = 0, 0, dict.fromkeys(terms, 0)
     hits = []
     for entry in entries:
-        entity, folded, length, counts, name = entry
+        entity, folded, length, counts, name, _ = entry
         if keep is not None and not keep(entity):
             continue
         n += 1
@@ -861,12 +1037,60 @@ def _index_scores(
             hits.append(entry)
     idf, avgdl = _weights((n, total, df))
     scored = []
-    for entity, folded, length, counts, name in hits:
+    for entity, folded, length, counts, name, _ in hits:
         tf = {t: f for t, f in counts.items() if t in terms}
         bm25 = _bm25_counts(terms, idf, (length, tf), avgdl) if terms else 0.0
         score = bm25 + _GREP_WEIGHT * (_grep_score(query_tokens, folded) + (bool(exact) and name in exact))
         if score > 0:
             scored.append((entity, score / _score_log(math.e + entity.source_count)))
+    return scored
+
+
+def _table_scores(
+    tab: _seedscan.SeedTables,
+    entries: list[_SeedDoc],
+    query_tokens: set[str],
+    terms: set[str],
+    exact: set[str],
+    keep: Callable[[Entity], bool] | None,
+) -> list[tuple[Entity, float]]:
+    """_index_scores through the seed index's lookups: the same entities and scores, touching only possible hits.
+
+    An entry holding no query stem has a BM25 part of exactly 0.0, so only the posting lists need BM25; grep and
+    exact-name hits come from their own lookups.
+    """
+    flags, n, total = tab.kept(keep, entries)
+    df = dict.fromkeys(terms, 0)
+    stem_docs: set[int] = set()
+    for t in terms:
+        post = tab.postings.get(t, ())
+        df[t] = len(post) if flags is None else sum(1 for i in post if flags[i])
+        stem_docs.update(post)
+    named: set[int] = set()
+    for nm in exact or ():
+        named.update(tab.names.get(nm, ()))
+    grep: dict[int, int] = {}
+    for t in query_tokens:
+        if len(t) >= _GREP_MIN_ASCII or not t.isascii():
+            for i in tab.grep_hits(t):
+                grep[i] = grep.get(i, 0) + 1
+    idf, avgdl = _weights((n, total, df))
+    scored = []
+    for i in sorted(stem_docs | named | grep.keys()):
+        if flags is not None and not flags[i]:
+            continue
+        entity, _folded, length, counts, name, _ = entries[i]
+        if terms and i in stem_docs:
+            tf = {t: f for t, f in counts.items() if t in terms}
+            bm25 = _bm25_counts(terms, idf, (length, tf), avgdl)
+        else:
+            bm25 = 0.0
+        score = bm25 + _GREP_WEIGHT * (grep.get(i, 0) + (bool(exact) and name in exact))
+        if score > 0:
+            d = tab.divisors[i]
+            if d is None:
+                d = tab.divisors[i] = _score_log(math.e + entity.source_count)
+            scored.append((entity, score / d))
     return scored
 
 
@@ -1783,6 +2007,7 @@ async def _collect_passages(
     dist: dict[str, int],
     query_tokens: set[str],
     as_of: AsOf | None = None,
+    pairs: Sequence[tuple[str, str]] = (),
 ) -> dict[str, str]:
     """Gather the most query-relevant source passages behind the retrieved entities.
 
@@ -1793,6 +2018,7 @@ async def _collect_passages(
     @param query_tokens (set[str]): the content tokens from the query.
     @param as_of (AsOf | None): skip source versions that took effect after its valid time or were written after its
         known time.
+    @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
     @return (dict[str, str]): passage texts and their chunk ids, most query-relevant first; a version replaced by a
         newer one of its source (insert.text with replace_source) by then is skipped.
     """
@@ -1832,9 +2058,12 @@ async def _collect_passages(
 
     stats = None
     seen_texts: set[str] = set()
+    retained: list[dict[str, list[tuple[str, str, str]]]] = []
     for batch in _ops._batches(list(sv_dist)):
+        texts_by_version = await _chunk_texts(graph, ns, batch)
+        retained.append(texts_by_version)
         docs = []
-        for texts in (await _chunk_texts(graph, ns, batch)).values():
+        for texts in texts_by_version.values():
             for section, text, _ in texts:
                 passage = _quoted(section, text)
                 digest = content_hash(passage.encode())
@@ -1845,10 +2074,10 @@ async def _collect_passages(
     idf, avgdl = _weights(stats or (0, 0, {}))
     seen_texts.clear()
     best: dict[str, tuple[float, int, str]] = {}
-    for batch in _ops._batches(list(sv_dist)):
-        for sv, texts in (await _chunk_texts(graph, ns, batch)).items():
+    for texts_by_version in retained:
+        for sv, texts in texts_by_version.items():
             for section, text, cid in texts:
-                score = _bm25_counts(terms, idf, _passage_doc(section, text), avgdl)
+                score = _passage_score(terms, pairs, idf, _passage_doc(section, text), avgdl)
                 passage = _quoted(section, text)
                 key = (-score, sv_dist[sv], cid)
                 if score > 0 and (passage not in best or key < best[passage]):
@@ -2265,7 +2494,7 @@ async def retrieve(
         query_tokens = _tokens(topic)
         seed_tier = "entity_ids"
     else:
-        topic, query_tokens = query, _tokens(query)
+        topic, query_tokens = query, _tokens(_code_words(query))
         seeds_scored, seed_tier, _ = await _seed(graph, ns, query, k, seeds, asked, valid)
     seed_ids = [e.id for e, _ in seeds_scored]
     known = {e.id: e for e, _ in seeds_scored}
@@ -2299,9 +2528,11 @@ async def retrieve(
     capped = stepped.union([d.id for d in decisions if d.id not in stepped][:max_nodes])
     decisions = [d for d in decisions if d.id in capped]
     shown = {e.id: e for e in entities}
-    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of)
+    pairs = _query_pairs(query, _stems(query_tokens)) if query is not None else []
+    passages = await _collect_passages(graph, ns, entities, dist, query_tokens, as_of, pairs)
     if query is not None:
-        passages = _fuse_passages(passages, await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of))
+        namespace_hits = await _passage_hits(graph, ns, query_tokens, _MAX_PASSAGES, as_of, pairs=pairs)
+        passages = _fuse_passages(passages, namespace_hits)
     names = {e.id: _display_name(e) for e in entities}
     mentioned = {p.subject_entity for p in preferences} | {p.value_entity for p in preferences}
     for d in decisions:
@@ -2383,7 +2614,13 @@ def _matched(tokens: set[str], folded: str, stems: Collection[str]) -> list[str]
 
 
 async def _passage_hits(
-    graph: SelfGraph, ns: str, query_tokens: set[str], k: int, as_of: AsOf | None, lone: bool = False
+    graph: SelfGraph,
+    ns: str,
+    query_tokens: set[str],
+    k: int,
+    as_of: AsOf | None,
+    lone: bool = False,
+    pairs: Sequence[tuple[str, str]] = (),
 ) -> list[SearchHit]:
     """Score every quotable chunk in the namespace by BM25 against the query, one hit per text at its lowest chunk id.
 
@@ -2393,10 +2630,11 @@ async def _passage_hits(
     @param k (int): the most passages to keep.
     @param as_of (AsOf | None): read only the source versions quotable at this time, as retrieve does.
     @param lone (bool): also keep a chunk when it holds a lone unspaced-script query character.
+    @param pairs (Sequence[tuple[str, str]]): the query's adjacent stem pairs, from _query_pairs, for the phrase bonus.
     @return (list[SearchHit]): the best k passage hits, ties by chunk id.
     """
     terms, stats = _stems(query_tokens), None
-    found: dict[str, tuple[str, SearchPassage, tuple[int, dict[str, int]]]] = {}
+    found: dict[str, tuple[str, SearchPassage, tuple[int, dict[str, int], bytes]]] = {}
     seen_texts: set[str] = set()
     async for page in _ops.scan_nodes(graph.store, ns, L_SOURCE_VERSION):
         versions = {v["id"]: v for v in page if _quotable(v, as_of)}
@@ -2423,7 +2661,7 @@ async def _passage_hits(
         SearchHit(
             kind="passage",
             id=cid,
-            score=_bm25_counts(terms, idf, doc, avgdl),
+            score=_passage_score(terms, pairs, idf, doc, avgdl),
             matched=_matched(query_tokens, "", doc[1]),
             passage=p,
         )
@@ -2461,7 +2699,7 @@ async def search(
         valid = None if asked is None else await _ops.preferences_as_of(graph.store, ns, asked)
         key = partial(_ops.entity_type_key, canonical=partial(canonical_entity_type, schema=graph.schema))
         wanted = None if types is None else {key(t) for t in types}
-        keep = None if wanted is None else (lambda e: key(e.type) in wanted)
+        keep = None if wanted is None else _seedscan.TypeKeep(key, wanted)
         scored, tier, tokens = await _seed(graph, ns, query, k, seeds, asked, valid, keep, code=True)
         for e, score in scored:
             folded, doc = _entity_doc(e)
@@ -2469,7 +2707,8 @@ async def search(
                 SearchHit(kind="entity", id=e.id, score=score, matched=_matched(tokens, folded, _stems(doc)), entity=e)
             )
     if "passage" in kinds:
-        hits += await _passage_hits(graph, ns, _tokens(_code_words(query)), k, as_of)
+        words = _tokens(_code_words(query))
+        hits += await _passage_hits(graph, ns, words, k, as_of, pairs=_query_pairs(query, _stems(words)))
     if rerank != "off" and hits:
         texts = [_entity_text(h.entity) if h.entity else h.passage.text for h in hits]
         scores = await _rerank_scores(graph, rerank, query, texts)

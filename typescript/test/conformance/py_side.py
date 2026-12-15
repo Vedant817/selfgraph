@@ -3509,6 +3509,7 @@ async def choice_errors(graph):
         "range_reversed": await error_of(graph.search("x", valid_from="2024-10-01", valid_to="2024-07-01")),
         "range_starts_alone": await error_of(graph.relations.list(valid_mode="starts")),
         "relations_empty_type": [await error_of(graph.relations.list(type=blank)) for blank in ("", " ")],
+        "list_range_with_as_of": await error_of(graph.relations.list(as_of="2024-08-01", valid_from="2024-07-01")),
         "range_bad_mode": await error_of(graph.retrieve("x", valid_from="2024-07-01", valid_mode="during")),
         "entity_missing_near": await error_of(graph.entities.delete("person:jane-do")),
         "read_missing_near": [
@@ -4201,6 +4202,55 @@ async def write(graph):
         r.id: [[v.revision, v.is_current, v.invalidated_by] for v in await unmerged.relations.versions(r.id)]
         for r in (await unmerged.relations.list(include_invalidated=True, limit=100)).items
     }
+    keeps = SelfGraph(
+        store=graph.store,
+        namespace=f"{graph.namespace}_merge_retired",
+        resolver="exact",
+        schema=USES_SPEC,
+        contradiction="supersede",
+    )
+    people = [{"type": "Person", "name": n} for n in ("Robert", "Rob")]
+    await keeps.insert.facts({"entities": [*people, *({"type": "Tool", "name": n} for n in "abc")]})
+    for tool, year in (("a", 2020), ("b", 2021), ("c", 2022)):
+        used = {"from_entity": "person:rob", "type": "USES", "to_entity": f"tool:{tool}", "event_time": f"{year}-01-01"}
+        await keeps.insert.facts({"relations": [used]})
+    liked = {"subject_entity": "person:rob", "key": "editor", "value_entity": "tool:a"}
+    await keeps.insert.facts({"preferences": [liked]}, source_id="p1")
+    await keeps.sources.retire("p1")
+
+    async def kept_history() -> list[str]:
+        listed = (await keeps.relations.list(include_invalidated=True, limit=100)).items
+        return sorted(f"{r.from_entity} {r.to_entity} {int(r.is_current)} {r.event_time.year}" for r in listed)
+
+    kept_merge = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]
+    kept_merged = await kept_history()
+    kept_prefs = [
+        f"{p.subject_entity} {p.value_entity} {int(p.is_current)}"
+        for rw in kept_merge.rewrites
+        if rw.kind == "preference"
+        for p in await keeps.preferences.versions(rw.id)
+    ]
+    await keeps.entities.unmerge(kept_merge.id)
+    kept_unmerged = await kept_history()
+    again = {"from_entity": "person:robert", "type": "USES", "to_entity": "tool:a", "event_time": "2023-01-01"}
+    second = (await keeps.entities.merge("person:robert", "person:rob")).merges[0]
+    await keeps.insert.facts({"relations": [again]}, source_id="later")
+    await keeps.entities.unmerge(second.id)
+    kept_evidence = await keeps.store.match_nodes(keeps.namespace, "Evidence", limit=100)
+    kept_since = []
+    for r in (await keeps.relations.list(include_invalidated=True, limit=100)).items:
+        for v in await keeps.relations.versions(r.id):
+            kept_since.append([v.id, v.revision, v.is_current, v.source_count, v.invalidated_by])
+    kept_since.sort(key=lambda row: row[:2])
+    out["merge_retired_history"] = {
+        "rewrites": sorted(f"{rw.kind} {int(rw.retired)}" for rw in kept_merge.rewrites),
+        "merged": kept_merged,
+        "preferences": kept_prefs,
+        "unmerged": kept_unmerged,
+        "carried": sorted([rw.id, [v["revision"] for v in rw.carried]] for rw in second.rewrites),
+        "stated_since": kept_since,
+        "evidence": sorted([e["target_id"], e["source_id"] == "later", e.get("via")] for e in kept_evidence),
+    }
     mixed = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_mixed_case", resolver="fuzzy")
     await mixed.insert.facts({"entities": [{"type": "Person", "name": "Jane Doe", "aliases": ["JD"]}]})
     mixed_fuzzy = await mixed.insert.facts(
@@ -4406,6 +4456,7 @@ async def write(graph):
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
+    out["unmerged_preference"] = await unmerged_preference(graph)
     out["text_summaries"] = await text_summaries(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     migrated = SelfGraph(graph.store, namespace=graph.namespace + "_attr")
@@ -4431,6 +4482,7 @@ async def write(graph):
     out["stated_again"] = await stated_again(graph)
     out["restated_facts"] = await restated_facts(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
+    out["retrieval_phrase_ranking"] = await phrase_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
     out["retrieval_plural_seeds"] = await plural_seeds(graph)
     out["search"] = await search_hits(graph)
@@ -5491,6 +5543,36 @@ async def passage_ranking(graph):
     }
 
 
+async def phrase_ranking(graph):
+    """Search and retrieve passages that hold the query words next to each other, in order, reversed, or apart.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): the passage hits of each query, as source id and score, and the context of a phrase question.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_phrase")
+    long = "Ann keeps the API docs in the wiki. The key for the vault is with Bob. Linear holds the tickets. " * 3
+    for i in range(3):
+        await g.insert.text(f"Note {i}. {long}", source_id=f"long-{i}")
+    await g.insert.text("The Linear API key is in the vault.", source_id="phrase")
+    await g.insert.text("The key API of Linear is old.", source_id="reversed")
+    await g.insert.text("Linear API keys and the API key list.", source_id="repeated")
+    await g.insert.text("Linear. API key rotation.", source_id="break")
+    await g.insert.text("apiKey unrelated vaultToken.", source_id="camel")
+    hits = {}
+    queries = (
+        "linear api key",
+        "the API keys for Linear",
+        "key key api",
+        "linearApiKey",
+        "apiKey rotation",
+        "key vault",
+    )
+    for query in queries:
+        found = (await g.search(query, kinds=["passage"])).hits
+        hits[query] = [[h.passage.source_id, h.score] for h in found]
+    return {"hits": hits, "context": (await g.retrieve("where is the linear api key")).context}
+
+
 async def rerank_tiers(graph):
     """Retrieve with each reranking tier and a custom reranker, in full and under a tight budget, and the tier errors.
 
@@ -6153,6 +6235,12 @@ async def citations(graph):
         "Oslo hosts 9 schools [40, 41].",
         "She teaches 3 robots in oslo [1].",
         "Zoë is in Århus [4, 5].",
+        "Zoë s'est installée à Århus en 2021 [1].",
+        "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+        "Für Zoë à Oslo, the UN met Ed [1].",
+        "However, Zoë moved to Århus in 2021 [1].",
+        "Under it, she teaches 3 classes within Århus [1].",
+        "Zoë rides Via to Århus in 2021 [1].",
     ]
     figures = [
         {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
@@ -6175,9 +6263,33 @@ async def citations(graph):
                 await error_of(g.check_citations(None, [])),
                 await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
                 await error_of(g.check_citations("x", {"evidence": []})),
+                await error_of(g.check_citations("x", [{"n": 2, "text": "a"}, {"n": 2, "text": "b"}])),
+                await error_of(g.check_citations("x", [{"n": 1, "text": "a"}, {"n": 1.0, "text": "b"}])),
+                (await g.check_citations("a [1].", [{"n": 1.0, "text": "a"}])).model_dump(),
             ],
         }
     )
+
+
+async def unmerged_preference(graph):
+    """Merge and unmerge onto a preference its source had withdrawn, listing the versions of both preferences.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (list): each preference's versions, as value, revision, and whether it is current.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unmerged_preference")
+    names = [{"type": "Company", "name": n} for n in ("Globex", "Initech")]
+    await g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *names]})
+    ids = []
+    for company in ("globex", "initech"):
+        stated = {"subject_entity": "person:ann", "key": "vendor", "value_entity": f"company:{company}"}
+        facts = {"preferences": [stated]}
+        result = await g.insert.text(company, source_id="note", facts=facts, replace_source=True)
+        ids += [p.id for p in result.preferences]
+    [merge] = (await g.entities.merge("company:globex", "company:initech")).merges
+    await g.entities.unmerge(merge.id)
+    versions = [await g.preferences.versions(pid) for pid in ids]
+    return [[[v.value_entity, v.revision, v.is_current] for v in found] for found in versions]
 
 
 async def text_summaries(graph):

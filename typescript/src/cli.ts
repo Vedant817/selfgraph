@@ -179,6 +179,7 @@ const USAGE_CODES: ReadonlySet<string> = new Set([
 ]);
 const NEO4J_KEYS = ["node_types", "relationship_types", "patterns", "constraints", "nodeTypes", "relationshipTypes"];
 const LOGGED_WARNINGS = ["basic_extraction", "ner_extraction", "caseless_script", "extraction_partial_failure"];
+let holdLogged = false;
 const QUERY_EXAMPLES = `
 examples, scoped to one namespace (stored property names differ per backend):
   Neo4j, Memgraph, FalkorDB:
@@ -1033,7 +1034,8 @@ function checkWatch(o: { watch?: true; watchInterval?: number }): void {
 }
 
 /**
- * Sync the changed files of a folder, leaving the others as they are, and print each warning on stderr.
+ * Sync the changed files of a folder, leaving the others as they are, and print each distinct warning on stderr
+ * once, with the number of files that gave it when more than one did.
  *
  * @param graph (SelfGraph): the open graph.
  * @param folder (string): the synced folder.
@@ -1049,14 +1051,31 @@ async function syncCliFiles(
   scan: FolderScan,
   changed: ReadonlySet<string>,
 ): Promise<SyncResult> {
-  const result = await syncFiles(graph, folder, scan, changed, {
-    remove_missing: o.removeMissing === true,
-    resolver: (o.resolver as ResolverMode | undefined) ?? null,
-    contradiction: o.contradiction as ContradictionMode | undefined,
-    chunking: o.chunking,
-    force: o.force === true,
-  });
-  return inserted(result);
+  holdLogged = true;
+  let result: SyncResult;
+  try {
+    result = await syncFiles(graph, folder, scan, changed, {
+      remove_missing: o.removeMissing === true,
+      resolver: (o.resolver as ResolverMode | undefined) ?? null,
+      contradiction: o.contradiction as ContradictionMode | undefined,
+      chunking: o.chunking,
+      force: o.force === true,
+    });
+  } finally {
+    holdLogged = false;
+  }
+  const seen = new Map<string, { code: string; message: string; sources: Set<string | null> }>();
+  for (const w of surfaced(result).warnings) {
+    const key = `${w.code}\0${w.message}`;
+    const entry = seen.get(key) ?? { code: w.code, message: w.message, sources: new Set<string | null>() };
+    entry.sources.add(w.source_id ?? null);
+    seen.set(key, entry);
+  }
+  for (const { code, message, sources } of seen.values()) {
+    const files = [...sources].filter((source) => source !== null).length;
+    log(`${code}: ${files > 1 ? `${files} files: ${message}` : message}`);
+  }
+  return result;
 }
 
 /**
@@ -1432,6 +1451,8 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
       .option("--type <type>")
       .option("--to <id>")
       .option("--include-invalidated", "also list relations a contradiction retired")
+      .option("--as-of <iso>", `list the relations valid at this time (${ISO})`, timeArg("as_of"))
+      .option("--known-at <iso>", `list only what the graph held at this time (${ISO})`, timeArg("known_at"))
       .option("--valid-from <iso>", `inclusive start of an event-time range (${ISO})`, timeArg("valid_from"))
       .option("--valid-to <iso>", `exclusive end of the event-time range (${ISO})`, timeArg("valid_to"))
       .addOption(validModeOption()),
@@ -1444,6 +1465,8 @@ function relationCommands(program: Command<[], GlobalOptions>): void {
         cursor: o.cursor,
         limit: o.limit,
         include_invalidated: o.includeInvalidated === true,
+        as_of: o.asOf,
+        known_at: o.knownAt,
         valid_from: o.validFrom,
         valid_to: o.validTo,
         valid_mode: o.validMode,
@@ -2799,7 +2822,8 @@ function errorText(exc: SelfGraphError, command: string, color = false): string 
 }
 
 /**
- * Print a library diagnostic on stderr, with a warning code's hint the first time the code appears.
+ * Print a library diagnostic on stderr, with a warning code's hint the first time the code appears, holding back the
+ * warnings the library logs per file while a sync runs, since the sync prints them once.
  *
  * @return ((message: string) => void): the logger.
  */
@@ -2807,6 +2831,7 @@ function stderrLogger(): (message: string) => void {
   const hinted = new Set<string>();
   return (message) => {
     const code = message.split(": ")[0]!;
+    if (holdLogged && LOGGED_WARNINGS.includes(code)) return;
     const hint = hinted.has(code) || WARNING_HINTS[code] === undefined ? "" : `\nhint: ${WARNING_HINTS[code]}`;
     hinted.add(code);
     process.stderr.write(`selfgraph: ${surfaceHint(message)}${hint}\n`);

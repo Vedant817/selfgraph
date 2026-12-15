@@ -278,6 +278,63 @@ def test_express_routes_register_on_any_receiver_the_file_binds_to_an_app_or_rou
     ]
 
 
+def test_path_parameters_written_with_a_pattern_become_slots_that_client_calls_reach():
+    sources = {
+        "Items.java": (
+            "java",
+            '@RestController\nclass Items {\n  @GetMapping("/items/{id:[0-9]+}")\n  String get(String id) { return ""; }\n}\n',
+        ),
+        "main.go": (
+            "go",
+            'package main\n\nfunc main() {\n\tr.HandleFunc("/orders/{id:[0-9]+}", h).Methods("PUT")\n}\n',
+        ),
+        "users.py": (
+            "python",
+            '@app.get("/users/{user_id:int}")\ndef user(user_id: int):\n    return {}\n\n\n'
+            '@app.get("/files/{file_path:path}")\ndef read(file_path: str):\n    return {}\n',
+        ),
+        "client.ts": (
+            "typescript",
+            'export async function load() {\n  await fetch("/items/42");\n'
+            '  await fetch("/orders/7", { method: "PUT" });\n  await fetch("/users/3");\n}\n',
+        ),
+    }
+    models = [parse_file(SourceFile(0, path, path, language, text)) for path, (language, text) in sources.items()]
+    assert sorted(r.path for m in models for r in m.routes) == [
+        "/files/{file_path}",
+        "/items/{id}",
+        "/orders/{id}",
+        "/users/{user_id}",
+    ]
+    project = ProjectModel(["/r"], ["r"], models)
+    assign_ids(project)
+    resolved = resolve(project)
+    client = file_facts(models[-1], resolved)["relations"]
+    assert sorted(r["to_entity"] for r in client if r["type"] == "REQUESTS") == [
+        "endpoint:get-/items/{id}",
+        "endpoint:get-/users/{user_id}",
+        "endpoint:put-/orders/{id}",
+    ]
+
+
+def test_go_routes_read_net_http_method_constants_chained_in_methods():
+    text = (
+        'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/gorilla/mux"\n)\n\n'
+        "func h(w http.ResponseWriter, r *http.Request) {}\n\nfunc main() {\n\tr := mux.NewRouter()\n"
+        '\tr.HandleFunc("/a", h).Methods(http.MethodGet)\n'
+        '\tr.HandleFunc("/b", h).Methods(http.MethodPost, http.MethodPut)\n'
+        '\tr.HandleFunc("/c", h).Methods("DELETE")\n'
+        '\tr.HandleFunc("/d", h).Methods(http.MethodFetch)\n}\n'
+    )
+    model = parse_file(SourceFile(0, "main.go", "main.go", "go", text))
+    assert [(r.method, r.path) for r in model.routes] == [
+        ("GET", "/a"),
+        ("POST", "/b"),
+        ("PUT", "/b"),
+        ("DELETE", "/c"),
+    ]
+
+
 def test_spring_comments_before_a_path_array_keep_their_routes():
     java = """package demo;
 import org.springframework.web.bind.annotation.*;
