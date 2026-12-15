@@ -1,5 +1,6 @@
 import random
 from contextlib import suppress
+from datetime import datetime, timezone
 
 from helpers import fresh_graph, run
 
@@ -139,5 +140,98 @@ def test_drop_namespace_removes_the_write_tokens():
         await other.drop_namespace()
         assert await g.store.match_nodes(g.namespace, "WriteGeneration") == []
         assert (await g.search("ann")).hits == []
+
+    run(check())
+
+
+def test_seed_index_serves_as_of_and_known_at_reads(monkeypatch):
+    g = fresh_graph("seedasof", resolver="exact")
+    scans = []
+    scan = _ops.scan_nodes
+
+    def counted(runner, ns, label, *args, **kwargs):
+        if label == "Entity":
+            scans.append(label)
+        return scan(runner, ns, label, *args, **kwargs)
+
+    async def reads(at):
+        return [
+            (await g.search("ann card", as_of=at)).model_dump(),
+            (await g.search("billing", as_of=at, types=["Person"])).model_dump(),
+            (await g.search("ann", known_at=at)).model_dump(),
+            (await g.retrieve("ann acme", k=4, depth=1, as_of=at, known_at=at)).model_dump(),
+        ]
+
+    async def check():
+        await g.insert.facts(
+            {
+                "entities": [
+                    {"type": "Person", "name": "Ann", "properties": {"note": "card"}},
+                    {"type": "Company", "name": "Acme"},
+                ]
+            },
+            source_id="one",
+        )
+        before = datetime.now(timezone.utc).isoformat()
+        await g.entities.update("person:ann", properties={"note": "billing"})
+        await g.insert.facts(
+            {
+                "entities": [{"type": "Person", "name": "Ann Card"}, {"type": "Company", "name": "Acme"}],
+                "relations": [{"from_entity": "person:ann-card", "type": "WORKS_AT", "to_entity": "company:acme"}],
+            },
+            source_id="two",
+        )
+        times = [before, "2000-01-01", "2999-01-01"]
+        monkeypatch.setattr(_ops, "scan_nodes", counted)
+        assert [h.id for h in (await g.search("ann")).hits] == ["person:ann", "person:ann-card"]
+        indexed = [await reads(at) for at in times]
+        assert len(scans) == 1
+        with monkeypatch.context() as m:
+            m.setattr(retrieval, "_seed_index", _no_index)
+            assert [await reads(at) for at in times] == indexed
+
+    run(check())
+
+
+def test_seed_index_drops_histories_over_their_byte_budget(monkeypatch):
+    g = fresh_graph("seedbudget", resolver="exact")
+    scans = []
+    scan = _ops.scan_nodes
+
+    def counted(runner, ns, label, *args, **kwargs):
+        if label == "Entity":
+            scans.append(label)
+        return scan(runner, ns, label, *args, **kwargs)
+
+    async def reads(at):
+        return [
+            (await g.search("ann card", as_of=at)).model_dump(),
+            (await g.search("billing", as_of=at, types=["Person"])).model_dump(),
+            (await g.search("ann", known_at=at)).model_dump(),
+            (await g.retrieve("ann acme", k=4, depth=1, as_of=at, known_at=at)).model_dump(),
+        ]
+
+    async def check():
+        people = [
+            {"type": "Person", "name": name, "properties": {"note": "card"}} for name in ("Ann", "Ann Card", "Zed")
+        ]
+        await g.insert.facts({"entities": [*people, {"type": "Company", "name": "Acme"}]})
+        before = datetime.now(timezone.utc).isoformat()
+        for i in range(4):
+            await g.entities.update("person:ann-card", properties={"note": f"billing {i} " + "é" * 200})
+        times = [before, "2000-01-01", "2999-01-01"]
+        kept = [await reads(at) for at in times]
+        assert all(entry[5] is not None for entry in g._seed_index[g.namespace][1])
+        current = (await g.search("ann card")).model_dump()
+
+        monkeypatch.setattr(retrieval, "_SEED_HISTORY_BYTES", 600)
+        g._seed_index.clear()
+        monkeypatch.setattr(_ops, "scan_nodes", counted)
+        assert (await g.search("ann card")).model_dump() == current
+        await g.search("billing")
+        assert len(scans) == 1
+        assert [entry[5] for entry in g._seed_index[g.namespace][1]] == [None] * 4
+        assert [await reads(at) for at in times] == kept
+        assert len(scans) > 1
 
     run(check())

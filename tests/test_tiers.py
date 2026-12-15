@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from helpers import (
@@ -17,12 +18,14 @@ from helpers import (
 )
 
 from selfgraph import ExtractionError, LLMConfig, Schema, StoreError, ValidationError, ids
+from selfgraph._embedding_cache import EmbeddingCache
 from selfgraph.contradiction import _line
 from selfgraph.retrieval import _format_props
 from selfgraph.runtime import build_graph
 from selfgraph.terms import schema_forms, stem
 
 ACME = ids.relation_id("person:ann", "WORKS_AT", "company:acme")
+STEM_PAIRS = json.loads((Path(__file__).parent / "fixtures" / "stem_cases.json").read_text(encoding="utf-8"))
 GLOBEX = ids.relation_id("person:ann", "WORKS_AT", "company:globex")
 ROBERT = {"type": "Person", "name": "Robert Johnson", "aliases": ["Bob Johnson"]}
 BOB = {"type": "Person", "name": "Bob Johnson"}
@@ -646,6 +649,37 @@ def test_check_answerable_keeps_wont_and_cant_whole():
     assert [t.term for t in run(g.check_answerable("Won’t Ann stay?")).terms] == ["won't", "ann", "stay"]
 
 
+def test_stem_keeps_the_s_of_singulars_in_us_is_and_as_and_matches_their_es_plurals():
+    assert [[word, stem(word)] for word, _ in STEM_PAIRS] == STEM_PAIRS
+    assert [singular for _, singular in STEM_PAIRS if stem(singular) != singular] == []
+    tables = [
+        "diagnosis",
+        "campus",
+        "virus",
+        "alias",
+        "canvas",
+        "bonuses",
+        "analyses",
+        "order_statuses",
+        "menus",
+        "excuses",
+        "warehouses",
+    ]
+    assert [e.name for e in Schema.from_tables([{"name": t} for t in tables]).entities] == [
+        "Diagnosis",
+        "Campus",
+        "Virus",
+        "Alias",
+        "Canvas",
+        "Bonus",
+        "Analysis",
+        "OrderStatus",
+        "Menu",
+        "Excuse",
+        "Warehouse",
+    ]
+
+
 def test_stem_singularizes_es_plurals_and_keeps_status_and_analysis():
     singular = {
         "addresses": "address",
@@ -821,6 +855,51 @@ def test_embedding_seeding_keeps_vectors_in_memory_when_the_store_refuses_them(m
     assert [s.id for s in run(g.retrieve("feline")).seeds] == ["animal:cat"]
     assert embedder.calls == [["feline"], ["Cat Animal"], ["feline"]]
     assert refused == ["EntityEmbedding"]
+
+
+def test_embedding_cache_charge_for_a_fixed_entry():
+    cache = EmbeddingCache()
+    cache.put(("cache_repro", "item:00042"), "f" * 24, [0.0] * 1536, evict=True)
+    assert cache.bytes_used == 12724
+
+
+@pytest.mark.parametrize(("budget", "stored_count"), [(4096, 2), (1024, 3)])
+def test_embedding_cache_evicts_by_bytes_and_reuses_stored_vectors(monkeypatch, budget, stored_count):
+    class WideEmbedder(Embedder):
+        async def embed(self, texts):
+            self.calls.append(list(texts))
+            return [
+                [1.0, 0.0] + [0.0] * 254 if text in ("feline", "Cat Animal") else [0.5, 1.0] + [0.0] * 254
+                for text in texts
+            ]
+
+    embedder = WideEmbedder()
+    g = fresh_graph("tier", embedder=embedder, seeds="embeddings")
+    g._embeddings = EmbeddingCache(budget)
+    run(g.insert.facts({"entities": [{"type": "Animal", "name": name} for name in ("Cat", "Dog", "Owl")]}))
+    before = run(g.retrieve("feline", depth=0, k=3))
+
+    assert [seed.id for seed in before.seeds] == ["animal:cat", "animal:dog", "animal:owl"]
+    assert len(g._embeddings) == 3 - stored_count
+    assert g._embeddings.bytes_used <= budget
+
+    match_nodes = g.store.match_nodes
+    reads = []
+
+    async def record_embeddings(ns, label, **options):
+        rows = await match_nodes(ns, label, **options)
+        if label == "EntityEmbedding":
+            reads.extend(row["entity_id"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(g.store, "match_nodes", record_embeddings)
+    for _ in range(2):
+        reads.clear()
+        embedder.calls.clear()
+        assert run(g.retrieve("feline", depth=0, k=3)).seeds == before.seeds
+        assert embedder.calls == [["feline"]]
+        assert len(set(reads)) == stored_count
+        assert g._embeddings.bytes_used <= budget
 
 
 def test_embedding_seeding_rejects_mismatched_dimensions_and_can_retry():

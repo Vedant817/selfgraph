@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +18,16 @@ export function gitEnv(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
 }
 
+/** Kill a git process on Windows together with the helpers it started, since killing only the parent leaves them running. @param child (ChildProcess): the git process that outlived its timeout. */
+function killWindowsTree(child: ChildProcess): void {
+  if (child.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } catch {}
+  }
+  child.kill("SIGKILL");
+}
+
 /** Run one git command with no terminal, killing it and every helper it started when it outlives the timeout. @param args (string[]): the git arguments. @param timeout (number): the seconds git may run. @return (Promise<void>): resolves when git exits with status 0. */
 function runGit(args: string[], timeout: number): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -28,7 +38,7 @@ function runGit(args: string[], timeout: number): Promise<void> {
       expired = true;
       try {
         if (group && child.pid) process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
+        else killWindowsTree(child);
       } catch {
         child.kill("SIGKILL");
       }
@@ -195,6 +205,6 @@ export async function withRoots<T>(
     }
     return await run(paths, remote);
   } finally {
-    for (const temp of temps) await rm(temp, { recursive: true, force: true });
+    for (const temp of temps) await rm(temp, { recursive: true, force: true }).catch(() => undefined);
   }
 }

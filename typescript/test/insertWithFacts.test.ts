@@ -46,6 +46,20 @@ async function evidenceOf(g: SelfGraph, id: string): Promise<Array<Array<string 
 await forEachStore("insert.text with facts", (spec) => {
   const open = freshGraphs(spec, "withfacts");
 
+  it("keeps text without a source_id as a source under its digest", async () => {
+    const g = open();
+    const text = "Priya Shah leads the payments team at Acme.";
+    const first = await g.insert.text(text);
+    expect(first.source_id).toBe("text:3025acfb3ad7c4261025cb9e");
+    expect((await g.retrieve("who leads payments")).context.split("\n")[0]).toBe(`SOURCE | ${text}`);
+    const again = await g.insert.text(text);
+    expect([again.source_id, again.source_version, again.status]).toEqual([
+      first.source_id,
+      first.source_version,
+      "unchanged",
+    ]);
+  });
+
   it("stores the source without extracting", async () => {
     const g = open();
     const result = await g.insert.text(TEXT, { source_id: "doc1", facts: FACTS });

@@ -86,6 +86,12 @@ it("masks the shared cases the Python SDK masks, with the same pattern list", ()
   }
 });
 
+it("masks hex provider tokens", () => {
+  const hexed = "0123456789abcdef";
+  const text = `dop_v1_${hexed.repeat(4)} shpat_${hexed.repeat(2)} dapi${hexed.repeat(2)}`;
+  expect(redactor(true)!.mask(text)).toEqual(["[redacted] [redacted] [redacted]", 3, 0]);
+});
+
 it("lets extra patterns reuse a group name", () => {
   expect(redactor([String.raw`(?<v>ACME-\d+)`, String.raw`(?<v>CORP-\d+)`])!.mask("ACME-1 and CORP-2")).toEqual([
     "[redacted] and [redacted]",

@@ -29,7 +29,7 @@ it("promoted preference key uses canonical type", async () => {
   });
   const first = await graph.insert.text("Ann likes HydraDB.");
   type = "Database";
-  const second = await graph.insert.text("Ann likes HydraDB.");
+  const second = await graph.insert.text("Ann likes HydraDB.", { force: true });
   expect(first.preferences[0]!.key).toBe("database");
   expect(second.preferences[0]!.key).toBe("database");
   expect(first.preferences[0]!.id).toBe(second.preferences[0]!.id);

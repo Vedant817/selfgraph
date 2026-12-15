@@ -221,7 +221,7 @@ raises `ValidationError`.
 
 | Field | Effect |
 |-------|--------|
-| `name` | Replaces the stored name. The id does not change. A new name, beyond case or spacing, for an endpoint of a [certified](trust.md#certification) relation raises `ValidationError` with code `relation_certified`. |
+| `name` | Replaces the stored name. The id does not change. The old name is kept as an alias, so `retrieve`, `search`, and `entities.find` still find the entity by it; pass it in `remove_aliases` to drop it, or spell it your own way in `aliases` and that spelling is kept instead. A placeholder keeps no old name. A new name another entity of the same type already has as its own name adds a [`duplicate_name`](errors.md#duplicate_name) warning. A new name, beyond case or spacing, for an endpoint of a [certified](trust.md#certification) relation raises `ValidationError` with code `relation_certified`. |
 | `type` | May change only case or spacing, since the type is part of the id. Any other type raises `ValidationError`; use [`entities.retype`](#changing-an-entitys-type). The stored type is kept, so `type="person"` on a `Person` is a no-op, unless the new type is a schema type name or alias, which stores the schema's type name. |
 | `aliases`, `remove_aliases` | Add or remove aliases. |
 | `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
@@ -385,6 +385,10 @@ fixed.changed    # ids whose validity changed, such as the Acme relation
 - The old time is kept in the version's `corrections` (`event_time`, `at`), so
   a [`known_at`](retrieval.md#as-the-graph-knew-it) read from before the
   correction still sees it.
+- An insert that gives the old time again, such as the next import of the source
+  that had it wrong, keeps the corrected start. An insert with any other
+  `event_time` [moves the relation](schema.md#contradictions) as before. To go back to the old
+  time, call `correct` with it.
 - TypeScript: `graph.relations.correct(id, { event_time, revision })`. CLI:
   `selfgraph relation correct ID --event-time T [--revision N]`. MCP:
   `correct_relation` (write profile).

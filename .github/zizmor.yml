@@ -10,7 +10,7 @@ rules:
       - contributors.yml
       - pr-gate.yml
       - pr-limit.yml
-      - self-assign.yml
+      - assign.yml
   excessive-permissions:
     ignore:
       - pr-limit.yml

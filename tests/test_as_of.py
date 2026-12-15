@@ -314,6 +314,55 @@ def test_known_at_keeps_passages_through_reinserts_and_replacement_history():
     assert quoted(instant()) == ["Ann works at Acme in Berlin."]
 
 
+def test_source_backfill_preserves_newer_versions():
+    g = graph()
+    versions = ["Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."]
+    for index, year in ((0, 2000), (2, 2004)):
+        run(g.insert.text(versions[index], source_id="note", event_time=utc(year), replace_source=True))
+    before = instant()
+    run(g.insert.text(versions[1], source_id="note", event_time=utc(2002), replace_source=True))
+
+    def quoted(**options):
+        result = run(g.search("Ann lives", kinds=["passage"], **options))
+        return [hit.passage.text for hit in result.hits]
+
+    assert quoted(as_of=utc(2001)) == [versions[0]]
+    assert quoted(as_of=utc(2002)) == [versions[1]]
+    assert quoted(as_of=utc(2003), known_at=before) == [versions[0]]
+    assert quoted(as_of=utc(2004)) == [versions[2]]
+    assert quoted() == [versions[2]]
+
+    run(g.insert.text(versions[1], source_id="note", event_time=utc(2002), replace_source=True))
+    assert quoted(as_of=utc(2003)) == [versions[1]]
+    assert quoted(as_of=utc(2004)) == [versions[2]]
+    assert quoted() == [versions[2]]
+
+
+def test_restoring_an_older_source_version_does_not_hide_the_newer_version():
+    g = graph()
+    acme, globex = "Ann works at Acme.", "Ann works at Globex."
+    for text, year in ((acme, 2000), (globex, 2004), (acme, 2002)):
+        run(g.insert.text(text, source_id="note", event_time=utc(year), replace_source=True))
+    for year, expected in ((2001, acme), (2003, acme), (2005, globex)):
+        assert "SOURCE | " + expected in run(g.retrieve("Ann Acme Globex", as_of=utc(year))).context.splitlines()
+    assert "SOURCE | " + globex in run(g.retrieve("Ann Acme Globex")).context.splitlines()
+
+
+def test_source_backfill_ends_at_the_next_restored_version_start():
+    g = graph()
+    paris, rome, berlin = "Ann lives in Paris.", "Ann lives in Rome.", "Ann lives in Berlin."
+    for text, year in ((paris, 2000), (rome, 2004), (paris, 2008), (paris, 2008)):
+        run(g.insert.text(text, source_id="note", event_time=utc(year), replace_source=True))
+    assert "SOURCE | " + paris in run(g.retrieve("Ann Paris Rome")).context.splitlines()
+    before = instant()
+    run(g.insert.text(berlin, source_id="note", event_time=utc(2006), replace_source=True))
+    old = run(g.search("Ann lives", kinds=["passage"], as_of=utc(2007), known_at=before))
+    assert [hit.passage.text for hit in old.hits] == [rome]
+    for year, expected in ((2001, paris), (2005, rome), (2007, berlin), (2009, paris)):
+        result = run(g.search("Ann lives", kinds=["passage"], as_of=utc(year)))
+        assert [hit.passage.text for hit in result.hits] == [expected]
+
+
 def test_a_restored_source_version_stays_replaced_before_its_restore():
     g = graph()
     run(g.insert.text("Ann works at Acme in Berlin.", source_id="note", event_time=utc(2020)))
@@ -409,6 +458,22 @@ def test_known_at_counts_only_the_sources_recorded_by_then():
     run(g.insert.facts({"relations": [works_at("acme")]}, source_id="two"))
     assert [r.source_count for r in run(g.retrieve("Ann")).subgraph.relations] == [2]
     assert [r.source_count for r in run(g.retrieve("Ann", known_at=learned)).subgraph.relations] == [1]
+
+
+def test_relations_get_counts_the_sources_known_at_its_known_at():
+    g = graph()
+    rid = run(g.insert.facts({"relations": [works_at("acme")]}, source_id="one")).relations[0].id
+
+    def counts(**when):
+        near = run(g.neighbors("person:ann", **when)).relations
+        return run(g.relations.get(rid, **when)).source_count, next(r.source_count for r in near if r.id == rid)
+
+    with_one = instant()
+    run(g.insert.facts({"relations": [works_at("acme")]}, source_id="two"))
+    assert [counts(known_at=with_one), counts()] == [(1, 1), (2, 2)]
+    with_two = instant()
+    run(g.sources.retire("two"))
+    assert [counts(known_at=with_one), counts(known_at=with_two), counts()] == [(1, 1), (2, 2), (1, 1)]
 
 
 def test_known_at_uses_historical_entity_source_counts_for_scoring_and_results():
@@ -573,6 +638,31 @@ def test_entity_property_edits_read_as_of_and_known_at():
     assert run(g.search("Ann", as_of=second)).hits[0].entity.properties == {"title": "CTO"}
 
 
+def test_check_answerable_reads_entity_properties_as_of_and_known_at():
+    g = fresh_graph("asof")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "Engineer"}}]}))
+    first = instant()
+    run(g.entities.update("person:ann", properties={"salary": 100}, remove_properties=["title"]))
+    second = instant()
+    run(g.maintenance.migrate_attributes("Person", "rename", from_key="salary", to_key="compensation", dry_run=False))
+
+    def judge(question: str, **at):
+        report = run(g.check_answerable(question, **at))
+        return report.verdict, report.missing
+
+    assert judge("what is Ann's title", as_of=first) == ("answerable", [])
+    assert judge("what is Ann's salary", as_of=first) == ("partial", ["salary"])
+    assert judge("what is Ann's title", known_at=first) == ("answerable", [])
+    assert judge("what is Ann's salary", known_at=first) == ("partial", ["salary"])
+    assert judge("what is Ann's title", as_of=second, known_at=first) == ("answerable", [])
+    assert judge("what is Ann's salary", as_of=second, known_at=first) == ("partial", ["salary"])
+    assert judge("what is Ann's salary", as_of=second) == ("answerable", [])
+    assert judge("what is Ann's title", as_of=second) == ("partial", ["title"])
+    assert judge("what is Ann's compensation", as_of=second) == ("partial", ["compensation"])
+    assert judge("what is Ann's compensation") == ("answerable", [])
+    assert judge("what is Ann's salary") == ("partial", ["salary"])
+
+
 def test_point_reads_take_as_of_and_known_at_like_retrieve(capsys):
     g = fresh_graph("asof")
     run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "Engineer"}}]}))
@@ -670,6 +760,43 @@ def test_correct_moves_a_start_and_retires_the_rival_from_the_new_time():
     assert sorted(early.changed) == sorted([acme.id, globex.id]) and not early.relation.is_current
     assert [_employers(g, f"{y}-06-01") for y in (2019, 2021)] == [["company:globex"], ["company:acme"]]
     assert run(g.relations.get(acme.id)).is_current
+
+
+def test_an_insert_that_restates_a_corrected_start_keeps_the_correction():
+    g = employment_graph("correct-restated", contradiction="supersede")
+    run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
+
+    def state(start, source="crm", **props):
+        row = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:globex", "properties": props}
+        result = run(g.insert.facts({"relations": [{**row, "event_time": start}]}, source_id=source))
+        return result.relations[0]
+
+    globex = state("2022-01-01")
+    run(g.relations.correct(globex.id, event_time="2025-01-01"))
+    again = state("2022-01-01")
+    assert (again.revision, again.event_time, again.outcome) == (1, utc(2025), "unchanged")
+    assert state("2022-01-01", "hr").source_count == 2
+    changed = state("2022-01-01", role="cto")
+    assert (changed.revision, changed.event_time, changed.properties) == (2, utc(2025), {"role": "cto"})
+    assert state("2022-01-01").revision == 2
+    assert [_employers(g, f"{y}-06-01") for y in (2021, 2023, 2026)] == [["company:acme"]] * 2 + [["company:globex"]]
+    assert state("2023-01-01").event_time == utc(2023)
+    assert _employers(g, "2023-06-01") == ["company:globex"]
+    run(g.relations.correct(globex.id, event_time="2024-01-01"))
+    assert [state(day).event_time for day in ("2023-01-01", "2022-01-01")] == [utc(2024)] * 2
+    run(g.relations.update(globex.id, event_time="2022-01-01"))
+    run(g.relations.update(globex.id, event_time="2026-01-01"))
+    assert state("2022-01-01").event_time == utc(2022)
+
+
+def test_an_insert_keeps_a_start_corrected_on_a_version_after_the_first():
+    g = employment_graph("correct-later-version")
+    row = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme", "event_time": "2022-01-01"}
+    run(g.insert.facts({"relations": [row]}))
+    changed = run(g.insert.facts({"relations": [{**row, "properties": {"role": "cto"}}]})).relations[0]
+    run(g.relations.correct(changed.id, event_time="2025-01-01"))
+    again = run(g.insert.facts({"relations": [row]})).relations[0]
+    assert (again.revision, again.event_time, again.outcome) == (2, utc(2025), "unchanged")
 
 
 def test_correct_targets_a_revision_and_rejects_bad_input(capsys):

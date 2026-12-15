@@ -31,6 +31,27 @@ def _git_env() -> dict[str, str]:
     return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
 
 
+def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+    """Kill a git process and every helper it started, using taskkill on Windows where killing the parent leaves them.
+
+    @param process (subprocess.Popen[bytes]): the git process that outlived its timeout.
+    """
+    if hasattr(os, "killpg"):
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        return
+    with suppress(OSError):
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    with suppress(OSError):
+        process.kill()
+
+
 def _run_git(args: list[str], timeout: float) -> None:
     """Run one git command with no terminal, killing it and every helper it started when it outlives the timeout.
 
@@ -48,11 +69,7 @@ def _run_git(args: list[str], timeout: float) -> None:
         try:
             code = process.wait(timeout)
         except subprocess.TimeoutExpired:
-            if hasattr(os, "killpg"):
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
+            _kill_tree(process)
             process.wait()
             raise
     if code:
@@ -193,7 +210,7 @@ async def prepared_roots(
         for index, name in enumerate(names):
             if name is None:
                 continue
-            temp = stack.enter_context(TemporaryDirectory(prefix="selfgraph-code-"))
+            temp = stack.enter_context(TemporaryDirectory(prefix="selfgraph-code-", ignore_cleanup_errors=True))
             path = os.path.join(temp, name)
             transport = (
                 ["-c", "protocol.file.allow=always"]

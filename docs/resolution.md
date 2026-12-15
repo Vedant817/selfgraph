@@ -26,7 +26,7 @@ await graph.insert.text(text, resolver="exact")
 | Mode | What merges |
 |------|-------------|
 | `exact` | Nothing beyond derived ids. Runs no extra queries. The mode at `level="light"`. |
-| `default` (default) | An id match, a shared external id, or a name or alias match. LLM-free and deterministic. Same as `DefaultResolver()`. |
+| `default` (default) | An id match, a shared external id, or a name or eligible alias match. LLM-free and deterministic. Same as `DefaultResolver()`. |
 | `fuzzy` | Everything `default` merges, plus same-type names whose lexical similarity reaches 0.92, also within one insert. LLM-free. Same as `DefaultResolver(fuzzy=True)`. |
 | `llm` | Everything `fuzzy` merges, plus pairs in a similarity band that the configured LLM confirms. Needs `llm=`. |
 
@@ -52,8 +52,8 @@ candidate:
 2. Then the compatible entities earlier in the same insert, unless the resolver
    sets `within_batch` to false.
 3. For a candidate of type `Thing` (the extraction fallback), also entities of
-   other types, stored or in the same insert, whose name or an alias matches its
-   name or an alias, ignoring case. So `thing:robert-johnson` folds into
+   other types, stored or in the same insert, whose name or eligible alias matches its
+   name or an eligible alias, ignoring case. So `thing:robert-johnson` folds into
    `person:robert-johnson`. A typed candidate is never offered a `Thing`.
 
 It never sees the rest of the namespace.
@@ -88,8 +88,14 @@ the first signal that fires:
 |--------|------------|--------|
 | The candidate's id equals the entity's id. | 1.0 | `id` |
 | The candidate and the entity share an external id key with the same value. Keys and values are never blank: inserts, `create`, and `update` reject them. | 1.0 | `external_id` |
-| Any of the candidate's name and aliases matches the entity's name or one of its aliases, after NFC normalization and case folding. | 0.95 | `alias` |
-| Same type, and the lexical similarity of a candidate name or alias and an entity name or alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
+| The candidate's name or an eligible alias matches the entity's name or an eligible alias, after NFC normalization and case folding. | 0.95 | `alias` |
+| Same type, and the lexical similarity of a candidate name or eligible alias and an entity name or eligible alias reaches `threshold`. Only with `fuzzy=True`. | the best score | `similarity` |
+
+An alias that starts with `the`, `a`, `an`, `this`, `that`, `these`, or
+`those` (ignoring case), or whose cased letters are all lowercase, cannot
+trigger an alias or similarity merge on its own. Modern Georgian is treated as
+uncased for this check. These aliases are still stored and searchable with
+`entities.find`.
 
 The highest confidence wins. A tie goes to the lexicographically smallest id. A
 name match and an alias match score the same. So a candidate with alias `Jane`,
@@ -266,7 +272,8 @@ absorbed id would fold them, so unmerging restores them too.
   Decision steps follow relations the unmerge deletes. A moved decision keeps a step list
   edited after the merge instead of replaying its original steps. A moved relation that a
   [replaced source](inserting.md#replacing-a-source) retired is written back
-  retired, so an unmerge never brings back a withdrawn fact. A relation that
+  retired, so an unmerge never brings back a withdrawn fact. One stated by hand
+  after its source withdrew it stays current. A relation that
   existed before the merge goes back to the revision it had when only the merge
   wrote after it, nothing certified it, and no other live merge or statement
   backs it, so one the merge made current again goes back retired. A survivor
@@ -275,10 +282,17 @@ absorbed id would fold them, so unmerging restores them too.
   is one the judge retired for a relation whose merge revision is undone.
   One a contradiction retired comes back current, since the conflict came from
   the merged identity. Likewise a survivor preference that a moved opposite
-  stance superseded is current again.
+  stance superseded is current again, and one that was retired before
+  `entities.merge` made it current goes back retired unless it was
+  stated again after the merge.
+- Moves back a retired relation with the versions and evidence the
+  merge carried. What was stated on the survivor since the merge stays there, as
+  a history of its own numbered from revision 1.
 - Refuses, with `ValidationError` and before writing anything, when a relation
   it would move is [certified](trust.md#certification). The mark verified the
   merged endpoints, so uncertify the relation first.
+- Refuses, with `ConflictError` and before writing anything, when a fact written
+  since the merge holds the id a moved retired relation would take back.
 - Refuses, with `ValidationError` code `merge_order` and before writing
   anything, while a later live merge absorbed this merge's survivor or moved a
   relation, preference, or decision this merge wrote. The message names the

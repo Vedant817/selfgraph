@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -28,7 +29,6 @@ __all__ = [
     "read_pull_request",
 ]
 
-_FORMAT = "%x1e%H%x00%P%x00%an%x00%cI%x00%B%x00"
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
@@ -94,17 +94,20 @@ def read_commits(root: str, name: str, prefix: str, revisions: str, limit: int, 
     """
     if not revisions or revisions.startswith("-"):
         raise ValidationError(f"revisions must name a revision range, got {revisions!r}", field="revisions")
-    args = ["log", f"--format={_FORMAT}", f"--max-count={limit}", "--raw", "--no-abbrev", "--patch", "--unified=0"]
+    marker = secrets.token_hex(16)
+    fmt = f"--format=%x1e{marker}%x00%H%x00%P%x00%an%x00%cI%x00%B%x00{marker}%x00"
+    args = ["log", fmt, f"--max-count={limit}", "--raw", "--no-abbrev", "--patch", "--unified=0"]
     args += ["--no-renames", "--relative", "--diff-merges=first-parent", "--no-color", "--no-ext-diff", "--no-textconv"]
     try:
         printed = git_output([*args, revisions, "--", "."], "revisions", root, config)
-    except ValidationError:
+    except ValidationError as exc:
         if not _in_work_tree(root, config):
             raise ValidationError(f"code root {mask_uri(name)!r} is not in a git working tree") from None
-        raise
+        raise ValidationError(str(exc).replace(marker, "<marker>"), field=exc.field) from None
     commits: list[GitCommit] = []
-    for record in printed.split("\x1e")[1:]:
-        sha, parents, author, time, message, diff = record.split("\x00", 5)
+    for record in printed.split(f"\x1e{marker}\x00")[1:]:
+        sha, parents, author, time, rest = record.split("\x00", 4)
+        message, diff = rest.split(f"\x00{marker}\x00", 1)
         found = diff_changes(diff)
         changes = Changes(
             lines={prefix + p: v for p, v in found.lines.items()},
