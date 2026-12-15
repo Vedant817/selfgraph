@@ -943,6 +943,7 @@ class PruneResult(_PlanResult):
     entity_ids: list[str] = Field(default_factory=list)
     relation_ids: list[str] = Field(default_factory=list)
     certified: list[str] = Field(default_factory=list)
+    decision_steps: list[str] = Field(default_factory=list)
     merge_ids: list[str] = Field(default_factory=list)
     retired_versions: dict[str, int] = Field(default_factory=dict)
     deleted: DeleteResult | None = None

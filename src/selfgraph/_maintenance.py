@@ -17,6 +17,7 @@ from ._serde import (
     L_PROFILE,
     L_SOURCE,
     L_SOURCE_VERSION,
+    L_STEP,
     L_TRACE,
     R_CONSIDERED,
     _dumps,
@@ -218,6 +219,7 @@ class PruneBatch(NamedTuple):
     relation_ids: list[str]
     certified: list[str]
     merge_ids: list[str]
+    decision_steps: list[str]
 
 
 async def _current_touching(runner: Any, ns: str, eids: list[str]) -> dict[str, Relation]:
@@ -328,7 +330,7 @@ async def prune_entities(
         if row.get("reverted_at") is None
     }
     counts = await _ops.delete_entities(runner, ns, doomed, caps, "prune")
-    return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges))
+    return PruneBatch(counts, doomed, taken, sorted(r.id for r in certified), sorted(merges), [])
 
 
 async def _unreferenced(runner: Any, ns: str, eids: list[str]) -> list[str]:
@@ -414,6 +416,17 @@ def plan_history(
     return whole, certified, keep
 
 
+async def stepped_relations(runner: Any, ns: str, rids: list[str]) -> set[str]:
+    """Find which of some relations a decision uses as a step, so a prune keeps them and deletes no decision.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rids (list[str]): relation ids.
+    @return (set[str]): the ids among them that some decision step points at.
+    """
+    return {step["relation_id"] for step in await _ops._nodes_where(runner, ns, L_STEP, "relation_id", rids)}
+
+
 async def scan_history(runner: Any, ns: str) -> dict[str, list[dict]]:
     """Read every version of every relation in the namespace, a page at a time.
 
@@ -439,8 +452,9 @@ async def compact_history(
 ) -> tuple[PruneBatch, dict[str, int]]:
     """Remove the versions of some relations retired before a time, rereading them under their source entities' locks.
 
-    A relation deleted whole goes through the normal delete. A trimmed relation loses only the versions it drops, so
-    a run cut off part way never touches a version it keeps, and running it again finishes the rest.
+    A relation deleted whole goes through the normal delete, unless a decision now uses it as a step. A trimmed
+    relation loses only the versions it drops, so a run cut off part way never touches a version it keeps, and running
+    it again finishes the rest.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -448,13 +462,15 @@ async def compact_history(
     @param before (datetime): the cutoff.
     @param include_certified (bool): also delete a retired relation that is certified.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
-    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, and the certified
-        ones kept, then each trimmed relation with how many versions it lost.
+    @return (tuple[PruneBatch, dict[str, int]]): the delete counts, the relations deleted whole, the certified ones
+        kept, and the ones kept as decision steps, then each trimmed relation with how many versions it lost.
     """
     found = await _ops._relation_versions(runner, ns, rids)
     await _ops._lock_nodes(runner, ns, L_ENTITY, sorted({e["from_id"] for edges in found.values() for e in edges}))
     versions = await _ops._relation_versions(runner, ns, rids)
     whole, certified, keep = plan_history(versions, before, include_certified)
+    steps = await stepped_relations(runner, ns, whole)
+    whole = [rid for rid in whole if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, whole, caps)
     trimmed: dict[str, int] = {}
     for rid, edges in keep.items():
@@ -462,7 +478,7 @@ async def compact_history(
         doomed = sorted({_ops._revision(e) for e in versions[rid]} - kept)
         trimmed[rid] = await runner.delete_edges(ns, rid, doomed)
         counts["deleted_relation_versions"] += trimmed[rid]
-    return PruneBatch(counts, [], whole, certified, []), trimmed
+    return PruneBatch(counts, [], whole, certified, [], sorted(steps)), trimmed
 
 
 async def prune_relations(
@@ -475,8 +491,8 @@ async def prune_relations(
 ) -> PruneBatch:
     """Delete the relations a prune planned, after reading each again under its source entity's lock.
 
-    A relation that is gone, no longer current, no longer matches, or is now certified (unless include_certified)
-    is kept.
+    A relation that is gone, no longer current, no longer matches, is now certified (unless include_certified), or
+    that a decision now uses as a step is kept.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -484,7 +500,8 @@ async def prune_relations(
     @param still_matches (Callable[[Relation], bool]): the prune criteria, applied to the relation as stored now.
     @param include_certified (bool): also delete certified relations.
     @param caps (Mapping[str, RelationCap]): the schema's max_count limits, to settle endpoints after deletes.
-    @return (PruneBatch): the delete counts, the relations deleted, and the certified relations kept.
+    @return (PruneBatch): the delete counts, the relations deleted, the certified relations kept, and the ones kept as
+        decision steps.
     """
     doomed: list[str] = []
     certified: list[str] = []
@@ -500,8 +517,10 @@ async def prune_relations(
             certified.append(rid)
             continue
         doomed.append(rid)
+    steps = await stepped_relations(runner, ns, doomed)
+    doomed = [rid for rid in doomed if rid not in steps]
     counts = await _ops.delete_relations(runner, ns, doomed, caps, "prune")
-    return PruneBatch(counts, [], doomed, certified, [])
+    return PruneBatch(counts, [], doomed, certified, [], sorted(steps))
 
 
 def add_counts(total: dict[str, Any], counts: dict[str, Any]) -> None:
@@ -589,9 +608,16 @@ async def merge_relations(
         evidence=evidence,
     )
     gone = [
-        {"props": {"id": rel.id}, "type": rel.type, "from_id": rel.from_entity, "to_id": rel.to_entity} for rel in found
+        {
+            "props": {"id": rel.id, "created_at": to_iso(rel.created_at)},
+            "type": rel.type,
+            "from_id": rel.from_entity,
+            "to_id": rel.to_entity,
+        }
+        for rel in found
     ]
     found = [rel.id for rel in found]
+    await _ops.bury(runner, ns, "dedupe", [], gone)
     tids = await _ops._traces_touching_relations(runner, ns, found)
     await _ops._repoint_steps(runner, ns, tids, dict.fromkeys(found, survivor))
     versions_lost: dict[str, int] = {}
@@ -600,7 +626,6 @@ async def merge_relations(
         counts["deleted_relation_versions"] += versions_lost[rid]
         await _ops._delete_evidence(runner, ns, rid)
     await _ops.repoint_retired(runner, ns, gone, dict.fromkeys(found, survivor))
-    await _ops.bury(runner, ns, "dedupe", [], gone)
     group = DedupeGroup(
         from_entity=ends[0],
         type=ends[1],
@@ -864,6 +889,10 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
     for did in sorted(d for d in tids if dids.get(d) != d):
         await _ops._delete_moved_trace(runner, ns, did, touching.get(did, ()))
+    await _ops.clear_pending_tombstones(runner, ns, "entity", {e.id: e.created_at for e in entities if e.id in moved})
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rids.get(rid) != rid}
+    )
     for eid in eids:
         for rtype in sorted({e["type"] for e in edges}):
             await runner.delete_edges_touching_by_type(ns, L_ENTITY, eid, rtype)
@@ -984,6 +1013,9 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     if conflicts:
         raise ConflictError("Relation", conflicts[0])
     await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rid in changed}
+    )
     for source in sorted({e["from_id"] for e in edges}):
         await runner.delete_edges_touching_by_type(ns, L_ENTITY, source, rtype)
     return result
