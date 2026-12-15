@@ -465,6 +465,9 @@ export class Insert {
         await ops.requireMaxCount(tx, ns, caps, resolved.relations, source.default_event_time, createdAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
+      const replaced = source.replace_source ? source.source_id : null;
+      const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
+      const returned = await ops.returnedTargets(tx, ns, replaced, prior, resolved);
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
         const planned = await ops.upsertRelations(
@@ -473,7 +476,7 @@ export class Insert {
           resolved.relations.map((rel) => [rel, []] as const),
           source.default_event_time,
           createdAt,
-          { contradiction: conflicts, caps, dry_run: true },
+          { contradiction: conflicts, caps, returned, dry_run: true },
         );
         judgment = await judgeContradictions(
           tx,
@@ -487,10 +490,6 @@ export class Insert {
       }
       let sourceVersion: string | null = null;
       let baseEvidence: Evidence[] = [];
-      const prior =
-        source.replace_source && source.source_id !== null
-          ? await ops.sourceTargets(tx, ns, source.source_id)
-          : new Set<string>();
       const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
 
       const restates =
@@ -545,6 +544,7 @@ export class Insert {
         contradiction: conflicts,
         caps,
         warnings: found,
+        returned,
         ...(via ? { via } : {}),
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
@@ -556,6 +556,8 @@ export class Insert {
         source.default_event_time,
         createdAt,
         found,
+        true,
+        returned,
       );
 
       const decisions = [];

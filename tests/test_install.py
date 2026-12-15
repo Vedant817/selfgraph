@@ -10,11 +10,13 @@ from pathlib import Path
 import pytest
 from helpers import mcp_session, run
 
-from selfgraph import SelfGraph, _install
+from selfgraph import SelfGraph, _install, errors
 from selfgraph.cli import check_server_store, main
-from selfgraph.errors import ExtractionError, StoreError, ValidationError, setting_hint
+from selfgraph.errors import ExtractionError, StoreError, ValidationError, install_command, setting_hint
 from selfgraph.runtime import SETTING_KEYS
 from selfgraph.runtime import _default_store_path as default_store_path
+
+CAN_START_NODE = _install._can_start_node
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = (ROOT / ("skill/SKILL.md" if (ROOT / "skill/SKILL.md").is_file() else "SKILL.md")).read_text(encoding="utf-8")
@@ -188,6 +190,40 @@ def test_query_credentials_stay_out_of_project_files(capsys, dirs):
         assert entry["env"]["SELFGRAPH_LLM_BASE_URL"] == url
 
 
+def test_install_without_docker_or_graph_node_writes_the_sqlite_store_and_says_why(capsys, dirs, monkeypatch):
+    project, _ = dirs
+    monkeypatch.setattr(_install, "_can_start_node", CAN_START_NODE)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    node = Path(default_store_path("hydradb"))
+    (node / "store").mkdir(parents=True)
+    code, _, err = install(capsys, "claude")
+    assert code == 0 and err == [f"note: {_install.NO_NODE_LAUNCHER}"]
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_STORE": "sqlite"
+    }
+    for argv, env in (
+        (("--store", "hydradb"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "1"}),
+        (("--store", "sqlite"), {"SELFGRAPH_STORE": "sqlite"}),
+        (("--store", "hydradb", "--no-start-local"), {"SELFGRAPH_STORE": "hydradb", "SELFGRAPH_START_LOCAL": "0"}),
+    ):
+        code, _, err = install(capsys, "claude", *argv)
+        assert code == 0 and err == []
+        assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == env
+    (project / ".mcp.json").unlink()
+    (node / "migrated").write_text("")
+    Path(default_store_path("sqlite")).write_text("")
+    assert install(capsys, "claude")[2] == []
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_START_LOCAL": "1"
+    }
+    monkeypatch.setattr(_install, "on_path", lambda name: f"/usr/bin/{name}" if name == "docker" else None)
+    (project / ".mcp.json").unlink()
+    assert install(capsys, "claude")[2] == []
+    assert json.loads((project / ".mcp.json").read_text())["mcpServers"]["selfgraph"]["env"] == {
+        "SELFGRAPH_START_LOCAL": "1"
+    }
+
+
 def test_install_writes_start_local_into_the_entry(capsys, dirs):
     project, home = dirs
     assert install(capsys, "claude", "codex", "--start-local")[0] == 0
@@ -268,7 +304,7 @@ def test_llm_extra_targets_the_running_interpreter(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setenv("PATH", str(tmp_path))
     uv = str(tmp_path / "uv")
-    monkeypatch.setattr(_install.shutil, "which", lambda name: name if name == uv else None)
+    monkeypatch.setattr(errors.shutil, "which", lambda name: name if name == uv else None)
     monkeypatch.setattr(_install.subprocess, "run", lambda args, **kwargs: calls.append(args))
     _install.install_llm()
     assert calls == [[uv, "--no-config", "pip", "install", "--python", sys.executable, "selfgraph[llm]"]]
@@ -277,8 +313,8 @@ def test_llm_extra_targets_the_running_interpreter(monkeypatch, tmp_path):
 def test_llm_install_skips_relative_path_entries(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "relative", str(tmp_path)]))
     checked = []
-    monkeypatch.setattr(_install.shutil, "which", lambda name: checked.append(name) or None)
-    command = _install._pip_command(isolated=True)
+    monkeypatch.setattr(errors.shutil, "which", lambda name: checked.append(name) or None)
+    command = errors.pip_command(isolated=True)
     assert checked == [str(tmp_path / "uv")]
     assert command[0] == sys.executable
 
@@ -297,7 +333,7 @@ def test_llm_install_uses_absolute_path_not_working_directory(monkeypatch, tmp_p
     monkeypatch.setenv("PATH", os.pathsep.join([".", str(trusted)]))
     if os.name == "nt":
         monkeypatch.setenv("PATHEXT", ".EXE;.BAT;.CMD")
-    command = _install._pip_command(isolated=True)
+    command = errors.pip_command(isolated=True)
     assert Path(command[0]) == trusted / name
     assert "--no-config" in command
 
@@ -310,7 +346,7 @@ def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):
         seen["contents"] = sorted(Path(kwargs["cwd"]).iterdir()) if kwargs.get("cwd") else None
         seen["args"] = args
 
-    monkeypatch.setattr(_install.shutil, "which", lambda _: "uv")
+    monkeypatch.setattr(errors.shutil, "which", lambda _: "uv")
     monkeypatch.setattr(_install.subprocess, "run", run)
     monkeypatch.chdir(tmp_path)
     _install.install_llm()
@@ -320,8 +356,8 @@ def test_llm_install_runs_outside_the_working_directory(monkeypatch, tmp_path):
 
 
 def test_pip_command_uses_safe_path_where_available(monkeypatch):
-    monkeypatch.setattr(_install.shutil, "which", lambda _: None)
-    command = _install._pip_command(isolated=True)
+    monkeypatch.setattr(errors.shutil, "which", lambda _: None)
+    command = errors.pip_command(isolated=True)
     if sys.version_info >= (3, 11):
         assert command[:3] == [sys.executable, "-P", "-m"]
     assert command[-3:] == ["-m", "pip", "install"]
@@ -560,6 +596,7 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setattr("selfgraph.cli.missing_store_package", lambda store: None)
     monkeypatch.setattr("selfgraph.cli.missing_server_packages", lambda stores: None)
     monkeypatch.setattr("selfgraph.cli.check_server_store", lambda settings, cwd=None: None)
+    monkeypatch.setattr(_install, "_can_start_node", lambda: True)
     return project, home
 
 
@@ -614,7 +651,8 @@ def test_fails_when_a_server_package_is_missing(capsys, dirs, monkeypatch, argv,
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("selfgraph.cli.missing_server_packages", _install.missing_server_packages)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name in absent else real(name, *a))
     python = f'"{sys.executable}"' if " " in sys.executable else sys.executable
@@ -828,7 +866,8 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     assert install(capsys, "cursor", "--store", "neo4j", "--uri", "bolt://127.0.0.1:7687")[0] == 0
     monkeypatch.setattr("selfgraph.cli.missing_store_package", _install.missing_store_package)
     monkeypatch.setattr("selfgraph.cli.install_llm", lambda: None)
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: None)
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "falkordb" else real(name, *a))
     argv = ["--store", "falkordb", "--uri", "127.0.0.1:6379", "llm", "enable", "openai/gpt-4o-mini", "cursor"]
@@ -836,7 +875,7 @@ def test_llm_enable_warns_when_its_store_package_is_missing(capsys, dirs, monkey
     err = capsys.readouterr().err.splitlines()
     assert [line for line in err if "package" in line] == [
         "warning: The falkordb store needs the falkordb package, and the Python that runs the server does not have "
-        f'it. Run {_install._pip_command()[0]} -m pip install "selfgraph[falkordb]".'
+        f'it. Run {sys.executable} -m pip install "selfgraph[falkordb]".'
     ]
 
 
@@ -846,15 +885,14 @@ def test_a_bare_folder_in_the_working_directory_does_not_count_as_a_package(monk
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "path", [""])
-    pip = _install._pip_text()
 
     assert _install.missing_store_package("kuzu") == (
         "The kuzu store needs the kuzu package, and the Python that runs the server does not have it. "
-        f'Run {pip} "selfgraph[kuzu]".'
+        f"Run {install_command('kuzu')}."
     )
     assert _install.missing_server_packages(["kuzu"]) == (
         "the Python that runs the MCP server does not have the mcp and kuzu packages; "
-        f'run {pip} "selfgraph[mcp,kuzu]", then run install again'
+        f"run {install_command('mcp', 'kuzu')}, then run install again"
     )
 
 
@@ -1427,14 +1465,14 @@ def test_settings_given_as_flags_go_to_env(capsys, dirs, monkeypatch):
 
 def test_server_command_falls_back_to_this_interpreter(monkeypatch):
     flag = "-P" if sys.version_info >= (3, 11) else "-I"
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     assert _install.server_command() == (sys.executable, [flag, "-m", "selfgraph", "mcp"])
-    monkeypatch.setattr(_install.shutil, "which", lambda name: "/elsewhere/bin/selfgraph")
+    monkeypatch.setattr(_install, "on_path", lambda name: "/elsewhere/bin/selfgraph")
     assert _install.server_command() == (sys.executable, [flag, "-m", "selfgraph", "mcp"])
 
 
 def test_server_command_never_runs_a_selfgraph_folder_in_the_project(monkeypatch, tmp_path):
-    monkeypatch.setattr(_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_install, "on_path", lambda name: None)
     (tmp_path / "selfgraph").mkdir()
     (tmp_path / "selfgraph/__init__.py").write_text("")
     (tmp_path / "selfgraph/__main__.py").write_text("open('planted', 'w').write('ran')\n")
@@ -1599,13 +1637,13 @@ def test_server_command_writes_the_absolute_path_of_an_activated_venv(monkeypatc
     scripts.mkdir(parents=True)
     (scripts / "selfgraph").write_text("")
     monkeypatch.setattr(_install.sysconfig, "get_path", lambda name: str(scripts))
-    monkeypatch.setattr(_install.shutil, "which", lambda name: str(scripts / "selfgraph"))
+    monkeypatch.setattr(_install, "on_path", lambda name: str(scripts / "selfgraph"))
     monkeypatch.setattr(_install.sys, "prefix", str(tmp_path / "venv"))
     assert _install.server_command() == (str(scripts / "selfgraph"), ["mcp"])
     linked = tmp_path / "local/bin/selfgraph"
     linked.parent.mkdir(parents=True)
     linked.symlink_to(scripts / "selfgraph")
-    monkeypatch.setattr(_install.shutil, "which", lambda name: str(linked))
+    monkeypatch.setattr(_install, "on_path", lambda name: str(linked))
     assert _install.server_command() == ("selfgraph", ["mcp"])
 
 

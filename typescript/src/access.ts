@@ -24,7 +24,7 @@ import {
   withClaims,
 } from "./ops.js";
 import type { Embedder, GraphPrimitives, GraphStore, LLMClient, Reranker } from "./protocols.js";
-import type { SeedDoc } from "./retrieval.js";
+import type { AnswerIndex, SeedDoc } from "./retrieval.js";
 import {
   asSchema,
   type ContradictionMode,
@@ -152,6 +152,7 @@ export class GraphAccess {
   private abandoned = false;
   schemaUnsaved: boolean;
   readonly seedIndex = new Map<string, readonly [string | null, SeedDoc[] | null]>();
+  readonly answerIndex = new Map<string, readonly [string | null, AnswerIndex]>();
 
   /**
    * One namespace of a store, initialized on first use, with reads and retried transactional writes.
@@ -427,6 +428,7 @@ export class GraphAccess {
         await sleep(Math.random() * Math.min(TX_RETRY_BASE_DELAY_MS * 2 ** attempt, TX_RETRY_MAX_DELAY_MS));
       } finally {
         this.seedIndex.clear();
+        this.answerIndex.clear();
       }
     }
   }

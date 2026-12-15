@@ -307,6 +307,19 @@ it.each([false, true])("markdown zero overlap preserves every character with fal
   }
 });
 
+it("reads a backtick fence line with a later backtick as text", () => {
+  const cases: Array<[string, string[]]> = [
+    ["```npm install``` installs it.", ["Setup", "Pricing"]],
+    ["  ````a``b````", ["Setup", "Pricing"]],
+    ["``` a`", ["Setup", "Pricing"]],
+    ["```sh title", ["Setup"]],
+    ["~~~ a`b", ["Setup"]],
+  ];
+  const sections = (line: string) =>
+    chunkMarkdown(`# Setup\nRun this:\n${line}\n\n# Pricing\nThe plan costs $5.\n`).map((c) => c.section);
+  expect(cases.map(([line]) => [line, sections(line)])).toEqual(cases);
+});
+
 it("markdown keeps a fenced block whole when its edge fits the budget", () => {
   setTokenizer(null);
   try {
