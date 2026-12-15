@@ -8,18 +8,20 @@ import json
 import os
 import secrets
 import shlex
-import shutil
 import socket
 import subprocess
+import sys
 import time
 
-from ..errors import StoreError, TransientError, setting_hint
+from ..errors import STORE_SQLITE_HINT, StoreError, TransientError, on_path, setting_hint
 from .hydradb import HydraDBStore
 
-__all__ = ["LocalHydraDBStore", "node_port", "node_token"]
+__all__ = ["LocalHydraDBStore", "node_port", "node_token", "on_path"]
 
 IMAGE = "ghcr.io/hydra-db/hydradb:0.5.0"
 _START_SECONDS = 60
+_PULL_SECONDS = 600
+_DOCKER_SECONDS = 120
 _POLL_SECONDS = 0.25
 _NOT_WRITABLE_MARKERS = (
     "notaleader",
@@ -240,13 +242,46 @@ def _clear_leases(folder: str) -> None:
             os.remove(lease)
 
 
+def _docker(args: list[str], out, seconds: int, address: str, check: bool = True) -> int:
+    """Run one docker command with a time limit, its stderr going to the log.
+
+    @param args (list[str]): the command and its arguments.
+    @param out: the open log, or subprocess.DEVNULL, that takes the command's stdout.
+    @param seconds (int): the time limit.
+    @param address (str): the node's Bolt address, for the message.
+    @param check (bool): raise StoreError when the command fails.
+    @return (int): the exit status; raises StoreError with code store_not_started when the time limit passes, or
+        when check is set and the command fails.
+    """
+    try:
+        done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        raise StoreError(
+            f"`docker {args[1]}` did not finish within {seconds} seconds, so the HydraDB node for this project at "
+            f"bolt://{address} did not start; check that Docker runs and can reach ghcr.io, then retry",
+            code="store_not_started",
+            field="store",
+        ) from None
+    if out is not subprocess.DEVNULL:
+        out.write(done.stderr)
+    if check and done.returncode:
+        reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
+        raise StoreError(
+            f"docker could not start the HydraDB node for this project at bolt://{address}: {reason}",
+            code="store_not_started",
+            field="store",
+        )
+    return done.returncode
+
+
 def _launch(folder: str, port: int, log: str) -> bool:
     """Start the project's node in the background with graph-node from PATH, else with Docker.
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
     @param log (str): the file that takes the launcher's output.
-    @return (bool): False when neither graph-node nor docker is on PATH; raises StoreError when docker run fails.
+    @return (bool): False when neither graph-node nor docker is on PATH; raises StoreError when docker fails or times
+        out.
     """
     address = f"127.0.0.1:{port}"
     env = {
@@ -259,9 +294,14 @@ def _launch(folder: str, port: int, log: str) -> bool:
         "GRAPH_HTTP_ADDR": "127.0.0.1:0",
         "GRAPH_ADMIN_ADDR": "127.0.0.1:0",
     }
-    node, docker = shutil.which("graph-node"), shutil.which("docker")
+    node, docker = on_path("graph-node"), on_path("docker")
     if node is None and docker is None:
         return False
+    print(
+        f"selfgraph: starting this project's HydraDB node with {'graph-node' if node else 'docker'} at bolt://{address}",
+        file=sys.stderr,
+        flush=True,
+    )
     with open(log, "ab") as out:
         if node is not None:
             subprocess.Popen(
@@ -273,8 +313,22 @@ def _launch(folder: str, port: int, log: str) -> bool:
                 start_new_session=True,
             )
         elif docker is not None:
+            if _docker([docker, "image", "inspect", IMAGE], subprocess.DEVNULL, _DOCKER_SECONDS, address, False):
+                print("selfgraph: pulling HydraDB image (~180 MB), first run only", file=sys.stderr, flush=True)
+                _docker([docker, "pull", IMAGE], out, _PULL_SECONDS, address)
             run = [docker, *start_command(folder, port)[1:]]
-            done = subprocess.run(run, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE)
+            try:
+                done = subprocess.run(
+                    run, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, timeout=_DOCKER_SECONDS
+                )
+            except subprocess.TimeoutExpired:
+                raise StoreError(
+                    f"`docker {run[1]}` did not finish within {_DOCKER_SECONDS} seconds, so the HydraDB node for this "
+                    f"project at bolt://{address} did not start; check that Docker runs and can reach ghcr.io, "
+                    "then retry",
+                    code="store_not_started",
+                    field="store",
+                ) from None
             out.write(done.stderr)
             reason = " ".join(done.stderr.decode("utf-8", "replace").split()) or f"exit status {done.returncode}"
             if done.returncode and _NAME_IN_USE not in reason:
@@ -309,7 +363,8 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
 
     @param folder (str): the project's HydraDB folder.
     @param port (int): the node's Bolt port.
-    @param start (bool): start a missing node with graph-node or Docker, as the start_local setting asks.
+    @param start (bool): start a missing node with graph-node or Docker, as the start_local setting (on by default)
+        asks.
     @return (bool): True when this call started the node, False when it was already listening; raises StoreError
         with code store_not_started when no node can be found or started.
     """
@@ -320,8 +375,8 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
     command = start_line(folder, port)
     if not start:
         raise StoreError(
-            f"no HydraDB node is running for this project at {uri}; start it with: {command}, or pass "
-            f"{setting_hint('start_local')} to let SelfGraph start it with graph-node or docker",
+            f"no HydraDB node is running for this project at {uri} and start_local is off; start it with: {command}, "
+            f"or turn on {setting_hint('start_local')} to let SelfGraph start it with graph-node or docker",
             code="store_not_started",
             field="store",
         )
@@ -336,8 +391,9 @@ def ensure_node(folder: str, port: int, start: bool = False) -> bool:
                 return False
             if not _launch(folder, port, log):
                 raise StoreError(
-                    f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is "
-                    f"on PATH to start one; start it with: {command}",
+                    f"no HydraDB node is running for this project at {uri}, and neither graph-node nor docker is on "
+                    f"PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a "
+                    f"SQLite file instead: {STORE_SQLITE_HINT}",
                     code="store_not_started",
                     field="store",
                 )

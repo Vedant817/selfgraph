@@ -433,9 +433,9 @@ No store is set, this project has no default SQLite file and has not been migrat
 
 #### `store_not_started`
 
-No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, `SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, then reconnect. Do not switch the store to `sqlite` unless the user asks.
+No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.
 
-No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. Without `start_local` SelfGraph only looks for the node; with it, SelfGraph found neither `graph-node` nor `docker` on PATH, `docker run` failed for any reason other than the container name already in use (the message holds Docker's error), or the node it started did not answer within 60 seconds. When several processes start one project's node at once, they take turns through the project's `node.lock` and end up on one node. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
+No store is set (or the store is `hydradb` with no URI) and nothing answers on this project's local node port. Without `start_local` SelfGraph only looks for the node; with it on (the default), SelfGraph found neither `graph-node` nor `docker` on PATH, a docker command failed or passed its time limit for any reason other than the container name already in use (the message holds Docker's error), or the node it started did not answer within 60 seconds. When several processes start one project's node at once, they take turns through the project's `node.lock` and end up on one node. Two projects can map to the same port: when the node on the port rejects this project's token, the message says another node or Bolt service holds the port and names the container SelfGraph would have started there. The message holds the Docker command that starts the node with this project's data and token ([the local node](backends.md#the-local-hydradb-node)). `readiness` reports it as unreachable with this message.
 
 #### `store_auth_failed`
 
@@ -688,6 +688,17 @@ changed on purpose.
 With `placeholders`, a reference named an entity the graph did not hold, so a
 placeholder was stored under that id. Insert or create the entity with that id
 to fill it in.
+
+#### `duplicate_name`
+
+An entity was renamed to a name another entity of the same type already has,
+so a lookup by that name finds both. Merge them with `entities.merge` if they
+are one entity, or give one of them another name.
+
+`entities.update` and `entities.update_many` add one per renamed entity. The
+rename is written either way, and the old name stays as an alias. A name the
+other entity holds only as an alias does not count, so two entities that swap
+names give no warning.
 
 #### `rows_folded`
 

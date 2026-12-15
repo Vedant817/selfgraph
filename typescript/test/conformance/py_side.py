@@ -2686,6 +2686,30 @@ SYNC_TREE = {
 }
 
 
+async def unmerged_by_hand(graph):
+    """Unmerge a relation a source withdrew, once when it was stated by hand before the merge and once when it was not.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated cases.
+    @return (list): the current relations after each unmerge.
+    """
+    out = []
+    names = [{"type": "Company", "name": n} for n in ("Globex", "Initech")]
+    job = {"relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:initech"}]}
+    for hand in (True, False):
+        g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_hand_{int(hand)}")
+        await g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *names]})
+        await g.insert.text("v1", source_id="note", facts=job, replace_source=True)
+        if hand:
+            await g.insert.text("v2", source_id="note", facts={}, replace_source=True)
+            await g.insert.facts(job)
+        [merge] = (await g.entities.merge("company:globex", "company:initech")).merges
+        if not hand:
+            await g.insert.text("v2", source_id="note", facts={}, replace_source=True)
+        await g.entities.unmerge(merge.id)
+        out.append([[r.from_entity, r.to_entity] for r in (await g.relations.list()).items])
+    return out
+
+
 async def merge_key_order(graph):
     """Read back a merge whose rewrite carries evidence and list the keys in the order each SDK prints them.
 
@@ -3898,6 +3922,7 @@ async def write(graph):
     out["failed_sync"] = await failed_sync(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
     out["sources_retire"] = await sources_retire(graph)
+    out["unmerged_by_hand"] = await unmerged_by_hand(graph)
     out["merge_key_order"] = await merge_key_order(graph)
     out["external_id_errors"] = []
     for bad in ({"crm": ""}, {"crm": " \t"}):
@@ -4381,6 +4406,7 @@ async def write(graph):
     out["diagrams"] = await diagrams(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
+    out["unmerged_preference"] = await unmerged_preference(graph)
     out["text_summaries"] = await text_summaries(graph)
     out["entity_lookup"] = await entity_lookup(graph)
     migrated = SelfGraph(graph.store, namespace=graph.namespace + "_attr")
@@ -4403,6 +4429,7 @@ async def write(graph):
     out["rename_type"] = await renamed_types(graph)
     out["duplicate_entities"] = await duplicate_groups(graph)
     out["restated_source"] = await restated_source(graph)
+    out["stated_again"] = await stated_again(graph)
     out["restated_facts"] = await restated_facts(graph)
     out["retrieval_passage_ranking"] = await passage_ranking(graph)
     out["retrieval_rerank"] = await rerank_tiers(graph)
@@ -6128,10 +6155,20 @@ async def citations(graph):
         "She teaches 3 robots in oslo [1].",
         "Zoë is in Århus [4, 5].",
     ]
+    figures = [
+        {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
+    ]
+    figure_answers = [
+        "Sales rose 3.5% to $1.2 billion with 1,250 staff [1].",
+        "Sales rose 5.3% to $2.1 billion [1].",
+        "Sales had 250,1 staff and fell -0.4. [1]",
+        "Sales rose 3. [1]",
+    ]
     return to_jsonable(
         {
             "numbered": [[r.context, r.evidence] for r in (first, later)],
             "reports": [check_citations(a, first) for a in answers],
+            "figures": [check_citations(a, figures) for a in figure_answers],
             "errors": [
                 await error_of(g.retrieve("Zoë", numbered=0)),
                 await error_of(g.retrieve("Zoë", numbered="1")),
@@ -6139,9 +6176,31 @@ async def citations(graph):
                 await error_of(g.check_citations(None, [])),
                 await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
                 await error_of(g.check_citations("x", {"evidence": []})),
+                await error_of(g.check_citations("x", [{"n": 2, "text": "a"}, {"n": 2, "text": "b"}])),
             ],
         }
     )
+
+
+async def unmerged_preference(graph):
+    """Merge and unmerge onto a preference its source had withdrawn, listing the versions of both preferences.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (list): each preference's versions, as value, revision, and whether it is current.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_unmerged_preference")
+    names = [{"type": "Company", "name": n} for n in ("Globex", "Initech")]
+    await g.insert.facts({"entities": [{"type": "Person", "name": "Ann"}, *names]})
+    ids = []
+    for company in ("globex", "initech"):
+        stated = {"subject_entity": "person:ann", "key": "vendor", "value_entity": f"company:{company}"}
+        facts = {"preferences": [stated]}
+        result = await g.insert.text(company, source_id="note", facts=facts, replace_source=True)
+        ids += [p.id for p in result.preferences]
+    [merge] = (await g.entities.merge("company:globex", "company:initech")).merges
+    await g.entities.unmerge(merge.id)
+    versions = [await g.preferences.versions(pid) for pid in ids]
+    return [[[v.value_entity, v.revision, v.is_current] for v in found] for found in versions]
 
 
 async def text_summaries(graph):
@@ -6307,6 +6366,45 @@ async def restated_source(graph):
             "as_of": (await g.retrieve("ann fay", as_of="2024-06-01T00:00:00Z")).context,
         }
     )
+
+
+async def stated_again(graph):
+    """Change a note from one job and stance to another source's rival and back, then repeat the rival unchanged.
+
+    @param graph (SelfGraph): the graph whose store holds the isolated case.
+    @return (list): each insert's warning codes, with the current companies and stances after it.
+    """
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+    ns = f"{graph.namespace}_stated_again"
+    g = SelfGraph(store=graph.store, namespace=ns, schema=schema, contradiction="supersede")
+    out = []
+    for source, text, company, stance, weight in (
+        ("hr", "list", "globex", "disinterest", 0.5),
+        ("note", "v1", "initech", "preference", None),
+        ("note", "v2", "globex", "disinterest", 0.9),
+        ("note", "v3", "initech", "preference", None),
+        ("log", "entry", "globex", "disinterest", None),
+    ):
+        job = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": f"company:{company}"}
+        vendor = {"subject_entity": "person:ann", "key": "vendor", "value_entity": "company:globex"}
+        facts = {
+            "entities": [
+                {"type": "Person", "name": "Ann"},
+                {"type": "Company", "name": "Globex"},
+                {"type": "Company", "name": "Initech"},
+            ],
+            "relations": [{**job, "properties": {} if weight is None else {"weight": weight}}],
+            "preferences": [{**vendor, "stance": stance, "strength": weight}],
+        }
+        result = await g.insert.text(text, source_id=source, facts=facts, replace_source=True)
+        out.append(
+            [
+                [w.code for w in result.warnings],
+                [r.to_entity for r in (await g.relations.list()).items],
+                [p.stance for p in (await g.preferences.list()).items],
+            ]
+        )
+    return out
 
 
 async def restated_facts(graph):

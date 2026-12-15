@@ -257,6 +257,21 @@ function nodeWriteRow(ns: string, label: string, id: string, props: Props): Prop
 }
 
 /**
+ * The surrogate id an edge write creates, derivable from its stored identity columns.
+ *
+ * @param ns (string): namespace.
+ * @param fromId (string): the source node id.
+ * @param type (string): the edge type.
+ * @param toId (string): the destination node id.
+ * @param sid (unknown): the stored relation id, or null/undefined for unversioned edges.
+ * @param revision (unknown): the stored revision, or null/undefined for unversioned edges.
+ * @return (bigint): the edge's surrogate id.
+ */
+function edgeId(ns: string, fromId: string, type: string, toId: string, sid: unknown, revision: unknown): bigint {
+  return surrogateKey(ns, `${fromId}|${type}|${toId}|${pyStr(sid ?? null)}|${pyStr(revision ?? null)}`);
+}
+
+/**
  * The row an edge write creates.
  *
  * @param ns (string): the namespace.
@@ -285,7 +300,7 @@ function edgeWriteRow(
     tb: toId,
     fl: fromLabel,
     tl: toLabel,
-    id: surrogateKey(ns, `${fromId}|${type}|${toId}|${pyStr(sid ?? null)}|${pyStr(props.revision ?? null)}`),
+    id: edgeId(ns, fromId, type, toId, sid, props.revision),
     ns,
     etype: type,
     doc: docOf(props),
@@ -1168,7 +1183,6 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   /**
    * Count the edges between two node labels in each namespace with one grouped count.
-   * The edge rows carry their end labels, so the count needs no join to the end nodes.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1180,10 +1194,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = ["r.fl = $from_label", "r.tl = $to_label", ...(options.current_only ? ["r.is_current = true"] : [])];
+    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
+    const params: Props = { from_label: fromLabel, to_label: toLabel };
+    if (options.current_only) {
+      where.push(same("r", "is_current", "current"));
+      params.current = true;
+    }
     const res = await this._run(
-      `MATCH ()-[r:${EDGE}]->() WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
-      { from_label: fromLabel, to_label: toLabel },
+      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      params,
     );
     return perNamespace(res.rows);
   }
@@ -1197,7 +1216,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   /** Count edges in a namespace by endpoint labels and current status. */
   async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
     const res = await this._run(
-      `MATCH ()-[r:${EDGE}]->() WHERE r.ns = $ns RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      `MATCH (a)-[r:${EDGE}]->() WHERE a.ns = $ns AND ${same("r", "ns", "ns")} RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
       { ns },
     );
     return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);
@@ -1298,27 +1317,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       const keys = unset(props);
       if (!keys.length) return;
       const row = out[i]!;
+      const entry: Props = { f: row.f, t: row.t, id: row.id };
+      if ("sid" in row) entry.sid = row.sid;
+      if ("revision" in row) entry.revision = row.revision;
       const group = cleared.get(keys.join("\u0000")) ?? [];
-      group.push({ f: row.f, t: row.t, id: row.id });
+      group.push(entry);
       cleared.set(keys.join("\u0000"), group);
     });
     for (const [joined, ends] of cleared) {
-      const ids = ends.map((row) => row.id as bigint);
-      const have = joined
-        .split("\u0000")
-        .map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`)
-        .join(" OR ");
-      const found = await this._run(
-        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources ` + `AND (${have}) RETURN r.sid AS sid LIMIT 1`,
-        { ids, sources: [...new Set(ends.map((row) => row.f as bigint))] },
-        [...ids, ...ends.map((row) => row.f as bigint)],
-      );
-      if (!found.rows.length) continue;
-      await this._run(
-        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
-          `(b:${toLabel} {id: row.t}) REMOVE ${removes("r", joined.split("\u0000"))}`,
-        { rows: ends },
-      );
+      await this.clearUnsetEdgeKeys(ns, fromLabel, toLabel, joined.split("\u0000"), ends);
     }
     const retiring = out.filter((r) => r.is_current === false);
     for (const batch of [...byColumns(retiring), ...byColumns(out.filter((r) => r.is_current !== false))]) {
@@ -1336,6 +1343,65 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
         retires,
         retires,
         batch.some((r) => r.is_current === true),
+      );
+    }
+  }
+
+  /**
+   * Probe for stored copies of the edges about to lose properties, then remove those columns, batched like MERGE.
+   *
+   * @param ns (string): namespace.
+   * @param fromLabel (string): source node label.
+   * @param toLabel (string): destination node label.
+   * @param keys (readonly string[]): the properties being unset.
+   * @param ends (Props[]): the f, t, id, sid, and revision (when known) of each edge being written.
+   * @return (Promise<void>): nothing.
+   */
+  private async clearUnsetEdgeKeys(
+    ns: string,
+    fromLabel: string,
+    toLabel: string,
+    keys: readonly string[],
+    ends: Props[],
+  ): Promise<void> {
+    const have = keys.map((key) => `r.\`${requireIdentifier(key)}\` IS NOT NULL`).join(" OR ");
+    const remove = removes("r", keys);
+    for (const batch of byColumns(ends)) {
+      const ids = batch.map((row) => row.id as bigint);
+      const sources = [...new Set(batch.map((row) => row.f as bigint))];
+      const params: Props = { sources, ns };
+      const reads: bigint[] = [...ids, ...sources];
+      let scoped = ` AND ${same("r", "ns", "ns")}`;
+      if ("sid" in batch[0]!) {
+        const sids = [...new Set(batch.map((row) => row.sid as string))];
+        scoped += " AND NOT (NOT r.sid IN $sids)";
+        params.sids = sids;
+        reads.push(...sids.map((sid) => sidKey(ns, sid)));
+      }
+      if ("revision" in batch[0]!) {
+        const revs = [...new Set(batch.map((row) => row.revision as number))];
+        scoped += " AND NOT (NOT r.revision IN $revs)";
+        params.revs = revs;
+      }
+      const found = await this._run(
+        `MATCH (a:${fromLabel})-[r:${EDGE}]->() WHERE a.id IN $sources${scoped} ` +
+          `AND (${have}) RETURN r.fa AS fa, r.etype AS etype, r.tb AS tb, r.sid AS sid, r.revision AS revision`,
+        params,
+        reads,
+      );
+      const hits = new Set(
+        found.rows.map((row) =>
+          edgeId(ns, row.fa as string, row.etype as string, row.tb as string, row.sid, row.revision),
+        ),
+      );
+      const removeRows = batch
+        .filter((row) => hits.has(row.id as bigint))
+        .map((row) => ({ f: row.f, t: row.t, id: row.id }));
+      if (!removeRows.length) continue;
+      await this._run(
+        `UNWIND $rows AS row MATCH (a:${fromLabel} {id: row.f})-[r:${EDGE} {id: row.id}]->` +
+          `(b:${toLabel} {id: row.t}) REMOVE ${remove}`,
+        { rows: removeRows },
       );
     }
   }

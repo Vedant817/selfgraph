@@ -228,8 +228,15 @@ def test_init_without_a_local_node_names_the_command_that_starts_it(capsys, monk
     assert main(["init"]) == 1
     err = capsys.readouterr().err
     assert err.startswith("error[store_not_started]: no HydraDB node is running for this project at bolt://127.0.0.1:")
-    assert "start it with: docker run -d --rm --name selfgraph-hydradb-" in err and "field: store" in err
-    assert "or pass --start-local (or SELFGRAPH_START_LOCAL) to let SelfGraph start it" in err
+    assert (
+        "neither graph-node nor docker is on PATH" in err and "pass --store sqlite (or SELFGRAPH_STORE=sqlite)" in err
+    )
+    assert main(["--no-start-local", "init"]) == 1
+    err = capsys.readouterr().err
+    assert "start_local is off; start it with: docker run -d --rm --name selfgraph-hydradb-" in err
+    assert (
+        "or turn on --start-local (or SELFGRAPH_START_LOCAL) to let SelfGraph start it" in err and "field: store" in err
+    )
 
 
 def test_closed_stdout_pipe_exits_141(capsys, tmp_path):

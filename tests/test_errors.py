@@ -850,5 +850,5 @@ def test_the_install_command_outside_a_tool_installs_into_the_running_interprete
 
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
     monkeypatch.setattr(sys, "executable", "/venv/bin/python")
-    monkeypatch.setattr("shutil.which", lambda name: uv if name == "uv" else None)
+    monkeypatch.setattr("selfgraph.errors.on_path", lambda name: uv if name == "uv" else None)
     assert install_command("kuzu") == expected

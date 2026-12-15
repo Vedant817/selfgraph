@@ -10,13 +10,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from helpers import run
 
 from selfgraph import runtime
-from selfgraph.errors import StoreError
+from selfgraph.errors import StoreError, pip_command
 from selfgraph.runtime import GraphSettings, build_graph, check_settings, store_kind
 from selfgraph.stores import _local
 from selfgraph.stores._local import LocalHydraDBStore, ensure_node, node_port, node_token
@@ -61,7 +62,9 @@ def test_no_store_opens_this_projects_local_hydradb_node(project):
     folder = runtime._default_store_path("hydradb")
     assert store_kind(GraphSettings()) == "hydradb" and folder.endswith(".hydradb")
     store = runtime._build_store(check_settings(GraphSettings(store="hydradb")))
-    assert store.start is False
+    assert store.start is True
+    off = runtime._build_store(check_settings(GraphSettings(store="hydradb", start_local="0")))
+    assert isinstance(off, LocalHydraDBStore) and off.start is False
     assert isinstance(store, LocalHydraDBStore) and store.folder == folder
     assert 21000 <= store.port < 30000 and store.port == node_port(folder)
     assert [node_port(f"/home/u/.selfgraph/projects/{name}-0123456789ab.hydradb") for name in ("app", "ünï")] == [
@@ -97,22 +100,23 @@ def _start_command(folder, port):
 def test_readiness_reports_a_missing_local_node_with_the_command_that_starts_it(project):
     folder = runtime._default_store_path("hydradb")
     port = node_port(folder)
-    graph = build_graph(GraphSettings(store="hydradb"))
+    graph = build_graph(GraphSettings(store="hydradb", start_local="0"))
     report = run(graph.readiness())
     assert (report.ready, report.reachable, report.store) == (False, False, "LocalHydraDBStore")
     assert report.error == (
-        f"no HydraDB node is running for this project at bolt://127.0.0.1:{port}; start it with: "
-        f"{_start_command(folder, port)}, or pass the start_local option (or SELFGRAPH_START_LOCAL) to let SelfGraph "
-        "start it with graph-node or docker"
+        f"no HydraDB node is running for this project at bolt://127.0.0.1:{port} and start_local is off; start it "
+        f"with: {_start_command(folder, port)}, or turn on the start_local option (or SELFGRAPH_START_LOCAL) to let "
+        "SelfGraph start it with graph-node or docker"
     )
     with pytest.raises(StoreError) as raised:
         run(graph.initialize())
     assert (raised.value.code, raised.value.field) == ("store_not_started", "store")
     run(graph.close())
-    starting = build_graph(GraphSettings(store="hydradb", start_local="1"))
+    starting = build_graph(GraphSettings(store="hydradb"))
     assert run(starting.readiness()).error == (
         f"no HydraDB node is running for this project at bolt://127.0.0.1:{port}, and neither graph-node nor docker "
-        f"is on PATH to start one; start it with: {_start_command(folder, port)}"
+        "is on PATH to start one; install Docker (https://docs.docker.com/get-docker/) and retry, or use a SQLite file "
+        'instead: pass store="sqlite" (or SELFGRAPH_STORE=sqlite)'
     )
     run(starting.close())
 
@@ -268,6 +272,7 @@ def _fake_docker(project, monkeypatch, folder, port):
     fake = project / "docker"
     fake.write_text(
         "#!/bin/sh\n"
+        '[ "$1" = image ] && exit 0\n'
         'echo tried >> "$SG_TRIES"\n'
         'if [ -e "$SG_LAUNCHES" ]; then\n'
         f"  printf 'docker: {conflict}' >&2\n"
@@ -328,7 +333,7 @@ def test_two_threads_starting_one_projects_node_launch_it_once(project, monkeypa
     serving.start()
     with ThreadPoolExecutor(2) as pool:
         calls = [pool.submit(ensure_node, folder, port, True) for _ in range(2)]
-        assert [call.result() for call in calls] == [None, None]
+        assert sorted(call.result() for call in calls) == [False, True]
     stop.set()
     serving.join(timeout=5)
     with open(tries) as out:
@@ -336,6 +341,64 @@ def test_two_threads_starting_one_projects_node_launch_it_once(project, monkeypa
     with open(launches) as out:
         assert out.read().split() == ["launched"]
     assert not os.path.exists(os.path.join(folder, "node.lock"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fakes are shell scripts")
+def test_an_empty_path_entry_never_runs_a_docker_or_graph_node_from_the_working_folder(project, monkeypatch, capfd):
+    from selfgraph import _install
+    from selfgraph.stores import _local
+
+    calls = project / "calls"
+    for name in ("docker", "graph-node", "uv"):
+        fake = Path.cwd() / name
+        fake.write_text(f'#!/bin/sh\necho "{name} $1" >> {calls}\nexit 1\n')
+        fake.chmod(0o755)
+    monkeypatch.setattr(_local, "_START_SECONDS", 1)
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    for path in (f"{project}:", f":{project}", f"{project}::{project}", ""):
+        monkeypatch.setenv("PATH", path)
+        with pytest.raises(StoreError) as raised:
+            ensure_node(folder, port, start=True)
+        assert "neither graph-node nor docker is on PATH" in str(raised.value)
+        assert (_install._can_start_node(), pip_command()[0]) == (False, sys.executable)
+        assert [_local.on_path(name) for name in ("docker", "graph-node", "uv")] == [None, None, None]
+    assert not calls.exists() and capfd.readouterr() == ("", "")
+    monkeypatch.setenv("PATH", f"{Path.cwd()}:")
+    assert _local.on_path("docker") == str(Path.cwd() / "docker")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake docker is a shell script")
+def test_docker_pulls_a_missing_image_first_with_a_note_on_stderr_and_a_time_limit(project, monkeypatch, capfd):
+    from selfgraph.stores import _local
+
+    calls = project / "calls"
+    fake = project / "docker"
+    fake.write_text(
+        f'#!/bin/sh\necho "$1" >> {calls}\n[ "$1" = image ] && exit "${{IMAGE_STATUS:-1}}"\n'
+        f'[ "$1" = pull ] && exec {sys.executable} -c "import time; time.sleep(5)"\nexit 0\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(_local, "_PULL_SECONDS", 1)
+    folder = runtime._default_store_path("hydradb")
+    port = node_port(folder)
+    node_token(folder)
+    with pytest.raises(StoreError) as raised:
+        ensure_node(folder, port, start=True)
+    assert (raised.value.code, str(raised.value)) == (
+        "store_not_started",
+        f"`docker pull` did not finish within 1 seconds, so the HydraDB node for this project at "
+        f"bolt://127.0.0.1:{port} did not start; check that Docker runs and can reach ghcr.io, then retry",
+    )
+    started = f"selfgraph: starting this project's HydraDB node with docker at bolt://127.0.0.1:{port}\n"
+    out, err = capfd.readouterr()
+    assert out == "" and err == f"{started}selfgraph: pulling HydraDB image (~180 MB), first run only\n"
+    assert calls.read_text().split() == ["image", "pull"]
+    calls.unlink()
+    monkeypatch.setenv("IMAGE_STATUS", "0")
+    assert _local._launch(folder, port, os.path.join(folder, "node.log"))
+    assert calls.read_text().split() == ["image", "run"] and capfd.readouterr() == ("", started)
 
 
 def test_a_missing_node_drops_the_write_leases_a_killed_node_left_and_keeps_its_data(project):
