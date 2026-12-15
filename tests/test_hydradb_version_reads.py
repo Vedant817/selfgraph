@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 from selfgraph import HydraDBStore
 from selfgraph.models import CypherResult
+from selfgraph.stores.hydradb import _edge_id, _sk
 
 
 def test_hydradb_version_reads_filter_after_selecting_sources(monkeypatch):
@@ -188,5 +189,116 @@ def test_empty_list_filters_return_without_running_a_query(monkeypatch):
         finally:
             await store.close()
         execute.assert_not_awaited()
+
+    asyncio.run(go())
+
+
+def test_create_edges_scopes_and_batches_unset_probes_and_removes(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+
+        stored = [
+            {"fa": "x:a", "etype": "LINKS", "tb": "x:b", "sid": f"relation:{i}", "revision": 1} for i in range(1050)
+        ]
+        stored.append({"fa": "x:c", "etype": "LINKS", "tb": "x:d", "sid": None, "revision": None})
+
+        async def fake(query, params=None):
+            if "IS NOT NULL" in query:
+                return CypherResult(rows=stored)
+            return CypherResult()
+
+        execute = AsyncMock(side_effect=fake)
+        monkeypatch.setattr(store, "_exec", execute)
+        rows = [
+            ("LINKS", "x:a", "x:b", {"id": f"relation:{i}", "ns": "edges", "revision": 1, "event_time": None})
+            for i in range(1050)
+        ]
+        rows.append(("LINKS", "x:c", "x:d", {"ns": "edges", "event_time": None}))
+        try:
+            await store.create_edges("edges", "Entity", "Entity", rows)
+        finally:
+            await store.close()
+        calls = [(call.args[0], call.args[1] or {}) for call in execute.await_args_list]
+        probes = [(q, p) for q, p in calls if "IS NOT NULL" in q]
+        scoped = [(q, p) for q, p in probes if "r.sid IN $sids" in q]
+        assert [len(p["sids"]) for _, p in scoped] == [1000, 50]
+        assert all(
+            "NOT (NOT r.sid IN $sids)" in q and "NOT (NOT r.revision IN $revs)" in q and "ids" not in p
+            for q, p in scoped
+        )
+        assert all(p["ns"] == "edges" and p["revs"] == [1] for _, p in scoped)
+        unscoped = [(q, p) for q, p in probes if "r.sid IN $sids" not in q]
+        assert len(unscoped) == 1 and len(unscoped[0][1]["sources"]) == 1
+        assert unscoped[0][1]["ns"] == "edges" and "sids" not in unscoped[0][1] and "revs" not in unscoped[0][1]
+        removes = [(q, p) for q, p in calls if " REMOVE " in q]
+        assert [len(p["rows"]) for _, p in removes] == [1000, 50, 1]
+
+    asyncio.run(go())
+
+
+def test_create_edges_removes_unset_keys_only_for_edges_that_exist(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+        stored = []
+        probes, removes = [], []
+
+        async def fake(query, params=None):
+            if "IS NOT NULL" in query:
+                probes.append((query, params))
+                return CypherResult(rows=list(stored))
+            if " REMOVE " in query:
+                removes.append(params["rows"])
+            return CypherResult()
+
+        execute = AsyncMock(side_effect=fake)
+        monkeypatch.setattr(store, "_exec", execute)
+        try:
+            await store.create_edges(
+                "edges",
+                "Entity",
+                "Entity",
+                [
+                    ("LINKS", "x:a", "x:b", {"id": "rel:1", "ns": "edges", "revision": 2, "event_time": None}),
+                ],
+            )
+            query, params = probes[-1]
+            assert "NOT (NOT r.sid IN $sids)" in query and "NOT (NOT r.revision IN $revs)" in query
+            assert params["ns"] == "edges" and params["sids"] == ["rel:1"] and params["revs"] == [2]
+            assert removes == []
+
+            stored.append({"fa": "x:a", "etype": "LINKS", "tb": "x:b", "sid": "rel:1", "revision": 1})
+            await store.create_edges(
+                "edges",
+                "Entity",
+                "Entity",
+                [
+                    ("LINKS", "x:a", "x:b", {"id": "rel:1", "ns": "edges", "revision": 2, "event_time": None}),
+                    ("LINKS", "x:a", "x:b", {"id": "rel:2", "ns": "edges", "revision": 1, "event_time": None}),
+                ],
+            )
+            assert removes == []
+
+            stored.append({"fa": "x:a", "etype": "LINKS", "tb": "x:b", "sid": "rel:2", "revision": 1})
+            await store.create_edges(
+                "edges",
+                "Entity",
+                "Entity",
+                [
+                    ("LINKS", "x:a", "x:b", {"id": "rel:1", "ns": "edges", "revision": 2, "event_time": None}),
+                    ("LINKS", "x:a", "x:b", {"id": "rel:2", "ns": "edges", "revision": 1, "event_time": None}),
+                    ("LINKS", "x:a", "x:b", {"id": "rel:3", "ns": "edges", "revision": 1, "event_time": None}),
+                ],
+            )
+            assert removes == [
+                [
+                    {
+                        "f": _sk("edges", "x:a"),
+                        "t": _sk("edges", "x:b"),
+                        "id": _edge_id("edges", "x:a", "LINKS", "x:b", "rel:2", 1),
+                    }
+                ]
+            ]
+        finally:
+            await store.close()
 
     asyncio.run(go())
