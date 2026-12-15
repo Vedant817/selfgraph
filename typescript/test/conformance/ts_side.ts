@@ -2347,6 +2347,7 @@ export async function termFolding(): Promise<{
     const answerable = [];
     for (const q of TERM_FOLDING_QUESTIONS) answerable.push(await g.checkAnswerable(q));
     answerable.push(await g.checkAnswerable("x", { terms: ["Ann Lee", "2025"] }));
+    answerable.push(await g.checkAnswerable("x", { terms: ["🚀".repeat(500)] }));
     return {
       tokens: TERM_FOLDING_TEXTS.map(tokenList),
       hits,
@@ -3229,6 +3230,7 @@ const MCP_ARGUMENT_CASES: Array<[string, Record<string, unknown>]> = [
   ["retrieve", { query: "x", budget_tokens: 0 }],
   ["check_answerable", { question: "x", depth: 0 }],
   ["check_answerable", { question: "x", depth: 5 }],
+  ["check_answerable", { question: "x", terms: ["🚀".repeat(501)] }],
   ["list_entities", { limit: 1.5 }],
   ["retrieve", { query: "x", k: 9007199254740992 }],
   ["list_entities", { limit: -9007199254740992 }],

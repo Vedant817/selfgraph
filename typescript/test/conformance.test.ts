@@ -294,6 +294,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         [],
         [],
         ["2025"],
+        ["🚀".repeat(500)],
       ]);
       expect(result).toEqual(py("term_folding", "-", "-"));
     },

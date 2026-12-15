@@ -1064,7 +1064,7 @@ class SelfGraph:
             long = next((t for t in terms if len(t) > MAX_TERM_CHARS), None)
             if long is not None:
                 raise ValidationError(
-                    f"a term is too long ({len(long)} characters); keep terms under {MAX_TERM_CHARS} characters",
+                    f"a term is too long ({len(long)} characters); keep terms at most {MAX_TERM_CHARS} characters",
                     field="terms",
                 )
         require_hops("depth", depth)

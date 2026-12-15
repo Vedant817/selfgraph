@@ -161,13 +161,15 @@ def test_arguments_are_validated():
         ),
         (
             g.check_answerable("q", terms=["x" * 501]),
-            r"a term is too long \(501 characters\); keep terms under 500 characters",
+            r"a term is too long \(501 characters\); keep terms at most 500 characters",
         ),
     ):
         with pytest.raises(ValidationError, match=message):
             run(call)
     assert run(g.check_answerable("q", terms=["🚀" * 500])).missing == ["🚀" * 500]
-    with pytest.raises(ValidationError, match=r"a term is too long \(501 characters\)"):
+    with pytest.raises(
+        ValidationError, match=r"a term is too long \(501 characters\); keep terms at most 500 characters"
+    ):
         run(g.check_answerable("q", terms=["🚀" * 501]))
 
 

@@ -579,7 +579,7 @@ export class SelfGraph {
       const long = terms.find((t) => cpLen(t) > MAX_TERM_CHARS);
       if (long !== undefined) {
         throw new ValidationError(
-          `a term is too long (${cpLen(long)} characters); keep terms under ${MAX_TERM_CHARS} characters`,
+          `a term is too long (${cpLen(long)} characters); keep terms at most ${MAX_TERM_CHARS} characters`,
           { field: "terms" },
         );
       }

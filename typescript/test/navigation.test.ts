@@ -176,7 +176,7 @@ function suite(spec: StoreSpec): void {
       ],
       [
         () => g.checkAnswerable("q", { terms: ["x".repeat(501)] }),
-        "a term is too long (501 characters); keep terms under 500 characters",
+        "a term is too long (501 characters); keep terms at most 500 characters",
       ],
     ] as const) {
       await expect(call()).rejects.toThrow(ValidationError);
@@ -184,7 +184,7 @@ function suite(spec: StoreSpec): void {
     }
     expect((await g.checkAnswerable("q", { terms: ["🚀".repeat(500)] })).missing).toEqual(["🚀".repeat(500)]);
     await expect(g.checkAnswerable("q", { terms: ["🚀".repeat(501)] })).rejects.toThrow(
-      "a term is too long (501 characters); keep terms under 500 characters",
+      "a term is too long (501 characters); keep terms at most 500 characters",
     );
   });
 }
