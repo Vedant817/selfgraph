@@ -3,17 +3,28 @@ import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
 import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
-import { CLITIC, FILLER, fold, IRREGULAR, STOPWORDS } from "./retrieval.js";
+import {
+  CLITIC,
+  DASHES,
+  digitGroups,
+  FILLER,
+  figureRuns,
+  fold,
+  groupSearch,
+  IRREGULAR,
+  STOPWORDS,
+} from "./retrieval.js";
 import { stem } from "./terms.js";
 import { typeName } from "./validate.js";
 
 const WS = `[${PY_WS_CLASS}]`;
 const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
-const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const SENTENCE_END = new RegExp(`(?<![.!?])[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const ABBREV_TAIL = 64;
 const ABBREV = new RegExp(
   `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Z]\\.){2,}|(?:e\\.g|i\\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
-  "u",
+  "gu",
 );
 const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
@@ -53,6 +64,12 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
     if (typeof n !== "number" || !Number.isInteger(n) || typeof text !== "string") {
       throw new ValidationError(BAD_EVIDENCE, { field: "evidence" });
     }
+    if (texts.has(n)) {
+      throw new ValidationError(
+        `evidence has more than one record numbered ${n}; give each record its own number, as a numbered retrieve does`,
+        { field: "evidence" },
+      );
+    }
     texts.set(n, [kind === "entity", text]);
   }
   return texts;
@@ -71,7 +88,10 @@ function sentences(answer: string): string[] {
     let start = 0;
     for (const end of line.matchAll(SENTENCE_END)) {
       const stop = end.index + end[0].length;
-      if (end[0] === "." && CONTINUATION.test(end[1] ?? "") && ABBREV.test(line.slice(start, stop))) continue;
+      if (end[0] === "." && CONTINUATION.test(end[1] ?? "")) {
+        ABBREV.lastIndex = Math.max(start, stop - ABBREV_TAIL);
+        if (ABBREV.test(line.slice(0, stop))) continue;
+      }
       out.push(pyStrip(line.slice(start, stop)));
       start = stop;
     }
@@ -84,13 +104,15 @@ function sentences(answer: string): string[] {
  * The words of a sentence a citation must support: every word that is not a common word, and every number.
  *
  * @param sentence (string): the sentence, markers included.
- * @return (string[]): the distinct terms as written, in order.
+ * @return (string[]): the distinct terms as written, in order, then each digit group such as a date or a time.
  */
 function terms(sentence: string): string[] {
   const found = new Set<string>();
-  for (const word of wordRuns(normalizeText(sentence.replace(MARKERS, " ")).replace(SPLIT, " ").replace(ENDING, ""))) {
+  const text = normalizeText(sentence.replace(MARKERS, " "));
+  for (const word of figureRuns(text.replace(SPLIT, " ").replace(ENDING, ""))) {
     if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
   }
+  for (const group of digitGroups(text)) found.add(group);
   return [...found];
 }
 
@@ -124,15 +146,23 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
     const records = cited.flatMap((n) => {
       const record = texts.get(n);
       return record
-        ? [{ entity: record[0], words: new Set(wordRuns(fold(record[1]).replace(CLITIC, "")).map(stem)) }]
+        ? [
+            {
+              entity: record[0],
+              words: new Set(figureRuns(fold(record[1]).replace(CLITIC, "")).map(stem)),
+              text: fold(record[1]).replace(DASHES, "-"),
+            },
+          ]
         : [];
     });
     const keyed = terms(sentence).map((term) => ({ term, key: stem(fold(term)) }));
-    const hits = (words: Set<string>) => keyed.filter(({ key }) => words.has(key)).length;
-    const held = records.every((r) => r.entity)
-      ? records.reduce<Set<string>>((best, r) => (hits(r.words) > hits(best) ? r.words : best), new Set())
-      : new Set(records.flatMap((r) => [...r.words]));
-    const missing = keyed.filter(({ key }) => !held.has(key)).map(({ term }) => term);
+    const has = (r: (typeof records)[number], term: string, key: string) =>
+      digitGroups(term)[0] === term ? groupSearch(term).test(r.text) : r.words.has(key);
+    const hits = (r: (typeof records)[number]) => keyed.filter(({ term, key }) => has(r, term, key)).length;
+    const pool = records.every((r) => r.entity)
+      ? [records.reduce((best, r) => (hits(r) > hits(best) ? r : best))]
+      : records;
+    const missing = keyed.filter(({ term, key }) => !pool.some((r) => has(r, term, key))).map(({ term }) => term);
     if (missing.length) unsupported.push({ sentence, cited, missing });
   }
   return {

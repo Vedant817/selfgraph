@@ -60,6 +60,32 @@ def test_neighbors_by_depth_and_direction():
     assert reached(run(g.neighbors("thing:e", depth=4, direction="out"))) == []
 
 
+def test_neighbors_read_only_the_requested_direction(monkeypatch):
+    g = graph()
+    run(
+        g.insert.facts(
+            {"relations": [{"id": "relation:aa", "from_entity": "thing:a", "type": "LINKS", "to_entity": "thing:a"}]}
+        )
+    )
+    match = g.store.match_edges
+    reads = []
+
+    async def record(*args, **kwargs):
+        for key in ("from_in", "to_in"):
+            if kwargs.get(key):
+                reads.append(key)
+        return await match(*args, **kwargs)
+
+    monkeypatch.setattr(g.store, "match_edges", record)
+    for direction, anchors in (("out", ["from_in"]), ("in", ["to_in"]), ("both", ["from_in", "to_in"])):
+        reads.clear()
+        result = run(g.neighbors("thing:a", direction=direction))
+        assert sorted(reads) == anchors
+        assert [r.id for r in result.relations].count("relation:aa") == 1
+        past = run(g.neighbors("thing:a", direction=direction, as_of=instant()))
+        assert [r.id for r in past.relations] == [r.id for r in result.relations]
+
+
 def test_neighbors_follow_only_the_given_types():
     g = graph(schema={"relations": [{"type": "OWNS", "aliases": ["HOLDS"]}, {"type": "LINKS"}]})
     owned = run(g.neighbors("thing:a", depth=3, types=["owns"]))

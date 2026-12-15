@@ -460,6 +460,22 @@ def test_known_at_counts_only_the_sources_recorded_by_then():
     assert [r.source_count for r in run(g.retrieve("Ann", known_at=learned)).subgraph.relations] == [1]
 
 
+def test_relations_get_counts_the_sources_known_at_its_known_at():
+    g = graph()
+    rid = run(g.insert.facts({"relations": [works_at("acme")]}, source_id="one")).relations[0].id
+
+    def counts(**when):
+        near = run(g.neighbors("person:ann", **when)).relations
+        return run(g.relations.get(rid, **when)).source_count, next(r.source_count for r in near if r.id == rid)
+
+    with_one = instant()
+    run(g.insert.facts({"relations": [works_at("acme")]}, source_id="two"))
+    assert [counts(known_at=with_one), counts()] == [(1, 1), (2, 2)]
+    with_two = instant()
+    run(g.sources.retire("two"))
+    assert [counts(known_at=with_one), counts(known_at=with_two), counts()] == [(1, 1), (2, 2), (1, 1)]
+
+
 def test_known_at_uses_historical_entity_source_counts_for_scoring_and_results():
     g = fresh_graph("asof")
     east, west = ({"type": "Project", "name": name} for name in ("Orchid East", "Orchid West"))
@@ -620,6 +636,31 @@ def test_entity_property_edits_read_as_of_and_known_at():
     assert props(as_of=third, known_at=first) == {"title": "Engineer"}
     assert run(g.neighbors("human:ann", as_of=first)).start.properties == {"title": "Engineer"}
     assert run(g.search("Ann", as_of=second)).hits[0].entity.properties == {"title": "CTO"}
+
+
+def test_check_answerable_reads_entity_properties_as_of_and_known_at():
+    g = fresh_graph("asof")
+    run(g.insert.facts({"entities": [{"type": "Person", "name": "Ann", "properties": {"title": "Engineer"}}]}))
+    first = instant()
+    run(g.entities.update("person:ann", properties={"salary": 100}, remove_properties=["title"]))
+    second = instant()
+    run(g.maintenance.migrate_attributes("Person", "rename", from_key="salary", to_key="compensation", dry_run=False))
+
+    def judge(question: str, **at):
+        report = run(g.check_answerable(question, **at))
+        return report.verdict, report.missing
+
+    assert judge("what is Ann's title", as_of=first) == ("answerable", [])
+    assert judge("what is Ann's salary", as_of=first) == ("partial", ["salary"])
+    assert judge("what is Ann's title", known_at=first) == ("answerable", [])
+    assert judge("what is Ann's salary", known_at=first) == ("partial", ["salary"])
+    assert judge("what is Ann's title", as_of=second, known_at=first) == ("answerable", [])
+    assert judge("what is Ann's salary", as_of=second, known_at=first) == ("partial", ["salary"])
+    assert judge("what is Ann's salary", as_of=second) == ("answerable", [])
+    assert judge("what is Ann's title", as_of=second) == ("partial", ["title"])
+    assert judge("what is Ann's compensation", as_of=second) == ("partial", ["compensation"])
+    assert judge("what is Ann's compensation") == ("answerable", [])
+    assert judge("what is Ann's salary") == ("partial", ["salary"])
 
 
 def test_point_reads_take_as_of_and_known_at_like_retrieve(capsys):

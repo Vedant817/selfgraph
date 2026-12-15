@@ -84,7 +84,7 @@ def _merged_graph(prefix):
     @return (tuple[SelfGraph, InsertResult]): the graph and the merging insert.
     """
     g = fresh_graph(prefix, extractor=LineExtractor())
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     return g, run(g.insert.text("ann WORKS_AT acmecorp", source_id="hr", event_time=utc(2024)))
 
 
@@ -984,7 +984,7 @@ def _before_apply(monkeypatch, g, write):
 
 def test_prune_lists_a_merge_made_after_its_plan(monkeypatch):
     g = fresh_graph("prune-race-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     made = []
 
     async def merge():
@@ -1037,7 +1037,7 @@ def test_dedupe_reports_only_the_duplicates_it_folded(monkeypatch):
 
 def test_lint_keeps_a_merge_survivor_off_the_orphan_list():
     g = fresh_graph("lint-merge")
-    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["acmecorp"]}]}))
+    run(g.insert.facts({"entities": [{"type": "Thing", "name": "acme", "aliases": ["AcmeCorp"]}]}))
     assert run(g.insert.facts({"entities": [{"type": "Thing", "name": "acmecorp"}]})).merges
     assert "orphan_entity" not in {i.code for i in run(g.readiness()).lint}
 
@@ -1229,3 +1229,45 @@ def test_check_answerable_quotes_a_passage_only_when_it_names_a_matched_entity()
         "answerable",
         [("smith", "entity"), ("live", "passage")],
     )
+
+
+def test_check_answerable_keeps_a_number_with_a_decimal_or_group_separator_whole():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for term, missing in (
+        ("$1.2 billion", []),
+        ("3.5%", []),
+        ("1,250 employees", []),
+        ("$2.1 billion", ["$2.1 billion"]),
+        ("5.3%", ["5.3%"]),
+        ("250,1 employees", ["250,1 employees"]),
+        ("$12 billion", ["$12 billion"]),
+    ):
+        assert run(g.check_answerable("x", terms=["Acme", term])).missing == missing, term
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("x", terms=["Windows 3.1"])).verdict == "answerable"
+    assert run(named.check_answerable("x", terms=["Windows 1.3"])).missing == ["Windows 1.3"]
+
+
+def test_check_answerable_keeps_a_number_whole_in_a_question_without_terms():
+    g = fresh_graph("trust")
+    none = {"entities": [], "relations": []}
+    run(g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", source_id="ar", facts=none))
+    for question, number in (
+        ("Did Acme have 1,250 employees?", None),
+        ("Acme revenue rose 3.5%?", None),
+        ("Did Acme have 250,1 employees?", "250,1"),
+        ("Acme revenue rose 5.3%?", "5.3"),
+        ("Was Acme revenue $2.1 billion?", "2.1"),
+    ):
+        result = run(g.check_answerable(question))
+        if number is None:
+            assert result.verdict == "answerable", question
+        else:
+            assert result.verdict != "answerable" and number in result.missing, (question, result.missing)
+    named = fresh_graph("trust")
+    run(named.insert.facts({"entities": [{"type": "Product", "name": "Windows 3.1"}]}))
+    assert run(named.check_answerable("What is Windows 3.1?")).verdict == "answerable"
+    assert "1.3" in run(named.check_answerable("What is Windows 1.3?")).missing

@@ -10,14 +10,25 @@ from ._unicode import DECIMAL_CLASS, WORD_CLASS, LazyPattern
 from .errors import ValidationError
 from .ids import _word_runs, normalize_text, type_name
 from .models import CitationReport, ContextEvidence, RetrievalResult, UnsupportedSentence
-from .retrieval import _CLITIC, _FILLER, _IRREGULAR, _STOPWORDS, _fold
+from .retrieval import (
+    _CLITIC,
+    _DASHES,
+    _FILLER,
+    _IRREGULAR,
+    _STOPWORDS,
+    _digit_groups,
+    _figure_runs,
+    _fold,
+    _group_search,
+)
 from .terms import stem
 
 __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_SENTENCE_END = re.compile(rf"(?<![.!?])[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_ABBREV_TAIL = 64
 _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
     rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
@@ -65,6 +76,12 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
+        if n in texts:
+            raise ValidationError(
+                f"evidence has more than one record numbered {n}; give each record its own number, "
+                "as a numbered retrieve does",
+                field="evidence",
+            )
         texts[n] = (record.get("kind") == "entity", text)
     return texts
 
@@ -83,7 +100,7 @@ def _sentences(answer: str) -> Iterator[str]:
             if (
                 end[0] == "."
                 and (following.islower() or following.isdecimal())
-                and _ABBREV.search(line[start : end.end()])
+                and _ABBREV.search(line, max(start, end.end() - _ABBREV_TAIL), end.end())
             ):
                 continue
             yield line[start : end.end()].strip()
@@ -95,12 +112,15 @@ def _terms(sentence: str) -> list[str]:
     """The words of a sentence a citation must support: every word that is not a common word, and every number.
 
     @param sentence (str): the sentence, markers included.
-    @return (list[str]): the distinct terms as written, in order.
+    @return (list[str]): the distinct terms as written, in order, then each digit group such as a date or a time.
     """
     found: dict[str, None] = {}
-    for word in _word_runs(_ENDING.sub("", _SPLIT.sub(" ", normalize_text(_MARKERS.sub(" ", sentence))))):
+    text = normalize_text(_MARKERS.sub(" ", sentence))
+    for word in _figure_runs(_ENDING.sub("", _SPLIT.sub(" ", text))):
         if _DIGIT.search(word) or _fold(word) not in _COMMON:
             found.setdefault(word, None)
+    for group in _digit_groups(text):
+        found.setdefault(group, None)
     return list(found)
 
 
@@ -136,16 +156,24 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
         if all(n not in texts for n in cited):
             continue
         records = [
-            (texts[n][0], {stem(word) for word in _word_runs(_CLITIC.sub("", _fold(texts[n][1])))})
+            (
+                texts[n][0],
+                {stem(word) for word in _figure_runs(_CLITIC.sub("", _fold(texts[n][1])))},
+                _fold(texts[n][1]).translate(_DASHES),
+            )
             for n in cited
             if n in texts
         ]
         terms = [(term, stem(_fold(term))) for term in _terms(sentence)]
-        if all(entity for entity, _ in records):
-            held = max((words for _, words in records), key=lambda words: sum(key in words for _, key in terms))
+
+        def has(record: tuple[bool, set[str], str], term: str, key: str) -> bool:
+            return bool(_group_search(term).search(record[2])) if _digit_groups(term) == [term] else key in record[1]
+
+        if all(record[0] for record in records):
+            best = max(records, key=lambda r: sum(has(r, term, key) for term, key in terms))
+            missing = [term for term, key in terms if not has(best, term, key)]
         else:
-            held = set().union(*(words for _, words in records))
-        missing = [term for term, key in terms if key not in held]
+            missing = [term for term, key in terms if not any(has(r, term, key) for r in records)]
         if missing:
             unsupported.append(UnsupportedSentence(sentence=sentence, cited=cited, missing=missing))
     return CitationReport(
