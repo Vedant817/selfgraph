@@ -6193,6 +6193,8 @@ async def citations(graph):
                 await error_of(g.check_citations("x", await g.retrieve("Zoë"))),
                 await error_of(g.check_citations("x", {"evidence": []})),
                 await error_of(g.check_citations("x", [{"n": 2, "text": "a"}, {"n": 2, "text": "b"}])),
+                await error_of(g.check_citations("x", [{"n": 1, "text": "a"}, {"n": 1.0, "text": "b"}])),
+                (await g.check_citations("a [1].", [{"n": 1.0, "text": "a"}])).model_dump(),
             ],
             "unspaced": [check_citations(a, unspaced) for a in unspaced_answers],
         }

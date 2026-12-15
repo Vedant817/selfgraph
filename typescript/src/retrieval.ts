@@ -2529,7 +2529,11 @@ export async function retrieve(
   validateContextFormat(format);
   return flagsPartial(() =>
     graph.read(async (store, ns) =>
-      run(graph, store, ns, query, { ...opts, asOf: await readAtCommit(store, ns, asOf, options), format }),
+      run(graph, store, ns, query, {
+        ...opts,
+        asOf: await readAtCommit(store, ns, asOf, options, graph.heldSchedule()),
+        format,
+      }),
     ),
   );
 }
@@ -2855,7 +2859,7 @@ export async function search(graph: GraphAccess, query: string, options: SearchO
   );
   const wanted = kinds ?? KINDS;
   return graph.read(async (store, ns) => {
-    const asOf = await ops.readAt(store, ns, given);
+    const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
     let hits: SearchHit[] = [];
     let tier = "bm25";
     if (wanted.includes("entity")) {
@@ -3163,7 +3167,7 @@ export async function listNeighbors(
   );
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
-      const asOf = await readAtCommit(store, ns, given, options);
+      const asOf = await readAtCommit(store, ns, given, options, graph.heldSchedule());
       const start = await endpoint(store, ns, eid);
       const { entities, dist, walked, truncated } = await walk(
         store,
@@ -3228,7 +3232,7 @@ export async function codeImpact(
   const walkOptions = await impactWalk(graph, options);
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
-      const asOf = await readAtCommit(store, ns, walkOptions.given, options);
+      const asOf = await readAtCommit(store, ns, walkOptions.given, options, graph.heldSchedule());
       const start = await endpoint(store, ns, eid);
       const { entities, dist, via, truncated } = await impactFrom(store, ns, [start], walkOptions, asOf);
       const [first, ...rest] = entities;
@@ -3259,7 +3263,7 @@ export async function codeChangeImpact(
   const walkOptions = await impactWalk(graph, options);
   return flagsPartial(() =>
     graph.read(async (store, ns) => {
-      const asOf = await readAtCommit(store, ns, walkOptions.given, options);
+      const asOf = await readAtCommit(store, ns, walkOptions.given, options, graph.heldSchedule());
       const adjacency = (nodes: string[]) => neighbors(store, ns, nodes, asOf);
       const { changed, deleted, notices } = await locate(store, ns, parsed, asOf, adjacency);
       const { entities, dist, via, truncated } = await impactFrom(store, ns, changed, walkOptions, asOf);
@@ -3466,7 +3470,7 @@ export async function findPath(
   const given = ops.parseAsOf(options.as_of, options.known_at);
   return flagsPartial<PathResult>(() =>
     graph.read(async (store, ns) => {
-      const asOf = await ops.readAt(store, ns, given);
+      const asOf = await ops.readAtHeld(store, ns, given, graph.heldSchedule());
       const start = await endpoint(store, ns, source);
       const end = await endpoint(store, ns, target);
       const path = await shortest(store, ns, start.id, end.id, maxDepth, direction, types, asOf);

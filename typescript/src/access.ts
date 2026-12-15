@@ -17,6 +17,7 @@ import type { InsertWarning } from "./models.js";
 import {
   bumpWriteGeneration,
   type RelationCap,
+  type ScheduleHeld,
   type SchemaCheck,
   stampOutcomes,
   storedSchema,
@@ -153,6 +154,7 @@ export class GraphAccess {
   schemaUnsaved: boolean;
   readonly seedIndex = new Map<string, readonly [string | null, SeedDoc[] | null]>();
   readonly answerIndex = new Map<string, readonly [string | null, AnswerIndex]>();
+  readonly schedule: ScheduleHeld = new Map();
 
   /**
    * One namespace of a store, initialized on first use, with reads and retried transactional writes.
@@ -311,6 +313,15 @@ export class GraphAccess {
   }
 
   /**
+   * The kept schedules a default read reuses while the write token holds, or null for a store that writes no token.
+   *
+   * @return (ScheduleHeld | null): the graph's kept schedules by namespace, or null.
+   */
+  heldSchedule(): ScheduleHeld | null {
+    return this.store.seedCandidates ? null : this.schedule;
+  }
+
+  /**
    * Run a read against the initialized store, scoped to the namespace.
    *
    * @param op (GraphOp<T>): the read.
@@ -429,6 +440,7 @@ export class GraphAccess {
       } finally {
         this.seedIndex.clear();
         this.answerIndex.clear();
+        this.schedule.clear();
       }
     }
   }

@@ -1183,7 +1183,6 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
 
   /**
    * Count the edges between two node labels in each namespace with one grouped count.
-   * The edge rows carry their end labels, so the count needs no join to the end nodes.
    *
    * @param fromLabel (string): the source node label.
    * @param toLabel (string): the destination node label.
@@ -1195,10 +1194,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     toLabel: string,
     options: CountEdgesOptions = {},
   ): Promise<Map<string, number>> {
-    const where = ["r.fl = $from_label", "r.tl = $to_label", ...(options.current_only ? ["r.is_current = true"] : [])];
+    const where = [same("r", "fl", "from_label"), same("r", "tl", "to_label")];
+    const params: Props = { from_label: fromLabel, to_label: toLabel };
+    if (options.current_only) {
+      where.push(same("r", "is_current", "current"));
+      params.current = true;
+    }
     const res = await this._run(
-      `MATCH ()-[r:${EDGE}]->() WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
-      { from_label: fromLabel, to_label: toLabel },
+      `MATCH (:${fromLabel})-[r:${EDGE}]->(:${toLabel}) WHERE ${where.join(" AND ")} RETURN r.ns AS ns, count(*) AS c`,
+      params,
     );
     return perNamespace(res.rows);
   }
@@ -1212,7 +1216,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   /** Count edges in a namespace by endpoint labels and current status. */
   async countEdgeVersionsInNs(ns: string): Promise<[string, string, boolean, number][]> {
     const res = await this._run(
-      `MATCH ()-[r:${EDGE}]->() WHERE r.ns = $ns RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
+      `MATCH (a)-[r:${EDGE}]->() WHERE a.ns = $ns AND ${same("r", "ns", "ns")} RETURN r.fl AS fl, r.tl AS tl, r.is_current AS active, count(*) AS n`,
       { ns },
     );
     return res.rows.map((row) => [String(row.fl), String(row.tl), row.active === true, Number(row.n)]);

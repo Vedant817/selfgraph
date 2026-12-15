@@ -3482,7 +3482,7 @@ export class Contradictions {
       }
       if ((group.has(rid) && !recheck) || group.size + (group.has(rid) ? 0 : 1) <= limit) continue;
       const [canonical, side, endpoint] = slot;
-      const others = [...group.keys()].join(", ");
+      const others = [...group.keys()].filter((other) => other !== rid).join(", ");
       if (this.mode === "strict") {
         throw new ValidationError(
           `relation ${rid} would exceed max_count ${limit} for ${canonical} at ${side} entity ${endpoint} ` +
@@ -5523,11 +5523,71 @@ export async function scheduledVersions(
   return found;
 }
 
+export type ScheduleHeld = Map<string, readonly [string, Map<string, (Relation | Preference)[]> | null]>;
+
+/**
+ * Read the schedule's versions as scheduledVersions does, kept in held until the write token or the day changes.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param at (Date): the time.
+ * @param held (ScheduleHeld | null): the graph's kept schedules by namespace, or null to read without keeping.
+ * @return (Promise<Map<string, (Relation | Preference)[]> | null>): the versions by id, or null once every scheduled month has passed.
+ */
+async function scheduledHeld(
+  runner: Runner,
+  ns: string,
+  at: Date,
+  held: ScheduleHeld | null,
+): Promise<Map<string, (Relation | Preference)[]> | null> {
+  const token = held === null ? null : await writeGeneration(runner, ns);
+  if (held === null || token === null) return scheduledVersions(runner, ns, at);
+  const key = `${token}@${scheduleDay(at)}`;
+  const kept = held.get(ns);
+  if (kept !== undefined && kept[0] === key) return kept[1];
+  const found = await scheduledVersions(runner, ns, at);
+  held.set(ns, [key, found]);
+  return found;
+}
+
 /**
  * The time a read goes by: asOf when given, now with the scheduled versions while one is ahead, else null.
  *
  * A default read while a recorded day is ahead reads the current versions and swaps in, for each recorded relation and
  * preference, its version valid now (see withScheduled), so it answers as asOf now does.
+ * The versions it returns are copies, so a caller editing a returned record cannot change the kept schedule.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param asOf (AsOf | null): the time the caller asked for, or null for the current graph.
+ * @param held (ScheduleHeld | null): the graph's kept schedules by namespace, reused while the write token holds, or null.
+ * @return (Promise<AsOf | null>): the time to read at, or null to read the current versions.
+ */
+export async function readAtHeld(
+  runner: Runner,
+  ns: string,
+  asOf: AsOf | null,
+  held: ScheduleHeld | null,
+): Promise<AsOf | null> {
+  if (asOf !== null) return asOf;
+  const at = now();
+  const found = await scheduledHeld(runner, ns, at, held);
+  if (found === null) return null;
+  const valid = { valid: at, known: null };
+  return {
+    valid: at,
+    known: null,
+    scheduled: new Map(
+      [...found].map(([id, group]) => {
+        const v = versionAsOf(group, valid);
+        return [id, v === null ? null : structuredClone(v)];
+      }),
+    ),
+  };
+}
+
+/**
+ * The time a read goes by, as readAtHeld gives it with no kept schedule.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -5535,16 +5595,7 @@ export async function scheduledVersions(
  * @return (Promise<AsOf | null>): the time to read at, or null to read the current versions.
  */
 export async function readAt(runner: Runner, ns: string, asOf: AsOf | null = null): Promise<AsOf | null> {
-  if (asOf !== null) return asOf;
-  const at = now();
-  const found = await scheduledVersions(runner, ns, at);
-  if (found === null) return null;
-  const valid = { valid: at, known: null };
-  return {
-    valid: at,
-    known: null,
-    scheduled: new Map([...found].map(([id, group]) => [id, versionAsOf(group, valid)])),
-  };
+  return readAtHeld(runner, ns, asOf, null);
 }
 
 /**

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TypedDict
@@ -29,7 +30,8 @@ __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)|[。！？]+[”’」』）]*(?:\s*{_MARKER})*")
+_SENTENCE_END = re.compile(rf"(?<![.!?])[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)|[。！？]+[”’」』）]*(?:\s*{_MARKER})*")
+_ABBREV_TAIL = 64
 _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
     rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
@@ -75,6 +77,8 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
         if isinstance(record, ContextEvidence):
             record = record.model_dump()
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
+        if isinstance(n, float) and math.isfinite(n) and n.is_integer():
+            n = int(n)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
         if n in texts:
@@ -101,7 +105,7 @@ def _sentences(answer: str) -> Iterator[str]:
             if (
                 end[0] == "."
                 and (following.islower() or following.isdecimal())
-                and _ABBREV.search(line[start : end.end()])
+                and _ABBREV.search(line, max(start, end.end() - _ABBREV_TAIL), end.end())
             ):
                 continue
             yield line[start : end.end()].strip()

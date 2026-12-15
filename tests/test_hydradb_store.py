@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from contextlib import suppress
 
 import pytest
 from helpers import ANN_ACME_GLOBEX, HYDRADB, WORKS_AT_SPEC, fresh_graph, make_store, run, unique_ns, works_at
@@ -651,3 +652,57 @@ def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
     assert run(other.drop_namespace()) == preview.model_copy(update={"dry_run": False, "namespace": other.namespace})
     assert sum("RELATES" in q for q, _ in statements) == 3
     assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)
+
+
+def test_drop_namespace_survives_a_thousand_parallel_edge_versions():
+    ns, other = unique_ns("drop1005"), unique_ns("drop1005_other")
+    g = SelfGraph(make_store(), namespace=ns)
+    rest = SelfGraph(make_store(), namespace=other)
+    entities = [{"name": "A", "type": "T", "id": "t:a"}, {"name": "B", "type": "T", "id": "t:b"}]
+
+    async def go():
+        try:
+            await g.initialize()
+            await rest.initialize()
+            await g.insert.facts({"entities": entities})
+            await rest.insert.facts(
+                {
+                    "entities": entities,
+                    "relations": [{"id": "relation:o", "from_entity": "t:a", "type": "KNOWS", "to_entity": "t:b"}],
+                }
+            )
+            await g.store.create_edges(
+                ns,
+                "Entity",
+                "Entity",
+                [
+                    (
+                        "KNOWS",
+                        "t:a",
+                        "t:b",
+                        {"id": "relation:p", "ns": ns, "revision": rev, "is_current": rev == 1005},
+                    )
+                    for rev in range(1, 1006)
+                ],
+            )
+            listed = {info.namespace: info for info in await g.namespaces()}
+            assert (listed[ns].entities, listed[ns].relations) == (2, 1)
+            assert (await g.store.count_edges_by_ns("Entity", "Entity"))[ns] == 1005
+            assert (await g.store.count_edges_by_ns("Entity", "Entity", current_only=True))[ns] == 1
+            preview = await g.drop_namespace(dry_run=True, confirm=ns)
+            assert (preview.entities, preview.relations, preview.relation_history) == (2, 1, 1004)
+            dropped = await g.drop_namespace()
+            assert (dropped.relations, dropped.relation_history) == (1, 1004)
+            empty = await g.drop_namespace(dry_run=True, confirm=ns)
+            assert (empty.nodes, empty.entities, empty.relations, empty.relation_history) == (0, 0, 0, 0)
+            kept = await rest.drop_namespace(dry_run=True, confirm=other)
+            return dropped.nodes, (kept.entities, kept.relations, kept.relation_history)
+        finally:
+            for graph in (g, rest):
+                with suppress(Exception):
+                    await graph.drop_namespace()
+                await graph.close()
+
+    nodes, kept = run(go())
+    assert nodes > 0
+    assert kept == (2, 1, 0)

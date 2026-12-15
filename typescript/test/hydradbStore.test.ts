@@ -637,9 +637,117 @@ await other.close();`;
       await store.close();
     }
   });
+  it.runIf(spec.name === "hydradb")("drops a namespace holding a thousand parallel edge versions", async () => {
+    const store = spec.make() as HydraDBStore;
+    const g = new SelfGraph(store, { namespace: uniqueNs("drop1005") });
+    const rest = new SelfGraph(store, { namespace: uniqueNs("drop1005_other") });
+    const entities = [
+      { name: "A", type: "T", id: "t:a" },
+      { name: "B", type: "T", id: "t:b" },
+    ];
+    try {
+      await g.insert.facts({ entities });
+      await rest.insert.facts({
+        entities,
+        relations: [{ id: "relation:o", from_entity: "t:a", type: "KNOWS", to_entity: "t:b" }],
+      });
+      await store.createEdges(
+        g.namespace,
+        "Entity",
+        "Entity",
+        Array.from({ length: 1005 }, (_, i): [string, string, string, Props] => [
+          "KNOWS",
+          "t:a",
+          "t:b",
+          { id: "relation:p", ns: g.namespace, revision: i + 1, is_current: i + 1 === 1005 },
+        ]),
+      );
+      const listed = new Map((await g.namespaces()).map((info) => [info.namespace, info]));
+      expect(listed.get(g.namespace)).toMatchObject({ entities: 2, relations: 1 });
+      expect((await store.countEdgesByNs("Entity", "Entity")).get(g.namespace)).toBe(1005);
+      expect((await store.countEdgesByNs("Entity", "Entity", { current_only: true })).get(g.namespace)).toBe(1);
+      const preview = await g.dropNamespace({ dry_run: true, confirm: g.namespace });
+      expect(preview).toMatchObject({ entities: 2, relations: 1, relation_history: 1004 });
+      expect(await g.dropNamespace()).toMatchObject({ relations: 1, relation_history: 1004 });
+      expect(await g.dropNamespace({ dry_run: true, confirm: g.namespace })).toMatchObject({
+        nodes: 0,
+        entities: 0,
+        relations: 0,
+        relation_history: 0,
+      });
+      expect(await rest.dropNamespace({ dry_run: true, confirm: rest.namespace })).toMatchObject({
+        entities: 2,
+        relations: 1,
+        relation_history: 0,
+      });
+    } finally {
+      for (const graph of [g, rest]) {
+        await graph.dropNamespace().catch(() => undefined);
+      }
+      await store.close();
+    }
+  });
 }
 
 await forEachStore("HydraDB write queue", suite);
+
+describe("namespace edge counts", () => {
+  it("use filter predicates and labelled endpoints, never edge property equality", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const results = [
+      {
+        rows: [
+          { ns: "work", c: 5 },
+          { ns: null, c: 9 },
+        ],
+      },
+      { rows: [{ ns: "work", c: 2 }] },
+      {
+        rows: [
+          { fl: "Entity", tl: "Entity", active: true, n: 1 },
+          { fl: "Entity", tl: "Entity", active: null, n: 4 },
+        ],
+      },
+    ];
+    const calls: { query: string; params?: Record<string, unknown> }[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+    };
+    let next = 0;
+    driver.exec = async (query, params) => {
+      calls.push({ query, params });
+      return results[next++]!;
+    };
+    try {
+      const every = await store.countEdgesByNs("Entity", "Entity");
+      const current = await store.countEdgesByNs("Entity", "Entity", { current_only: true });
+      const versions = await store.countEdgeVersionsInNs("work");
+      expect(every.get("work")).toBe(5);
+      expect(every.size).toBe(1);
+      expect(current.get("work")).toBe(2);
+      expect(versions).toEqual([
+        ["Entity", "Entity", true, 1],
+        ["Entity", "Entity", false, 4],
+      ]);
+    } finally {
+      await store.close();
+    }
+    const relPropEquality = /\br\.`?[A-Za-z_][A-Za-z0-9_]*`?\s*=/;
+    for (const { query } of calls) expect(query).not.toMatch(relPropEquality);
+    const [every, current, versions] = calls.map((call) => call.query);
+    expect(every).toContain("MATCH (:Entity)-[r:RELATES]->(:Entity)");
+    expect(every).toContain("NOT r.`fl` <> $from_label");
+    expect(every).toContain("NOT r.`tl` <> $to_label");
+    expect(every).not.toContain("is_current");
+    expect(calls[0]!.params).toEqual({ from_label: "Entity", to_label: "Entity" });
+    expect(current).toContain("NOT r.`is_current` <> $current");
+    expect(calls[1]!.params?.current).toBe(true);
+    expect(versions).toContain("MATCH (a)-[r:RELATES]->()");
+    expect(versions).toContain("a.ns = $ns");
+    expect(versions).toContain("NOT r.`ns` <> $ns");
+    expect(calls[2]!.params).toEqual({ ns: "work" });
+  });
+});
 
 it("filters version reads after selecting sources", async () => {
   const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
