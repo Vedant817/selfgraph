@@ -713,6 +713,78 @@ await other.close();`;
       await store.close();
     }
   });
+  it.runIf(spec.name === "hydradb")("keeps property IN lists exact past the index alternative limit", async () => {
+    const store = spec.make() as HydraDBStore;
+    const ns1 = uniqueNs("propin_match");
+    const ns2 = uniqueNs("propin_delete");
+    const ns3 = uniqueNs("propin_anyof");
+    const runner = store as unknown as {
+      _run: (query: string, params?: Props) => Promise<{ rows: Record<string, unknown>[] }>;
+    };
+    const keyCount = async (ns: string) =>
+      Number((await runner._run("MATCH (k:_SgEntityKey) WHERE k.ns = $ns RETURN count(*) AS c", { ns })).rows[0]!.c);
+    try {
+      await store.initialize();
+      const keys = Array.from({ length: 256 }, (_, i) => `plain:item${i}`);
+      const last = keys.reduce((a, b) => (surrogateKey(ns1, a) > surrogateKey(ns1, b) ? a : b));
+      const entityProps = (ns: string, id: string, name: string, extra: Props = {}): Props => ({
+        id,
+        ns,
+        name,
+        type: "T",
+        aliases: [],
+        external_ids_json: "{}",
+        properties_json: "{}",
+        source_count: 0,
+        created_at: "2026-01-01T00:00:00+00:00",
+        updated_at: "2026-01-01T00:00:00+00:00",
+        ...extra,
+      });
+      const hit = `thing:${last.slice(6)}`;
+      await store.upsertNode(ns1, "Entity", hit, entityProps(ns1, hit, hit.slice(6)));
+      const solo = await store.entitiesMatching(ns1, [last]);
+      const grouped = await store.entitiesMatching(ns1, keys);
+      expect(solo.map((d) => d.id)).toEqual([hit]);
+      expect(grouped.map((d) => d.id)).toEqual([hit]);
+
+      const ids = Array.from({ length: 1300 }, (_, i) => `thing:e${i}`);
+      const row = (id: string): [string, Props] => [id, entityProps(ns2, id, id.slice(6))];
+      await store.upsertNodes(ns2, "Entity", ids.slice(0, 650).map(row));
+      await store.upsertNodes(ns2, "Entity", ids.slice(650).map(row));
+      expect(await keyCount(ns2)).toBe(2600);
+      await store.deleteNodes(ns2, "Entity", ids.slice(0, 1024));
+      expect(await keyCount(ns2)).toBe(552);
+      await store.deleteNodes(ns2, "Entity", ids.slice(1024));
+      expect(await keyCount(ns2)).toBe(0);
+
+      await store.upsertNodes(ns3, "Entity", [
+        ["thing:t0", entityProps(ns3, "thing:t0", "t0", { type: "T0", rank: 0 })],
+        ["thing:t519", entityProps(ns3, "thing:t519", "t519", { type: "T519", rank: 179 })],
+        ["thing:other", entityProps(ns3, "thing:other", "other", { type: "Other", rank: 999 })],
+        ["thing:norank", entityProps(ns3, "thing:norank", "norank", { type: "Other" })],
+      ]);
+      const idsOf = (rows: Props[]) => rows.map((d) => String(d.id)).sort();
+      expect(
+        idsOf(await store.matchNodes(ns3, "Entity", { any_of: { type: [...Array<string>(512).fill("T0"), "T519"] } })),
+      ).toEqual(["thing:t0", "thing:t519"]);
+      expect(
+        idsOf(
+          await store.matchNodes(ns3, "Entity", {
+            any_of: { type: Array.from({ length: 520 }, (_, i) => `T${i}`) },
+          }),
+        ),
+      ).toEqual(["thing:t0", "thing:t519"]);
+      expect(
+        idsOf(await store.matchNodes(ns3, "Entity", { any_of: { rank: Array.from({ length: 180 }, (_, i) => i) } })),
+      ).toEqual(["thing:t0", "thing:t519"]);
+    } finally {
+      for (const ns of [ns1, ns2, ns3]) {
+        await store.deleteNodesBy(ns, "Entity", {}).catch(() => 0);
+        await store.deleteNodesBy(ns, "_SgEntityKey", {}).catch(() => 0);
+      }
+      await store.close();
+    }
+  });
   it.runIf(spec.name === "hydradb")("drops a namespace holding a thousand parallel edge versions", async () => {
     const store = spec.make() as HydraDBStore;
     const g = new SelfGraph(store, { namespace: uniqueNs("drop1005") });
@@ -822,6 +894,55 @@ describe("namespace edge counts", () => {
     expect(versions).toContain("a.ns = $ns");
     expect(versions).toContain("NOT r.`ns` <> $ns");
     expect(calls[2]!.params).toEqual({ ns: "work" });
+  });
+});
+describe("property IN lists", () => {
+  it("dedupe and batch inside the index alternative limit", async () => {
+    const store = new HydraDBStore("bolt://127.0.0.1:1", { auth: ["neo4j", "unused"] });
+    const calls: { query: string; params?: Record<string, unknown> }[] = [];
+    const driver = store as unknown as {
+      exec: (query: string, params?: Record<string, unknown>) => Promise<{ rows: unknown[] }>;
+    };
+    driver.exec = async (query, params) => {
+      calls.push({ query, params });
+      return { rows: [] };
+    };
+    try {
+      await store.entitiesMatching(
+        "ns",
+        Array.from({ length: 256 }, (_, i) => `plain:item${i}`),
+      );
+      await store.deleteNodes("ns", "Entity", [...Array.from({ length: 1024 }, (_, i) => `e:${i}`), "e:0", "e:1"]);
+      await store.deleteNodes("ns", "Entity", ["e:0", "e:1", "e:2", "e:3", "e:4"]);
+      await store.matchNodes("ns", "Entity", { any_of: { type: [...Array<string>(512).fill("T0"), "T1"] } });
+      await store.matchNodes("ns", "Entity", { any_of: { type: Array.from({ length: 513 }, (_, i) => `T${i}`) } });
+      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 170 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { rank: Array.from({ length: 171 }, (_, i) => i) } });
+      await store.matchNodes("ns", "Entity", { any_of: { flag: [1, true, 1, true] } });
+    } finally {
+      await store.close();
+    }
+    const keyLookups = calls.filter((c) => c.query.includes("k.key IN $keys")).map((c) => c.params?.keys as unknown[]);
+    expect(keyLookups.map((batch) => batch.length)).toEqual([170, 86]);
+    const keyDeletes = calls
+      .filter((c) => c.query.includes("k.eid IN $iids") && c.query.includes("DETACH DELETE"))
+      .map((c) => c.params?.iids as unknown[]);
+    expect(keyDeletes.map((batch) => batch.length)).toEqual([170, 170, 170, 170, 170, 170, 4]);
+    const probes = calls.filter((c) => c.query.includes("RETURN k.id AS id LIMIT"));
+    expect(probes).toHaveLength(1);
+    expect((probes[0]!.params!.iids as unknown[]).length).toBe(5);
+    expect(calls.some((c) => c.query.includes("UNWIND $rows"))).toBe(true);
+    const matches = calls.filter((c) => c.query.includes("RETURN n.doc"));
+    const [dup, over, rank, rankOver, flag] = matches.map((c) => ({ q: c.query, p: c.params! }));
+    expect(dup.q).toContain("n.`type` IN $in0");
+    expect(dup.q).not.toContain("NOT (NOT");
+    expect(dup.p.in0).toEqual(["T0", "T1"]);
+    expect(over.q).toContain("NOT (NOT n.`type` IN $in0)");
+    expect((over.p.in0 as unknown[]).length).toBe(513);
+    expect(rank.q).toContain("n.`rank` IN $in0");
+    expect(rank.q).not.toContain("NOT (NOT");
+    expect(rankOver.q).toContain("NOT (NOT n.`rank` IN $in0)");
+    expect(flag.p.in0).toEqual([1, true]);
   });
 });
 

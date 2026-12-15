@@ -50,6 +50,8 @@ import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
 const EDGE = "RELATES";
 const KEY = "_SgEntityKey";
 const SEEK_BATCH = 256;
+const PROP_IN_KEYS = 512;
+const PROP_IN_BATCH = 170;
 const PARALLEL = 32;
 const queuing = new AsyncLocalStorage<object>();
 const HANDSHAKE_RETRIES = 50;
@@ -234,6 +236,38 @@ const edgeSeek = (
   if (fromLabel !== "Entity") return ["fl", fromLabel];
   return undefined;
 };
+/**
+ * The distinct values of a property list, in order.
+ *
+ * @param values (Iterable<unknown>): the values to deduplicate.
+ * @return (unknown[]): the first occurrence of each value, in order.
+ */
+function uniqueValues(values: Iterable<unknown>): unknown[] {
+  const seen = new Set<unknown>();
+  const out: unknown[] = [];
+  for (const value of values) {
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+/**
+ * The encoded index keys an IN list costs: 1 for strings and booleans, 3 per number, 4 for zero.
+ *
+ * @param values (readonly unknown[]): the IN list values.
+ * @return (number): the encoded key count.
+ */
+function propInCost(values: readonly unknown[]): number {
+  let total = 0;
+  for (const value of values) {
+    if (typeof value === "string" || typeof value === "boolean") total += 1;
+    else if (value === 0 || value === 0n) total += 4;
+    else total += 3;
+  }
+  return total;
+}
 
 const BY_SID = `MATCH ()-[r:${EDGE} {sid: $sid}]->() WHERE ${same("r", "ns", "ns")}`;
 const DELETE_BY_ID = "UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n";
@@ -1091,7 +1125,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     const wanted = new Map([...keys].map((k) => [String(surrogateKey(ns, k)), k]));
     const hits: [bigint, string, string][] = [];
     const iids = new Map<string, unknown>();
-    for (const batch of batches([...wanted.keys()].map(BigInt).sort(compareKeys), SEEK_BATCH)) {
+    for (const batch of batches([...wanted.keys()].map(BigInt).sort(compareKeys), PROP_IN_BATCH)) {
       const res = await this._run(
         `MATCH (k:${KEY}) WHERE k.key IN $keys RETURN k.id AS id, k.key AS key, k.eid AS eid`,
         {
@@ -1129,12 +1163,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
    *
    * @param label (string): the label of the deleted nodes; only entities have key rows.
    * @param iids (readonly bigint[]): the deleted nodes' surrogate ids.
+   * @param ns (string): the namespace the delete is scoped to, when the caller knows it.
    * @return (void): nothing.
    */
-  private async dropKeys(label: string, iids: readonly bigint[]): Promise<void> {
+  private async dropKeys(label: string, iids: readonly bigint[], ns?: string): Promise<void> {
     if (label !== L_ENTITY) return;
-    for (const batch of batches(iids, SEEK_BATCH)) {
-      await this._run(`MATCH (k:${KEY}) WHERE k.eid IN $iids DETACH DELETE k`, { iids: batch });
+    const where = ns === undefined ? "k.eid IN $iids" : `k.eid IN $iids AND ${same("k", "ns", "ns")}`;
+    const params: Props = ns === undefined ? {} : { ns };
+    for (const batch of batches([...new Set(iids)], PROP_IN_BATCH)) {
+      await this._run(`MATCH (k:${KEY}) WHERE ${where} DETACH DELETE k`, { ...params, iids: batch });
     }
   }
 
@@ -1168,7 +1205,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     if (ids != null) {
       pattern = "n";
       where = ["n.id IN $iids", same("n", "label", "label"), same("n", "ns", "ns")];
-      params.iids = ids.map((i) => surrogateKey(ns, i as string));
+      params.iids = [...new Set(ids.map((i) => surrogateKey(ns, i as string)))];
       sortedEntries(equals).forEach(([key, value], i) => {
         where.push(same("n", key, `eq${i}`));
         params[`eq${i}`] = value;
@@ -1179,8 +1216,10 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
     }
     anyOfEntries.forEach(([key, values], i) => {
       if (key === "id") return;
-      where.push(`n.\`${requireIdentifier(key)}\` IN $in${i}`);
-      params[`in${i}`] = [...(values as unknown[])];
+      const unique = uniqueValues(values as Iterable<unknown>);
+      const pred = `n.\`${requireIdentifier(key)}\` IN $in${i}`;
+      where.push(propInCost(unique) > PROP_IN_KEYS ? `NOT (NOT ${pred})` : pred);
+      params[`in${i}`] = unique;
     });
     whereAfter("n.sid", id_gt, where, params);
     const res = await this._run(
@@ -1250,24 +1289,27 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   }
 
   async deleteNodes(ns: string, label: string, ids: readonly string[]): Promise<void> {
-    for (const batch of batches(ids, DELETE_BATCH)) {
+    for (const batch of batches([...new Set(ids)], DELETE_BATCH)) {
       const iids = batch.map((id) => surrogateKey(ns, id));
       let keys: bigint[] = [];
+      let needDrop = false;
       if (label === L_ENTITY) {
-        const found = await this._run(
-          `MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} RETURN k.id AS id LIMIT $limit`,
-          { iids, ns, limit: DELETE_BATCH },
-        );
-        keys = found.rows.map((row) => BigInt(row.id as bigint));
+        if (iids.length <= PROP_IN_BATCH) {
+          const found = await this._run(
+            `MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} RETURN k.id AS id LIMIT $limit`,
+            { iids, ns, limit: DELETE_BATCH },
+          );
+          keys = found.rows.map((row) => BigInt(row.id as bigint));
+          needDrop = keys.length === DELETE_BATCH;
+        } else {
+          needDrop = true;
+        }
       }
       for (const doomed of batches([...iids, ...keys], DELETE_BATCH)) {
         await this._run(DELETE_BY_ID, { rows: doomed.map((id) => ({ id })) });
       }
-      if (keys.length === DELETE_BATCH) {
-        await this._run(`MATCH (k:${KEY}) WHERE k.eid IN $iids AND ${same("k", "ns", "ns")} DETACH DELETE k`, {
-          iids,
-          ns,
-        });
+      if (needDrop) {
+        await this.dropKeys(label, iids, ns);
       }
     }
   }

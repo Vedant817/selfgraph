@@ -6,6 +6,7 @@ import pytest
 from helpers import ANN_ACME_GLOBEX, HYDRADB, WORKS_AT_SPEC, fresh_graph, make_store, run, unique_ns, works_at
 
 from selfgraph import SelfGraph, StoreError, TransientError, _serde
+from selfgraph.stores.hydradb import _sk
 
 pytestmark = pytest.mark.skipif(not HYDRADB, reason="the write queue is HydraDB's")
 
@@ -745,6 +746,80 @@ def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
     assert run(other.drop_namespace()) == preview.model_copy(update={"dry_run": False, "namespace": other.namespace})
     assert sum("RELATES" in q for q, _ in statements) == 3
     assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)
+
+
+def test_property_in_lists_stay_exact_past_the_index_alternative_limit():
+    store = make_store()
+    ns1, ns2, ns3 = unique_ns("propin_match"), unique_ns("propin_delete"), unique_ns("propin_anyof")
+
+    def entity_props(ns, eid, name, **extra):
+        return {
+            "id": eid,
+            "ns": ns,
+            "name": name,
+            "type": "T",
+            "aliases": [],
+            "external_ids_json": "{}",
+            "properties_json": "{}",
+            "source_count": 0,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            **extra,
+        }
+
+    async def count_keys(ns: str) -> int:
+        res = await store._run("MATCH (k:_SgEntityKey) WHERE k.ns = $ns RETURN count(*) AS c", {"ns": ns})
+        return res.rows[0]["c"]
+
+    async def go():
+        try:
+            await store.initialize()
+            keys = [f"plain:item{i}" for i in range(256)]
+            last = max(keys, key=lambda k: _sk(ns1, k))
+            hit = f"thing:{last[6:]}"
+            await store.upsert_node(ns1, "Entity", hit, entity_props(ns1, hit, hit[6:]))
+            solo = await store.entities_matching(ns1, [last])
+            grouped = await store.entities_matching(ns1, keys)
+            assert [d["id"] for d in grouped] == [d["id"] for d in solo] == [hit]
+
+            ids = [f"thing:e{i}" for i in range(1300)]
+            await store.upsert_nodes(ns2, "Entity", [(i, entity_props(ns2, i, i[6:])) for i in ids[:650]])
+            await store.upsert_nodes(ns2, "Entity", [(i, entity_props(ns2, i, i[6:])) for i in ids[650:]])
+            assert await count_keys(ns2) == 2600
+            await store.delete_nodes(ns2, "Entity", ids[:1024])
+            assert await count_keys(ns2) == 552
+            await store.delete_nodes(ns2, "Entity", ids[1024:])
+            assert await count_keys(ns2) == 0
+
+            await store.upsert_nodes(
+                ns3,
+                "Entity",
+                [
+                    ("thing:t0", entity_props(ns3, "thing:t0", "t0", type="T0", rank=0)),
+                    ("thing:t519", entity_props(ns3, "thing:t519", "t519", type="T519", rank=179)),
+                    ("thing:other", entity_props(ns3, "thing:other", "other", type="Other", rank=999)),
+                    ("thing:norank", entity_props(ns3, "thing:norank", "norank", type="Other")),
+                ],
+            )
+
+            def ids_of(rows):
+                return sorted(d["id"] for d in rows)
+
+            dup = await store.match_nodes(ns3, "Entity", any_of={"type": ["T0"] * 512 + ["T519"]})
+            assert ids_of(dup) == ["thing:t0", "thing:t519"]
+            over = await store.match_nodes(ns3, "Entity", any_of={"type": [f"T{i}" for i in range(520)]})
+            assert ids_of(over) == ["thing:t0", "thing:t519"]
+            ranked = await store.match_nodes(ns3, "Entity", any_of={"rank": list(range(180))})
+            assert ids_of(ranked) == ["thing:t0", "thing:t519"]
+        finally:
+            for ns in (ns1, ns2, ns3):
+                with suppress(Exception):
+                    await store.delete_nodes_by(ns, "Entity", equals={})
+                with suppress(Exception):
+                    await store.delete_nodes_by(ns, "_SgEntityKey", equals={})
+            await store.close()
+
+    run(go())
 
 
 def test_drop_namespace_survives_a_thousand_parallel_edge_versions():

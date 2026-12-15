@@ -1,7 +1,7 @@
 import { ValidationError } from "./errors.js";
 import { normalizeText, wordRuns } from "./ids.js";
 import { PY_WS_CLASS, pyStrip } from "./internal/py.js";
-import { DECIMAL_CLASS, WORD_CLASS } from "./internal/unicode.js";
+import { DECIMAL_CLASS, LETTER_CLASS, WORD_CLASS } from "./internal/unicode.js";
 import type { CitationReport, RetrievalResult, UnsupportedSentence } from "./models.js";
 import {
   CLITIC,
@@ -30,12 +30,29 @@ const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
 const ENDING = new RegExp(CLITIC.source, "giu");
 const SPLIT = new RegExp(IRREGULAR.source, "giu");
+const ELISION = new RegExp(`(?<![${WORD_CLASS}])(?:l|d|s|qu|j|n|c)['’ʼ](?=[${LETTER_CLASS}])`, "giu");
 const COMMON = new Set([
   ...STOPWORDS,
   ...FILLER,
   ..."also am been being both but each he her here him his if may might must no nor".split(" "),
   ..."not only she so than then these this those too us very yes yet".split(" "),
 ]);
+const FOREIGN = new Set(
+  [
+    "le la les un une des du de au aux et ou en dans sur est sont été être ce cet cette ces qui que",
+    "ne pas se sa ses leur leurs il elle ils elles nous vous je y avec sans sous entre aussi mais",
+    "donc dont où lui ont el los las una unos unas del al es fue ser su sus lo por para como más pero",
+    "este esta estos estas gli di della dei degli delle dello alla agli alle nel nella nei negli ed è",
+    "sono che da dal dalla sul sulla tra fra non anche più os um uma umas do dos das na nas em ao aos",
+    "é são foi seu sua com não pelo pela der dem ein eine einer eines und oder ist sind wird werden",
+    "wurde zu zum zur im vom bei aus von sich nicht auch auf nach wie dass sie",
+    "à par pour notre nos votre vos per für mit einen einem durch über unter aber er wir ihr ihre vor bis",
+  ]
+    .join(" ")
+    .split(" ")
+    .map(fold),
+);
+const NAMES = new Set(["al", "dal", "ed", "nas", "y"]);
 const BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records";
 const NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve";
 
@@ -101,6 +118,24 @@ function sentences(answer: string): string[] {
 }
 
 /**
+ * Tell whether a word carries no content a record must hold.
+ *
+ * A French, Spanish, Italian, Portuguese, or German function word counts in lowercase, or as a capitalized first
+ * word that is not also a name, so the acronym UN and the name Ed stay content while un and ed do not.
+ *
+ * @param word (string): the word as written.
+ * @param first (boolean): true when the word opens its sentence.
+ * @return (boolean): true when the word is common.
+ */
+function isCommon(word: string, first: boolean): boolean {
+  const folded = fold(word);
+  if (COMMON.has(folded)) return true;
+  if (!FOREIGN.has(folded)) return false;
+  const rest = word.slice(1);
+  return word === word.toLowerCase() || (first && rest === rest.toLowerCase() && !NAMES.has(folded));
+}
+
+/**
  * The words of a sentence a citation must support: every word that is not a common word, and every number.
  *
  * @param sentence (string): the sentence, markers included.
@@ -109,8 +144,9 @@ function sentences(answer: string): string[] {
 function terms(sentence: string): string[] {
   const found = new Set<string>();
   const text = normalizeText(sentence.replace(MARKERS, " "));
-  for (const word of figureRuns(text.replace(SPLIT, " ").replace(ENDING, ""))) {
-    if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
+  const runs = figureRuns(text.replace(SPLIT, " ").replace(ENDING, "").replace(ELISION, ""));
+  for (const [i, word] of runs.entries()) {
+    if (DIGIT.test(word) || !isCommon(word, i === 0)) found.add(word);
   }
   for (const group of digitGroups(text)) found.add(group);
   return [...found];
@@ -149,7 +185,7 @@ export function checkCitations(answer: string, evidence: RetrievalResult | unkno
         ? [
             {
               entity: record[0],
-              words: new Set(figureRuns(fold(record[1]).replace(CLITIC, "")).map(stem)),
+              words: new Set(figureRuns(fold(record[1]).replace(ELISION, "").replace(CLITIC, "")).map(stem)),
               text: fold(record[1]).replace(DASHES, "-"),
             },
           ]

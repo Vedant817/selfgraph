@@ -6154,6 +6154,9 @@ async def citations(graph):
         "Oslo hosts 9 schools [40, 41].",
         "She teaches 3 robots in oslo [1].",
         "Zoë is in Århus [4, 5].",
+        "Zoë s'est installée à Århus en 2021 [1].",
+        "Zoë l'enseigne d'Oslo, die 3 classes qu’elle a [1].",
+        "Für Zoë à Oslo, the UN met Ed [1].",
     ]
     figures = [
         {"n": 1, "kind": "passage", "id": "p1", "text": "Sales rose 3.5% to $1.2 billion with 1,250 staff, -0.4%."}
