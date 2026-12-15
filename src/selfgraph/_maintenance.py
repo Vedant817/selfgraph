@@ -589,9 +589,16 @@ async def merge_relations(
         evidence=evidence,
     )
     gone = [
-        {"props": {"id": rel.id}, "type": rel.type, "from_id": rel.from_entity, "to_id": rel.to_entity} for rel in found
+        {
+            "props": {"id": rel.id, "created_at": to_iso(rel.created_at)},
+            "type": rel.type,
+            "from_id": rel.from_entity,
+            "to_id": rel.to_entity,
+        }
+        for rel in found
     ]
     found = [rel.id for rel in found]
+    await _ops.bury(runner, ns, "dedupe", [], gone)
     tids = await _ops._traces_touching_relations(runner, ns, found)
     await _ops._repoint_steps(runner, ns, tids, dict.fromkeys(found, survivor))
     versions_lost: dict[str, int] = {}
@@ -600,7 +607,6 @@ async def merge_relations(
         counts["deleted_relation_versions"] += versions_lost[rid]
         await _ops._delete_evidence(runner, ns, rid)
     await _ops.repoint_retired(runner, ns, gone, dict.fromkeys(found, survivor))
-    await _ops.bury(runner, ns, "dedupe", [], gone)
     group = DedupeGroup(
         from_entity=ends[0],
         type=ends[1],
@@ -848,6 +854,10 @@ async def _retype(runner: Any, ns: str, entities: list[Entity], old: str, new: s
     await _move_merge_rewrites(runner, ns, moved, {"relation": rids, "preference": pids, "decision": dids})
     for did in sorted(d for d in tids if dids.get(d) != d):
         await _ops._delete_moved_trace(runner, ns, did, touching.get(did, ()))
+    await _ops.clear_pending_tombstones(runner, ns, "entity", {e.id: e.created_at for e in entities if e.id in moved})
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rids.get(rid) != rid}
+    )
     for eid in eids:
         for rtype in sorted({e["type"] for e in edges}):
             await runner.delete_edges_touching_by_type(ns, L_ENTITY, eid, rtype)
@@ -968,6 +978,9 @@ async def rename_relation_type(runner: Any, ns: str, old: str, new: str, apply: 
     if conflicts:
         raise ConflictError("Relation", conflicts[0])
     await _ops._repoint_steps(runner, ns, tids, await move_relations(runner, ns, edges, {}, new))
+    await _ops.clear_pending_tombstones(
+        runner, ns, "relation", {rid: at for rid, at in _ops._first_created(edges).items() if rid in changed}
+    )
     for source in sorted({e["from_id"] for e in edges}):
         await runner.delete_edges_touching_by_type(ns, L_ENTITY, source, rtype)
     return result

@@ -230,6 +230,22 @@ it("keeps abbreviations inside cited sentences while splitting real sentence end
   expect([uncited.ok, uncited.uncited]).toEqual([false, ["Duke Energy Corp. operates in the U.S."]]);
 });
 
+it("rejects two evidence records with one number, in either order", () => {
+  const good = { n: 1, kind: "passage", id: "p1", text: "The fee is 25 dollars." };
+  const other = { n: 1, kind: "passage", id: "p2", text: "Unrelated text about reporting." };
+  for (const evidence of [[good, other], [other, good], { evidence: [good, { ...good, n: 2 }, other] }]) {
+    const check = () => checkCitations("The fee is 25 dollars [1].", evidence);
+    expect(check).toThrow(ValidationError);
+    expect(check).toThrow(
+      expect.objectContaining({
+        message:
+          "evidence has more than one record numbered 1; give each record its own number, as a numbered retrieve does",
+        field: "evidence",
+      }),
+    );
+  }
+});
+
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
   const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
   const head = {

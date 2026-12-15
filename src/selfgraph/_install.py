@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -17,8 +16,18 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from .errors import ValidationError, install_command, mask_uri, pip_command
-from .runtime import _FILE_STORES, SETTING_KEYS, GraphSettings, _switch, _tool_profile, parse_json, store_kind
+from .errors import ValidationError, install_command, mask_uri, on_path, pip_command
+from .runtime import (
+    _FILE_STORES,
+    SETTING_KEYS,
+    GraphSettings,
+    _default_store_path,
+    _legacy_file,
+    _switch,
+    _tool_profile,
+    parse_json,
+    store_kind,
+)
 
 __all__ = [
     "AGENTS",
@@ -295,6 +304,47 @@ def _opens_local_node(text: str, key: str | None) -> bool:
     return kind == "hydradb" and not found.get("uri") and "start_local" not in found
 
 
+NO_NODE_LAUNCHER = (
+    "no Docker or graph-node on PATH, so the MCP server uses the SQLite store; to move to the local HydraDB node "
+    "later, install Docker, then run `selfgraph migrate --start-local` and `selfgraph install --store hydradb`"
+)
+
+
+def _sqlite_instead_of_node(text: str, key: str | None) -> bool:
+    """Whether an entry that opens the local node by default must use SQLite, as nothing on PATH can start the node.
+
+    @param text (str): the config text.
+    @param key (str | None): the object that holds the servers, or None for a TOML file.
+    @return (bool): True when the entry names no store, the project's local node holds no data and no older graph file
+        holds its graph, and neither graph-node nor docker is on PATH.
+    """
+    if entry_settings(text, key).get("store") or _node_holds_data() or _legacy_file(GraphSettings()) is not None:
+        return False
+    return not _can_start_node()
+
+
+def _node_holds_data() -> bool:
+    """Whether the project's local node folder holds a graph: the migrated marker, or anything in its store folder.
+
+    @return (bool): True when the project already uses the node.
+    """
+    node = _default_store_path("hydradb")
+    if os.path.exists(os.path.join(node, "migrated")):
+        return True
+    try:
+        return bool(os.listdir(os.path.join(node, "store")))
+    except OSError:
+        return False
+
+
+def _can_start_node() -> bool:
+    """Whether graph-node or docker is on PATH, so the MCP server can start the local node.
+
+    @return (bool): True when either is found.
+    """
+    return on_path("graph-node") is not None or on_path("docker") is not None
+
+
 def entry_settings(text: str, key: str | None) -> dict[str, str]:
     """The settings the entry's server starts with: its SELFGRAPH_* env, then the connection flags in its args.
 
@@ -451,7 +501,7 @@ def server_command(bare: bool = True) -> tuple[str, list[str]]:
         path when that PATH entry is a virtual environment's own bin folder, else this interpreter with the working
         folder kept off sys.path.
     """
-    found = shutil.which(_SERVER) if bare else None
+    found = on_path(_SERVER) if bare else None
     if found:
         script = Path(sysconfig.get_path("scripts")) / Path(found).name
         if script.exists() and Path(found).resolve() == script.resolve():
@@ -1088,6 +1138,7 @@ def plan_install(
     secret = _secret(settings)
     roots = {"project": cwd, "user": home}
     changes: list[Change] = []
+    sqlite = False
     for name in _agents(names, user, roots):
         agent = _AGENTS[name]
         if user and "user" not in agent.files:
@@ -1149,7 +1200,11 @@ def plan_install(
                     entry["env"] = {**dict.fromkeys(_CONNECTION_ENV), **entry.get("env", {})}
                     new = _merge_entry(old, agent.key, entry, shown, drop)
                 if entry is not None and new is not None and not existing_only and _opens_local_node(new, agent.key):
-                    entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
+                    if _sqlite_instead_of_node(new, agent.key):
+                        entry["env"] = {**entry.get("env", {}), "SELFGRAPH_STORE": "sqlite"}
+                        sqlite = True
+                    else:
+                        entry["env"] = {**entry.get("env", {}), "SELFGRAPH_START_LOCAL": "1"}
                     new = _merge_entry(old, agent.key, entry, shown, drop)
                 if entry is not None and new is not None:
                     store = _entry_store(new, agent.key)
@@ -1177,6 +1232,8 @@ def plan_install(
                 changes.append(
                     Change(name, path, shown, new, changed, files, store, private, holds_secret, server, where, kept)
                 )
+    if sqlite:
+        print(f"note: {NO_NODE_LAUNCHER}", file=sys.stderr, flush=True)
     return changes
 
 
@@ -1443,7 +1500,11 @@ def hook_block(
     flags = [
         part
         for key, value in settings.items()
-        for part in (f"--{key.replace('_', '-')}", *(() if key in _SWITCHES else (value,)))
+        for part in (
+            (f"--{'no-' if value == '0' else ''}{key.replace('_', '-')}",)
+            if key in _SWITCHES
+            else (f"--{key.replace('_', '-')}", value)
+        )
     ]
     roots = list(directories or ["."])
     steps = [["code", "index", *roots], *([["code", "commits", *roots]] if commits else [])]

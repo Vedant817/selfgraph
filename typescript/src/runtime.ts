@@ -920,6 +920,11 @@ export function bindParams<T>(query: string, params: Record<string, T> | null | 
 
 const boltOptions = (settings: GraphSettings) => ({ auth: settings.auth, database: settings.database });
 
+const cypherOptions = (settings: GraphSettings) => ({
+  ...boltOptions(settings),
+  read_only: switchSetting(settings.read_only),
+});
+
 /**
  * Parse a FalkorDB address: host:port, or a redis://, rediss://, falkor://, or falkors:// URL.
  *
@@ -1002,9 +1007,9 @@ function falkorStore(uri: string, settings: GraphSettings): GraphStore {
 
 const SERVER_STORES: Record<string, { address: string; build: (uri: string, settings: GraphSettings) => GraphStore }> =
   {
-    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, boltOptions(s)) },
-    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
-    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, boltOptions(s)) },
+    neo4j: { address: "a Bolt URI", build: (uri, s) => new Neo4jStore(uri, cypherOptions(s)) },
+    cypher: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
+    memgraph: { address: "a Bolt URI", build: (uri, s) => new CypherStore(uri, cypherOptions(s)) },
     hydradb: { address: "a Bolt URI", build: (uri, s) => new HydraDBStore(uri, boltOptions(s)) },
     falkordb: { address: FALKOR_ADDRESS, build: falkorStore },
     postgres: {
@@ -1054,7 +1059,7 @@ export function storeKind(settings: GraphSettings): string {
  * @param settings (GraphSettings): the resolved store configuration.
  * @return (string | null): "sqlite" or "kuzu" for the project's older file, or null when the settings open the node.
  */
-function legacyFile(settings: GraphSettings): string | null {
+export function legacyFile(settings: GraphSettings): string | null {
   if (settings.store || settings.uri || existsSync(join(defaultStorePath("hydradb"), "migrated"))) return null;
   if (existsSync(defaultStorePath("sqlite"))) return "sqlite";
   const kuzu = kuzuFile();
@@ -1256,7 +1261,7 @@ function localStore(settings: GraphSettings, readOnly: boolean): GraphStore {
   }
   const folder = defaultStorePath("hydradb");
   requireStoreFile(folder, readOnly);
-  const local = new LocalHydraDBStore(folder, settings.database, switchSetting(settings.start_local, "start_local"));
+  const local = new LocalHydraDBStore(folder, settings.database, startLocalSetting(settings.start_local));
   if (!settings.store && !readOnly) {
     const opened = local.initialize.bind(local);
     /** Open the node, then mark the project migrated so the default stays on it. @return (Promise<void>): nothing. */
@@ -1336,6 +1341,16 @@ export function switchSetting(value: boolean | string | null, field = "read_only
     );
   }
   return parsed;
+}
+
+/**
+ * Parse start_local, which is on unless set off.
+ *
+ * @param value (boolean | string | null): the setting, or null for the default.
+ * @return (boolean): whether SelfGraph may start this project's local node.
+ */
+export function startLocalSetting(value: boolean | string | null): boolean {
+  return value == null ? true : switchSetting(value, "start_local");
 }
 
 /**
@@ -1517,7 +1532,7 @@ export function checkSettings(settings: GraphSettings): GraphSettings {
   const read_only = switchSetting(settings.read_only);
   const pin_namespace = pinnedNamespace(settings);
   const allow_remote_code = switchSetting(settings.allow_remote_code, "allow_remote_code");
-  const start_local = switchSetting(settings.start_local, "start_local");
+  const start_local = startLocalSetting(settings.start_local);
   const tools = toolsSetting(settings.tools);
   const redact = redactSetting(settings.redact ?? null);
   const tasks = checkLlmTasks(jsonSetting(settings.llm_tasks ?? null, "llm_tasks"));

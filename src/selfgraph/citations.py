@@ -19,6 +19,7 @@ from .retrieval import (
     _STOPWORDS,
     _UNSPACED,
     _digit_groups,
+    _figure_runs,
     _fold,
     _group_search,
 )
@@ -76,6 +77,12 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
+        if n in texts:
+            raise ValidationError(
+                f"evidence has more than one record numbered {n}; give each record its own number, "
+                "as a numbered retrieve does",
+                field="evidence",
+            )
         texts[n] = (record.get("kind") == "entity", text)
     return texts
 
@@ -110,7 +117,7 @@ def _terms(sentence: str) -> list[str]:
     """
     found: dict[str, None] = {}
     text = normalize_text(_MARKERS.sub(" ", sentence))
-    for word in _word_runs(_ENDING.sub("", _SPLIT.sub(" ", text))):
+    for word in _figure_runs(_ENDING.sub("", _SPLIT.sub(" ", text))):
         if _DIGIT.search(word) or _fold(word) not in _COMMON:
             found.setdefault(word, None)
     for group in _digit_groups(text):
@@ -195,7 +202,7 @@ def check_citations(answer: str, evidence: CitationEvidence) -> CitationReport:
         records = [
             (
                 texts[n][0],
-                {stem(word) for word in _word_runs(_CLITIC.sub("", _fold(texts[n][1])))},
+                {stem(word) for word in _figure_runs(_CLITIC.sub("", _fold(texts[n][1])))},
                 _fold(texts[n][1]).translate(_DASHES),
             )
             for n in cited

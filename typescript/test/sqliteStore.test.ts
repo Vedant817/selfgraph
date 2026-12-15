@@ -8,6 +8,7 @@ import { main } from "../src/cli.js";
 import { KuzuStore, type LLMClient, SelfGraph, SQLiteStore, TransientError } from "../src/index.js";
 import { storePackage } from "../src/install.js";
 import { sleep } from "../src/internal/time.js";
+import { writeGeneration } from "../src/ops.js";
 import { buildStore, checkSettings, DEFAULT_SETTINGS, defaultStorePath } from "../src/runtime.js";
 import { LocalHydraDBStore } from "../src/stores/localHydradb.js";
 import { tempDir } from "./helpers.js";
@@ -93,6 +94,26 @@ it("does not make a home folder that is a git repo every folder's project", () =
 });
 
 describe.skipIf(sqlite === undefined)("SQLiteStore", () => {
+  it("reads the write generation through the label index", async () => {
+    const store = new SQLiteStore(":memory:");
+    const g = new SelfGraph(store, { namespace: "sq" });
+    await g.initialize();
+    await g.insert.facts({ entities: [{ name: "Ann", type: "Person" }] });
+    const seen = await recorded(store, async () => {
+      expect(await writeGeneration(store, "sq")).not.toBeNull();
+    });
+    const reads = seen.filter(([, params]) => params.includes("WriteGeneration"));
+    expect(reads).toHaveLength(1);
+    const [sql, params] = reads[0];
+    const plan = (store as unknown as RawSqlite).db
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map((row) => row.detail)
+      .join(" ");
+    expect(plan).toContain("INDEX nodes_label");
+    await g.close();
+  });
+
   it("reads through the endpoint indexes, not the whole namespace", async () => {
     const store = new SQLiteStore(":memory:");
     const g = new SelfGraph(store, { namespace: "sq" });

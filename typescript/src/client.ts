@@ -488,6 +488,7 @@ export class SelfGraph {
       result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
     } finally {
       this.graph.seedIndex.clear();
+      this.graph.answerIndex.clear();
     }
     if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
     return result;

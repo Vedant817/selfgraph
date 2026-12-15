@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 import type { GraphAccess } from "../src/access.js";
@@ -23,6 +25,9 @@ import { stem } from "../src/terms.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempKuzu, uniqueNs, worksAt } from "./helpers.js";
 
 const ACME = ids.relationId("person:ann", "WORKS_AT", "company:acme");
+const STEM_PAIRS: [string, string][] = JSON.parse(
+  readFileSync(new URL("../../tests/fixtures/stem_cases.json", import.meta.url), "utf8"),
+);
 const GLOBEX = ids.relationId("person:ann", "WORKS_AT", "company:globex");
 const ANN_ACME_GLOBEX = [
   { type: "Person", name: "Ann" },
@@ -797,6 +802,37 @@ function suite(spec: StoreSpec): void {
     await expect(g.retrieve("unrelated")).rejects.toThrow("embedding vectors must have the same dimensions");
     valid = true;
     expect((await g.retrieve("unrelated")).seeds.map((seed) => seed.id)).toEqual(["thing:match"]);
+  });
+
+  it("stem keeps the s of singulars in -us, -is, and -as and matches their -es plurals", () => {
+    expect(STEM_PAIRS.map(([word]) => [word, stem(word)])).toEqual(STEM_PAIRS);
+    expect(STEM_PAIRS.map(([, singular]) => singular).filter((singular) => stem(singular) !== singular)).toEqual([]);
+    const tables = [
+      "diagnosis",
+      "campus",
+      "virus",
+      "alias",
+      "canvas",
+      "bonuses",
+      "analyses",
+      "order_statuses",
+      "menus",
+      "excuses",
+      "warehouses",
+    ];
+    expect(fromTables(tables.map((name) => ({ name }))).entities.map((e) => e.name)).toEqual([
+      "Diagnosis",
+      "Campus",
+      "Virus",
+      "Alias",
+      "Canvas",
+      "Bonus",
+      "Analysis",
+      "OrderStatus",
+      "Menu",
+      "Excuse",
+      "Warehouse",
+    ]);
   });
 
   it("stem singularizes -es plurals and keeps status and analysis", async () => {
