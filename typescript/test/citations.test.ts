@@ -277,6 +277,15 @@ it("ignores discourse markers and plain prepositions, whatever their case", () =
   }
   const report = checkCitations("However, a bank must keep files for six years [1].", evidence);
   expect(report.unsupported.map((u) => u.missing)).toEqual([["bank", "files"]]);
+  for (const [answer, text, missing] of [
+    ["Recruit owns Indeed [1].", "Recruit owns Glassdoor.", ["Indeed"]],
+    ["Ann rides Via [1].", "Ann rides Uber.", ["Via"]],
+    ["HOWEVER, Ann rides Uber [1].", "Ann rides Uber.", ["HOWEVER"]],
+    ["Indeed, Ann rides Uber [1].", "Ann rides Uber.", []],
+  ] as const) {
+    const found = checkCitations(answer, [{ n: 1, kind: "passage", id: "p1", text }]);
+    expect(found.unsupported.flatMap((u) => u.missing)).toEqual(missing);
+  }
 });
 
 it("supports with the best entity record in any order, and keeps clitics whole", () => {

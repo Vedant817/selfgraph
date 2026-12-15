@@ -296,3 +296,11 @@ def test_check_citations_ignores_discourse_markers_and_plain_prepositions():
         assert check_citations(answer, evidence).ok
     report = check_citations("However, a bank must keep files for six years [1].", evidence)
     assert [u.missing for u in report.unsupported] == [["bank", "files"]]
+    for answer, text, missing in (
+        ("Recruit owns Indeed [1].", "Recruit owns Glassdoor.", ["Indeed"]),
+        ("Ann rides Via [1].", "Ann rides Uber.", ["Via"]),
+        ("HOWEVER, Ann rides Uber [1].", "Ann rides Uber.", ["HOWEVER"]),
+        ("Indeed, Ann rides Uber [1].", "Ann rides Uber.", []),
+    ):
+        report = check_citations(answer, [{"n": 1, "kind": "passage", "id": "p1", "text": text}])
+        assert [w for u in report.unsupported for w in u.missing] == missing

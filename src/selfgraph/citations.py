@@ -42,7 +42,9 @@ _COMMON = (
     | frozenset({"also", "am", "been", "being", "both", "but", "each", "he", "her", "here", "him", "his", "if", "may"})
     | frozenset({"might", "must", "no", "nor", "not", "only", "she", "so", "than", "then", "these", "this", "those"})
     | frozenset({"too", "us", "very", "yes", "yet"})
-    | frozenset({"accordingly", "additionally", "because", "consequently", "furthermore", "hence", "however"})
+)
+_LINKING = (
+    frozenset({"accordingly", "additionally", "because", "consequently", "furthermore", "hence", "however"})
     | frozenset({"indeed", "meanwhile", "moreover", "nevertheless", "nonetheless", "therefore", "thus"})
     | frozenset({"across", "among", "during", "into", "onto", "through", "throughout", "toward", "towards"})
     | frozenset({"under", "upon", "via", "within"})
@@ -112,6 +114,24 @@ def _sentences(answer: str) -> Iterator[str]:
         yield line[start:].strip()
 
 
+def _is_common(word: str, first: bool) -> bool:
+    """Tell whether a word carries no content a record must hold.
+
+    An English discourse marker or plain preposition counts in lowercase, or capitalized as the first word, so the
+    names Indeed and Via stay content in mid-sentence.
+
+    @param word (str): the word as written.
+    @param first (bool): True when the word opens its sentence.
+    @return (bool): True when the word is common.
+    """
+    folded = _fold(word)
+    if folded in _COMMON:
+        return True
+    if folded not in _LINKING:
+        return False
+    return word == word.lower() or (first and word[1:] == word[1:].lower())
+
+
 def _terms(sentence: str) -> list[str]:
     """The words of a sentence a citation must support: every word that is not a common word, and every number.
 
@@ -120,8 +140,8 @@ def _terms(sentence: str) -> list[str]:
     """
     found: dict[str, None] = {}
     text = normalize_text(_MARKERS.sub(" ", sentence))
-    for word in _figure_runs(_ENDING.sub("", _SPLIT.sub(" ", text))):
-        if _DIGIT.search(word) or _fold(word) not in _COMMON:
+    for i, word in enumerate(_figure_runs(_ENDING.sub("", _SPLIT.sub(" ", text)))):
+        if _DIGIT.search(word) or not _is_common(word, i == 0):
             found.setdefault(word, None)
     for group in _digit_groups(text):
         found.setdefault(group, None)

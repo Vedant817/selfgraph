@@ -35,6 +35,8 @@ const COMMON = new Set([
   ...FILLER,
   ..."also am been being both but each he her here him his if may might must no nor".split(" "),
   ..."not only she so than then these this those too us very yes yet".split(" "),
+]);
+const LINKING = new Set([
   ..."accordingly additionally because consequently furthermore hence however indeed meanwhile".split(" "),
   ..."moreover nevertheless nonetheless therefore thus".split(" "),
   ..."across among during into onto through throughout toward towards under upon via within".split(" "),
@@ -104,6 +106,24 @@ function sentences(answer: string): string[] {
 }
 
 /**
+ * Tell whether a word carries no content a record must hold.
+ *
+ * An English discourse marker or plain preposition counts in lowercase, or capitalized as the first word, so the
+ * names Indeed and Via stay content in mid-sentence.
+ *
+ * @param word (string): the word as written.
+ * @param first (boolean): true when the word opens its sentence.
+ * @return (boolean): true when the word is common.
+ */
+function isCommon(word: string, first: boolean): boolean {
+  const folded = fold(word);
+  if (COMMON.has(folded)) return true;
+  if (!LINKING.has(folded)) return false;
+  const rest = word.slice(1);
+  return word === word.toLowerCase() || (first && rest === rest.toLowerCase());
+}
+
+/**
  * The words of a sentence a citation must support: every word that is not a common word, and every number.
  *
  * @param sentence (string): the sentence, markers included.
@@ -112,8 +132,8 @@ function sentences(answer: string): string[] {
 function terms(sentence: string): string[] {
   const found = new Set<string>();
   const text = normalizeText(sentence.replace(MARKERS, " "));
-  for (const word of figureRuns(text.replace(SPLIT, " ").replace(ENDING, ""))) {
-    if (DIGIT.test(word) || !COMMON.has(fold(word))) found.add(word);
+  for (const [i, word] of figureRuns(text.replace(SPLIT, " ").replace(ENDING, "")).entries()) {
+    if (DIGIT.test(word) || !isCommon(word, i === 0)) found.add(word);
   }
   for (const group of digitGroups(text)) found.add(group);
   return [...found];
