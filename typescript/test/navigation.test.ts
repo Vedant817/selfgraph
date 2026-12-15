@@ -182,6 +182,10 @@ function suite(spec: StoreSpec): void {
       await expect(call()).rejects.toThrow(ValidationError);
       await expect(call()).rejects.toThrow(message);
     }
+    expect((await g.checkAnswerable("q", { terms: ["🚀".repeat(500)] })).missing).toEqual(["🚀".repeat(500)]);
+    await expect(g.checkAnswerable("q", { terms: ["🚀".repeat(501)] })).rejects.toThrow(
+      "a term is too long (501 characters); keep terms under 500 characters",
+    );
   });
 }
 

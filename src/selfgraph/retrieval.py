@@ -3193,6 +3193,8 @@ def _term_links(
     @return (tuple[bool, list[list[str]]]): whether all pairs join, and the pairs joined only through a hub.
     """
     names = list(linked)
+    if len(names) < 2:
+        return True, []
     free: dict[str, set[str]] = {}
     guarded: dict[str, set[str]] = {}
     reached: dict[tuple[frozenset[str], bool], set[str]] = {}

@@ -596,6 +596,11 @@ SCHEMA_BOUND_CASES = [
     ("neighbors", {"entity_id": "person:x", "limit": 1e300}, "limit: must be <= 9007199254740991"),
     ("maintenance_rename_type", {"old": "A", "new": "B", "kind": "edge"}, "kind: expected 'entity' or 'relation'"),
     ("maintenance_duplicate_entities", {"threshold": 0}, "threshold: must be > 0"),
+    (
+        "check_answerable",
+        {"question": "x", "terms": ["🚀" * 501]},
+        "terms[0]: string should have at most 500 characters",
+    ),
 ]
 
 

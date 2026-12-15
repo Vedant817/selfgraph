@@ -16,7 +16,7 @@ import {
   cypherRowsError,
 } from "./internal/cypherGuard.js";
 import { EmbeddingCache } from "./internal/embeddingCache.js";
-import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
+import { cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, now } from "./internal/time.js";
 import {
   neighborsAttributes,
@@ -576,10 +576,10 @@ export class SelfGraph {
           field: "terms",
         });
       }
-      const long = terms.find((t) => t.length > MAX_TERM_CHARS);
+      const long = terms.find((t) => cpLen(t) > MAX_TERM_CHARS);
       if (long !== undefined) {
         throw new ValidationError(
-          `a term is too long (${long.length} characters); keep terms under ${MAX_TERM_CHARS} characters`,
+          `a term is too long (${cpLen(long)} characters); keep terms under ${MAX_TERM_CHARS} characters`,
           { field: "terms" },
         );
       }

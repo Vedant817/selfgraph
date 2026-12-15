@@ -16,7 +16,7 @@ import { BLANK, blankLexicalTokens, checkCypherLimits } from "./internal/cypherG
 import { realPath } from "./internal/filePath.js";
 import { Lazy } from "./internal/lazy.js";
 import { loadOptional } from "./internal/optional.js";
-import { PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
+import { cpLen, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
 import { summarizeError } from "./llm/index.js";
 import {
   type ContextEvidence,
@@ -505,7 +505,14 @@ export const TOOLS: Tool[] = [
       "the graph held at that time, leaving out facts and corrections written later.",
     input: {
       question: str,
-      terms: z.array(z.string().max(MAX_TERM_CHARS)).max(MAX_TERMS).nullish(),
+      terms: z
+        .array(
+          z.string().refine((s) => cpLen(s) <= MAX_TERM_CHARS, {
+            message: `string should have at most ${MAX_TERM_CHARS} characters`,
+          }),
+        )
+        .max(MAX_TERMS)
+        .nullish(),
       as_of: optStr,
       known_at: optStr,
       depth: hops.default(3),

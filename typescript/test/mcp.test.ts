@@ -728,6 +728,11 @@ describe("MCP tools over Kuzu", () => {
       ["graph_diff", { since: "1d", limit: 0 }, "limit: must be >= 1"],
       ["neighbors", { entity_id: "person:x", depth: 9 }, "depth: must be <= 4"],
       ["check_answerable", { question: "x", depth: 5 }, "depth: must be <= 4"],
+      [
+        "check_answerable",
+        { question: "x", terms: ["🚀".repeat(501)] },
+        "terms[0]: string should have at most 500 characters",
+      ],
       ["find_path", { from_id: "t:a", to_id: "t:b", direction: "up" }, "direction: expected 'out', 'in' or 'both'"],
       ["retrieve", { query: "x", strategy: "bogus" }, "strategy: expected 'bfs', 'dfs' or 'ppr'"],
       ["retrieve", { query: "x", seeds: "vectors" }, "seeds: expected 'bm25', 'synonyms' or 'embeddings'"],
@@ -757,6 +762,9 @@ describe("MCP tools over Kuzu", () => {
       const { result } = await callTool(name, args);
       expect(result, name).toMatchObject({ error: `invalid arguments: ${message}`, field: message.split(":")[0] });
     }
+    expect(
+      (await mcpOk<{ missing?: string[] }>("check_answerable", { question: "x", terms: ["🚀".repeat(500)] })).missing,
+    ).toEqual(["🚀".repeat(500)]);
     await mcpOk("create_entity", { name: "A", type: "Person" });
     const view = await mcpOk<{ since: string; events: Array<{ change: string }> }>("graph_diff", {
       since: "1d",

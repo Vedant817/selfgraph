@@ -3871,6 +3871,7 @@ function termLinks(
   hubs: ReadonlySet<string>,
 ): { allJoined: boolean; hubOnly: [string, string][] } {
   const named = [...linked.keys()];
+  if (named.length < 2) return { allJoined: true, hubOnly: [] };
   const none = new Set<string>();
   const reached = new Map<string, Set<string>>();
   const withinCached = (ids: Set<string>, useHubs: boolean): Set<string> => {
@@ -3883,7 +3884,7 @@ function termLinks(
     return set;
   };
   const free = new Map(named.map((term) => [term, withinCached(linked.get(term)!, false)]));
-  const guarded = new Map(named.map((term) => [term, withinCached(linked.get(term)!, true)]));
+  const guarded = hubs.size ? new Map(named.map((term) => [term, withinCached(linked.get(term)!, true)])) : free;
   const hubOnly: [string, string][] = [];
   let allJoined = true;
   named.forEach((a, i) => {
