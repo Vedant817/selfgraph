@@ -2,7 +2,7 @@ import logging
 import random
 import unicodedata
 from datetime import date
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from helpers import FakeLLM, extracting_llm, fresh_graph, new_graph, run, utc
@@ -1196,6 +1196,23 @@ def test_issue_1296_inserting_the_same_text_again_skips_extraction_unless_forced
         run(g.insert.text(text, source_id="doc1", force="yes"))
 
 
+def test_unchanged_replacement_only_looks_up_relation_targets():
+    class Tagger:
+        async def extract(self, document):
+            works = RelationInput(
+                id="Relation:works", from_entity="person:ann", type="WORKS_AT", to_entity="company:acme"
+            )
+            return Extraction(entities=[ANN, ACME], relations=[works])
+
+    g = fresh_graph("same-text-kept", extractor=Tagger())
+    text = "Ann works at Acme."
+    run(g.insert.text(text, source_id="doc"))
+    with patch.object(g.store, "get_current_edge", wraps=g.store.get_current_edge) as read:
+        again = run(g.insert.text(text, source_id="doc", replace_source=True))
+    assert again.source_diff.kept == ["Relation:works"]
+    read.assert_awaited_once_with(g.namespace, "Relation:works")
+
+
 def test_issue_1296_same_text_is_extracted_when_its_version_is_not_the_only_current_one_to_replace():
     llm = _RotatingLLM()
     g = fresh_graph("same-text-replace", llm=llm)
@@ -1236,3 +1253,13 @@ def test_issue_1296_same_text_with_a_new_event_time_or_metadata_is_extracted_aga
     assert seen[-1] == {"a": 3} and not tagged.warnings
     assert [r.properties for r in run(g.relations.list(type="WORKS_AT")).items if r.is_current] == [{"a": 3, "b": [2]}]
     assert run(g.insert.text(text, source_id="doc1")).relations and len(seen) == 4
+
+
+def test_text_without_source_id_is_kept_as_a_source_under_its_digest():
+    g = fresh_graph("textsource")
+    text = "Priya Shah leads the payments team at Acme."
+    first = run(g.insert.text(text))
+    assert first.source_id == "text:3025acfb3ad7c4261025cb9e"
+    assert run(g.retrieve("who leads payments")).context.splitlines()[0] == f"SOURCE | {text}"
+    again = run(g.insert.text(text))
+    assert (again.source_id, again.source_version, again.status) == (first.source_id, first.source_version, "unchanged")

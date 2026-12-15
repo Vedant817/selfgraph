@@ -465,6 +465,9 @@ export class Insert {
         await ops.requireMaxCount(tx, ns, caps, resolved.relations, source.default_event_time, createdAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
+      const replaced = source.replace_source ? source.source_id : null;
+      const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
+      const returned = await ops.returnedTargets(tx, ns, replaced, prior, resolved);
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
         const planned = await ops.upsertRelations(
@@ -473,7 +476,7 @@ export class Insert {
           resolved.relations.map((rel) => [rel, []] as const),
           source.default_event_time,
           createdAt,
-          { contradiction: conflicts, caps, dry_run: true },
+          { contradiction: conflicts, caps, returned, dry_run: true },
         );
         judgment = await judgeContradictions(
           tx,
@@ -487,10 +490,6 @@ export class Insert {
       }
       let sourceVersion: string | null = null;
       let baseEvidence: Evidence[] = [];
-      const prior =
-        source.replace_source && source.source_id !== null
-          ? await ops.sourceTargets(tx, ns, source.source_id)
-          : new Set<string>();
       const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
 
       const restates =
@@ -545,6 +544,7 @@ export class Insert {
         contradiction: conflicts,
         caps,
         warnings: found,
+        returned,
         ...(via ? { via } : {}),
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
@@ -556,6 +556,8 @@ export class Insert {
         source.default_event_time,
         createdAt,
         found,
+        true,
+        returned,
       );
 
       const decisions = [];
@@ -609,6 +611,7 @@ export class Insert {
                 at,
                 createdAt,
                 restates,
+                had.includes(sourceVersion),
               );
         found.push(...notes);
         if (conflicts === "supersede" && caps.size)
@@ -737,7 +740,9 @@ export class Insert {
   private kept(sourceId: string): Promise<SourceDiff> {
     return this.graph.read(async (store, ns) => {
       const kept: string[] = [];
-      for (const target of [...(await ops.sourceTargets(store, ns, sourceId))].sort(comparePy)) {
+      const targets = await ops.sourceTargets(store, ns, sourceId);
+      const relations = [...targets].filter((id) => id.toLowerCase().startsWith("relation:"));
+      for (const target of relations.sort(comparePy)) {
         if ((await ops.getRelationCurrent(store, ns, target)) !== null) kept.push(target);
       }
       return { kept, added: [], retired: [] };
@@ -794,6 +799,7 @@ export class Insert {
     let secrets = 0;
     let hidden = 0;
     if (rules !== null) [text, secrets, hidden] = rules.mask(text);
+    const sourceId = options.source_id ?? `text:${ids.contentHash(utf8(text))}`;
     await this.graph.ensureReady();
     const activeSchema = asSchema(options.schema);
     requireSchemaForMode(options.schema_mode ?? this.graph.schemaMode, activeSchema ?? this.graph.schema);
@@ -809,13 +815,13 @@ export class Insert {
         );
       }
       const [facts, found, held] = masked(
-        parseOrThrow(Extraction, inheritSource(options.facts, options.source_id ?? null), "facts"),
+        parseOrThrow(Extraction, inheritSource(options.facts, sourceId), "facts"),
         rules,
       );
       return this.apply(
         facts,
         {
-          source_id: options.source_id ?? null,
+          source_id: sourceId,
           parsed_text: text,
           media_type: "text/plain",
           metadata: options.metadata ?? null,
@@ -833,24 +839,18 @@ export class Insert {
         null,
       );
     }
-    const extractor = this.extractorFor(
-      callInstructions,
-      callPrompts,
-      activeSchema,
-      options.source_id ?? null,
-      chunking,
-    );
+    const extractor = this.extractorFor(callInstructions, callPrompts, activeSchema, sourceId, chunking);
     const tier = this.tierOf(extractor);
     const settings = fingerprint(extractor, tier, chunking);
-    if (options.source_id != null && !force) {
-      const version = ids.sourceVersionId(options.source_id, ids.contentHash(utf8(text)));
-      const [current, stored] = await this.storedVersion(options.source_id, version);
+    if (!force) {
+      const version = ids.sourceVersionId(sourceId, ids.contentHash(utf8(text)));
+      const [current, stored] = await this.storedVersion(sourceId, version);
       const held = replaceSource ? current.length === 1 && current[0] === version : current.includes(version);
       const same = Object.entries(versionFields(options.metadata ?? null, eventTime)).every(
         ([k, v]) => (stored?.[k] ?? null) === v,
       );
       if (held && same && fresh(stored, settings))
-        return unchanged(options.source_id, version, replaceSource ? await this.kept(options.source_id) : null);
+        return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
     const [facts, found, held] = masked(await this.extract(extractor, document), rules);
@@ -871,7 +871,7 @@ export class Insert {
     return this.apply(
       facts,
       {
-        source_id: options.source_id ?? null,
+        source_id: sourceId,
         parsed_text: text,
         media_type: document.media_type,
         metadata: options.metadata ?? null,

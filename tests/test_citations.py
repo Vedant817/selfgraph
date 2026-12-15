@@ -172,3 +172,70 @@ def test_check_citations_supports_with_the_best_entity_record_in_any_order_and_k
         "Can't Ann run Acme [1].",
     ):
         assert [u.missing for u in check_citations(answer, relation).unsupported] == [["run"]]
+
+
+def test_check_citations_keeps_abbreviations_inside_cited_sentences():
+    evidence = [
+        {
+            "n": 1,
+            "kind": "passage",
+            "id": "p1",
+            "text": "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities. No. 1",
+        },
+        {"n": 2, "kind": "passage", "id": "p2", "text": "European grid assets expanded."},
+    ]
+    for answer in (
+        "Duke Energy Corp. operates utilities [1].",
+        "Duke Energy Corp. operates No. 1 [1].",
+        "NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities [1].",
+        "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
+    ):
+        assert check_citations(answer, evidence).ok
+    ev = [
+        {"n": 1, "kind": "passage", "id": "p1", "text": "Ann acquired Globex."},
+        {"n": 2, "kind": "passage", "id": "p2", "text": "She leads sales."},
+    ]
+    for answer, first in (
+        ("Bob said no. Ann acquired Globex [1].", "Bob said no."),
+        ("Acme Corp. She leads sales [2].", "Acme Corp."),
+        ("Bob said no. she leads sales [2].", "Bob said no."),
+    ):
+        report = check_citations(answer, ev)
+        assert (report.uncited, report.unsupported) == ([first], [])
+    split = check_citations("U.S. utilities operate. European grid assets expanded [2].", evidence)
+    assert (split.uncited, split.unsupported) == (["U.S. utilities operate."], [])
+    split_q = check_citations("Did it operate in the U.S.? European grid assets expanded [2].", evidence)
+    assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
+    uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
+    assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
+
+
+def test_check_citations_keeps_a_number_with_a_decimal_or_group_separator_whole():
+    text = "Acme's revenue rose 3.5% to $1.2 billion in 2021, with 1,250 employees. Profit fell -0.4% to 12,000,000."
+    evidence = [{"n": 1, "kind": "passage", "id": "p1", "text": text}]
+    good = (
+        "Acme's revenue rose 3.5% to $1.2 billion in 2021 [1].",
+        "Acme had 1,250 employees [1].",
+        "Profit fell -0.4% to 12,000,000 [1].",
+        "Acme's revenue rose 3.5. [1]",
+        "Acme's revenue rose 3.5.[1] Acme had 1,250 employees [1].",
+    )
+    for answer in good:
+        assert check_citations(answer, evidence).ok, answer
+    wrong = {
+        "Acme's revenue rose 5.3% to $2.1 billion in 2021 [1].": ["5.3", "2.1"],
+        "Acme had 250,1 employees in 2021 [1].": ["250,1"],
+        "Acme had 1,205 employees [1].": ["1,205"],
+        "Acme's revenue rose 35% in 2021 [1].": ["35"],
+        "Acme's revenue rose 3 [1].": ["3"],
+        "Profit fell -4.0% [1].": ["4.0"],
+        "Profit fell 12,000,00 [1].": ["12,000,00"],
+        "Acme's revenue rose 5.3. [1]": ["5.3"],
+    }
+    for answer, missing in wrong.items():
+        report = check_citations(answer, evidence)
+        assert not report.ok and [u.missing for u in report.unsupported] == [missing], answer
+    glued = [{"n": 1, "kind": "passage", "id": "p2", "text": "收入增长3.5%，v3.5"}]
+    assert check_citations("收入增长3.5%[1]", glued).ok
+    assert [u.missing for u in check_citations("收入增长5.3%[1]", glued).unsupported] == [["5.3"]]
+    assert [u.missing for u in check_citations("v5.3 [1]", glued).unsupported] == [["v5", "3"]]

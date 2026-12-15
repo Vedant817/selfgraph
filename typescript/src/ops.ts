@@ -2622,7 +2622,7 @@ async function typedEdgeVersions(
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rid (string): the relation id.
- * @param at (AsOf | null): fetch the version valid at this time (see readAt) instead of the current one.
+ * @param at (AsOf | null): fetch the version valid at this time (see readAt) instead of the current one, with source_count recounted for at.known.
  * @return (Promise<Relation | null>): the current version, or null.
  */
 export async function getRelationCurrent(
@@ -2632,8 +2632,10 @@ export async function getRelationCurrent(
   at: AsOf | null = null,
 ): Promise<Relation | null> {
   requireStr("relation id", rid);
-  if (at !== null && (!at.scheduled || at.scheduled.has(rid)))
-    return versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
+  if (at !== null && (!at.scheduled || at.scheduled.has(rid))) {
+    const picked = versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
+    return picked === null ? null : (await withKnownSources(runner, ns, [picked], at.known))[0]!;
+  }
   const edge = await runner.getCurrentEdge(ns, rid);
   return edge === null || !isRelationType(edge.type) ? null : relationOf(edge);
 }
@@ -3668,6 +3670,8 @@ export interface ContradictionOptions {
   warnings?: InsertWarning[];
   /** For each relation input, each evidence record's statements (see planEvidence); omitted for all direct. */
   via?: ReadonlyArray<ReadonlyArray<readonly string[]>>;
+  /** The ids the source states again after its current text dropped them (see returnedTargets); one a rival retired comes back even when nothing about it changed, starting at the write when its stored start is before that retirement. */
+  returned?: ReadonlySet<string>;
 }
 
 /**
@@ -4087,12 +4091,59 @@ function foldRelations(keyed: readonly KeyedRelation[], defaultEventTime: Date |
 }
 
 /**
+ * Report whether the newest version that ever had a start had it corrected away.
+ *
+ * @param named (Date): the start an insert gives.
+ * @param versions (ReadonlyArray<Relation | Preference>): every version of the relation or preference.
+ * @return (boolean): true when the insert restates a start known to be wrong.
+ */
+function correctedAway(named: Date, versions: ReadonlyArray<Relation | Preference>): boolean {
+  const start = toIso(named);
+  for (const version of [...versions].sort((a, b) => b.revision - a.revision)) {
+    if (toIso(version.event_time) === start) return false;
+    if (version.corrections.some((c) => toIso(c.event_time) === start)) return true;
+  }
+  return false;
+}
+
+/**
+ * Find the stored relations an insert restates with a start that was corrected away.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param stored (ReadonlyMap<string, EdgeRow>): the newest edge of each stored relation by id.
+ * @param starts (ReadonlyMap<string, Date | null>): the start the insert gives each relation.
+ * @return (Map<string, Date | null>): the stored start each of those relations keeps, by id.
+ */
+async function correctedRelations(
+  runner: Runner,
+  ns: string,
+  stored: ReadonlyMap<string, EdgeRow>,
+  starts: ReadonlyMap<string, Date | null>,
+): Promise<Map<string, Date | null>> {
+  const held = new Map([...stored].map(([rid, edge]) => [rid, relationOf(edge).event_time ?? null] as const));
+  const differ = [...held].filter(([rid, at]) => starts.get(rid) != null && toIso(starts.get(rid)) !== toIso(at));
+  const kept = new Map<string, Date | null>();
+  if (!differ.length) return kept;
+  const versions = await relationVersions(
+    runner,
+    ns,
+    differ.map(([rid]) => rid),
+  );
+  for (const [rid, edges] of versions) {
+    if (correctedAway(starts.get(rid)!, edges.map(relationOf))) kept.set(rid, held.get(rid)!);
+  }
+  return kept;
+}
+
+/**
  * Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
  *
  * Relations are read and written in batches; inputs that share an id are folded into one input first, so a
  * repeated id writes at most one new revision, and replaying the same inputs writes none. A relation invalidated
  * by a contradiction is reasserted, as a new current revision, by an input whose effective time is at or after its
- * invalidation; an earlier input restates history and leaves it retired.
+ * invalidation; an earlier input restates history and leaves it retired. An input that gives a start a correction
+ * replaced keeps the corrected one (see correctRelation).
  * A superseded relation is retired in place: its version keeps its revision and gains invalidated_at and
  * invalidated_by, so the version list shows exactly the writes that happened. In supersede mode each constrained
  * endpoint the batch touches is settled once after the whole batch (see Contradictions.settle): an input older than
@@ -4163,8 +4214,10 @@ export async function upsertRelations(
   const retires = new Map<string, readonly [string, Props]>();
   const out: Array<readonly [string, number, Relation]> = [];
   const moved = new Set<string>();
+  const starts = new Map(keyed.map((k) => [k.rid, k.rel.event_time ?? defaultEventTime ?? null] as const));
+  for (const [rid, start] of await correctedRelations(runner, ns, stored, starts)) starts.set(rid, start);
   for (const { rid, rtype, rel } of keyed) {
-    const named = rel.event_time ?? defaultEventTime ?? null;
+    const named = starts.get(rid)!;
     let edge = current.get(rid);
     let props: Props;
     let write = true;
@@ -4187,8 +4240,8 @@ export async function upsertRelations(
       requireSameEnds(rid, [edge.from_id, edge.type, edge.to_id], [rel.from_entity, rtype, rel.to_entity]);
       const prev = relationOf(edge);
       if (!prev.is_current && prev.invalidated_at == null) requireUnshared(claims.get(rid)!, rid, "relation");
-      eventTime =
-        named ?? (prev.invalidated_at == null || options.contradiction === "supersede" ? prev.event_time : null);
+      const returns = named === null && !prev.is_current && options.returned?.has(rid) === true;
+      eventTime = named ?? inheritedStart(prev, options.contradiction, returns, createdAt);
       const effective = eventTime ?? createdAt;
       const sources = takeCount(counts, rid, prev.source_count);
       const mergedProperties = mergeProps(prev.properties, rel.properties);
@@ -4197,6 +4250,7 @@ export async function upsertRelations(
       if (
         unchanged &&
         prev.invalidated_at != null &&
+        !returns &&
         !bySource(prev.invalidated_by) &&
         options.contradiction === "supersede" &&
         (named === null || toIso(effective) === toIso(prev.invalidated_at))
@@ -6006,6 +6060,33 @@ export async function sourceTargets(runner: Runner, ns: string, sourceId: string
 }
 
 /**
+ * List the relations and preferences a source states again after its current versions stopped stating them.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string | null): the source whose text is replaced, or null for none.
+ * @param prior (ReadonlySet<string>): the ids the source's current versions support, from sourceTargets.
+ * @param facts (ParsedExtraction): the facts the source's new text states.
+ * @return (Set<string>): the ids whose evidence from the source is all from replaced versions.
+ */
+export async function returnedTargets(
+  runner: Runner,
+  ns: string,
+  sourceId: string | null,
+  prior: ReadonlySet<string>,
+  facts: ParsedExtraction,
+): Promise<Set<string>> {
+  if (sourceId === null) return new Set();
+  const stated = new Set([
+    ...facts.relations.map((r) => r.id || ids.relationId(r.from_entity, r.type, r.to_entity)),
+    ...facts.preferences.map((p) => p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity)),
+  ]);
+  const dropped = [...stated].filter((id) => !prior.has(id)).sort(comparePy);
+  const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", dropped);
+  return new Set(rows.filter((row) => row.source_id === sourceId).map((row) => row.target_id as string));
+}
+
+/**
  * List the linked versions of a source that no other version replaced, oldest first.
  *
  * @param runner (Runner): the graph runner.
@@ -6015,6 +6096,25 @@ export async function sourceTargets(runner: Runner, ns: string, sourceId: string
  */
 export async function currentVersions(runner: Runner, ns: string, sourceId: string): Promise<string[]> {
   return unreplaced(await versionsOf(runner, ns, sourceId));
+}
+
+/**
+ * The event time an undated write of a stored relation keeps from it.
+ *
+ * @param prev (Relation): the stored version.
+ * @param contradiction (string | undefined): the contradiction mode.
+ * @param returns (boolean): the source states it again after dropping it, so a start before its retirement is not kept.
+ * @param createdAt (Date): the write's timestamp.
+ * @return (Date | null): the event time, or null to start at the write.
+ */
+function inheritedStart(
+  prev: Relation,
+  contradiction: string | undefined,
+  returns: boolean,
+  createdAt: Date,
+): Date | null {
+  if (prev.invalidated_at != null && contradiction !== "supersede") return null;
+  return returns && !reasserts(prev, prev.event_time ?? createdAt) ? null : prev.event_time;
 }
 
 /** List every version node of a source, linked or left unlinked by a failed insert. */
@@ -6207,6 +6307,7 @@ export async function bumpWriteGeneration(runner: Runner, ns: string): Promise<v
  * @param restated (boolean): the write restated the whole source, so a candidate it did not produce again is retired
  *   at the insert's effective time even when its evidence is from the version just recorded, as when the text is
  *   unchanged but what it yields is not.
+ * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
  * @return ([string[], InsertWarning[]]): the retired relation ids, and one warning per decision.
  */
 export async function replaceSource(
@@ -6218,12 +6319,24 @@ export async function replaceSource(
   at: Date,
   known: Date,
   restated = false,
+  wasCurrent = false,
 ): Promise<[string[], InsertWarning[]]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
-    at = fromIso((stored.event_time ?? stored.created_at) as string)!;
+    at = sourceVersionStart(stored);
   }
-  const [retired, warnings] = await supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated);
+  const [retired, warnings] = await supersedeSource(
+    runner,
+    ns,
+    sourceId,
+    version,
+    version,
+    stale,
+    at,
+    known,
+    restated,
+    wasCurrent,
+  );
   return [retired, warnings];
 }
 
@@ -6611,6 +6724,63 @@ async function restoreStances(
 }
 
 /**
+ * Read the effective start of a source version's most recent activation.
+ * @param row (Props): the stored source version.
+ * @return (Date): its most recent restore time or its first effective time.
+ */
+function sourceVersionStart(row: Props): Date {
+  const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+  let following: Record<string, string | null> | undefined;
+  for (const replacement of history.reverse()) {
+    const restored = fromIso(replacement.valid_until);
+    const shortened =
+      restored !== null &&
+      following !== undefined &&
+      following.known_at === replacement.until &&
+      epochMicros(restored) === epochMicros(fromIso(replacement.at)!) &&
+      epochMicros(fromIso(following.at)!) <= epochMicros(restored);
+    if (restored !== null && !shortened) return restored;
+    following = replacement;
+  }
+  return fromIso(row.event_time ?? row.created_at)!;
+}
+
+/**
+ * Close a backfilled source version at the next version's effective start.
+ * @param rows (Props[]): every stored version of the source.
+ * @param keep (string): the version being added or restored.
+ * @param at (Date): when the version takes effect.
+ * @param known (Date): when the graph learned about the write.
+ * @return (NodeRow[] | null): the changed rows, or null for a write at the end of the timeline.
+ */
+function sourceBackfillMarks(rows: Props[], keep: string, at: Date, known: Date): NodeRow[] | null {
+  const atMicros = epochMicros(at);
+  const starts = rows.map((row) => ({ row, id: idOf(row), start: sourceVersionStart(row) }));
+  const later = starts
+    .filter(({ id, start }) => id !== keep && epochMicros(start) > atMicros)
+    .sort((a, b) => epochMicros(a.start) - epochMicros(b.start) || comparePy(a.id, b.id))[0];
+  if (later === undefined) return null;
+  const knownAt = toIso(known);
+  const marks: NodeRow[] = [];
+  for (const { row, id, start } of starts) {
+    const end = fromIso(row.replaced_at);
+    if (id !== keep && (epochMicros(start) > atMicros || (end && epochMicros(end) <= atMicros))) continue;
+    const boundary = id === keep ? later.start : at;
+    const successor = id === keep ? later.id : keep;
+    if (end !== null && epochMicros(end) === epochMicros(boundary) && row.replaced_by === successor) continue;
+    const newEnd = toIso(boundary);
+    const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
+    if (end !== null) {
+      history.at(-1)!.until = knownAt;
+      history.at(-1)!.valid_until = id === keep ? toIso(at) : (row.replaced_at as string);
+    }
+    history.push({ at: newEnd, by: successor, known_at: knownAt, until: null });
+    marks.push([id, { ...row, replaced_at: newEnd, replaced_by: successor, replacements_json: dumps(history) }]);
+  }
+  return marks;
+}
+
+/**
  * Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
  * recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
  * version was replaced before, of each of its targets. A removed source's version marks are returned unwritten, for
@@ -6628,6 +6798,7 @@ async function restoreStances(
  * @param at (Date): the effective time of the retirements and replacements.
  * @param known (Date): the timestamp of the write.
  * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
+ * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
  * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write, empty unless keep is null.
  */
 async function supersedeSource(
@@ -6640,7 +6811,11 @@ async function supersedeSource(
   at: Date,
   known: Date,
   restated = false,
+  wasCurrent = false,
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
+  const rows = await versionNodes(runner, ns, sourceId);
+  const knownAt = toIso(known);
+  const historicalMarks = keep === null || wasCurrent ? null : sourceBackfillMarks(rows, keep, at, known);
   const candidates = [...new Set(stale)].sort(comparePy);
   const [support, active] = await sourceSupport(runner, ns, sourceId, keep, candidates, restated);
   const reason =
@@ -6694,10 +6869,8 @@ async function supersedeSource(
     at,
     known,
   );
-  const knownAt = toIso(known);
-  const marks: NodeRow[] = [];
-  const rows = await versionNodes(runner, ns, sourceId);
-  for (const row of rows) {
+  const marks = historicalMarks ?? [];
+  for (const row of historicalMarks === null ? rows : []) {
     const replacedBy = row.replaced_by ?? null;
     const history = loads<Array<Record<string, string | null>>>(row.replacements_json, []);
     if (row.id === keep && replacedBy !== null) {
@@ -6942,7 +7115,7 @@ export async function requirePreferenceIdentities(
 /**
  * Insert-semantics upsert of a preference: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference). With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -6951,6 +7124,7 @@ export async function requirePreferenceIdentities(
  * @param createdAt (Date): the timestamp.
  * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
  * @param settle (boolean): retire the opposite stance and warn on other values; merges and unmerges turn it off.
+ * @param returned (ReadonlySet<string>): the ids the source states again after its current text dropped them, which come back even when unchanged (see returnedTargets).
  * @return (Preference): the stored version, still retired when the write left a retired one unchanged.
  */
 export async function upsertPreference(
@@ -6961,11 +7135,12 @@ export async function upsertPreference(
   createdAt: Date,
   warnings: InsertWarning[] | null = null,
   settle = true,
+  returned: ReadonlySet<string> = new Set(),
 ): Promise<Preference> {
   validateStrength(pref.strength);
   validateOwnId("preference", pref.id);
   const pid = pref.id || ids.preferenceId(pref.subject_entity, pref.stance, pref.key, pref.value_entity);
-  const named = pref.event_time ?? defaultEventTime ?? null;
+  let named = pref.event_time ?? defaultEventTime ?? null;
   await requirePreferenceRefs(runner, ns, pref);
   const profileId = await ensureProfile(runner, ns, pref.subject_entity, createdAt);
 
@@ -6976,6 +7151,10 @@ export async function upsertPreference(
   if (current !== null) foundCurrent(claim);
   else if (base !== null) requireUnshared(claim, pid, "preference");
   if (base !== null) requireSamePreference(pid, preferenceIdentity(base), preferenceIdentity(pref));
+  if (base !== null && named !== null && toIso(named) !== toIso(base.event_time)) {
+    const versions = (await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf);
+    if (correctedAway(named, versions)) named = base.event_time;
+  }
   const eventTime = named ?? (base?.invalidated_at == null ? (base?.event_time ?? null) : null);
   const strength = base === null || pref.strength != null ? pref.strength : base.strength;
   const aboutEntity = base === null || pref.about_entity != null ? pref.about_entity : base.about_entity;
@@ -7003,6 +7182,7 @@ export async function upsertPreference(
   if (
     same &&
     base.invalidated_at != null &&
+    !(named === null && returned.has(pid)) &&
     !bySource(base.invalidated_by) &&
     (named === null || named.getTime() <= base.invalidated_at.getTime())
   )
@@ -7032,6 +7212,7 @@ export async function upsertPreference(
  * @param createdAt (Date): the timestamp.
  * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
  * @param settle (boolean): passed to upsertPreference, and drops inputs a later opposite stance overrides.
+ * @param returned (ReadonlySet<string>): passed to upsertPreference.
  * @return (Preference[]): each written input's stored version, in input order.
  */
 export async function upsertPreferences(
@@ -7042,6 +7223,7 @@ export async function upsertPreferences(
   createdAt: Date,
   warnings: InsertWarning[] | null = null,
   settle = true,
+  returned: ReadonlySet<string> = new Set(),
 ): Promise<Preference[]> {
   const folded = new Map<string, ParsedPreferenceInput>();
   const order: string[] = [];
@@ -7068,7 +7250,7 @@ export async function upsertPreferences(
   const stored = new Map<string, Preference>();
   for (const [pid, pref] of folded) {
     if (settle && last.get(valueKey(pref)) !== pref.stance) continue;
-    stored.set(pid, await upsertPreference(runner, ns, pref, defaultEventTime, createdAt, warnings, settle));
+    stored.set(pid, await upsertPreference(runner, ns, pref, defaultEventTime, createdAt, warnings, settle, returned));
   }
   return order.filter((pid) => stored.has(pid)).map((pid) => stored.get(pid)!);
 }

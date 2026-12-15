@@ -300,6 +300,9 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `stored in mysql [1]` fails against a record that says Postgres, and so
   does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
   while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+- A number with `.` or `,` between digits is one term, such as `3.5`, `1,250`,
+  or `250,1`, and must appear whole, so `5.3%` fails against a record that says
+  `3.5%`, and so does a lone `3`. A minus sign is not checked.
 - An entity record holds only a name and type. When every cited record is an
   entity record, only the cited one holding the most checked words supports
   the sentence, whatever the citation order, so `Ann is in Acme [1, 2]` citing
@@ -349,13 +352,14 @@ graph = SelfGraph(store=store, embedder=MyEmbedder(), seeds="embeddings")
 - Each entity's vector is stored in an `EntityEmbedding` node with a digest of
   the embedder's `model` name (when it has a string `model` attribute) and the
   entity's text. It is reused, by any process, until either changes, so an edit
-  re-embeds only the edited entities. Vectors read are also kept in memory on
-  the graph object. Deleting an entity deletes its vector.
+  re-embeds only the edited entities. Each graph caches vectors in memory under
+  a 64 MiB budget that accounts for vector width. It reloads evicted vectors
+  from the store. Deleting an entity deletes its stored vector.
 - A stored vector whose length differs from the query vector is embedded again.
   Give a custom embedder a `model` attribute so that switching to another model
   of the same length re-embeds the graph.
 - A store that refuses the write, such as the read-only `PgHydraDBStore`, keeps
-  the vectors in memory only.
+  vectors only while they fit in the memory cache.
 - Every entity is scored by cosine similarity to the query, and the top `k`
   join the BM25 seeds by reciprocal rank fusion.
 - The first query embeds every entity without a stored vector. Every query

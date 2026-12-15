@@ -32,7 +32,7 @@ from .._diff import timeline_view
 from .._ops import parse_interval
 from ..citations import check_citations as _check_citations
 from ..client import SelfGraph, release_store
-from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, internal_error, surface_hint
+from ..errors import WARNING_HINTS, SelfGraphError, ValidationError, install_command, internal_error, surface_hint
 from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _has_control, _has_surrogate, _require_namespace, type_name
 from ..llm.base import summarize_error
@@ -717,9 +717,10 @@ async def insert_text(
 ) -> dict[str, Any]:
     """Extract and upsert facts from text. Uses the
     configured LLM; with none configured, extract the entities and relations yourself and pass them as facts,
-    because the built-in LLM-free extractor is coarse. With facts, nothing is extracted, the text is still stored
-    as the source for passages, citations, and replace_source, and evidence without a source_id cites this one,
-    and instructions and prompts must be left out. event_time (ISO 8601 or relative such as 7d) is
+    because the built-in LLM-free extractor is coarse. The text is always stored as a source for passages and
+    citations; without source_id its id is text:<digest of the text>, so the same text maps to one source. With
+    facts, nothing is extracted, evidence without a source_id cites this source, and instructions and prompts must
+    be left out. event_time (ISO 8601 or relative such as 7d) is
     the default valid time for what is extracted; metadata is stored on the source.
 
     Idempotent: ids are derived deterministically from content, so re-inserting the
@@ -1986,7 +1987,7 @@ def _server_class():
         return FastMCP
     except ImportError as exc:  # pragma: no cover - optional dep
         raise SelfGraphError(
-            "the 'mcp' package is required to run the MCP server; pip install \"selfgraph[mcp]\"",
+            f"the 'mcp' package is required to run the MCP server; {install_command('mcp')}",
             code="missing_package",
         ) from exc
 

@@ -82,6 +82,7 @@ export interface FileModel {
   calls: CallSite[];
   bindings: Binding[];
   scopes: [number, number][];
+  comprehensions?: [number, number][];
   routes: Route[];
   requests: Request[];
   notices: CodeNotice[];

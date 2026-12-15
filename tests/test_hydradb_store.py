@@ -436,3 +436,218 @@ def test_counts_by_namespace_read_one_row_per_namespace_and_only_the_asked_edges
             await store.close()
 
     run(go())
+
+
+def test_empty_list_filters_succeed_against_hydradb():
+    ns = unique_ns("empty")
+    g = SelfGraph(make_store(), namespace=ns)
+
+    async def go():
+        await g.initialize()
+        await g.entities.create("Ann", "Person")
+        rel = await g.relations.create("person:ann", "LINKS", "person:ann")
+        empty = [
+            await g.store.match_nodes(ns, "Entity", any_of={"id": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"type": []}),
+            await g.store.match_nodes(ns, "Entity", any_of={"id": ["person:ann"], "type": []}),
+            await g.store.match_edges(ns, from_label="Entity", from_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", to_in=[]),
+            await g.store.match_edges(ns, from_label="Entity", from_id="person:ann", to_in=[]),
+        ]
+        zero = [
+            await g.store.delete_edges_from(ns, [], ["person:ann"]),
+            await g.store.delete_edges_from(ns, ["r:1"], []),
+        ]
+        kept = (await g.entities.get("person:ann")).id == "person:ann"
+        edge = (await g.relations.get(rel.id)).id == rel.id
+        await g.close()
+        return empty, zero, kept, edge
+
+    assert run(go()) == ([[], [], [], [], [], []], [0, 0], True, True)
+
+
+def test_create_edges_scopes_unset_probe_and_handles_over_1024_relations():
+    store, ns = make_store(), unique_ns("unset_batch")
+
+    async def go():
+        await store.initialize()
+        removes = []
+        real = store._exec
+
+        async def spy(query, params=None):
+            if " REMOVE " in query:
+                removes.append(len(params["rows"]))
+            return await real(query, params)
+
+        try:
+            store._exec = spy
+            await store.upsert_node(ns, "Source", "x:a", _props(ns, "x:a"))
+            await store.upsert_node(ns, "Source", "x:b", _props(ns, "x:b"))
+            await store.create_edge(
+                ns,
+                "LINK",
+                "Source",
+                "x:a",
+                "Source",
+                "x:b",
+                {
+                    "id": "r:dated",
+                    "ns": ns,
+                    "revision": 1,
+                    "is_current": True,
+                    "event_time": "2024-01-01T00:00:00+00:00",
+                },
+            )
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": "r:plain", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                ],
+            )
+            scoped = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": f"r:{i}",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": "2024-01-01T00:00:00+00:00",
+                        },
+                    )
+                    for i in range(1050)
+                ],
+            )
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {"id": f"r:{i}", "ns": ns, "revision": 1, "is_current": True, "event_time": None},
+                    )
+                    for i in range(1050)
+                ],
+            )
+            first = (await store.get_current_edge(ns, "r:0"))["props"].get("event_time")
+            last = (await store.get_current_edge(ns, "r:1049"))["props"].get("event_time")
+            dated = (await store.get_current_edge(ns, "r:dated"))["props"].get("event_time")
+            over_1024 = list(removes)
+            removes.clear()
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": "r:dated",
+                            "ns": ns,
+                            "revision": 2,
+                            "is_current": True,
+                            "event_time": None,
+                        },
+                    )
+                ],
+            )
+            rev2_removes = list(removes)
+            removes.clear()
+            revs = await store.list_edge_versions(ns, "r:dated")
+            await store.create_edges(
+                ns,
+                "Source",
+                "Source",
+                [
+                    (
+                        "LINK",
+                        "x:a",
+                        "x:b",
+                        {
+                            "id": "r:dated",
+                            "ns": ns,
+                            "revision": 1,
+                            "is_current": True,
+                            "event_time": None,
+                        },
+                    )
+                ],
+            )
+            rev1 = [v for v in await store.list_edge_versions(ns, "r:dated") if v["props"].get("revision") == 1][0]
+            return (
+                scoped,
+                over_1024,
+                first,
+                last,
+                dated,
+                rev2_removes,
+                revs,
+                list(removes),
+                rev1["props"].get("event_time"),
+            )
+        finally:
+            await store.close()
+
+    scoped, over_1024, first, last, dated, rev2_removes, revs, rev1_removes, rev1_time = run(go())
+    assert scoped == []
+    assert over_1024 == [1000, 50]
+    assert first is None and last is None
+    assert dated == "2024-01-01T00:00:00+00:00"
+    assert rev2_removes == []
+    assert [v["props"].get("event_time") for v in sorted(revs, key=lambda v: v["props"]["revision"])] == [
+        "2024-01-01T00:00:00+00:00",
+        None,
+    ]
+    assert rev1_removes == [1]
+    assert rev1_time is None
+
+
+def test_drop_counts_only_the_requested_namespace_in_one_edge_read(monkeypatch):
+    target, other = fresh_graph("drop-grouped"), fresh_graph("drop-unrelated")
+    for graph in (target, other):
+        [rel] = run(graph.insert.facts({"entities": ANN_ACME_GLOBEX, "relations": [works_at("acme")]})).relations
+        run(graph.relations.update(rel.id, set_properties={"role": "editor"}))
+        pref = run(graph.preferences.create("person:ann", "employer", "company:acme"))
+        run(graph.preferences.update(pref.id, strength=0.5))
+
+    statements = []
+    execute = target.store._exec
+
+    async def record(query, params=None):
+        if "count(*)" in query and "MATCH" in query:
+            statements.append((query, params))
+        return await execute(query, params)
+
+    monkeypatch.setattr(target.store, "_exec", record)
+
+    preview = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert preview.entities == 3
+    assert (preview.relations, preview.relation_history) == (1, 1)
+    assert (preview.preferences, preview.preference_history) == (1, 1)
+    assert run(target.drop_namespace()) == preview.model_copy(update={"dry_run": False})
+    empty = run(target.drop_namespace(dry_run=True, confirm=target.namespace))
+    assert (empty.nodes, empty.entities, empty.relations, empty.preferences) == (0, 0, 0, 0)
+    assert run(other.drop_namespace()) == preview.model_copy(update={"dry_run": False, "namespace": other.namespace})
+    assert sum("RELATES" in q for q, _ in statements) == 3
+    assert all(".ns = $ns" in query and params["ns"] == target.namespace for query, params in statements)

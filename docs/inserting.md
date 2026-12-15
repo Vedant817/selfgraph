@@ -147,9 +147,9 @@ print(result.source_diff)  # kept, added, and retired relation ids
   revision, under `contradiction="supersede"` too. There, a relation the new
   text states that a retired relation had displaced at a `max_count` endpoint
   comes back as well, so text that goes from A to B and back to A ends with A
-  current. So does one another source still states, or one stated by hand or
-  with no evidence, as after [deleting](schema.md#contradictions) the relation
-  that displaced it. A source that `sync` or the code index removes settles its
+  current, even when another source still states B. So does one another source
+  still states, or one stated by hand or with no evidence, as after
+  [deleting](schema.md#contradictions) the relation that displaced it. A source that `sync` or the code index removes settles its
   endpoints the same way. Unlike a deleted relation, the retired one stays in
   history, so the one that comes back starts where the last retired one at
   that endpoint ended, and `as_of` never reads two values at a `max_count`
@@ -564,10 +564,17 @@ history:
 - A `<private>...</private>` block becomes `[private]`. One left open runs to
   the end of the text.
 - A provider key (`sk-`, `sk-proj-`, `sk-ant-`, `sk_live_`, `rk_live_`,
-  `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`, `glpat-`, `xoxb-`,
-  `xoxp-`, `AKIA`, `AIza`), a PEM private key block, a `Bearer` token, an
-  `Authorization: Basic` credential, and the password of a URI such as
-  `postgres://user:pass@host` (up to the last `@` before the host) become
+  `sk_test_`, `rk_test_`, `whsec_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`,
+  `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `glptt-`, `xoxa-`, `xoxb-`,
+  `xoxe-`, `xoxp-`, `xoxr-`, `xapp-`, `AKIA`, `ASIA`, `AIza`, `hf_`, `npm_`,
+  `pypi-`, `SG.`, `ya29.`, `dop_v1_`, `doo_v1_`, `dor_v1_`, `shpat_`,
+  `shpca_`, `shppa_`, `shpss_`, `dapi`, `gsk_`, `lin_api_`, `lin_oauth_`), a
+  JSON Web Token (`eyJ...` in three dotted parts), a Telegram bot token
+  (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a PEM
+  or PGP private key block, a `Bearer` token, an `Authorization: Basic` credential,
+  the secret path of a Slack (`hooks.slack.com/services/`) or Discord
+  (`discord.com/api/webhooks/`) webhook URL, and the password of a URI such
+  as `postgres://user:pass@host` (up to the last `@` before the host) become
   `[redacted]`.
 - So does the value of an assignment whose name ends in `key`, `secret`,
   `token`, `password`, `passwd`, or `pwd`, such as `OPENAI_API_KEY=[redacted]`
@@ -826,6 +833,10 @@ and `sync`, `chunking` on the MCP `insert_text` and `sync_folder` tools) chunk t
   code blocks. A section runs from its heading line to the next heading.
 - **Sizes.** Each section is chunked as `chunk_text` chunks text, so no chunk
   spans two sections. A section with nothing under its heading gets no chunk.
+- **Pipe tables.** When a table spans chunks, each continuation repeats the header
+  and separator in its text. These rows count toward the token budget. Offsets
+  point to the original source span, excluding any repeated prefix. If there is
+  no room for both the header and body text, ordinary chunking applies.
 - **`section`.** Each chunk carries its heading path joined with ` > `, such as
   `Guide > Install`, and `""` before the first heading. The Chunk node stores it.
 - **Retrieval.** A passage with a section starts with one

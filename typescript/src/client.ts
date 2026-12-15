@@ -15,6 +15,7 @@ import {
   checkRunLimits,
   cypherRowsError,
 } from "./internal/cypherGuard.js";
+import { EmbeddingCache } from "./internal/embeddingCache.js";
 import { isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
 import { epochMicros, now } from "./internal/time.js";
 import {
@@ -369,7 +370,7 @@ export class SelfGraph {
       strategy: preset.traversal,
       embedder,
       rerank_embedder: rerankEmbedder,
-      embeddings: new Map(),
+      embeddings: new EmbeddingCache(),
       rerank,
       reranker: reranker ?? (provider === null ? null : { score: provider.rerank.bind(provider) }),
     });
@@ -487,6 +488,7 @@ export class SelfGraph {
       result = await this.graph.read((store) => store.runCypher(query, params, { timeout, max_rows }));
     } finally {
       this.graph.seedIndex.clear();
+      this.graph.answerIndex.clear();
     }
     if (result.rows.length > max_rows) throw cypherRowsError(max_rows);
     return result;

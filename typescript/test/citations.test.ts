@@ -192,6 +192,44 @@ it("checks lowercase words, and one entity record per claim", () => {
   }
 });
 
+it("keeps abbreviations inside cited sentences while splitting real sentence ends", () => {
+  const evidence = [
+    {
+      n: 1,
+      kind: "passage",
+      id: "p1",
+      text: "Duke Energy Corp. and NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities. No. 1",
+    },
+    { n: 2, kind: "passage", id: "p2", text: "European grid assets expanded." },
+  ];
+  for (const answer of [
+    "Duke Energy Corp. operates utilities [1].",
+    "Duke Energy Corp. operates No. 1 [1].",
+    "NextEra Energy, Inc. and Chevron Corp. operate U.S. utilities [1].",
+    "NextEra Energy, Inc. operates in the U.S. [1] European grid assets expanded [2].",
+  ]) {
+    expect(checkCitations(answer, evidence).ok).toBe(true);
+  }
+  const ev = [
+    { n: 1, kind: "passage", id: "p1", text: "Ann acquired Globex." },
+    { n: 2, kind: "passage", id: "p2", text: "She leads sales." },
+  ];
+  for (const [answer, first] of [
+    ["Bob said no. Ann acquired Globex [1].", "Bob said no."],
+    ["Acme Corp. She leads sales [2].", "Acme Corp."],
+    ["Bob said no. she leads sales [2].", "Bob said no."],
+  ] as const) {
+    const report = checkCitations(answer, ev);
+    expect([report.uncited, report.unsupported]).toEqual([[first], []]);
+  }
+  const split = checkCitations("U.S. utilities operate. European grid assets expanded [2].", evidence);
+  expect([split.uncited, split.unsupported]).toEqual([["U.S. utilities operate."], []]);
+  const splitQ = checkCitations("Did it operate in the U.S.? European grid assets expanded [2].", evidence);
+  expect([splitQ.ok, splitQ.uncited, splitQ.unsupported]).toEqual([false, ["Did it operate in the U.S.?"], []]);
+  const uncited = checkCitations("Duke Energy Corp. operates in the U.S.", evidence);
+  expect([uncited.ok, uncited.uncited]).toEqual([false, ["Duke Energy Corp. operates in the U.S."]]);
+});
+
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
   const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
   const head = {
