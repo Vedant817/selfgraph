@@ -35,6 +35,9 @@ const COMMON = new Set([
   ...FILLER,
   ..."also am been being both but each he her here him his if may might must no nor".split(" "),
   ..."not only she so than then these this those too us very yes yet".split(" "),
+  ..."accordingly additionally because consequently furthermore hence however indeed meanwhile".split(" "),
+  ..."moreover nevertheless nonetheless therefore thus".split(" "),
+  ..."across among during into onto through throughout toward towards under upon via within".split(" "),
 ]);
 const BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records";
 const NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve";

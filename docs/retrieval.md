@@ -301,6 +301,8 @@ report = await graph.check_citations(answer, result)  # or check_citations(answe
   `stored in mysql [1]` fails against a record that says Postgres, and so
   does a paraphrase: `Ann leads Acme [1]` fails against `Ann -[CEO_OF]-> Acme`,
   while `Ann is the CEO of Acme [1]` and `Ann is Acme's CEO [1]` pass.
+  English discourse markers and plain prepositions such as `however`,
+  `therefore`, `under`, or `within` count as common words.
 - A number with `.` or `,` between digits is one term, such as `3.5`, `1,250`,
   or `250,1`, and must appear whole, so `5.3%` fails against a record that says
   `3.5%`, and so does a lone `3`. A minus sign is not checked.

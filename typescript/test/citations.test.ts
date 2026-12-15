@@ -262,6 +262,23 @@ it("rejects two evidence records with one number, in either order", () => {
   }
 });
 
+it("ignores discourse markers and plain prepositions, whatever their case", () => {
+  const evidence = [
+    { n: 1, kind: "passage", id: "p1", text: "The rule requires a firm to keep records for six years." },
+  ];
+  for (const answer of [
+    "Under the rule, a firm must keep records for six years [1].",
+    "A firm must keep records for six years under the rule [1].",
+    "However, a firm must keep records for six years [1].",
+    "Therefore a firm must keep records within six years [1].",
+    "Moreover, upon the rule a firm thus keeps records because of six years [1].",
+  ]) {
+    expect(checkCitations(answer, evidence).ok).toBe(true);
+  }
+  const report = checkCitations("However, a bank must keep files for six years [1].", evidence);
+  expect(report.unsupported.map((u) => u.missing)).toEqual([["bank", "files"]]);
+});
+
 it("supports with the best entity record in any order, and keeps clitics whole", () => {
   const team = { n: 1, kind: "entity", id: "team:platform-team", text: "Platform Team (Team)" };
   const head = {

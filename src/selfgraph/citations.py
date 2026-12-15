@@ -42,6 +42,10 @@ _COMMON = (
     | frozenset({"also", "am", "been", "being", "both", "but", "each", "he", "her", "here", "him", "his", "if", "may"})
     | frozenset({"might", "must", "no", "nor", "not", "only", "she", "so", "than", "then", "these", "this", "those"})
     | frozenset({"too", "us", "very", "yes", "yet"})
+    | frozenset({"accordingly", "additionally", "because", "consequently", "furthermore", "hence", "however"})
+    | frozenset({"indeed", "meanwhile", "moreover", "nevertheless", "nonetheless", "therefore", "thus"})
+    | frozenset({"across", "among", "during", "into", "onto", "through", "throughout", "toward", "towards"})
+    | frozenset({"under", "upon", "via", "within"})
 )
 _BAD_EVIDENCE = "evidence must be a retrieve result or a list of {n, kind, id, text} records"
 _NO_EVIDENCE = "evidence holds no numbered records; check against the result of a numbered retrieve"

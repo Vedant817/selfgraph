@@ -280,3 +280,19 @@ def test_check_citations_splits_a_long_run_of_sentence_stops_in_linear_time():
         report = check_citations(unit * 4_000, evidence)
         assert time.perf_counter() - start < 2 and not report.ok
     assert check_citations("Acme hired 40 engineers... [1] Acme hired 40 engineers?! [1]", evidence).ok
+
+
+def test_check_citations_ignores_discourse_markers_and_plain_prepositions():
+    evidence = [
+        {"n": 1, "kind": "passage", "id": "p1", "text": "The rule requires a firm to keep records for six years."}
+    ]
+    for answer in (
+        "Under the rule, a firm must keep records for six years [1].",
+        "A firm must keep records for six years under the rule [1].",
+        "However, a firm must keep records for six years [1].",
+        "Therefore a firm must keep records within six years [1].",
+        "Moreover, upon the rule a firm thus keeps records because of six years [1].",
+    ):
+        assert check_citations(answer, evidence).ok
+    report = check_citations("However, a bank must keep files for six years [1].", evidence)
+    assert [u.missing for u in report.unsupported] == [["bank", "files"]]
