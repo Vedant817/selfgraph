@@ -22,9 +22,9 @@ _ENCODER_READY = False
 _AS_SPACE = str.maketrans("\x85\ufeff", "  ")
 _HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*", re.S)
 _CLOSING = re.compile(r"(?:^|[ \t]+)#+$")
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_FENCE = re.compile(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 _FENCE_END = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*")
-_LIST = re.compile(r"( {0,3})(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)")
+_LIST = re.compile(r"( {0,3})(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)")
 
 
 def _encoder():

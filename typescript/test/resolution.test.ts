@@ -2250,11 +2250,14 @@ function suite(spec: StoreSpec) {
         aliases: ["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"],
       }),
     ];
-    for (const alias of ["Theseus", "北京", "42", "თბილისი", "ª", "ʰ", "თბილისი Labs"]) {
+    for (const alias of ["Theseus", "北京", "თბილისი", "ª", "ʰ", "თბილისი Labs"]) {
       expect(
         new DefaultResolver().decide(input({ type: "Person", name: "Other", aliases: [alias] }), cased).target_id,
       ).toBe("person:t");
     }
+    expect(
+      new DefaultResolver().decide(input({ type: "Person", name: "Other", aliases: ["42"] }), cased).target_id,
+    ).toBeNull();
 
     const g = open({ resolver: "default" });
     const alamedaId = entityId("Organization", "Alameda Research");

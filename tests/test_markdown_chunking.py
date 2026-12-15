@@ -45,6 +45,18 @@ def test_chunk_markdown_splits_on_headings_outside_fences_and_keeps_each_section
         chunk_markdown("", max_tokens=0)
 
 
+def test_markdown_backtick_fence_line_with_a_later_backtick_is_text():
+    cases = [
+        ("```npm install``` installs it.", ["Setup", "Pricing"]),
+        ("  ````a``b````", ["Setup", "Pricing"]),
+        ("``` a`", ["Setup", "Pricing"]),
+        ("```sh title", ["Setup"]),
+        ("~~~ a`b", ["Setup"]),
+    ]
+    text = "# Setup\nRun this:\n{}\n\n# Pricing\nThe plan costs $5.\n"
+    assert [(line, [c.section for c in chunk_markdown(text.format(line))]) for line, _ in cases] == cases
+
+
 def test_markdown_chunking_stores_sections_and_shows_them_above_passages():
     g = fresh_graph("md")
     plain = run(g.insert.text(DOC, source_id="plain"))
@@ -187,6 +199,35 @@ def test_markdown_keeps_a_fenced_block_whole_when_its_edge_fits_the_budget(monke
     assert any(block in c.text for c in chunks)
     assert not any(c.start_offset < doc.index(block) + len(block) < c.end_offset for c in chunks)
     assert "".join(c.text for c in chunks) == doc
+
+
+ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n"
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (
+            20,
+            [
+                "مقدمة قصيرة هنا\n",
+                "١. البند الأول في ",
+                "القائمة\nسطر آخر بعد ",
+                "القائمة\n٢. البند الثاني\n",
+            ],
+        ),
+        (
+            40,
+            [
+                "مقدمة قصيرة هنا\n١. البند الأول في ",
+                "القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n",
+            ],
+        ),
+    ],
+)
+def test_markdown_list_numbers_are_ascii_digits_as_in_typescript(size, expected):
+    pytest.importorskip("tiktoken")
+    assert [c.text for c in chunk_markdown(ARABIC_LIST, max_tokens=size, overlap_tokens=0)] == expected
 
 
 def test_markdown_keeps_a_list_item_whole_when_its_edge_fits_the_budget(monkeypatch):

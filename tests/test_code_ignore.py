@@ -83,7 +83,33 @@ def test_character_classes_escapes_and_comments(text, path, expected):
     assert verdict(text, path) is expected
 
 
+def test_posix_classes_match_as_in_git():
+    cases = [
+        ("draft-[[:digit:]].md", "draft-1.md", True),
+        ("draft-[[:digit:]].md", "draft-x.md", False),
+        ("[[:alpha:]].md", "a.md", True),
+        ("[[:upper:]]x", "Ax", True),
+        ("[[:upper:]]x", "ax", False),
+        ("[![:digit:]].md", "a.md", True),
+        ("[![:digit:]].md", "1.md", False),
+        ("[[:space:]]x", " x", True),
+        ("[[:alnum:]_]", "_", True),
+        ("[_[:xdigit:]]", "g", False),
+        ("[[:punct:]]", "-", True),
+        ("[[:digit:]-z]", "-", True),
+        ("[[:digit:]-z]", "b", False),
+        ("[[:alpha:]]", "é", False),
+        ("[[:alpha:]]", "a]", False),
+        ("[[:digit:]", "d]", False),
+        ("[[:d]]", "d]", True),
+        ("[a-[:digit:]]", "5]", False),
+        ("[[:print:]]", "/", False),
+    ]
+    assert [(text, path, verdict(text, path)) for text, path, _ in cases] == cases
+
+
 def test_patterns_that_never_compile_are_skipped():
+    assert parse_rules("[[:nope:]]\n[[::]]x", "") == []
     assert parse_rules("[z-a]\n[a--b]\n/\n!\n", "") == []
     assert verdict("[z-a]\nx", "x") is True
 

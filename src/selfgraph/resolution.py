@@ -86,6 +86,10 @@ _DEFAULT_THRESHOLD = 0.92
 _DEFAULT_BAND = (0.8, 0.92)
 _MAX_QUESTIONS = 3
 _ALIAS_CONFIDENCE = 0.95
+_ACRONYM_MAX = 4
+_HONORIFICS = frozenset(
+    {"mr", "mrs", "ms", "miss", "mx", "dr", "prof", "professor", "sir", "dame", "lord", "lady", "rev"}
+)
 _PREFIX_LIMIT = 4
 _PREFIX_SCALE = 0.1
 _SCORE_SLACK = 1e-9
@@ -416,6 +420,76 @@ def _surface_match(candidate: EntityInput, ent: Entity) -> bool:
     return not _forms(candidate).isdisjoint(_forms(ent))
 
 
+def _initials(name: str) -> str:
+    """Join the first letter of each word of a name.
+
+    @param name (str): the entity name.
+    @return (str): the initialism the name spells, folded.
+    """
+    return "".join(w[:1] for w in _name_words(name))
+
+
+def _embeds(name: str, initial: str) -> bool:
+    """Report whether a name begins with an acronym's letters and then carries more words, as U.S. Steel does for US.
+
+    @param name (str): the entity name.
+    @param initial (str): the folded acronym.
+    @return (bool): True when the name's leading words spell the acronym and other words follow, corporate suffixes
+        aside.
+    """
+    core = [w for w in _name_words(name) if w not in _ids._ENTITY_SUFFIXES]
+    spelled = ""
+    for i, word in enumerate(core):
+        spelled += word
+        if not initial.startswith(spelled):
+            return False
+        if spelled == initial:
+            return i < len(core) - 1
+    return False
+
+
+def _generic_alias(raw: str, names: tuple[str, str]) -> bool:
+    """Report whether a shared alias says too little to tie two differently named entities together.
+
+    @param raw (str): the alias as written.
+    @param names (tuple[str, str]): the two entities' names.
+    @return (bool): True for a corporate suffix or number, an uppercase acronym of at most four letters that no
+        name spells, that both names spell out as their own initials, or that a longer name carries inside it, or a
+        word or words that only part of a name holds when the names conflict. Honorifics such as Mr. and Dr. count
+        for nothing in any of these.
+    """
+    words = _name_words(raw)
+    core = tuple(w for w in words if w not in _HONORIFICS)
+    if all(w in _ids._ENTITY_SUFFIXES or _DIGITS.fullmatch(w) for w in core):
+        return True
+    initial = "".join(words)
+    if raw.isupper() and len(initial) <= _ACRONYM_MAX:
+        spelled = [_initials(n) == initial or "".join(_name_words(n)) == initial for n in names]
+        expanded = [_initials(n) == initial and "".join(_name_words(n)) != initial for n in names]
+        return not any(spelled) or all(expanded) or any(_embeds(n, initial) for n in names)
+    part = any(set(core) < {w for w in _name_words(n) if w not in _HONORIFICS} for n in names)
+    return part and distinct_names(*names)
+
+
+def _alias_binds(candidate: EntityInput, ent: Entity) -> bool:
+    """Report whether the surface forms two entities share are enough to merge them.
+
+    A shared name always is. When only aliases are shared and the names differ, one alias must be specific to both.
+
+    @param candidate (EntityInput): the candidate entity.
+    @param ent (Entity): the existing entity.
+    @return (bool): True when the shared forms tie the entities together.
+    """
+    shared = _forms(candidate) & _forms(ent)
+    if not shared or not shared.isdisjoint(_folded_forms(candidate.name, (ent.name,))):
+        return bool(shared)
+    names = (candidate.name, ent.name)
+    return any(
+        _fold(" ".join(raw.split())) in shared and not _generic_alias(raw, names)
+        for raw in (*candidate.aliases, *ent.aliases)
+    )
+
+
 def _no_match() -> ResolutionDecision:
     return ResolutionDecision(target_id=None, confidence=0.0, reason="no_match")
 
@@ -459,7 +533,6 @@ class DefaultResolver:
         """
         ctype = _ops._clean_text(candidate.type)
         ckey = _type_key(ctype)
-        forms = _forms(candidate)
         names = (candidate.name, *_mergeable_aliases(candidate.aliases))
         derived: list[str] = []
 
@@ -478,10 +551,10 @@ class DefaultResolver:
             ):
                 return None
             if ckey == _FALLBACK_KEY and ekey != ckey:
-                return (_ALIAS_CONFIDENCE, "alias") if not forms.isdisjoint(_forms(ent)) else None
+                return (_ALIAS_CONFIDENCE, "alias") if _alias_binds(candidate, ent) else None
             if any(candidate.external_ids.get(key) == value for key, value in ent.external_ids.items()):
                 return 1.0, "external_id"
-            if not forms.isdisjoint(_forms(ent)):
+            if _alias_binds(candidate, ent):
                 return _ALIAS_CONFIDENCE, "alias"
             if self.fuzzy and ekey == ckey:
                 similarity = self._similarity(names, (ent.name, *_mergeable_aliases(ent.aliases)))
@@ -496,15 +569,24 @@ class DefaultResolver:
 
         @param names (Sequence[str]): the candidate's name and aliases.
         @param others (Sequence[str]): the existing entity's name and aliases.
-        @return (float): the highest similarity of a pair that may merge, 0 when none may.
+        @return (float): the highest similarity of a pair that may merge, 0 when none may. Forms that fold alike belong
+            to the alias signal and never score here.
         """
         theirs = [(b, _surface(b)) for b in others]
+        pair = (names[0], others[0])
         best = 0.0
-        for a in names:
+        for i, a in enumerate(names):
             mine = _surface(a)
-            for b, surface in theirs:
+            for j, (b, surface) in enumerate(theirs):
                 sim = _scored(mine, surface, self.threshold)
-                if sim > best and sim >= self.threshold and not distinct_names(a, b, self.threshold):
+                if (
+                    sim > best
+                    and sim >= self.threshold
+                    and mine[0] != surface[0]
+                    and not distinct_names(a, b, self.threshold)
+                    and not (i and _generic_alias(a, pair))
+                    and not (j and _generic_alias(b, pair))
+                ):
                     best = sim
         return best
 

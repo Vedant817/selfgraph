@@ -104,6 +104,7 @@ _NO_DELETES = {
 _ENTITY_UPDATE_FIELDS = ("type", "name", "aliases", "external_ids", "properties", "remove_aliases", "remove_properties")
 _RELATION_UPDATE_FIELDS = ("set_properties", "remove_properties", "clear", "event_time", "evidence")
 _NEVER = datetime.min.replace(tzinfo=timezone.utc)
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ENDPOINT_HINT = "create the entities first, then reference them by id ('type:name')"
 _DECISION_UPDATE_FIELDS = (
     "title",
@@ -2583,12 +2584,14 @@ async def get_relation_current(runner: Any, ns: str, rid: str, at: AsOf | None =
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param rid (str): relation id.
-    @param at (AsOf | None): fetch the version valid at this time (see read_at) instead of the current one.
+    @param at (AsOf | None): fetch the version valid at this time (see read_at) instead of the current one, with
+        source_count recounted for at.known.
     @return (Relation | None): the current version, or None.
     """
     _ids._require_str("relation id", rid)
     if at is not None and (at.scheduled is None or rid in at.scheduled):
-        return version_as_of(map(_relation_of, await _typed_edge_versions(runner, ns, rid, _is_relation_type)), at)
+        picked = version_as_of(map(_relation_of, await _typed_edge_versions(runner, ns, rid, _is_relation_type)), at)
+        return None if picked is None else (await with_known_sources(runner, ns, [picked], at.known))[0]
     edge = await runner.get_current_edge(ns, rid)
     if edge is None or not _is_relation_type(edge["type"]):
         return None
@@ -3045,6 +3048,15 @@ def _relation_lock_ids(caps: Mapping[str, RelationCap] | None, ends: Iterable[tu
     return sorted(targets)
 
 
+def _micros(at: datetime) -> int:
+    """Whole microseconds since the Unix epoch, so a time ranks against the write orders in a tracker.
+
+    @param at (datetime): the time.
+    @return (int): microseconds since 1970-01-01T00:00:00Z.
+    """
+    return (aware(at) - _EPOCH) // timedelta(microseconds=1)
+
+
 class Contradictions:
     def __init__(
         self,
@@ -3078,7 +3090,7 @@ class Contradictions:
             if rel.invalidated_by is not None and rel.invalidated_at is not None:
                 self._ended[rel.id] = (rel.invalidated_by, rel.invalidated_at)
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
-                self._past.setdefault(key, {})[rel.id] = (*self.rank(rel), aware(rel.created_at))
+                self._past.setdefault(key, {})[rel.id] = (*self.rank(rel), _micros(rel.created_at))
         for rel in current:
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
                 self._seat(key, rel.id, (*self.rank(rel), 0))

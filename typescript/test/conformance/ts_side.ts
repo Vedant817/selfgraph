@@ -71,6 +71,7 @@ import type {
 import {
   checkCitations,
   checkGeneratedProperties,
+  DefaultResolver,
   FalkorDBStore,
   fromNeo4jOntology,
   fromTables,
@@ -313,6 +314,8 @@ const TABLES = [
       { name: "slots", type: "int4range" },
       { name: "tags", type: "integer[]" },
       { name: "untyped" },
+      { name: "state", type: "enum('created','updated')" },
+      { name: "shape", type: "set('point','int')" },
     ],
   },
   {
@@ -1043,6 +1046,67 @@ function resolvedExtractedNames(): { extraction: unknown; warnings: unknown } {
   return { extraction: toJsonable(extraction), warnings: toJsonable(warnings) };
 }
 
+const SHARED_ALIAS_PAIRS: [string, string, string[], string, string[]][] = [
+  ["Person", "John Smith", ["John"], "John Carter", ["John"]],
+  ["Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama"]],
+  ["Organization", "Global Ventures", ["Global"], "Global Foods", ["Global"]],
+  ["Organization", "Apple", ["AI"], "Anthropic", ["AI"]],
+  ["Organization", "Acme Holdings", ["Inc"], "Zenith Labs", ["Inc"]],
+  ["Organization", "Acme Ltd", ["2024"], "Zenith Labs", ["2024"]],
+  ["Person", "Barack Obama", ["President Obama"], "Barack H. Obama", ["President Obama"]],
+  ["Person", "Barack Obama", ["Obama"], "Barack H. Obama", ["Obama"]],
+  ["Organization", "International Business Machines", ["IBM"], "IBM Corp", ["IBM"]],
+  ["Person", "Obama", [], "Barack Obama", ["Obama"]],
+  ["Person", "Jay", ["jd"], "J D", ["JD"]],
+  ["Person", "Adam Smith", ["Mr. Smith"], "Will Smith", ["Mr. Smith"]],
+  ["Person", "Adam Smith", ["Dr. Smith"], "Will Smith", ["Dr. Smith"]],
+  ["Organization", "United States", ["US"], "U.S. Steel", ["US"]],
+  ["Location", "United States", ["US"], "United States of America", ["US"]],
+  ["Organization", "United Nations", ["UN"], "U.N.", ["UN"]],
+  ["Organization", "International Business Machines", ["IBM"], "Big Blue", ["IBM"]],
+  ["Organization", "American Airlines", ["AA"], "Alcoholics Anonymous", ["AA"]],
+  ["Organization", "Associated Press", ["AP"], "Advanced Placement", ["AP"]],
+  ["Person", "John Smith", ["John"], "John Carter", ["John."]],
+  ["Person", "John Smith", ["John"], "Jon Carter", ["Jon"]],
+  ["Person", "Barack Obama", ["Obama"], "Michelle Obama", ["Obama."]],
+  ["Organization", "Global Ventures", ["Global"], "Global Foods", ["Global."]],
+];
+
+/**
+ * Score each pair in both directions, exact and fuzzy, for whether the default resolver merges them on a shared alias.
+ *
+ * @return (unknown[]): for each pair the reason or null of the candidate scored against the stored entity, both ways, then fuzzy.
+ */
+function sharedAliasVerdicts(): unknown[] {
+  const at = new Date("2024-01-01T00:00:00Z");
+  const stored = (type: string, name: string, aliases: string[]) => ({
+    id: ids.entityId(type, name),
+    type,
+    name,
+    aliases,
+    external_ids: {},
+    properties: {},
+    source_count: 0,
+    created_at: at,
+    updated_at: at,
+    warnings: [],
+    outcome: null,
+    relevance: null,
+    relevance_at: null,
+    placeholder: false,
+  });
+  const reason = (r: DefaultResolver, t: string, n: string, a: string[], other: string, otherAliases: string[]) => {
+    const hit = r.score(EntityInput.parse({ type: t, name: n, aliases: a }), stored(t, other, otherAliases));
+    return hit && [hit[0], hit[1]];
+  };
+  return SHARED_ALIAS_PAIRS.map(([t, n, a, other, otherAliases]) =>
+    [false, true].flatMap((fuzzy) => {
+      const r = new DefaultResolver({ fuzzy });
+      return [reason(r, t, n, a, other, otherAliases), reason(r, t, other, otherAliases, n, a)];
+    }),
+  );
+}
+
 /**
  * Assemble extracted entities where some are blank or invalid, with a relation to each, and their warnings.
  *
@@ -1161,6 +1225,7 @@ export function schemaWarnings(): {
   lenient_event_times: Array<string | null>;
   repeated_extracted_relations: { extraction: unknown; warnings: unknown };
   resolved_extracted_names: { extraction: unknown; warnings: unknown };
+  shared_alias_verdicts: unknown[];
   dropped_extracted_entities: { extraction: unknown; warnings: unknown };
   dropped_extracted_items: { extraction: unknown; warnings: unknown };
   credential_masking: { mask: string; redact: string; redact_many: string; internal: string };
@@ -1470,6 +1535,7 @@ export function schemaWarnings(): {
     ),
     repeated_extracted_relations: repeatedExtractedRelations(),
     resolved_extracted_names: resolvedExtractedNames(),
+    shared_alias_verdicts: sharedAliasVerdicts(),
     dropped_extracted_entities: droppedExtractedEntities(),
     dropped_extracted_items: droppedExtractedItems(),
     lenient_event_times: LENIENT_EVENT_TIMES.map((value) => {
@@ -1620,6 +1686,15 @@ const CODE_IGNORE_CASES: Array<[Array<[string, string]>, string[]]> = [
   [
     [[`[a-c-e]x\n[a-b--c]y\n[\\--a]z\n[!]]w\na**/b\n${"*a".repeat(10)}b`, ""]],
     ["dx", "-x", "-y", ".y", "Zz", "]w", "aw", "ab", "ax/b", "a".repeat(40), `${"a".repeat(10)}b`],
+  ],
+  [
+    [
+      [
+        "_[[:digit:]]\n[[:lower:]][![:alpha:]]\n[[:upper:]][[:xdigit:]]\n[[:punct:]]b\n[[:digit:]-z]c\n[[:alpha:]]\n[a-[:digit:]]\n[[:blank:]]e\n[[:nope:]]c",
+        "",
+      ],
+    ],
+    ["_5", "a1", "AF", "Ag", "!b", "-c", "bc", "é", "0d]", " e", "\te"],
   ],
 ];
 const SYNC_GLOB_CASES: Array<[string, string[]]> = [
@@ -5371,6 +5446,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.rows_folded = await rowsFolded(graph);
   out.placeholders = await placeholders(graph);
   out.markdown_chunking = await markdownChunking(graph);
+  out.tied_move = await tiedMove(graph);
   out.passage_seeds = await passageSeeds(graph);
   out.namespaces = await namespaceList(graph);
   return out;
@@ -5403,9 +5479,44 @@ async function namespaceList(graph: SelfGraph): Promise<Record<string, unknown>>
   };
 }
 
+const ARABIC_LIST = "مقدمة قصيرة هنا\n١. البند الأول في القائمة\nسطر آخر بعد القائمة\n٢. البند الثاني\n";
 const MARKDOWN_DOC =
   "Intro about Acme.\n\n# Guide #\nAnn works at Acme.\n\n```sh\n# not a heading\n```\n## Install\r\n" +
   "Ann installs the Widget with a long install command.\n### \n#### Deep\nrocket \u{1f680} text\n# Other\nlast";
+
+/**
+ * Move a retired relation to the date of others at a max_count endpoint under supersede.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated case.
+ * @return (Promise<unknown>): the warning codes of the second insert, then the companies valid now and in 2019 and 2021.
+ */
+async function tiedMove(graph: SelfGraph): Promise<unknown> {
+  const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_tied_move`,
+    schema,
+    contradiction: "supersede",
+  });
+  const jobs = (...pairs: Array<[string, string]>) => ({
+    entities: [{ type: "Person", name: "Ann" }, ...pairs.map(([name]) => ({ type: "Company", name }))],
+    relations: pairs.map(([name, day]) => ({
+      from_entity: "person:ann",
+      type: "WORKS_AT",
+      to_entity: `company:${name}`,
+      event_time: day,
+    })),
+  });
+  await g.insert.facts(jobs(["initech", "2019-01-01"], ["globex", "2020-01-01"]));
+  const moved = await g.insert.facts(jobs(["initech", "2020-01-01"], ["acme", "2020-01-01"]));
+  const asOf: string[][] = [];
+  for (const day of ["2019-06-01", "2021-01-01"])
+    asOf.push((await g.neighbors("person:ann", { as_of: day })).relations.map((r) => r.to_entity));
+  return {
+    warnings: moved.warnings.map((w) => w.code),
+    current: (await g.relations.list()).items.map((r) => r.to_entity),
+    as_of: asOf,
+  };
+}
 
 /**
  * Chunk markdown by heading, store each chunk's section, and show it above the retrieved passages.
@@ -5429,8 +5540,12 @@ async function markdownChunking(graph: SelfGraph): Promise<unknown> {
       "# List\n" + "- item with detail\n".repeat(200),
       "# Table\n" + ("| A | B |\n| --- | --- |\n" + "| row | value |\n".repeat(10) + "\n").repeat(4),
       "| Region | FY2024 | FY2023 |\n|---|---|---|\n" + "| Aurora | 917 | 608 |\n".repeat(24),
+      "# Setup\n```npm install``` installs it.\n- ```a`\n# Pricing\nbody",
     ].map((doc) =>
       chunkMarkdown(doc, { max_tokens: 64 }).map((c) => [c.text, c.start_offset, c.end_offset, c.section]),
+    ),
+    arabic_list: [20, 40].map((size) =>
+      chunkMarkdown(ARABIC_LIST, { max_tokens: size, overlap_tokens: 0 }).map((c) => c.text),
     ),
     stored: stored.sort((a, b) => Number(a.index) - Number(b.index)),
     context: (await g.retrieve("Ann widget install")).context,

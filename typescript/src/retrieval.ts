@@ -1108,12 +1108,13 @@ async function visibleAt(
 }
 
 /**
- * Fetch the outgoing and incoming relations of some entities, both sides at once. With asOf, each relation is read as the version valid then; its other entity is visible through it, so only one whose other entity is gone is dropped.
+ * Fetch the requested relations, reading both directions concurrently when needed. With asOf, each relation is read as the version valid then; its other entity is visible through it, so only one whose other entity is gone is dropped.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param nodes (string[]): the entity ids to expand.
  * @param asOf (AsOf | null): read the relations valid at this time instead of the current ones.
+ * @param direction (Direction): read outgoing, incoming or both sides.
  * @return ([Relation[], Relation[]]): the outgoing and the incoming relations.
  */
 async function adjacent(
@@ -1121,15 +1122,18 @@ async function adjacent(
   ns: string,
   nodes: string[],
   asOf: ops.AsOf | null,
+  direction: Direction = "both",
 ): Promise<[Relation[], Relation[]]> {
   if (asOf === null) {
     const page = (filter: { from_in?: string[]; to_in?: string[] }) => (skip: number, limit: number) =>
       ops.listRelations(store, ns, { skip, limit, ...filter });
+    if (direction === "out") return [await ops.scan(page({ from_in: nodes })), []];
+    if (direction === "in") return [[], await ops.scan(page({ to_in: nodes }))];
     return Promise.all([ops.scan(page({ from_in: nodes })), ops.scan(page({ to_in: nodes }))]);
   }
   const [out, inc] = await Promise.all([
-    ops.relationsAsOf(store, ns, asOf, { from_in: nodes }, true),
-    ops.relationsAsOf(store, ns, asOf, { to_in: nodes }, true),
+    direction === "in" ? [] : ops.relationsAsOf(store, ns, asOf, { from_in: nodes }, true),
+    direction === "out" ? [] : ops.relationsAsOf(store, ns, asOf, { to_in: nodes }, true),
   ]);
   if (ops.explicit(asOf) === null) return [out, inc];
   const others = [...new Set([...out.map((r) => r.to_entity), ...inc.map((r) => r.from_entity)])];
@@ -1138,12 +1142,13 @@ async function adjacent(
 }
 
 /**
- * Fetch each entity's outgoing then incoming relations; one-sided queries, as OR scans every edge. Each page of entities is read as a few smaller id batches in parallel, which engines that serve one query per session run on separate cores.
+ * Fetch each entity's requested relations; one-sided queries, as OR scans every edge. Each page of entities is read as a few smaller id batches in parallel, which engines that serve one query per session run on separate cores.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to read.
  * @param nodes (string[]): the entity ids to expand.
  * @param asOf (AsOf | null): read the relations valid at this time instead of the current ones.
+ * @param direction (Direction): read outgoing, incoming or both sides.
  * @return (Map<string, Relation[]>): each entity's adjacent relations.
  */
 export async function neighbors(
@@ -1151,6 +1156,7 @@ export async function neighbors(
   ns: string,
   nodes: string[],
   asOf: ops.AsOf | null = null,
+  direction: Direction = "both",
 ): Promise<Map<string, Relation[]>> {
   const outgoing = new Map<string, Relation[]>(nodes.map((n) => [n, []]));
   const incoming = new Map<string, Relation[]>(nodes.map((n) => [n, []]));
@@ -1159,10 +1165,10 @@ export async function neighbors(
     const parts: string[][] = [];
     const size = Math.ceil(PAGE / NEIGHBOR_PARTS);
     for (let i = 0; i < chunk.length; i += size) parts.push(chunk.slice(i, i + size));
-    for (const [out, inc] of await Promise.all(parts.map((part) => adjacent(store, ns, part, asOf)))) {
+    for (const [out, inc] of await Promise.all(parts.map((part) => adjacent(store, ns, part, asOf, direction)))) {
       for (const rel of out) outgoing.get(rel.from_entity)?.push(rel);
       for (const rel of inc) {
-        if (rel.from_entity !== rel.to_entity) incoming.get(rel.to_entity)?.push(rel);
+        if (direction === "in" || rel.from_entity !== rel.to_entity) incoming.get(rel.to_entity)?.push(rel);
       }
     }
   }
@@ -3003,7 +3009,7 @@ async function walk(
   let level = [...known.keys()];
   let truncated = false;
   for (let hop = 1; (depth === null || hop <= depth) && level.length; hop++) {
-    const adjacency = await neighbors(store, ns, level, asOf);
+    const adjacency = await neighbors(store, ns, level, asOf, direction);
     const first = new Map<string, Relation>();
     for (const node of level) {
       for (const [rel, other] of steps(adjacency.get(node) ?? [], node, direction, types)) {

@@ -2602,7 +2602,7 @@ async function typedEdgeVersions(
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param rid (string): the relation id.
- * @param at (AsOf | null): fetch the version valid at this time (see readAt) instead of the current one.
+ * @param at (AsOf | null): fetch the version valid at this time (see readAt) instead of the current one, with source_count recounted for at.known.
  * @return (Promise<Relation | null>): the current version, or null.
  */
 export async function getRelationCurrent(
@@ -2612,8 +2612,10 @@ export async function getRelationCurrent(
   at: AsOf | null = null,
 ): Promise<Relation | null> {
   requireStr("relation id", rid);
-  if (at !== null && (!at.scheduled || at.scheduled.has(rid)))
-    return versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
+  if (at !== null && (!at.scheduled || at.scheduled.has(rid))) {
+    const picked = versionAsOf((await typedEdgeVersions(runner, ns, rid, isRelationType)).map(relationOf), at);
+    return picked === null ? null : (await withKnownSources(runner, ns, [picked], at.known))[0]!;
+  }
   const edge = await runner.getCurrentEdge(ns, rid);
   return edge === null || !isRelationType(edge.type) ? null : relationOf(edge);
 }

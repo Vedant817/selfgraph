@@ -50,6 +50,20 @@ it("307 rejects a non-list columns value", () => {
   }
 });
 
+it("1531 ignores type words inside quoted values", () => {
+  const types = [
+    ["enum('created','updated')", "string"],
+    ["set('point','int')", "string"],
+    ["ENUM('it''s a date','x')", "string"],
+    ["enum('created','upda", "string"],
+    ["date default 'json'", "datetime"],
+    ["int unsigned", "integer"],
+  ];
+  const columns = types.map(([type], i) => ({ name: `c${i}`, type }));
+  const schema = fromTables([{ name: "orders", columns }]);
+  expect(schema.entities[0]!.properties.map((prop) => prop.type)).toEqual(types.map(([, mapped]) => mapped));
+});
+
 it("309 distinguishes schema-qualified table names", async () => {
   const schema = fromTables([
     { name: "sales.users", columns: [{ name: "support_id", references: "support.users" }] },

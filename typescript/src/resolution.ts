@@ -224,6 +224,23 @@ function scored(a: Surface, b: Surface, floor: number): number {
   return common < need ? jaccard : Math.max(jaroWinkler(a.folded, b.folded), jaccard);
 }
 
+const ALL_DIGITS = new RegExp(`^[${DECIMAL_CLASS}]+$`, "u");
+const ACRONYM_MAX = 4;
+const HONORIFICS = new Set([
+  "mr",
+  "mrs",
+  "ms",
+  "miss",
+  "mx",
+  "dr",
+  "prof",
+  "professor",
+  "sir",
+  "dame",
+  "lord",
+  "lady",
+  "rev",
+]);
 const NUMBERS = new RegExp(`[${DECIMAL_CLASS}]+[${LETTER_CLASS}]*`, "gu");
 const DECIMAL_CHAR = new RegExp(`^[${DECIMAL_CLASS}]$`, "u");
 const TRAILING_CAPITAL = new RegExp(
@@ -357,6 +374,82 @@ function surfaceMatch(candidate: ParsedEntityInput, ent: Entity): boolean {
   return [...formsOf(candidate.name, mergeableAliases(candidate.aliases))].some((f) => forms.has(f));
 }
 
+/**
+ * Join the first letter of each word of a name.
+ *
+ * @param name (string): the entity name.
+ * @return (string): the initialism the name spells, folded.
+ */
+function initials(name: string): string {
+  return words(name)
+    .map((w) => [...w][0] ?? "")
+    .join("");
+}
+
+/**
+ * Report whether a name begins with an acronym's letters and then carries more words, as U.S. Steel does for US.
+ *
+ * @param name (string): the entity name.
+ * @param initial (string): the folded acronym.
+ * @return (boolean): true when the name's leading words spell the acronym and other words follow, corporate suffixes aside.
+ */
+function embeds(name: string, initial: string): boolean {
+  const core = words(name).filter((w) => !ids.ENTITY_SUFFIXES.has(w));
+  let spelled = "";
+  for (const [i, word] of core.entries()) {
+    spelled += word;
+    if (!initial.startsWith(spelled)) return false;
+    if (spelled === initial) return i < core.length - 1;
+  }
+  return false;
+}
+
+/**
+ * Report whether a shared alias says too little to tie two differently named entities together: a corporate suffix or number, an uppercase acronym of at most four letters that no name spells, that both names spell out as their own initials, or that a longer name carries inside it, or a word or words that only part of a name holds when the names conflict. Honorifics such as Mr. and Dr. count for nothing in any of these.
+ *
+ * @param raw (string): the alias as written.
+ * @param names ([string, string]): the two entities' names.
+ * @return (boolean): true when the alias is generic.
+ */
+function genericAlias(raw: string, names: readonly [string, string]): boolean {
+  const parts = words(raw);
+  const core = parts.filter((w) => !HONORIFICS.has(w));
+  if (core.every((w) => ids.ENTITY_SUFFIXES.has(w) || ALL_DIGITS.test(w))) return true;
+  const initial = parts.join("");
+  if (raw !== raw.toLowerCase() && raw === raw.toUpperCase() && cpLen(initial) <= ACRONYM_MAX) {
+    const spelled = names.map((n) => initials(n) === initial || words(n).join("") === initial);
+    const expanded = names.map((n) => initials(n) === initial && words(n).join("") !== initial);
+    return !spelled.some(Boolean) || expanded.every(Boolean) || names.some((n) => embeds(n, initial));
+  }
+  const mine = new Set(core);
+  const part = names.some((n) => {
+    const theirs = new Set(words(n).filter((w) => !HONORIFICS.has(w)));
+    return mine.size < theirs.size && [...mine].every((w) => theirs.has(w));
+  });
+  return part && distinctNames(names[0], names[1]);
+}
+
+/**
+ * Report whether the surface forms two entities share are enough to merge them. A shared name always is. When only aliases are shared and the names differ, one alias must be specific to both.
+ *
+ * @param candidate (ParsedEntityInput): the candidate entity.
+ * @param ent (Entity): the existing entity.
+ * @return (boolean): true when the shared forms tie the entities together.
+ */
+function aliasBinds(candidate: ParsedEntityInput, ent: Entity): boolean {
+  const theirs = formsOf(ent.name, mergeableAliases(ent.aliases));
+  const shared = new Set(
+    [...formsOf(candidate.name, mergeableAliases(candidate.aliases))].filter((f) => theirs.has(f)),
+  );
+  if (shared.size === 0) return false;
+  const named = formsOf(candidate.name, [ent.name]);
+  if ([...shared].some((f) => named.has(f))) return true;
+  const names: [string, string] = [candidate.name, ent.name];
+  return [...mergeableAliases(candidate.aliases), ...mergeableAliases(ent.aliases)].some(
+    (raw) => shared.has(fold(pySplit(raw).join(" "))) && !genericAlias(raw, names),
+  );
+}
+
 const FORMS_CACHE_LIMIT = 1 << 16;
 const formsCache = new Map<string, ReadonlySet<string>>();
 
@@ -488,7 +581,6 @@ export class DefaultResolver implements EntityResolver {
   private scorer(candidate: ParsedEntityInput): (ent: Entity) => [number, string] | null {
     const ctype = ops.cleanText(candidate.type);
     const ckey = ops.entityTypeKey(ctype);
-    const forms = formsOf(candidate.name, mergeableAliases(candidate.aliases));
     const names = [candidate.name, ...mergeableAliases(candidate.aliases)];
     let derived: string | undefined;
     const cid = (): string => {
@@ -505,12 +597,12 @@ export class DefaultResolver implements EntityResolver {
       )
         return null;
       if (ckey === FALLBACK_KEY && ekey !== ckey) {
-        return overlaps(forms, formsOf(ent.name, mergeableAliases(ent.aliases))) ? [ALIAS_CONFIDENCE, "alias"] : null;
+        return aliasBinds(candidate, ent) ? [ALIAS_CONFIDENCE, "alias"] : null;
       }
       if (Object.entries(ent.external_ids).some(([key, value]) => candidate.external_ids[key] === value)) {
         return [1, "external_id"];
       }
-      if (overlaps(forms, formsOf(ent.name, mergeableAliases(ent.aliases)))) return [ALIAS_CONFIDENCE, "alias"];
+      if (aliasBinds(candidate, ent)) return [ALIAS_CONFIDENCE, "alias"];
       if (this.fuzzy && ekey === ckey) {
         const similarity = this.similarity(names, [ent.name, ...mergeableAliases(ent.aliases)]);
         if (similarity >= this.threshold) return [similarity, "similarity"];
@@ -524,16 +616,19 @@ export class DefaultResolver implements EntityResolver {
    *
    * @param names (readonly string[]): the candidate's name and aliases.
    * @param others (readonly string[]): the existing entity's name and aliases.
-   * @return (number): the highest similarity of a pair that may merge, 0 when none may.
+   * @return (number): the highest similarity of a pair that may merge, 0 when none may. Forms that fold alike belong to the alias signal and never score here.
    */
   private similarity(names: readonly string[], others: readonly string[]): number {
     const theirs = others.map((b) => [b, surfaceOf(b)] as const);
+    const pair = [names[0]!, others[0]!] as const;
     let best = 0;
-    for (const a of names) {
+    for (const [i, a] of names.entries()) {
       const mine = surfaceOf(a);
-      for (const [b, form] of theirs) {
+      for (const [j, [b, form]] of theirs.entries()) {
         const sim = scored(mine, form, this.threshold);
-        if (sim > best && sim >= this.threshold && !distinctNames(a, b, this.threshold)) best = sim;
+        if (sim <= best || sim < this.threshold || mine.folded === form.folded) continue;
+        if ((i && genericAlias(a, pair)) || (j && genericAlias(b, pair))) continue;
+        if (!distinctNames(a, b, this.threshold)) best = sim;
       }
     }
     return best;

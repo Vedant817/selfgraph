@@ -405,6 +405,16 @@ def test_a_child_type_with_the_same_name_is_a_different_entity_without_resolutio
     assert [w.code for w in merged.warnings] == ["entity_merged", "contradiction"]
 
 
+def test_a_moved_relation_that_ties_with_a_retired_one_is_ranked():
+    g = fresh_graph("contra", schema=SPEC, contradiction="supersede")
+    run(g.insert.facts({"entities": PEOPLE, "relations": [works_at("initech", 2019), works_at("globex", 2020)]}))
+    run(g.insert.facts({"entities": [], "relations": [works_at("initech", 2020), works_at("acme", 2020)]}))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
+    for when, company in {"2019-06-01": "initech", "2021-01-01": "acme"}.items():
+        found = run(g.neighbors("person:ann", as_of=when)).relations
+        assert [r.to_entity for r in found] == [f"company:{company}"]
+
+
 def test_equal_effective_times_are_not_out_of_order():
     at = utc(2024)
     g = graph(contradiction="supersede")

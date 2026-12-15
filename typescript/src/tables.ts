@@ -6,6 +6,7 @@ import { type ParsedSchema, Schema } from "./schema.js";
 import { spaced, stem } from "./terms.js";
 import { checkOptions, typeName } from "./validate.js";
 
+const QUOTED = /'[^']*'?/g;
 const TYPES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^_|\[|array|range/, "string"],
   [/bool/, "boolean"],
@@ -63,13 +64,13 @@ function typeNameOf(table: string): string {
 }
 
 /**
- * Map a SQL column type to the nearest SelfGraph property type.
+ * Map a SQL column type to the nearest SelfGraph property type, ignoring quoted values such as those of an enum.
  *
  * @param sqlType (unknown): the column type text, or null.
  * @return (string): the property type, string when nothing closer fits.
  */
 function propertyType(sqlType: unknown): string {
-  const text = sqlType ? pyStr(sqlType).toLowerCase() : "";
+  const text = sqlType ? pyStr(sqlType).replace(QUOTED, "").toLowerCase() : "";
   for (const [pattern, mapped] of TYPES) if (pattern.test(text)) return mapped;
   return "string";
 }

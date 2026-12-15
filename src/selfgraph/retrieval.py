@@ -1439,9 +1439,9 @@ async def _visible_at(
 
 
 async def _adjacent(
-    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None
+    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None, direction: str = "both"
 ) -> tuple[list[Relation], list[Relation]]:
-    """Fetch the outgoing and incoming relations of some entities, both sides at once.
+    """Fetch the requested relations, reading both directions concurrently when needed.
 
     With as_of, each relation is read as the version valid then; its other entity is visible through it, so only
     one whose other entity is gone is dropped.
@@ -1450,16 +1450,24 @@ async def _adjacent(
     @param ns (str): the namespace to read.
     @param nodes (list[str]): the entity ids to expand.
     @param as_of (AsOf | None): read the relations valid at this time instead of the current ones.
+    @param direction (str): read outgoing, incoming or both sides.
     @return (tuple[list[Relation], list[Relation]]): the outgoing and the incoming relations.
     """
     if as_of is None:
         fetch = partial(_ops.list_relations, graph.store, ns, from_entity=None, type=None, to_entity=None)
+        if direction == "out":
+            return await _paged(partial(fetch, from_in=nodes)), []
+        if direction == "in":
+            return [], await _paged(partial(fetch, to_in=nodes))
         out, inc = await asyncio.gather(_paged(partial(fetch, from_in=nodes)), _paged(partial(fetch, to_in=nodes)))
         return out, inc
-    out, inc = await asyncio.gather(
-        _ops.relations_as_of(graph.store, ns, as_of, from_in=nodes, count_sources=True),
-        _ops.relations_as_of(graph.store, ns, as_of, to_in=nodes, count_sources=True),
-    )
+    history = partial(_ops.relations_as_of, graph.store, ns, as_of, count_sources=True)
+    if direction == "out":
+        out, inc = await history(from_in=nodes), []
+    elif direction == "in":
+        out, inc = [], await history(to_in=nodes)
+    else:
+        out, inc = await asyncio.gather(history(from_in=nodes), history(to_in=nodes))
     if _ops.explicit(as_of) is None:
         return out, inc
     others = list(dict.fromkeys([*(r.to_entity for r in out), *(r.from_entity for r in inc)]))
@@ -1468,9 +1476,9 @@ async def _adjacent(
 
 
 async def _neighbors(
-    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None = None
+    graph: SelfGraph, ns: str, nodes: list[str], as_of: AsOf | None = None, direction: str = "both"
 ) -> dict[str, list[Relation]]:
-    """Fetch each entity's outgoing then incoming relations; one-sided queries, as OR scans every edge.
+    """Fetch each entity's requested relations; one-sided queries, as OR scans every edge.
 
     Each page of entities is read as a few smaller id batches in parallel, which engines that serve one query per
     session run on separate cores.
@@ -1479,6 +1487,7 @@ async def _neighbors(
     @param ns (str): the namespace to read.
     @param nodes (list[str]): the entity ids to expand.
     @param as_of (AsOf | None): read the relations valid at this time instead of the current ones.
+    @param direction (str): read outgoing, incoming or both sides.
     @return (dict[str, list[Relation]]): each entity's adjacent relations.
     """
     outgoing: dict[str, list[Relation]] = {n: [] for n in nodes}
@@ -1487,11 +1496,11 @@ async def _neighbors(
         chunk = nodes[start : start + _PAGE]
         size = -(-_PAGE // _NEIGHBOR_PARTS)
         parts = [chunk[i : i + size] for i in range(0, len(chunk), size)]
-        for out, inc in await asyncio.gather(*(_adjacent(graph, ns, part, as_of) for part in parts)):
+        for out, inc in await asyncio.gather(*(_adjacent(graph, ns, part, as_of, direction) for part in parts)):
             for rel in out:
                 outgoing[rel.from_entity].append(rel)
             for rel in inc:
-                if rel.from_entity != rel.to_entity:
+                if direction == "in" or rel.from_entity != rel.to_entity:
                     incoming[rel.to_entity].append(rel)
     return {n: outgoing[n] + incoming[n] for n in nodes}
 
@@ -2559,7 +2568,7 @@ async def _walk(
     hop = 0
     while level and hop != depth:
         hop += 1
-        adjacency = await _neighbors(graph, ns, level, as_of)
+        adjacency = await _neighbors(graph, ns, level, as_of, direction)
         first: dict[str, Relation] = {}
         for node in level:
             for rel, other, _ in _steps(adjacency[node], node, direction, types):

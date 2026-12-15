@@ -12,6 +12,7 @@ from .terms import _spaced, stem
 __all__ = ["from_tables"]
 
 _WORD = re.compile(f"[{ALNUM_CLASS}]+")
+_QUOTED = re.compile(r"'[^']*'?")
 _TYPES = (
     (re.compile(r"^_|\[|array|range"), "string"),
     (re.compile(r"bool"), "boolean"),
@@ -45,12 +46,12 @@ def _type_name(table: str) -> str:
 
 
 def _property_type(sql_type: Any) -> str:
-    """Map a SQL column type to the nearest SelfGraph property type.
+    """Map a SQL column type to the nearest SelfGraph property type, ignoring quoted values such as those of an enum.
 
     @param sql_type (Any): the column type text, or None.
     @return (str): the property type, string when nothing closer fits.
     """
-    text = str(sql_type or "").lower()
+    text = _QUOTED.sub("", str(sql_type or "")).lower()
     for pattern, mapped in _TYPES:
         if pattern.search(text):
             return mapped
