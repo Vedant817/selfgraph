@@ -3,8 +3,8 @@ from __future__ import annotations
 import errno
 import functools
 import json
+import os
 import re
-import shutil
 import socket
 import sys
 import unicodedata
@@ -267,9 +267,9 @@ HINTS: dict[ErrorCode, str] = {
     ),
     "store_not_started": (
         "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the "
-        "message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, "
-        "`SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, "
-        "then reconnect. Do not switch the store to `sqlite` unless the user asks."
+        "message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node "
+        "(`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start "
+        "command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks."
     ),
     "store_auth_failed": (
         "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, "
@@ -644,12 +644,30 @@ RETYPE_HINT = "use entities.retype to change its type"
 KEY_SOURCES = "api_key in the llm config (or SELFGRAPH_LLM_API_KEY)"
 
 
+def on_path(name: str) -> str | None:
+    """Find an executable in the non-empty PATH entries only.
+
+    shutil.which reads an empty entry, such as a trailing colon, as the working folder, so a cloned repo's own
+    `./docker` would run; this lookup skips those entries, as the TypeScript SDK does.
+
+    @param name (str): the command, such as docker.
+    @return (str | None): the path of the first executable file with that name, or None when no entry holds one.
+    """
+    suffixes = os.environ.get("PATHEXT", ".EXE").split(";") if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        for suffix in suffixes if folder else ():
+            path = os.path.join(folder, name + suffix)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
 def pip_command() -> list[str]:
     """The command that installs packages into this interpreter, through uv when it is on the path.
 
     @return (list[str]): the command, before the package specs.
     """
-    uv = shutil.which("uv")
+    uv = on_path("uv")
     return [uv, "pip", "install", "--python", sys.executable] if uv else [sys.executable, "-m", "pip", "install"]
 
 

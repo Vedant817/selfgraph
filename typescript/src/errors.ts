@@ -90,7 +90,7 @@ export const HINTS = {
   store_migration_required:
     "An earlier SelfGraph stored this project's graph in a Kuzu file, and the default store is now HydraDB. Run the commands in the message in order: install the `kuzu` package if the message names it, run `selfgraph migrate` to copy the graph into HydraDB with its history, then run `selfgraph install` again for each agent so its MCP entry runs this release. Or set the store to `kuzu` to keep using that file. Do not delete the Kuzu file.",
   store_not_started:
-    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any, then run the start command in the message, or set `start_local` (`--start-local`, `SELFGRAPH_START_LOCAL=1`) so SelfGraph starts the node with HydraDB's `graph-node` or Docker from PATH, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
+    "No HydraDB node is running for this project, or another project's node holds its port. Stop the node the message names, if any. Then install Docker or HydraDB's `graph-node` on PATH so SelfGraph starts the node (`start_local` is on unless `--no-start-local` or `SELFGRAPH_START_LOCAL=0` turns it off), or run the start command in the message, then reconnect. Do not switch the store to `sqlite` unless the user asks.",
   store_auth_failed:
     "The backend credentials are missing or were rejected. Supply valid credentials with `auth`, `--auth`, or `SELFGRAPH_AUTH`, then reconnect. Keep credentials out of source code and error reports.",
   unsupported_store_version: "Upgrade HydraDB to at least the version named in the error, then reconnect.",

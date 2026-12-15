@@ -31,6 +31,7 @@ from ._serde import (
     R_CONSIDERED,
     _dumps,
     _loads,
+    _parse_iso,
     decode_entity,
     decode_evidence,
     from_iso,
@@ -2695,22 +2696,41 @@ async def _undo_revision(runner: Any, ns: str, rec: MergeRecord, rw: MergeRewrit
     return edges[-1]
 
 
-async def _withdrawal(runner: Any, ns: str, rows: list[dict[str, Any]]) -> tuple[str, datetime] | None:
-    """The source version and time that withdrew the last of a relation's evidence, when every record was replaced.
+async def _withdrawal(runner: Any, ns: str, rows: list[dict[str, Any]]) -> tuple[str, datetime, datetime] | None:
+    """The source version that withdrew the last of a relation's evidence, when every record was replaced.
 
     Evidence recorded by hand has no stored version and always counts, as in _ops.replace_source.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
     @param rows (list[dict[str, Any]]): the stored evidence nodes of a relation.
-    @return (tuple[str, datetime] | None): the replacing version and when it replaced, or None when any record stands.
+    @return (tuple[str, datetime, datetime] | None): the replacing version, when it replaced, and when the last
+        replacement was stored, or None when any record stands.
     """
     stored = await _ops._nodes_by_id(runner, ns, L_SOURCE_VERSION, _ops._dedup_list(r["source_version"] for r in rows))
     marks = [stored.get(r["source_version"], {}) for r in rows]
     if not marks or not all(m.get("replaced_by") for m in marks):
         return None
     last = max(marks, key=lambda m: m["replaced_at"])
-    return last["replaced_by"], from_iso(last["replaced_at"])
+    stored_at = [_loads(m.get("replacements_json"), [{}])[-1].get("known_at") or m["replaced_at"] for m in marks]
+    return last["replaced_by"], _parse_iso(last["replaced_at"]), max(map(_parse_iso, stored_at))
+
+
+async def _stood_at(runner: Any, ns: str, rid: str, at: datetime) -> datetime | None:
+    """The last time a relation is known to have been current on its own around a merge.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param rid (str): the relation id.
+    @param at (datetime): when a merge was stored.
+    @return (datetime | None): when its current version was stored if that is after the merge, else at, or None when
+        the relation was retired or not stored just before the merge.
+    """
+    versions = await _ops.list_relation_versions(runner, ns, rid, newest_first=True)
+    if versions and versions[0].is_current and versions[0].created_at > at:
+        return versions[0].created_at
+    before = next((v for v in versions if v.created_at < at), None)
+    return None if before is None or before.invalidated_at is not None else at
 
 
 def _moved_to(rw: MergeRewrite, new_id: str, rewritten: dict[str, Any], existed: bool) -> MergeRewrite:
@@ -2822,7 +2842,8 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     the merge, a relation the merge dropped as a self-loop is restored with the evidence its rewrite recorded, and a
     relation the merge created on the survivor is removed with all its
     versions, and its original is written back as the current relation of the absorbed entity, or retired again when
-    a replaced source retired its last version, so an unmerge never reasserts a withdrawn fact; one a contradiction
+    a replaced source retired its last version, so an unmerge never reasserts a withdrawn fact, while one
+    stated by hand after its source withdrew it stays current; one a contradiction
     retired comes back current, since the conflict came from the merged identity. Each evidence row records the
     merges whose rewrite wrote it, so the restored relation takes exactly the rows this merge carried, and a survivor
     relation that a direct statement or another live merge still backs stays, with its other evidence, its recounted
@@ -2925,6 +2946,7 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
     gone: list[dict[str, Any]] = []
     undone: list[dict[str, Any]] = []
     superseded: list[tuple[Relation, Relation]] = []
+    stood: dict[str, datetime] = {}
     relations = []
     for rw in (r for r in rec.rewrites if r.kind == "relation"):
         original, rewritten = RelationInput.model_validate(rw.original), RelationInput.model_validate(rw.rewritten)
@@ -3007,6 +3029,9 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
             )
         if withdrawn:
             superseded.append((rel, versions[0]))
+        stood.setdefault(rel.id, rec.created_at)
+        if versions and versions[0].is_current and not kept:
+            stood[rel.id] = max(stood[rel.id], versions[0].created_at)
         restored[rw.id] = rel.id
         orig_restored[_rid_of(original)] = rel.id
         relations.append(rel)
@@ -3033,7 +3058,11 @@ async def unmerge(runner: Any, ns: str, merge_id: str, caps: Mapping[str, Any] |
         if edge is not None and edge["props"].get("certified_at") is None:
             cut = await _withdrawal(runner, ns, await _evidence_rows(runner, ns, rid))
         if cut is not None:
-            [ended] = await _ops.retire_relations(runner, ns, [(edge, *cut)], at)
+            by, ended_at, stored_at = cut
+            since = stood.get(rid) or await _stood_at(runner, ns, rid, rec.created_at)
+            if since is not None and stored_at < since:
+                continue
+            [ended] = await _ops.retire_relations(runner, ns, [(edge, by, ended_at)], at)
             relations = [ended if r.id == rid else r for r in relations]
 
     preferences = []

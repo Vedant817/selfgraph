@@ -483,8 +483,10 @@ relation from its handler, whose evidence quotes the line that registers it:
 | Go | `http.HandleFunc("/p", h)`, `mux.HandleFunc`, and `Handle` on any receiver | a `"GET /p"` pattern, or `.Methods("GET")` or `.Methods(http.MethodGet)` chained on the call |
 
 The path comes from the first string literal, a JavaScript template literal
-without `${...}`, or `value =` or `path =` in a Java annotation. Parameters
-written `:name`, `<name>`, or `<int:name>` become `{name}`, so `/users/:id` and
+without `${...}`, or `value =` or `path =` in a Java annotation. A Java mapping
+that lists its paths, such as `@GetMapping({"/", "/home"})`, gives a route for
+each, and so does each path a class `@RequestMapping` lists. Parameters written
+`:name`, `<name>`, or `<int:name>` become `{name}`, so `/users/:id` and
 `/users/<int:id>` both give `/users/{id}`. An Express router the same file
 mounts with `app.use("/api", api)` serves its routes under that prefix, so
 `api.get("/items", h)` gives `/api/items`. Middleware before the router, as in
@@ -497,13 +499,16 @@ can give one, such as `flag ? "/a" : "/b"` or `BASE || "/api"`. Anything else
 first, such as a name, a call, `new`, or `await`, as in `app.use(auth, api)`,
 `app.use(express.json(), api)`, or `app.use([cors()], api)`, is read as
 middleware, so the router is mounted at the root, even when the name holds a
-path. A route that takes every method, such as
-`http.HandleFunc` without a method or `@RequestMapping` without `method`, has
-the method `ANY`. Nothing is guessed: a route whose path, methods,
-or prefix is not a plain literal, such as an f-string, a template with
-`${...}`, or `methods=METHODS`, gives no endpoint. A Java path without a leading
-`/` gets one, as the mapping annotations add it; in other languages such a path
-is not a route.
+path. A route that takes every method, such as `http.HandleFunc` without a
+method or `@RequestMapping` without `method`, has the method `ANY`. Nothing is
+guessed: a route whose path, methods, or prefix is not a plain literal, such as
+an f-string, a template with `${...}`, or `methods=METHODS`, gives no endpoint.
+A Java path without a leading `/` gets one, as the mapping annotations add it;
+in other languages such a path is not a route. A Java mapping that sets no path,
+such as `@PostMapping()` or `@GetMapping(produces = "application/json")`, serves
+the class path, and a class `@RequestMapping` with no path, such as
+`@RequestMapping(produces = "application/json")`, adds nothing to the paths of
+its routes.
 
 A literal `prefix` on the FastAPI `APIRouter` or `url_prefix` on the Flask
 `Blueprint` a route is registered on starts its path, when the file that

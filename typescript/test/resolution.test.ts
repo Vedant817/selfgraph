@@ -1371,6 +1371,51 @@ function suite(spec: StoreSpec) {
     expect(merged).toEqual(plain);
   });
 
+  it("1603 keeps a relation stated by hand after its source withdrew it", async () => {
+    const ends: Record<string, [string, string]> = {
+      globex: ["person:ann", "company:globex"],
+      initech: ["person:ann", "company:initech"],
+      partner: ["company:globex", "company:initech"],
+    };
+    const cases: Record<string, string[]> = {
+      "note:initech note: hand:initech merge": ["initech"],
+      "note:globex note: hand:globex other:initech merge": ["globex", "initech"],
+      "note:partner note: hand:partner merge": ["partner"],
+      "note:initech merge note: hand:globex": ["initech"],
+      "note:initech merge note:": [],
+      "other:globex note:initech merge note:": ["globex"],
+      "note:globex note: other:initech merge": ["initech"],
+      "note:globex other:initech merge note: other: hand:globex": ["globex"],
+      "note:partner@2020 merge note:@2021": [],
+    };
+    const names = [person("Ann"), { type: "Company", name: "Globex" }, { type: "Company", name: "Initech" }];
+    const seen: Record<string, string[]> = {};
+    for (const steps of Object.keys(cases)) {
+      const g = open();
+      await g.insert.facts({ entities: names });
+      let merge = "";
+      for (const step of steps.split(" ")) {
+        const [source, rest = ""] = step.split(":") as [string, string | undefined];
+        const [fact, year] = rest.split("@") as [string, string | undefined];
+        if (source === "merge") {
+          merge = (await g.entities.merge("company:globex", "company:initech")).merges[0]!.id;
+          continue;
+        }
+        const [from_entity, to_entity] = ends[fact || "globex"]!;
+        const facts = { relations: fact ? [{ from_entity, type: "TIED_TO", to_entity }] : [] };
+        if (source === "hand") await g.insert.facts(facts);
+        else {
+          const event_time = year ? new Date(`${year}-01-01T00:00:00Z`) : null;
+          await g.insert.text(`${step} text`, { source_id: source, facts, event_time, replace_source: true });
+        }
+      }
+      await g.entities.unmerge(merge);
+      const current = (await g.relations.list()).items.map((r) => `${r.from_entity} ${r.to_entity}`);
+      seen[steps] = Object.keys(ends).filter((name) => current.includes(ends[name]!.join(" ")));
+    }
+    expect(seen).toEqual(cases);
+  });
+
   it("restores a relation that existed unless it was certified", async () => {
     const seen: Record<string, unknown[]> = {};
     for (const certified of [false, true]) {

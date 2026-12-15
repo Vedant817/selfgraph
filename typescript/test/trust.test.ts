@@ -125,6 +125,57 @@ function suite(spec: StoreSpec): void {
     await expect(g.checkAnswerable("  ")).rejects.toThrow("question must be a non-empty string");
   });
 
+  it("keeps a number with a decimal or group separator whole", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [term, missing] of [
+      ["$1.2 billion", []],
+      ["3.5%", []],
+      ["1,250 employees", []],
+      ["$2.1 billion", ["$2.1 billion"]],
+      ["5.3%", ["5.3%"]],
+      ["250,1 employees", ["250,1 employees"]],
+      ["$12 billion", ["$12 billion"]],
+    ] as const) {
+      expect((await g.checkAnswerable("x", { terms: ["Acme", term] })).missing).toEqual(missing);
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("x", { terms: ["Windows 3.1"] })).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("x", { terms: ["Windows 1.3"] })).missing).toEqual(["Windows 1.3"]);
+  });
+
+  it("keeps a number whole in a question without terms", async () => {
+    const g = open();
+    const none = { entities: [], relations: [] };
+    await g.insert.text("Acme's revenue rose 3.5% to $1.2 billion with 1,250 employees.", {
+      source_id: "ar",
+      facts: none,
+    });
+    for (const [question, number] of [
+      ["Did Acme have 1,250 employees?", null],
+      ["Acme revenue rose 3.5%?", null],
+      ["Did Acme have 250,1 employees?", "250,1"],
+      ["Acme revenue rose 5.3%?", "5.3"],
+      ["Was Acme revenue $2.1 billion?", "2.1"],
+    ] as const) {
+      const result = await g.checkAnswerable(question);
+      if (number === null) expect(result.verdict, question).toBe("answerable");
+      else {
+        expect(result.verdict, question).not.toBe("answerable");
+        expect(result.missing, question).toContain(number);
+      }
+    }
+    const named = open();
+    await named.insert.facts({ entities: [{ type: "Product", name: "Windows 3.1" }] });
+    expect((await named.checkAnswerable("What is Windows 3.1?")).verdict).toBe("answerable");
+    expect((await named.checkAnswerable("What is Windows 1.3?")).missing).toContain("1.3");
+  });
+
   it("quotes a passage only when it names a matched entity", async () => {
     const g = open();
     for (const [text, a, type, b] of [
