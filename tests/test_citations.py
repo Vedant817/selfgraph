@@ -208,3 +208,34 @@ def test_check_citations_keeps_abbreviations_inside_cited_sentences():
     assert (split_q.ok, split_q.uncited, split_q.unsupported) == (False, ["Did it operate in the U.S.?"], [])
     uncited = check_citations("Duke Energy Corp. operates in the U.S.", evidence)
     assert (uncited.ok, uncited.uncited) == (False, ["Duke Energy Corp. operates in the U.S."])
+
+
+def test_check_citations_keeps_a_number_with_a_decimal_or_group_separator_whole():
+    text = "Acme's revenue rose 3.5% to $1.2 billion in 2021, with 1,250 employees. Profit fell -0.4% to 12,000,000."
+    evidence = [{"n": 1, "kind": "passage", "id": "p1", "text": text}]
+    good = (
+        "Acme's revenue rose 3.5% to $1.2 billion in 2021 [1].",
+        "Acme had 1,250 employees [1].",
+        "Profit fell -0.4% to 12,000,000 [1].",
+        "Acme's revenue rose 3.5. [1]",
+        "Acme's revenue rose 3.5.[1] Acme had 1,250 employees [1].",
+    )
+    for answer in good:
+        assert check_citations(answer, evidence).ok, answer
+    wrong = {
+        "Acme's revenue rose 5.3% to $2.1 billion in 2021 [1].": ["5.3", "2.1"],
+        "Acme had 250,1 employees in 2021 [1].": ["250,1"],
+        "Acme had 1,205 employees [1].": ["1,205"],
+        "Acme's revenue rose 35% in 2021 [1].": ["35"],
+        "Acme's revenue rose 3 [1].": ["3"],
+        "Profit fell -4.0% [1].": ["4.0"],
+        "Profit fell 12,000,00 [1].": ["12,000,00"],
+        "Acme's revenue rose 5.3. [1]": ["5.3"],
+    }
+    for answer, missing in wrong.items():
+        report = check_citations(answer, evidence)
+        assert not report.ok and [u.missing for u in report.unsupported] == [missing], answer
+    glued = [{"n": 1, "kind": "passage", "id": "p2", "text": "收入增长3.5%，v3.5"}]
+    assert check_citations("收入增长3.5%[1]", glued).ok
+    assert [u.missing for u in check_citations("收入增长5.3%[1]", glued).unsupported] == [["5.3"]]
+    assert [u.missing for u in check_citations("v5.3 [1]", glued).unsupported] == [["v5", "3"]]

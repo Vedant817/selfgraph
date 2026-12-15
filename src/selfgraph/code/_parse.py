@@ -696,6 +696,33 @@ def _mounted(
     return None if spread else ""
 
 
+def _mapped(text: _Text, caps: dict[str, Any], name: str) -> list[str | None]:
+    """Read the paths of a route or of the class that holds it: the string literal captured under a name, or each
+    literal of a Java array once, [""] when its Java mapping sets no path, or [None] when a path is not a literal.
+
+    @param text (_Text): the file text.
+    @param caps (dict[str, Any]): the captures of the route or class.
+    @param name (str): the capture of the literal path, "route.path" or "route.prefix".
+    @return (list[str | None]): the paths, [""] for no path or an empty array, or [None] when one is not a literal.
+    """
+    comments = ("line_comment", "block_comment")
+    node = caps.get(name)
+    if node is not None and node.type == "element_value_array_initializer":
+        items = [_literal(text.node(c)) for c in node.named_children if c.type not in comments]
+        return [None] if None in items else list(dict.fromkeys(items)) or [""]
+    if node is not None:
+        return [_literal(text.node(node))]
+    for child in caps["route.mapping"].named_children if "route.mapping" in caps else []:
+        if child.type in comments:
+            continue
+        if child.type == "element_value_pair":
+            if text.node(child.child_by_field_name("key")) in ("value", "path"):
+                return [None]
+            continue
+        return _mapped(text, {"route.path": child}, "route.path")
+    return [""]
+
+
 def _routes(
     language: str,
     found: dict[int, dict[str, Any]],
@@ -727,36 +754,43 @@ def _routes(
             continue
         if "route.named" not in caps and receiver is not None and text.node(receiver) not in receivers:
             continue
-        path = _literal(text.node(caps["route.path"])) if "route.path" in caps else ""
+        paths = _mapped(text, caps, "route.path")
         verb = _HTTP["verbs"][text.node(caps["route.verb"])]
-        methods = _methods(text.node(caps["route.methods"])) if "route.methods" in caps else [verb]
-        explicit = _VERB_PATH.fullmatch(path or "")
-        if explicit and explicit[1] in _HTTP["methods"] and verb == "ANY":
-            methods, path = [explicit[1]], explicit[2]
+        listed = _methods(text.node(caps["route.methods"])) if "route.methods" in caps else [verb]
         held = [o for o in owners if o["route.owner"].start_byte <= handler.start_byte < o["route.owner"].end_byte]
-        prefix: str | None = mounted(caps["route.router"]) if "route.router" in caps else ""
+        prefixes: list[str | None] = [mounted(caps["route.router"]) if "route.router" in caps else ""]
         if held:
-            prefix = _literal(text.node(held[-1]["route.prefix"])) if "route.prefix" in held[-1] else None
-        if held or prefix != "":
-            if prefix is None or path is None:
-                continue
-            path = prefix.rstrip("/") + "/" + path.lstrip("/") if path else prefix
-        if path is None or methods is None:
-            continue
-        if language in _HTTP["slash"] and not path.startswith("/"):
-            path = "/" + path
-        if not path.startswith("/"):
-            continue
+            prefixes = _mapped(text, held[-1], "route.prefix")
         span = text.span(handler)
         target = text.node(handler)
         handled = "" if (span.start, span.end) in decls or not _PATH.match(target) else target
         line, quote = _line(text, caps["route.verb"])
-        if held or ("route.named" not in caps and receiver is None):
-            paths = [path]
-        else:
-            paths = _served(text.node(caps.get("route.named", receiver)), path, uses, receivers)
-        for full in paths:
-            out.extend(Route(method, _template(full), handled, span.start, line, quote) for method in methods)
+        seen: set[tuple[str, str]] = set()
+        for prefix in prefixes:
+            for path in paths:
+                methods = listed
+                explicit = _VERB_PATH.fullmatch(path or "")
+                if explicit and explicit[1] in _HTTP["methods"] and verb == "ANY":
+                    methods, path = [explicit[1]], explicit[2]
+                if held or prefix != "":
+                    if prefix is None or path is None:
+                        continue
+                    path = prefix.rstrip("/") + "/" + path.lstrip("/") if path else prefix
+                if path is None or methods is None:
+                    continue
+                if language in _HTTP["slash"] and not path.startswith("/"):
+                    path = "/" + path
+                if not path.startswith("/"):
+                    continue
+                if held or ("route.named" not in caps and receiver is None):
+                    full_paths = [path]
+                else:
+                    full_paths = _served(text.node(caps.get("route.named", receiver)), path, uses, receivers)
+                for full in full_paths:
+                    for method in methods:
+                        if (method, _template(full)) not in seen:
+                            seen.add((method, _template(full)))
+                            out.append(Route(method, _template(full), handled, span.start, line, quote))
     return out
 
 

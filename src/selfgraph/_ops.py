@@ -1798,6 +1798,7 @@ async def update_entity(
     schema_check: SchemaCheck | None = None,
     remove_external_ids: Iterable[str] = (),
     schema_types: Collection[str] = (),
+    renamed: dict[str, str] | None = None,
     **fields: Any,
 ) -> Entity:
     """Update an entity's fields, replacing scalars and merging collections.
@@ -1808,6 +1809,7 @@ async def update_entity(
     @param schema_check (SchemaCheck | None): checks the resulting entity against the schema before the write.
     @param remove_external_ids (Iterable[str]): external id keys to drop, used by unmerge.
     @param schema_types (Collection[str]): the schema's entity type names, which a case-only type change may adopt.
+    @param renamed (dict[str, str] | None): filled with the new name of the entity when the update renames it.
     @param fields (Any): fields to change (name, type, aliases, external_ids, properties).
     @return (Entity): the updated entity; raises ValidationError when no field is given.
     """
@@ -1819,6 +1821,7 @@ async def update_entity(
         schema_check=schema_check,
         schema_types=schema_types,
         remove_external_ids=remove_external_ids,
+        renamed=renamed,
     )
     return updated[0]
 
@@ -1831,13 +1834,16 @@ async def update_entities(
     schema_check: SchemaCheck | None = None,
     schema_types: Collection[str] = (),
     remove_external_ids: Iterable[str] = (),
+    renamed: dict[str, str] | None = None,
 ) -> list[Entity]:
     """Update many entities' fields, replacing scalars and merging collections, reading and writing in batches.
 
     Scalar fields (name, type) replace the stored value; collection fields (aliases, external_ids, properties) merge
     into what is already stored, so a partial update never silently drops keys. This matches insert, which merges.
     A type that differs from the stored one only in case or spacing keeps the stored type, unless it is a schema type
-    name. Every id is read and every field checked before anything is written.
+    name. A new name keeps the old one as an alias, so lookups by the old name still find the entity, unless the
+    update removes it or the entity is a placeholder. Every id is read and every field checked before anything is
+    written.
 
     @param runner (Any): graph runner.
     @param ns (str): namespace.
@@ -1847,6 +1853,7 @@ async def update_entities(
         given the stored entities too so only violations the updates introduce count.
     @param schema_types (Collection[str]): the schema's entity type names, which a case-only type change may adopt.
     @param remove_external_ids (Iterable[str]): external id keys to drop from every entity, used by unmerge.
+    @param renamed (dict[str, str] | None): filled with the new name of each entity the updates rename, by id.
     @return (list[Entity]): the updated entities in the order given; raises ValidationError when one names no field.
     """
     for _, fields in updates:
@@ -1884,7 +1891,8 @@ async def update_entities(
                 raise TransientError(f"entity {eid!r} was changed concurrently; retry")
     existing = {eid: decode_entity(stored[eid]) for eid in eids}
     subjects, befores, rows, results = [], [], [], []
-    renamed: dict[str, str] = {}
+    renamed = {} if renamed is None else renamed
+    renamed.clear()
     for eid, (_, fields) in zip(eids, updates, strict=True):
         old = existing[eid]
         new_type = _clean_text(fields["type"]) if "type" in fields else old.type
@@ -1901,7 +1909,11 @@ async def update_entities(
         if not old.placeholder and _ids.slug(new_name) != _ids.slug(old.name):
             renamed[eid] = new_name
         removed = {_clean_text(a) for a in fields.get("remove_aliases", ())}
-        aliases = [a for a in _alias_list(new_name, [*old.aliases, *fields.get("aliases", ())]) if a not in removed]
+        given = {casefold(_clean_text(a)) for a in (*old.aliases, *fields.get("aliases", ())) if isinstance(a, str)}
+        kept = [old.name] if eid in renamed and casefold(_clean_text(old.name)) not in given else []
+        aliases = [
+            a for a in _alias_list(new_name, [*old.aliases, *fields.get("aliases", ()), *kept]) if a not in removed
+        ]
         properties = _merge_props(old.properties, fields.get("properties"), fields.get("remove_properties", ()))
         external_ids = {**old.external_ids, **fields.get("external_ids", {})}
         for key in remove_external_ids:
@@ -2991,6 +3003,20 @@ def _reasserts(prev: Relation, effective: datetime) -> bool:
     return not prev.is_current and (prev.invalidated_at is None or effective >= prev.invalidated_at)
 
 
+def _inherited_start(prev: Relation, contradiction: str, returns: bool, created_at: datetime) -> datetime | None:
+    """The event time an undated write of a stored relation keeps from it.
+
+    @param prev (Relation): the stored version.
+    @param contradiction (str): the contradiction mode.
+    @param returns (bool): the source states it again after dropping it, so a start before its retirement is not kept.
+    @param created_at (datetime): the write's timestamp.
+    @return (datetime | None): the event time, or None to start at the write.
+    """
+    if prev.invalidated_at is not None and contradiction != "supersede":
+        return None
+    return None if returns and not _reasserts(prev, aware(prev.event_time or created_at)) else prev.event_time
+
+
 def _by_source(by: str | None) -> bool:
     """Tell whether a retirement was by a source version that stopped stating the relation, not by a rival.
 
@@ -3939,6 +3965,7 @@ async def upsert_relations(
     caps: Mapping[str, RelationCap] | None = None,
     warnings: list[InsertWarning] | None = None,
     via: list[list[list[str]]] | None = None,
+    returned: Collection[str] = frozenset(),
     dry_run: bool = False,
 ) -> list[Relation]:
     """Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
@@ -3969,6 +3996,9 @@ async def upsert_relations(
     @param warnings (list[InsertWarning] | None): receives the contradiction warnings.
     @param via (list[list[list[str]]] | None): for each input, each evidence record's statements (see _plan_evidence);
         None for all direct.
+    @param returned (Collection[str]): the ids the source states again after its current text dropped them (see
+        returned_targets); one a rival retired comes back even when nothing about it changed,
+        starting at the write when its stored start is before that retirement.
     @param dry_run (bool): compute relation versions without writing them.
     @return (list[Relation]): each input's stored version, in input order.
     """
@@ -4036,13 +4066,8 @@ async def upsert_relations(
             prev = _relation_of(edge)
             if not prev.is_current and prev.invalidated_at is None:
                 _require_unshared(claims[rid], rid, "relation")
-            event_time = (
-                named
-                if named is not None
-                else prev.event_time
-                if prev.invalidated_at is None or contradiction == "supersede"
-                else None
-            )
+            returns = named is None and rid in returned and not prev.is_current
+            event_time = _inherited_start(prev, contradiction, returns, created_at) if named is None else named
             effective = aware(event_time or created_at)
             sources = counts.pop(rid, prev.source_count)
             merged_properties = _merge_props(prev.properties, rel.properties)
@@ -4053,6 +4078,7 @@ async def upsert_relations(
             if (
                 unchanged
                 and prev.invalidated_at is not None
+                and not returns
                 and not _by_source(prev.invalidated_by)
                 and contradiction == "supersede"
                 and (named is None or effective == prev.invalidated_at)
@@ -5649,6 +5675,26 @@ async def source_targets(runner: Any, ns: str, source_id: str) -> set[str]:
     return {row["target_id"] for row in await _paged(fetch, page=_BATCH) if row.get("source_version") not in replaced}
 
 
+async def returned_targets(
+    runner: Any, ns: str, source_id: str | None, prior: Collection[str], facts: Extraction
+) -> set[str]:
+    """List the relations and preferences a source states again after its current versions stopped stating them.
+
+    @param runner (Any): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str | None): the source whose text is replaced, or None for none.
+    @param prior (Collection[str]): the ids the source's current versions support, from source_targets.
+    @param facts (Extraction): the facts the source's new text states.
+    @return (set[str]): the ids whose evidence from the source is all from replaced versions.
+    """
+    if not source_id:
+        return set()
+    stated = {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in facts.relations}
+    stated |= {p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in facts.preferences}
+    rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(stated.difference(prior)))
+    return {row["target_id"] for row in rows if row["source_id"] == source_id}
+
+
 async def _version_nodes(runner: Any, ns: str, source_id: str) -> list[dict]:
     """List every version node of a source, linked or left unlinked by a failed insert.
 
@@ -6506,6 +6552,7 @@ async def upsert_preference(
     created_at: datetime,
     warnings: list[InsertWarning] | None = None,
     settle: bool = True,
+    returned: Collection[str] = frozenset(),
 ) -> Preference:
     """Insert-semantics upsert of a preference: merge properties, versioning on change.
 
@@ -6523,6 +6570,8 @@ async def upsert_preference(
     @param created_at (datetime): timestamp.
     @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
     @param settle (bool): retire the opposite stance and warn on other values; merges and unmerges turn it off.
+    @param returned (Collection[str]): the ids the source states again after its current text dropped them, which come
+        back even when unchanged (see returned_targets).
     @return (Preference): the stored version, still retired when the write left a retired one unchanged.
     """
     _validate_strength(pref.strength)
@@ -6577,6 +6626,7 @@ async def upsert_preference(
     if (
         same
         and base.invalidated_at is not None
+        and not (named is None and pid in returned)
         and not _by_source(base.invalidated_by)
         and (named is None or aware(named) <= base.invalidated_at)
     ):
@@ -6600,6 +6650,7 @@ async def upsert_preferences(
     created_at: datetime,
     warnings: list[InsertWarning] | None = None,
     settle: bool = True,
+    returned: Collection[str] = frozenset(),
 ) -> list[Preference]:
     """Insert-semantics upsert of many preferences, folding the inputs that share an id into one write.
 
@@ -6615,6 +6666,7 @@ async def upsert_preferences(
     @param created_at (datetime): timestamp.
     @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
     @param settle (bool): passed to upsert_preference, and drops inputs a later opposite stance overrides.
+    @param returned (Collection[str]): passed to upsert_preference.
     @return (list[Preference]): each written input's stored version, in input order.
     """
     folded: dict[str, PreferenceInput] = {}
@@ -6646,6 +6698,7 @@ async def upsert_preferences(
             created_at=created_at,
             warnings=warnings,
             settle=settle,
+            returned=returned,
         )
         for pid, pref in folded.items()
         if not settle or last[(pref.subject_entity, _ids.preference_key(pref.key), pref.value_entity)] == pref.stance

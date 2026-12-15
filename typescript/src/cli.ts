@@ -126,6 +126,7 @@ import {
   scanFolder,
   scheduledPrune,
   settingsFromEnv,
+  startLocalSetting,
   storeKind,
   surfaced,
   switchSetting,
@@ -521,7 +522,10 @@ function givenSettings(
   settings = connectSettings(cmd),
 ): Record<string, string> {
   const given: Record<string, unknown> = cmd.optsWithGlobals();
-  const value = (key: string) => (given[flag(key)] === true ? "1" : given[flag(key)]);
+  const value = (key: string) => {
+    const raw = given[flag(key)];
+    return typeof raw === "boolean" ? (raw ? "1" : "0") : raw;
+  };
   const keys = SETTING_KEYS.filter(
     (key) => typeof value(key) === "string" && settings[key as keyof GraphSettings] !== null,
   );
@@ -1891,7 +1895,11 @@ export function buildParser(): Command<[], GlobalOptions> {
       "--redact <value>",
       "mask private blocks and secrets in inserted text before it is stored or sent to the LLM: true (default), false, or a JSON list of extra regular expressions",
     )
-    .option("--start-local", "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL)")
+    .option(
+      "--start-local",
+      "start this project's local HydraDB node when none runs (default $SELFGRAPH_START_LOCAL, else on)",
+    )
+    .option("--no-start-local", "never start this project's local HydraDB node")
     .addOption(
       new Option("--output <mode>", "auto: text on a terminal, else JSON (default $SELFGRAPH_OUTPUT, else auto)")
         .choices(OUTPUTS)
@@ -2228,7 +2236,7 @@ export function buildParser(): Command<[], GlobalOptions> {
     .action(async (o, cmd) => {
       const started = performance.now();
       const settings = settingsOf(cmd);
-      const start = switchSetting(settings.start_local, "start_local");
+      const start = startLocalSetting(settings.start_local);
       const only = cmd.optsWithGlobals().namespace || process.env.SELFGRAPH_NAMESPACE;
       const into = settings.store ? settings : undefined;
       await printResult(cmd, await migrateGraph(o.from, o.to, start, o.toStore, into, only), started);
