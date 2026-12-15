@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from unittest.mock import AsyncMock
 
 from selfgraph import HydraDBStore
@@ -339,5 +340,47 @@ def test_property_in_lists_dedupe_and_batch_inside_the_index_alternative_limit(m
         assert len(rank_p["in0"]) == 170
         assert "NOT (NOT n.`rank` IN $in0)" in rank_over_q
         assert flag_p["in0"] == [1, True] and [type(v) for v in flag_p["in0"]] == [int, bool]
+
+    asyncio.run(go())
+
+
+def test_namespace_edge_counts_use_filter_predicates_and_labeled_endpoints(monkeypatch):
+    async def go():
+        store = HydraDBStore("bolt://127.0.0.1:1", auth=("neo4j", "unused"))
+        results = [
+            CypherResult(rows=[{"ns": "work", "c": 5}, {"ns": None, "c": 9}]),
+            CypherResult(rows=[{"ns": "work", "c": 2}]),
+            CypherResult(
+                rows=[
+                    {"fl": "Entity", "tl": "Entity", "active": True, "n": 1},
+                    {"fl": "Entity", "tl": "Entity", "active": None, "n": 4},
+                ]
+            ),
+        ]
+        execute = AsyncMock(side_effect=results)
+        monkeypatch.setattr(store, "_exec", execute)
+        try:
+            every = await store.count_edges_by_ns("Entity", "Entity")
+            current = await store.count_edges_by_ns("Entity", "Entity", current_only=True)
+            versions = await store.count_edge_versions_in_ns("work")
+        finally:
+            await store.close()
+        assert every == {"work": 5}
+        assert current == {"work": 2}
+        assert versions == {("Entity", "Entity", True): 1, ("Entity", "Entity", False): 4}
+        calls = execute.await_args_list
+        every_q, current_q, versions_q = (call.args[0] for call in calls)
+        for query in (every_q, current_q, versions_q):
+            assert re.search(r"\br\.`?[A-Za-z_][A-Za-z0-9_]*`?\s*=", query) is None
+        assert "MATCH (:Entity)-[r:RELATES]->(:Entity)" in every_q
+        assert "NOT r.`fl` <> $from_label" in every_q and "NOT r.`tl` <> $to_label" in every_q
+        assert "is_current" not in every_q
+        assert calls[0].args[1] == {"from_label": "Entity", "to_label": "Entity"}
+        assert "MATCH (:Entity)-[r:RELATES]->(:Entity)" in current_q
+        assert "NOT r.`is_current` <> $current" in current_q
+        assert calls[1].args[1]["current"] is True
+        assert "MATCH (a)-[r:RELATES]->()" in versions_q
+        assert "a.ns = $ns" in versions_q and "NOT r.`ns` <> $ns" in versions_q
+        assert calls[2].args[1] == {"ns": "work"}
 
     asyncio.run(go())

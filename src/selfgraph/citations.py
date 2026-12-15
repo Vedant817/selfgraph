@@ -27,7 +27,8 @@ __all__ = ["CitationEvidence", "check_citations"]
 
 _MARKER = r"\[\s*[0-9]+(?:\s*,\s*[0-9]+)*\s*\]"
 _MARKERS = re.compile(_MARKER)
-_SENTENCE_END = re.compile(rf"[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_SENTENCE_END = re.compile(rf"(?<![.!?])[.!?]+(?:\s*{_MARKER})*(?=\s+(\S)|$)")
+_ABBREV_TAIL = 64
 _ABBREV = LazyPattern(
     rf"(?:^|[^{WORD_CLASS}.])"
     rf"(?:(?:[A-Z]\.){{2,}}|(?:e\.g|i\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\.D|et\s+al)\.)$"
@@ -75,6 +76,12 @@ def _evidence_texts(evidence: object) -> dict[int, tuple[bool, str]]:
         n, text = (record.get("n"), record.get("text")) if isinstance(record, Mapping) else (None, None)
         if isinstance(n, bool) or not isinstance(n, int) or not isinstance(text, str):
             raise ValidationError(_BAD_EVIDENCE, field="evidence")
+        if n in texts:
+            raise ValidationError(
+                f"evidence has more than one record numbered {n}; give each record its own number, "
+                "as a numbered retrieve does",
+                field="evidence",
+            )
         texts[n] = (record.get("kind") == "entity", text)
     return texts
 
@@ -93,7 +100,7 @@ def _sentences(answer: str) -> Iterator[str]:
             if (
                 end[0] == "."
                 and (following.islower() or following.isdecimal())
-                and _ABBREV.search(line[start : end.end()])
+                and _ABBREV.search(line, max(start, end.end() - _ABBREV_TAIL), end.end())
             ):
                 continue
             yield line[start : end.end()].strip()

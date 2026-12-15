@@ -20,10 +20,11 @@ import { typeName } from "./validate.js";
 const WS = `[${PY_WS_CLASS}]`;
 const MARKER = `\\[${WS}*[0-9]+(?:${WS}*,${WS}*[0-9]+)*${WS}*\\]`;
 const MARKERS = new RegExp(MARKER, "gu");
-const SENTENCE_END = new RegExp(`[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const SENTENCE_END = new RegExp(`(?<![.!?])[.!?]+(?:${WS}*${MARKER})*(?=${WS}+([^${PY_WS_CLASS}])|$)`, "gu");
+const ABBREV_TAIL = 64;
 const ABBREV = new RegExp(
   `(?:^|[^${WORD_CLASS}.])(?:(?:[A-Z]\\.){2,}|(?:e\\.g|i\\.e|Corp|Inc|Co|Ltd|Plc|No|Nos|vs|Dr|Mr|Mrs|Ms|Prof|Fig|Rev|Sec|Art|Dept|Est|Approx|Jr|Sr|Ph\\.D|et${WS}+al)\\.)$`,
-  "u",
+  "gu",
 );
 const CONTINUATION = /[\p{Lowercase}\p{Nd}]/u;
 const DIGIT = new RegExp(`[${DECIMAL_CLASS}]`, "u");
@@ -63,6 +64,12 @@ function evidenceTexts(evidence: unknown): Map<number, [boolean, string]> {
     if (typeof n !== "number" || !Number.isInteger(n) || typeof text !== "string") {
       throw new ValidationError(BAD_EVIDENCE, { field: "evidence" });
     }
+    if (texts.has(n)) {
+      throw new ValidationError(
+        `evidence has more than one record numbered ${n}; give each record its own number, as a numbered retrieve does`,
+        { field: "evidence" },
+      );
+    }
     texts.set(n, [kind === "entity", text]);
   }
   return texts;
@@ -81,7 +88,10 @@ function sentences(answer: string): string[] {
     let start = 0;
     for (const end of line.matchAll(SENTENCE_END)) {
       const stop = end.index + end[0].length;
-      if (end[0] === "." && CONTINUATION.test(end[1] ?? "") && ABBREV.test(line.slice(start, stop))) continue;
+      if (end[0] === "." && CONTINUATION.test(end[1] ?? "")) {
+        ABBREV.lastIndex = Math.max(start, stop - ABBREV_TAIL);
+        if (ABBREV.test(line.slice(0, stop))) continue;
+      }
       out.push(pyStrip(line.slice(start, stop)));
       start = stop;
     }

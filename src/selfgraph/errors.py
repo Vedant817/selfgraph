@@ -395,6 +395,10 @@ WARNING_HINTS: dict[str, str] = {
         "With `placeholders`, a reference named an entity the graph did not hold, so a placeholder was stored under "
         "that id. Insert or create the entity with that id to fill it in."
     ),
+    "duplicate_name": (
+        "An entity was renamed to a name another entity of the same type already has, so a lookup by that name "
+        "finds both. Merge them with `entities.merge` if they are one entity, or give one of them another name."
+    ),
     "rows_folded": (
         "Differing entity or relation rows in one insert share an id, so they were stored as one and later "
         "properties won. Give each row its own `id` to keep them apart, or merge the rows yourself."
