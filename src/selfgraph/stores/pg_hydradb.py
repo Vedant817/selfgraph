@@ -25,6 +25,7 @@ from ..errors import (
     error_reason,
     escape_controls,
     graph_unavailable,
+    install_command,
     mask_uri,
     read_only_store,
     redact_uri,
@@ -258,7 +259,7 @@ class PgHydraDBStore:
             try:
                 import asyncpg
             except ImportError as exc:
-                raise SetupError('the postgres store needs asyncpg: pip install "selfgraph[postgres]"') from exc
+                raise SetupError(f"the postgres store needs asyncpg: {install_command('postgres')}") from exc
             settings = {"default_transaction_read_only": "on", "statement_timeout": self._timeout_ms}
             try:
                 pool = self._pool = await asyncpg.create_pool(

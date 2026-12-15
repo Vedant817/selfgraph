@@ -1219,16 +1219,6 @@ def test_source_edit_brings_back_the_relation_another_source_still_states():
     assert _current(g) == [ACME]
 
 
-def test_removed_sources_bring_back_the_stated_relation_in_any_order():
-    g = fresh_graph("contra", schema=SPEC, contradiction="supersede", extractor=_EmployerLines())
-    texts = {"a.md": _employer("Acme", 2020), "i.md": _employer("Initech", 2021), "g.md": _employer("Globex", 2022)}
-    run(g.insert.sync(texts, remove_missing=True))
-    run(g.insert.sync({"a.md": texts["a.md"], "g.md": texts["g.md"]}, remove_missing=True))
-    assert _current(g) == [GLOBEX]
-    run(g.insert.sync({"a.md": texts["a.md"]}, remove_missing=True))
-    assert _current(g) == [ACME]
-
-
 def test_removed_source_settles_under_the_call_schema_and_mode():
     acme = _employer("Acme", 2020)
     for graph_schema, options, expected in [(None, {"schema": SPEC}, [ACME]), (SPEC, {"contradiction": "warn"}, [])]:

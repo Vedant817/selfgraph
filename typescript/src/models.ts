@@ -648,6 +648,8 @@ export interface PruneResult {
   relation_ids: string[];
   /** The certified relations kept, with the entities they connect, unless include_certified was set. */
   certified: string[];
+  /** The relations kept because a decision uses them as a step. */
+  decision_steps: string[];
   /** The live merge records a removed entity takes with it, whose unmerge is then lost. */
   merge_ids: string[];
   /** Each relation that keeps its newest version with how many older versions retired_before removes. */

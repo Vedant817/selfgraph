@@ -24,7 +24,15 @@ from .._cypher_guard import cypher_rows_error, cypher_timeout_error, timeout_ms
 from .._execution import _ACTIVE
 from .._ops import _PAGE, _batches
 from .._serde import L_ENTITY
-from ..errors import SelfGraphError, StoreError, ValidationError, escape_controls, mask_uri, split_scheme
+from ..errors import (
+    SelfGraphError,
+    StoreError,
+    ValidationError,
+    escape_controls,
+    install_command,
+    mask_uri,
+    split_scheme,
+)
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue, check_options
 from ._cypher import (
@@ -481,7 +489,7 @@ class KuzuStore(AutoCommitStore):
         try:
             kuzu = importlib.import_module(self.package)
         except ImportError as exc:  # pragma: no cover
-            fix = f'pip install "selfgraph[{self.extra}]"'
+            fix = install_command(self.extra)
             if sys.version_info[:2] < self.python:
                 fix = "it needs Python {}.{} or newer, and this is Python {}.{}".format(
                     *self.python, *sys.version_info[:2]
